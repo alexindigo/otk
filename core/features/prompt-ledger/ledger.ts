@@ -53,6 +53,8 @@ import type { RpcRegistry, SessionTarget } from "../../ws/registry.ts";
 import { promptParts, selectionEdits } from "../prompt-parts.ts";
 import { capability } from "../session-capability.ts";
 import type { PreservePromptBranch } from "../saved-branches.ts";
+import { reportedReads } from "../../reports/reads.ts";
+import type { SessionID } from "@otk/contract";
 import {
   assertPromptBranchCurrent,
   decidePromptBranch,
@@ -294,6 +296,14 @@ export function inboxCleared(event: ContentOp): boolean {
   return event.op === "message.remove" ||
     event.op === "message.upsert" && event.message.role === "user" &&
       !event.message.inbox;
+}
+
+/** A started receipt for V2 can only refer to its reserved native identity. */
+export function reportedPromotion(
+  value: { message: string; state: string } | undefined,
+  correlation: string,
+): boolean {
+  return value?.state === "started" && value.message === correlation;
 }
 
 /** The adapter's answer to one handoff, as a ledger fact. */
@@ -1073,6 +1083,17 @@ export class PromptLedger implements FrameSource {
 
   async #observeExact(row: Row, target: SessionTarget) {
     const signal = this.#stop.signal;
+    const reported = reportedReads(target.harness.core)?.deliveryFor({
+      session: row.sessionID as SessionID,
+      correlation: row.messageID,
+    });
+    if (reportedPromotion(reported, row.messageID)) {
+      signal.throwIfAborted();
+      if (this.#sameObservation(row)) {
+        this.#apply(row, { type: "started", evidence: "native-promotion" });
+      }
+      return;
+    }
     const evidence = await this.#exactEvidence(row, signal, target);
     signal.throwIfAborted();
     if (!this.#sameObservation(row)) return;

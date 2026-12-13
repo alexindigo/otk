@@ -7,6 +7,11 @@ import {
   type ReportBridgeOptions,
 } from "./bridge.ts";
 import { bindReportedReads } from "./reads.ts";
+import {
+  type PagePublication,
+  type ReadNativePage,
+  reportedPageRead,
+} from "./page-read.ts";
 
 /** The adapter keeps one port, but generations may each own a different sink. */
 function boundStream<T extends { stream: string }>(
@@ -21,7 +26,9 @@ function boundStream<T extends { stream: string }>(
 
 /** Holds a legacy instance's report port before its own scoped start sink exists. */
 export function legacyReportBinding(
-  options: Omit<ReportBridgeOptions, "sink" | "startGeneration">,
+  options: Omit<ReportBridgeOptions, "sink" | "startGeneration"> & {
+    publication: PagePublication;
+  },
 ) {
   let bridge: ReportBridge | undefined;
   let generation = 0;
@@ -54,11 +61,25 @@ export function legacyReportBinding(
       if (active) bridge?.projects(active);
     },
   };
-  function bind(core: HarnessCore): void {
-    const { start, stop } = core;
+  function bind(core: HarnessCore, readPage?: ReadNativePage): void {
+    const { start, stop, subscriptions } = core;
+    let pageSink: Parameters<HarnessCore["start"]>[0] | undefined;
+    if (readPage) {
+      core.listMessages = reportedPageRead({
+        publication: options.publication,
+        bridge: function activeBridge() {
+          return bridge;
+        },
+        read: readPage,
+        summaries: function summaries(id) {
+          return pageSink?.index?.snapshotEntry(id)?.digest.turns ?? {};
+        },
+      });
+    }
     core.start = async function startReporting(sink) {
       if (bridge) return await start.call(core, sink);
       const epoch = ++generation;
+      pageSink = sink;
       const next = createReportBridge({
         ...options,
         sink,
@@ -79,14 +100,22 @@ export function legacyReportBinding(
     };
     core.stop = async function stopReporting() {
       const epoch = generation;
+      const owner = bridge;
       try {
         await stop.call(core);
       } finally {
         if (epoch === generation) {
+          await owner?.stopTranscript();
           bridge = undefined;
           generation++;
         }
       }
+    };
+    core.subscriptions = function reportDemand(id, count) {
+      if (!count) {
+        bridge?.releaseViewer(id as import("@otk/contract").SessionID);
+      }
+      subscriptions?.call(core, id, count);
     };
     publishReads(core);
   }

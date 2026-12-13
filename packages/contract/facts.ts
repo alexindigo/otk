@@ -188,6 +188,7 @@ export interface MessageFact {
   terminal?: boolean;
   replyTo?: string;
   runStatus?: RunStatusFact;
+  runFailure?: PublicFailureFact;
   tokens?: TokenFact;
   cost?: number | null;
   error?: { kind: string; message: string };
@@ -195,6 +196,8 @@ export interface MessageFact {
   parts: PartFact[];
   revert?: { messageID: string };
   correlation?: string;
+  /** Native inbox admission, not yet a committed transcript prompt. */
+  deliveryMode?: OpenValue<"queue" | "steer">;
   /** Optional adapter revision for full values crossing streams (A7 rule 3). */
   revision?: string;
   questions?: QuestionStepFact;
@@ -264,6 +267,7 @@ export interface PartFact {
   activity?: ExternalActivityFact;
   runAttempt?: true | { number: number; cause: string };
   failure?: ContractFailure;
+  publicFailure?: PublicFailureFact;
   content?: boolean;
   revision?: string;
   ext?: FactExtension;

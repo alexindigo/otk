@@ -457,8 +457,10 @@ export async function start(
     const transcript = new TranscriptPublication(cfg.messages);
     let readSession: Parameters<typeof legacyReportBinding>[0]["readSession"];
     let readProjects: Parameters<typeof legacyReportBinding>[0]["readProjects"];
+    let readRepair: Parameters<typeof legacyReportBinding>[0]["readRepair"];
     const binding = legacyReportBinding({
       publication: transcript,
+      recoveryPolicy: cfg.messages,
       now: Date.now,
       diagnostic: function reportDiagnostic(value) {
         diagnostic("warn", `adapter reports (${instance.id})`, value);
@@ -468,6 +470,9 @@ export async function start(
       },
       readProjects: function getProjects(signal) {
         return readProjects!(signal);
+      },
+      readRepair: function getRepair(id, message, signal) {
+        return readRepair!(id, message, signal);
       },
     });
     function makeInner(
@@ -507,7 +512,8 @@ export async function start(
       );
       readSession = adapter.readReportedSession.bind(adapter);
       readProjects = adapter.readProjects.bind(adapter);
-      binding.bind(adapter.core);
+      readRepair = adapter.transcript.readRepair.bind(adapter.transcript);
+      binding.bind(adapter.core, adapter.readPageFacts.bind(adapter));
       return adapter;
     }
     return {

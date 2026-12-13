@@ -26,6 +26,7 @@ interface ReportingHarness {
   core: HarnessCore;
   readReportedSession(id: SessionID, signal: AbortSignal): Promise<SessionFact>;
   readProjects(signal: AbortSignal): Promise<NativeProjectListResult>;
+  readPageFacts?: import("../../core/reports/page-read.ts").ReadNativePage;
 }
 
 /** Direct legacy-adapter fixtures use the same real report bridge as main. */
@@ -59,7 +60,7 @@ export function withTestReports<
     publication,
     ...options,
   );
-  binding.bind(adapter.core);
+  binding.bind(adapter.core, adapter.readPageFacts?.bind(adapter));
   const start = adapter.core.start;
   adapter.core.start = function startWithTestIndex(sink: HarnessSink) {
     if (sink.index) return start.call(adapter.core, sink);

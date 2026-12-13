@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { markdown } from "@otk/content";
+import { omitUndefined } from "./capability-data.ts";
 import type {
   ActivityFact,
   DeliveryFact,
@@ -382,7 +383,7 @@ export function messageFactToMessage(
       },
       terminal: fact.terminal,
       replyTo: fact.replyTo,
-      runStatus: runStatusFor(fact.runStatus),
+      runStatus: runStatusFor(fact.runStatus, fact.runFailure),
       tokens: fact.tokens ??
         {
           input: null,
@@ -397,6 +398,7 @@ export function messageFactToMessage(
   }
   if (fact.role === "user") {
     const origin = fact.origin as Extract<Message, { role: "user" }>["origin"];
+    const { deliveryMode } = fact;
     return {
       ...base,
       role: "user",
@@ -404,6 +406,11 @@ export function messageFactToMessage(
       model,
       variant: fact.variant,
       origin,
+      ...(deliveryMode === "queue"
+        ? { inbox: { delivery: "queue" } }
+        : deliveryMode === "steer"
+        ? { inbox: { delivery: "steer" } }
+        : {}),
     };
   }
   return {
@@ -411,17 +418,26 @@ export function messageFactToMessage(
     role: "context",
     replyTo: fact.replyTo,
     revert: fact.revert,
-    runStatus: runStatusFor(fact.runStatus),
+    runStatus: runStatusFor(fact.runStatus, fact.runFailure),
   };
 }
 
-function runStatusFor(fact?: RunStatusFact): RunStatus | undefined {
+function runStatusFor(
+  fact?: RunStatusFact,
+  failure?: MessageFact["runFailure"],
+): RunStatus | undefined {
   if (!fact) return;
   const { turnID, at, state, attempt, cause } = fact;
   if (state === "running") return { turnID, at, state: "running" };
   if (state === "done") return { turnID, at, state: "done" };
   if (state === "failed" && cause !== undefined) {
-    return { turnID, at, state: "failed", cause };
+    return {
+      turnID,
+      at,
+      state: "failed",
+      cause,
+      ...(failure ? { failure } : {}),
+    };
   }
   if (state === "retrying" && attempt !== undefined && cause !== undefined) {
     return { turnID, at, state: "retrying", attempt, cause };
@@ -570,14 +586,35 @@ export function partFactToPart(
         status: fact.status as Extract<Part, { kind: "compaction" }>["status"],
       };
     case "external":
-      return {
+      return omitUndefined({
         ...base,
         kind: "external",
         name: fact.name ?? kind,
         data: fact.data,
         content: fact.content,
         runAttempt: fact.runAttempt,
-      };
+        failure: fact.publicFailure,
+        activity: fact.activity && {
+          ...fact.activity,
+          layout: activityLayout(fact.activity.layout),
+          category: activityCategory(fact.activity.category),
+          tone: fact.activity.tone === "error" ? "error" : "normal",
+          direction: fact.activity.direction === "outgoing"
+            ? "outgoing"
+            : undefined,
+          work: fact.activity.work?.kind === "shell"
+            ? { kind: "shell" }
+            : undefined,
+          completion: fact.activity.completion?.placement === "footer"
+            ? { placement: "footer" }
+            : undefined,
+          body: fact.activity.body === undefined
+            ? undefined
+            : fact.activity.work?.kind === "shell"
+            ? [{ b: "code", text: fact.activity.body }]
+            : markdown(fact.activity.body),
+        },
+      });
     case "tool":
       if (fact.call) {
         return { ...base, kind: "tool", call: toolCallFor(fact.call) };
@@ -585,6 +622,37 @@ export function partFactToPart(
       break;
   }
   return { ...base, kind: "unknown", label: fact.label ?? kind };
+}
+
+function activityLayout(value: string): "boundary" | "row" {
+  switch (value) {
+    case "boundary":
+      return "boundary";
+    default:
+      return "row";
+  }
+}
+
+function activityCategory(
+  value: string,
+): import("@otk/protocol").DisclosureCategory {
+  switch (value) {
+    case "work":
+    case "toolOutput":
+    case "reasoning":
+    case "fileChanges":
+    case "system":
+    case "delegation":
+    case "outgoing":
+    case "compaction":
+    case "record":
+    case "stepMarkers":
+    case "snapshots":
+    case "source":
+      return value;
+    default:
+      return "record";
+  }
 }
 
 type RequestUpsert = Extract<
@@ -1417,7 +1485,7 @@ export function createReportBridge(
     }
     const summaries: MessagePage["helpers"] = {};
     for (const { child } of pageHelperLinks(id, page.items)) {
-      const summary = helpers.summary(child);
+      const summary = sink.index?.helper(child) ?? helpers.summary(child);
       if (summary) summaries[child] = summary;
     }
     attachPageHelpers(page, summaries);
@@ -1486,8 +1554,9 @@ export function createReportBridge(
       }
       replyBodies.set(session, message);
     }
-    const mode = !repairing ? "live" : terminal ? "terminal" : "full-point";
-    for (let i = 0; i < fact.parts.length; i++) {
+    const mode = terminal ? "terminal" : repairing ? "full-point" : "live";
+    // A committed prompt is literal input, never an appendable output.
+    for (let i = 0; message.role !== "user" && i < fact.parts.length; i++) {
       if (repairing) {
         // The accepted point supersedes the append base that hit the gap.
         const partID = fact.parts[i].id;
@@ -1517,6 +1586,17 @@ export function createReportBridge(
       );
     }
     if (fact.questions) questions.set(message, fact.questions);
+    if (
+      message.role === "user" && !message.origin &&
+      fact.correlation !== undefined &&
+      (fact.deliveryMode === undefined || message.inbox)
+    ) {
+      transcriptDelivered(session, [{
+        correlation: fact.correlation,
+        message: fact.id,
+        state: message.inbox ? "queued" : "started",
+      }]);
+    }
     publishTranscript(session, { op: "message.upsert", message });
     if (message.parts.length) {
       const { id, sourceOrder, time: { created } } = message;

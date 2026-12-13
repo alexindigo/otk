@@ -273,7 +273,7 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "packages/harness-opencode-v2-server/tool-interpretation.ts", rule: "adapter-import", count: 4 },
   { path: "packages/harness-opencode-v2-server/tool-results.ts", rule: "adapter-import", count: 3 },
   { path: "packages/harness-opencode-v2-server/transcript-reads.ts", rule: "adapter-import", count: 8 },
-  { path: "packages/harness-opencode-v2-server/transcript.ts", rule: "adapter-import", count: 29 },
+  { path: "packages/harness-opencode-v2-server/transcript.ts", rule: "adapter-import", count: 27 },
   { path: "packages/harness-opencode-v2-server/turn-timing.ts", rule: "adapter-import", count: 1 },
   { path: "packages/harness-opencode-v2-server/upgrade-read.ts", rule: "adapter-import", count: 1 },
   { path: "packages/harness/digest-images.ts", rule: "name", count: 2 },
