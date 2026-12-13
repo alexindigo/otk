@@ -1525,6 +1525,10 @@ export function createReportBridge(
     const ended = mode === "terminal" || endedParts.get(session)?.has(id);
     const previous = view.parts.get(id);
     if (ended && previous?.settled) return previous.settled;
+    if (!ended && previous?.open && suspended.has(session)) {
+      // An old append baseline cannot shadow a full replacement while held.
+      publication.discardText(session, message, fact.id);
+    }
     function checkpoint() {
       return { text: fact.text ?? "", source: identity.source };
     }
@@ -2120,11 +2124,14 @@ export function createReportBridge(
       if (!stream || deleted.has(session)) return;
       stream.sessions.add(session);
       let view = transcripts.get(session);
-      if (view && view.stream !== input.stream && !input.snapshot) return;
-      if (view && view.stream !== input.stream && input.snapshot) {
+      const replace = view !== undefined && view.stream !== input.stream;
+      if (replace && !input.snapshot && !suspended.has(session)) return;
+      if (view && replace && input.snapshot) {
         resumeTranscript(session, view);
       }
-      if (!view || view.stream !== input.stream) {
+      // Full facts don't depend on the old offset baseline. They may arrive
+      // during suspension, but only a snapshot transfers append authority.
+      if (!view || (replace && input.snapshot)) {
         delivery.delete(session);
         view = {
           stream: input.stream,

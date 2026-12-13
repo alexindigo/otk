@@ -1029,6 +1029,92 @@ Deno.test("report reconnect flushes the old tail and accepts appends only after 
   }
 });
 
+for (const boundary of ["reconnect", "close"] as const) {
+  Deno.test(`${boundary} suspends appends without blocking full transcript and activity facts`, function testSuspendedReports() {
+    const { bridge, publication, ops, stream } = liveFixture();
+    const key = { message: "reply", part: "text" };
+    const part = { kind: "text", id: key.part };
+    publication.subscriptions(session, 1);
+    try {
+      bridge.transcript({
+        session,
+        stream,
+        upsert: { parts: [{ message: key.message, part }] },
+        append: [{ ...key, offset: 0, text: "before\n" }],
+      });
+      if (boundary === "close") bridge.close({ stream });
+      else bridge.status({ state: "reconnecting" });
+      const scope = { session, stream: bridge.open({}).stream };
+      const cut = ops.length;
+      bridge.transcript({
+        ...scope,
+        upsert: {
+          messages: [{
+            id: key.message,
+            role: "assistant",
+            time: { created: 1 },
+            agent: "build",
+            parts: [],
+          }],
+        },
+      });
+      assert(
+        ops.slice(cut).some(function upsert(op) {
+          return op.op === "message.upsert" && op.message.id === key.message;
+        }),
+      );
+      bridge.transcript({
+        ...scope,
+        upsert: {
+          parts: [{
+            message: key.message,
+            part: { ...part, text: "checkpoint\n" },
+          }],
+        },
+        append: [{ ...key, offset: 0, text: "must not append\n" }],
+      });
+      assertEquals(
+        publication.source(key.part, session, key.message),
+        "checkpoint\n",
+      );
+      bridge.transcript({
+        ...scope,
+        ended: [key],
+        final: [{ key, kind: "text", text: "canonical tail" }],
+        state: { todos: [] },
+      });
+      assert(
+        ops.slice(cut).some(function ended(op) {
+          return op.op === "part.upsert" && op.part.kind === "text" &&
+            JSON.stringify(op.part.blocks) ===
+              JSON.stringify(markdown("canonical tail"));
+        }),
+      );
+      assert(
+        ops.slice(cut).some(function state(op) {
+          return op.op === "todo.set";
+        }),
+      );
+      bridge.sessions({
+        stream: scope.stream,
+        activity: [{
+          session,
+          state: "ended",
+          outcome: "error",
+          cause: "failed",
+        }],
+      });
+      assert(
+        ops.slice(cut).some(function activity(op) {
+          return op.op === "session.error" && op.error === "failed";
+        }),
+      );
+    } finally {
+      publication.stop();
+    }
+  });
+}
+
 Deno.test("unscoped report invalidation flushes live text on the old epoch before close", function testInvalidationFlush() {
   const { bridge, publication, frames, stream } = liveFixture();
   const key = { message: "reply", part: "text" };
