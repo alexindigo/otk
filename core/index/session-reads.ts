@@ -12,6 +12,7 @@ import type {
   SessionDirectoryKey,
 } from "@otk/store";
 import {
+  type MessagePage,
   OperationFailure,
   requestFingerprint,
   SESSION_LIST_SIZE,
@@ -32,6 +33,11 @@ import {
 import { withHarnessFailure } from "../requests/harness-failure.ts";
 import { ExecutionFailure } from "../requests/failures.ts";
 import { reportedReads } from "../reports/reads.ts";
+import {
+  qualifyEvents,
+  qualifyPage,
+  qualifySession,
+} from "./session-history.ts";
 
 type Source = {
   core: HarnessCore;
@@ -87,6 +93,10 @@ function unconfirmedSession(): OperationFailure {
 export type GuardedReads =
   & Pick<HarnessCore, "getSession" | "listMessages" | "identities">
   & Partial<Pick<HarnessCore, "snapshotMessages">>;
+type SubscriptionOwner = Pick<
+  HarnessCore,
+  "subscriptions" | "resumeTranscript"
+>;
 
 /** The Session Directory's refusal: the session was deleted, or native said
  * it does not exist. Terminal for the read; nothing retries it. The verdict's
@@ -247,28 +257,50 @@ export class SessionReads {
       },
     };
     const { core } = source;
+    const instanceID = source.admission?.instanceID;
     return {
       getSession: (id, signal, purpose) =>
         this.#guarded(
           source,
           id,
-          () => core.getSession(id, signal, purpose),
+          async () =>
+            qualifySession(
+              instanceID,
+              await core.getSession(id, signal, purpose),
+            ),
           signal,
         ),
-      listMessages: (id, opts, signal) =>
-        this.#guarded(
+      listMessages: (id, opts, signal) => {
+        const publish = opts.publish;
+        const projected = publish && instanceID
+          ? {
+            ...opts,
+            publish: (page: MessagePage) =>
+              publish(qualifyPage(instanceID, page)),
+          }
+          : opts;
+        return this.#guarded(
           source,
           id,
-          () => core.listMessages(id, opts, signal),
+          async () =>
+            qualifyPage(
+              instanceID,
+              await core.listMessages(id, projected, signal),
+            ),
           signal,
-        ),
+        );
+      },
       ...(core.snapshotMessages
         ? {
           snapshotMessages: (id, opts, signal) =>
             this.#guarded(
               source,
               id,
-              () => core.snapshotMessages!(id, opts, signal),
+              async () =>
+                qualifyPage(
+                  instanceID,
+                  await core.snapshotMessages!(id, opts, signal),
+                ),
               signal,
             ),
         }
@@ -349,11 +381,31 @@ export class SessionReads {
   }
 
   /** Counts never discover identities. They bind only to admitted owners. */
-  subscribedOwner(id: string): HarnessCore | undefined {
-    if (!this.instances) return this.standalone().core;
-    const owner = this.ownership!.get(id);
-    const runtime = owner === undefined ? undefined : this.instances.get(owner);
-    return runtime?.publication().active() ? runtime.harness.core : undefined;
+  subscribedOwner(id: string): SubscriptionOwner | undefined {
+    const owner = this.ownership?.get(id);
+    const runtime = owner === undefined
+      ? undefined
+      : this.instances?.get(owner);
+    const source = !this.instances
+      ? this.standalone()
+      : runtime?.publication().active()
+      ? this.#source(runtime)
+      : undefined;
+    if (!source?.admission) return source?.core;
+    const { core, admission: { instanceID } } = source;
+    return {
+      subscriptions: (id, count, resumed) =>
+        core.subscriptions(id, count, resumed),
+      ...(core.resumeTranscript && {
+        resumeTranscript(id, position) {
+          const delta = core.resumeTranscript!(id, position);
+          return delta && {
+            ...delta,
+            events: qualifyEvents(instanceID, delta.events),
+          };
+        },
+      }),
+    };
   }
 
   #accept(
@@ -441,7 +493,10 @@ export class SessionReads {
     signal?.throwIfAborted();
     await this.#accept(source, id, row);
     signal?.throwIfAborted();
-    return owned(row, source.admission);
+    return qualifySession(
+      source.admission?.instanceID,
+      owned(row, source.admission),
+    );
   };
 
   listMessages: HarnessCore["listMessages"] = async (id, opts, signal) => {
@@ -456,12 +511,13 @@ export class SessionReads {
       }
       await this.#accept(source, id, page.session);
       signal?.throwIfAborted();
+      const qualified = qualifyPage(source.admission?.instanceID, page);
       return source.admission
         ? {
-          ...page,
-          session: owned(page.session, source.admission),
+          ...qualified,
+          session: owned(qualified.session, source.admission),
         }
-        : page;
+        : qualified;
     };
     let publishing: Promise<void> | undefined;
     function queuePage(
@@ -514,15 +570,16 @@ export class SessionReads {
     if (page.sessionID !== id) {
       throw new Error(`History returned ${page.sessionID} for ${id}`);
     }
-    if (opts.scope?.bodyOnly) return page;
+    const qualified = qualifyPage(source.admission?.instanceID, page);
+    if (opts.scope?.bodyOnly) return qualified;
     await this.#accept(source, id, page.session);
     signal?.throwIfAborted();
     return source.admission
       ? {
-        ...page,
-        session: owned(page.session, source.admission),
+        ...qualified,
+        session: owned(qualified.session, source.admission),
       }
-      : page;
+      : qualified;
   };
 
   listSessions: HarnessCore["listSessions"] = (input, signal) =>
