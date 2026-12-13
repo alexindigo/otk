@@ -83,6 +83,9 @@ export interface V2NativeConfig {
 }
 export interface V2DigestStorage {
   sql: Pick<DatabaseSync, "prepare">;
+  /** The host digest's saved placements (`digest_sessions`), read-only.
+   * Provider-owned tables stay in `sql`; absent means one shared database. */
+  placements?: Pick<DatabaseSync, "prepare">;
   transaction<T>(run: () => T): T;
   read(
     id: string,
@@ -345,7 +348,7 @@ export class OpencodeV2DigestSink implements DigestSink {
       "identity.batch": ({ ids, persistedFirst }, signal) =>
         persistedFirst
           ? persistedProjectIdentities(
-            this.storage.sql,
+            this.storage.placements ?? this.storage.sql,
             ids,
             this.policy.batch,
             (missing) => this.identities(missing, signal),
