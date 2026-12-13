@@ -131,6 +131,25 @@ export class ProjectSummaries {
   #topology = new Map<string, ProjectTopology>();
   #leaves = new Map<string, Set<string>>();
   #direct = new Map<string, ProjectSummary>();
+  #taskVersions = new Map<string, number>();
+  seedTaskVersions(versions: ReadonlyMap<string, number>): void {
+    this.#taskVersions = new Map(versions);
+  }
+  taskVersion(directory: string, version: number): void {
+    if ((this.#taskVersions.get(directory) ?? 0) === version) return;
+    if (version > 0) this.#taskVersions.set(directory, version);
+    else this.#taskVersions.delete(directory);
+    const leaf = this.leaf(directory);
+    if (this.#projects.has(leaf)) this.#update(leaf);
+    if (leaf !== directory && this.#projects.has(directory)) {
+      this.#update(directory);
+    }
+  }
+  #scopesTaskVersion(scopes: readonly string[]): number {
+    let total = 0;
+    for (const scope of scopes) total += this.#taskVersions.get(scope) ?? 0;
+    return total;
+  }
   /** Repository and checkout ownership belongs exclusively to ProjectIdentity. */
   leaf(directory: string, repoID?: string, instance?: string): string {
     return this.identity.leaf(directory, repoID, instance);
@@ -792,6 +811,16 @@ export class ProjectSummaries {
         seeds.filter((seed) => seed.instance === instance),
       )
     );
+    const scopes = this.#topology.has(directory) ||
+        this.identity.memberships(directory).length
+      ? [
+        ...new Set([
+          directory,
+          ...seeds.map((s) => s.directory),
+          ...[...entries.values()].map((e) => e.directory),
+        ]),
+      ].sort()
+      : undefined;
     const summary: ProjectSummary = {
       directory,
       ...(seeds.length &&
@@ -825,17 +854,11 @@ export class ProjectSummaries {
         ? Math.max(...populations.map((fact) => fact.lastActivity!))
         : null,
       authority,
-      ...(this.#topology.has(directory) ||
-          this.identity.memberships(directory).length
+      taskVersion: this.#scopesTaskVersion(scopes ?? [directory]),
+      ...(scopes
         ? {
           topology: this.#topology.get(directory),
-          scopes: [
-            ...new Set([
-              directory,
-              ...seeds.map((s) => s.directory),
-              ...[...entries.values()].map((e) => e.directory),
-            ]),
-          ].sort(),
+          scopes,
         }
         : {}),
     };
@@ -896,6 +919,9 @@ export class ProjectSummaries {
           : null,
         status: project.state,
         authority: mergeAuthority(coverage.values()),
+        taskVersion: this.#scopesTaskVersion([
+          ...new Set(summaries.flatMap((s) => s.scopes ?? [s.directory])),
+        ]),
       }
       : direct;
     // Inventory topology is retained independently of row materialization.

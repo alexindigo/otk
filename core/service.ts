@@ -454,6 +454,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         policy: clientRequestPolicy(cfg),
         helloms: cfg.connection.helloms,
         attachments: cfg.attachments,
+        hydrationSettings: cfg.hydration,
         requested: options.requested,
         phase: options.phase,
         projectOrder: options.projectOrder,

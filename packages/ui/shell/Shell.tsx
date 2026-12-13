@@ -26,7 +26,11 @@ import {
   Show,
 } from "solid-js";
 import { Portal } from "@solidjs/web";
-import { DEFAULT_PREFS, type Preferences } from "@otk/protocol";
+import {
+  DEFAULT_PREFS,
+  type Preferences,
+  resolveHydrationSettings,
+} from "@otk/protocol";
 import {
   canRenameProject,
   type CollectionState,
@@ -1972,6 +1976,22 @@ export default function Shell(
                             commands.run("prefs.set", { key, value })}
                         />
                       }
+                      hydration={{
+                        value: resolveHydrationSettings(
+                          sidecars.connection(LOCAL_SIDECAR)?.hydrationSettings,
+                          toggles.state.prefs,
+                        ),
+                        onSave: async (next) => {
+                          await commands.run("prefs.set", {
+                            key: "hydrationRecentSessionsPerProject",
+                            value: next.recentSessionsPerProject,
+                          });
+                          await commands.run("prefs.set", {
+                            key: "hydrationTasksPageSize",
+                            value: next.tasksPageSize,
+                          });
+                        },
+                      }}
                       signing={
                         <SigningSettingsPort owner={localSigning} fail={fail} />
                       }
