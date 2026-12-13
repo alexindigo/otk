@@ -20,6 +20,7 @@ export function createSession(
   disclosures?: Parameters<typeof clientSession>[8],
   retireTranscriptScope?: Parameters<typeof clientSession>[9],
   reportOperation?: Parameters<typeof clientSession>[10],
+  localCache?: Parameters<typeof clientSession>[11],
 ): ClientSession {
   const session = clientSession(
     connection,
@@ -33,6 +34,7 @@ export function createSession(
     disclosures,
     retireTranscriptScope,
     reportOperation,
+    localCache,
   );
   if (catalogConnection) {
     createEffect(() => {

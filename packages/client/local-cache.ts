@@ -303,7 +303,9 @@ export class LocalCache {
     return this.#projects.get(directory);
   }
   transcript(sessionID: string): CachedTranscript | undefined {
-    return this.#transcripts.get(sessionID);
+    const hit = this.#transcripts.get(sessionID);
+    if (hit) hit.viewedAt = this.#now();
+    return hit;
   }
   setHistoryPending(pending: boolean): void {
     this.#historyPending = pending;
@@ -436,6 +438,24 @@ export class LocalCache {
       viewedAt: this.#now(),
     };
     this.#transcripts.set(sessionID, entry);
+    if (!this.#historyPending) {
+      const memMeta: TranscriptLruEntry[] = [...this.#transcripts.values()].map(
+        (item) => ({
+          key: item.sessionID,
+          bytes: item.bytes,
+          viewedAt: item.viewedAt,
+        }),
+      );
+      for (
+        const victim of selectTranscriptEvictions(
+          memMeta,
+          this.#maxSessions,
+          this.#maxBytes,
+        )
+      ) {
+        this.#transcripts.delete(victim);
+      }
+    }
     await this.#storage.put(
       "transcripts",
       [this.serverOrigin, this.#principal, sessionID],
@@ -460,6 +480,16 @@ export class LocalCache {
         victim,
       ]);
     }
+  }
+
+  async deleteTranscript(sessionID: string): Promise<void> {
+    this.#transcripts.delete(sessionID);
+    if (!this.#principal || this.#historyPending) return;
+    await this.#storage.del("transcripts", [
+      this.serverOrigin,
+      this.#principal,
+      sessionID,
+    ]);
   }
 
   close(): void {

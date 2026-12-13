@@ -120,7 +120,10 @@ export * from "./send-outcome.ts";
 export { projectGroup } from "./inbox.ts";
 export {
   applyAuthoritativeHeldPreview,
+  type CachedPreviewMergePlan,
   createTranscript,
+  newestCommittedWindow,
+  planCachedPreviewMerge,
   shouldJoinNewestRead,
   type TranscriptOwner,
   type TranscriptState,
