@@ -3002,6 +3002,39 @@ Deno.test("host checks before start, holds retained sessions and detaches", asyn
   assertEquals(calls.at(-1), ["stop", { intent: "detach" }]);
 });
 
+Deno.test("a hosted start cannot replace a live sink or overlap teardown", async function testHostedStartOwnership() {
+  const { harness: { core }, sink, calls } = fixture();
+  const received: string[] = [];
+  const replacement = {
+    ...sink,
+    connection(state: Parameters<HarnessSink["connection"]>[0]) {
+      received.push(state);
+    },
+  };
+  await core.start(sink);
+  try {
+    await assertRejects(
+      () => core.start(replacement),
+      Error,
+      "already started",
+    );
+    const stop = core.stop();
+    assert(core.stop() === stop);
+    await assertRejects(
+      () => core.start(replacement),
+      Error,
+      "already started",
+    );
+    await stop;
+    assertEquals(received, []);
+    await core.start(replacement);
+    assertEquals(received, ["connected"]);
+    assertEquals(calls.filter(([name]) => name === "start").length, 2);
+  } finally {
+    await core.stop();
+  }
+});
+
 Deno.test("retained terminal inventory does not hold the body transcript", async function testRetainedTerminalOnly() {
   const { harness, sink, calls } = fixture();
   await harness.core.start({

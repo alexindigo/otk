@@ -388,6 +388,8 @@ export function hostContractAdapter(
   let sink = options.sink;
   let placed: EnvironmentView | undefined;
   let synchronizing = Promise.resolve();
+  let startRequested = false;
+  let stopping: Promise<void> | undefined;
   let declaration: ReadonlySet<string> | undefined;
   let cached:
     | { key: string; capabilities: Harness["capabilities"] }
@@ -949,15 +951,28 @@ export function hostContractAdapter(
       return runtimeVersion;
     },
     start(target = options.sink) {
+      if (startRequested || stopping) {
+        return Promise.reject(
+          new HarnessError("started", "Harness is already started"),
+        );
+      }
       sink = target;
-      if (target) bindLiveDelivery(publication, target);
+      if (target) {
+        startRequested = true;
+        bindLiveDelivery(publication, target);
+      }
       return placeChanged();
     },
-    async stop() {
+    stop() {
+      if (stopping) return stopping;
       sink = undefined;
       life.abort();
-      await synchronizing;
-      await detach();
+      stopping = synchronizing.then(detach).finally(function releaseStart() {
+        bridge = undefined;
+        stopping = undefined;
+        startRequested = false;
+      });
+      return stopping;
     },
     ...(options.digest?.hydrate && {
       hydrate(ids: readonly string[], signal?: AbortSignal) {
