@@ -427,6 +427,16 @@ export interface InboxModel {
   state: InboxState;
   /** Last accepted task answer for this project in the current connection. */
   projectTasks(directory: string): TaskRecord[] | undefined;
+  /** Seed frame-0 cached sidebar metadata before live WS baseline arrives. */
+  seed?(cached: {
+    projects: readonly ProjectRecord[];
+    summaries?: Record<string, ProjectSummary>;
+    tasks?: readonly TaskRecord[];
+  }): void;
+  /** Clear pre-live cached seed (e.g., on principal switch before live baseline). */
+  clearSeed?(): void;
+  /** Merge background-hydrated project tasks without overwriting fenced live rows. */
+  mergeProjectTasks?(directory: string, tasks: readonly TaskRecord[]): void;
   taskProjection(
     facts: import("@otk/protocol").TaskProjectionReceipt["inbox"],
   ): boolean;
@@ -601,11 +611,48 @@ export function createInbox(
     },
   };
   let generation: string | undefined, revision = -1, epoch = 0, alive = true;
-  let taskRevision = -1;
+  let taskGeneration: string | undefined;
+  let baselineTaskRevision = -1;
+  // Generation-scoped task fence shared by baselines, patches and receipts.
+  const taskEvidence = new Map<
+    string,
+    { revision: number; cut?: number; receipt?: true }
+  >();
   const taskReceipts = new Map<
     string,
     { revision: number; task: TaskRecord }
   >();
+  function resetTaskEvidence(nextGeneration?: string): void {
+    taskGeneration = nextGeneration;
+    baselineTaskRevision = -1;
+    taskEvidence.clear();
+    taskReceipts.clear();
+  }
+  function acceptTaskEvidence(
+    id: string,
+    stamp: number,
+    evidence: { generation: string; cut?: number },
+  ): boolean {
+    if (taskGeneration !== evidence.generation) {
+      resetTaskEvidence(evidence.generation);
+    }
+    const before = taskEvidence.get(id);
+    const floor = evidence.cut === undefined
+      ? Math.max(before?.revision ?? -1, baselineTaskRevision)
+      : (before?.revision ?? -1);
+    if (evidence.cut === undefined ? stamp <= floor : stamp < floor) {
+      return false;
+    }
+    taskEvidence.set(id, {
+      revision: stamp,
+      cut: evidence.cut === undefined
+        ? before?.cut
+        : Math.max(before?.cut ?? -1, evidence.cut),
+      ...(evidence.cut === undefined ? { receipt: true as const } : {}),
+    });
+    if (evidence.cut !== undefined) taskReceipts.delete(id);
+    return true;
+  }
   const entityReceipts = new Map<
     string,
     {
@@ -662,7 +709,35 @@ export function createInbox(
     settlementGeneration = value.generation;
     generation = value.generation;
     revision = value.revision;
-    taskRevision = value.taskRevision ?? -1;
+    if (taskGeneration !== value.generation) {
+      resetTaskEvidence(value.generation);
+    }
+    const baseTaskStamp = value.taskRevision ?? -1;
+    baselineTaskRevision = Math.max(baselineTaskRevision, baseTaskStamp);
+    const taskCut = { generation: value.generation, cut: value.revision };
+    const incomingTasks = new Map(value.inbox.tasks.map((t) => [t.id, t]));
+    const nextTasks: TaskRecord[] = [];
+    for (const task of value.inbox.tasks) {
+      const accepted = acceptTaskEvidence(task.id, baseTaskStamp, taskCut);
+      const protectedReceipt = !accepted
+        ? taskReceipts.get(task.id)
+        : undefined;
+      nextTasks.push(protectedReceipt ? protectedReceipt.task : task);
+    }
+    for (const prev of current.inbox.tasks) {
+      if (incomingTasks.has(prev.id)) continue;
+      if (!acceptTaskEvidence(prev.id, baseTaskStamp, taskCut)) {
+        const protectedReceipt = taskReceipts.get(prev.id);
+        nextTasks.push(protectedReceipt ? protectedReceipt.task : prev);
+      }
+    }
+    for (const [id, receipt] of taskReceipts) {
+      if (receipt.revision <= baseTaskStamp) {
+        taskReceipts.delete(id);
+      } else if (!nextTasks.some((t) => t.id === id)) {
+        nextTasks.push(receipt.task);
+      }
+    }
     baselineEntityVersion = value.entityRevision ?? -1;
     entityVersions.clear();
     summaryRevision = value.summaryRevision ?? 0;
@@ -673,7 +748,7 @@ export function createInbox(
       ], (project) => project.directory),
       tasks: reconcileKeyed(
         current.inbox.tasks,
-        [...value.inbox.tasks],
+        nextTasks,
         (task) => task.id,
       ),
       seen: { ...value.inbox.seen },
@@ -695,10 +770,6 @@ export function createInbox(
     };
     setDiscoveryFailure(next, next.discoveryFailure);
     current.inbox = serializableInbox(next);
-    for (const [id, receipt] of taskReceipts) {
-      if (receipt.revision <= taskRevision) taskReceipts.delete(id);
-      else paintTask(receipt.task);
-    }
     for (const [key, receipt] of entityReceipts) {
       if (receipt.revision <= baselineEntityVersion) entityReceipts.delete(key);
       else {
@@ -928,8 +999,9 @@ export function createInbox(
       }
       for (const task of facts.tasks) {
         if (
-          facts.revision <= taskRevision ||
-          facts.revision <= (taskReceipts.get(task.id)?.revision ?? -1)
+          !acceptTaskEvidence(task.id, facts.revision, {
+            generation: facts.generation,
+          })
         ) continue;
         if (!paintTask(task)) continue;
         taskReceipts.set(task.id, { revision: facts.revision, task });
@@ -954,6 +1026,98 @@ export function createInbox(
     projectTasks(directory) {
       void clock.state.revision;
       return projectTasks.get(directory);
+    },
+    seed(cached) {
+      if (current.ready || generation !== undefined) return;
+      current.inbox = serializableInbox({
+        ...current.inbox,
+        projects: reconcileKeyed(
+          current.inbox.projects,
+          [...cached.projects],
+          (project) => project.directory,
+        ),
+        ...(cached.summaries
+          ? {
+            summaries: inboxRecords(current.inbox.summaries, cached.summaries),
+          }
+          : {}),
+        ...(cached.tasks
+          ? {
+            tasks: reconcileKeyed(
+              current.inbox.tasks,
+              [...cached.tasks],
+              (task) => task.id,
+            ),
+          }
+          : {}),
+      });
+      resolveTasks();
+      advance();
+      publish({
+        baseline: false,
+        projects: cached.projects.map((p) => p.directory),
+        sessions: [],
+        tasks: !!cached.tasks?.length,
+        discovery: false,
+      });
+    },
+    clearSeed() {
+      if (current.ready || generation !== undefined) return;
+      current.inbox = serializableInbox({
+        projects: [],
+        tasks: [],
+        seen: {},
+        finishes: {},
+        pathTemplates: [],
+      });
+      invalidateProjectTasks();
+      advance();
+    },
+    mergeProjectTasks(directory, tasks) {
+      const incoming = new Map(tasks.map((task) => [task.id, task]));
+      const summaries = current.inbox.summaries ?? {};
+      const leaf = projectDirectory(directory, summaries);
+      const next: TaskRecord[] = [];
+      for (const existing of current.inbox.tasks) {
+        const sameProject = projectDirectory(existing.directory, summaries) ===
+          leaf;
+        if (!sameProject) {
+          next.push(existing);
+          continue;
+        }
+        const replacement = incoming.get(existing.id);
+        const fenced = taskEvidence.has(existing.id);
+        if (fenced) {
+          next.push(existing);
+          incoming.delete(existing.id);
+        } else if (replacement) {
+          next.push(replacement);
+          incoming.delete(existing.id);
+        }
+      }
+      for (const task of incoming.values()) {
+        if (!taskEvidence.has(task.id)) next.push(task);
+      }
+      next.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+      const reconciled = reconcileKeyed(
+        current.inbox.tasks,
+        next,
+        (task) => task.id,
+      );
+      if (equalRecordContent(current.inbox.tasks, reconciled)) return;
+      current.inbox = serializableInbox({
+        ...current.inbox,
+        tasks: reconciled,
+      });
+      resolveTasks();
+      advance();
+      publish({
+        baseline: false,
+        projects: [directory],
+        sessions: [],
+        tasks: true,
+        discovery: false,
+      });
     },
     invalidateProjectTasks,
     stop() {
@@ -1029,8 +1193,7 @@ export function createInbox(
         recoveryController = undefined;
         generation = undefined;
         revision = -1;
-        taskRevision = -1;
-        taskReceipts.clear();
+        resetTaskEvidence();
         entityReceipts.clear();
         entityVersions.clear();
         baselineEntityVersion = -1;
@@ -1168,11 +1331,12 @@ export function createInbox(
           }
           if (op.op === "task.upsert" || op.op === "task.remove") {
             const id = op.op === "task.upsert" ? op.task.id : op.id;
-            const stamp = frame.taskRevision ?? -1;
-            const receipt = taskReceipts.get(id);
-            if (receipt && receipt.revision > stamp) continue;
-            taskReceipts.delete(id);
-            taskRevision = Math.max(taskRevision, stamp);
+            if (
+              !acceptTaskEvidence(id, frame.taskRevision ?? -1, {
+                generation: frame.generation,
+                cut: frame.revision,
+              })
+            ) continue;
           }
           if (apply(current.inbox, op)) content.push(op);
         }
