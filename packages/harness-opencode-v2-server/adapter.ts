@@ -29,7 +29,6 @@ import {
   type DigestPolicy,
   type DigestPort,
   HarnessError,
-  imageReads,
   type ProviderReadPort,
   SessionErrors,
 } from "@otk/harness";
@@ -84,6 +83,8 @@ import { sessionCreation } from "./session-create.ts";
 import { contractActions } from "./contract-actions.ts";
 import { contractReads } from "./contract-reads.ts";
 import { hydratedFacts, sessionFactsSource } from "./hydrated-facts.ts";
+import { Messages } from "./messages.ts";
+import { apiImageAttachment } from "./task-images.ts";
 
 export interface OpencodeV2ServerConfig {
   serviceFile: string;
@@ -474,7 +475,27 @@ export class OpencodeV2ServerAdapter implements Adapter {
     this.providers.observe(() =>
       config.report.status({ changed: ["providers"] })
     );
-    const images = digest && imageReads(digest);
+    const stream = this.stream;
+    const images: Parameters<typeof contractReads>[3] = digest && {
+      list(input, signal) {
+        return digest.read("images.list", input, {
+          owner: crypto.randomUUID(),
+          priority: "user",
+          signal,
+        });
+      },
+      async attachment(input, signal) {
+        const client = stream.readClient;
+        const [item] = await apiImageAttachment(
+          new Messages(() => client),
+          client.service.version,
+          input,
+          config.attachments?.maxbytes ?? input.maxBytes,
+          signal,
+        );
+        return item?.part ?? null;
+      },
+    };
     const projectEdit = projectEditor(
       () => this.stream.client,
       (project) => {

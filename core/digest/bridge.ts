@@ -25,6 +25,8 @@ import { joinReaderWorker } from "./reader-join.ts";
 import { prepareReaderSetup } from "./reader-setup.ts";
 import type {
   BackgroundIndexCapability,
+  ImagesAttachmentInput,
+  ImagesAttachmentResult,
   ReaderReadInput,
   SessionID,
   SessionIdentitiesInput,
@@ -804,9 +806,30 @@ export class DigestBridge implements DigestPort {
     signal: AbortSignal,
   ): Promise<ReaderReadResult> {
     if (
-      !this.options.managedReader || member !== "sessions.identities" ||
+      !this.options.managedReader ||
+      (member !== "sessions.identities" && member !== "images.attachment") ||
       !this.options.background?.reads?.includes(member)
     ) return { served: false };
+
+    if (member === "images.attachment") {
+      const { id, ref, maxBytes } = input as ImagesAttachmentInput;
+      const [item] = await this.read(member, {
+        sessionID: id,
+        messageID: ref.message,
+        partID: ref.part,
+        maxBytes,
+      }, {
+        owner: `image:${crypto.randomUUID()}`,
+        priority: "user",
+        signal,
+      });
+      if (!item) return { served: true, value: {} };
+      const { name, mime, dataBase64 } = item.part;
+      const value: ImagesAttachmentResult = {
+        attachment: { name, mime, dataBase64 },
+      };
+      return { served: true, value };
+    }
 
     const { ids } = input as SessionIdentitiesInput;
     const rows = await this.read("identity.batch", { ids: [...ids] }, {
