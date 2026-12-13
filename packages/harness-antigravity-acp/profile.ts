@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Call, CheckInput, CheckResult } from "@otk/contract";
 
-// Keep the same custody and environment as the standalone sign-in helper in
-// packages/harness/external-tool-commands.ts:14-23,46-68 until it moves here.
 const program = `
-import os, pathlib, shutil, sys
+import json, os, pathlib, shutil, stat, subprocess, sys, tempfile
+
+# Older agy versions ignore GEMINI_HOME and use $HOME/.gemini.
+CREDENTIAL = pathlib.PurePath('.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+PROFILE_HOME = 'profile'
 
 def owned_directory(parent, name, create=False):
     if create:
@@ -17,30 +19,82 @@ def owned_directory(parent, name, create=False):
         raise PermissionError('unowned directory')
     return fd
 
-def environment(home, profile):
+def copy_credential(root, relative_path, destination):
+    opened = []
+    try:
+        for name in relative_path.parts[:-1]:
+            root = owned_directory(root, name)
+            opened.append(root)
+        fd = os.open(relative_path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+        with os.fdopen(fd, 'rb') as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise PermissionError('unowned credential')
+            data = source.read(65537)
+            if len(data) > 65536: raise ValueError('oversized credential')
+            destination.parent.mkdir(parents=True, mode=0o700)
+            dst = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+            with os.fdopen(dst, 'wb') as copy: copy.write(data)
+    except FileNotFoundError:
+        pass
+    finally:
+        for fd in reversed(opened): os.close(fd)
+
+def environment(home, state):
     return {
-        'PATH': os.environ['PATH'], 'HOME': str(home), 'GEMINI_HOME': str(profile),
+        'PATH': os.environ['PATH'], 'HOME': str(home), 'GEMINI_HOME': str(home / CREDENTIAL.parts[0]),
         'AGY_ACP_FORCE_FILE_STORAGE': '1', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE': 'true',
         'AGY_CLI_DISABLE_AUTO_UPDATE': 'true', 'LANG': 'C.UTF-8',
         'TERM': os.environ.get('TERM', 'dumb'),
-        **{'XDG_' + kind: str(profile / name) for kind, name in (
+        **{'XDG_' + kind: str(state / name) for kind, name in (
             ('CONFIG_HOME', 'config'), ('DATA_HOME', 'data'), ('CACHE_HOME', 'cache'),
             ('STATE_HOME', 'state'), ('RUNTIME_DIR', 'runtime'))},
     }
 
+def launch(executable, action, root, private_home):
+    profile = owned_directory(root, private_home.name, create=True)
+    try:
+        os.close(owned_directory(profile, CREDENTIAL.parts[0], create=True))
+    finally:
+        os.close(profile)
+    args = [executable, 'acp']
+    if action == 'login': args.append('--login')
+    os.execve(executable, args, environment(private_home, private_home))
+
+def probe(executable, root, fd, relative_path):
+    with tempfile.TemporaryDirectory(prefix='probe-', dir=root) as scratch:
+        home = pathlib.Path(scratch)
+        copy_credential(fd, relative_path, home / CREDENTIAL)
+        env = dict(environment(home, home / CREDENTIAL.parts[0]), TMPDIR=scratch)
+        output = subprocess.run([executable, 'usage', '--json'], env=env, cwd=scratch,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=3.5)
+        negative = b'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.'
+        if output.returncode == 1 and not output.stdout and output.stderr.strip() == negative:
+            return 'signed-out'
+        if output.returncode == 0:
+            value = json.loads(output.stdout)
+            if value.get('status') == 'SUCCESS' and value.get('command', {}).get('name') == 'usage' and isinstance(value['command'].get('data', {}).get('groups'), list):
+                return 'signed-in'
+        return 'unavailable'
+
 def main():
     os.umask(0o077)
-    if sys.argv[1] != 'acp': return 1
+    action = sys.argv[1]
     home = pathlib.Path(sys.argv[2])
     root = home / '.otk-antigravity'
+    private_home = root / PROFILE_HOME
     executable = shutil.which('agy')
     if not executable: return 127
     parent = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fd = owned_directory(parent, root.name, create=True)
         try:
-            os.close(owned_directory(fd, 'profile', create=True))
-            os.execve(executable, [executable, 'acp'], environment(home, root / 'profile'))
+            if action in ('acp', 'login'):
+                launch(executable, action, fd, private_home)
+            elif action == 'probe':
+                print(probe(executable, root, fd, pathlib.PurePath(PROFILE_HOME) / CREDENTIAL))
+                return 0
+            return 1
         finally:
             os.close(fd)
     finally:
@@ -50,8 +104,15 @@ try: sys.exit(main())
 except Exception: sys.exit(1)
 `;
 
+export function agyArgv(
+  action: "probe" | "login" | "acp",
+  home: string,
+): readonly [string, ...string[]] {
+  return ["python3", "-c", program, action, home];
+}
+
 export function acpArgv(home: string): readonly [string, ...string[]] {
-  return ["python3", "-c", program, "acp", home];
+  return agyArgv("acp", home);
 }
 
 export async function checkDependencies(

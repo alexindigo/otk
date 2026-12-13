@@ -26,10 +26,21 @@ Deno.test("external tool status rejects ambiguous or failed results", () => {
 
 Deno.test("external registrations choose their own commands and home", async () => {
   const probes: string[][] = [];
-  const tools = externalToolCommands("/isolated", "container", (argv) => {
-    probes.push([...argv]);
-    return Promise.resolve({ code: 127, stdout: "", stderr: "" });
-  }, (argv) => ({ argv, cwd: "/isolated" }));
+  const tools = externalToolCommands(
+    "/isolated",
+    "container",
+    (argv) => {
+      probes.push([...argv]);
+      return Promise.resolve({ code: 127, stdout: "", stderr: "" });
+    },
+    (argv) => ({ argv, cwd: "/isolated" }),
+    function credentialCommand(
+      action,
+      home,
+    ) {
+      return ["fixture", action, home];
+    },
+  );
   await Promise.all(
     tools.map((tool) => tool.probe(new AbortController().signal)),
   );
