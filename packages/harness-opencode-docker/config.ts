@@ -12,7 +12,7 @@ import { type ContainerPathField, containerPathFields } from "@otk/protocol";
 import { type GitConfig, mergeGitConfig } from "./git-config.ts";
 import { applyPathOverrides, type PathOverride } from "./path-overrides.ts";
 import { type PodmanRunner, runPodman } from "./podman.ts";
-import { writePrivate } from "./registration.ts";
+import { removeFile, writePrivate } from "./registration.ts";
 import {
   type ContainerTemplate,
   type LoadedContainerTemplate,
@@ -45,6 +45,8 @@ export interface DockerProfile {
 }
 
 const profileKey = /^p-[a-f0-9]{20}$/;
+const profileFile = "profile.json";
+const stagedProfileFile = "profile.pending.json";
 const shortID = () => crypto.getRandomValues(new Uint8Array(10)).toHex();
 const installation = (statePath: string) =>
   createHash("sha256").update(resolve(statePath)).digest("hex");
@@ -92,9 +94,8 @@ function profileRecord(owner: ProfileOwner, generation: number): {
   return { owner: { kind: owner.kind, id: owner.id }, generation };
 }
 
-/** Reserve a new data directory atomically. Choosing the current profile for
- * an owner is placement policy, not part of materializing a private profile. */
-export async function createDockerProfile(
+/** Standalone constructor for callers with no execution-path handover. */
+export function createDockerProfile(
   template: ContainerTemplate,
   owner: ProfileOwner,
   generation: number,
@@ -102,6 +103,71 @@ export async function createDockerProfile(
   env: DockerEnvironment,
   runner: PodmanRunner = runPodman,
   nextID: () => string = shortID,
+): Promise<DockerProfile> {
+  return writeDockerProfile(
+    template,
+    owner,
+    generation,
+    statePath,
+    env,
+    profileFile,
+    runner,
+    nextID,
+  );
+}
+
+/** The launch path stages a private record before handing over scope defaults.
+ * Only the committed handover can publish it to normal discovery. */
+export async function createMaterializedDockerProfile(
+  template: ContainerTemplate,
+  owner: ProfileOwner,
+  generation: number,
+  statePath: string,
+  env: DockerEnvironment,
+  options: {
+    signal: AbortSignal;
+    materialize(instance: string): void | Promise<void>;
+    runner?: PodmanRunner;
+    nextID?: () => string;
+  },
+): Promise<DockerProfile> {
+  const { signal, materialize, runner = runPodman, nextID = shortID } = options;
+  signal.throwIfAborted();
+  const profile = await writeDockerProfile(
+    template,
+    owner,
+    generation,
+    statePath,
+    env,
+    stagedProfileFile,
+    runner,
+    nextID,
+  );
+  signal.throwIfAborted();
+  await materialize(profile.key);
+  signal.throwIfAborted();
+  await finalizeDockerProfile(profile);
+  return profile;
+}
+
+async function finalizeDockerProfile(profile: DockerProfile): Promise<void> {
+  const control = join(profile.dataDir, "otk");
+  const staged = join(control, stagedProfileFile);
+  // Publish atomically without replacing an existing finalized manifest.
+  await Deno.link(staged, join(control, profileFile));
+  await removeFile(staged);
+}
+
+/** Reserve the data directory atomically; placement policy stays with OTK. */
+async function writeDockerProfile(
+  template: ContainerTemplate,
+  owner: ProfileOwner,
+  generation: number,
+  statePath: string,
+  env: DockerEnvironment,
+  filename: typeof profileFile | typeof stagedProfileFile,
+  runner: PodmanRunner,
+  nextID: () => string,
 ): Promise<DockerProfile> {
   const record = profileRecord(owner, generation);
   const home = absolute("HOME", env.HOME ?? "");
@@ -137,7 +203,7 @@ export async function createDockerProfile(
     const control = join(dataDir, "otk");
     await Deno.mkdir(control, { mode: 0o700 });
     await writePrivate(
-      join(control, "profile.json"),
+      join(control, filename),
       JSON.stringify({
         schema: 1,
         key,
@@ -156,34 +222,10 @@ export async function loadDockerProfile(
   env: DockerEnvironment,
 ): Promise<DockerProfile> {
   if (!profileKey.test(key)) throw new Error("Invalid container profile key");
-  const { data: dataDir } = dockerLocations(key, env);
-  const control = join(dataDir, "otk");
-  const file = join(control, "profile.json");
   try {
-    if (
-      !(await Deno.lstat(dataDir)).isDirectory ||
-      !(await Deno.lstat(control)).isDirectory
-    ) {
-      throw new Error();
-    }
-    const stat = await Deno.lstat(file);
-    if (!stat.isFile || (stat.mode! & 0o077) !== 0) throw new Error();
-    const saved = JSON.parse(await Deno.readTextFile(file));
-    const install = installation(statePath);
-    if (saved.schema !== 1 || saved.key !== key || saved.install !== install) {
-      throw new Error();
-    }
-    return {
-      key,
-      ...profileRecord(saved.owner, saved.generation),
-      install,
-      dataDir,
-      templateSnapshot: validateContainerTemplate(
-        saved.templateSnapshot,
-        saved.templateSnapshot.name,
-        true,
-      ),
-    };
+    const profile = await readDockerProfile(key, statePath, env, profileFile);
+    if (!profile || profile === "foreign") throw new Error();
+    return profile;
   } catch {
     throw new Error(
       "Cannot verify the private container profile for this installation",
@@ -191,24 +233,86 @@ export async function loadDockerProfile(
   }
 }
 
+/** Distinguish absent from foreign: an existing final record takes precedence. */
+async function readDockerProfile(
+  key: string,
+  statePath: string,
+  env: DockerEnvironment,
+  filename: typeof profileFile | typeof stagedProfileFile,
+): Promise<DockerProfile | "foreign" | undefined> {
+  const { data: dataDir } = dockerLocations(key, env);
+  const control = join(dataDir, "otk");
+  const file = join(control, filename);
+  let stat;
+  try {
+    stat = await Deno.lstat(file);
+  } catch (cause) {
+    if (cause instanceof Deno.errors.NotFound) return;
+    throw cause;
+  }
+  if (
+    !stat.isFile || (stat.mode! & 0o077) !== 0 ||
+    !(await Deno.lstat(dataDir)).isDirectory ||
+    !(await Deno.lstat(control)).isDirectory
+  ) {
+    throw new Error(
+      "Cannot verify the private container profile for this installation",
+    );
+  }
+  const saved = JSON.parse(await Deno.readTextFile(file));
+  const install = installation(statePath);
+  if (saved.install !== install) return "foreign";
+  if (saved.schema !== 1 || saved.key !== key) {
+    throw new Error(
+      "Cannot verify the private container profile for this installation",
+    );
+  }
+  return {
+    key,
+    ...profileRecord(saved.owner, saved.generation),
+    install,
+    dataDir,
+    templateSnapshot: validateContainerTemplate(
+      saved.templateSnapshot,
+      saved.templateSnapshot.name,
+      true,
+    ),
+  };
+}
+
 /** Only this installation's private records can contribute runtime descriptors. */
 export async function recordedDockerProfiles(
   statePath: string,
   env: DockerEnvironment,
   invalid: (key: string, cause: unknown) => void,
+  materialized?: (
+    instances: readonly string[],
+  ) => ReadonlySet<string> | Promise<ReadonlySet<string>>,
 ): Promise<DockerProfile[]> {
   const root = dirname(dockerLocations("other", env).data);
   const profiles: DockerProfile[] = [];
+  const staged: DockerProfile[] = [];
   try {
     for await (const entry of Deno.readDir(root)) {
       if (!entry.isDirectory || !profileKey.test(entry.name)) continue;
-      const file = join(root, entry.name, "otk/profile.json");
       try {
-        // Ignore directories recorded by a different installation. The strict
-        // loader still verifies the record before it is consumed.
-        const peek = JSON.parse(await Deno.readTextFile(file));
-        if (peek.install !== installation(statePath)) continue;
-        profiles.push(await loadDockerProfile(entry.name, statePath, env));
+        const profile = await readDockerProfile(
+          entry.name,
+          statePath,
+          env,
+          profileFile,
+        );
+        if (profile === "foreign") continue;
+        if (profile) profiles.push(profile);
+        else if (materialized) {
+          const pending = await readDockerProfile(
+            entry.name,
+            statePath,
+            env,
+            stagedProfileFile,
+          );
+          if (pending && pending !== "foreign") staged.push(pending);
+        }
       } catch (error) {
         invalid(entry.name, error);
       }
@@ -216,7 +320,37 @@ export async function recordedDockerProfiles(
   } catch (error) {
     if (!(error instanceof Deno.errors.NotFound)) throw error;
   }
+  if (materialized && staged.length) {
+    await recoverDockerProfiles(staged, materialized, profiles, invalid);
+  }
   return profiles;
+}
+
+async function recoverDockerProfiles(
+  staged: readonly DockerProfile[],
+  materialized: (
+    instances: readonly string[],
+  ) => ReadonlySet<string> | Promise<ReadonlySet<string>>,
+  profiles: DockerProfile[],
+  invalid: (key: string, cause: unknown) => void,
+): Promise<void> {
+  let committed: ReadonlySet<string>;
+  try {
+    committed = await materialized(staged.map(({ key }) => key));
+  } catch (cause) {
+    // A failed startup proof must not hide independently finalized profiles.
+    invalid("profile-paths", cause);
+    return;
+  }
+  for (const profile of staged) {
+    if (!committed.has(profile.key)) continue;
+    try {
+      await finalizeDockerProfile(profile);
+      profiles.push(profile);
+    } catch (cause) {
+      invalid(profile.key, cause);
+    }
+  }
 }
 
 export function dockerConfigForProfile(

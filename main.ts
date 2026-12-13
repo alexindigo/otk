@@ -8,7 +8,11 @@ import {
   isCancellation,
   type ServiceConfig,
 } from "./core/mod.ts";
-import { readProgramContainer, startApplication } from "./application.ts";
+import {
+  readProgramContainer,
+  readStartupPathMaterializations,
+  startApplication,
+} from "./application.ts";
 import {
   OpencodeV1Adapter,
   opencodeV1ReadCodecs,
@@ -33,7 +37,7 @@ import {
   containerPathKey,
   containerTemplatePaths,
   createDockerHarness,
-  createDockerProfile,
+  createMaterializedDockerProfile,
   dockerConfigForProfile,
   type DockerProfile,
   editPathOverrides,
@@ -300,12 +304,13 @@ export async function start(
       templates.map(programTemplate),
       undefined,
       async ({ scope, template }, generation, signal, paths) => {
+        if (!paths) throw new Error("Container path storage is not ready");
         const choice = findTemplate(template);
         let recipe = choice.template;
         try {
           const candidate = applyPathOverrides(
             recipe,
-            paths?.overrides ?? [],
+            paths.overrides,
             normalizePath,
           );
           await validateContainerPaths(
@@ -319,15 +324,15 @@ export async function start(
           // disappeared or the new template conflicts. Explicit Start reports
           // the current validation error before launch or Podman mutation.
         }
-        const profile = await createDockerProfile(
+        const profile = await createMaterializedDockerProfile(
           recipe,
           scope,
           generation,
           cfg.state.path,
           env,
+          { signal, materialize: paths.materialize },
         );
         signal.throwIfAborted();
-        paths?.materialize(profile.key);
         return bindProfile(profile);
       },
       diagnostic,
@@ -471,6 +476,7 @@ export async function start(
     cfg.state.path,
     env,
     invalid,
+    (keys) => readStartupPathMaterializations(cfg, keys),
   ).catch((error) => {
     invalid("profiles", error);
     return [];

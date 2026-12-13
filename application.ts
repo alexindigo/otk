@@ -117,6 +117,25 @@ export function readProgramContainer(cfg: ServiceConfig, program: string) {
   }
 }
 
+/** Read committed container path materialization witnesses before serving opens storage. */
+export function readStartupPathMaterializations(
+  cfg: ServiceConfig,
+  instances: readonly string[],
+): ReadonlySet<string> {
+  const store = new OtkDb(cfg.state.path, applicationMigrations, {
+    ...cfg.storage,
+    backgroundCheckpoint: false,
+  });
+  try {
+    const paths = new ProgramStore(store).paths;
+    return new Set(
+      instances.filter((instance) => paths.isMaterialized(instance)),
+    );
+  } finally {
+    store.close();
+  }
+}
+
 /** Shipped application features, independent of the selected native backend. */
 export async function startApplication(
   cfg: ServiceConfig,

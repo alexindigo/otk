@@ -92,7 +92,14 @@ export class ContainerPathsStore {
     }, tx);
   }
 
-  /** Defaults are consumed only when a new instance takes ownership. */
+  isMaterialized(instance: string): boolean {
+    return this.db.connection.prepare(
+      "SELECT 1 FROM container_path_materializations WHERE instance=?",
+    ).get(key(instance)) !== undefined;
+  }
+
+  /** Defaults are consumed only when a new instance takes ownership. Even an
+   * empty handover needs proof for recovery of its staged profile manifest. */
   materialize(
     scope: Scope,
     instance: string,
@@ -102,6 +109,9 @@ export class ContainerPathsStore {
     this.db.write((write) => {
       this.replace({ instance }, values, write);
       this.replace({ scope }, [], write);
+      this.db.connection.prepare(
+        "INSERT INTO container_path_materializations (instance) VALUES (?) ON CONFLICT(instance) DO NOTHING",
+      ).run(key(instance));
     }, tx);
   }
 }
