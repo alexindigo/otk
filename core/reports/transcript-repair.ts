@@ -11,6 +11,8 @@ type Repair = RepairKey & {
   keyedParts?: true;
   terminal?: true;
   deferred?: true;
+  awaitingEvidence?: true;
+  checkpoint?: string;
   controller?: AbortController;
 };
 
@@ -22,7 +24,7 @@ export interface TranscriptRepairOptions {
     key: RepairKey,
     fact: MessageFact,
     parts?: ReadonlySet<string>,
-  ): boolean;
+  ): boolean | "pending";
   publish(
     key: RepairKey,
     partID: string,
@@ -122,6 +124,7 @@ export class TranscriptRepair {
       ...work,
       terminal: true,
       generation: ++this.#serial,
+      awaitingEvidence: undefined,
       controller: undefined,
     };
     this.#work.set(key, next);
@@ -129,13 +132,31 @@ export class TranscriptRepair {
     this.#admit();
   }
 
+  /** A distinct live checkpoint may retry a failed read but never supplies deltas. */
+  checkpoint(session: SessionID, fact: MessageFact): void {
+    const work = this.#work.get(this.#key({ session, messageID: fact.id }));
+    if (!work) return;
+    const { parts: _parts, ...header } = fact;
+    const checkpoint = fact.revision ?? JSON.stringify(header);
+    if (work.checkpoint === checkpoint) return;
+    work.checkpoint = checkpoint;
+    if (work.state !== "unavailable" || !this.options.wanted(session)) return;
+    this.#retry(work);
+    this.#admit();
+  }
+
+  #retry(work: Repair): void {
+    work.generation = ++this.#serial;
+    work.awaitingEvidence = undefined;
+    this.#state(work, "recovering");
+  }
+
   retry(session: SessionID): void {
     if (!this.options.wanted(session)) return;
     if (this.#overflow.delete(session)) this.options.reconcile(session);
     for (const work of this.#work.values()) {
       if (work.session !== session || work.state !== "unavailable") continue;
-      work.generation = ++this.#serial;
-      this.#state(work, "recovering");
+      this.#retry(work);
     }
     this.#admit();
   }
@@ -183,7 +204,8 @@ export class TranscriptRepair {
     for (const [key, work] of this.#work) {
       if (this.#running.size >= this.options.policy.recoveryconcurrency) break;
       if (
-        work.deferred || work.state !== "recovering" || this.#running.has(key)
+        work.deferred || work.awaitingEvidence || work.state !== "recovering" ||
+        this.#running.has(key)
       ) continue;
       work.controller = new AbortController();
       const task = this.#read(key, work, work.controller.signal).finally(
@@ -200,12 +222,14 @@ export class TranscriptRepair {
     try {
       const fact = await this.options.read(work, signal);
       if (signal.aborted || this.#work.get(key) !== work) return;
-      if (
-        fact?.id === work.messageID &&
-        this.options.apply(work, fact, work.keyedParts ? work.parts : undefined)
-      ) {
-        this.#state(work, "ready");
-      } else this.#state(work, "unavailable");
+      const acquired = fact?.id === work.messageID &&
+        this.options.apply(
+          work,
+          fact,
+          work.keyedParts ? work.parts : undefined,
+        );
+      if (acquired === "pending") work.awaitingEvidence = true;
+      else this.#state(work, acquired ? "ready" : "unavailable");
     } catch (error) {
       if (signal.aborted || this.#work.get(key) !== work) return;
       this.#state(work, "unavailable");

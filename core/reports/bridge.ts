@@ -1696,13 +1696,26 @@ export function createReportBridge(
     session: SessionID,
     fact: MessageFact,
     parts?: ReadonlySet<string>,
-  ): boolean {
+  ): boolean | "pending" {
     const view = transcripts.get(session);
     if (
       !view || (!parts && suspended.has(session)) || deleted.has(session) ||
       !publication.subscribed(session)
     ) return false;
     if (!publishMessage(session, fact, view, true, parts)) return false;
+    if (
+      parts && fact.role === "assistant" && !fact.terminal &&
+      fact.time.completed === undefined
+    ) {
+      const covered = new Set(fact.parts.map(function identity(part) {
+        return part.id;
+      }));
+      if (
+        [...parts].some(function missing(id) {
+          return !covered.has(id);
+        })
+      ) return "pending";
+    }
     view.invalid = false;
     return true;
   }
@@ -1868,9 +1881,12 @@ export function createReportBridge(
         if (terminal && !fact.parts.length) {
           repair?.terminal(input.session, fact.id);
         } else if (terminal) repair?.supersede(input.session, fact.id);
-        else {for (const part of fact.parts) {
+        else {
+          for (const part of fact.parts) {
             repair?.supersede(input.session, fact.id, part.id);
-          }}
+          }
+          repair?.checkpoint(input.session, fact);
+        }
       }
     }
     for (const { message, part } of input.upsert?.parts ?? []) {

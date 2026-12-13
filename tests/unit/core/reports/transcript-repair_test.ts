@@ -3,6 +3,115 @@ import { assertEquals } from "@std/assert";
 import type { MessageFact, SessionID } from "@otk/contract";
 import { TranscriptRepair } from "../../../../core/reports/transcript-repair.ts";
 
+function checkpointFixture() {
+  const session = "viewer" as SessionID;
+  const fact: MessageFact = {
+    id: "reply",
+    role: "assistant",
+    time: { created: 1 },
+    parts: [],
+  };
+  const reads: PromiseWithResolvers<MessageFact | undefined>[] = [];
+  const states: string[] = [],
+    acquired: MessageFact[] = [],
+    errors: unknown[] = [];
+  const repair = new TranscriptRepair({
+    policy: { recoveryconcurrency: 1, recoverypending: 8 },
+    wanted() {
+      return true;
+    },
+    read() {
+      const result = Promise.withResolvers<MessageFact | undefined>();
+      reads.push(result);
+      return result.promise;
+    },
+    apply(_key, value) {
+      acquired.push(value);
+      return value.terminal ? true : "pending";
+    },
+    publish(_key, part, _generation, state) {
+      states.push(`${part}:${state}`);
+    },
+    reconcile() {},
+    failed(_session, error) {
+      errors.push(error);
+    },
+  });
+  function gap() {
+    repair.requestReported(session, fact.id, "p");
+  }
+  async function stop() {
+    const stopped = repair.stop();
+    for (const read of reads) read.resolve(undefined);
+    await stopped;
+  }
+  return { session, fact, reads, states, acquired, errors, repair, gap, stop };
+}
+
+Deno.test("an incomplete point keeps one recovering identity until terminal evidence", async function testMissingSeed() {
+  const f = checkpointFixture();
+  try {
+    f.gap();
+    await Promise.resolve();
+    for (let i = 0; i < 1000; i++) f.gap();
+    assertEquals(f.reads.length, 1);
+    f.reads[0].resolve(f.fact);
+    await f.reads[0].promise;
+    for (let i = 0; i < 1000; i++) f.gap();
+    await Promise.resolve();
+    assertEquals(f.reads.length, 1);
+    assertEquals(f.acquired, [f.fact]);
+    assertEquals(f.states, ["p:recovering"]);
+    assertEquals(f.repair.snapshot(f.session), [{
+      messageID: f.fact.id,
+      partID: "p",
+      generation: 1,
+      state: "recovering",
+    }]);
+    f.repair.terminal(f.session, f.fact.id);
+    assertEquals(f.reads.length, 2);
+    const terminal = { ...f.fact, terminal: true };
+    f.reads[1].resolve(terminal);
+    await f.reads[1].promise;
+    assertEquals(f.acquired, [f.fact, terminal]);
+    assertEquals(f.repair.snapshot(f.session), []);
+    assertEquals(f.states.at(-1), "p:ready");
+    f.gap();
+    await Promise.resolve();
+    assertEquals(f.reads.length, 2);
+  } finally {
+    await f.stop();
+  }
+});
+
+Deno.test("failed repair retries only on demand or a distinct live checkpoint", async function testFailedCheckpoint() {
+  const f = checkpointFixture();
+  try {
+    f.gap();
+    await Promise.resolve();
+    const stale = { ...f.fact, revision: "header-1" };
+    f.repair.checkpoint(f.session, stale);
+    const error = new Error("offline");
+    f.reads[0].reject(error);
+    await f.reads[0].promise.catch(function expected() {});
+    for (let i = 0; i < 1000; i++) f.gap();
+    f.repair.checkpoint(f.session, stale);
+    assertEquals(f.reads.length, 1);
+    assertEquals(f.states.at(-1), "p:unavailable");
+    f.repair.retry(f.session);
+    assertEquals(f.reads.length, 2);
+    f.reads[1].reject(error);
+    await f.reads[1].promise.catch(function expected() {});
+    const fresh = { ...f.fact, revision: "header-2" };
+    f.repair.checkpoint(f.session, fresh);
+    f.repair.checkpoint(f.session, fresh);
+    assertEquals(f.reads.length, 3);
+    assertEquals(f.errors, [error, error]);
+  } finally {
+    await f.stop();
+  }
+});
+
 Deno.test("terminal repair joins the cancelled same-key read while other keys can proceed", async function testTerminalJoin() {
   const session = "test-session" as SessionID;
   const stored = Promise.withResolvers<MessageFact | undefined>();

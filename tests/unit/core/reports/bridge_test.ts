@@ -681,6 +681,50 @@ Deno.test("a live part supersedes a reported gap before its point read starts", 
   }
 });
 
+Deno.test("a keyed point without the reported part does not certify that repair", async function testIncompleteReportedPoint() {
+  const result = Promise.withResolvers<MessageFact>();
+  const { bridge, publication, ops, stream } = liveFixture(function read() {
+    return result.promise;
+  });
+  const scope = { session, stream };
+  const key = { message: "reply", part: "missing" };
+  const point: MessageFact = {
+    id: key.message,
+    role: "assistant",
+    time: { created: 1 },
+    parts: [{ kind: "text", id: "other", text: "Known line\n" }],
+  };
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({ ...scope, snapshot: { messages: [] } });
+    bridge.transcript({ ...scope, repair: [key] });
+    await Promise.resolve();
+    const cut = ops.length;
+    result.resolve(point);
+    await result.promise;
+    assertEquals(bridge.recovery(session), [{
+      messageID: key.message,
+      partID: key.part,
+      generation: 1,
+      state: "recovering",
+    }]);
+    assertEquals(
+      ops.slice(cut).map(function operation(op) {
+        return op.op;
+      }),
+      ["message.upsert"],
+    );
+    assertEquals(
+      publication.source("other", session, key.message),
+      "Known line\n",
+    );
+  } finally {
+    result.resolve(point);
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
 Deno.test("keyed repair leaves live buffers intact for duplicate and stale bodies", async function testRepairAdmission() {
   const key = { message: "reply", part: "text" };
   const prefix: MessageFact = {
