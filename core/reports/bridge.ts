@@ -397,6 +397,17 @@ export class SeedCut {
   }
 }
 
+/** A full fact reported while its text streams refreshes the buffered
+ * identity (such as a reasoning `time.end`); the streamed text stays. */
+export function refreshStreamingIdentity(
+  buffered: TextPartIdentity,
+  reported: TextPartIdentity,
+): TextPartIdentity {
+  return buffered.kind === reported.kind && buffered.id === reported.id
+    ? reported
+    : buffered;
+}
+
 /** Preserve the legacy message envelope and delegate all text rendering. */
 export function messageFactToMessage(
   sessionID: SessionID,
@@ -1658,6 +1669,7 @@ export function createReportBridge(
       ? publication.replaceFullPoint(session, message, identity, checkpoint())
       : publication.observePart(session, message, identity, checkpoint, ended);
     if (previous?.open && projectedPart.stream?.mode === "appendable") {
+      previous.identity = refreshStreamingIdentity(previous.identity, identity);
       return projectedPart;
     }
     view.parts.set(id, {
