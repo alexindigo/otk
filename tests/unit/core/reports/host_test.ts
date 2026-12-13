@@ -1034,6 +1034,581 @@ for (const snapshot of [true, false]) {
   });
 }
 
+Deno.test("contract hosting: deferred providers make a start-bound attempt and observe changes", async function testHostedProviders() {
+  const observed: unknown[] = [];
+  const f = fixture(undefined, true, environment, {
+    providers: {
+      list(input) {
+        observed.push(input);
+        return Promise.resolve({
+          items: [{
+            id: "provider",
+            name: "Provider",
+            methods: [
+              { kind: "key", label: "API key" },
+              {
+                kind: "oauth",
+                id: "browser",
+                label: "Browser",
+                fields: [{ key: "region", type: "future" }],
+              },
+              { kind: "command", id: "cli", label: "CLI", command: ["login"] },
+              {
+                kind: "external",
+                id: "outside",
+                label: "Outside",
+                source: {
+                  description: "External",
+                  state: "signed-out",
+                  lastGood: "signed-in",
+                },
+              },
+              { kind: "future", label: "Future" },
+            ],
+            connections: [
+              {
+                kind: "credential",
+                id: "credential",
+                method: "key",
+                label: "Saved",
+                needsAuth: true,
+              },
+              { kind: "environment", label: "Env", needsAuth: false },
+              { kind: "future", label: "Future", needsAuth: false },
+            ],
+          }],
+        });
+      },
+      models(input) {
+        observed.push(input);
+        return Promise.resolve({
+          agents: { items: [{ id: "ask" }] },
+          models: { items: [{ ref: { provider: "p", model: "m" } }] },
+        });
+      },
+      start(input) {
+        observed.push(input);
+        return Promise.resolve(
+          input.kind === "key" ? {} : { attemptID: "attempt" },
+        );
+      },
+      attempt(input) {
+        observed.push(input);
+        return Promise.resolve({
+          state: "pending",
+          info: {
+            kind: "oauth",
+            expires: 10,
+            mode: "code",
+            url: "https://example.com",
+            instructions: "Enter code",
+          },
+        });
+      },
+      complete(input) {
+        observed.push(input);
+        return Promise.resolve({});
+      },
+      cancel(input) {
+        observed.push(input);
+        return Promise.resolve({});
+      },
+      account(input) {
+        observed.push(input);
+        return Promise.resolve({});
+      },
+      refresh() {
+        throw new Error("No legacy trigger");
+      },
+      signIn() {
+        throw new Error("No terminal host");
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  f.declare(["providers.list"]);
+  assertEquals(f.harness.capabilities.providers, undefined);
+  f.declare([
+    "providers.list",
+    "providers.start",
+    "providers.attempt",
+    "providers.complete",
+    "providers.cancel",
+    "providers.account",
+    "providers.models",
+    "providers.refresh",
+    "providers.signIn",
+  ]);
+  const port = f.harness.capabilities.providers!;
+  assert(port);
+  assertEquals(port.signIn, undefined);
+  let changed = 0;
+  const unsubscribe = port.observe(function changedProvider() {
+    changed++;
+  });
+  f.reporter.status({ changed: ["future", "providers"] });
+  unsubscribe();
+  f.reporter.status({ changed: ["providers"] });
+  assertEquals(changed, 1);
+  const [row] = await port.list({ directory: "/work" });
+  assertEquals(
+    row.methods.map(function kind(method) {
+      return method.kind;
+    }),
+    ["key", "oauth", "command", "external", "external"],
+  );
+  const method = row.methods[4];
+  assert(method.kind === "external");
+  assertEquals(method.source?.reason, "Requires a newer OTK");
+  assertEquals(
+    row.connections.map(function kind(connection) {
+      return connection.kind;
+    }),
+    ["credential", "environment"],
+  );
+  assertEquals((await port.readAgentModels!({ directory: "/work" })).agents, [{
+    id: "ask",
+    name: "ask",
+  }]);
+  assertEquals(
+    await port.start({ kind: "key", integrationID: "provider", key: "fake" }),
+    null,
+  );
+  const attempt = await port.start({
+    directory: "/work",
+    kind: "oauth",
+    integrationID: "provider",
+    methodID: "browser",
+  });
+  assert(attempt);
+  assertEquals(attempt.info, {
+    kind: "oauth",
+    expires: 10,
+    mode: "code",
+    url: "https://example.com",
+    instructions: "Enter code",
+  });
+  assertEquals(await attempt.status(), "pending");
+  await attempt.complete("fake-code");
+  await attempt.cancel();
+  await port.account({
+    directory: "/work",
+    integrationID: "provider",
+    connectionID: "credential",
+    kind: "rename",
+    label: "Other",
+  });
+  assertEquals(observed, [
+    { workspace },
+    { workspace },
+    { kind: "key", integrationID: "provider", key: "fake" },
+    {
+      workspace,
+      kind: "oauth",
+      integrationID: "provider",
+      methodID: "browser",
+    },
+    { attemptID: "attempt" },
+    { attemptID: "attempt" },
+    { attemptID: "attempt", code: "fake-code" },
+    { attemptID: "attempt" },
+    {
+      workspace,
+      kind: "rename",
+      integrationID: "provider",
+      connectionID: "credential",
+      label: "Other",
+    },
+  ]);
+  await f.harness.core.stop();
+  assert(attempt.signal.aborted);
+  await assertRejects(
+    function statusAfterStop() {
+      return attempt.status();
+    },
+    DOMException,
+    "aborted",
+  );
+});
+
+Deno.test("contract hosting: deferred forms retain location and question linkage across a live report", async function testHostedForms() {
+  const inputs: unknown[] = [];
+  const form = {
+    id: "native-form",
+    kind: "form",
+    owner: { kind: "location", directory: "/work" },
+    title: "Before",
+    presentation: "question",
+    questionID: "native-question",
+    fields: [
+      { key: "fallback", type: "future" },
+      { key: "ok", type: "boolean", default: true },
+      { key: "n", type: "number", minimum: 0 },
+      { key: "m", type: "multiselect", options: [{ label: "A", value: "a" }] },
+      { key: "url", type: "external", url: "https://example.com" },
+      {
+        key: "email",
+        type: "string",
+        format: "email",
+        when: [{ key: "ok", op: "eq", value: true }],
+      },
+    ],
+  };
+  const f = fixture(undefined, true, environment, {
+    forms: {
+      list(input) {
+        inputs.push(input);
+        return Promise.resolve({ items: [form] });
+      },
+      reply(input) {
+        inputs.push(input);
+        return Promise.resolve({});
+      },
+      cancel(input) {
+        inputs.push(input);
+        return Promise.resolve({});
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  f.declare(["forms.list", "forms.reply"]);
+  assertEquals(f.harness.capabilities.forms, undefined);
+  f.declare(["forms.list", "forms.reply", "forms.cancel"]);
+  const port = f.harness.capabilities.forms!;
+  let refreshes = 0;
+  const unwatch = port.watch(function change() {
+    refreshes++;
+  });
+  const loading = port.list({ directory: "/work" });
+  f.reporter.requestsAtLocation!({
+    stream: f.liveStream(),
+    directory: "/work",
+    upsert: [{ ...form, title: "Live" }],
+  });
+  const [row] = await loading;
+  assertEquals(row.title, "Live");
+  assertEquals(row.owner, { kind: "location", directory: "/work" });
+  assertEquals(row.presentation, "question");
+  assertEquals(row.questionID, "native-question");
+  assertEquals(
+    row.fields.map(function type(field) {
+      return field.type;
+    }),
+    ["string", "boolean", "number", "multiselect", "external", "string"],
+  );
+  const removing = port.list({ directory: "/work" });
+  f.reporter.requestsAtLocation!({
+    stream: f.liveStream(),
+    directory: "/work",
+    complete: { authority: "current", ids: [] },
+  });
+  assertEquals(await removing, []);
+  f.reporter.requests({
+    stream: f.liveStream(),
+    session: id,
+    upsert: [{ ...form, owner: { kind: "session" }, ownerSessionID: id }],
+  });
+  assertEquals(
+    reportedReads(f.harness.core)?.requestViews(id).at(0)?.request.id,
+    form.id,
+  );
+  unwatch();
+  f.reporter.requestsAtLocation!({
+    stream: f.liveStream(),
+    directory: "/work",
+    remove: [form.id],
+  });
+  assertEquals(refreshes, 3);
+  await port.reply(form.id, { ok: true });
+  await port.cancel(form.id, "declined");
+  assertEquals(inputs, [{ workspace }, { workspace }, {
+    requestID: form.id,
+    answer: { ok: true },
+  }, { requestID: form.id, message: "declined" }]);
+  await f.harness.core.stop();
+});
+
+Deno.test("contract hosting: retained history validation uses replay witnesses without reading bodies", async function testHostedSnapshot() {
+  const inputs: unknown[] = [];
+  const f = fixture(undefined, true, environment, {
+    "messages.snapshot": {
+      snapshot(input) {
+        inputs.push(input);
+        if (inputs.length === 2) {
+          f.publication.publish(id, {
+            op: "message.remove",
+            messageID: "record",
+          });
+        }
+        return Promise.resolve({
+          items: [{
+            id: "record",
+            role: "user",
+            time: { created: 4 },
+            parts: [],
+          }],
+        });
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  f.declare([]);
+  assertEquals(f.harness.core.snapshotMessages, undefined);
+  f.declare(["messages.snapshot.snapshot"]);
+  const core = f.harness.core;
+  const scope = { messageIDs: ["record"] };
+  const witness = await core.snapshotMessages!(id, {
+    scope: { ...scope, validate: true },
+  });
+  assertEquals(witness.items, []);
+  assertEquals(
+    witness.revisions,
+    f.publication.replay.revisions(id, scope.messageIDs),
+  );
+  assertEquals(inputs, []);
+  const body = await core.snapshotMessages!(id, {
+    scope: { ...scope, bodyOnly: true },
+  });
+  assertEquals(
+    body.items.map(function messageID(message) {
+      return message.id;
+    }),
+    ["record"],
+  );
+  assertEquals(body.revisions, witness.revisions);
+  assertEquals(body.clock.epoch, witness.clock.epoch);
+  assertEquals(inputs, [{ id, scope: { ...scope, bodyOnly: true } }]);
+  assertEquals(
+    f.publication.replay.revisions(id, scope.messageIDs),
+    witness.revisions,
+  );
+  await assertRejects(
+    function readRacedBody() {
+      return core.snapshotMessages!(id, { scope });
+    },
+    Error,
+    "Transcript capture was replaced",
+  );
+  const changed = await core.snapshotMessages!(id, {
+    scope: { ...scope, validate: true },
+  });
+  assertEquals(
+    changed.revisions,
+    f.publication.replay.revisions(id, scope.messageIDs),
+  );
+  assert(changed.revisions?.record !== witness.revisions?.record);
+  await core.stop();
+  await core.start(f.sink);
+  const again = await core.snapshotMessages!(id, {
+    scope: { ...scope, validate: true },
+  });
+  assert(again.clock.epoch !== changed.clock.epoch);
+  assertEquals(inputs.length, 2);
+  await core.stop();
+});
+
+Deno.test("contract hosting: deferred usage shares replay clocks and revert evidence is synchronous", async function testUsageAndRevertWitnesses() {
+  const inputs: unknown[] = [];
+  let output = 2;
+  const f = fixture(undefined, true, environment, {
+    usage: {
+      get(input) {
+        inputs.push(input);
+        return Promise.resolve({
+          aggregation: "reported",
+          calls: [{
+            id: "call",
+            model: { provider: "p", model: "m" },
+            completed: true,
+            cost: 3,
+            time: { start: 1, end: 2 },
+            timing: { state: "known", start: 1, end: 2, workingMs: 1 },
+            tokens: {
+              input: 1,
+              output,
+              reasoning: null,
+              cache: { read: null, write: null },
+            },
+            tools: [{ id: "tool", name: "read" }],
+          }],
+        });
+      },
+    },
+    "revert.commit": {
+      latest(input) {
+        inputs.push(input);
+        return input.id === id ? { commit: { boundaryID: "old", at: 4 } } : {};
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  f.declare([]);
+  assertEquals(f.harness.capabilities.usage, undefined);
+  assertEquals(f.harness.capabilities.revertCommit, undefined);
+  f.declare(["usage.get", "revert.commit.latest"]);
+  const { usage, revertCommit } = f.harness.capabilities;
+  assertEquals(revertCommit?.latest(id), { boundaryID: "old", at: 4 });
+  assertEquals(revertCommit?.latest(child), undefined);
+  const a = await usage!.getUsage(id, "turn");
+  assertEquals(a.summary.tokens.output, 2);
+  assertEquals(a.clock, f.publication.replay.clock(id));
+  assertEquals(a.version, f.publication.replay.version(id));
+  assertEquals(a.calls[0].timing, {
+    state: "known",
+    start: 1,
+    end: 2,
+    workingMs: 1,
+  });
+  assertEquals(a.calls[0].tools, [{ id: "tool", name: "read" }]);
+  await usage!.getUsage(id, "other");
+  assertEquals(await usage!.getUsage(id, "turn"), a);
+  output++;
+  const pending = usage!.getUsage(id, "turn");
+  f.publication.publish(id, { op: "message.remove", messageID: "live" });
+  const changed = await pending;
+  assertEquals(changed.summary.tokens.output, 3);
+  assertEquals(changed.clock, a.clock);
+  assertEquals(changed.version, a.version);
+  assert(f.publication.replay.clock(id).seq > a.clock.seq);
+  const again = await usage!.getUsage(id, "turn");
+  assertEquals(again.clock, f.publication.replay.clock(id));
+  assertEquals(again.version, f.publication.replay.version(id));
+  assertEquals(inputs.slice(0, 3), [{ id }, { id: child }, {
+    id,
+    turnID: "turn",
+  }]);
+  await f.harness.core.stop();
+});
+
+Deno.test("contract hosting: deferred directory catalog publishes changed results and releases the watch", async function testHostedDirectoryCatalog() {
+  const inputs: unknown[] = [];
+  let name = "Before";
+  let watchSignal: AbortSignal | undefined;
+  const f = fixture(undefined, true, environment, {
+    "catalogs.directory": {
+      watch(input, call) {
+        inputs.push(input);
+        watchSignal = call.signal;
+        return Promise.resolve({
+          paths: { style: "win32" },
+          values: {
+            agents: {
+              state: "ready",
+              value: [{
+                id: "ask",
+                name,
+                color: "#112233",
+                primary: true,
+                mention: false,
+              }],
+            },
+            commands: {
+              state: "ready",
+              value: [{ name: "inspect", source: "server", aliases: [] }],
+            },
+            files: {
+              state: "refreshing",
+              value: [{
+                path: "file",
+                canonicalPath: "C:\\root\\file",
+                directory: false,
+              }],
+            },
+            config: {
+              state: "ready",
+              value: [{ type: "document", order: 1 }, {
+                type: "future",
+                order: 2,
+              }],
+            },
+            questions: {
+              state: "ready",
+              value: [{
+                kind: "question",
+                id: "q",
+                owner: { kind: "session" },
+                ownerSessionID: id,
+              }],
+            },
+            resources: {
+              state: "unavailable",
+              failure: {
+                code: "none",
+                retry: "none",
+                diagnosticID: "catalog-fail",
+              },
+            },
+            resourceTemplates: { state: "unsupported" },
+          },
+        });
+      },
+      demand(input) {
+        inputs.push(input);
+        return Promise.resolve({});
+      },
+      refresh(input) {
+        inputs.push(input);
+        return Promise.resolve({});
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  f.declare(["catalogs.directory.watch", "catalogs.directory.demand"]);
+  assertEquals(f.harness.capabilities.catalogs, undefined);
+  f.declare([
+    "catalogs.directory.watch",
+    "catalogs.directory.demand",
+    "catalogs.directory.refresh",
+  ]);
+  const port = f.harness.capabilities.catalogs!;
+  const abort = new AbortController();
+  const change = Promise.withResolvers<
+    Awaited<ReturnType<typeof port.watch>>
+  >();
+  let publications = 0;
+  const first = await port.watch(
+    "/work",
+    function update(value) {
+      publications++;
+      change.resolve(value);
+    },
+    abort.signal,
+    true,
+  );
+  assertEquals(first.paths, { style: "win32", separator: "\\" });
+  assertEquals(first.values.agents?.value?.[0].name, "Before");
+  assertEquals(first.values.commands?.value?.[0].name, "inspect");
+  assertEquals(first.values.questions?.value, [{
+    id: "q",
+    sessionID: id,
+    questions: [],
+  }]);
+  assertEquals(first.values.config?.value, [{ type: "document", order: 1 }]);
+  assertEquals(first.values.files?.transferState, "refreshing");
+  assertEquals(first.values.resources?.failure?.code, "none");
+  assertEquals(first.values.resourceTemplates, undefined);
+  await port.demand("/work", { kinds: ["agents"], intent: "consumer" });
+  await port.refresh("/work", undefined, ["agents"]);
+  name = "After";
+  f.reporter.status({ changed: ["catalogs.directory"] });
+  const next = await change.promise;
+  assertEquals(next.values.agents?.value?.[0].name, "After");
+  assertEquals(next.generation, first.generation);
+  assert(next.revision > first.revision);
+  assertEquals(next.values.files?.revision, first.values.files?.revision);
+  abort.abort();
+  assert(watchSignal?.aborted);
+  f.reporter.status({ changed: ["catalogs.directory"] });
+  assertEquals(publications, 1);
+  assertEquals(inputs, [
+    { workspace, files: true },
+    { workspace, kinds: ["agents"], intent: "consumer" },
+    { workspace, kinds: ["agents"] },
+    { workspace, files: true },
+  ]);
+  await f.harness.core.stop();
+});
+
 Deno.test("an empty permissions pull lets a permissions-only adapter hand an after-idle prompt", async function testPermissionsOnlyDelivery() {
   const index = new IndexStore();
   const pulls: SessionID[] = [];

@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Call } from "./call.ts";
 import type {
+  FormsCapability,
+  MessagesSnapshotCapability,
+  ProvidersCapability,
+  RevertCommitCapability,
+  UsageCapability,
+} from "./hosted-capabilities.ts";
+import type { DirectoryCatalogCapability } from "./catalogs.ts";
+import type {
   ActivityCapability,
   CommandsCapability,
   FilesCapability,
@@ -351,12 +359,18 @@ export interface AdapterCapabilities {
   readonly prompt?: PromptCapability;
   readonly permissions?: PermissionsCapability;
   readonly "catalogs.session"?: SessionCatalogCapability;
+  readonly "catalogs.directory"?: DirectoryCatalogCapability;
   /** Draft 9 A6 row 4; legacy `prompt.delivery`. Absent: OTK queue and defaults. */
   readonly "prompt.delivery"?: PromptDeliveryFact;
   readonly commands?: CommandsCapability;
   readonly files?: FilesCapability;
   readonly history?: HistoryCapability;
   readonly questions?: QuestionsCapability;
+  readonly forms?: FormsCapability;
+  readonly "messages.snapshot"?: MessagesSnapshotCapability;
+  readonly "revert.commit"?: RevertCommitCapability;
+  readonly usage?: UsageCapability;
+  readonly providers?: ProvidersCapability;
   readonly "sessions.actions"?: SessionsActionsCapability;
   readonly revert?: RevertCapability;
   readonly "revert.code"?: RevertCodeCapability;
