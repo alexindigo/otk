@@ -2902,6 +2902,29 @@ Deno.test("contract hosting: project preparation checks before effect and preser
   await f.harness.core.stop();
 });
 
+Deno.test("contract hosting: project edits without expected values do not read a snapshot", async function testUnconditionalProjectEdit() {
+  const f = maximal(), op = operation();
+  await f.harness.core.start(f.sink);
+  try {
+    f.declare(["projects.native.read", "projects.native.edit"]);
+    const target = { projectID: "native-project", directory: "/work" };
+    const patch = { name: "after" };
+    const edit = await f.harness.capabilities.projectEdit!.prepare(
+      target,
+      patch,
+    );
+    assertEquals(f.captured, []);
+    assertEquals((await edit(op)).values.name, "after");
+    assertEquals(f.captured, [{
+      name: "projects.native.edit",
+      input: { workspace, projectID: target.projectID, patch },
+      signal: op.signal,
+    }]);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
 Deno.test("contract hosting: creation and marker witness use the same task key", async function testCreateWitness() {
   const f = maximal(), op = operation();
   const { core } = f.harness;

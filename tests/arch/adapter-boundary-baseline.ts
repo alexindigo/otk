@@ -434,7 +434,7 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "tests/integration/picker-scale_test.ts", rule: "name", count: 12 },
   { path: "tests/integration/prefs_test.ts", rule: "name", count: 2 },
   { path: "tests/integration/project-identity-native_test.ts", rule: "import", count: 2 },
-  { path: "tests/integration/project-identity-native_test.ts", rule: "name", count: 25 },
+  { path: "tests/integration/project-identity-native_test.ts", rule: "name", count: 21 },
   { path: "tests/integration/prompt-outbox-replay_test.ts", rule: "name", count: 1 },
   { path: "tests/integration/prompt-outbox-restart_test.ts", rule: "name", count: 5 },
   { path: "tests/integration/provider-cache_test.ts", rule: "name", count: 4 },

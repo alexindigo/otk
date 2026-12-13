@@ -385,15 +385,19 @@ export function additionalCapabilities(
         },
         async prepare(target, patch, signal, expected) {
           const workspace = directoryWorkspace(target.directory);
-          const { settings } = await result(
-            projects.read!({ workspace }, call(signal)),
-          );
-          assertProjectEditBase(
-            target,
-            projectSettings(settings),
-            patch,
-            expected,
-          );
+          // Only a compare-and-set needs a value snapshot here. The adapter
+          // validates the target and writable fields before its effect fence.
+          if (expected !== undefined) {
+            const { settings } = await result(
+              projects.read!({ workspace }, call(signal)),
+            );
+            assertProjectEditBase(
+              target,
+              projectSettings(settings),
+              patch,
+              expected,
+            );
+          }
           const input = omitUndefined({
             workspace,
             projectID: target.projectID,
