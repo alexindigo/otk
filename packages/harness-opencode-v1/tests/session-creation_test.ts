@@ -9,28 +9,31 @@ import type { Session } from "../types.ts";
 function nativeCreation(loseReply = false) {
   let posts = 0;
   const rows: Session[] = [];
-  const client = new Client(cfg().harness, function fetcher(request, options) {
-    const url = new URL(String(request));
-    const directory = url.searchParams.get("directory")!;
-    if (url.pathname === "/experimental/session") {
-      // An overbroad native response must still not witness another directory.
-      return Promise.resolve(Response.json(rows));
-    }
-    assertEquals([url.pathname, options?.method], ["/session", "POST"]);
-    const { metadata } = JSON.parse(String(options?.body));
-    const session: Session = {
-      id: `ses_${++posts}`,
-      projectID: "project",
-      title: "Task",
-      time: { created: 1, updated: 1 },
-      directory,
-      metadata,
-    };
-    rows.push(session);
-    return loseReply && posts === 1
-      ? Promise.reject(new Error("Reply lost after native creation"))
-      : Promise.resolve(Response.json(session));
-  });
+  const client = new Client(
+    cfg().harness,
+    async function fetcher(request, options) {
+      const url = new URL(String(request));
+      const directory = url.searchParams.get("directory")!;
+      if (url.pathname === "/experimental/session") {
+        // An overbroad native response must still not witness another directory.
+        return Promise.resolve(Response.json(rows));
+      }
+      assertEquals([url.pathname, options?.method], ["/session", "POST"]);
+      const { metadata } = await new Response(options?.body).json();
+      const session: Session = {
+        id: `ses_${++posts}`,
+        projectID: "project",
+        title: "Task",
+        time: { created: 1, updated: 1 },
+        directory,
+        metadata,
+      };
+      rows.push(session);
+      return loseReply && posts === 1
+        ? Promise.reject(new Error("Reply lost after native creation"))
+        : Promise.resolve(Response.json(session));
+    },
+  );
   return { client, posts: () => posts };
 }
 

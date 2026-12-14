@@ -164,8 +164,8 @@ test("required attachment mapping preserves every source, order, directory and r
   await Deno.mkdir(join(root, "docs"));
   await Deno.writeTextFile(join(root, "notes.txt"), "one\ntwo\nthree");
   const writes: unknown[] = [];
-  const client = new Client(cfg().harness, (_input, options) => {
-    writes.push(JSON.parse(String(options?.body)));
+  const client = new Client(cfg().harness, async (_input, options) => {
+    writes.push(await new Response(options?.body).json());
     return Promise.resolve(new Response(null, { status: 204 }));
   });
   const directory = {

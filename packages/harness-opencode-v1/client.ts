@@ -271,6 +271,20 @@ export class HttpFailure extends HarnessError {
     this.cause = original;
   }
 }
+/** A streaming body prevents Fetch from replaying an effect after a lost reply. */
+function singleUseEffectBody(
+  json: string | undefined,
+): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    start(controller) {
+      if (json !== undefined) {
+        controller.enqueue(new TextEncoder().encode(json));
+      }
+      controller.close();
+    },
+  });
+}
+
 export class Client {
   readonly readiness: NativeReadiness;
   failureFacts(
@@ -359,12 +373,18 @@ export class Client {
       if (options.classification === "effect") {
         await options.operation?.beforeEffect();
       }
+      const method = options.method || "GET";
+      const json = options.body === undefined
+        ? undefined
+        : JSON.stringify(options.body);
+      const body = options.classification === "effect" &&
+          !["GET", "HEAD"].includes(method.toUpperCase())
+        ? singleUseEffectBody(json)
+        : json;
       return this.fetcher(this.url(path, options.query), {
-        method: options.method || "GET",
+        method,
         headers,
-        body: options.body === undefined
-          ? undefined
-          : JSON.stringify(options.body),
+        body,
         signal,
       }).then((value) =>
         options.classification !== "stream"

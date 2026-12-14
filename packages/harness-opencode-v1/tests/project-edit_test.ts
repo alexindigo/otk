@@ -43,7 +43,7 @@ Deno.test("V1 confirms every supported field from PATCH without crossing project
       heartbeattimeout: 1000,
       reconnectmax: 1000,
     },
-    ((url, options) => {
+    (async (url, options) => {
       const path = new URL(String(url)).pathname;
       if (path === "/doc") {
         return Promise.resolve(Response.json({
@@ -70,7 +70,7 @@ Deno.test("V1 confirms every supported field from PATCH without crossing project
       }
       if (path === "/project") return Promise.resolve(Response.json([current]));
       if (options?.method === "PATCH") {
-        const patch = JSON.parse(String(options.body));
+        const patch = await new Response(options.body).json();
         current = {
           ...current,
           ...patch,
