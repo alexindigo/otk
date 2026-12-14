@@ -1,0 +1,376 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import type { Page } from "@playwright/test";
+import { expect } from "../../fixtures/evidence.ts";
+import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { throughDuration, wire } from "../../fixtures/wire.ts";
+import type { SyntheticV2Seed } from "../../../support/fixture-control.ts";
+
+interface SyntheticObservation {
+  syntheticV2: SyntheticV2Seed;
+  browserOperationErrors: string[];
+}
+
+async function readLocalCacheCounts(page: Page): Promise<{
+  sidebar: number;
+  transcripts: number;
+}> {
+  return await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("otk.cache.v1", 1);
+      request.onerror = () =>
+        reject(request.error ?? new Error("IndexedDB open failed"));
+      request.onsuccess = () => resolve(request.result);
+    });
+    try {
+      const countStore = (name: string) =>
+        new Promise<number>((resolve, reject) => {
+          if (!db.objectStoreNames.contains(name)) return resolve(0);
+          const tx = db.transaction(name, "readonly");
+          const req = tx.objectStore(name).count();
+          req.onerror = () =>
+            reject(
+              req.error ?? new Error(`IndexedDB count failed for ${name}`),
+            );
+          req.onsuccess = () => resolve(req.result);
+        });
+      return {
+        sidebar: await countStore("sidebar"),
+        transcripts: await countStore("transcripts"),
+      };
+    } finally {
+      db.close();
+    }
+  });
+}
+
+async function watchLoaderFlashes(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const globals = globalThis as typeof globalThis & {
+      syntheticLoaderFlashes?: string[];
+      syntheticLoaderObserver?: MutationObserver;
+    };
+    globals.syntheticLoaderObserver?.disconnect();
+    globals.syntheticLoaderFlashes = [];
+    const scan = () => {
+      const region = document.querySelector('[aria-label="Transcript"]');
+      const text = region?.textContent ?? "";
+      if (text.includes("Loading messages...")) {
+        globals.syntheticLoaderFlashes!.push(text.slice(0, 200));
+      }
+    };
+    const observer = new MutationObserver(scan);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    globals.syntheticLoaderObserver = observer;
+  });
+}
+
+async function stopLoaderWatch(page: Page): Promise<string[]> {
+  return await page.evaluate(() => {
+    const globals = globalThis as typeof globalThis & {
+      syntheticLoaderFlashes?: string[];
+      syntheticLoaderObserver?: MutationObserver;
+    };
+    globals.syntheticLoaderObserver?.disconnect();
+    return globals.syntheticLoaderFlashes ?? [];
+  });
+}
+
+async function expectAllSyntheticProjects(
+  page: Page,
+  seed: SyntheticV2Seed,
+): Promise<void> {
+  for (
+    const project of [
+      seed.projects.alpha,
+      seed.projects.beta,
+      seed.projects.gamma,
+    ]
+  ) {
+    await expect(
+      page.locator(
+        `.otk-project-inbox [data-project=${
+          JSON.stringify(project.directory)
+        }]`,
+      ),
+    ).toBeVisible();
+  }
+}
+
+test.describe("synthetic V2 fresh install startup gate", () => {
+  test.beforeEach(({ browserName: _ }, info) => {
+    test.skip(
+      !info.project.name.startsWith("oc-2."),
+      "V2-only synthetic startup gate",
+    );
+  });
+  test.use({ profile: "v2-synthetic-fresh" });
+
+  test("transport.v2-synthetic-fresh-install-populated-harness", {
+    tag: ["@transport", "@load", "@isolated"],
+  }, async ({ isolatedState: state, page }) => {
+    test.setTimeout(120_000);
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(String(error)));
+    page.on("console", (message) => {
+      if (message.type() === "error") consoleErrors.push(message.text());
+    });
+
+    const initial = await state.observe<SyntheticObservation>();
+    const seed = initial.syntheticV2;
+    expect(seed.sessions.all.length).toBeGreaterThanOrEqual(6);
+
+    // 1. Fresh install starts with adapters off by default.
+    await page.goto(state.url);
+    await expect(page.getByText("No adapter is on yet.", { exact: true }))
+      .toBeVisible();
+    const openSettings = page.getByRole("button", {
+      name: "Open Settings",
+      exact: true,
+    });
+    await expect(openSettings).toBeVisible();
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(
+      (await state.observe<SyntheticObservation>()).browserOperationErrors,
+    ).toEqual([]);
+
+    // 2. Enable the V2 host adapter in Settings and verify restart prompt.
+    await openSettings.click();
+    const adapters = page.getByRole("region", { name: "Adapters" });
+    const v2Switch = adapters.getByRole("switch", { name: /\bV2$/ });
+    await expect(v2Switch).toBeVisible();
+    await expect(v2Switch).not.toBeChecked();
+    await v2Switch.click();
+    await expect(v2Switch).toBeChecked();
+    await expect(v2Switch).not.toHaveAttribute("aria-busy", "true");
+    await expect(
+      adapters.getByText("Changes take effect when OTK restarts."),
+    ).toBeVisible();
+
+    // 3. Restart OTK and open the shell: all 3 synthetic projects hydrate.
+    await state.controller.call("restart", {
+      lease: state.lease.lease,
+      target: "sidecar",
+    });
+    const traffic = await wire(page);
+    await page.goto(state.url);
+    await expect(page.getByText("No adapter is on yet.", { exact: true }))
+      .toHaveCount(0);
+    await expectAllSyntheticProjects(page, seed);
+
+    // 4. Open both witness sessions in alpha and confirm their messages paint.
+    const alphaRow = page.locator(
+      `.otk-project-inbox [data-project=${
+        JSON.stringify(seed.projects.alpha.directory)
+      }] .otk-project-open`,
+    );
+    await alphaRow.click();
+    const openRightPanel = page.getByRole("button", {
+      name: "Open right panel",
+      exact: true,
+    });
+    if (await openRightPanel.isVisible()) {
+      await openRightPanel.click();
+    }
+
+    const transcript = page.getByRole("region", {
+      name: "Transcript",
+      exact: true,
+    });
+    const sessionARow = page.locator(
+      `[data-session=${JSON.stringify(seed.sessions.alphaA.id)}]`,
+    );
+    const sessionBRow = page.locator(
+      `[data-session=${JSON.stringify(seed.sessions.alphaB.id)}]`,
+    );
+    await expect(sessionARow).toBeVisible();
+    await expect(sessionBRow).toBeVisible();
+
+    await sessionARow.click();
+    await expect(page).toHaveURL(new RegExp(`${seed.sessions.alphaA.id}$`));
+    await expect(transcript).toContainText(seed.sessions.alphaA.prompt);
+    await expect(transcript).toContainText(seed.sessions.alphaA.reply);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+
+    await sessionBRow.click();
+    await expect(page).toHaveURL(new RegExp(`${seed.sessions.alphaB.id}$`));
+    await expect(transcript).toContainText(seed.sessions.alphaB.prompt);
+    await expect(transcript).toContainText(seed.sessions.alphaB.reply);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+
+    await sessionARow.click();
+    await expect(page).toHaveURL(new RegExp(`${seed.sessions.alphaA.id}$`));
+    await expect(transcript).toContainText(seed.sessions.alphaA.prompt);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+
+    // Confirm local cache holds sidebar + both transcripts before reload.
+    await expect.poll(async () => (await readLocalCacheCounts(page)).sidebar)
+      .toBeGreaterThan(0);
+    await expect.poll(async () =>
+      (await readLocalCacheCounts(page)).transcripts
+    ).toBeGreaterThanOrEqual(2);
+
+    // 5. Same-profile reload returns projects and session A without sticking on a loader.
+    await page.reload();
+    await expectAllSyntheticProjects(page, seed);
+    await expect(transcript).toContainText(seed.sessions.alphaA.prompt);
+    await expect(transcript).toContainText(seed.sessions.alphaA.reply);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+    await expect(transcript).not.toContainText("Loading messages...");
+
+    // 6. Switch A -> B -> A with no loader flash and stable WebSocket.
+    const closesBeforeSwitch = traffic.connections().closed;
+    await sessionBRow.click();
+    await expect(page).toHaveURL(new RegExp(`${seed.sessions.alphaB.id}$`));
+    await expect(transcript).toContainText(seed.sessions.alphaB.prompt);
+    await expect(transcript).toContainText(seed.sessions.alphaB.reply);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+
+    await watchLoaderFlashes(page);
+    await sessionARow.click();
+    await expect(page).toHaveURL(new RegExp(`${seed.sessions.alphaA.id}$`));
+    await expect(transcript).toContainText(seed.sessions.alphaA.prompt);
+    await expect(transcript).toContainText(seed.sessions.alphaA.reply);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+
+    await sessionBRow.click();
+    await expect(page).toHaveURL(new RegExp(`${seed.sessions.alphaB.id}$`));
+    await expect(transcript).toContainText(seed.sessions.alphaB.prompt);
+    await expect(transcript).toContainText(seed.sessions.alphaB.reply);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+
+    await sessionARow.click();
+    await expect(page).toHaveURL(new RegExp(`${seed.sessions.alphaA.id}$`));
+    await expect(transcript).toContainText(seed.sessions.alphaA.prompt);
+    await expect(transcript).toContainText(seed.sessions.alphaA.reply);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+    const flashes = await stopLoaderWatch(page);
+    expect(flashes).toEqual([]);
+
+    await throughDuration(2_000, async () => {
+      expect(traffic.connections().closed).toBe(closesBeforeSwitch);
+      await expect(
+        page.locator(".otk-server-status[data-connection=local]"),
+      ).toHaveAttribute("aria-label", /: connected;/);
+    });
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(
+      (await state.observe<SyntheticObservation>()).browserOperationErrors,
+    ).toEqual([]);
+  });
+});
+
+test.describe("synthetic V2 upgrade startup gate", () => {
+  test.beforeEach(({ browserName: _ }, info) => {
+    test.skip(
+      !info.project.name.startsWith("oc-2."),
+      "V2-only synthetic startup gate",
+    );
+  });
+  test.use({ profile: "v2-synthetic-upgrade" });
+
+  test("transport.v2-synthetic-upgrade-auto-enables-populated-harness", {
+    tag: ["@transport", "@load", "@isolated"],
+  }, async ({ isolatedState: state, page }) => {
+    test.setTimeout(120_000);
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(String(error)));
+    page.on("console", (message) => {
+      if (message.type() === "error") consoleErrors.push(message.text());
+    });
+
+    const initial = await state.observe<SyntheticObservation>();
+    const seed = initial.syntheticV2;
+    const traffic = await wire(page);
+
+    // 1. Cold load: upgraded otk.db auto-enables V2 and hydrates projects + tasks + Task A.
+    await page.goto(`${state.url}/#/local/${seed.sessions.alphaA.id}`);
+    await expect(page.getByText("No adapter is on yet.", { exact: true }))
+      .toHaveCount(0);
+    await expectAllSyntheticProjects(page, seed);
+
+    const taskStrip = page.locator(".otk-task-strip");
+    const taskATab = taskStrip.locator('[data-tab="synth-task-a"]');
+    const taskBTab = taskStrip.locator('[data-tab="synth-task-b"]');
+    await expect(taskATab).toBeVisible();
+    await expect(taskBTab).toBeVisible();
+
+    const transcript = page.getByRole("region", {
+      name: "Transcript",
+      exact: true,
+    });
+    await expect(transcript).toContainText(seed.sessions.alphaA.prompt);
+    await expect(transcript).toContainText(seed.sessions.alphaA.reply);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+
+    // Confirm IndexedDB local cache is populated before same-profile reload.
+    await expect.poll(async () => (await readLocalCacheCounts(page)).sidebar)
+      .toBeGreaterThan(0);
+    await expect.poll(async () =>
+      (await readLocalCacheCounts(page)).transcripts
+    ).toBeGreaterThan(0);
+
+    // 2. Same-profile reload preserves projects, tasks, and Task A without sticking on a loader.
+    await page.reload();
+    await expectAllSyntheticProjects(page, seed);
+    await expect(taskATab).toBeVisible();
+    await expect(taskBTab).toBeVisible();
+    await expect(transcript).toContainText(seed.sessions.alphaA.prompt);
+    await expect(transcript).toContainText(seed.sessions.alphaA.reply);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+    await expect(transcript).not.toContainText("Loading messages...");
+
+    const cacheAfterReload = await readLocalCacheCounts(page);
+    expect(cacheAfterReload.sidebar).toBeGreaterThan(0);
+    expect(cacheAfterReload.transcripts).toBeGreaterThan(0);
+
+    // 3. Switch Task A -> Task B -> Task A with no loader flash and stable WebSocket.
+    const closesBeforeSwitch = traffic.connections().closed;
+    await taskBTab.click();
+    await expect(page).toHaveURL(new RegExp(`${seed.sessions.alphaB.id}$`));
+    await expect(transcript).toContainText(seed.sessions.alphaB.prompt);
+    await expect(transcript).toContainText(seed.sessions.alphaB.reply);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+
+    // Return to Task A, then measure a full A -> B -> A warm switch for zero loader flash.
+    await watchLoaderFlashes(page);
+    await taskATab.click();
+    await expect(page).toHaveURL(new RegExp(`${seed.sessions.alphaA.id}$`));
+    await expect(transcript).toContainText(seed.sessions.alphaA.prompt);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+
+    await taskBTab.click();
+    await expect(page).toHaveURL(new RegExp(`${seed.sessions.alphaB.id}$`));
+    await expect(transcript).toContainText(seed.sessions.alphaB.prompt);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+
+    await taskATab.click();
+    await expect(page).toHaveURL(new RegExp(`${seed.sessions.alphaA.id}$`));
+    await expect(transcript).toContainText(seed.sessions.alphaA.prompt);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+    const flashes = await stopLoaderWatch(page);
+    expect(flashes).toEqual([]);
+
+    // 4. Steady-window WebSocket stability and 0 operation browser: server errors.
+    await throughDuration(2_000, async () => {
+      expect(traffic.connections().closed).toBe(closesBeforeSwitch);
+      await expect(
+        page.locator(".otk-server-status[data-connection=local]"),
+      ).toHaveAttribute("aria-label", /: connected;/);
+    });
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(
+      (await state.observe<SyntheticObservation>()).browserOperationErrors,
+    ).toEqual([]);
+  });
+});
