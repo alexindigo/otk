@@ -375,6 +375,14 @@ export class InboxFeature implements FrameSource {
       (parentID ? this.stores.tasks.owner(parentID) : undefined);
     return !!(owner && this.#tasks.get(owner)?.closed);
   }
+  #hasOpenTasks(checkout: string): boolean {
+    for (const task of this.#tasks.values()) {
+      if (task.closed) continue;
+      const leaf = this.summaries?.leaf(task.directory) ?? task.directory;
+      if (leaf === checkout || task.directory === checkout) return true;
+    }
+    return false;
+  }
   #canRestoreUnseen(identity: SessionIdentity, user: string): boolean {
     const published = user === this.user &&
       this.states.get(entityKey("session", identity.id));
@@ -817,6 +825,7 @@ export class InboxFeature implements FrameSource {
       (id) => this.index.hierarchy.node(id)?.membership,
       (id) => this.index.hierarchy.directory(id),
       (id) => !!this.#tasks.get(id)?.closed,
+      (checkout) => this.#hasOpenTasks(checkout),
     );
     const identityOwner = new ProjectIdentity(
       stores.checkouts,
@@ -1177,6 +1186,7 @@ export class InboxFeature implements FrameSource {
         }
         for (const dir of changedDirs) {
           this.summaries.taskVersion(dir, stores.tasks.taskVersion(dir));
+          this.summaries.touch(dir);
         }
         this.states.membershipChanged(changedRoots);
       }),

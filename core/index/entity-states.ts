@@ -166,14 +166,30 @@ interface Contribution {
   requests: readonly string[];
   runStartedAt?: number;
 }
-/** Closed-task historical finishes must not color project lamps yellow when no
- * visible task in the project is yellow. Live work/blockers remain intact. */
+export type CheckoutFinishBucket = "direct" | "unlisted" | "suppressed";
+
+/** Classify a session's finished/unseen eligibility for checkout rollups.
+ * Open tasks and visible Discovered tabs always contribute directly; closed
+ * tasks never contribute; unlisted sessions only contribute when the checkout
+ * has no open tasks (idle projects). Live work/blockers are never suppressed. */
+export function sessionCheckoutFinishBucket(
+  assignment: Pick<TaskAssignment, "key" | "closed"> | undefined,
+  inDiscovered: boolean,
+): CheckoutFinishBucket {
+  if (assignment?.closed) return "suppressed";
+  if (assignment?.key.startsWith("task/") || inDiscovered) return "direct";
+  return "unlisted";
+}
+
+/** Closed-task and unlisted historical finishes must not color project lamps
+ * yellow when no visible task/discovered tab is yellow. Live work/blockers
+ * remain intact. */
 export function checkoutContribution(
   contribution: Contribution,
-  closedTask: boolean,
+  suppressFinished: boolean,
 ): Contribution {
   if (
-    !closedTask ||
+    !suppressFinished ||
     (!contribution.counts.finished && !contribution.counts.unseen)
   ) {
     return contribution;
@@ -250,7 +266,14 @@ export class EntityStates {
   #states = new Map<string, EntityState>();
   /** Own counts of each live session, for its ancestors' descendant evidence. */
   #own = new Map<string, EntityCounts>();
-  #restoredFinishes = new Map<string, string>();
+  #restoredFinishes = new Map<
+    string,
+    { checkout: string; bucket: "direct" | "unlisted" }
+  >();
+  #unlistedCheckoutFinishes = new Map<
+    string,
+    { finished: number; unseen: number }
+  >();
   #ancestorActivity = new AncestorActivity(
     (id) => this.family.ancestors(id),
     (id) => this.#own.get(id),
@@ -319,6 +342,7 @@ export class EntityStates {
     readonly rootDirectory: (id: string) => string | undefined = (id) =>
       family.getMetadata(id)?.directory,
     readonly taskClosed: (id: string) => boolean = () => false,
+    readonly hasOpenTasks: (checkout: string) => boolean = () => false,
   ) {}
   get(key: string): EntityState | undefined {
     return this.#states.get(key);
@@ -364,6 +388,7 @@ export class EntityStates {
     this.#states.clear();
     this.#own.clear();
     this.#restoredFinishes.clear();
+    this.#unlistedCheckoutFinishes.clear();
     this.#ancestorActivity.clear();
     this.#sessionWork.clear();
     this.#graced.clear();
@@ -529,18 +554,19 @@ export class EntityStates {
     if (before === checkout) return;
     const upserts: EntityState[] = [];
     const task = this.taskOf(id);
-    const contribution = checkoutContribution(
-      this.#contribution(id),
-      !!this.#assignments.get(id)?.closed,
+    const bucket = sessionCheckoutFinishBucket(
+      this.#assignments.get(id),
+      this.#discoveredOf.has(id),
     );
+    const contribution = this.#contribution(id);
     if (before) {
       if (task) this.#list(before, task, -1);
-      this.#addCheckout(before, contribution, -1);
+      this.#addCheckoutContribution(before, contribution, bucket, -1);
     }
     if (checkout) {
       this.#checkoutOf.set(id, checkout);
       if (task) this.#list(checkout, task, 1);
-      this.#addCheckout(checkout, contribution, 1);
+      this.#addCheckoutContribution(checkout, contribution, bucket, 1);
     } else this.#checkoutOf.delete(id);
     if (before) this.#checkout(before, upserts);
     if (checkout) this.#checkout(checkout, upserts);
@@ -955,26 +981,26 @@ export class EntityStates {
       : this.#own.has(id)
       ? `pending/${id}`
       : undefined;
-    if (wasClosed !== closed) {
-      const beforeCheckout = checkoutContribution(contribution, wasClosed);
-      const afterCheckout = checkoutContribution(contribution, closed);
-      if (JSON.stringify(beforeCheckout) !== JSON.stringify(afterCheckout)) {
-        const checkout = this.#checkoutOf.get(id);
-        if (checkout) {
-          this.#addCheckout(checkout, beforeCheckout, -1);
-          this.#addCheckout(checkout, afterCheckout, 1);
-          this.#checkout(checkout, upserts);
-        }
-        add(this.#global, beforeCheckout, -1);
-        add(this.#global, afterCheckout, 1);
-        const value = this.#aggregate("global", "global", this.#global, 0);
-        if (this.#set(value)) upserts.push(value);
-      }
-    }
     // Keep family supervision independent of the project-wide navigation lamp.
     // Both consume this one membership verdict and the same own contribution.
+    const checkout = this.#checkoutOf.get(id);
+    const hadOpenTasks = checkout
+      ? this.#checkoutHasOpenTasks(checkout)
+      : false;
     const discovered = root ? this.#discoveredScope(root) : undefined;
     const oldDiscovered = this.#discoveredOf.get(id);
+    const beforeBucket = sessionCheckoutFinishBucket(previous, !!oldDiscovered);
+    const nextAssignment = next
+      ? {
+        key: next,
+        ownerDirectory,
+        ...(closed ? { closed: true } : {}),
+      }
+      : undefined;
+    const afterBucket = sessionCheckoutFinishBucket(
+      nextAssignment,
+      !!discovered,
+    );
     if (oldDiscovered !== discovered) {
       if (oldDiscovered) {
         this.#adjustMembership(oldDiscovered, id, contribution, -1, tasks);
@@ -999,31 +1025,56 @@ export class EntityStates {
       );
     }
     if (
-      next &&
+      nextAssignment &&
       (before !== next || previous?.ownerDirectory !== ownerDirectory ||
         wasClosed !== closed)
     ) {
-      this.#assignments.set(id, {
-        key: next,
-        ownerDirectory,
-        ...(closed ? { closed: true } : {}),
-      });
-    } else if (!next) this.#assignments.delete(id);
-    if (before === next) return;
-    if (oldDiscovered && oldDiscovered === discovered) {
-      if (before === taskEntityID("session", id)) {
-        this.#removeDiscoveredRoot(discovered, id);
+      this.#assignments.set(id, nextAssignment);
+    } else if (!nextAssignment) this.#assignments.delete(id);
+    if (before !== next) {
+      if (oldDiscovered && oldDiscovered === discovered) {
+        if (before === taskEntityID("session", id)) {
+          this.#removeDiscoveredRoot(discovered, id);
+        }
+        tasks.add(discovered);
       }
-      tasks.add(discovered);
+      if (before) {
+        this.#adjustMembership(before, id, contribution, -1, tasks);
+        if (checkout) this.#list(checkout, before, -1);
+      }
+      if (next) {
+        this.#adjustMembership(next, id, contribution, 1, tasks);
+        if (checkout) this.#list(checkout, next, 1);
+      }
     }
-    const checkout = this.#checkoutOf.get(id);
-    if (before) {
-      this.#adjustMembership(before, id, contribution, -1, tasks);
-      if (checkout) this.#list(checkout, before, -1);
+    const hasOpenTasks = checkout
+      ? this.#checkoutHasOpenTasks(checkout)
+      : false;
+    if (beforeBucket !== afterBucket) {
+      if (checkout) {
+        this.#addCheckoutContribution(checkout, contribution, beforeBucket, -1);
+        this.#addCheckoutContribution(checkout, contribution, afterBucket, 1);
+      }
+      const beforeGlobal = checkoutContribution(
+        contribution,
+        beforeBucket === "suppressed",
+      );
+      const afterGlobal = checkoutContribution(
+        contribution,
+        afterBucket === "suppressed",
+      );
+      if (JSON.stringify(beforeGlobal) !== JSON.stringify(afterGlobal)) {
+        add(this.#global, beforeGlobal, -1);
+        add(this.#global, afterGlobal, 1);
+        const value = this.#aggregate("global", "global", this.#global, 0);
+        if (this.#set(value)) upserts.push(value);
+      }
     }
-    if (next) {
-      this.#adjustMembership(next, id, contribution, 1, tasks);
-      if (checkout) this.#list(checkout, next, 1);
+    if (
+      checkout &&
+      (beforeBucket !== afterBucket || hadOpenTasks !== hasOpenTasks)
+    ) {
+      this.#checkout(checkout, upserts);
     }
   }
 
@@ -1199,43 +1250,130 @@ export class EntityStates {
       this.#delta(task, before, -1, tasks);
       this.#delta(task, after, 1, tasks);
     }
-    const closed = !!assignment?.closed;
-    const beforeCheckout = checkoutContribution(before, closed);
-    const afterCheckout = checkoutContribution(after, closed);
+    const bucket = sessionCheckoutFinishBucket(
+      assignment,
+      this.#discoveredOf.has(id),
+    );
     const checkout = this.#checkoutOf.get(id);
     if (checkout) {
-      this.#addCheckout(checkout, beforeCheckout, -1);
-      this.#addCheckout(checkout, afterCheckout, 1);
+      this.#addCheckoutContribution(checkout, before, bucket, -1);
+      this.#addCheckoutContribution(checkout, after, bucket, 1);
       this.#checkout(checkout, upserts);
     }
-    add(this.#global, beforeCheckout, -1);
-    add(this.#global, afterCheckout, 1);
+    const beforeGlobal = checkoutContribution(before, bucket === "suppressed");
+    const afterGlobal = checkoutContribution(after, bucket === "suppressed");
+    add(this.#global, beforeGlobal, -1);
+    add(this.#global, afterGlobal, 1);
     const value = this.#aggregate("global", "global", this.#global, 0);
     if (this.#set(value)) upserts.push(value);
   }
   /** Place durable unseen activity without constructing or admitting a row. */
   restoredFinish(id: string, checkout?: string): readonly string[] {
+    let bucket: "direct" | "unlisted" = "unlisted";
     if (checkout !== undefined) {
       if (this.#own.has(id)) return [];
       const member = this.membership(id);
-      if (member?.kind === "assigned" && this.taskClosed(member.taskID)) {
+      if (member?.kind === "assigned") {
+        if (this.taskClosed(member.taskID)) checkout = undefined;
+        else bucket = "direct";
+      } else if (this.#checkoutHasOpenTasks(checkout)) {
         checkout = undefined;
       }
     }
     const previous = this.#restoredFinishes.get(id);
-    if (previous === checkout) return [];
+    if (
+      previous?.checkout === checkout &&
+      (checkout === undefined || previous?.bucket === bucket)
+    ) {
+      return [];
+    }
     const contribution: Contribution = {
       counts: own("finished", true),
       dependencies: 0,
       graced: 0,
       requests: [],
     };
-    if (previous !== undefined) this.#addCheckout(previous, contribution, -1);
+    if (previous !== undefined) {
+      this.#addCheckoutContribution(
+        previous.checkout,
+        contribution,
+        previous.bucket,
+        -1,
+      );
+    }
     if (checkout !== undefined) {
-      this.#restoredFinishes.set(id, checkout);
-      this.#addCheckout(checkout, contribution, 1);
+      this.#restoredFinishes.set(id, { checkout, bucket });
+      this.#addCheckoutContribution(checkout, contribution, bucket, 1);
     } else this.#restoredFinishes.delete(id);
-    return [previous, checkout].filter((leaf) => leaf !== undefined);
+    return [previous?.checkout, checkout].filter((leaf) => leaf !== undefined);
+  }
+
+  #checkoutHasOpenTasks(checkout: string): boolean {
+    if (this.hasOpenTasks(checkout)) return true;
+    const listed = this.#listed.get(checkout);
+    if (!listed) return false;
+    for (const task of listed.keys()) {
+      if (
+        task.startsWith("task/") &&
+        !this.taskClosed(task.slice("task/".length))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #addUnlistedFinish(
+    checkout: string,
+    finished: number,
+    unseen: number,
+    sign: 1 | -1,
+  ): void {
+    if (!finished && !unseen) return;
+    const current = this.#unlistedCheckoutFinishes.get(checkout) ??
+      { finished: 0, unseen: 0 };
+    current.finished += sign * finished;
+    current.unseen += sign * unseen;
+    if (current.finished || current.unseen) {
+      this.#unlistedCheckoutFinishes.set(checkout, current);
+    } else this.#unlistedCheckoutFinishes.delete(checkout);
+  }
+
+  #addCheckoutContribution(
+    checkout: string,
+    value: Contribution,
+    bucket: CheckoutFinishBucket,
+    sign: 1 | -1,
+  ): void {
+    this.#addCheckout(
+      checkout,
+      checkoutContribution(value, bucket !== "direct"),
+      sign,
+    );
+    if (bucket === "unlisted") {
+      this.#addUnlistedFinish(
+        checkout,
+        value.counts.finished,
+        value.counts.unseen,
+        sign,
+      );
+    }
+  }
+
+  #effectiveCheckoutTally(
+    checkout: string,
+    suppressUnlisted = this.#checkoutHasOpenTasks(checkout),
+  ): Tally {
+    const base = this.#checkoutTallies.get(checkout);
+    const unlisted = suppressUnlisted
+      ? undefined
+      : this.#unlistedCheckoutFinishes.get(checkout);
+    if (!unlisted) return base ?? tally();
+    const combined = tally();
+    if (base) add(combined, base, 1);
+    combined.counts.finished += unlisted.finished;
+    combined.counts.unseen += unlisted.unseen;
+    return combined;
   }
 
   #addCheckout(checkout: string, value: Contribution, sign: 1 | -1): void {
@@ -1261,7 +1399,7 @@ export class EntityStates {
     const value = this.#aggregate(
       "checkout",
       directory,
-      this.#checkoutTallies.get(directory) ?? tally(),
+      this.#effectiveCheckoutTally(directory),
       this.#forms.get(directory) ?? 0,
       this.#checkoutOperations.get(directory),
       this.#checkoutDependencies.get(directory) ?? 0,
@@ -1277,9 +1415,17 @@ export class EntityStates {
     let forms = 0;
     let dependencies = 0;
     const operations: ("working" | "blocked")[] = [];
-    for (const leaf of leaves) {
-      const local = this.#checkoutTallies.get(leaf);
-      if (local) add(members, local, 1);
+    const leafList = [...leaves];
+    const suppressUnlisted = leafList.some((leaf) =>
+      this.#checkoutHasOpenTasks(leaf)
+    );
+    for (const leaf of leafList) {
+      if (
+        this.#checkoutTallies.has(leaf) ||
+        (!suppressUnlisted && this.#unlistedCheckoutFinishes.has(leaf))
+      ) {
+        add(members, this.#effectiveCheckoutTally(leaf, suppressUnlisted), 1);
+      }
       forms += this.#forms.get(leaf) ?? 0;
       dependencies += this.#checkoutDependencies.get(leaf) ?? 0;
       const operation = this.#checkoutOperations.get(leaf);
