@@ -286,6 +286,10 @@ export class V2TranscriptReports {
     }
   }
 
+  snapshotted(session: string): boolean {
+    return this.#snapshots.has(session);
+  }
+
   snapshot(session: string, messages: MappedMessage[]): void {
     if (this.#snapshots.has(session) || this.target.stream() === undefined) {
       return;

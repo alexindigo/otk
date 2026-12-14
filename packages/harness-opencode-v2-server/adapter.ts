@@ -678,6 +678,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         if (count) this.#reportPendingCoverage(id);
         if (!count) this.#errors.release(id);
       },
+      holdTranscript: (id, held) => this.transcript.hold(id, held),
       resumeTranscript: (id, from) => this.transcript.replay.since(id, from),
       hydrate: (keys, signal = new AbortController().signal) =>
         this.#hydrate(keys, signal),

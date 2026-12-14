@@ -346,6 +346,7 @@ export class Transcript {
   >();
   /** Sessions whose held running compaction preview is already invalidated. */
   #staleCompactions = new Set<string>();
+  #holds = new Map<string, AbortController>();
   /** Live lifecycle authority, never replaced by historical mapping. */
   #compactions = new Map<
     string,
@@ -1186,6 +1187,35 @@ export class Transcript {
     }
   }
 
+  /** A helper hold subscribes without a viewer page read: snapshot the held
+   * session's newest facts into the report port once per subscription. */
+  hold(id: string, held: boolean): void {
+    ids.decode(id);
+    if (!held) {
+      this.#releaseHold(id);
+      return;
+    }
+    if (
+      !this.#reports || !this.#subscriptions.has(id) || this.#holds.has(id) ||
+      this.#reports.snapshotted(id)
+    ) return;
+    const controller = new AbortController();
+    this.#holds.set(id, controller);
+    this.readPageFacts(id, undefined, controller.signal).catch((error) => {
+      if (!controller.signal.aborted) this.options.diagnostic(error);
+    }).finally(() => {
+      if (this.#holds.get(id) === controller) this.#holds.delete(id);
+    });
+  }
+
+  #releaseHold(id?: string): void {
+    for (const [key, controller] of this.#holds) {
+      if (id !== undefined && key !== id) continue;
+      this.#holds.delete(key);
+      controller.abort();
+    }
+  }
+
   #releaseViewBoundary(id: string): void {
     if (!this.replay.retireView(id)) this.#releaseBoundary(id);
   }
@@ -1240,6 +1270,7 @@ export class Transcript {
   }
 
   #releaseSubscriberWork(id?: string): void {
+    this.#releaseHold(id);
     this.#releaseShellLookups(id);
     this.#releaseHistory(id);
     this.colors?.release(id);

@@ -67,6 +67,7 @@ import type {
   FormRequest,
   HarnessProblem,
   HarnessState,
+  HelperSummary,
   Message,
   Part,
   RunStatus,
@@ -967,6 +968,16 @@ export function staleCheckpointParts(
   return kept;
 }
 
+/** Choose the helper summary attached to an acquired page. A ready live
+ * summary from reported child facts wins over an unavailable index summary. */
+export function pageHelperSummary(
+  indexed: HelperSummary | undefined,
+  live: HelperSummary | undefined,
+): HelperSummary | undefined {
+  if (indexed?.state === "unavailable" && live?.state === "ready") return live;
+  return indexed ?? live;
+}
+
 export function createReportBridge(
   {
     sink,
@@ -1771,7 +1782,10 @@ export function createReportBridge(
     }
     const summaries: MessagePage["helpers"] = {};
     for (const { child } of pageHelperLinks(id, page.items)) {
-      const summary = sink.index?.helper(child) ?? helpers.display(child);
+      const summary = pageHelperSummary(
+        sink.index?.helper(child),
+        helpers.display(child),
+      );
       if (summary) summaries[child] = summary;
     }
     attachPageHelpers(page, summaries);

@@ -141,3 +141,74 @@ Deno.test("the legacy report host delivers transcript operations to the start si
     await core.stop();
   }
 });
+
+Deno.test("a helper hold subscribes the child and then asks its adapter for the held facts", async function testHeldChild() {
+  const publication = new TranscriptPublication({
+    replayops: 16,
+    replaybytes: 30000,
+  });
+  const binding = legacyReportBinding({
+    publication,
+    holdChildren: true,
+    now: () => 0,
+    diagnostic: () => {},
+  });
+  const parent = "tstv1-parent" as SessionID;
+  const child = "tstv1-child" as SessionID;
+  const calls: unknown[][] = [];
+  const core = {
+    start() {
+      publication.subscriptions(parent, 1);
+      const { stream } = binding.report.open({});
+      binding.report.transcript({
+        stream,
+        session: parent,
+        upsert: {
+          messages: [{
+            id: "reply",
+            role: "assistant",
+            time: { created: 1 },
+            parts: [{
+              id: "task",
+              kind: "tool",
+              call: {
+                callID: "task",
+                kind: "task",
+                status: "running",
+                time: {},
+                childSessionID: child,
+              },
+            }],
+          }],
+        },
+      });
+      return Promise.resolve();
+    },
+    stop() {
+      return Promise.resolve();
+    },
+    subscriptions(id: string, count: number) {
+      calls.push(["subscriptions", id, count]);
+    },
+    holdTranscript(id: string, held: boolean) {
+      calls.push(["hold", id, held]);
+    },
+  } as unknown as HarnessCore;
+  binding.bind(core);
+  await core.start({
+    index: new IndexStore(),
+    connection() {},
+    indexReset() {},
+    indexUpsert() {},
+    indexRemove() {},
+    bootstrapComplete() {},
+    content() {},
+    invalidate() {},
+  });
+  try {
+    assertEquals(calls, [["subscriptions", child, 1], ["hold", child, true]]);
+  } finally {
+    await core.stop();
+    publication.stop();
+  }
+});
