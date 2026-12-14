@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { readTranscriptPage } from "@otk/harness";
 import type {
+  MessageFact,
   MessagePageFacts,
   MessagesListResult,
   MessagesScalarsInput,
@@ -35,7 +36,7 @@ import {
   withHelperProgress,
 } from "@otk/protocol";
 import type { Messages, NativeMessage } from "./messages.ts";
-import type { Session } from "./types.ts";
+import type { Info, RawPart, Session } from "./types.ts";
 import {
   assistantSettled,
   mapMessage,
@@ -133,6 +134,26 @@ function scalarFacts(metadata?: TranscriptMetadata): MessagePageFacts {
     replyRanges: metadata?.boundaries.length ? metadata.boundaries : undefined,
     questionSteps: metadata?.questionSteps,
   };
+}
+
+function scopedReplyRanges(
+  items: readonly MessageFact[],
+): MessagePageFacts["replyRanges"] {
+  const turns = new Set(items.map(function turn(message) {
+    return message.role === "assistant"
+      ? message.replyTo ?? message.id
+      : message.id;
+  }));
+  return Array.from(turns, function complete(turnID) {
+    return { turnID, complete: true };
+  });
+}
+
+function isStreamingText(info: Info, part: RawPart): boolean {
+  return info.role === "assistant" && !info.summary &&
+    !assistantSettled(info) &&
+    !part.synthetic && (part.type === "text" || part.type === "reasoning") &&
+    part.time?.start !== undefined;
 }
 
 function encode(value: Cursor): string {
@@ -247,6 +268,7 @@ export class Transcript {
       scopedRecovery?(id: string): boolean;
       reconciled?(id: string, messageID: string, partID?: string): void;
       reader: Messages;
+      openText?(id: string, message: string, part: string): string | undefined;
       requested?(): void;
       policy?: { prefetchms: number; prefetchbytes: number };
       prefetch?(
@@ -647,7 +669,13 @@ export class Transcript {
       ? bareSnapshotSession(owner.raw)
       : await this.#info(owner);
     owned.throwIfAborted();
-    return { items, page: { session: sessionReadFact(session) } };
+    return {
+      items,
+      page: {
+        session: sessionReadFact(session),
+        replyRanges: scopedReplyRanges(items),
+      },
+    };
   }
   async readSnapshotMetadata(
     id: string,
@@ -836,6 +864,7 @@ export class Transcript {
         signal,
       );
       signal.throwIfAborted();
+      const liveText = new Map<RawPart, string>();
       let items = await Promise.all(
         page.items.filter(({ info }) => !cutoff || info.id < cutoff).map(
           (raw) => {
@@ -848,17 +877,23 @@ export class Transcript {
             }
             return this.options.decorate(
               mapMessage(raw.info, raw.parts, undefined, (part) => {
-                if (
-                  snapshot || !projected || raw.info.role !== "assistant" ||
-                  raw.info.summary ||
-                  raw.info.role === "assistant" && assistantSettled(raw.info) ||
-                  part.synthetic ||
-                  (part.type !== "text" && part.type !== "reasoning") ||
-                  part.time?.start === undefined
-                ) {
+                if (snapshot || !isStreamingText(raw.info, part)) {
                   return mapPart(part);
                 }
-                if (part.time?.end !== undefined) {
+                const ended = part.time?.end !== undefined;
+                if (factsOnly && !ended) {
+                  const checkpoint = this.options.openText?.(
+                    id,
+                    raw.info.id,
+                    part.id,
+                  );
+                  if (checkpoint !== undefined) {
+                    liveText.set(part, checkpoint);
+                    return mapStreamingShell(part);
+                  }
+                }
+                if (!projected) return mapPart(part);
+                if (ended) {
                   this.options.reconciled?.(id, raw.info.id, part.id);
                   return projected.observePart(
                     id,
@@ -1017,6 +1052,7 @@ export class Transcript {
               raw?.info.role === "assistant" && !raw.info.summary
                 ? questionStep(raw.info, partClocks(raw.parts))
                 : undefined,
+              liveText,
             );
           }),
           older: older ?? undefined,

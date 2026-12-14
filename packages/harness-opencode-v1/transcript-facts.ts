@@ -102,13 +102,18 @@ export function transcriptMessageFact(
   message: MappedMessage,
   native: readonly RawPart[] = [],
   questions?: MessageFact["questions"],
+  liveText?: ReadonlyMap<RawPart, string>,
 ): MessageFact {
   const { id, role, time, source, sourceOrder } = message;
   const rawParts = new Map(native.map(function rawPart(raw) {
     return [raw.id, raw] as const;
   }));
   const parts = message.parts.map(function partFact(part) {
-    return transcriptPartFact(part, rawParts.get(part.id));
+    const raw = rawParts.get(part.id);
+    const checkpoint = raw && liveText?.get(raw);
+    return checkpoint === undefined
+      ? transcriptPartFact(part, raw)
+      : { ...transcriptPartFact(part), text: checkpoint };
   });
   const base = { id, role, time, source, sourceOrder, parts, questions };
   if (role === "user") {

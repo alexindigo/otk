@@ -636,8 +636,12 @@ export function hostContractAdapter(
   function changeLiveDemand(id: string, held: boolean, owner: Set<string>) {
     if (held) owner.add(id);
     else owner.delete(id);
+    synchronizeLiveDemand(id);
+  }
+
+  function synchronizeLiveDemand(id: string) {
     const after = directHolds.has(id) || childHolds.has(id) ||
-      archiveHolds.has(id);
+      archiveHolds.has(id) || (nativeHolds.has(id) && captures.has(id));
     if (nativeHolds.has(id) === after || life.signal.aborted) return;
     const live = adapter.capabilities?.["sessions.live"];
     const request = { ids: [id as SessionID] };
@@ -664,6 +668,7 @@ export function hostContractAdapter(
       if (--lifetime.count !== 0 || captures.get(id) !== lifetime) return;
       captures.delete(id);
       if (lifetime.retire) publication.resetClock(id);
+      synchronizeLiveDemand(id);
     };
   }
 

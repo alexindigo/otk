@@ -3405,6 +3405,58 @@ Deno.test("host rejects page scalars when their published capture is replaced", 
   }
 });
 
+Deno.test("last viewer release keeps an admitted scalar read on its native baseline", async function testPageBorrowKeepsNativeBaseline() {
+  const held = Promise.withResolvers<void>();
+  const published = Promise.withResolvers<void>();
+  const { harness, calls, sink } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function list() {
+      return Promise.resolve({
+        items: [],
+        page: { session },
+        scalarWitness: "held-native-cut",
+      });
+    },
+    {
+      async scalars() {
+        await held.promise;
+        return { page: { activePrompt: { messageID: "native-prompt" } } };
+      },
+    },
+  );
+  const { core } = harness;
+  await core.start(sink);
+  core.subscriptions(id, 1);
+  const reading = core.listMessages(id, {
+    publish() {
+      core.subscriptions(id, 0);
+      published.resolve();
+    },
+  });
+  function nativeDemand() {
+    return calls.filter(function changesDemand([event]) {
+      return event === "hold" || event === "release";
+    });
+  }
+  try {
+    await Promise.race([published.promise, reading]);
+    assertEquals(nativeDemand(), [["hold", { ids: [id] }]]);
+    held.resolve();
+    assertEquals((await reading).prompt?.id, "native-prompt");
+    assertEquals(nativeDemand(), [["hold", { ids: [id] }], ["release", {
+      ids: [id],
+    }]]);
+  } finally {
+    held.resolve();
+    await reading.catch(function failed() {});
+    await core.stop();
+  }
+});
+
 Deno.test("host keeps selection and reply coverage that come from outside the body page", async function testPageFacts() {
   const { harness, sink } = fixture(
     undefined,

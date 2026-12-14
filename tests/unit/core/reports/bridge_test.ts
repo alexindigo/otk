@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertStrictEquals } from "@std/assert";
 import { markdown } from "@otk/content";
 import type {
   MessageFact,
@@ -354,6 +354,9 @@ function fixture(
       calls.push(["disconnect"]);
     },
     discardText: function discardText() {},
+    part: function part() {
+      return undefined;
+    },
     observeOutput: function observeOutput(id, message, first, last) {
       calls.push(["output", id, message, first, last]);
     },
@@ -559,6 +562,45 @@ function liveFixture(
   });
   return { bridge, publication, ops, frames, stream: bridge.open({}).stream };
 }
+
+Deno.test("a held page reuses the parser output of its open stream part", function testHeldPageParseOwner() {
+  const { bridge, publication, stream } = liveFixture();
+  const id = "message";
+  const part = { kind: "text", id: "part" } as const;
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({
+      stream,
+      session,
+      snapshot: {
+        messages: [{
+          id,
+          role: "assistant",
+          time: { created: 1 },
+          parts: [part],
+        }],
+      },
+      append: [{
+        message: id,
+        part: part.id,
+        offset: 0,
+        text: "Event-owned text\n",
+      }],
+    });
+    const live = publication.part(session, id, part.id);
+    const result = bridge.projectHeldPageMessage(session, {
+      id,
+      role: "assistant",
+      time: { created: 1 },
+      parts: [{ ...part, text: "Checkpoint replaced by event" }],
+    });
+    const body = result.parts[0];
+    assert(body.kind === "text" && live?.kind === "text");
+    assertStrictEquals(body.blocks, live.blocks);
+  } finally {
+    publication.stop();
+  }
+});
 
 for (const kind of ["text", "reasoning"] as const) {
   Deno.test(`V2 acquired ${kind} checkpoint cannot consume the live start that owns append source`, function testCheckpointStart() {

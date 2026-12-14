@@ -574,6 +574,8 @@ export class OpencodeV1Adapter implements Harness {
         if (partID === undefined) this.#replyOutput.release(id, messageID);
       },
       reader: this.#messages,
+      openText: (session, message, part) =>
+        this.#textReports.openSource(session, message, part),
       policy: cfg.messages,
       requested: () => this.#catalogExecutor?.requested(),
       prefetch: (input, signal) =>

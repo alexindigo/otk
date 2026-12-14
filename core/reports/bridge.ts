@@ -85,6 +85,7 @@ type Publication = Pick<
   | "subscribed"
   | "open"
   | "observePart"
+  | "part"
   | "replaceFullPoint"
   | "append"
   | "partEnded"
@@ -384,6 +385,7 @@ function mergeSessionMetadata(
 export function messageFactToMessage(
   sessionID: SessionID,
   fact: MessageFact,
+  projectPart = partFactToPart,
 ): Message {
   const { id, source, sourceOrder } = fact;
   const base = {
@@ -393,7 +395,7 @@ export function messageFactToMessage(
     sessionID,
     time: { created: fact.time.created },
     parts: fact.parts.map(function convert(part) {
-      return partFactToPart(part, fact.role, fact.time.created);
+      return projectPart(part, fact.role, fact.time.created);
     }),
   };
   const model = fact.model &&
@@ -1444,7 +1446,24 @@ export function createReportBridge(
     session: SessionID,
     fact: MessageFact,
   ): Message {
-    const message = messageFactToMessage(session, fact);
+    const message = messageFactToMessage(
+      session,
+      fact,
+      function pagePart(part, role, now) {
+        if (
+          role === "assistant" && !fact.terminal &&
+          fact.time.completed === undefined &&
+          (part.kind === "text" || part.kind === "reasoning")
+        ) {
+          const owned = publication.part(session, fact.id, part.id);
+          if (
+            owned?.kind === part.kind && owned.stream?.mode === "appendable" &&
+            !owned.stream.recovering
+          ) return owned;
+        }
+        return partFactToPart(part, role, now);
+      },
+    );
     const retry = currentRetryOverCompletion(
       session,
       message,

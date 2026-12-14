@@ -889,28 +889,31 @@ Deno.test("transcript pages retain exact native continuation and reuse initial s
 });
 
 Deno.test("transcript cursors reject malformed, foreign-session and retired-epoch tokens before I/O", async () => {
-  const f = fixture();
-  const page = await f.adapter.core.listMessages("opcv1-s", {});
-  // Settle the independent initial directory read before counting invalid-cursor I/O.
-  await f.adapter.capabilities.agents!.listAgents("opcv1-s");
-  let count = f.reads.length;
-  for (const before of ["m10", "x".repeat(4097)]) {
+  const f = hostedFixture();
+  const { core } = f.adapter;
+  try {
+    core.subscriptions("opcv1-s", 1);
+    const page = await core.listMessages("opcv1-s", {});
+    // Settle the independent initial directory read before counting invalid-cursor I/O.
+    await f.adapter.capabilities.agents!.listAgents("opcv1-s");
+    let count = f.reads.length;
+    for (const before of ["m10", "x".repeat(4097)]) {
+      await assertRejects(() => core.listMessages("opcv1-s", { before }));
+      assertEquals(f.reads.length, count);
+    }
     await assertRejects(() =>
-      f.adapter.core.listMessages("opcv1-s", { before })
+      core.listMessages("opcv1-other", { before: page.older! })
     );
     assertEquals(f.reads.length, count);
+    core.subscriptions("opcv1-s", 0);
+    count = f.reads.length;
+    await assertRejects(() =>
+      core.listMessages("opcv1-s", { before: page.older! })
+    );
+    assertEquals(f.reads.length, count);
+  } finally {
+    await core.stop();
   }
-  await assertRejects(() =>
-    f.adapter.core.listMessages("opcv1-other", { before: page.older! })
-  );
-  assertEquals(f.reads.length, count);
-  f.adapter.core.subscriptions("opcv1-s", 0);
-  count = f.reads.length;
-  await assertRejects(() =>
-    f.adapter.core.listMessages("opcv1-s", { before: page.older! })
-  );
-  assertEquals(f.reads.length, count);
-  await f.adapter.core.stop();
 });
 
 Deno.test("rollback boundary resolution uses the authoritative page directory and returns only the visible history", async () => {
@@ -978,6 +981,9 @@ Deno.test("V1 single-body history skips cold revert reconstruction", async () =>
       scope: { messageIDs: ["m10"], bodyOnly: true },
     });
     assertEquals(reply.items.map((item) => item.id), ["m10"]);
+    assertEquals(reply.turns, {
+      m10: { boundary: { turnID: "m10", complete: true } },
+    });
     assertEquals(f.reads.map((url) => url.pathname), [
       "/session/s",
       "/session/s/message/m10",

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals, assertStrictEquals } from "@std/assert";
+import { NativeTextReports } from "../transcript-reports.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { mapMessage, mapPart, mapSession, mapStreamingShell } from "../map.ts";
 import { Client } from "../client.ts";
@@ -72,6 +73,8 @@ Deno.test("native active pages borrow event checkpoints before parsing their HTT
   const parsed =
     publication.open(id, raw.messageID, mapStreamingShell(raw), raw.text!)
       .blocks;
+  const native = new NativeTextReports(function ignoreReport() {});
+  native.start(id, raw.messageID, { id: raw.id, kind: "text" }, raw.text!);
   let textReads = 0;
   const fetched = {
     ...raw,
@@ -106,6 +109,7 @@ Deno.test("native active pages borrow event checkpoints before parsing their HTT
     raw: () => Promise.resolve(session),
     info: () => Promise.resolve(mapSession(session)),
     metadata: () => Promise.resolve({ boundaries: [] }),
+    openText: native.openSource.bind(native),
     decorate: (message) => message,
     summaries: () => ({}),
   });
@@ -119,6 +123,9 @@ Deno.test("native active pages borrow event checkpoints before parsing their HTT
       0,
       "HTTP source is not read and parsed before replacement by the event checkpoint",
     );
+    const facts = await transcript.readPageFacts(id);
+    assertEquals(facts.items[0].parts[0].text, raw.text);
+    assertEquals(textReads, 0, "contract facts also borrow event-owned text");
     const reasoning = {
       ...raw,
       type: "reasoning",
