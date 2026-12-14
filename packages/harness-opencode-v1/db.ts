@@ -8,9 +8,12 @@ import type { UsageMessage } from "@otk/protocol";
 import { reportedNumber, reportedTokens } from "./usage-values.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { runningDirectories, terminalSessions } from "./db-hints.ts";
+import { readMessageClock } from "./message-clock.ts";
+import { nativeFileIdentity } from "./native-file-identity.ts";
 /** Never creates or writes the harness database; schema checks name query columns. */
 export class BootstrapDb {
   #connection?: DatabaseSync | null;
+  #identity?: string;
   constructor(
     readonly file: string,
     readonly diagnostic: DiagnosticSink = () => {},
@@ -27,6 +30,7 @@ export class BootstrapDb {
   open(): void {
     if (this.#connection !== undefined) return;
     try {
+      this.#identity = nativeFileIdentity(this.file);
       const db = this.#connection = cachedStatements(
         new DatabaseSync(this.file, { readOnly: true }),
       );
@@ -46,6 +50,28 @@ export class BootstrapDb {
     } catch (e) {
       this.close();
       this.diagnostic("warn", "harness db: using API fallback", e);
+    }
+  }
+  /** A held native session is a point witness for the existing read-only file. */
+  messageClock(
+    id: string,
+    message: string,
+    directory: string,
+  ): ReturnType<typeof readMessageClock> | undefined {
+    const db = this.#db;
+    if (!db) return;
+    try {
+      if (nativeFileIdentity(this.file) !== this.#identity) return;
+      if (
+        !db.prepare("SELECT 1 FROM session WHERE id=? AND directory=?").get(
+          ids.decode(id),
+          directory,
+        )
+      ) return;
+      const clock = readMessageClock(db, id, message);
+      if (nativeFileIdentity(this.file) === this.#identity) return clock;
+    } catch {
+      // The stock point read remains available if the file or scalar query is unavailable.
     }
   }
   /** Candidate endpoints, qualified by the adapter's current native status. */

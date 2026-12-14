@@ -470,12 +470,13 @@ export class OpencodeV1Adapter implements Adapter {
       cfg.catalogs.statconcurrency,
       fetcher,
       (id) => this.#directory(id),
+      (id, message, directory) => this.#db.messageClock(id, message, directory),
     );
     const compatibilityReads = digest ?? executor;
     const catalogReads = cfg.admission ? executor : compatibilityReads;
     this.#catalogReads = catalogReads;
     this.#clocks = new MessageClocks(
-      compatibilityReads,
+      cfg.admission ? executor : compatibilityReads,
       cfg.messages.recoverypending,
       (id) => {
         if (!this.#stopped && this.#viewers.has(id)) {

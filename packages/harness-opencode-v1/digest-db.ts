@@ -15,6 +15,7 @@ import {
   terminalSessions,
   terminalSessionsFor,
 } from "./db-hints.ts";
+import { nativeFileIdentity } from "./native-file-identity.ts";
 import { promptEvidenceSQL } from "./records.ts";
 import { inheritedVariant } from "./selection.ts";
 import { questionStep } from "./turn-timing.ts";
@@ -110,8 +111,7 @@ export class DigestNativeDb {
     }
   }
   fileIdentity(): string {
-    const stat = Deno.statSync(this.file);
-    return `${stat.dev}:${stat.ino}:${stat.birthtime?.getTime() ?? ""}`;
+    return nativeFileIdentity(this.file);
   }
   hints(sessions: readonly string[]): string[] {
     this.observe?.("hints");

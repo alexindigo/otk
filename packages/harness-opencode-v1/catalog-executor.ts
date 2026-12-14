@@ -36,6 +36,11 @@ export class CatalogExecutor implements ProviderReadPort {
     readonly statconcurrency: number,
     readonly fetcher = fetch,
     readonly directory: (id: string) => string | undefined = () => undefined,
+    readonly clock?: (
+      session: string,
+      message: string,
+      directory: string,
+    ) => { lastOutput: number | null } | undefined,
   ) {}
   #start(): DigestScheduler {
     if (!this.#scheduler) {
@@ -81,6 +86,29 @@ export class CatalogExecutor implements ProviderReadPort {
   #lists?: SessionLists;
   requested(): void {
     this.#start().requested();
+  }
+  async #readClock(
+    client: Client,
+    session: string,
+    message: string,
+    signal: AbortSignal,
+  ): Promise<{ lastOutput: number | null }> {
+    const directory = this.directory(session);
+    const read = this.clock;
+    if (directory && read) {
+      const known = await client.readiness.run(
+        signal,
+        () => Promise.resolve(read(session, message, directory)),
+        "interactive",
+      );
+      if (known) return known;
+    }
+    const value = await new Messages(client, this.directory).get(
+      session,
+      message,
+      signal,
+    );
+    return messageOutput(value.parts);
   }
   prefetch(
     signal: AbortSignal,
@@ -172,14 +200,8 @@ export class CatalogExecutor implements ProviderReadPort {
                 (value) => execution.wait(value),
               );
             },
-            "message.clock": async (input, signal) =>
-              messageOutput(
-                (await new Messages(client, this.directory).get(
-                  input.sessionID,
-                  input.messageID,
-                  signal,
-                )).parts,
-              ),
+            "message.clock": (input, signal) =>
+              this.#readClock(client, input.sessionID, input.messageID, signal),
             ...catalogReaders(
               client,
               acquire,

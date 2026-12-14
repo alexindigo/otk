@@ -69,6 +69,39 @@ test("closing a bootstrap reader before its first read never opens SQLite", asyn
   assertEquals(diagnostics, 0);
 });
 
+test("a held message clock uses only the matching native file and directory", async function testHeldMessageClock() {
+  const file = await fixture(), db = new DatabaseSync(file);
+  try {
+    db.exec(`
+      CREATE TABLE session (id TEXT, directory TEXT, time_updated INTEGER);
+      CREATE TABLE message (id TEXT, session_id TEXT, data TEXT);
+      CREATE TABLE part (id TEXT, session_id TEXT, message_id TEXT, data TEXT);
+      INSERT INTO session VALUES ('s', '/workspace', 1);
+      INSERT INTO part VALUES
+        ('visible', 's', 'm', '{"type":"text","time":{"end":42}}'),
+        ('foreign', 'other', 'm', '{"type":"text","time":{"end":100}}');
+    `);
+  } finally {
+    db.close();
+  }
+  const reader = new BootstrapDb(file);
+  try {
+    assertEquals(reader.messageClock("opcv1-s", "m", "/other"), undefined);
+    assertEquals(reader.messageClock("opcv1-s", "empty", "/workspace"), {
+      lastOutput: null,
+    });
+    assertEquals(reader.messageClock("opcv1-s", "m", "/workspace"), {
+      lastOutput: 42,
+    });
+    await Deno.rename(file, file + ".retired");
+    const replacement = new DatabaseSync(file);
+    replacement.close();
+    assertEquals(reader.messageClock("opcv1-s", "m", "/workspace"), undefined);
+  } finally {
+    reader.close();
+  }
+});
+
 test("bootstrap DB degrades on missing schema without creating a missing database", async () => {
   const missing = await fixture(), reader = new BootstrapDb(missing);
   assertEquals(reader.possiblyRunningDirectories(0), undefined);

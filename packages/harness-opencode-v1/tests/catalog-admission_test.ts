@@ -53,3 +53,66 @@ Deno.test("V1 catalog reads wait for the hosted native permit and release it aft
     await executor.stop();
   }
 });
+
+Deno.test("a native clock uses the shared permit and only falls back for unknown facts", async function testClockAdmission() {
+  const settings = cfg();
+  const calls: string[] = [];
+  const executor = new CatalogExecutor(
+    {
+      ...settings,
+      admission: {
+        acquire({ lane }) {
+          calls.push(`acquire:${lane}`);
+          return Promise.resolve({
+            release() {
+              calls.push("release");
+            },
+          });
+        },
+      },
+    },
+    settings.digest,
+    1,
+    1,
+    function readNative(input) {
+      calls.push(`http:${new URL(String(input)).pathname}`);
+      return Promise.resolve(Response.json({
+        info: { id: "missing", sessionID: "s" },
+        parts: [{ type: "text", time: { end: 51 } }],
+      }));
+    },
+    function directory() {
+      return "/work";
+    },
+    function readPoint(id, message, directory) {
+      calls.push(`native:${id}:${message}:${directory}`);
+      return message === "known" ? { lastOutput: null } : undefined;
+    },
+  );
+  function clock(messageID: string) {
+    return executor.read("message.clock", {
+      sessionID: "opcv1-s",
+      messageID,
+    }, { owner: "clock", priority: "user" });
+  }
+  try {
+    assertEquals(await clock("known"), { lastOutput: null });
+    assertEquals(calls, [
+      "acquire:foreground",
+      "native:opcv1-s:known:/work",
+      "release",
+    ]);
+    calls.length = 0;
+    assertEquals(await clock("missing"), { lastOutput: 51 });
+    assertEquals(calls, [
+      "acquire:foreground",
+      "native:opcv1-s:missing:/work",
+      "release",
+      "acquire:foreground",
+      "http:/session/s/message/missing",
+      "release",
+    ]);
+  } finally {
+    await executor.stop();
+  }
+});
