@@ -45,6 +45,7 @@ import {
 } from "./publication-order.ts";
 import { DigestBatch } from "./batch.ts";
 import { DigestProgress } from "./progress.ts";
+import { helperObservation } from "./helper-observation.ts";
 import { diagnosticsLog } from "../diagnostics-log.ts";
 import { openProviderArea, providerAreaPath } from "./provider-area.ts";
 import { ReaderExecution, resolveReader } from "./reader-execution.ts";
@@ -71,6 +72,7 @@ let stopStorage: (() => void) | undefined;
 let nativeWaiting = 0;
 let nativePermitsWaiting = 0;
 let nativeUnavailable = false;
+let helperOnMessages = false;
 const nativeReads: Record<string, number> = {};
 
 let run: string | undefined,
@@ -648,6 +650,7 @@ async function start(
   }, 1000);
   try {
     const selected = selectDigestProvider(message.provider, message.native);
+    helperOnMessages = selected.helperOnMessages ?? false;
     readCodecs = selected.reads;
     isolatedReads = selected.isolatedReads;
     const create = () =>
@@ -1391,13 +1394,16 @@ function handle(message: ToWorker): void {
                     });
                     row = store!.summary([dirty.sessionID])[0];
                   }
-                  if (
-                    dirty.reason === "helper" || dirty.reason === "helper-hint"
-                  ) {
+                  const helper = helperObservation(
+                    helperOnMessages,
+                    dirty.reason,
+                    row,
+                  );
+                  if (helper) {
                     if (
                       sink!.requestHelper(
                         dirty.sessionID,
-                        dirty.reason === "helper",
+                        helper === "changed",
                       )
                     ) {
                       const identity = {
@@ -1409,16 +1415,20 @@ function handle(message: ToWorker): void {
                         interruptible: true,
                       };
                       if (
-                        dirty.reason !== "helper-hint" ||
+                        helper === "changed" ||
                         !scheduler!.promote(identity, "visible")
                       ) {
                         scheduler!.enqueue(
                           identity,
                           "visible",
-                          dirty.reason === "helper" ? dirty : undefined,
+                          helper === "changed" ? dirty : undefined,
                         );
                       }
                     }
+                  }
+                  if (
+                    dirty.reason === "helper" || dirty.reason === "helper-hint"
+                  ) {
                     if (!row) inventoryRevision++;
                     continue;
                   }

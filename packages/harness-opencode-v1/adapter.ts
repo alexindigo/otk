@@ -2762,27 +2762,6 @@ export class OpencodeV1Adapter implements Adapter {
             : {}),
         }]);
       }
-      if (
-        [
-          "message.updated",
-          "message.removed",
-          "message.part.updated",
-          "message.part.removed",
-        ].includes(type) &&
-        this.#cache.row(id)?.parentID
-      ) {
-        this.digest.observe(this.#connection, [{
-          sessionID: id,
-          revision,
-          reason: "helper",
-          messages: [
-            String(
-              p.messageID ?? (p.info as Info)?.id ??
-                (p.part as RawPart)?.messageID ?? "",
-            ),
-          ],
-        }]);
-      }
     }
     if (type === "server.instance.disposed") {
       this.#textReports.release();
