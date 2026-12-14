@@ -1609,8 +1609,9 @@ export class Transcript {
     }
   }
   disconnect(): void {
-    if (this.#reports) this.#reports.releaseText();
-    else this.#legacy?.publication.disconnect();
+    if (this.#reports) {
+      this.#reports.suspendText((id) => this.#subscriptions.has(id));
+    } else this.#legacy?.publication.disconnect();
     this.#archiveGeneration = crypto.randomUUID();
     this.#archiveBoundaries.clear();
     this.#retireBaseline();

@@ -549,11 +549,14 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
   };
   const first = Promise.withResolvers<{ message: MessageFact }>();
   const retry = Promise.withResolvers<{ message: MessageFact }>();
+  const settle = Promise.withResolvers<{ message: MessageFact }>();
   const unavailable = Promise.withResolvers<void>();
+  const replaced = Promise.withResolvers<void>();
   const ready = Promise.withResolvers<void>();
   const keys: { id: SessionID; messageID: string }[] = [];
   let replacement: Message | undefined;
-  const { harness, sink, reporter, liveStream, calls } = fixture(
+  let settled: Extract<ContentOp, { op: "part.upsert" }> | undefined;
+  const { harness, sink, reporter, liveStream, calls, publication } = fixture(
     undefined,
     true,
     environment,
@@ -565,7 +568,7 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
     {
       message: function getMessage(key) {
         keys.push(key);
-        return keys.length === 1 ? first.promise : retry.promise;
+        return [first, retry, settle][Math.min(keys.length, 3) - 1].promise;
       },
     },
   );
@@ -575,7 +578,15 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
     content(sessionID, op, clock) {
       sink.content(sessionID, op, clock);
       if (sessionID !== id) return;
-      if (op.op === "message.upsert") replacement = op.message;
+      if (op.op === "message.upsert") {
+        replacement = op.message;
+        if (
+          op.message.parts.some(function hasMissing(part) {
+            return part.id === "missing";
+          })
+        ) replaced.resolve();
+      }
+      if (op.op === "part.upsert" && op.part.id === "missing") settled = op;
       if (op.op !== "stream.recovery") return;
       if (op.state === "unavailable") unavailable.resolve();
       if (op.state === "ready") ready.resolve();
@@ -610,7 +621,16 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
         { ...part, generation: 1, state: "unavailable" },
       ]);
       assertEquals(page.items, pending.items);
-      assert(JSON.stringify(page.items).includes("trusted prefix"));
+      assertEquals(
+        page.items[0].parts.map(function part({ id }) {
+          return id;
+        }),
+        ["prefix"],
+      );
+      assertEquals(
+        publication.source("prefix", id, prefix.id),
+        "trusted prefix",
+      );
       assertEquals(keys, [key]);
     }
     const retried = await core.listMessages(id, { retryRecovery: true });
@@ -619,15 +639,18 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
     ]);
     assertEquals(keys, [key, key]);
     retry.resolve({ message: repaired });
-    await ready.promise;
+    await replaced.promise;
     assertEquals(
       replacement?.parts.map(function part({ id }) {
         return id;
       }),
       ["prefix", "missing"],
     );
-    assert(JSON.stringify(replacement).includes("repaired"));
-    assertEquals((await core.listMessages(id, {})).recovering, []);
+    assert(JSON.stringify(replacement).includes("repaired line"));
+    assert(!JSON.stringify(replacement).includes("unfinished tail"));
+    assertEquals((await core.listMessages(id, {})).recovering, [
+      { ...part, generation: 2, state: "recovering" },
+    ]);
     assertEquals(keys, [key, key]);
     assertEquals(
       calls.filter(function pageRead([name]) {
@@ -635,9 +658,28 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
       }).length,
       5,
     );
+    reporter.transcript({
+      ...scope,
+      ended: [{ message: prefix.id, part: "missing" }],
+    });
+    assert(JSON.stringify(settled).includes("unfinished tail"));
+    // The previous read releases the slot in its finally continuation.
+    for (let turn = 0; turn < 4; turn++) await Promise.resolve();
+    reporter.sessions({
+      stream: scope.stream,
+      activity: [{ session: id, state: "ended", reply: prefix.id }],
+    });
+    assertEquals(keys, [key, key, key]);
+    settle.resolve({
+      message: { ...repaired, time: { created: 1, completed: 2 } },
+    });
+    await ready.promise;
+    assertEquals((await core.listMessages(id, {})).recovering, []);
+    assertEquals(keys, [key, key, key]);
   } finally {
     first.resolve({ message: repaired });
     retry.resolve({ message: repaired });
+    settle.resolve({ message: repaired });
     await core.stop();
   }
 });

@@ -1020,6 +1020,40 @@ export function snapshotRemovals(
   return { messages, parts };
 }
 
+/** A native reply point is settled once it is terminal. */
+export function settledReplyFact(fact: MessageFact): boolean {
+  return fact.role === "assistant" &&
+    (fact.terminal === true || fact.time.completed !== undefined);
+}
+
+/** Open parts whose reconnect checkpoint is a stale prefix of the retained
+ * source. Native deltas are live-only, so a shorter checkpoint never
+ * replaces source the stream already delivered. */
+export function staleCheckpointParts(
+  parts: ReadonlyMap<string, TrackedPart>,
+  snapshot: TranscriptSnapshot,
+): Map<string, TrackedPart> {
+  const messages = new Map(snapshot.messages.map(function byID(message) {
+    return [message.id, message] as const;
+  }));
+  const kept = new Map<string, TrackedPart>();
+  for (const [id, part] of parts) {
+    if (!part.open) continue;
+    const [messageID, partID]: [string, string] = JSON.parse(id);
+    const message = messages.get(messageID);
+    if (!message) continue;
+    const fact = message.parts.find(function samePart(value) {
+      return value.id === partID;
+    });
+    if (!fact) continue;
+    const checkpoint = fact.text ?? "";
+    if (
+      checkpoint.length < part.text.length && part.text.startsWith(checkpoint)
+    ) kept.set(id, part);
+  }
+  return kept;
+}
+
 export function createReportBridge(
   {
     sink,
@@ -1111,6 +1145,7 @@ export function createReportBridge(
       apply: function apply({ session }, fact) {
         return applyRepair(session, fact);
       },
+      settled: settledReplyFact,
       publish: function publish(
         { session, messageID },
         partID,
@@ -1414,6 +1449,7 @@ export function createReportBridge(
       projectActivity(fact);
       if (state === "busy" && reply) publication.replyOpened(session, reply);
       if (state === "idle" || state === "ended") {
+        repair?.terminal(session, state === "ended" ? reply : undefined);
         if (reply) publication.replyEnded(session, reply);
         if (state === "idle") publication.sessionEnded(session, "idle");
         else if (outcome === "idle") publication.sessionEnded(session, "idle");
@@ -1841,8 +1877,15 @@ export function createReportBridge(
     }
   }
 
-  function resumeTranscript(session: SessionID, view: Transcript): void {
+  function resumeTranscript(
+    session: SessionID,
+    view: Transcript,
+    snapshot?: TranscriptSnapshot,
+  ): Map<string, TrackedPart> | undefined {
     if (!suspended.delete(session)) return;
+    const kept = snapshot
+      ? staleCheckpointParts(view.parts, snapshot)
+      : new Map<string, TrackedPart>();
     for (const [id, part] of view.parts) {
       if (!part.open) continue;
       const [messageID, partID]: [string, string] = JSON.parse(id);
@@ -1854,11 +1897,21 @@ export function createReportBridge(
         state: "ready",
       });
     }
-    publication.release(session);
+    if (!kept.size) publication.release(session);
+    else {
+      for (const id of view.parts.keys()) {
+        if (kept.has(id)) continue;
+        const [messageID, partID]: [string, string] = JSON.parse(id);
+        publication.discardText(session, messageID, partID);
+      }
+    }
     view.parts.clear();
+    for (const [id, part] of kept) view.parts.set(id, part);
     // The snapshot starts a new native generation: retire the pre-outage
     // baseline so only a page or continuation from this cut settles Latest.
+    // Retained source past a stale checkpoint continues in that generation.
     sink.invalidate(publication.invalidate(session));
+    return kept;
   }
 
   function recovery(id: SessionID, retry = false): MessagePage["recovering"] {
@@ -2052,6 +2105,7 @@ export function createReportBridge(
     for (const part of message.parts) {
       settleTrackedPart(session, view, message.id, part.id);
     }
+    if (terminal && !repairing) repair?.terminal(session, fact.id);
     const parts = replacing
       ? new Set<string>()
       : known.get(message.id)?.parts ?? new Set<string>();
@@ -2070,7 +2124,7 @@ export function createReportBridge(
   }
   function transcriptSnapshot(input: TranscriptReport, view: Transcript): void {
     if (!input.snapshot) return;
-    resumeTranscript(input.session, view);
+    resumeTranscript(input.session, view, input.snapshot);
     repair?.release(input.session);
     view.invalid = false;
     view.snapshot = true;
@@ -2211,6 +2265,8 @@ export function createReportBridge(
   ): void {
     for (const append of appends) {
       if (view.invalid || suspended.has(session)) return;
+      // A recovering part waits for its terminal re-read; deltas never rearm it.
+      if (repair?.owns(session, append.message, append.part)) continue;
       const partKey = key(append.message, append.part);
       const part = view.parts.get(partKey);
       if (part?.applied.get(append.offset) === append.text) continue;
@@ -2242,6 +2298,13 @@ export function createReportBridge(
           part.text += append.text;
           continue;
         }
+      }
+      // An unseeded delta is dropped, not opened over a checkpoint: the
+      // viewer's repair point owns the part until its terminal re-read.
+      if (repair && !view.invalid && publication.subscribed(session)) {
+        repair.request(session, append.message, append.part);
+        log({ report: "transcript.append", stream: view.stream, session });
+        continue;
       }
       // No previous identity is an unknown transcript change (G4). Match
       // existing recovery rather than assuming a text/reasoning kind from an ID.
@@ -2443,19 +2506,24 @@ export function createReportBridge(
       observeTranscript?.(input);
       stream.sessions.add(session);
       let view = transcripts.get(session);
-      if (view && view.stream !== input.stream && !input.snapshot) return;
+      const replace = view !== undefined && view.stream !== input.stream;
+      if (replace && !input.snapshot && !suspended.has(session)) return;
       for (const message of input.changed ?? []) {
         publication.replay.observeWitness(session, message);
       }
-      if (view && view.stream !== input.stream && input.snapshot) {
+      if (view && replace && input.snapshot) {
         retirePageEdits(session, view.stream);
-        resumeTranscript(session, view);
       }
-      if (!view || view.stream !== input.stream) {
+      const kept = view && replace && input.snapshot
+        ? resumeTranscript(session, view, input.snapshot)
+        : undefined;
+      // Full facts don't depend on the old offset baseline. They may arrive
+      // during suspension, but only a snapshot transfers append authority.
+      if (!view || (replace && input.snapshot)) {
         delivery.delete(session);
         view = {
           stream: input.stream,
-          parts: new Map(),
+          parts: new Map(kept),
           settling: new Map(),
           invalid: false,
           snapshot: false,

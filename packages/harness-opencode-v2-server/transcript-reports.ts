@@ -336,6 +336,15 @@ export class V2TranscriptReports {
     });
   }
 
+  /** Transport retirement ends snapshots, not the source a viewer retains:
+   * later deltas continue at its offsets. */
+  suspendText(retain: (session: string) => boolean): void {
+    this.#snapshots.clear();
+    for (const session of this.#text.keys()) {
+      if (!retain(session)) this.#text.delete(session);
+    }
+  }
+
   releaseText(session?: string): void {
     if (session === undefined) {
       this.#text.clear();
