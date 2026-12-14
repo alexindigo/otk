@@ -16,7 +16,12 @@ import type {
   SessionID,
   StreamID,
 } from "@otk/contract";
-import { DeliveryBackfill, DeliveryJoin, reviewActivity } from "@otk/harness";
+import {
+  createSerializedReview,
+  DeliveryBackfill,
+  DeliveryJoin,
+  reviewActivity,
+} from "@otk/harness";
 import {
   type DigestPolicy,
   type DigestPort,
@@ -96,6 +101,7 @@ export interface OpencodeV2ServerConfig {
   attachments?: import("@otk/protocol").AttachmentPolicy;
   claude?: ClaudeExternalRuntime;
   externalTools?: readonly ExternalToolRegistration[];
+  activityReviewMs?: number;
   report: ReportPort;
 }
 type MetadataRefresh = {
@@ -134,6 +140,7 @@ export class OpencodeV2ServerAdapter implements Harness {
   #index: import("@otk/harness").SessionIndexView = new SessionIndex();
   #running = new Map<string, number>();
   #activityReview?: Promise<void>;
+  #activityReviewGuard?: ReturnType<typeof createSerializedReview>;
   #finished = new Map<string, TerminalEvidence>();
   #deliveries?: DeliveryBackfill;
   #deliveryJoin?: DeliveryJoin;
@@ -217,19 +224,30 @@ export class OpencodeV2ServerAdapter implements Harness {
             state: "connected",
             runtimeVersion: this.#version,
           });
-          this.#activityReview = reviewActivity(client.signal, () => {
-            if (this.#running.size || this.#shells.sessions().length) {
-              const refresh = this.#refresh;
-              refresh?.request(
-                "activity-review",
-                (current) =>
-                  this.#reviewActivity(client, refresh.signal, current),
-              );
-            }
-          });
+          this.#activityReviewGuard?.cancel();
+          const review = this.#activityReviewGuard = createSerializedReview(
+            client.signal,
+            (signal, current) =>
+              this.#reviewActivity(
+                client,
+                signal,
+                () => current() && generation === this.#generation,
+              ),
+          );
+          this.#activityReview = reviewActivity(
+            client.signal,
+            async () => {
+              if (this.#running.size || this.#shells.sessions().length) {
+                await review.run();
+              }
+            },
+            config.activityReviewMs,
+          );
         },
         disconnected: (generation) => {
           this.#publicationEpoch++;
+          this.#activityReviewGuard?.cancel();
+          this.#activityReviewGuard = undefined;
           this.#refresh?.cancel();
           this.#metadataRefresh.clear();
           this.#activeRead = undefined;
@@ -663,6 +681,8 @@ export class OpencodeV2ServerAdapter implements Harness {
         this.#helperListener?.();
         this.#helperListener = undefined;
         await this.stream.stop();
+        this.#activityReviewGuard?.cancel();
+        this.#activityReviewGuard = undefined;
         await this.#activityReview;
         await this.#refresh?.stop();
         await this.transcript.stop();
@@ -2420,11 +2440,16 @@ export class OpencodeV2ServerAdapter implements Harness {
         ? await client.read(
           (api) => api.session.active({ signal }),
           signal,
-          "background",
+          "activity",
         )
         : {};
       if (!current() || revision !== this.#executionRevision) return;
-      const shellOwners = await this.#shells.reconcile(client, signal, current);
+      const shellOwners = await this.#shells.reconcile(
+        client,
+        signal,
+        current,
+        "activity",
+      );
       if (!current()) return;
       for (const [sid, run] of running) {
         // A later stream edge can own a successor even if the captured roster
@@ -2439,7 +2464,7 @@ export class OpencodeV2ServerAdapter implements Harness {
           raw = await client.read(
             (api) => api.session.get({ sessionID: sid }, { signal }),
             signal,
-            "background",
+            "activity",
           );
         } catch (error) {
           if (!(error instanceof V2MissingSession)) this.diagnostic(error);
