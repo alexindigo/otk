@@ -118,6 +118,7 @@ import { sessionActions } from "./session-actions.ts";
 import { sessionCreation } from "./session-creation.ts";
 import { sessionDirectory } from "./directory.ts";
 import { Messages } from "./messages.ts";
+import { readLocalProjects } from "./local-projects.ts";
 import { connectionPublication } from "./publication.ts";
 import { historyEntryFact } from "./history-mapping.ts";
 import { NativeTextReports } from "./transcript-reports.ts";
@@ -1114,11 +1115,32 @@ export class OpencodeV1Adapter implements Adapter {
     );
   }
   async readProjects(signal: AbortSignal): Promise<NativeProjectListResult> {
-    const inventory = await this.digest?.projects?.(this.#connection, signal);
-    if (!inventory) {
+    const connection = this.#connection;
+    const assertCurrent = () => {
+      signal.throwIfAborted();
+      if (connection !== this.#connection) {
+        throw new Error("Native project connection was replaced");
+      }
+    };
+    const inventory = await readLocalProjects(
+      this.client,
+      harnessDb(this.cfg),
+      signal,
+      {
+        batch: this.cfg.digest.batch,
+        assertCurrent,
+        yieldTurn: () => new Promise((resolve) => setTimeout(resolve, 0)),
+      },
+      (error) => this.diagnostic("warn", "native projects unavailable", error),
+      this.cfg.admission,
+    );
+    const result = inventory ??
+      await this.digest?.projects?.(connection, signal);
+    assertCurrent();
+    if (!result) {
       throw new HarnessError("unavailable", "Native projects unavailable");
     }
-    return projectFacts(inventory.projects);
+    return projectFacts(result.projects);
   }
   liveOutcomes(
     input: SessionsLiveInput,

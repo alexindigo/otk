@@ -6,12 +6,7 @@ import {
   v1SqlImageAttachment,
   v1SqlImageFacts,
 } from "./task-images.ts";
-import { runningDirectories } from "./db-hints.ts";
-import {
-  emptyProjectSeed,
-  projectFileMatches,
-  projectSeeds,
-} from "./project-seeds.ts";
+import { projectFileMatches, readProvenProjectSeeds } from "./project-seeds.ts";
 import { messageOutput, readMessageClock } from "./message-clock.ts";
 import { catalogReaders } from "./catalog-reads.ts";
 import { HistoryReader } from "./history.ts";
@@ -1094,72 +1089,41 @@ export class OpencodeV1DigestSink implements DigestSink {
   > {
     const connection = this.#connection;
     const native = this.#native;
-    const projects: import("@otk/harness").ProjectSeed[] = [];
-    if (!native) return { projects };
+    if (!native) return { projects: [] };
     try {
       const reported = await this.#client.json<
         import("./project-seeds.ts").NativeProjectRoot[]
       >("/project", { lane: "background", signal });
-      if (!projectFileMatches(native.db, reported)) return { projects };
+      if (!projectFileMatches(native.db, reported)) return { projects: [] };
       this.#projectVerified = true;
-      let after = "";
-      for (;;) {
-        signal.throwIfAborted();
-        if (
-          connection !== this.#connection ||
-          native.fileIdentity() !== native.identity
-        ) throw new Error("Project authority changed");
-        const page = projectSeeds(
-          native.db,
-          after,
-          this.policy.batch,
+      return await readProvenProjectSeeds(
+        function readWorkerProject<T>(select: (db: DatabaseSync) => T): T {
+          return select(native.db);
+        },
+        "opencode-v1:" + native.file,
+        reported,
+        {
           directory,
-          reported,
-          "opencode-v1:" + native.file,
-        );
-        if (!page.length) break;
-        projects.push(...page);
-        for (const project of page) {
-          if (project.hasSessions) {
-            this.#activeDirectories.add(project.directory);
-          } else this.#activeDirectories.delete(project.directory);
-        }
-        await publish?.(page);
-        after = page.at(-1)!.directory;
-        await this.wait(new Promise((resolve) => setTimeout(resolve, 0)));
-      }
-      if (directory === undefined) {
-        const known = new Set(projects.map((seed) => seed.directory));
-        for (const project of reported) {
-          if (project.id === "global" || project.worktree === "/") continue;
-          for (const root of [project.worktree, ...project.sandboxes ?? []]) {
-            if (known.has(root)) continue;
-            known.add(root);
-            const empty = emptyProjectSeed(
-              root,
-              reported,
-              "opencode-v1:" + native.file,
-            );
-            projects.push(empty);
-            await publish?.([empty]);
-          }
-        }
-      }
-      if (directory !== undefined && !projects.length) {
-        const empty = emptyProjectSeed(
-          directory,
-          reported,
-          "opencode-v1:" + native.file,
-        );
-        projects.push(empty);
-        await publish?.([empty]);
-      }
-      return {
-        projects,
-        hints: directory === undefined
-          ? runningDirectories(native.db, 0)
-          : undefined,
-      };
+          batch: this.policy.batch,
+          assertCurrent: () => {
+            signal.throwIfAborted();
+            if (
+              connection !== this.#connection || native !== this.#native ||
+              native.fileIdentity() !== native.identity
+            ) throw new Error("Project authority changed");
+          },
+          yieldTurn: () =>
+            this.wait(new Promise((resolve) => setTimeout(resolve, 0))),
+          publish: async (rows) => {
+            for (const project of rows) {
+              if (project.hasSessions) {
+                this.#activeDirectories.add(project.directory);
+              }
+            }
+            await publish?.(rows);
+          },
+        },
+      );
     } catch (error) {
       signal.throwIfAborted();
       this.storage.diagnostic(undefined, error);
