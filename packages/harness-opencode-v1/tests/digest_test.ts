@@ -15,6 +15,8 @@ import type { DigestPublication } from "@otk/harness";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import type { SessionID, Storage } from "@otk/contract";
 import { hydratedFacts } from "../hydrated-facts.ts";
+import { DeliveryObservations } from "../delivery-observations.ts";
+import { openReaderStorage } from "../../../core/digest/reader-storage.ts";
 
 const policy = {
   batch: 2,
@@ -260,6 +262,89 @@ test("V1 A10 terminal inventory rejects a replaced native file before certifying
     assertEquals(replaced, 1);
   } finally {
     f.close();
+  }
+});
+test("V1 A10 reader joins a durable native delivery hint to the exact terminal run", async function testNativeDeliveryObservation() {
+  const area = openReaderStorage(await tempDir("native-delivery-"));
+  const f = await fixture(undefined, undefined, area.storage);
+  const signal = new AbortController().signal;
+  const parentID = "opcv1-ses_one" as SessionID;
+  const childID = "opcv1-ses_child" as SessionID;
+  const hints = new DeliveryObservations(() => area.storage);
+  try {
+    f.native.exec(
+      "INSERT INTO session VALUES('ses_child','ses_one','/p','p','Child',1,20,NULL)",
+    );
+    const addMessage = f.native.prepare(
+      "INSERT INTO message(id,session_id,data) VALUES(?,?,?)",
+    );
+    addMessage.run(
+      "child-msg",
+      "ses_child",
+      JSON.stringify({
+        role: "assistant",
+        finish: "stop",
+        time: { created: 10, completed: 20 },
+      }),
+    );
+    addMessage.run(
+      "parent-msg",
+      "ses_one",
+      JSON.stringify({
+        role: "user",
+        time: { created: 30 },
+      }),
+    );
+    f.native.prepare("INSERT INTO part VALUES(?,?,?,?)").run(
+      "receipt",
+      "parent-msg",
+      "ses_one",
+      JSON.stringify({
+        type: "text",
+        synthetic: true,
+        text:
+          '<task id="ses_child" state="completed">\n<task_result>\nresult\n</task_result>\n</task>',
+      }),
+    );
+    await hints.remember({ parentID, witness: { id: "receipt" } }, signal);
+    await hints.remember({ parentID, witness: { id: "receipt" } }, signal);
+    const outcome = await f.sink.readerDeliveryScan(
+      2,
+      signal,
+      function unexpectedReplacement() {
+        throw new Error("The fixture file was never replaced");
+      },
+    );
+    const items = outcome.report?.sessions ?? [];
+    assertEquals(items.map(({ id }) => id), [childID]);
+    assertEquals(items[0].activity?.delivered, {
+      parentID,
+      receipt: "receipt",
+      terminal: 20,
+      runID: "child-msg",
+    });
+    assertEquals(await hints.pending(1, signal), []);
+    assertEquals(f.queries.scans, 0);
+
+    await f.sink.deleted(0, parentID, 1);
+    const retired = await f.sink.readerDeliveryScan(
+      2,
+      signal,
+      function unexpectedReplacement() {
+        throw new Error("The fixture file was never replaced");
+      },
+    );
+    assertEquals(
+      retired.report?.sessions?.map(({ id, activity }) => ({
+        id,
+        delivered: activity?.delivered,
+        withdrawn: activity?.withdrawn,
+      })),
+      [{ id: childID, delivered: undefined, withdrawn: ["delivered"] }],
+    );
+  } finally {
+    f.close();
+    area.close();
   }
 });
 test("requested metadata coverage is descending, inclusive and extensible without sweeping old baselines", async () => {

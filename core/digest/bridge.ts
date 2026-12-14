@@ -71,6 +71,7 @@ export interface DigestBridgeOptions {
   metadata?(
     entries: readonly SessionMetadata[],
     terminalInventory?: true,
+    deliveries?: import("./protocol.ts").ReaderDeliveries,
   ): void;
   section?: SectionObserver;
   pressure?(value: DigestPressure): void;
@@ -121,6 +122,7 @@ export class DigestBridge implements DigestPort {
   #run = "";
   #readerGeneration = 0;
   #readerReady = false;
+  #readerWakeScheduled = false;
   #opening?: AbortController;
   #replacement?: Promise<void>;
   #id = 0;
@@ -279,6 +281,19 @@ export class DigestBridge implements DigestPort {
       this.#post({ t: ready ? "reader.ready" : "reader.disconnected" });
     }
   }
+  readerStorageChanged(): void {
+    if (!this.options.managedReader || !this.#running || !this.#readerReady) {
+      return;
+    }
+    if (this.#readerWakeScheduled) return;
+    this.#readerWakeScheduled = true;
+    queueMicrotask(() => {
+      this.#readerWakeScheduled = false;
+      if (this.#running && this.#readerReady) {
+        this.#post({ t: "reader.storage.changed" });
+      }
+    });
+  }
   async #open(): Promise<void> {
     const opening = this.#opening = new AbortController();
     const native = await prepareReaderSetup(
@@ -377,7 +392,13 @@ export class DigestBridge implements DigestPort {
           if (
             !data.terminalInventory ||
             this.#readerReady && data.connection === this.#connection
-          ) this.options.metadata?.(data.entries, data.terminalInventory);
+          ) {
+            this.options.metadata?.(
+              data.entries,
+              data.terminalInventory,
+              data.readerDeliveries,
+            );
+          }
         } else this.#pending.get(data.id)?.receive(data);
       }
       if (

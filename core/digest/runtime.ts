@@ -12,6 +12,7 @@ import type { IndexStore } from "../index/store.ts";
 import type { InstanceRegistry, InstanceRuntime } from "../instances.ts";
 import { DigestBridge, type DigestBridgeOptions } from "./bridge.ts";
 import { openInstanceStorage } from "./reader-storage.ts";
+import type { ReaderDeliveries } from "./protocol.ts";
 
 /** Composition of a single runtime's transport and generation-bound publications. */
 export class InstanceDigest {
@@ -25,6 +26,10 @@ export class InstanceDigest {
     return (this.#adapterArea ??= openInstanceStorage(
       this.descriptor.digestStatePath,
       this.#provider,
+      {
+        committed: this.bridge.readerStorageChanged.bind(this.bridge),
+        busy: this.bridge.options.policy,
+      },
     )).storage;
   }
 
@@ -76,18 +81,28 @@ export class InstanceDigest {
         (() => diagnostics.admission!(instance)),
       diagnostic: (error) =>
         diagnostic("warn", `session digest (${instance})`, error),
-      metadata: (entries, terminalInventory) => {
+      metadata: (entries, terminalInventory, deliveries) => {
         const index = this.#index;
         if (!index) return;
         const admitted = terminalInventory
-          ? entries.filter(({ id }) => !index.get(id)?.deleted)
+          ? entries.filter(({ id }) =>
+            !index.get(id)?.deleted &&
+            (!deliveries?.[id]?.existingOnly || !!index.getMetadata(id))
+          )
           : entries;
         index.upsertCatalog(admitted, (entry, current) => {
-          if (terminalInventory) return mergeTerminalInventory(entry, current);
+          if (terminalInventory) {
+            return mergeTerminalInventory(
+              entry,
+              current,
+              deliveries?.[entry.id],
+            );
+          }
           if (!current) return entry;
           if (
             options.keepNewerMetadata && current.timeUpdated > entry.timeUpdated
           ) {
+            if (options.managedReader) return current;
             return {
               ...current,
               activity: {
@@ -96,7 +111,7 @@ export class InstanceDigest {
               },
             };
           }
-          return {
+          const merged = {
             ...entry,
             status: current.status,
             retry: current.retry,
@@ -106,9 +121,14 @@ export class InstanceDigest {
               ...entry.activity,
               ...current.activity,
               ...latestTerminal(entry.activity, current.activity),
-              delivered: entry.activity?.delivered,
+              delivered: options.managedReader
+                ? current.activity?.delivered
+                : entry.activity?.delivered,
             },
           };
+          return options.managedReader
+            ? mergeReaderDelivery(merged, undefined)
+            : merged;
         });
       },
       publish: ({ sessionID, revision, delta }) => {
@@ -150,13 +170,14 @@ export class InstanceDigest {
 /** Historical evidence cannot clear active work, requests or a newer finish. */
 function mergeTerminalInventory(
   entry: SessionMetadata,
-  current?: SessionMetadata,
+  current: SessionMetadata | undefined,
+  patch: ReaderDeliveries[string] | undefined,
 ): SessionMetadata {
-  if (!current) return entry;
+  if (!current) return mergeReaderDelivery(entry, patch);
+  if ("deleted" in current && current.deleted) return current;
+  if (patch?.existingOnly) return mergeReaderDelivery(current, patch);
   const latest = current.timeUpdated >= entry.timeUpdated ? current : entry;
-  const terminal = latestTerminal(entry.activity, current.activity);
-  const delivered = entry.activity?.delivered ?? current.activity?.delivered;
-  return {
+  return mergeReaderDelivery({
     ...latest,
     status: current.status,
     retry: current.retry,
@@ -164,14 +185,32 @@ function mergeTerminalInventory(
     activityAuthority: current.activityAuthority,
     activity: {
       ...current.activity,
-      ...terminal,
-      ...(delivered && delivered.parentID === latest.parentID &&
-          delivered.runID === terminal?.runID &&
-          delivered.terminal === terminal?.terminal
-        ? { delivered }
-        : { delivered: undefined }),
+      ...latestTerminal(entry.activity, current.activity),
     },
-  };
+  }, patch);
+}
+
+function mergeReaderDelivery(
+  row: SessionMetadata,
+  patch: ReaderDeliveries[string] | undefined,
+): SessionMetadata {
+  const current = row.activity?.delivered;
+  function matches(receipt: NonNullable<typeof current>): boolean {
+    return receipt.parentID === row.parentID &&
+      receipt.runID === row.activity?.runID &&
+      receipt.terminal === row.activity?.terminal;
+  }
+  const incoming = patch?.receipt;
+  const receipt = incoming && matches(incoming)
+    ? incoming
+    : incoming !== null && current && matches(current)
+    ? current
+    : undefined;
+  if (receipt === current) return row;
+  const activity = { ...row.activity };
+  if (receipt) activity.delivered = receipt;
+  else delete activity.delivered;
+  return { ...row, activity };
 }
 
 type InboxReplay = {

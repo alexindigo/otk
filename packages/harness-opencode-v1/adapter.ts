@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { contractProjectEditor, projectEditor } from "./project-edit.ts";
 import { nativeProjectMetadata } from "./project-presentation.ts";
-import { DeliveryBackfill, DeliveryJoin, reviewActivity } from "@otk/harness";
+import { reviewActivity } from "@otk/harness";
+import {
+  type DeliveryObservation,
+  DeliveryObservations,
+} from "./delivery-observations.ts";
 import {
   type DiagnosticSink,
   errorMessage,
@@ -996,22 +1000,6 @@ export class OpencodeV1Adapter implements Adapter {
       task: Promise.resolve(),
     };
     this.#sink = this.#publication(run.controller.signal);
-    if (this.digest) {
-      this.#deliveryJoin = new DeliveryJoin(
-        this.digest,
-        (id, fact) => this.#applyDelivered(id, fact),
-        (error) =>
-          this.diagnostic("warn", "delivery evidence unavailable", error),
-        this.digest.publishrows ?? this.cfg.digest.publishrows,
-        (id) => {
-          const entry = this.#cache.row(id);
-          const runID = entry?.activity?.runID;
-          return entry?.parentID && runID
-            ? { parentID: entry.parentID, runID }
-            : undefined;
-        },
-      );
-    }
     const opening = this.#retention.open().then(() => this.digest?.start());
     run.task = opening.then(async () => {
       if (!run.controller.signal.aborted) {
@@ -1149,7 +1137,7 @@ export class OpencodeV1Adapter implements Adapter {
         terminal: fact.activity?.terminal,
       });
     }
-    for (const parent of parents) this.#deliveries?.request(parent);
+    for (const parentID of parents) this.#observeDelivery({ parentID });
     return Promise.resolve({ items });
   }
   #publication(signal: AbortSignal): Publication {
@@ -1170,21 +1158,8 @@ export class OpencodeV1Adapter implements Adapter {
       const permissions = [...this.#permissions.values()].filter((p) =>
         p.request.sessionID === entry.id && p.generation === this.#connection
       ).map((p) => p.request.id);
-      // Delivery is the digest store's durable fact. A published entry
-      // carries the last fact joined from that store; rows never replace it.
-      const published = this.#cache.row(entry.id);
-      const delivered = published
-        ? published.activity?.delivered
-        : entry.activity?.delivered;
       const terminal = this.#terminals.get(entry.id);
       const execution = this.#liveWork.get(entry.id);
-      if (
-        entry.parentID && terminal?.terminal &&
-        (!delivered || delivered.parentID !== entry.parentID ||
-          (terminal.runID
-            ? terminal.runID !== delivered.runID
-            : terminal.terminal !== delivered.terminal))
-      ) this.#deliveryJoin?.request([entry.id]);
       return ({
         ...entry,
         activity: {
@@ -1198,7 +1173,6 @@ export class OpencodeV1Adapter implements Adapter {
               entry.activity.terminalOrigin === "historical"
             ? { terminalOrigin: "historical" as const }
             : {}),
-          delivered,
           work: {
             keys: execution ? [execution.key] : [],
             fresh: !signal.aborted &&
@@ -1397,25 +1371,21 @@ export class OpencodeV1Adapter implements Adapter {
       );
     }
   }
-  #deliveries?: DeliveryBackfill;
-  #deliveryJoin?: DeliveryJoin;
-  #applyDelivered(
-    id: string,
-    fact: import("@otk/protocol").DeliveredEvidence | undefined,
-  ): void {
-    const entry = this.#cache.row(id);
-    if (
-      !this.#run || !entry ||
-      JSON.stringify(entry.activity?.delivered) === JSON.stringify(fact)
-    ) return;
-    this.#reportSessions([{
-      ...entry,
-      activity: {
-        ...entry.activity,
-        delivered: fact,
-        terminalOrigin: "historical",
-      },
-    }]);
+  readonly #deliveryObservations = new DeliveryObservations(
+    () => this.cfg.context?.storage,
+  );
+  readonly #deliveryWrites = new Set<Promise<void>>();
+  #observeDelivery(observation: DeliveryObservation): void {
+    const signal = this.#controller?.signal;
+    if (!signal || signal.aborted) return;
+    const write = this.#deliveryObservations.remember(observation, signal)
+      .catch((error) => {
+        if (!signal.aborted) {
+          this.diagnostic("warn", "delivery evidence unavailable", error);
+        }
+      })
+      .finally(() => this.#deliveryWrites.delete(write));
+    this.#deliveryWrites.add(write);
   }
   #terminalCandidates = new Map<string, TerminalEvidence>();
   #idle = new Map<string, number>();
@@ -1430,10 +1400,6 @@ export class OpencodeV1Adapter implements Adapter {
     this.#held.clear();
     this.#cutLive = undefined;
     this.#viewers.clear();
-    await this.#deliveries?.stop();
-    this.#deliveries = undefined;
-    await this.#deliveryJoin?.stop();
-    this.#deliveryJoin = undefined;
     this.#failureTurns.clear();
     this.#failureAttempts.clear();
     this.#abortCommands();
@@ -1466,6 +1432,7 @@ export class OpencodeV1Adapter implements Adapter {
       digestStop,
       ...[...this.#commands.values()].map((request) => request.task),
     ]);
+    await Promise.all(this.#deliveryWrites);
     await this.#retention.drain();
     this.#db.close();
     this.#history.close();
@@ -2112,8 +2079,6 @@ export class OpencodeV1Adapter implements Adapter {
     this.#completionReads.clear();
     this.#confirmedIdle.clear();
     this.#pendingPrompts.clear();
-    await this.#deliveries?.stop();
-    this.#deliveries = undefined;
     const seeds = await this.digest?.projects?.(
       connection,
       controller.signal,
@@ -2564,25 +2529,6 @@ export class OpencodeV1Adapter implements Adapter {
       activityInventoryCurrent,
       controller,
     );
-    if (this.digest) {
-      this.#deliveries = new DeliveryBackfill(
-        this.digest,
-        (parent, updates, reset) => {
-          if (
-            !this.#current(controller) || connection !== this.#connection
-          ) return;
-          const dirty = new Set(updates.map((row) => row.id));
-          if (reset) {
-            for (const entry of this.#cache.entries()) {
-              if (entry.parentID === parent) dirty.add(entry.id);
-            }
-          }
-          this.#deliveryJoin?.request(dirty);
-        },
-        (error) =>
-          this.diagnostic("warn", "delivery evidence unavailable", error),
-      );
-    }
     sink.projectAuthority?.(hints ? "current" : "unknown");
   }
   #reportActivityInventory(
@@ -2870,12 +2816,20 @@ export class OpencodeV1Adapter implements Adapter {
       sessionID && type === "message.part.updated" && raw &&
       (raw.tool === "task" && raw.state?.status === "completed" ||
         raw.type === "text" && raw.synthetic)
-    ) this.#deliveries?.record(sessionID, { id: raw.id });
+    ) {
+      this.#observeDelivery({
+        parentID: sessionID as SessionID,
+        witness: { id: raw.id },
+      });
+    }
     if (
       sessionID &&
       (type === "message.part.removed" || type === "message.removed")
     ) {
-      this.#deliveries?.request(sessionID, true);
+      this.#observeDelivery({
+        parentID: sessionID as SessionID,
+        refresh: true,
+      });
     }
     if (sessionID) {
       const turn = this.#failureTurns.get(sessionID) ?? {};
@@ -3379,7 +3333,9 @@ export class OpencodeV1Adapter implements Adapter {
         ),
       );
       const parent = this.#cache.row(sessionID)?.parentID;
-      if (parent) this.#deliveries?.request(parent, true);
+      if (parent) {
+        this.#observeDelivery({ parentID: parent as SessionID, refresh: true });
+      }
       const current = this.#cache.row(sessionID) ??
         (event.directory
           ? this.#activityEntry(sessionID, event.directory)

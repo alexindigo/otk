@@ -53,6 +53,24 @@ import {
   usageSnapshot,
 } from "../reports/hosted-reads.ts";
 import type { ReaderReadResult } from "./reader-generations.ts";
+import type { ReaderDeliveries } from "./protocol.ts";
+
+export function readerDeliveryPatch(
+  facts: readonly SessionFact[],
+): ReaderDeliveries {
+  const patches: ReaderDeliveries = Object.create(null);
+  for (const { id, activity, workspace } of facts) {
+    if (activity?.withdrawn?.includes("delivered")) {
+      patches[id] = {
+        receipt: null,
+        ...(!workspace && { existingOnly: true }),
+      };
+    } else if (activity?.delivered) {
+      patches[id] = { receipt: activity.delivered };
+    }
+  }
+  return patches;
+}
 
 export interface NativeReader extends Pick<DigestSink, "detail"> {
   readContract?(
@@ -60,6 +78,11 @@ export interface NativeReader extends Pick<DigestSink, "detail"> {
     signal: AbortSignal,
   ): Promise<unknown> | undefined;
   readerInitialScan?(
+    limit: number,
+    signal: AbortSignal,
+    sourceChanged: () => void,
+  ): Promise<{ report?: ReaderReportInput; done: boolean }>;
+  readerDeliveryScan?(
     limit: number,
     signal: AbortSignal,
     sourceChanged: () => void,
@@ -298,6 +321,7 @@ export function createProviderReader(
   native: NativeReader,
   reconcileRetained = false,
   initialScan = false,
+  managedScan = () => initialScan,
 ): CreateReader {
   return function createReader({ host }) {
     let position = 0;
@@ -331,6 +355,19 @@ export function createProviderReader(
             initial = false;
             throw error;
           }
+        }
+        if (managedScan() && native.readerDeliveryScan) {
+          const page = await native.readerDeliveryScan(
+            budget.items,
+            call.signal,
+            function sourceChanged() {
+              host.sourceChanged({ reason: "native delivery source replaced" });
+            },
+          );
+          call.signal.throwIfAborted();
+          const next = String(++position);
+          if (page.report) host.report({ ...page.report, cursor: next });
+          return { cursor: next, done: page.done };
         }
         if (inventory) {
           const page = await native.readerInventory!(
@@ -367,14 +404,14 @@ export function createProviderReader(
           },
         );
         call.signal.throwIfAborted();
-        const deliveries = new Map(
-          native.delivered?.(result.entries.map(function id(entry) {
+        const compatible = native.readerDeliveryScan
+          ? []
+          : native.delivered?.(result.entries.map(function id(entry) {
             return entry.id;
-          }))
-            .map(function delivery(fact) {
-              return [fact.id, fact.delivered];
-            }),
-        );
+          })) ?? [];
+        const deliveries = new Map(compatible.map(function delivery(fact) {
+          return [fact.id, fact.delivered];
+        }));
         const next = String(++position);
         host.report({
           cursor: next,

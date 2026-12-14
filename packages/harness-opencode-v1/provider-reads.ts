@@ -4,7 +4,6 @@ import {
   catalogFileCodec,
   catalogModelCodec,
   clockReadCodec,
-  deliveryReadCodec,
   historyAttachmentCodec,
   identityReadCodec,
   imageAttachmentCodec,
@@ -21,8 +20,6 @@ export const opencodeV1IsolatedReads: ReadonlySet<keyof ProviderReadKinds> =
 
 /** Codecs matching this native sink's selected transient readers. */
 export const opencodeV1ReadCodecs: ProviderReadCodecs = {
-  "supervision.deliveries": deliveryReadCodec,
-  "supervision.delivered": arrayReadCodec(),
   "catalog.project": arrayReadCodec(),
   "catalog.repository": arrayReadCodec(),
   "opcv1.message.prefetch": messagePrefetchCodec,

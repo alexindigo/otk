@@ -13,6 +13,7 @@ import { DigestBridge } from "../../core/digest/bridge.ts";
 import { InstanceDigest } from "../../core/digest/runtime.ts";
 import { SessionHierarchy } from "../../core/index/session-hierarchy.ts";
 import { IndexStore } from "../../core/index/store.ts";
+import { digestWorkerFault } from "../support/digest-worker-fault.ts";
 
 test(`native ${nativeVersion}: moved children retain their family and local anchor`, async () => {
   const fake = new FakeLlm();
@@ -146,57 +147,92 @@ Deno.test({
     "A10 installs a cold terminal child and its nonterminal ancestor without list demand",
   ignore: !nativeVersion.startsWith("1."),
   fn: function testColdTerminalAncestry() {
-    return withResources("cold terminal ancestry", async () => {
-      const fake = new FakeLlm();
-      const native = await selectedNative(fake);
-      assert("session" in native);
-      const parent = await native.createSession("Untouched ancestor");
-      const child = await native.session<{ id: string }>("/session", {
-        method: "POST",
-        body: { title: "Completed child", parentID: parent.id },
-      });
-      fake.queue({ chunks: ["Child finished before reader startup"] });
-      await native.prompt(child.id, "Finish with a short reply.");
-      await waitFor(
-        () =>
-          native.request<{
-            info: { role: string; time: { completed?: number } };
-          }[]>(`/session/${child.id}/message?limit=5`),
-        (rows) =>
-          rows.some(({ info }) =>
-            info.role === "assistant" && !!info.time.completed
-          ),
-      );
-      const index = new IndexStore();
-      const digest = new InstanceDigest(
-        {
-          id: "terminal-ancestry",
-          digestStatePath: native.root + "/terminal-ancestry",
-        },
-        {
-          ...nativeDigest(native, true),
-          managedReader: true,
-          policy: cfg().digest,
-        },
-        function diagnostic() {},
-      );
-      digest.bindIndex(index);
-      try {
-        await digest.bridge.start();
-        assertEquals(index.getMetadata(parent.id), undefined);
-        assertEquals(index.getMetadata(child.id), undefined);
-        digest.bridge.readerStatus(true);
-        const terminal = await waitFor(
-          () => index.getMetadata(child.id),
-          (row) => row?.activity?.outcome === "succeeded",
-        );
-        assertEquals(terminal?.parentID, parent.id);
-        const ancestor = index.getMetadata(parent.id);
-        assertEquals(ancestor?.title, "Untouched ancestor");
-        assertEquals(ancestor?.activity?.terminal, undefined);
-      } finally {
-        await digest.stop();
-      }
-    });
+    return coldTerminalAncestry(false);
   },
 });
+
+Deno.test({
+  name: "The reader drops an in-flight terminal packet after disconnect",
+  ignore: !nativeVersion.startsWith("1."),
+  fn: function testTerminalGenerationFence() {
+    return coldTerminalAncestry(true);
+  },
+});
+
+function coldTerminalAncestry(disconnect: boolean): Promise<void> {
+  return withResources("cold terminal ancestry", async () => {
+    const fake = new FakeLlm();
+    const native = await selectedNative(fake);
+    assert("session" in native);
+    const parent = await native.createSession("Untouched ancestor");
+    const child = await native.session<{ id: string }>("/session", {
+      method: "POST",
+      body: { title: "Completed child", parentID: parent.id },
+    });
+    fake.queue({ chunks: ["Child finished before reader startup"] });
+    await native.prompt(child.id, "Finish with a short reply.");
+    await waitFor(
+      () =>
+        native.request<{
+          info: { role: string; time: { completed?: number } };
+        }[]>(`/session/${child.id}/message?limit=5`),
+      (rows) =>
+        rows.some(({ info }) =>
+          info.role === "assistant" && !!info.time.completed
+        ),
+    );
+    const index = new IndexStore();
+    const digest = new InstanceDigest(
+      {
+        id: "terminal-ancestry",
+        digestStatePath: native.root + "/terminal-ancestry",
+      },
+      {
+        ...nativeDigest(native, true),
+        managedReader: true,
+        policy: cfg().digest,
+      },
+      function diagnostic() {},
+    );
+    digest.bindIndex(index);
+    let dropped = false;
+    if (disconnect) {
+      let handled = false;
+      digestWorkerFault({
+        received(packet) {
+          if (
+            handled || packet.t !== "catalog" || !packet.terminalInventory ||
+            !packet.entries.some(({ id }) => id === child.id)
+          ) return;
+          handled = true;
+          digest.bridge.readerStatus(false);
+          // The bridge processes this same packet before the next task.
+          setTimeout(function afterDelivery() {
+            dropped = true;
+          }, 0);
+        },
+      });
+    }
+    try {
+      await digest.bridge.start();
+      assertEquals(index.getMetadata(parent.id), undefined);
+      assertEquals(index.getMetadata(child.id), undefined);
+      digest.bridge.readerStatus(true);
+      if (disconnect) {
+        await waitFor(() => dropped, Boolean);
+        assertEquals(index.getMetadata(child.id), undefined);
+        digest.bridge.readerStatus(true, true);
+      }
+      const terminal = await waitFor(
+        () => index.getMetadata(child.id),
+        (row) => row?.activity?.outcome === "succeeded",
+      );
+      assertEquals(terminal?.parentID, parent.id);
+      const ancestor = index.getMetadata(parent.id);
+      assertEquals(ancestor?.title, "Untouched ancestor");
+      assertEquals(ancestor?.activity?.terminal, undefined);
+    } finally {
+      await digest.stop();
+    }
+  });
+}
