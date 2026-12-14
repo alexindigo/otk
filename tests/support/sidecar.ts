@@ -78,6 +78,7 @@ export class SidecarTest {
       stableOrigin?: boolean;
       home?: string;
       container?: boolean;
+      overrideAdapters?: boolean;
       beforeStart?(statePath: string): void;
     } = {},
   ): Promise<SidecarTest> {
@@ -88,10 +89,12 @@ export class SidecarTest {
       const root = fromFileUrl(new URL("../../", import.meta.url));
       const overlay: Tree = {
         server: { port: 0 },
-        adapters: {
-          override: true,
-          enabled: composition.hostKinds,
-        },
+        ...(options.overrideAdapters === false ? {} : {
+          adapters: {
+            override: true,
+            enabled: composition.hostKinds,
+          },
+        }),
         auth: {
           type: "none",
           ...(instance.#proxy

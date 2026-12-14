@@ -21,6 +21,12 @@ import { nativeComposerScenario } from "./native-composer-scenario.ts";
 import { delayedNativeRead } from "./delayed-native-read.ts";
 import { heldNativeLanes } from "./held-native-lanes.ts";
 import { contractScenario } from "./contract-scenario.ts";
+import {
+  browserOperationErrorLines,
+  seedSyntheticUpgradeOtkDb,
+  seedSyntheticV2Harness,
+  type SyntheticV2Seed,
+} from "./v2-synthetic-startup.ts";
 import { transcriptConsumer } from "../reuse/transcript-consumer.ts";
 import {
   type ControlRequest,
@@ -182,6 +188,7 @@ try {
     let lifecycle: Awaited<ReturnType<typeof transcriptConsumer>> | undefined;
     let secondaryDirectory: string | undefined;
     let discovery: { logStart: number; directories: string[] } | undefined;
+    let syntheticV2: SyntheticV2Seed | undefined;
     const subscriptions = new Set<string>();
     const coolingResources = () => {
       if (!cooling || !lifecycle) return null;
@@ -561,6 +568,12 @@ try {
             }
           }
           fixture.fake.strict();
+          if (
+            profile === "v2-synthetic-fresh" ||
+            profile === "v2-synthetic-upgrade"
+          ) {
+            syntheticV2 = await seedSyntheticV2Harness(fixture.oc);
+          }
           if (profile === "transport-cooling") {
             const a = await fixture.oc.session<{ id: string }>("/session", {
               method: "POST",
@@ -690,7 +703,9 @@ try {
           }
           const server = await bind(() =>
             fixture!.sidecar(
-              heldNative
+              syntheticV2
+                ? { harness: { type: "auto" } }
+                : heldNative
                 ? { harness: { url: heldNative.url, ...heldNative.harness } }
                 : delayedCatalog
                 ? {
@@ -731,7 +746,40 @@ try {
                 : ["messages-cooling", "messages-temperature"].includes(profile)
                 ? { messages: { coolms: 2500, preloadms: 1500 } }
                 : {},
-              { stableOrigin: profile !== "ordinary", home: privateHome },
+              {
+                stableOrigin: profile !== "ordinary",
+                home: privateHome,
+                ...(syntheticV2
+                  ? {
+                    overrideAdapters: false,
+                    ...(profile === "v2-synthetic-upgrade"
+                      ? {
+                        beforeStart(statePath: string) {
+                          seedSyntheticUpgradeOtkDb(statePath, {
+                            directory: syntheticV2!.projects.alpha.directory,
+                            tasks: [
+                              {
+                                id: "synth-task-a",
+                                name: "synth-task-a",
+                                sessionID: syntheticV2!.sessions.alphaA.id,
+                              },
+                              {
+                                id: "synth-task-b",
+                                name: "synth-task-b",
+                                sessionID: syntheticV2!.sessions.alphaB.id,
+                              },
+                            ],
+                            ownerSessionIDs: [
+                              syntheticV2!.sessions.alphaA.id,
+                              syntheticV2!.sessions.alphaB.id,
+                            ],
+                          });
+                        },
+                      }
+                      : {}),
+                  }
+                  : {}),
+              },
             )
           );
           if (record) {
@@ -813,6 +861,15 @@ try {
         case "beginTest": {
           if (lease || poisoned) throw new Error("Worker lease not clean");
           await resetPrefs();
+          if (syntheticV2) {
+            snapshotLease = true;
+            lease = {
+              lease: crypto.randomUUID(),
+              directory: syntheticV2.projects.alpha.directory,
+              baseline,
+            };
+            return lease;
+          }
           if (
             profile === "sessions-discovery" || profile === "project-settings"
           ) {
@@ -1006,6 +1063,10 @@ try {
             pending: fixture!.fake.pending,
             unexpected: fixture!.fake.unexpected,
             directories,
+            syntheticV2: syntheticV2 ?? null,
+            browserOperationErrors: browserOperationErrorLines(
+              fixture!.servers.map((s) => s.log),
+            ),
             nativeLog: fixture!.oc.log.slice(-65536),
             sidecarLogs: fixture!.servers.map((s) => s.log.slice(-65536)),
           };
