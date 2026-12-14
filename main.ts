@@ -556,7 +556,14 @@ export async function start(
       const registration = v1Registration(
         { ...cfg, harness: instance.native },
         fetch,
-        digest.bridge,
+        {
+          hydrate: digest.bridge.hydrate.bind(digest.bridge),
+          read: digest.bridge.read.bind(digest.bridge),
+          release: digest.bridge.release.bind(digest.bridge),
+          transcriptMetadata: digest.bridge.transcriptMetadata.bind(
+            digest.bridge,
+          ),
+        },
         diagnostic,
         function bindDeletion(observe) {
           deletionChanged = observe;

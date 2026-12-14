@@ -398,10 +398,17 @@ export class OpencodeV1Adapter implements Adapter {
   constructor(
     readonly cfg: OpencodeV1AdapterConfig,
     fetcher = fetch,
-    readonly digest?: Omit<
-      DigestPort,
-      "detail" | "observe" | "publishrows" | "start" | "stop"
-    >,
+    readonly digest?:
+      & Pick<
+        DigestPort,
+        | "admission"
+        | "hydrate"
+        | "projects"
+        | "read"
+        | "release"
+        | "transcriptMetadata"
+      >
+      & Partial<Pick<DigestPort, "catalog">>,
     readonly diagnostic: DiagnosticSink = () => {},
     watchdogTimers?: WatchdogTimers,
   ) {
@@ -1110,6 +1117,7 @@ export class OpencodeV1Adapter implements Adapter {
   async readProjects(signal: AbortSignal): Promise<NativeProjectListResult> {
     const result = await this.#readProjectScope(signal);
     if (!result) {
+      if (this.#managedProjectInventory) return projectFacts([]);
       throw new HarnessError("unavailable", "Native projects unavailable");
     }
     return projectFacts(result.projects);
@@ -1118,6 +1126,7 @@ export class OpencodeV1Adapter implements Adapter {
   async #readProjectScope(
     signal: AbortSignal,
     directory?: string,
+    publish?: Parameters<typeof readLocalProjects>[3]["publish"],
   ): ReturnType<typeof readLocalProjects> {
     const connection = this.#connection;
     const assertCurrent = () => {
@@ -1134,6 +1143,7 @@ export class OpencodeV1Adapter implements Adapter {
         directory,
         batch: this.cfg.digest.batch,
         assertCurrent,
+        publish,
         yieldTurn: () => new Promise((resolve) => setTimeout(resolve, 0)),
       },
       (error) => this.diagnostic("warn", "native projects unavailable", error),
@@ -1143,6 +1153,14 @@ export class OpencodeV1Adapter implements Adapter {
       await this.digest?.projects?.(connection, signal, undefined, directory);
     assertCurrent();
     return result;
+  }
+
+  get #managedProjectInventory(): boolean {
+    return !!this.digest && this.digest.catalog === undefined;
+  }
+
+  get #hasProjectInventory(): boolean {
+    return this.#managedProjectInventory || this.digest?.projects !== undefined;
   }
 
   async #refreshProjectScope(
@@ -2119,11 +2137,21 @@ export class OpencodeV1Adapter implements Adapter {
     this.#completionReads.clear();
     this.#confirmedIdle.clear();
     this.#pendingPrompts.clear();
-    const seeds = await this.digest?.projects?.(
-      connection,
-      controller.signal,
-      (values) => sink.projectSeeds?.(values),
-    );
+    function publishProjects(values: Parameters<typeof sink.projectSeeds>[0]) {
+      sink.projectSeeds(values);
+    }
+    const seeds = this.#managedProjectInventory
+      ? await this.#readProjectScope(
+        controller.signal,
+        undefined,
+        publishProjects,
+      ) ??
+        { projects: [], hints: undefined }
+      : await this.digest?.projects?.(
+        connection,
+        controller.signal,
+        publishProjects,
+      );
     if (seeds) sink.projectSeeds?.(seeds.projects);
     // A connected generation must refresh both the pending server queue and
     // open transcripts, which can submit a held draft as soon as it connects.
@@ -2142,7 +2170,7 @@ export class OpencodeV1Adapter implements Adapter {
     }
     const catalog = seeds
       ? { entries: [], authoritative: true, hints: seeds.hints }
-      : await this.digest?.catalog(
+      : await this.digest?.catalog?.(
         connection,
         controller.signal,
       );
@@ -2704,7 +2732,7 @@ export class OpencodeV1Adapter implements Adapter {
       if (catalogKinds.includes("agents")) {
         this.cfg.report.status({ changed: ["catalogs.session.agents"] });
       }
-      if (catalogKinds.includes("project") && this.digest?.projects) {
+      if (catalogKinds.includes("project") && this.#hasProjectInventory) {
         if (type === "project.updated" && p) {
           const update = nativeProjectMetadata(p);
           if (update) {
@@ -2813,7 +2841,7 @@ export class OpencodeV1Adapter implements Adapter {
       }
     }
     if (
-      sessionID && this.digest?.projects &&
+      sessionID && this.#hasProjectInventory &&
       (type === "permission.asked" || type === "question.asked")
     ) {
       // Pending input is mandatory demand even when no view has acquired the
@@ -2866,7 +2894,7 @@ export class OpencodeV1Adapter implements Adapter {
       }
       this.#errorEntry(mapped);
       this.#sink.session(mapped);
-      if (type === "session.created" && this.digest?.projects) {
+      if (type === "session.created" && this.#hasProjectInventory) {
         await this.#refreshProjectScope(controller, mapped.directory);
       }
       if (
@@ -2926,7 +2954,7 @@ export class OpencodeV1Adapter implements Adapter {
         this.#connection,
         this.#metadata(session) ?? mapIndex(p.info as Session),
       );
-      if (this.digest?.projects) {
+      if (this.#hasProjectInventory) {
         await this.#refreshProjectScope(
           controller,
           (p.info as Session).directory,

@@ -1282,9 +1282,15 @@ function handle(message: ToWorker): void {
     startReaderInventory?.();
     return;
   }
-  if (message.t === "reader.disconnected") {
+  if (
+    message.t === "reader.disconnected" || message.t === "reader.connecting"
+  ) {
     readerReady = false;
     readerInventoryLifetime?.abort();
+    if (message.t === "reader.connecting" && message.connection > connection) {
+      connection = message.connection;
+      sink.connection(connection);
+    }
     return;
   }
   if (message.t === "reader.storage.changed") {

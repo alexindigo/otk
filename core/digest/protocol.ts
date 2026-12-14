@@ -73,6 +73,7 @@ export type ToWorker =
       storageRecovery?: true;
     }
     | { t: "catalog"; connection: number }
+    | { t: "reader.connecting"; connection: number }
     | { t: "reader.ready" }
     | { t: "reader.disconnected" }
     | { t: "reader.storage.changed" }

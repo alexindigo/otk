@@ -123,6 +123,7 @@ export interface ContractHostOptions {
         input: ReaderReadInput,
         signal: AbortSignal,
       ): Promise<ReaderReadResult>;
+      readerConnecting?(): void;
       readerStatus?(ready: boolean, replace?: boolean): void;
       observeRemoval?(
         id: string,
@@ -484,7 +485,15 @@ export function hostContractAdapter(
           } catch { /* A report must never throw. */ }
         }
       }
-      return current.open(value);
+      const opened = current.open(value);
+      try {
+        if (options.startDigest) options.digest?.readerConnecting?.();
+      } catch (error) {
+        try {
+          bridgeDeps.diagnostic({ report: "reader connection", error });
+        } catch { /* A report must never throw. */ }
+      }
+      return opened;
     },
     close(value) {
       activeReportBridge()?.close(value);

@@ -3379,6 +3379,50 @@ Deno.test("the hosting worker observes only proven population in the reported sc
   }
 });
 
+Deno.test("the hosting worker advances native authority only when its report stream opens", async function testWorkerReportConnection() {
+  const lifecycle: string[] = [];
+  const worker = {
+    scope() {},
+    release() {},
+    readerConnecting() {
+      lifecycle.push("open");
+    },
+    readerStatus(ready: boolean, replace = false) {
+      if (!ready) lifecycle.push("disconnected");
+      else lifecycle.push(replace ? "replace" : "ready");
+    },
+  };
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    worker,
+    () => Promise.resolve(),
+  );
+  await f.harness.core.start(f.sink);
+  try {
+    f.reporter.status({ readerSetupChanged: true });
+    f.reporter.close({ stream: f.liveStream() });
+    f.reporter.status({ state: "reconnecting" });
+    f.reporter.open({ instanceRestarted: true });
+    f.reporter.status({ readerSetupChanged: true });
+    assertEquals(lifecycle, [
+      "open",
+      "ready",
+      "disconnected",
+      "open",
+      "replace",
+    ]);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
 Deno.test("retained terminal inventory does not hold the body transcript", async function testRetainedTerminalOnly() {
   const { harness, sink, calls } = fixture();
   await harness.core.start({

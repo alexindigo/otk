@@ -277,6 +277,17 @@ export class DigestBridge implements DigestPort {
     });
     void this.#start.catch(this.options.diagnostic);
   }
+  /** The host starts native authority with the matching report stream. */
+  readerConnecting(): void {
+    if (!this.options.managedReader || this.#stop) return;
+    this.#readerReady = false;
+    const connection = this.#connection + 1;
+    this.#connect(connection);
+    if (this.#worker && this.#running && !this.#replacement) {
+      this.#post({ t: "reader.connecting", connection });
+    }
+  }
+
   /** The native adapter publishes its live inventory before the reader scans. */
   readerStatus(ready: boolean, replace = false): void {
     if (!this.options.managedReader) return;
