@@ -77,6 +77,30 @@ test("V1 reader persists native hydration and removes a deleted witness", async 
   }
 });
 
+test("V1 A10 bootstrap proves project discovery without a serving-process project read", async function testReaderProjectProof() {
+  const f = await fixture();
+  const signal = new AbortController().signal;
+  function unexpectedRotation() {
+    throw new Error("Native reader rotated without a source change");
+  }
+  try {
+    f.reportProjects([{ id: "other", worktree: "/p" }]);
+    await f.sink.readerInitialScan(2, signal, unexpectedRotation);
+    assertEquals(await f.sink.discover(signal), {
+      entries: [],
+      complete: false,
+    });
+
+    f.sink.connection(1);
+    f.reportProjects([{ id: "p", worktree: "/p" }]);
+    await f.sink.readerInitialScan(2, signal, unexpectedRotation);
+    const result = await f.sink.discover(signal);
+    assertEquals(result.entries.map(({ id }) => id), ["opcv1-ses_one"]);
+  } finally {
+    f.close();
+  }
+});
+
 for (const authority of ["sql", "api"] as const) {
   const admit = async (
     f: Awaited<ReturnType<typeof fixture>>,
@@ -905,6 +929,9 @@ async function fixture(
     scan,
     queries,
     apiPages,
+    reportProjects(value: typeof projectInventory) {
+      projectInventory = value;
+    },
     projects(value: typeof projectInventory) {
       projectInventory = value;
       native.exec(

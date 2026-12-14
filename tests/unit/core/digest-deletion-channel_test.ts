@@ -98,6 +98,24 @@ Deno.test("accepted native metadata and transcript facts share the host's digest
   ]);
 });
 
+Deno.test("native population preserves the instance's explicit discovery exclusion", function testProjectDiscoveryPolicy() {
+  const owner = new DigestBridge({
+    statePath: "/unused",
+    provider: "test",
+    managedReader: true,
+    policy: cfg().digest,
+    publish() {},
+  });
+  owner.discoveryProject("/excluded", false);
+  const activated: string[] = [];
+  owner.discoveryProject = function discover(directory, active) {
+    if (active) activated.push(directory);
+  };
+  owner.observeProjectPopulation("/excluded");
+  owner.observeProjectPopulation("/new");
+  assertEquals(activated, ["/new"]);
+});
+
 test("accepted deletions survive a worker restart, coalesce in bounded batches and keep current OTK intent authority without provider health", async () => {
   const root = await tempDir("deletion-channel-");
   let online = true;

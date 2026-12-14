@@ -3323,6 +3323,62 @@ Deno.test("the worker observes only accepted native activity and transcript repo
   }
 });
 
+Deno.test("the hosting worker observes only proven population in the reported scope", async function testWorkerProjectPopulation() {
+  const observed: string[] = [];
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      scope() {},
+      release() {},
+      hydrate: () => Promise.resolve(),
+      observeProjectPopulation(directory) {
+        observed.push(directory);
+      },
+    },
+    () => Promise.resolve(),
+  );
+  await f.harness.core.start(f.sink);
+  try {
+    const stream = f.liveStream();
+    f.reporter.projects({
+      stream,
+      directoryScope: ["/populated", "/unknown", "/empty"],
+      directories: {
+        complete: { authority: "current" },
+        items: [
+          { directory: "/populated", sessions: 1, owners: [] },
+          {
+            directory: "/unknown",
+            sessions: 1,
+            owners: [],
+            populationUnknown: true,
+          },
+          { directory: "/empty", sessions: 0, owners: [] },
+          { directory: "/other", sessions: 1, owners: [] },
+        ],
+      },
+    });
+    f.reporter.close({ stream });
+    f.reporter.projects({
+      stream,
+      directories: {
+        complete: { authority: "current" },
+        items: [{ directory: "/retired", sessions: 1, owners: [] }],
+      },
+    });
+    assertEquals(observed, ["/populated"]);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
 Deno.test("retained terminal inventory does not hold the body transcript", async function testRetainedTerminalOnly() {
   const { harness, sink, calls } = fixture();
   await harness.core.start({

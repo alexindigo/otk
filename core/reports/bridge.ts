@@ -123,6 +123,7 @@ export interface ReportBridgeOptions {
   observeMetadata?(row: SessionMetadata, previous?: SessionMetadata): void;
   observeTranscript?(input: TranscriptReport, row?: SessionMetadata): void;
   observeAttention?(id: SessionID): void;
+  observeProjectPopulation?(directory: string): void;
   readQuestions?(id: SessionID, signal?: AbortSignal): Promise<void>;
   readProjects?(signal: AbortSignal): Promise<NativeProjectListResult>;
   agentColor?(
@@ -938,6 +939,7 @@ export function createReportBridge(
     observeMetadata,
     observeTranscript,
     observeAttention,
+    observeProjectPopulation,
     readQuestions,
     readProjects,
     readRepair,
@@ -3145,6 +3147,9 @@ export function createReportBridge(
       if (authority === "current") {
         for (const fact of input.directories?.items ?? []) {
           if (scope === undefined || scope.includes(fact.directory)) {
+            if (!fact.populationUnknown && fact.sessions > 0) {
+              observeProjectPopulation?.(fact.directory);
+            }
             sink.projectDirectoryAuthority?.(
               fact.directory,
               fact.populationUnknown ? "unknown" : "current",

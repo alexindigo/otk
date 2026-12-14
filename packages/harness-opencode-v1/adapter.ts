@@ -1112,6 +1112,17 @@ export class OpencodeV1Adapter implements Adapter {
     );
   }
   async readProjects(signal: AbortSignal): Promise<NativeProjectListResult> {
+    const result = await this.#readProjectScope(signal);
+    if (!result) {
+      throw new HarnessError("unavailable", "Native projects unavailable");
+    }
+    return projectFacts(result.projects);
+  }
+
+  async #readProjectScope(
+    signal: AbortSignal,
+    directory?: string,
+  ): ReturnType<typeof readLocalProjects> {
     const connection = this.#connection;
     const assertCurrent = () => {
       signal.throwIfAborted();
@@ -1124,6 +1135,7 @@ export class OpencodeV1Adapter implements Adapter {
       harnessDb(this.cfg),
       signal,
       {
+        directory,
         batch: this.cfg.digest.batch,
         assertCurrent,
         yieldTurn: () => new Promise((resolve) => setTimeout(resolve, 0)),
@@ -1132,12 +1144,22 @@ export class OpencodeV1Adapter implements Adapter {
       this.cfg.admission,
     );
     const result = inventory ??
-      await this.digest?.projects?.(connection, signal);
+      await this.digest?.projects?.(connection, signal, undefined, directory);
     assertCurrent();
-    if (!result) {
-      throw new HarnessError("unavailable", "Native projects unavailable");
+    return result;
+  }
+
+  async #refreshProjectScope(
+    controller: AbortController,
+    directory?: string,
+  ): Promise<void> {
+    const inventory = await this.#readProjectScope(
+      controller.signal,
+      directory,
+    );
+    if (inventory && this.#current(controller)) {
+      this.#sink.projectSeeds(inventory.projects);
     }
-    return projectFacts(result.projects);
   }
   liveOutcomes(
     input: SessionsLiveInput,
@@ -2692,11 +2714,7 @@ export class OpencodeV1Adapter implements Adapter {
             return;
           }
         }
-        const seeds = await this.digest.projects(
-          this.#connection,
-          controller.signal,
-        );
-        if (this.#current(controller)) sink.projectSeeds?.(seeds.projects);
+        await this.#refreshProjectScope(controller);
       }
       return;
     }
@@ -2851,13 +2869,7 @@ export class OpencodeV1Adapter implements Adapter {
       this.#errorEntry(mapped);
       this.#sink.session(mapped);
       if (type === "session.created" && this.digest?.projects) {
-        const seeds = await this.digest.projects(
-          this.#connection,
-          controller.signal,
-          undefined,
-          mapped.directory,
-        );
-        if (this.#current(controller)) sink.projectSeeds?.(seeds.projects);
+        await this.#refreshProjectScope(controller, mapped.directory);
       }
       if (
         this.#viewers.has(mapped.id) &&
@@ -2917,13 +2929,10 @@ export class OpencodeV1Adapter implements Adapter {
         this.#metadata(session) ?? mapIndex(p.info as Session),
       );
       if (this.digest?.projects) {
-        const seeds = await this.digest.projects(
-          this.#connection,
-          controller.signal,
-          undefined,
+        await this.#refreshProjectScope(
+          controller,
           (p.info as Session).directory,
         );
-        if (this.#current(controller)) sink.projectSeeds?.(seeds.projects);
       }
       return;
     }

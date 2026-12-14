@@ -137,6 +137,7 @@ export interface ContractHostOptions {
         row?: import("@otk/protocol").SessionMetadata,
       ): void;
       attention?(id: string): void;
+      observeProjectPopulation?(directory: string): void;
       withRemovalIntent?(
         id: string,
         remove: () => Promise<void>,
@@ -942,6 +943,9 @@ export function hostContractAdapter(
           : undefined,
         observeAttention: options.startDigest
           ? options.digest?.attention?.bind(options.digest)
+          : undefined,
+        observeProjectPopulation: options.startDigest
+          ? options.digest?.observeProjectPopulation?.bind(options.digest)
           : undefined,
         readOutcomes: adapter.capabilities?.["sessions.live"]?.outcomes &&
           async function readOutcomes(input, { signal }) {

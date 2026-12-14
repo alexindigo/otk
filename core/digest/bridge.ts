@@ -146,6 +146,13 @@ export class DigestBridge implements DigestPort {
   #interactive = new Set<string>();
   #requestedAt = -Infinity;
   #discoveryProjects = new Map<string, boolean>();
+  /** Population can admit a directory; current discovery policy can exclude it. */
+  observeProjectPopulation(directory: string): void {
+    if (!this.#discoveryProjects.has(directory)) {
+      this.discoveryProject(directory, true);
+    }
+  }
+
   discoveryProject(directory: string, active: boolean): void {
     if (this.#discoveryProjects.get(directory) === active) return;
     this.#discoveryProjects.set(directory, active);

@@ -947,9 +947,16 @@ export class OpencodeV1DigestSink implements DigestSink {
       const reported = await this.#client.json<
         import("./project-seeds.ts").NativeProjectRoot[]
       >("/project", { lane: "background", signal });
+      const assertCurrent = () => {
+        signal.throwIfAborted();
+        if (
+          connection !== this.#connection || native !== this.#native ||
+          native.fileIdentity() !== native.identity
+        ) throw new Error("Project authority changed");
+      };
+      assertCurrent();
       if (!projectFileMatches(native.db, reported)) return { projects: [] };
-      this.#projectVerified = true;
-      return await readProvenProjectSeeds(
+      const inventory = await readProvenProjectSeeds(
         function readWorkerProject<T>(select: (db: DatabaseSync) => T): T {
           return select(native.db);
         },
@@ -958,13 +965,7 @@ export class OpencodeV1DigestSink implements DigestSink {
         {
           directory,
           batch: this.policy.batch,
-          assertCurrent: () => {
-            signal.throwIfAborted();
-            if (
-              connection !== this.#connection || native !== this.#native ||
-              native.fileIdentity() !== native.identity
-            ) throw new Error("Project authority changed");
-          },
+          assertCurrent,
           yieldTurn: () =>
             this.wait(new Promise((resolve) => setTimeout(resolve, 0))),
           publish: async (rows) => {
@@ -977,6 +978,9 @@ export class OpencodeV1DigestSink implements DigestSink {
           },
         },
       );
+      assertCurrent();
+      this.#projectVerified = true;
+      return inventory;
     } catch (error) {
       signal.throwIfAborted();
       this.storage.diagnostic(undefined, error);
@@ -997,6 +1001,10 @@ export class OpencodeV1DigestSink implements DigestSink {
     const connection = this.#connection;
     let scan = this.#terminalScan;
     if (!scan || scan.connection !== connection) {
+      if (!this.#projectVerified) {
+        await this.projects(signal);
+        this.#assertConnection(signal, connection);
+      }
       const native = await this.#terminalSource(signal, connection);
       if (!native) return { done: true };
       scan = this.#terminalScan = {
