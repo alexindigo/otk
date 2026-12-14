@@ -16,6 +16,7 @@ import {
 import {
   checkoutContribution,
   EntityStates,
+  sessionCheckoutFinishBucket,
 } from "../../../core/index/entity-states.ts";
 import { SessionSupervision } from "../../../core/index/supervision.ts";
 
@@ -290,4 +291,150 @@ Deno.test("persistedProjectIdentities preserves parentID and archived from diges
     { id: "child", directory: "/repo", projectID: "p", parentID: "root" },
     { id: "arch", directory: "/repo", projectID: "p", archived: true },
   ]);
+});
+
+Deno.test("sessionCheckoutFinishBucket classifies open tasks, discovered tabs, closed tasks, and unlisted sessions", () => {
+  assertEquals(
+    sessionCheckoutFinishBucket({ key: "task/t1" }, false),
+    "direct",
+  );
+  assertEquals(
+    sessionCheckoutFinishBucket({ key: "task/t1", closed: true }, false),
+    "suppressed",
+  );
+  assertEquals(
+    sessionCheckoutFinishBucket({ key: "session/r1" }, true),
+    "direct",
+  );
+  assertEquals(
+    sessionCheckoutFinishBucket({ key: "pending/s1" }, false),
+    "unlisted",
+  );
+  assertEquals(sessionCheckoutFinishBucket(undefined, false), "unlisted");
+});
+
+Deno.test("unlisted historical finishes do not color projects with open grey tasks yellow, while open yellow tasks and 0-task idle projects still show finished", () => {
+  const supervision = new SessionSupervision();
+  const index = new SessionIndex();
+  const states = new EntityStates(
+    supervision,
+    index,
+    () => {},
+    undefined,
+    undefined,
+    () => undefined,
+    (id) => {
+      if (id === "open-grey" || id === "open-yellow") {
+        return {
+          kind: "assigned",
+          taskID: id === "open-grey" ? "t-grey" : "t-yellow",
+          taskDirectory: "/with-tasks",
+          rootID: id,
+        };
+      }
+      if (id === "unlisted-hist") return undefined;
+      return { kind: "unassigned", rootID: id };
+    },
+    (id) => index.getMetadata(id)?.directory,
+    () => false,
+  );
+  states.project("/with-tasks", ["/with-tasks"]);
+  states.project("/idle", ["/idle"]);
+
+  // 1. Project with an open grey task + unlisted historical finished session -> "none".
+  const greyTaskRoot: SessionMetadata = {
+    id: "open-grey",
+    directory: "/with-tasks",
+    projectID: "p1",
+    title: "Open grey task",
+    timeCreated: 1,
+    timeUpdated: 10,
+    archived: false,
+    status: "idle",
+    attention: emptyAttention,
+  };
+  index.upsertMetadata(greyTaskRoot);
+  states.member("open-grey", "/with-tasks");
+  states.session(greyTaskRoot, 0, 0);
+  assertEquals(states.get(entityKey("project", "/with-tasks"))?.state, "none");
+
+  const unlistedFinished: SessionMetadata = {
+    id: "unlisted-hist",
+    directory: "/with-tasks",
+    projectID: "p1",
+    title: "Unlisted historical finish",
+    timeCreated: 1,
+    timeUpdated: 100,
+    archived: false,
+    status: "idle",
+    activity: {
+      terminal: 100,
+      terminalOrigin: "historical",
+      outcome: "succeeded",
+    },
+    attention: emptyAttention,
+  };
+  index.upsertMetadata(unlistedFinished);
+  states.member("unlisted-hist", "/with-tasks");
+  states.session(unlistedFinished, 0, 100);
+  assertEquals(states.get(entityKey("project", "/with-tasks"))?.state, "none");
+  assertEquals(
+    states.get(entityKey("project", "/with-tasks"))?.counts.unseen,
+    0,
+  );
+
+  // Pre-hydration restoredFinish on a checkout with open tasks also does not inject yellow.
+  assertEquals(states.restoredFinish("phantom-restored", "/with-tasks"), []);
+  states.checkout("/with-tasks", 0);
+  assertEquals(states.get(entityKey("project", "/with-tasks"))?.state, "none");
+
+  // Live working state on the unlisted session is NEVER hidden.
+  const unlistedWorking: SessionMetadata = {
+    ...unlistedFinished,
+    status: "busy",
+    activity: {
+      ...unlistedFinished.activity,
+      work: { keys: ["run_live"], fresh: true },
+    },
+  };
+  index.upsertMetadata(unlistedWorking);
+  states.session(unlistedWorking, 0, 100);
+  assertEquals(
+    states.get(entityKey("project", "/with-tasks"))?.state,
+    "working",
+  );
+  index.upsertMetadata(unlistedFinished);
+  states.session(unlistedFinished, 0, 100);
+  assertEquals(states.get(entityKey("project", "/with-tasks"))?.state, "none");
+
+  // 2. Project with an open yellow task STILL shows "finished".
+  const yellowTaskRoot: SessionMetadata = {
+    id: "open-yellow",
+    directory: "/with-tasks",
+    projectID: "p1",
+    title: "Open yellow task",
+    timeCreated: 2,
+    timeUpdated: 300,
+    archived: false,
+    status: "idle",
+    activity: { terminal: 300, outcome: "succeeded" },
+    attention: emptyAttention,
+  };
+  index.upsertMetadata(yellowTaskRoot);
+  states.member("open-yellow", "/with-tasks");
+  states.session(yellowTaskRoot, 0, 300);
+  assertEquals(
+    states.get(entityKey("project", "/with-tasks"))?.state,
+    "finished",
+  );
+  assertEquals(
+    states.get(entityKey("project", "/with-tasks"))?.counts.unseen,
+    1,
+  );
+
+  // 3. Idle project with 0 tasks + unseen root session STILL shows { status: "finished", unseen: 1 }.
+  states.restoredFinish("idle-unseen", "/idle");
+  states.checkout("/idle", 0);
+  assertEquals(states.get(entityKey("project", "/idle"))?.state, "finished");
+  assertEquals(states.get(entityKey("project", "/idle"))?.counts.unseen, 1);
 });
