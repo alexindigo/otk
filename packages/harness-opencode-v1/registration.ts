@@ -35,7 +35,6 @@ export function registration(
       );
       bindDeletion?.(function observeNativeDeletion(id, deleted) {
         if (deleted) backend.retireSession(id);
-        else backend.restoreSession(id);
       });
       return backend;
     },

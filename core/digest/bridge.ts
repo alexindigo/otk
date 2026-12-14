@@ -154,6 +154,7 @@ export class DigestBridge implements DigestPort {
   #readOwners = new Map<string, Set<AbortController>>();
   #deletions = new Map<string, QueuedDeletion>();
   #deleting = new Map<string, QueuedDeletion>();
+  #removalRevision = 0;
   #deletionScheduled = false;
   #intents = new Map<
     string,
@@ -1254,6 +1255,35 @@ export class DigestBridge implements DigestPort {
       (message) => message.t === "accepted" ? { value: undefined } : undefined,
     );
   }
+  /** The host correlates an effect with the adapter's native removal report. */
+  async withRemovalIntent(
+    id: string,
+    remove: () => Promise<void>,
+  ): Promise<void> {
+    const connection = this.#connection, intent = crypto.randomUUID();
+    await this.deleteIntent(id, intent, "begin", connection);
+    try {
+      await remove();
+      await this.deleteIntent(id, intent, "confirmed", connection);
+      const observed = this.#deletions.get(id) ?? this.#deleting.get(id);
+      if (observed?.connection === connection) await observed.done.promise;
+    } catch (error) {
+      await this.deleteIntent(id, intent, "failed", connection);
+      throw error;
+    }
+  }
+
+  observeRemoval(id: string, metadata?: SessionMetadata): void {
+    void this.deleted(this.#connection, id, ++this.#removalRevision, metadata)
+      .catch(
+        (error) => {
+          this.options.diagnostic?.(
+            error instanceof Error ? error : new Error(String(error)),
+          );
+        },
+      );
+  }
+
   scope(owner: string, value: DigestScope): void {
     if (this.#stop) return;
     this.#scopes.set(owner, structuredClone(value));

@@ -119,6 +119,7 @@ export interface ReportBridgeOptions {
   readSession?(id: SessionID, signal: AbortSignal): Promise<SessionFact>;
   refreshRequests?(ids: readonly SessionID[]): void;
   formsChanged?(): void;
+  retainRemoval?(id: SessionID, metadata?: SessionMetadata): void;
   readQuestions?(id: SessionID, signal?: AbortSignal): Promise<void>;
   readProjects?(signal: AbortSignal): Promise<NativeProjectListResult>;
   agentColor?(
@@ -925,6 +926,7 @@ export function createReportBridge(
     readSession,
     refreshRequests,
     formsChanged,
+    retainRemoval,
     readQuestions,
     readProjects,
     readRepair,
@@ -1256,13 +1258,16 @@ export function createReportBridge(
     }
     for (const id of input.remove ?? []) {
       if (deleted.has(id)) continue;
+      const previous = upserts.get(id) ?? sink.index?.getMetadata(id) ??
+        metadata.get(id)?.value;
       upserts.delete(id);
       stream.sessions.delete(id);
       metadata.delete(id);
       retireDeletedTranscript(id);
       pending.delete(id);
       requestRoutes.remove(id);
-      sink.indexRemove(id);
+      if (retainRemoval) retainRemoval(id, previous);
+      else sink.indexRemove(id);
     }
     if (input.complete?.authority === "current") {
       const rows: SessionMetadata[] = [];
@@ -1577,7 +1582,11 @@ export function createReportBridge(
       if (!stream) return;
       const publishSessions = function publishSessions() {
         // Only native streamed upserts may lift a deletion fence.
-        for (const { id } of input.upsert ?? []) deleted.delete(id);
+        const removals = input.remove && new Set(input.remove);
+        for (const { id } of input.upsert ?? []) {
+          // An upsert in a removal packet only supplies the tombstone's route.
+          if (!removals?.has(id)) deleted.delete(id);
+        }
         sessionIndex(input, stream);
         sessionActivity(input.activity ?? [], stream, input.stream);
         reconcileCompleteActivity(input);

@@ -7,7 +7,7 @@ import type {
   StreamID,
   TranscriptReport,
 } from "@otk/contract";
-import { projectFacts } from "./report-facts.ts";
+import { projectFacts, sessionFact } from "./report-facts.ts";
 import type { nativeProjectMetadata } from "./project-presentation.ts";
 
 type SessionMetadata = Parameters<
@@ -112,10 +112,14 @@ export function connectionPublication(
     packet(entries: SessionMetadata[]) {
       if (stream()) target.packet(entries);
     },
-    remove(id: string) {
+    remove(id: string, metadata?: SessionMetadata) {
       const active = stream();
       if (active) {
-        report.sessions({ stream: active, remove: [id as SessionID] });
+        report.sessions({
+          stream: active,
+          ...(metadata && { upsert: [sessionFact(metadata)] }),
+          remove: [id as SessionID],
+        });
       }
     },
     requests(id: string, change: Omit<RequestsReport, "stream" | "session">) {

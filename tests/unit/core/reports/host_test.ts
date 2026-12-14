@@ -406,6 +406,7 @@ function fixture(
     adapter,
     registration: {
       kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
       reader: reader && "test-reader",
       check: check && function checkDependencies(input) {
         calls.push(["check", input]);
@@ -1659,6 +1660,82 @@ Deno.test("contract hosting: retained history validation uses replay witnesses w
   assert(again.clock.epoch !== changed.clock.epoch);
   assertEquals(inputs.length, 2);
   await core.stop();
+});
+
+Deno.test("the host brackets native removal and retains one tombstone report", async function testHostedRemoval() {
+  const events: unknown[][] = [];
+  const f = fixture(
+    undefined,
+    true,
+    undefined,
+    {
+      "sessions.actions": {
+        rename: () => Promise.resolve({ session }),
+        fork: () => Promise.resolve({ session }),
+        compact: () => Promise.resolve({}),
+        remove({ id: removed }) {
+          if (removed !== id) return Promise.reject(new Error("Foreign ID"));
+          events.push(["effect", removed]);
+          f.reporter.sessions({
+            stream: f.liveStream(),
+            upsert: [session],
+            remove: [removed],
+          });
+          return Promise.resolve({});
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      async withRemovalIntent(removed, remove) {
+        events.push(["begin", removed]);
+        await remove();
+        events.push(["confirmed", removed]);
+      },
+      observeRemoval(removed, metadata) {
+        events.push(["observed", removed, metadata?.title]);
+      },
+      scope() {},
+      release() {},
+      hydrate() {
+        return Promise.resolve();
+      },
+    },
+  );
+  await f.harness.core.start(f.sink);
+  try {
+    await assertRejects(
+      () => f.harness.capabilities.sessionActions!.remove("clcv1-foreign"),
+      Error,
+      "Foreign ID",
+    );
+    assertEquals(events, []);
+    await f.harness.capabilities.sessionActions!.remove(id);
+    assertEquals(events, [
+      ["begin", id],
+      ["effect", id],
+      ["observed", id, "Example"],
+      ["confirmed", id],
+    ]);
+    f.reporter.sessions({ stream: f.liveStream(), remove: [id] });
+    f.reporter.sessions({
+      stream: f.liveStream(),
+      upsert: [session],
+      remove: [id],
+    });
+    assertEquals(events.length, 4);
+    assertEquals(
+      f.calls.filter(([kind]) => kind === "remove" || kind === "upsert"),
+      [],
+    );
+    f.reporter.sessions({ stream: f.liveStream(), upsert: [session] });
+    assertEquals(f.calls.filter(([kind]) => kind === "upsert").length, 1);
+  } finally {
+    await f.harness.core.stop();
+  }
 });
 
 Deno.test("contract hosting: deferred usage shares replay clocks and revert evidence is synchronous", async function testUsageAndRevertWitnesses() {

@@ -2,7 +2,10 @@
 import type { Adapter, Context, InstanceID, Registration } from "@otk/contract";
 import type { MessagePolicy } from "@otk/protocol";
 import { IndexStore } from "../../core/index/store.ts";
-import { hostContractAdapter } from "../../core/reports/host.ts";
+import {
+  type ContractHostOptions,
+  hostContractAdapter,
+} from "../../core/reports/host.ts";
 import { testPublication } from "./transcript-publication.ts";
 
 /** Exercise an adapter through the production contract host in a native fixture. */
@@ -13,6 +16,7 @@ export function hostedRegistration(
   messages: MessagePolicy,
   publication = testPublication(messages),
   storage?: Context["storage"],
+  digest?: ContractHostOptions["digest"],
 ) {
   let contract!: Adapter;
   const host = hostContractAdapter({
@@ -20,6 +24,7 @@ export function hostedRegistration(
     environment: { id: "test", epoch: 1, facets: {} },
     settings: {},
     publication,
+    digest,
     ...(storage && {
       adapterStorage: function adapterStorage() {
         return storage;

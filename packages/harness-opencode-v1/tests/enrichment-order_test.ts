@@ -53,10 +53,7 @@ test("accepted deletion retires optional reads before its digest acknowledgement
     observe() {},
     scope() {},
     release() {},
-    deleted() {
-      deleting = true;
-      return deletion.promise;
-    },
+    deleted: () => Promise.reject(new Error("Unexpected adapter deletion")),
     detail: () => Promise.reject(new Error("Unexpected detail")),
     transcriptMetadata: () => Promise.reject(new Error("Unexpected metadata")),
     deleteIntent: () => Promise.resolve(),
@@ -99,7 +96,20 @@ test("accepted deletion retires optional reads before its digest acknowledgement
     },
     digest,
   );
-  const adapter = hostedRegistration(declared, config.messages);
+  const adapter = hostedRegistration(
+    declared,
+    config.messages,
+    undefined,
+    undefined,
+    {
+      scope: digest.scope,
+      release: digest.release,
+      observeRemoval() {
+        deleting = true;
+        return deletion.promise;
+      },
+    },
+  );
   const ops: ContentOp[] = [];
   const emit = (type: string, properties: Record<string, unknown>) =>
     feed.enqueue(

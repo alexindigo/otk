@@ -38,6 +38,7 @@ import {
   compareTranscriptVersion,
   type ContentSession,
   isProgressCode,
+  isSessionID,
   type MessagePage,
   type ModelCatalog,
   type OperationContext,
@@ -104,7 +105,9 @@ type HostedContextPorts = Pick<Context, "storage" | "catalogSnapshots">;
 export interface ContractHostOptions {
   adapterStorage?(): Storage;
   adapter(report: ReportPort, ports: HostedContextPorts): Adapter;
-  registration: Pick<Registration, "kind" | "check" | "reader">;
+  registration:
+    & Pick<Registration, "kind" | "check" | "reader">
+    & Partial<Pick<Registration, "sessionCodes">>;
   environment: EnvironmentView | (() => EnvironmentView | undefined);
   settings: Settings;
   sink?: HarnessSink;
@@ -118,6 +121,14 @@ export interface ContractHostOptions {
         signal: AbortSignal,
       ): Promise<ReaderReadResult>;
       readerStatus?(ready: boolean, replace?: boolean): void;
+      observeRemoval?(
+        id: string,
+        metadata?: import("@otk/protocol").SessionMetadata,
+      ): void;
+      withRemovalIntent?(
+        id: string,
+        remove: () => Promise<void>,
+      ): Promise<void>;
     };
   bridgeDeps: Pick<
     ReportBridgeOptions,
@@ -384,6 +395,11 @@ export function hostContractAdapter(
 } {
   const { environment, settings, registration, publication, bridgeDeps } =
     options;
+  const acceptedSessionCodes = new Set(registration.sessionCodes?.accept);
+  function acceptsSession(id: string): boolean {
+    return isSessionID(id) &&
+      acceptedSessionCodes.has(id.slice(0, id.indexOf("-")));
+  }
   let generation = crypto.randomUUID(), epoch = 0, runtimeVersion = "unknown";
   let life = new AbortController();
   let bridge: ReportBridge | undefined;
@@ -888,6 +904,7 @@ export function hostContractAdapter(
         formsChanged: function formsChanged() {
           if (!life.signal.aborted) notify(formListeners, "forms");
         },
+        retainRemoval: options.digest?.observeRemoval?.bind(options.digest),
         readOutcomes: adapter.capabilities?.["sessions.live"]?.outcomes &&
           async function readOutcomes(input, { signal }) {
             if (!isDeclared("sessions.live.outcomes")) {
@@ -1462,6 +1479,11 @@ export function hostContractAdapter(
         },
       }),
       ...additionalCapabilities(ports, declared, {
+        withRemovalIntent(id, remove) {
+          return acceptsSession(id) && options.digest?.withRemovalIntent
+            ? options.digest.withRemovalIntent(id, remove)
+            : remove();
+        },
         call,
         read,
         result: contractResult,

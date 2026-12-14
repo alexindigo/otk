@@ -860,13 +860,13 @@ export class OpencodeV1Adapter implements Adapter {
       ...nativeActions,
       remove: async (id, operation?: NativeOperation) => {
         ids.decode(id);
-        if (!digest) return await nativeActions.remove(id, operation);
+        const connection = this.#connection;
         let metadata = this.#metadata(id);
-        if (!metadata) {
+        if (!metadata && digest) {
           metadata = mapIndex(
             await this.client.json<Session>(
               `/session/${encodeURIComponent(ids.decode(id))}`,
-              { lane: "interactive" },
+              { lane: "interactive", signal: operation?.signal },
             ),
           );
           if (metadata.id !== id) {
@@ -875,25 +875,16 @@ export class OpencodeV1Adapter implements Adapter {
               "Session metadata does not match the requested session.",
             );
           }
-          this.#errors.register(id);
-          this.#errorEntry(metadata);
-          this.#sink.session(metadata);
+          operation?.signal.throwIfAborted();
+          if (connection !== this.#connection) {
+            throw new HarnessError("unavailable", "Session connection changed");
+          }
+          // Native action routing can reuse this read. The host only sees it
+          // as routing evidence on the removal report.
+          this.#cache.remember(metadata, sessionFact(metadata));
         }
-        const intent = crypto.randomUUID(), connection = this.#connection;
-        await digest.deleteIntent(id, intent, "begin", connection);
-        try {
-          await nativeActions.remove(id, operation);
-          await digest.deleteIntent(id, intent, "confirmed", connection);
-          await digest.deleted(
-            connection,
-            id,
-            ++this.#digestRevision,
-            metadata,
-          );
-        } catch (error) {
-          await digest.deleteIntent(id, intent, "failed", connection);
-          throw error;
-        }
+        await nativeActions.remove(id, operation);
+        await this.#reportNativeRemoval(id, connection, metadata);
       },
     };
     const permission = permissions(
@@ -2674,11 +2665,6 @@ export class OpencodeV1Adapter implements Adapter {
       this.#question(key);
       sink.requests(id, { remove: [key], view: "question" });
     }
-    if (!this.digest) {
-      this.#retired.add(id);
-      this.#cache.remove(id);
-      sink.remove(id);
-    }
     this.#reverts.delete(id);
     this.#revertRecords.delete(id);
     this.#clocks.release(id);
@@ -2691,25 +2677,27 @@ export class OpencodeV1Adapter implements Adapter {
   #metadata(id: string): IndexEntry | undefined {
     return this.#cache.row(id);
   }
-  /** End native ownership while retaining the authoritative metadata identity. */
-  retireSession(id: string): void {
+  async #reportNativeRemoval(
+    id: string,
+    connection: number,
+    metadata?: IndexEntry,
+  ): Promise<void> {
+    if (this.#connection !== connection || this.#retired.has(id)) return;
     this.#retired.add(id);
-    void this.#disposeSession(id);
-    const entry = this.#cache.row(id);
-    if (entry) {
-      entry.status = "idle";
-      delete entry.retry;
-      entry.attention = {
-        permissions: 0,
-        questions: 0,
-        childPermissions: 0,
-        childQuestions: 0,
-      };
-      this.#sink.session(entry);
-    }
+    this.#cache.remove(id);
+    this.#failureTurns.delete(id);
+    this.#failureAttempts.remove(id);
+    const disposal = this.#disposeSession(id);
+    this.#sink?.remove(id, metadata);
+    await Promise.all([disposal, this.#retention.retire(id)]);
   }
-  restoreSession(id: string): void {
-    this.#retired.delete(id);
+
+  /** The host's durable inventory may independently confirm a vanished ID. */
+  retireSession(id: string): void {
+    if (this.#retired.has(id)) return;
+    this.#retired.add(id);
+    this.#cache.remove(id);
+    void this.#disposeSession(id);
   }
   async #handle(event: Envelope, controller: AbortController): Promise<void> {
     try {
@@ -2762,17 +2750,7 @@ export class OpencodeV1Adapter implements Adapter {
     const sessionID = typeof nativeID === "string" ? ids.encode(nativeID) : "";
     if (this.digest && typeof nativeID === "string") {
       const id = sessionID, revision = ++this.#digestRevision;
-      if (type === "session.deleted") {
-        this.#retired.add(id);
-        this.#selectionIntents.release(nativeID);
-        this.#clocks.release(id);
-        this.#releaseRevert(id);
-        const metadata = this.#metadata(id) ?? mapIndex(p.info as Session);
-        void this.digest.deleted(this.#connection, id, revision, metadata)
-          .catch((
-            error,
-          ) => this.diagnostic("warn", "digest deletion", error));
-      } else if (
+      if (
         [
           "session.created",
           "session.updated",
@@ -2924,10 +2902,6 @@ export class OpencodeV1Adapter implements Adapter {
       if (turn.candidate || turn.prompt) {
         this.#failureTurns.set(sessionID, turn);
       }
-      if (type === "session.deleted") {
-        this.#failureTurns.delete(sessionID);
-        this.#failureAttempts.remove(sessionID);
-      }
     }
     if (
       sessionID && this.digest?.projects &&
@@ -2967,7 +2941,7 @@ export class OpencodeV1Adapter implements Adapter {
       const session = p.info as Session,
         mapped = mapIndex(session),
         old = this.#cache.row(mapped.id);
-      if (!this.digest) this.#retired.delete(mapped.id);
+      this.#retired.delete(mapped.id);
       const previousCutoff = this.#reverts.get(mapped.id);
       if (session.revert && previousCutoff !== session.revert.messageID) {
         sink.transcript(mapped.id, {
@@ -3043,8 +3017,12 @@ export class OpencodeV1Adapter implements Adapter {
       if (typeof id !== "string" || !id) {
         throw new Error("Malformed session.deleted: session id missing");
       }
-      await this.#disposeSession(ids.encode(id));
-      await this.#retention.retire(ids.encode(id));
+      const session = ids.encode(id);
+      await this.#reportNativeRemoval(
+        session,
+        this.#connection,
+        this.#metadata(session) ?? mapIndex(p.info as Session),
+      );
       if (this.digest?.projects) {
         const seeds = await this.digest.projects(
           this.#connection,
