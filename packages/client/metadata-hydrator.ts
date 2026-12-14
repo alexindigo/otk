@@ -28,6 +28,7 @@ export interface HydrationPlanInput {
   settings: HydrationSettings;
   historyPending?: boolean;
   hydratedTaskSessions?: ReadonlySet<string>;
+  attemptedTaskSessions?: ReadonlyMap<string, string>;
   attemptedSessions?: ReadonlyMap<string, string>;
   attemptedTasks?: ReadonlyMap<string, string>;
   /** Task version whose complete list an inbox snapshot already delivered. */
@@ -179,6 +180,12 @@ export function tasksAttemptStamp(
   ]);
 }
 
+export function taskSessionsStamp(
+  task: Pick<TaskRecord, "id" | "sessions">,
+): string {
+  return JSON.stringify([task.id, ...task.sessions]);
+}
+
 function projectsByActivity(
   summaries: Readonly<Record<string, ProjectSummary>>,
 ): ProjectSummary[] {
@@ -211,9 +218,13 @@ export function planNextHydrationStep(
       )
       .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
     for (const task of openTasks) {
+      const stamp = taskSessionsStamp(task);
+      const attemptedStamp = input.attemptedTaskSessions?.get(task.id);
       if (
         input.hydratedTaskSessions?.has(task.id) ||
-        projectCache?.taskSessions?.[task.id] !== undefined
+        attemptedStamp === stamp ||
+        (attemptedStamp === undefined &&
+          projectCache?.taskSessions?.[task.id] !== undefined)
       ) continue;
       const step: HydrationStep = {
         kind: "task-sessions",
@@ -290,7 +301,7 @@ export class MetadataHydrator {
   #currentDirectory: string | undefined;
   #summaries: Record<string, ProjectSummary> = {};
   #tasks: TaskRecord[] = [];
-  #hydratedTaskSessions = new Set<string>();
+  #attemptedTaskSessions = new Map<string, string>();
   #attemptedSessions = new Map<string, string>();
   #attemptedTasks = new Map<string, string>();
   #deliveredTasks = new Map<string, number>();
@@ -350,7 +361,7 @@ export class MetadataHydrator {
   }
 
   reset(): void {
-    this.#hydratedTaskSessions.clear();
+    this.#attemptedTaskSessions.clear();
     this.#attemptedSessions.clear();
     this.#attemptedTasks.clear();
     this.#deliveredTasks.clear();
@@ -427,7 +438,7 @@ export class MetadataHydrator {
       cached: (dir) => this.#cache.project(dir),
       settings: this.#settings,
       historyPending: this.#historyPending,
-      hydratedTaskSessions: this.#hydratedTaskSessions,
+      attemptedTaskSessions: this.#attemptedTaskSessions,
       attemptedSessions: this.#attemptedSessions,
       attemptedTasks: this.#attemptedTasks,
       deliveredTaskVersion: (dir) => this.#deliveredTasks.get(dir),
@@ -452,13 +463,21 @@ export class MetadataHydrator {
       if (!summary || signal.aborted) return;
 
       if (step.kind === "task-sessions") {
-        if (existing?.taskSessions?.[step.taskID] !== undefined) {
-          this.#hydratedTaskSessions.add(step.taskID);
+        const task = this.#tasks.find((t) => t.id === step.taskID);
+        if (!task) return;
+        const stamp = taskSessionsStamp(task);
+        const attemptedStamp = this.#attemptedTaskSessions.get(step.taskID);
+        if (attemptedStamp === stamp) return;
+        if (
+          attemptedStamp === undefined &&
+          existing?.taskSessions?.[step.taskID] !== undefined
+        ) {
+          this.#attemptedTaskSessions.set(step.taskID, stamp);
           return;
         }
+        this.#attemptedTaskSessions.set(step.taskID, stamp);
         const sessions = await this.#rpc.taskSessions(step.taskID, signal);
         if (signal.aborted) return;
-        this.#hydratedTaskSessions.add(step.taskID);
         await this.#savePatch(step.directory, summary, existing, {
           taskSessions: {
             ...existing?.taskSessions,
