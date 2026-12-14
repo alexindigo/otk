@@ -296,8 +296,11 @@ export class V2NativeDb {
   }
   identities(keys: readonly string[]): SessionIdentity[] {
     this.observe?.("identities");
+    const archived = this.columns.has("time_archived")
+      ? ",s.time_archived"
+      : ",NULL AS time_archived";
     return this.db.prepare(
-      "SELECT s.id,s.directory,s.parent_id FROM session_v2 s JOIN json_each(?) wanted ON s.id=wanted.value ORDER BY s.id",
+      `SELECT s.id,s.directory,s.parent_id${archived} FROM session_v2 s JOIN json_each(?) wanted ON s.id=wanted.value ORDER BY s.id`,
     )
       .all(JSON.stringify([...new Set(keys.map(ids.decode))])).map((row) => ({
         id: ids.encode(String(row.id)),
@@ -305,6 +308,7 @@ export class V2NativeDb {
         ...(row.parent_id == null
           ? {}
           : { parentID: ids.encode(String(row.parent_id)) }),
+        ...(row.time_archived == null ? {} : { archived: true }),
       }));
   }
   projects(

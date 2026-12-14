@@ -166,9 +166,32 @@ interface Contribution {
   requests: readonly string[];
   runStartedAt?: number;
 }
+/** Closed-task historical finishes must not color project lamps yellow when no
+ * visible task in the project is yellow. Live work/blockers remain intact. */
+export function checkoutContribution(
+  contribution: Contribution,
+  closedTask: boolean,
+): Contribution {
+  if (
+    !closedTask ||
+    (!contribution.counts.finished && !contribution.counts.unseen)
+  ) {
+    return contribution;
+  }
+  return {
+    ...contribution,
+    counts: {
+      ...contribution.counts,
+      finished: 0,
+      unseen: 0,
+    },
+  };
+}
+
 interface TaskAssignment {
   key: string;
   ownerDirectory?: string;
+  closed?: boolean;
 }
 type AssignmentIdentity = Pick<
   HierarchySession,
@@ -295,6 +318,7 @@ export class EntityStates {
     ) => import("@otk/protocol").TaskMembership | undefined = () => undefined,
     readonly rootDirectory: (id: string) => string | undefined = (id) =>
       family.getMetadata(id)?.directory,
+    readonly taskClosed: (id: string) => boolean = () => false,
   ) {}
   get(key: string): EntityState | undefined {
     return this.#states.get(key);
@@ -479,7 +503,7 @@ export class EntityStates {
     for (const root of roots) {
       for (const id of this.family.descendants(root)) {
         if (this.#own.has(id)) {
-          this.#reassign(id, this.#contribution(id), dirty, projects);
+          this.#reassign(id, this.#contribution(id), dirty, projects, upserts);
         }
       }
     }
@@ -505,7 +529,10 @@ export class EntityStates {
     if (before === checkout) return;
     const upserts: EntityState[] = [];
     const task = this.taskOf(id);
-    const contribution = this.#contribution(id);
+    const contribution = checkoutContribution(
+      this.#contribution(id),
+      !!this.#assignments.get(id)?.closed,
+    );
     if (before) {
       if (task) this.#list(before, task, -1);
       this.#addCheckout(before, contribution, -1);
@@ -703,7 +730,14 @@ export class EntityStates {
       helperChanged = this.#recordTaskHelper(value, entry.timeCreated);
     }
     for (const id of ancestors) if (id !== entry.id) this.#refresh(id, upserts);
-    this.#sessionAssignment(entry, admitted, contribution, tasks, projects);
+    this.#sessionAssignment(
+      entry,
+      admitted,
+      contribution,
+      tasks,
+      projects,
+      upserts,
+    );
     const discovered = this.#discoveredOf.get(entry.id);
     if (discovered && this.#discoveredRoots.get(discovered)?.has(entry.id)) {
       this.#updateDiscoveredRoot(discovered, entry.id, tasks);
@@ -737,8 +771,8 @@ export class EntityStates {
     for (const ancestor of ancestors) this.#refresh(ancestor, upserts);
     const tasks = new Set<string>(), projects = new Set<string>();
     const proved = this.#assignmentIdentities.delete(id);
-    this.#reassign(id, contribution, tasks, projects);
-    if (proved) this.#reassignDescendants(id, tasks, projects);
+    this.#reassign(id, contribution, tasks, projects, upserts);
+    if (proved) this.#reassignDescendants(id, tasks, projects, upserts);
     this.#contribute(id, contribution, tasks, projects, upserts);
     this.#checkoutOf.delete(id);
     this.#refreshTasks(tasks, upserts, removals);
@@ -772,6 +806,7 @@ export class EntityStates {
     contribution: Contribution,
     tasks: Set<string>,
     projects: Set<string>,
+    upserts: EntityState[],
   ): void {
     const { id } = entry;
     const previous = this.#assignmentIdentities.get(id);
@@ -791,26 +826,35 @@ export class EntityStates {
       : undefined;
     this.#rememberAssignmentIdentity(id, current);
     if (entry.deleted ? !!task : admitted || reparented || scoped || resolved) {
-      this.#reassign(id, contribution, tasks, projects);
+      this.#reassign(id, contribution, tasks, projects, upserts);
     }
     if (reparented || scoped) {
-      this.#reassignDescendants(id, tasks, projects);
+      this.#reassignDescendants(id, tasks, projects, upserts);
     }
     // Catalog activity can arrive after hierarchy proof. Only members that
     // actually recorded this missing identity need reconsidering on arrival.
-    this.#resolveAssignmentWaiters(id, tasks, projects);
-    if (resolved) this.#resolveAssignmentWaiters(resolved, tasks, projects);
+    this.#resolveAssignmentWaiters(id, tasks, projects, upserts);
+    if (resolved) {
+      this.#resolveAssignmentWaiters(resolved, tasks, projects, upserts);
+    }
   }
 
   #resolveAssignmentWaiters(
     id: string,
     tasks: Set<string>,
     projects: Set<string>,
+    upserts: EntityState[],
   ): void {
     const waiters = this.#assignmentWaiters.get(id);
     if (!waiters) return;
     for (const member of waiters) {
-      this.#reassign(member, this.#contribution(member), tasks, projects);
+      this.#reassign(
+        member,
+        this.#contribution(member),
+        tasks,
+        projects,
+        upserts,
+      );
     }
   }
 
@@ -818,10 +862,17 @@ export class EntityStates {
     id: string,
     tasks: Set<string>,
     projects: Set<string>,
+    upserts: EntityState[],
   ): void {
     for (const member of this.family.descendants(id)) {
       if (member !== id && this.#own.has(member)) {
-        this.#reassign(member, this.#contribution(member), tasks, projects);
+        this.#reassign(
+          member,
+          this.#contribution(member),
+          tasks,
+          projects,
+          upserts,
+        );
       }
     }
   }
@@ -831,8 +882,9 @@ export class EntityStates {
     contribution: Contribution,
     tasks: Set<string>,
     projects: Set<string>,
+    upserts: EntityState[],
   ): void {
-    this.#assign(id, contribution, tasks, projects);
+    this.#assign(id, contribution, tasks, projects, upserts);
     const missing = this.#own.has(id) ? this.#missingAncestor(id) : undefined;
     const before = this.#assignmentBlocker.get(id);
     const blocker = this.taskOf(id) === `pending/${id}` ? missing : undefined;
@@ -883,14 +935,19 @@ export class EntityStates {
     contribution: Contribution,
     tasks: Set<string>,
     projects: Set<string>,
+    upserts: EntityState[],
   ): void {
     const member = this.#own.has(id) ? this.membership(id) : undefined;
     const root = member?.kind === "unassigned" ? member.rootID : undefined;
     const previous = this.#assignments.get(id);
     const before = previous?.key;
+    const wasClosed = !!previous?.closed;
     const ownerDirectory = member?.kind === "assigned"
       ? member.taskDirectory
       : undefined;
+    const closed = member?.kind === "assigned"
+      ? this.taskClosed(member.taskID)
+      : false;
     const next = member?.kind === "assigned"
       ? taskEntityID("task", member.taskID)
       : root
@@ -898,6 +955,22 @@ export class EntityStates {
       : this.#own.has(id)
       ? `pending/${id}`
       : undefined;
+    if (wasClosed !== closed) {
+      const beforeCheckout = checkoutContribution(contribution, wasClosed);
+      const afterCheckout = checkoutContribution(contribution, closed);
+      if (JSON.stringify(beforeCheckout) !== JSON.stringify(afterCheckout)) {
+        const checkout = this.#checkoutOf.get(id);
+        if (checkout) {
+          this.#addCheckout(checkout, beforeCheckout, -1);
+          this.#addCheckout(checkout, afterCheckout, 1);
+          this.#checkout(checkout, upserts);
+        }
+        add(this.#global, beforeCheckout, -1);
+        add(this.#global, afterCheckout, 1);
+        const value = this.#aggregate("global", "global", this.#global, 0);
+        if (this.#set(value)) upserts.push(value);
+      }
+    }
     // Keep family supervision independent of the project-wide navigation lamp.
     // Both consume this one membership verdict and the same own contribution.
     const discovered = root ? this.#discoveredScope(root) : undefined;
@@ -926,9 +999,15 @@ export class EntityStates {
       );
     }
     if (
-      next && (before !== next || previous?.ownerDirectory !== ownerDirectory)
+      next &&
+      (before !== next || previous?.ownerDirectory !== ownerDirectory ||
+        wasClosed !== closed)
     ) {
-      this.#assignments.set(id, { key: next, ownerDirectory });
+      this.#assignments.set(id, {
+        key: next,
+        ownerDirectory,
+        ...(closed ? { closed: true } : {}),
+      });
     } else if (!next) this.#assignments.delete(id);
     if (before === next) return;
     if (oldDiscovered && oldDiscovered === discovered) {
@@ -1120,19 +1199,29 @@ export class EntityStates {
       this.#delta(task, before, -1, tasks);
       this.#delta(task, after, 1, tasks);
     }
+    const closed = !!assignment?.closed;
+    const beforeCheckout = checkoutContribution(before, closed);
+    const afterCheckout = checkoutContribution(after, closed);
     const checkout = this.#checkoutOf.get(id);
     if (checkout) {
-      this.#addCheckout(checkout, before, -1);
-      this.#addCheckout(checkout, after, 1);
+      this.#addCheckout(checkout, beforeCheckout, -1);
+      this.#addCheckout(checkout, afterCheckout, 1);
       this.#checkout(checkout, upserts);
     }
-    add(this.#global, before, -1);
-    add(this.#global, after, 1);
+    add(this.#global, beforeCheckout, -1);
+    add(this.#global, afterCheckout, 1);
     const value = this.#aggregate("global", "global", this.#global, 0);
     if (this.#set(value)) upserts.push(value);
   }
   /** Place durable unseen activity without constructing or admitting a row. */
   restoredFinish(id: string, checkout?: string): readonly string[] {
+    if (checkout !== undefined) {
+      if (this.#own.has(id)) return [];
+      const member = this.membership(id);
+      if (member?.kind === "assigned" && this.taskClosed(member.taskID)) {
+        checkout = undefined;
+      }
+    }
     const previous = this.#restoredFinishes.get(id);
     if (previous === checkout) return [];
     const contribution: Contribution = {

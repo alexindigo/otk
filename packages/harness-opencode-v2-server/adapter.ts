@@ -59,6 +59,7 @@ import {
   V2MissingSession,
 } from "./client.ts";
 import {
+  deliveryCoversTerminal,
   metadata,
   millis,
   type NativeSession,
@@ -1150,15 +1151,12 @@ export class OpencodeV2ServerAdapter implements Harness {
       this.#reportPendingCoverage(entry.id);
     }
     const delivered = entry.activity?.delivered;
+    const covered = deliveryCoversTerminal(entry.parentID, terminal, delivered);
+    if (entry.parentID && terminal.terminal && !covered) {
+      this.#deliveryJoin?.request([entry.id]);
+    }
     if (
-      entry.parentID && terminal.terminal &&
-      (!delivered || delivered.parentID !== entry.parentID ||
-        (terminal.runID
-          ? terminal.runID !== delivered.runID
-          : terminal.terminal !== delivered.terminal))
-    ) this.#deliveryJoin?.request([entry.id]);
-    if (
-      entry.parentID && terminal.terminal &&
+      entry.parentID && terminal.terminal && !covered &&
       !this.#deliveryParents.has(entry.parentID)
     ) {
       this.#deliveryParents.add(entry.parentID);
@@ -1194,13 +1192,11 @@ export class OpencodeV2ServerAdapter implements Harness {
       this.config.report.sessions({ stream, upsert: batch });
     }
   }
-  /** Delivery is the digest store's durable fact. A published entry carries
-   * the last fact joined from that store; inventory rows never replace it. */
+  /** Delivery is the digest store's durable fact. A digest-joined row updates
+   * it; inventory rows without a delivery field keep the last joined fact. */
   #delivered(entry: SessionMetadata) {
     const published = this.#cache.row(entry.id);
-    return published
-      ? published.activity?.delivered
-      : entry.activity?.delivered;
+    return entry.activity?.delivered ?? published?.activity?.delivered;
   }
   #applyDelivered(
     id: string,
@@ -1329,6 +1325,9 @@ export class OpencodeV2ServerAdapter implements Harness {
         activity: {
           ...current.activity,
           ...latestTerminal(current.activity, row.activity),
+          ...(row.activity?.delivered
+            ? { delivered: row.activity.delivered }
+            : {}),
         },
       };
     }
@@ -2010,10 +2009,19 @@ export class OpencodeV2ServerAdapter implements Harness {
             live.activity,
             row.activity,
           );
-          if (terminal) {
+          const delivered = row.activity?.delivered &&
+              JSON.stringify(live.activity?.delivered) !==
+                JSON.stringify(row.activity.delivered)
+            ? row.activity.delivered
+            : undefined;
+          if (terminal || delivered) {
             this.#merge({
               ...live,
-              activity: { ...live.activity, ...terminal },
+              activity: {
+                ...live.activity,
+                ...(terminal ?? {}),
+                ...(delivered ? { delivered } : {}),
+              },
             });
           }
         }

@@ -222,6 +222,22 @@ export function reportedSession(row: SessionMetadata): SessionFact {
   };
 }
 
+/** True when a durable parent-delivery receipt already covers this child's terminal. */
+export function deliveryCoversTerminal(
+  parentID: string | undefined,
+  terminal: Pick<TerminalEvidence, "terminal" | "runID"> | undefined,
+  delivered: NonNullable<SessionMetadata["activity"]>["delivered"] | undefined,
+): boolean {
+  if (!parentID || !terminal?.terminal || !delivered) return false;
+  return delivered.parentID === parentID &&
+    delivered.receipt.length > 0 &&
+    Number.isSafeInteger(delivered.terminal) &&
+    delivered.terminal === terminal.terminal &&
+    (terminal.runID || delivered.runID
+      ? !!delivered.runID && delivered.runID === terminal.runID
+      : true);
+}
+
 /** Legacy keyed reads still return a ContentSession in this slice. */
 export function reportedSessionRead(row: ContentSession): SessionFact {
   return {

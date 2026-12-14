@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export { OpencodeV2ServerAdapter } from "./adapter.ts";
+export { deliveryCoversTerminal } from "./metadata.ts";
 export { isOpencodeV2Version } from "./native-compatibility.ts";
 export { settingsIdentity } from "./settings-identity.ts";
 export {
