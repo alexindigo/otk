@@ -209,6 +209,9 @@ export interface HarnessCore {
   stop(): Promise<void>;
   hydrate?(ids: readonly string[], signal?: AbortSignal): Promise<void>;
   subscriptions(sessionID: string, count: number, resumed?: boolean): void;
+  /** A parent view holds this helper session's subscription without a viewer
+   * page read; a reporting adapter delivers its facts itself. */
+  holdTranscript?(sessionID: string, held: boolean): void;
   resumeTranscript?(
     sessionID: string,
     position: import("@otk/protocol").TranscriptPosition,

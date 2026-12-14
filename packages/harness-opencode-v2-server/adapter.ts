@@ -662,6 +662,15 @@ export class OpencodeV2ServerAdapter implements Adapter {
       for (const id of sessionIDs) {
         if (!ids.is(id)) continue;
         subscriptions(id, held ? 1 : 0);
+        if (held) {
+          if (
+            this.#cache.row(id)?.parentID || this.transcript.isHelperChild(id)
+          ) {
+            this.transcript.hold(id, true);
+          }
+        } else {
+          this.transcript.hold(id, false);
+        }
       }
       return Promise.resolve({});
     };

@@ -3,11 +3,16 @@ import { assert, assertEquals } from "@std/assert";
 import { markdown } from "@otk/content";
 import type { MessageFact, SessionID } from "@otk/contract";
 import type { HarnessSink, TranscriptIngress } from "@otk/harness";
-import type { ContentOp } from "@otk/protocol";
+import {
+  type ContentOp,
+  type HelperSummary,
+  knownDerived,
+} from "@otk/protocol";
 import {
   createReportBridge,
   harnessStatusFor,
   messageFactToMessage,
+  pageHelperSummary,
   partFactToPart,
   requestFactToOp,
   sessionFactToMetadata,
@@ -16,6 +21,7 @@ import {
   snapshotRemovals,
   staleCheckpointParts,
 } from "../../../../core/reports/bridge.ts";
+import { buildMessagePage } from "../../../../core/reports/message-page.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
 import { heldOperation } from "../../../../core/held-transcript-input.ts";
 
@@ -2052,4 +2058,142 @@ Deno.test("reported compaction deltas publish live without retaining each chunk"
   assertEquals(ops.length, 12);
   assertEquals(retained.length, 2);
   assert(retained[1].includes("final summary"));
+});
+
+Deno.test("pageHelperSummary prefers a ready live summary over an unavailable index summary", function testPageHelperSummaryPrecedence() {
+  const unavailable: HelperSummary = {
+    state: "unavailable",
+    revision: 1,
+    progress: knownDerived({ toolCount: 0 }, "digest", 1, true),
+  };
+  const digesting: HelperSummary = {
+    state: "digesting",
+    revision: 0,
+    progress: { state: "pending" },
+  };
+  const liveReady: HelperSummary = {
+    state: "ready",
+    revision: 2,
+    progress: knownDerived({ toolCount: 0 }, "reported-helper", 1, true),
+  };
+  const indexedReady: HelperSummary = {
+    state: "ready",
+    revision: 3,
+    progress: knownDerived({ toolCount: 1 }, "digest", 1, true),
+  };
+  assertEquals(pageHelperSummary(unavailable, liveReady), liveReady);
+  assertEquals(pageHelperSummary(unavailable, digesting), unavailable);
+  assertEquals(pageHelperSummary(unavailable, undefined), unavailable);
+  assertEquals(pageHelperSummary(indexedReady, liveReady), indexedReady);
+  assertEquals(pageHelperSummary(undefined, liveReady), liveReady);
+  assertEquals(pageHelperSummary(undefined, undefined), undefined);
+});
+
+Deno.test("attachHelpers prefers a ready live helper summary over an unavailable index entry", function testAttachHelpersLiveOverUnavailable() {
+  const child = "tstv1-child" as SessionID;
+  const unavailable: HelperSummary = {
+    state: "unavailable",
+    revision: 1,
+    progress: knownDerived({ toolCount: 0 }, "digest", 1, true),
+  };
+  const publication = new TranscriptPublication({
+    replayops: 32,
+    replaybytes: 16384,
+  });
+  const bridge = createReportBridge({
+    sink: {
+      index: {
+        publicationPacket: function publicationPacket(apply: () => void) {
+          apply();
+        },
+        helper: function helper(id: string) {
+          return id === child ? unavailable : undefined;
+        },
+      } as HarnessSink["index"],
+      invalidate: function invalidate() {},
+      connection: function connection() {},
+      indexReset: function indexReset() {},
+      indexUpsert: function indexUpsert() {},
+      indexRemove: function indexRemove() {},
+      content: function content() {},
+      bootstrapComplete: function bootstrapComplete() {},
+    },
+    publication,
+    now: function now() {
+      return 10;
+    },
+    startGeneration: function startGeneration() {
+      return 1;
+    },
+    diagnostic: function diagnostic() {},
+  });
+  const { stream } = bridge.open({});
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({
+      stream,
+      session: child,
+      snapshot: {
+        messages: [{
+          id: "child_reply",
+          role: "assistant",
+          time: { created: 1, completed: 2 },
+          parts: [{ id: "p", kind: "text", text: "done" }],
+        }],
+      },
+    });
+    bridge.sessions({
+      stream,
+      activity: [{ session: child, state: "ended", at: 2 }],
+    });
+    const reply = messageFactToMessage(session, {
+      id: "parent_reply",
+      role: "assistant",
+      time: { created: 1 },
+      parts: [{
+        id: "task",
+        kind: "tool",
+        call: {
+          callID: "task",
+          kind: "task",
+          status: "completed",
+          time: {},
+          childSessionID: child,
+        },
+      }],
+    });
+    const clock = { epoch: "e", seq: 0 };
+    const page = buildMessagePage({
+      session: {
+        id: session,
+        directory: "/work",
+        projectID: "project",
+        title: "Example",
+        archived: false,
+        time: { created: 1, updated: 3 },
+      },
+      items: [reply],
+      from: clock,
+      clock,
+      version: { generation: 1, revision: 1 },
+      catchup: [],
+      turns: {},
+    });
+    bridge.attachHelpers(page);
+    assertEquals(page.helpers[child]?.state, "ready");
+    assertEquals(
+      page.helpers[child]?.progress,
+      knownDerived(
+        { toolCount: 0, time: { start: 1, end: 2 } },
+        "reported-helper",
+        2,
+        true,
+      ),
+    );
+    const taskPart = page.items[0].parts[0];
+    assert(taskPart.kind === "tool" && taskPart.call.tool === "task");
+    assertEquals(taskPart.call.progress, page.helpers[child]);
+  } finally {
+    publication.stop();
+  }
 });

@@ -997,6 +997,89 @@ for (const kind of ["text", "reasoning"] as const) {
     }
   });
 }
+Deno.test("V2 helper hold snapshots the held session once and its release aborts the read", async () => {
+  let lists = 0;
+  const gate = Promise.withResolvers<void>();
+  const api = {
+    session: {
+      inbox: { list: () => Promise.resolve([]) },
+      get: () =>
+        Promise.resolve({
+          id: "ses_fixture",
+          projectID: "project",
+          location: { directory: "/project" },
+          time: { created: 1, updated: 3 },
+        }),
+    },
+    message: {
+      list: async () => {
+        lists++;
+        await gate.promise;
+        return { data: [], cursor: {} };
+      },
+    },
+  };
+  const client = {
+    service: { version: "2.2.6" },
+    read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+  } as unknown as V2Client;
+  const reports: TranscriptReport[] = [];
+  const snapshot = Promise.withResolvers<void>();
+  const stream = "v2-native";
+  const t = new Transcript({
+    publication: testPublication(),
+    client: () => client,
+    policy,
+    facts: () => Promise.resolve(factsFrom([], [])),
+    reports: {
+      stream: () => stream,
+      port: {
+        open: () => ({ stream }),
+        close() {},
+        status() {},
+        sessions() {},
+        transcript: (value) => {
+          reports.push(value);
+          if (value.snapshot) snapshot.resolve();
+        },
+        projects() {},
+        requests() {},
+      },
+    },
+    content() {},
+    invalidated() {},
+    diagnostic(error) {
+      throw error;
+    },
+  });
+  try {
+    t.hold(id, true);
+    assertEquals(lists, 0);
+    t.subscriptions(id, 1);
+    t.hold(id, true);
+    t.hold(id, true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(lists, 1);
+    t.subscriptions(id, 0);
+    gate.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(reports.filter((value) => value.snapshot), []);
+
+    t.subscriptions(id, 1);
+    t.hold(id, true);
+    await snapshot.promise;
+    assertEquals(lists, 2);
+    assertEquals(
+      reports.filter((value) => value.snapshot).map((value) => value.session),
+      [id],
+    );
+    t.hold(id, true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(lists, 2);
+  } finally {
+    await t.stop();
+  }
+});
 Deno.test("V2 page acquisition observes a failed recovery without retrying or hiding its failure", async () => {
   let reads = 0;
   const failed = Promise.withResolvers<void>();

@@ -175,6 +175,7 @@ export function legacyReportBinding(
         ...(holdChildren && {
           holdChild: function holdChild(id: SessionID, held: boolean) {
             demand.hold(id, held);
+            core.holdTranscript?.(id, held);
           },
         }),
         legacyPackets: true,
