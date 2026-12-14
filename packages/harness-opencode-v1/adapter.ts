@@ -409,18 +409,9 @@ export class OpencodeV1Adapter implements Adapter {
       cfg.harness,
       fetcher,
       undefined,
-      cfg.admission
-        ? async function acquire(signal, lane) {
-          const lease = await cfg.admission!.acquire({
-            lane: lane === "interactive" ? "foreground" : lane,
-          }, { signal });
-          return lease.release;
-        }
-        : digest?.admission
-        ? (signal, lane) => digest.admission!(signal, lane)
-        : !digest
+      cfg.admission || !digest
         ? (signal, lane) => this.#catalogExecutor!.admission(signal, lane)
-        : undefined,
+        : digest.admission?.bind(digest),
     );
     this.#questions = new PendingQuestions(
       cfg.catalogs.pending,
@@ -478,10 +469,11 @@ export class OpencodeV1Adapter implements Adapter {
       fetcher,
       (id) => this.#directory(id),
     );
-    const catalogReads = digest ?? executor;
+    const compatibilityReads = digest ?? executor;
+    const catalogReads = cfg.admission ? executor : compatibilityReads;
     this.#catalogReads = catalogReads;
     this.#clocks = new MessageClocks(
-      catalogReads,
+      compatibilityReads,
       cfg.messages.recoverypending,
       (id) => {
         if (!this.#stopped && this.#viewers.has(id)) {
@@ -521,7 +513,11 @@ export class OpencodeV1Adapter implements Adapter {
       }.bind(this);
     }
     this.#db = new BootstrapDb(harnessDb(cfg), this.diagnostic);
-    this.#history = new History(catalogReads, cfg.attachments, this.diagnostic);
+    this.#history = new History(
+      compatibilityReads,
+      cfg.attachments,
+      this.diagnostic,
+    );
     this.#messages = new Messages(this.client, (id) => this.#directory(id));
     const directory = sessionDirectory(
       (id) => this.#directory(id),

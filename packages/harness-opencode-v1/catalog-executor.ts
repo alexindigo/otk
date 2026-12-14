@@ -10,7 +10,11 @@ import {
   ReadAdmission,
 } from "@otk/harness";
 import { Client } from "./client.ts";
-import { harnessDb, type OpencodeV1Config } from "./config.ts";
+import {
+  harnessDb,
+  type OpencodeV1AdapterConfig,
+  type OpencodeV1Config,
+} from "./config.ts";
 import { HistoryDatabase } from "./history.ts";
 import { catalogReaders } from "./catalog-reads.ts";
 import { Messages } from "./messages.ts";
@@ -26,7 +30,7 @@ export class CatalogExecutor implements ProviderReadPort {
   #pump?: Promise<void>;
   #wake = false;
   constructor(
-    readonly cfg: OpencodeV1Config,
+    readonly cfg: OpencodeV1Config & Pick<OpencodeV1AdapterConfig, "admission">,
     readonly policy: DigestPolicy,
     readonly concurrency: number,
     readonly statconcurrency: number,
@@ -100,8 +104,20 @@ export class CatalogExecutor implements ProviderReadPort {
     );
   }
   /** Serving reads borrow the same permission and joined preemption owner. */
-  admission(signal: AbortSignal, lane: NativeReadLane): Promise<() => void> {
-    return this.#readAdmission().acquire(signal, true, undefined, lane);
+  async admission(
+    signal: AbortSignal,
+    lane: NativeReadLane,
+  ): Promise<() => void> {
+    const hosted = this.cfg.admission;
+    if (!hosted) {
+      return await this.#readAdmission().acquire(signal, true, undefined, lane);
+    }
+    const permit = await hosted.acquire({
+      lane: lane === "interactive" ? "foreground" : lane,
+    }, { signal });
+    return function releaseHostedPermit() {
+      permit.release();
+    };
   }
   async read<K extends keyof ProviderReadKinds>(
     kind: K,
@@ -117,18 +133,18 @@ export class CatalogExecutor implements ProviderReadPort {
     let owned = this.#owners.get(options.owner);
     if (!owned) this.#owners.set(options.owner, owned = new Set());
     owned.add(controller);
-    const admission = this.#readAdmission();
+    const admission = this.cfg.admission ? undefined : this.#readAdmission();
     try {
       return await scheduler.execute(
         async (signal, execution) => {
           const acquire = (signal: AbortSignal, lane: NativeReadLane) =>
-            admission.acquire(
+            admission?.acquire(
               signal,
               execution.priority === "interactive",
               () => scheduler.interruptIO(signal),
               lane,
               options.warm,
-            );
+            ) ?? this.admission(signal, lane);
           const client = new Client(
             this.cfg.harness,
             this.fetcher,
