@@ -5,10 +5,8 @@ import {
 } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import type { RequestsReport, SessionID } from "@otk/contract";
-import {
-  type OpencodeV2ServerAdapter,
-  registration,
-} from "@otk/harness-opencode-v2-server";
+import type { OpencodeV2ServerAdapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import type { V2Event } from "../stream.ts";
 import type { SessionFacts } from "../metadata.ts";
 import { reportedReads } from "../../../core/reports/reads.ts";
@@ -146,17 +144,17 @@ async function fixture(options?: {
   }
   const { core, native: adapter } = hostedFixture(
     registration,
-    config,
+    { ...config, nativeDbPath: reader?.path },
     {
       diagnostic,
       digest,
+      nativeDbPath: reader?.path,
+      ownDigest: true,
       adapterStorage: records && (() => records.storage),
     },
     publication,
     undefined,
     diagnostic,
-    undefined,
-    digest,
   );
   const original = adapter.transcript.event.bind(adapter.transcript);
   adapter.transcript.event = async (event) => {

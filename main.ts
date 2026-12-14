@@ -16,6 +16,7 @@ import {
 } from "./application.ts";
 import { registration as containerAdapter } from "@otk/harness-antigravity-acp";
 import type { EnvironmentView, InstanceID } from "@otk/contract";
+import { hostEnvironmentFiles } from "./core/files/environment.ts";
 import { hostContractAdapter } from "./core/reports/host.ts";
 import { hostedAdmission } from "./core/reports/admission.ts";
 import {
@@ -490,7 +491,6 @@ export async function start(
         "initialService" in native ? native.initialService : undefined,
         (error) => diagnostic("warn", `opencode V2 (${instance.id})`, error),
         fetch,
-        undefined,
         (pressure) => {
           diagnostics?.dispatch?.(pressure, instance.id);
           diagnostics?.section(
@@ -532,6 +532,7 @@ export async function start(
               shared: files
                 ? files.shared.bind(files)
                 : () => Promise.resolve({}),
+              ...(files?.ignored && { ignored: files.ignored.bind(files) }),
             },
           },
         };
@@ -630,7 +631,10 @@ export async function start(
       const environment: EnvironmentView = {
         id: instance.id,
         epoch: 0,
-        facets: home && isAbsolute(home) ? { home: { path: home } } : {},
+        facets: {
+          ...(home && isAbsolute(home) && { home: { path: home } }),
+          files: hostEnvironmentFiles(),
+        },
       };
       instances = new InstanceRegistry<
         InstanceDescriptor | ProfileAdapterDescriptor

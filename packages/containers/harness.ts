@@ -62,6 +62,7 @@ export function createDockerHarness(
     return containerEnvironmentView({
       profile: { key: config.instance, home: config.home },
       instance: owner,
+      fileBinds: instance.fileBinds,
       status: function status() {
         return place;
       },

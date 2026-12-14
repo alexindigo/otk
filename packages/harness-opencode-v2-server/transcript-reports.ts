@@ -6,14 +6,14 @@ import type {
   MessagesListResult,
   PartFact,
   ReportPort,
-  SelectionFact,
   SessionFact,
   SessionID,
   StreamID,
   ToolCallFact,
   TranscriptReport,
 } from "@otk/contract";
-import { activityBodySource, type mapMessage } from "./classify.ts";
+import type { mapMessage } from "./classify.ts";
+import type { TranscriptObservation } from "./transcript-observations.ts";
 import { reportedSessionRead } from "./metadata.ts";
 import type { mapTool } from "./tool-interpretation.ts";
 import { referenced } from "./native-source.ts";
@@ -22,34 +22,6 @@ import type { Transcript } from "./transcript.ts";
 type MappedMessage = ReturnType<typeof mapMessage>;
 type MappedPart = MappedMessage["parts"][number];
 type MessagePage = Awaited<ReturnType<Transcript["page"]>>;
-/** Only native observations which have a report representation. */
-type NativeObservation =
-  | { op: "message.upsert"; message: MappedMessage }
-  | { op: "message.remove"; messageID: string }
-  | { op: "part.upsert"; messageID: string; part: MappedPart }
-  | { op: "part.remove"; messageID: string; partID: string }
-  | { op: "session.selection"; selection: SelectionFact }
-  | { op: "session.revert.committed"; boundaryID: string; at: number }
-  | {
-    op: "todo.set";
-    items: NonNullable<NonNullable<TranscriptReport["state"]>["todos"]>;
-  }
-  | {
-    op: "diff.set";
-    files: NonNullable<NonNullable<TranscriptReport["state"]>["diff"]>;
-  };
-
-function partText(part: Extract<MappedPart, { kind: "text" | "reasoning" }>) {
-  if (part.source?.payload !== undefined) return part.source.payload;
-  // Inbox prompt parts are already source-referenced but stay literal text.
-  const [block] = part.blocks;
-  if (
-    part.kind === "text" && part.blocks.length === 1 &&
-    block?.b === "paragraph" && block.inline.length === 1 &&
-    block.inline[0].i === "text"
-  ) return block.inline[0].text;
-}
-
 /** These reads remain native; the port never returns a publication baseline. */
 export interface TranscriptReportTarget {
   port: ReportPort;
@@ -154,10 +126,16 @@ export function nativeToolFact(
     children: children?.map(nativeToolFact),
     outputContent: outputItems
       ? { kind: "blocks", text: call.output, items: outputItems }
-      : outputContent?.kind === "blocks"
-      ? { kind: "blocks", text: call.output }
       : outputContent,
   };
+}
+
+/** A retained legacy shell record can still contain its literal output block. */
+function activityText(body: unknown): string | undefined {
+  if (typeof body === "string") return body;
+  if (!Array.isArray(body)) return;
+  const first = body[0];
+  if (first?.b === "code" && typeof first.text === "string") return first.text;
 }
 
 /** Native references survive conversion, raw text never comes from rendered blocks. */
@@ -168,8 +146,11 @@ export function nativePartFact(part: MappedPart, messageID: string): PartFact {
   switch (part.kind) {
     case "text":
     case "reasoning": {
-      const { blocks: _blocks, stream: _stream, ...identity } = part;
-      return { ...identity, source, text: partText(part) };
+      const { kind, id } = part;
+      const text = part.text ?? part.source?.payload;
+      return kind === "text"
+        ? { kind, id, source, text, synthetic: part.synthetic }
+        : { kind, id, source, text, title: part.title, time: part.time };
     }
     case "tool": {
       const call = nativeToolFact(part.call);
@@ -183,6 +164,7 @@ export function nativePartFact(part: MappedPart, messageID: string): PartFact {
         publicFailure: failure,
         activity: activity && {
           ...activity,
+          body: activityText(activity.body),
           child: activity.child && {
             ...activity.child,
             sessionID: activity.child.sessionID as SessionID,
@@ -204,7 +186,6 @@ export function nativePartFact(part: MappedPart, messageID: string): PartFact {
               },
             };
           }),
-          body: activityBodySource(activity.body),
         },
       };
     }
@@ -375,7 +356,7 @@ export class V2TranscriptReports {
     });
   }
 
-  publish(session: string, event: NativeObservation): void {
+  publish(session: string, event: TranscriptObservation): void {
     switch (event.op) {
       case "message.upsert":
         this.transcript(session, {

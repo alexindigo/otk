@@ -18,9 +18,8 @@ export function registration(
   initial?: Dependencies[1],
   diagnostic?: Dependencies[2],
   fetcher?: Dependencies[3],
-  reads?: Dependencies[4],
-  dispatch?: Dependencies[5],
-  phase?: Dependencies[6],
+  dispatch?: Dependencies[4],
+  phase?: Dependencies[5],
 ): V2Registration {
   return {
     core: 1,
@@ -43,7 +42,6 @@ export function registration(
         initial,
         diagnostic,
         fetcher,
-        reads,
         dispatch,
         phase,
       );

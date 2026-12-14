@@ -5,10 +5,13 @@ import { hostedTranscript } from "./hosted-transcript-fixture.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { deriveInboxMessage, mapMessage } from "../classify.ts";
 import type { NativeMessage } from "../messages.ts";
-import { observeTranscript } from "../../../tests/support/transcript-observation.ts";
+import {
+  observedMessageFact,
+  observeTranscript,
+} from "../../../tests/support/transcript-observation.ts";
 import { eventMessage } from "../messages.ts";
 import { mapMessage as projectNative } from "../map.ts";
-import { referenced } from "../native-source.ts";
+import { nativeMessageFact } from "../transcript-reports.ts";
 
 type ExternalPart = Extract<
   ReturnType<typeof mapMessage>["parts"][number],
@@ -213,9 +216,11 @@ test("NT3 compaction event sources equal native records through every lifecycle"
           assertEquals(
             projection.messages(),
             [
-              referenced(
-                projectNative(raw, sid, { order: started ? 3 : 1 }),
-                raw.id,
+              observedMessageFact(
+                sid,
+                nativeMessageFact(
+                  projectNative(raw, sid, { order: started ? 3 : 1 }),
+                ),
               ),
             ],
           );

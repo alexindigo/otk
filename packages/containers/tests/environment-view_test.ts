@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import {
   abortAttachedProcess,
   containerEnvironmentView,
@@ -8,6 +8,7 @@ import {
   signalArgs,
 } from "../environment-view.ts";
 import { processLauncher, processSignaller } from "../process-launcher.ts";
+import { tempDir, test } from "../../../tests/support/resources.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -375,4 +376,36 @@ Deno.test("missing and malformed PID lines report launch-failed", async function
       },
     );
   }
+});
+
+test("container file ignore checks use the active mapped checkout", async () => {
+  const home = await tempDir("place-home-"),
+    checkout = await tempDir("place-bind-");
+  const outside = await tempDir("place-outside-");
+  const place = "/home/test", path = place + "/checkout";
+  await Deno.mkdir(home + "/checkout");
+  const initialized = await new Deno.Command("git", {
+    args: ["init", "-q", checkout],
+  }).output();
+  assertEquals(initialized.code, 0);
+  await Deno.writeTextFile(checkout + "/.gitignore", "private/\n");
+  await Deno.symlink(outside, checkout + "/escape");
+  let epoch = 7;
+  const { facets: { files } } = containerEnvironmentView({
+    profile: { key: "profile", home: place },
+    fileBinds: [{ path: place, local: home }, { path, local: checkout }],
+    status: () => ({ container: "container-id", epoch }),
+  });
+  const input = { path, entries: ["private/", "visible"] };
+  assert(files?.ignored);
+  assertEquals(await files.ignored(input, call), { ignored: ["private/"] });
+  const escaped = await files.ignored(
+    { ...input, path: path + "/escape" },
+    call,
+  )
+    .catch((reason) => reason);
+  assertEquals(escaped?.code, "files.not-local");
+  epoch++;
+  const stale = await files.ignored(input, call).catch((reason) => reason);
+  assertEquals(stale?.code, "stale-epoch");
 });

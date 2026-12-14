@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import { mapMessage } from "../map.ts";
+import { mapMessage as mapNativeMessage } from "../map.ts";
+import { presentedMessage } from "./legacy-transcript-fixture.ts";
 import { requestFailureRecord } from "../request-failure.ts";
 import {
   observedOutcomeTime,
   replayTranscript,
 } from "../../../tests/support/transcript-observation.ts";
+
+function mapMessage(...args: Parameters<typeof mapNativeMessage>) {
+  return presentedMessage(mapNativeMessage(...args));
+}
 
 const raw = {
   id: "failed-call",

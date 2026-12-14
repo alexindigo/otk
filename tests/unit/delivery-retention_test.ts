@@ -26,7 +26,7 @@ test("V2 inventory resyncs keep durable delivery; only the store can change it",
   }
   const index = new SessionIndex(), child = qualify("ses_child");
   const parent = qualify("ses_parent");
-  const { db, digest, derivedFile } = v2TerminalReader(
+  const { db, digest, derivedFile, path } = v2TerminalReader(
     root,
     serviceFile,
     index,
@@ -131,13 +131,17 @@ test("V2 inventory resyncs keep durable delivery; only the store can change it",
   );
   const adapter = hostedFixture(
     registration,
-    nativeSettings,
-    { digest },
+    { ...nativeSettings, nativeDbPath: path },
+    {
+      digest,
+      ownDigest: true,
+      nativeDbPath: path,
+      adapterStorage: () => digest.adapterStorage,
+    },
     testPublication(settings.messages),
     undefined,
     () => {},
     fetch,
-    digest,
   );
   const supervision = new SessionSupervision();
   const unseen = () => supervision.session(index.getMetadata(child)!, 0).unseen;

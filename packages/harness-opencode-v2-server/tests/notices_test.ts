@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { nativeToolFact } from "../transcript-reports.ts";
-import { observedToolResult } from "../../../tests/support/transcript-observation.ts";
+import {
+  observedToolResult,
+  type Part,
+} from "../../../tests/support/transcript-observation.ts";
 import {
   testPublication,
 } from "../../../tests/support/transcript-publication.ts";
-import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
+import {
+  legacyTranscriptFixture,
+  presentedMessage,
+  presentedPart,
+} from "./legacy-transcript-fixture.ts";
 import { referenced } from "../native-source.ts";
 import { assert, assertEquals } from "@std/assert";
 import { isRealPrompt } from "../native-message-state.ts";
@@ -12,7 +19,7 @@ import type { MessagePolicy } from "../native-policies.ts";
 import { inboxMessage, mapMessage, mapTool } from "../map.ts";
 
 type ExternalPart = Extract<
-  ReturnType<typeof mapMessage>["parts"][number],
+  Part,
   { kind: "external" }
 >;
 type ContentOp = Parameters<
@@ -61,7 +68,7 @@ function notice(raw: NativeMessage): ExternalPart {
     message.source?.payload,
     "text" in raw ? raw.text : JSON.stringify(raw),
   );
-  const part = message.parts[0];
+  const part = presentedPart(message.parts[0], message.role);
   assert(part.kind === "external" && part.activity);
   return part;
 }
@@ -329,14 +336,14 @@ for (
       assert(upsert?.op === "message.upsert");
       assertEquals(
         upsert.message,
-        referenced(
+        presentedMessage(referenced(
           mapMessage(
             { ...raw, id: "msg_notice", time: { created: 1 } } as NativeMessage,
             sid,
             { order: 1 },
           ),
           "msg_notice",
-        ),
+        )),
       );
     } finally {
       await transcript.stop();
@@ -413,7 +420,7 @@ Deno.test("V2 every inbox payload uses the same classification for queued snapsh
       assert(op?.op === "message.upsert");
       assertEquals(
         op.message,
-        inboxMessage(id, item, 1, sid, { order: index + 1 }),
+        presentedMessage(inboxMessage(id, item, 1, sid, { order: index + 1 })),
       );
       assertEquals(isRealPrompt(op.message), item.type === "user");
     }

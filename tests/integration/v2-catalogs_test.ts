@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { testPublication } from "../support/transcript-publication.ts";
+import { hostEnvironmentFiles } from "../../core/files/environment.ts";
 import { hostedFixture } from "../support/hosted-registration.ts";
 import { assert, assertEquals, assertFalse, assertRejects } from "@std/assert";
 import { join } from "@std/path";
@@ -243,7 +244,13 @@ Deno.test({
           digest: settings.digest,
           catalogs: settings.catalogs,
         },
-        {},
+        {
+          environment: {
+            id: "host",
+            epoch: 1,
+            facets: { files: hostEnvironmentFiles() },
+          },
+        },
         testPublication(settings.messages),
       );
       resources().defer("catalog adapter", () => adapter.core.stop());

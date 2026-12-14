@@ -167,13 +167,13 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
           serviceFile: oc.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
+          nativeDbPath: oc.db,
         },
-        { digest: bridge },
+        { digest: bridge, ownDigest: true, nativeDbPath: oc.db },
         testPublication(settings.messages),
         undefined,
         () => {},
         fetcher,
-        bridge,
       )
       : new OpencodeV1Adapter(
         {

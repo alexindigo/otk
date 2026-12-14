@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { basename, isAbsolute, relative, resolve } from "@std/path";
-import { ignoredFiles } from "@otk/harness";
+import type { Files } from "@otk/contract";
 import type { NativeCatalogReaders } from "./catalog-facts.ts";
 import type {
   AgentColor,
@@ -300,6 +300,7 @@ export function mapModels(
 export function catalogReaders(
   client: () => V2Client,
   wait: <T>(value: Promise<T>) => Promise<T> = (value) => value,
+  files?: Pick<Files, "ignored">,
 ): NativeCatalogReaders {
   return {
     "catalog.project": ({ directory }, signal) =>
@@ -409,18 +410,18 @@ export function catalogReaders(
           directory: entry.type === "directory",
         };
       });
-      const ignored = await wait(
-        ignoredFiles(
-          directory,
-          items.map((entry) => entry.path + (entry.directory ? "/" : "")),
-          signal,
-        ),
-      );
+      if (!files?.ignored) return { physical, items };
+      const ignoreEntry = (entry: typeof items[number]) =>
+        entry.path + (entry.directory ? "/" : "");
+      const { ignored } = await wait(files.ignored({
+        path: directory,
+        entries: items.map(ignoreEntry),
+      }, { signal }));
+      signal.throwIfAborted();
+      const excluded = new Set(ignored);
       return {
         physical,
-        items: items.filter((entry) =>
-          !ignored.has(entry.path + (entry.directory ? "/" : ""))
-        ),
+        items: items.filter((entry) => !excluded.has(ignoreEntry(entry))),
       };
     },
   };

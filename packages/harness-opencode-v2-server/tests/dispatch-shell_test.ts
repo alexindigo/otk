@@ -13,7 +13,24 @@ import { assert, assertEquals } from "@std/assert";
 import { V2Client } from "../client.ts";
 import type { NativeMessage } from "../messages.ts";
 import { factsFrom, scalarMessage } from "../transcript-reads.ts";
+import { nativePartFact } from "../transcript-reports.ts";
 import { cfg } from "../../../tests/support/config.ts";
+
+Deno.test("V2 retained shell output survives the legacy block storage shape", () => {
+  const part = JSON.parse(JSON.stringify({
+    id: "shell",
+    kind: "external",
+    name: "shell",
+    activity: {
+      work: { kind: "shell" },
+      body: [{ b: "code", text: "literal **output**" }],
+    },
+  }));
+  assertEquals(
+    nativePartFact(part, "msg_shell").activity?.body,
+    "literal **output**",
+  );
+});
 
 Deno.test("V2 missing shell identity is looked up once off dispatch without delaying the next native record", async () => {
   const lifetime = new AbortController(),

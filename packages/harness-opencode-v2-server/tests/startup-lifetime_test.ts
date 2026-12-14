@@ -8,9 +8,9 @@ import { bounded } from "../../../tests/support/resources.ts";
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { hostedFixture } from "../../../tests/support/hosted-registration.ts";
 
-Deno.test("V2 stop fences stream startup after a held digest bootstrap", async () => {
+Deno.test("V2 stop fences stream startup during a held adapter bootstrap", async () => {
   const entered = Promise.withResolvers<void>();
-  const workerReady = Promise.withResolvers<void>();
+  const requestsReady = Promise.withResolvers<void>();
   const events: string[] = [];
   function unexpected(): never {
     throw new Error("Native data is not needed for this startup test");
@@ -18,8 +18,7 @@ Deno.test("V2 stop fences stream startup after a held digest bootstrap", async (
   const digest: NonNullable<Parameters<typeof hostedFixture>[2]["digest"]> = {
     start() {
       events.push("digest.start");
-      entered.resolve();
-      return workerReady.promise;
+      return Promise.resolve();
     },
     stop() {
       events.push("digest.stop");
@@ -39,15 +38,13 @@ Deno.test("V2 stop fences stream startup after a held digest bootstrap", async (
   const adapter = hostedFixture(
     registration,
     { serviceFile: "unused", harness, messages },
-    { digest },
+    { digest, ownDigest: true },
     testPublication(messages),
-    undefined,
-    undefined,
-    undefined,
-    digest,
-    undefined,
-    (phase) => events.push(phase),
   );
+  adapter.native.transcript.requests.initialize = () => {
+    entered.resolve();
+    return requestsReady.promise;
+  };
   adapter.native.stream.start = () => {
     events.push("stream.start");
     return Promise.resolve();
@@ -69,23 +66,23 @@ Deno.test("V2 stop fences stream startup after a held digest bootstrap", async (
   void starting.catch(() => {});
   let stopping: Promise<void> | undefined;
   try {
-    await bounded("digest bootstrap entered", entered.promise);
+    await bounded("request bootstrap entered", entered.promise);
     assertEquals([...reportedReads(adapter.core)!.capabilities].sort(), [
       "forms.feed",
       "permissions.feed",
       "questions.feed",
     ]);
     stopping = adapter.core.stop();
-    await bounded("V2 stop while digest readiness is held", stopping);
+    await bounded("V2 stop while request bootstrap is held", stopping);
     assertEquals(events, ["digest.start", "stream.stop", "digest.stop"]);
-    workerReady.resolve();
+    requestsReady.resolve();
     // Waiting for startup settlement gives a deterministic observation of any
     // stale stream acquisition, without real worker I/O or elapsed assertions.
     await starting.catch(() => {});
     assertEquals(events, ["digest.start", "stream.stop", "digest.stop"]);
     await assertHostedStartupStopped(() => starting);
   } finally {
-    workerReady.resolve();
+    requestsReady.resolve();
     await starting.catch(() => {});
     await (stopping ?? adapter.core.stop());
   }

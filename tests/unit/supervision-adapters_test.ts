@@ -370,7 +370,7 @@ test("V2 a shell ending before its owner snapshot is still imported as terminal 
   let shellSnapshot = false;
   const id = "opcv2-ses_finished";
   const serviceFile = root + "/service.json", settings = cfg();
-  const { db, digest } = v2TerminalReader(root, serviceFile, index);
+  const { db, digest, path } = v2TerminalReader(root, serviceFile, index);
   db.exec(`
     INSERT INTO project VALUES ('p','/fixture');
     INSERT INTO session_v2 VALUES
@@ -443,13 +443,17 @@ test("V2 a shell ending before its owner snapshot is still imported as terminal 
   );
   const adapter = hostedFixture(
     registration,
-    { serviceFile, harness: settings.harness, messages: settings.messages },
-    { digest },
+    {
+      serviceFile,
+      harness: settings.harness,
+      messages: settings.messages,
+      nativeDbPath: path,
+    },
+    { digest, ownDigest: true, nativeDbPath: path },
     testPublication(settings.messages),
     undefined,
     () => {},
     fetch,
-    digest,
   );
   try {
     await adapter.core.start({

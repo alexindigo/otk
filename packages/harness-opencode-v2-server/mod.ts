@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+export { nativeMessageFact } from "./transcript-reports.ts";
 export { OpencodeV2ServerAdapter } from "./adapter.ts";
 export { registration } from "./registration.ts";
 export {

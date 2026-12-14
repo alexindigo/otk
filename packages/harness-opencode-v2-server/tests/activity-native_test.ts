@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertGreater } from "@std/assert";
-import { discoverV2 } from "@otk/harness-opencode-v2-server";
+import { discoverV2 } from "../discovery.ts";
 import { V2Client } from "../client.ts";
 import { V2NativeDb } from "../native-db.ts";
 import { V2SessionLists } from "../session-lists.ts";

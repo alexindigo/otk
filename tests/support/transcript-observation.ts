@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ToolResultItemFact } from "@otk/contract";
-import type { Message, Part, ToolCall } from "@otk/protocol";
-import { toolResultFor } from "../../core/reports/bridge.ts";
+import type { MessageFact, SessionID, ToolResultItemFact } from "@otk/contract";
+import type { Message, ToolCall } from "@otk/protocol";
+import {
+  messageFactToMessage,
+  toolResultFor,
+} from "../../core/reports/bridge.ts";
 import { createTranscriptProjection, messagePresentation } from "@otk/client";
 import {
   type ContentOp,
@@ -9,6 +12,15 @@ import {
   usageHeader,
   UsageLedger,
 } from "@otk/protocol";
+export type {
+  ContentClock,
+  ContentOp,
+  Message,
+  MessagePage,
+  Part,
+  ToolCall,
+} from "@otk/protocol";
+export { partFactToPart } from "../../core/reports/bridge.ts";
 
 /** Record the host's exact publication order while observing its client projection. */
 export function observeTranscript() {
@@ -84,12 +96,9 @@ export function fixtureToolCall<T extends ToolCall>(value: T): T {
   } as T;
 }
 
-export function fixtureResultPart(part: Part): Part {
-  return part.kind === "tool"
-    ? { ...part, call: fixtureToolCall(part.call) }
-    : part;
-}
-
-export function fixtureResultMessage<T extends Message>(message: T): T {
-  return { ...message, parts: message.parts.map(fixtureResultPart) };
+export function observedMessageFact(
+  sessionID: string,
+  message: MessageFact,
+): Message {
+  return messageFactToMessage(sessionID as SessionID, message);
 }

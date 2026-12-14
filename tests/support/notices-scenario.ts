@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { fixtureResultMessage } from "./transcript-observation.ts";
+import { observedMessageFact } from "./transcript-observation.ts";
 import {
   mapMessage,
   type NativeMessage,
+  nativeMessageFact,
 } from "@otk/harness-opencode-v2-server";
 import { fixture } from "./config.ts";
 import { inboxBrowserFixture } from "./inbox-browser.ts";
@@ -232,7 +233,12 @@ export async function noticesScenario(scene?: "helper-model") {
   ];
   const messages = (scene === "helper-model" ? failedHelperRecords() : raw).map(
     (m, order) =>
-      fixtureResultMessage(mapMessage(m, sessionID, { order: order + 1 })),
+      observedMessageFact(
+        sessionID,
+        nativeMessageFact(
+          mapMessage(m, sessionID, { order: order + 1 }),
+        ),
+      ),
   );
   if (!scene) messages.push(...await retainedNoticeMessages(sessionID));
   const bySession = { [sessionID]: messages as Message[] };
