@@ -518,11 +518,7 @@ export class OpencodeV1Adapter implements Adapter {
     this.#db = new BootstrapDb(harnessDb(cfg), this.diagnostic, {
       deferOpen: true,
     });
-    this.#history = new History(
-      compatibilityReads,
-      cfg.attachments,
-      this.diagnostic,
-    );
+    this.#history = new History(executor, cfg.attachments, this.diagnostic);
     this.#messages = new Messages(this.client, (id) => this.#directory(id));
     const directory = sessionDirectory(
       (id) => this.#directory(id),

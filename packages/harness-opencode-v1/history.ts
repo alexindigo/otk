@@ -21,11 +21,14 @@ import type {
 import { historyEntry, type StoredPart } from "./history-mapping.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { NativeRequestFailure } from "./client.ts";
+import { nativeFileIdentity } from "./native-file-identity.ts";
+import type { Session } from "./types.ts";
 export { historyEntry } from "./history-mapping.ts";
 export type { StoredPart } from "./history-mapping.ts";
 
 const SCAN_ROWS = 100;
 type Row = Record<string, unknown>;
+type ReadHistory = <T>(work: () => T) => Promise<T>;
 const validRole =
   "CASE WHEN json_valid(data) THEN json_extract(data,'$.role') END";
 const upload = "json_extract(p.data,'$.url')";
@@ -50,26 +53,15 @@ export class HistoryReader {
   async list(
     signal?: AbortSignal,
     directory?: string,
+    admit?: ReadHistory,
   ): Promise<HistoryEntry[]> {
     const selected: Row[] = [];
     let cursor: Row | undefined;
+    const page = () => this.#listPage(directory, cursor);
+    const entries = () => this.#entries(selected);
     while (selected.length < PROMPT_HISTORY_LIMIT) {
       signal?.throwIfAborted();
-      const rows = this.database().prepare(
-        `SELECT id,session_id,time_created,${validRole} AS role FROM message WHERE
-          ${
-          directory === undefined
-            ? "1"
-            : "session_id IN (SELECT id FROM session WHERE directory=?)"
-        }
-          ${cursor ? "AND (time_created,id)<(?,?)" : ""}
-          ORDER BY time_created DESC,id DESC LIMIT ?`,
-      ).all(
-        ...(directory === undefined ? [] : [directory]),
-        ...(cursor
-          ? [Number(cursor.time_created), String(cursor.id), SCAN_ROWS]
-          : [SCAN_ROWS]),
-      );
+      const rows = admit ? await admit(page) : page();
       for (const row of rows) {
         if (row.role === "user") selected.push(row);
         if (selected.length === PROMPT_HISTORY_LIMIT) break;
@@ -81,11 +73,28 @@ export class HistoryReader {
       await this.yieldTurn();
     }
     signal?.throwIfAborted();
-    const entries = this.#entries(selected), result: HistoryEntry[] = [];
-    for (const entry of entries) {
+    const result: HistoryEntry[] = [];
+    for (const entry of admit ? await admit(entries) : entries()) {
       if (!sameHistory(result.at(-1), entry)) result.push(entry);
     }
     return result;
+  }
+  #listPage(directory: string | undefined, cursor: Row | undefined): Row[] {
+    return this.database().prepare(
+      `SELECT id,session_id,time_created,${validRole} AS role FROM message WHERE
+        ${
+        directory === undefined
+          ? "1"
+          : "session_id IN (SELECT id FROM session WHERE directory=?)"
+      }
+        ${cursor ? "AND (time_created,id)<(?,?)" : ""}
+        ORDER BY time_created DESC,id DESC LIMIT ?`,
+    ).all(
+      ...(directory === undefined ? [] : [directory]),
+      ...(cursor
+        ? [Number(cursor.time_created), String(cursor.id), SCAN_ROWS]
+        : [SCAN_ROWS]),
+    );
   }
   entries(
     keys: { sessionID: string; messageID: string }[],
@@ -233,13 +242,17 @@ export class HistoryReader {
       };
     });
   }
-  readers(): ProviderReaders {
+  readers(admit?: ReadHistory): ProviderReaders {
+    function admitted<T>(work: () => T): Promise<T> {
+      return admit ? admit(work) : Promise.resolve(work());
+    }
     return {
-      "history.list": (input, signal) => this.list(signal, input.directory),
+      "history.list": (input, signal) =>
+        this.list(signal, input.directory, admit),
       "history.entries": (input, signal) =>
-        Promise.resolve(this.entries(input.keys, signal)),
+        admitted(() => this.entries(input.keys, signal)),
       "history.attachments": (input, signal) =>
-        Promise.resolve(this.attachments(input.refs, signal)),
+        admitted(() => this.attachments(input.refs, signal)),
     };
   }
 }
@@ -255,22 +268,50 @@ export class HistoryDatabase {
     diagnostic?: DiagnosticSink,
   ): HistoryReader {
     return new HistoryReader(
-      () => {
-        const stat = Deno.statSync(this.file);
-        const identity = `${stat.dev}:${stat.ino}:${stat.birthtime?.getTime()}`;
-        if (this.#db && identity !== this.#identity) this.close();
-        if (!this.#db) {
-          this.#db = cachedStatements(
-            new DatabaseSync(this.file, { readOnly: true }),
-          );
-          this.#identity = identity;
-        }
-        return this.#db;
-      },
+      this.#current.bind(this),
       policy,
       yieldTurn,
       diagnostic,
     );
+  }
+  /** A worker fallback needs its own API witness, pinned across every page. */
+  provenReader(
+    sample: readonly Pick<Session, "id" | "directory">[],
+    policy: Pick<AttachmentPolicy, "maxrefs" | "maxbytes">,
+    yieldTurn: () => Promise<void>,
+  ): HistoryReader {
+    let db: DatabaseSync;
+    try {
+      db = this.#current();
+    } catch (cause) {
+      throw new Error("Provider history database is unavailable", { cause });
+    }
+    const identity = this.#identity;
+    const matches = sample.length
+      ? sample.every(function matchesSession(session) {
+        return db.prepare("SELECT 1 FROM session WHERE id=? AND directory=?")
+          .get(session.id, session.directory);
+      })
+      : !db.prepare("SELECT 1 FROM session LIMIT 1").get();
+    if (!matches) throw new Error("Provider history database is unavailable");
+    const current = () => {
+      if (nativeFileIdentity(this.file) !== identity || this.#db !== db) {
+        throw new Error("Provider history authority changed");
+      }
+      return db;
+    };
+    return new HistoryReader(current, policy, yieldTurn);
+  }
+  #current(): DatabaseSync {
+    const identity = nativeFileIdentity(this.file);
+    if (this.#db && identity !== this.#identity) this.close();
+    if (!this.#db) {
+      this.#db = cachedStatements(
+        new DatabaseSync(this.file, { readOnly: true }),
+      );
+      this.#identity = identity;
+    }
+    return this.#db;
   }
   close(): void {
     this.#db?.close();

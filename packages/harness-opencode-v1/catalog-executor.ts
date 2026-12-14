@@ -22,6 +22,7 @@ import type { PrefetchPage } from "./message-prefetch.ts";
 import { messageOutput } from "./message-clock.ts";
 import { SessionLists } from "./session-lists.ts";
 import { opencodeV1IsolatedReads } from "./provider-reads.ts";
+import type { Session } from "./types.ts";
 
 /** Standalone integrations inject the same scheduler policy; no derived DB is needed. */
 export class CatalogExecutor implements ProviderReadPort {
@@ -187,6 +188,35 @@ export class CatalogExecutor implements ProviderReadPort {
           const history = this.#history ??= new HistoryDatabase(
             harnessDb(this.cfg),
           );
+          const yieldHistory = () =>
+            execution.wait(
+              new Promise<void>((resolve) => setTimeout(resolve, 0)),
+            );
+          function admitHistory<T>(work: () => T): Promise<T> {
+            return client.readiness.run(
+              signal,
+              () => Promise.resolve(work()),
+              options.priority === "background" ? "background" : "interactive",
+            );
+          }
+          let historyReader = history.reader(
+            this.cfg.attachments,
+            yieldHistory,
+          );
+          if (kind.startsWith("history.")) {
+            const sample = await client.json<Session[]>(
+              "/experimental/session",
+              {
+                query: { limit: 1 },
+                lane: "background",
+                signal,
+              },
+            );
+            const policy = this.cfg.attachments;
+            historyReader = await admitHistory(function proveHistoryFile() {
+              return history.provenReader(sample, policy, yieldHistory);
+            });
+          }
           const readers: ProviderReaders = {
             "sessions.list": (input, signal) => {
               const lists = this.#lists ??= new SessionLists(
@@ -213,13 +243,7 @@ export class CatalogExecutor implements ProviderReadPort {
                   lane,
                 ),
             ),
-            ...history.reader(
-              this.cfg.attachments,
-              () =>
-                execution.wait(
-                  new Promise((resolve) => setTimeout(resolve, 0)),
-                ),
-            ).readers(),
+            ...historyReader.readers(admitHistory),
           };
           const reader = readers[kind];
           if (!reader) throw new Error("Provider read not selected");

@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { History } from "../history.ts";
 import { NativeRequestFailure } from "../client.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
+import { CatalogExecutor } from "../catalog-executor.ts";
 const captured = fromFileUrl(
   new URL(
     "../../../tests/fixtures/opencode1/history-1.18.34-v4.db",
@@ -70,6 +71,54 @@ test("actual history shell lookup uses the native message session/time index", a
     db.close();
   }
 });
+
+test("hosted history fallback rejects a foreign file before projecting native prompt bodies", async function testHistoryFallbackAuthority() {
+  const settings = cfg();
+  settings.harness.db = captured;
+  const db = new DatabaseSync(captured, { readOnly: true });
+  const row = db.prepare("SELECT id,directory FROM session LIMIT 1").get()!;
+  db.close();
+  let directory = "/foreign";
+  const executor = new CatalogExecutor(
+    {
+      ...settings,
+      admission: {
+        acquire() {
+          return Promise.resolve({ release() {} });
+        },
+      },
+    },
+    settings.digest,
+    1,
+    1,
+    function nativeInventory(input) {
+      const url = new URL(String(input));
+      assertEquals(url.pathname, "/experimental/session");
+      assertEquals(url.searchParams.get("limit"), "1");
+      return Promise.resolve(Response.json([{ id: row.id, directory }]));
+    },
+  );
+  function listHistory() {
+    return executor.read("history.list", {}, {
+      owner: "history-fallback",
+      priority: "user",
+    });
+  }
+  try {
+    await assertRejects(
+      listHistory,
+      Error,
+      "Provider history database is unavailable",
+    );
+    directory = String(row.directory);
+    assert(
+      (await listHistory()).some((entry) => entry.input === "history first"),
+    );
+  } finally {
+    await executor.stop();
+  }
+});
+
 async function database() {
   const path = join(await fixture(), "history.db");
   await Deno.copyFile(captured, path);
