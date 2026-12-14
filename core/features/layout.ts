@@ -168,6 +168,7 @@ export function register(
         directory: projectPath(text(p, "directory")!),
         preferred: sessionID(p, "preferred", true),
         ...(p.attention === true ? { attention: true } : {}),
+        ...(p.includeDestination === true ? { includeDestination: true } : {}),
       }),
       handler: (ctx, p) =>
         navigation.resolve(

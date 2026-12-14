@@ -83,7 +83,11 @@ import {
 import { receiptTarget } from "./placed-target.ts";
 import { openInboxView } from "./inbox-view.ts";
 import { type InboxMaps, InboxPublisher } from "./inbox-publication.ts";
-import { prepareTaskHierarchy, registerInboxTasks } from "./inbox-tasks.ts";
+import {
+  prepareTaskHierarchy,
+  projectTaskDestination,
+  registerInboxTasks,
+} from "./inbox-tasks.ts";
 import { taskCreate } from "./task-create.ts";
 import {
   admitCreated,
@@ -309,6 +313,11 @@ export class InboxFeature implements FrameSource {
     }
   }
   #views = new Map<string, () => InboxBaseline>();
+  taskDestination(
+    id: string,
+  ): import("@otk/protocol").TaskDestination | null {
+    return projectTaskDestination(this.index, this.#tasks, id);
+  }
   retained(): readonly string[] {
     const user = this.user;
     return [

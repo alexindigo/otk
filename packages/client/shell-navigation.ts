@@ -389,6 +389,7 @@ export function createShellNavigation(o: {
     connection: number;
     outcome: "pending" | "failed" | "complete";
     remembered?: Selection;
+    previewed?: Selection;
   } | undefined;
   let projectIntent: {
     at: number;
@@ -1241,12 +1242,23 @@ export function createShellNavigation(o: {
       store.update((draft) => draft.pendingSelection = remembered);
       previewRemembered(remembered);
     }
+    if (!explicitAttention && !session.state.selection) {
+      const cached = resources.cachedProjectPreview?.(target, preferred);
+      if (cached) {
+        const previewSelection = actions.family(cached.selection);
+        attempt.previewed = previewSelection;
+        store.update((draft) => draft.pendingSelection = previewSelection);
+        publishSession(previewSelection, cached.destination, false);
+        finishDestination();
+      }
+    }
     void resources.projectSession(
       target,
       preferred,
       explicitAttention,
+      true,
     ).then(
-      ({ destination: id, remembered }) => {
+      ({ destination: id, remembered, taskDestination }) => {
         if (current() && !sameConnection()) {
           attempt.outcome = "failed";
           resolveProject();
@@ -1268,9 +1280,14 @@ export function createShellNavigation(o: {
             const mode = pending && projectHash(pending) === projectHash(target)
               ? "replace"
               : "push";
-            navigate({ sidecarId: target.sidecarId, sessionID: id }, mode);
+            capturedDestination = taskDestination;
+            try {
+              navigate({ sidecarId: target.sidecarId, sessionID: id }, mode);
+            } finally {
+              capturedDestination = undefined;
+            }
           } else {
-            if (attempt.remembered) {
+            if (attempt.remembered || attempt.previewed) {
               session.open();
               taskNavigation.accept({ ...target, kind: "project" });
               project(target);

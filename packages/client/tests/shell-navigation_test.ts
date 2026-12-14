@@ -3523,3 +3523,87 @@ Deno.test("a failed opened-flag write never restores the closed view or consumes
     f.stop();
   }
 });
+
+Deno.test("one-hop navigation.default with taskDestination admits project switch without calling tasks.destination", async () => {
+  const f = fixture();
+  const task = shellTask("t-target", ["tstv1-target"], "/target");
+  const row = shellEntry("tstv1-target", "/target");
+  const hierarchy = projectSessionHierarchy([row], [task]).get(row.id)!;
+  const destination: TaskDestination = {
+    directory: "/target",
+    hierarchy,
+    task,
+  };
+  f.resources.projectSession = () =>
+    Promise.resolve({ destination: row.id, taskDestination: destination });
+  try {
+    f.navigation.openProject({ sidecarId: "local", directory: "/target" });
+    await settled();
+    await settled();
+    assertEquals(f.session.state.selection?.sessionID, row.id);
+    assertEquals(f.navigation.taskNavigation.follow()?.kind, "task");
+    assertEquals(
+      f.calls.filter((call) => call[1] === "tasks.destination").length,
+      0,
+      "one-hop navigation.default must skip redundant tasks.destination RPC",
+    );
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("clicking a project with cached LocalCache preview paints immediately before navigation.default resolves and reconciles cleanly", async () => {
+  const f = fixture();
+  const cachedTask = shellTask("t-cached", ["tstv1-cached"], "/target");
+  const cachedRow = shellEntry("tstv1-cached", "/target");
+  const cachedHierarchy = projectSessionHierarchy([cachedRow], [cachedTask])
+    .get(cachedRow.id)!;
+  const liveTask = shellTask("t-live", ["tstv1-live"], "/target");
+  const liveRow = shellEntry("tstv1-live", "/target");
+  const liveHierarchy = projectSessionHierarchy([liveRow], [liveTask]).get(
+    liveRow.id,
+  )!;
+
+  f.resources.cachedProjectPreview = (project) =>
+    project.directory === "/target"
+      ? {
+        selection: { sidecarId: "local", sessionID: cachedRow.id },
+        destination: {
+          directory: "/target",
+          hierarchy: cachedHierarchy,
+          task: cachedTask,
+        },
+      }
+      : undefined;
+
+  const pendingDefault = Promise.withResolvers<
+    { destination: string | null; taskDestination?: TaskDestination }
+  >();
+  f.resources.projectSession = () => pendingDefault.promise;
+  try {
+    f.navigation.openProject({ sidecarId: "local", directory: "/target" });
+    // Before navigation.default resolves, the cached task + session are already painted.
+    assertEquals(f.session.state.selection?.sessionID, cachedRow.id);
+    assertEquals(f.navigation.taskNavigation.follow()?.kind, "task");
+    assertEquals(f.navigation.state.destinationLoad, undefined);
+
+    // Live navigation.default resolves with the authoritative destination in one hop.
+    pendingDefault.resolve({
+      destination: liveRow.id,
+      taskDestination: {
+        directory: "/target",
+        hierarchy: liveHierarchy,
+        task: liveTask,
+      },
+    });
+    await settled();
+    await settled();
+    assertEquals(f.session.state.selection?.sessionID, liveRow.id);
+    assertEquals(
+      f.calls.filter((call) => call[1] === "tasks.destination").length,
+      0,
+    );
+  } finally {
+    f.stop();
+  }
+});
