@@ -11,7 +11,7 @@ import { messageOutput, readMessageClock } from "./message-clock.ts";
 import { catalogReaders } from "./catalog-reads.ts";
 import { HistoryReader } from "./history.ts";
 import { sessionDirectory } from "./directory.ts";
-import { inheritedVariant } from "./selection.ts";
+import { newest, readNativeScalars } from "./native-scalars.ts";
 import type { DatabaseSync } from "node:sqlite";
 import {
   type Derived,
@@ -28,6 +28,7 @@ import {
 import type {
   DeliveryPage,
   DeliveryWitness,
+  DigestBoundary,
   DigestBudget,
   DigestExecution,
   DigestJob,
@@ -35,13 +36,7 @@ import type {
   DigestPublication,
   DigestSink,
 } from "@otk/harness";
-import {
-  digestRowFloor,
-  type QuestionStep,
-  questionTurnBoundaries,
-  TurnTimingAccumulator,
-} from "@otk/harness";
-import { questionStep } from "./turn-timing.ts";
+import { digestRowFloor, TurnTimingAccumulator } from "@otk/harness";
 import { partClocks, timingEvidence } from "./turn-timing.ts";
 import type { OpencodeV1Config } from "./config.ts";
 import type {
@@ -66,7 +61,6 @@ import type { Info, RawPart, Session } from "./types.ts";
 import { type DigestHeader, DigestNativeDb } from "./digest-db.ts";
 import type { HelperToolRow } from "./digest-db.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
-import { isPrompt } from "./records.ts";
 import { reportedNumber } from "./usage-values.ts";
 import { NativeReadiness } from "./readiness.ts";
 import { SessionLists } from "./session-lists.ts";
@@ -154,15 +148,6 @@ const categories = [
 ] as const;
 type Category = typeof categories[number];
 type Baseline = DigestHeader & { hash: string; scan_generation: number };
-/** Match SQLite's collection tuple order, not locale-sensitive text order. */
-function newest(
-  createdA: number,
-  idA: string,
-  createdB: number,
-  idB: string,
-): number {
-  return createdB - createdA || (idA < idB ? 1 : idA > idB ? -1 : 0);
-}
 interface Replacement {
   previous?: Baseline;
   value?: Baseline;
@@ -662,162 +647,58 @@ export class OpencodeV1DigestSink implements DigestSink {
     turns: readonly string[],
     signal: AbortSignal,
     cutoff?: string,
-    boundary?: import("@otk/harness").DigestBoundary,
+    boundary?: DigestBoundary,
   ): Promise<import("@otk/harness").TranscriptMetadata> {
     signal.throwIfAborted();
     const native = await this.#metadataSource(signal);
-    if (boundary) {
-      if (!this.storage.read(sessionID)) {
-        await this.hydrate([sessionID], signal);
-      }
-      const saved = this.storage.read(sessionID);
-      if (saved && !saved.deleted) {
-        this.#invalidateMissingScan(sessionID, saved.summary.revision);
-        this.storage.sql.prepare(
-          "UPDATE opcv1_scan SET requested_created=?,requested_message=? WHERE session_id=? AND (requested_created IS NULL OR (requested_created,requested_message)>(?,?))",
-        ).run(
-          boundary.created,
-          boundary.messageID,
-          sessionID,
-          boundary.created,
-          boundary.messageID,
-        );
-        while (!this.covered(sessionID, boundary)) {
-          await this.step({
-            provider: this.identity,
-            sessionID,
-            updated: saved.metadata.timeUpdated,
-            revision: saved.summary.revision,
-            boundary,
-          }, {
-            rows: this.policy.batch,
-            until: performance.now() + this.policy.slicems,
-          }, signal);
-          if (this.storage.read(sessionID)?.summary.state === "unavailable") {
-            throw new Error("Session metadata is unavailable");
-          }
-          await this.wait(new Promise((resolve) => setTimeout(resolve, 0)));
-        }
-        this.#demanded?.(saved.metadata);
-      }
-    }
+    if (boundary) await this.#coverThrough(sessionID, boundary, signal);
     if (native && native === this.#native) {
       return native.transcriptMetadata(sessionID, turns, cutoff);
     }
-    const boundaries = new Map<string, import("@otk/protocol").ReplyBoundary>();
-    const steps = new Map<string, QuestionStep[]>();
-    const wanted = new Set(turns);
-    let prompt: import("@otk/protocol").LatestPrompt | undefined,
-      created = -Infinity,
-      cutoffCreated: number | undefined,
-      // Native selection authority: the newest user-role message of any kind.
-      selection: Info | undefined,
-      promptInfo: Info | undefined;
-    let before: string | undefined;
-    let satisfied = false;
-    do {
-      const page = await this.#messages.page(
-        sessionID,
-        this.policy.batch,
-        before,
-        undefined,
-        signal,
-      );
-      const records = page.items.sort((a, b) =>
-        newest(a.info.time.created, a.info.id, b.info.time.created, b.info.id)
-      );
-      for (const { info, parts } of records) {
-        if (info.id === cutoff) cutoffCreated = info.time.created;
-        if (cutoff && info.id >= cutoff) continue;
-        if (
-          info.role === "user" &&
-          (!selection || info.time.created > selection.time.created ||
-            (info.time.created === selection.time.created &&
-              info.id > selection.id))
-        ) selection = info;
-        if (
-          isPrompt(info, parts) &&
-          (info.time.created > created ||
-            (info.time.created === created && info.id > (prompt?.id ?? "")))
-        ) {
-          created = info.time.created;
-          promptInfo = info;
-          prompt = {
-            id: info.id,
-            ...(typeof info.agent === "string" ? { agent: info.agent } : {}),
-            ...(info.model
-              ? {
-                model: {
-                  provider: info.model.providerID,
-                  model: info.model.modelID,
-                },
-                ...(typeof info.model.variant === "string"
-                  ? { variant: info.model.variant }
-                  : {}),
-              }
-              : {}),
-          };
-        }
-        const turnID = info.parentID ?? info.id;
-        if (info.role === "user") wanted.delete(info.id);
-        if (
-          prompt && !wanted.size && (!cutoff || cutoffCreated !== undefined)
-        ) {
-          satisfied = true;
-          break;
-        }
-        if (info.role !== "assistant" || !wanted.has(turnID)) continue;
-        if (!info.summary) {
-          const step = questionStep(info, partClocks(parts));
-          const group = steps.get(turnID);
-          if (group) group.push(step);
-          else steps.set(turnID, [step]);
-        }
-        const previous = boundaries.get(turnID);
-        boundaries.set(turnID, {
-          turnID,
-          firstID: previous?.firstID && previous.firstID < info.id
-            ? previous.firstID
-            : info.id,
-          lastID: previous?.lastID && previous.lastID > info.id
-            ? previous.lastID
-            : info.id,
-          complete: info.time.completed !== undefined &&
-            previous?.complete !== false,
-        });
-      }
-      before = page.next;
-    } while (before && !satisfied);
-    if (prompt && selection) {
-      const { id } = prompt;
-      const variant = inheritedVariant(selection, promptInfo);
-      prompt = {
-        id,
-        ...(typeof selection.agent === "string"
-          ? { agent: selection.agent }
-          : {}),
-        ...(selection.model
-          ? {
-            model: {
-              provider: selection.model.providerID,
-              model: selection.model.modelID,
-            },
-            ...(variant === undefined ? {} : { variant }),
-          }
-          : {}),
-      };
-    }
-    const questionSteps = [...steps.values()].flatMap((group) =>
-      group.reverse()
+    return await readNativeScalars(
+      this.#messages,
+      sessionID,
+      turns,
+      signal,
+      this.policy.batch,
+      cutoff,
     );
-    const questionTurns = questionTurnBoundaries(questionSteps);
-    return {
-      prompt,
-      boundaries: [...boundaries.values()],
-      cutoffCreated,
-      ...(questionTurns.length ? { questionTurns } : {}),
-      ...(questionSteps.length ? { questionSteps } : {}),
-    };
+  }
+  async #coverThrough(
+    sessionID: string,
+    boundary: DigestBoundary,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!this.storage.read(sessionID)) await this.hydrate([sessionID], signal);
+    const saved = this.storage.read(sessionID);
+    if (!saved || saved.deleted) return;
+    this.#invalidateMissingScan(sessionID, saved.summary.revision);
+    this.storage.sql.prepare(
+      "UPDATE opcv1_scan SET requested_created=?,requested_message=? WHERE session_id=? AND (requested_created IS NULL OR (requested_created,requested_message)>(?,?))",
+    ).run(
+      boundary.created,
+      boundary.messageID,
+      sessionID,
+      boundary.created,
+      boundary.messageID,
+    );
+    while (!this.covered(sessionID, boundary)) {
+      await this.step({
+        provider: this.identity,
+        sessionID,
+        updated: saved.metadata.timeUpdated,
+        revision: saved.summary.revision,
+        boundary,
+      }, {
+        rows: this.policy.batch,
+        until: performance.now() + this.policy.slicems,
+      }, signal);
+      if (this.storage.read(sessionID)?.summary.state === "unavailable") {
+        throw new Error("Session metadata is unavailable");
+      }
+      await this.wait(new Promise((resolve) => setTimeout(resolve, 0)));
+    }
+    this.#demanded?.(saved.metadata);
   }
   covered(
     id: string,
