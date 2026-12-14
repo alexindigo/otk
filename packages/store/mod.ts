@@ -51,7 +51,12 @@ export {
   requestsMigrations,
 } from "./features/requests.ts";
 export { digestMigrations } from "./features/digest.ts";
-export { DigestDb, DigestStore, digestTurnCursor } from "./digest.ts";
+export {
+  DigestDb,
+  DigestStore,
+  digestTurnCursor,
+  digestWorkerDbOptions,
+} from "./digest.ts";
 export type {
   DigestBookkeepingRecord,
   DigestCommit,

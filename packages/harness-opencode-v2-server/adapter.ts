@@ -74,7 +74,7 @@ import {
   type SessionFacts,
 } from "./metadata.ts";
 import { V2SessionLists } from "./session-lists.ts";
-import { applyStartupChunks } from "./startup-chunks.ts";
+import { applyStartupChunks, runBoundedConcurrency } from "./startup-chunks.ts";
 import { V2Catalogs } from "./catalogs.ts";
 import { mapAgents } from "./catalog-readers.ts";
 import { Transcript } from "./transcript.ts";
@@ -1735,19 +1735,25 @@ export class OpencodeV2ServerAdapter implements Harness {
           row!.id
         ),
       );
-    const active = await client.read(
-      (api) => api.session.active({ signal }),
-      signal,
-      "background",
-    );
-    await this.digest?.projects?.(generation, signal);
-    const locations = await client.read(
-      (api) => api.debug.location.list({ signal }),
-      signal,
-      "background",
-    );
+    const [active, locations] = await Promise.all([
+      client.read(
+        (api) => api.session.active({ signal }),
+        signal,
+        "activity",
+      ),
+      client.read(
+        (api) => api.debug.location.list({ signal }),
+        signal,
+        "activity",
+      ),
+    ]);
     const previousShells = new Set(this.#shells.sessions());
-    const shells = await this.#shells.snapshot(client, locations, signal);
+    const shells = await this.#shells.snapshot(
+      client,
+      locations,
+      signal,
+      "activity",
+    );
     const directories = new Set(
       locations.map((location) => location.directory),
     );
@@ -1771,74 +1777,81 @@ export class OpencodeV2ServerAdapter implements Harness {
         id,
       ) => ids.decode(id)),
     ]);
-    for (const location of locations) {
-      const readers = [
-        [
-          "permission",
-          () =>
-            client.read(
-              (api) => api.permission.request.list({ location }, { signal }),
-              signal,
-              "background",
-            ),
-        ],
-        [
-          "form",
-          () =>
-            client.read(
-              (api) => api.form.list({ location }, { signal }),
-              signal,
-              "background",
-            ),
-        ],
-      ] as const;
-      for (const [kind, read] of readers) {
-        try {
-          const { data: rows } = await read();
-          signal.throwIfAborted();
-          coverage.add(JSON.stringify([kind, location.directory]));
-          if (kind === "permission") {
-            const permissions = rows as Parameters<
-              V2Pending["replacePermissions"]
-            >[1];
-            inventories.push(() =>
-              this.pending.replacePermissions(
-                location,
-                permissions.filter((row) =>
-                  this.#acceptsPending(row.sessionID)
-                ),
-                protectedRequests("permission"),
-              )
-            );
-          } else {
-            const forms = rows as Parameters<V2Pending["replaceForms"]>[1];
-            inventories.push(() =>
-              this.pending.replaceForms(
-                location,
-                forms.filter((row) => this.#acceptsPending(row.sessionID)),
-                protectedRequests("form"),
-              )
-            );
-          }
-          for (const row of rows) {
-            if (
-              this.pending.settled(kind, row.id) ||
-              !this.#acceptsPending(row.sessionID)
-            ) continue;
-            if (row.sessionID !== "global") owners.add(row.sessionID);
-          }
-        } catch (error) {
-          signal.throwIfAborted();
-          this.diagnostic(error);
-          errors.set(kind, {
-            code: `inventory.${kind}`,
-            message: kind === "permission"
-              ? "Could not refresh pending permissions."
-              : "Could not refresh pending forms.",
-          });
-        }
-      }
-    }
+    await runBoundedConcurrency(
+      locations,
+      8,
+      async (location) => {
+        const readers = [
+          [
+            "permission",
+            () =>
+              client.read(
+                (api) => api.permission.request.list({ location }, { signal }),
+                signal,
+                "activity",
+              ),
+          ],
+          [
+            "form",
+            () =>
+              client.read(
+                (api) => api.form.list({ location }, { signal }),
+                signal,
+                "activity",
+              ),
+          ],
+        ] as const;
+        await Promise.all(
+          readers.map(async ([kind, read]) => {
+            try {
+              const { data: rows } = await read();
+              signal.throwIfAborted();
+              coverage.add(JSON.stringify([kind, location.directory]));
+              if (kind === "permission") {
+                const permissions = rows as Parameters<
+                  V2Pending["replacePermissions"]
+                >[1];
+                inventories.push(() =>
+                  this.pending.replacePermissions(
+                    location,
+                    permissions.filter((row) =>
+                      this.#acceptsPending(row.sessionID)
+                    ),
+                    protectedRequests("permission"),
+                  )
+                );
+              } else {
+                const forms = rows as Parameters<V2Pending["replaceForms"]>[1];
+                inventories.push(() =>
+                  this.pending.replaceForms(
+                    location,
+                    forms.filter((row) => this.#acceptsPending(row.sessionID)),
+                    protectedRequests("form"),
+                  )
+                );
+              }
+              for (const row of rows) {
+                if (
+                  this.pending.settled(kind, row.id) ||
+                  !this.#acceptsPending(row.sessionID)
+                ) continue;
+                if (row.sessionID !== "global") owners.add(row.sessionID);
+              }
+            } catch (error) {
+              signal.throwIfAborted();
+              this.diagnostic(error);
+              errors.set(kind, {
+                code: `inventory.${kind}`,
+                message: kind === "permission"
+                  ? "Could not refresh pending permissions."
+                  : "Could not refresh pending forms.",
+              });
+            }
+          }),
+        );
+      },
+      signal,
+    );
     // A live request can arrive while its directory's inventory is in flight.
     // Resolve those native owners before allowing the captured inventory to
     // decide absence. No per-event location read is needed on the stream path.
@@ -1867,7 +1880,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       if (hydrated.has(id)) continue;
       hydrated.add(id);
       try {
-        const raw = await readSessionActivity(client, id, signal, "background");
+        const raw = await readSessionActivity(client, id, signal, "activity");
         sessions.push(raw);
         if (raw.parentID && !hydrated.has(raw.parentID)) {
           owners.add(raw.parentID);
@@ -1942,7 +1955,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       this.phase?.("v2-project-seeds-published");
       await applyStartupChunks(
         sessions,
-        this.#startupBudget(),
+        { ...this.#startupBudget(), cpu: 1 },
         signal,
         (rows) =>
           this.#publishSessionBatch(() => {

@@ -43,6 +43,21 @@ import type { StartupPhase } from "./startup-phases.ts";
 import { publishAfterJoin } from "./ready-join.ts";
 import { heldOperation, rawHeldContent } from "./held-transcript-input.ts";
 
+export const PRE_READY_UNSEEN_LIMIT = 256;
+
+/** Bound pre-ready unseen restoration so Send-ready never stalls on thousands of
+ * legacy rows while small/active sets still join before native-ready. */
+export function splitRestoreUnseenBatch(
+  ids: readonly string[],
+  limit = PRE_READY_UNSEEN_LIMIT,
+): { immediate: string[]; deferred: string[] } {
+  if (ids.length <= limit) return { immediate: [...ids], deferred: [] };
+  return {
+    immediate: ids.slice(0, limit),
+    deferred: ids.slice(limit),
+  };
+}
+
 export interface CoreOptions {
   cfg: ServiceConfig;
   instances: InstanceRegistry;
@@ -159,20 +174,48 @@ export function startInstance(
     ).filter((id) => !index.getMetadata(id));
     if (!ids.length) return;
     const signal = instance.publicationSignal;
-    return (async () => {
+    const { immediate, deferred } = splitRestoreUnseenBatch(ids);
+    const applyBatch = async (
+      batch: readonly string[],
+      priority: "user" | "background",
+    ) => {
       const rows = await digest.read("identity.batch", {
-        ids,
+        ids: [...batch],
         persistedFirst: true,
       }, {
         owner: `unseen-projects:${instanceID}`,
-        priority: "user",
+        priority,
         signal,
       });
       for (const source of owners) {
         if (!current() || signal.aborted) return;
         await source.restoreUnseenProjects!(instanceID, rows, current);
       }
-      unseenRestored = current();
+    };
+    return (async () => {
+      await applyBatch(immediate, "user");
+      if (!current() || signal.aborted) return;
+      if (!deferred.length) {
+        unseenRestored = current();
+        return;
+      }
+      // Continue hydrating remaining historical rows after Send-ready without
+      // holding publishConnection("connected").
+      void (async () => {
+        for (
+          let offset = 0;
+          offset < deferred.length;
+          offset += PRE_READY_UNSEEN_LIMIT
+        ) {
+          if (!current() || signal.aborted) return;
+          const chunk = deferred
+            .slice(offset, offset + PRE_READY_UNSEEN_LIMIT)
+            .filter((id) => !index.getMetadata(id));
+          if (!chunk.length) continue;
+          await applyBatch(chunk, "background");
+        }
+        if (current() && !signal.aborted) unseenRestored = true;
+      })().catch(() => {});
     })();
   }
   let connectionEdge = 0;

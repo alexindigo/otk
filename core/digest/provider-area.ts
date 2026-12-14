@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { join, resolve } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
-import { DigestDb, type FeatureMigrations } from "@otk/store";
+import {
+  DigestDb,
+  digestWorkerDbOptions,
+  type FeatureMigrations,
+} from "@otk/store";
 
 /** Reader cache storage stays under the instance's existing storage lifecycle. */
 export function providerAreaPath(statePath: string, reader: string): string {
@@ -22,9 +26,11 @@ export function openProviderArea(
   reader: string,
   migrations: FeatureMigrations,
 ): DigestDb {
-  const db = new DigestDb(providerAreaPath(statePath, reader), [migrations], {
-    busyms: 0,
-  });
+  const db = new DigestDb(
+    providerAreaPath(statePath, reader),
+    [migrations],
+    digestWorkerDbOptions({ busyms: 0 }),
+  );
   try {
     db.connection.exec(
       "CREATE TABLE IF NOT EXISTS reader_area_initialized (id INTEGER PRIMARY KEY CHECK(id=1))",

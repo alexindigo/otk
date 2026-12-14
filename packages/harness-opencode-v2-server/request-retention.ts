@@ -71,8 +71,47 @@ export function positionOrder(position: RequestPosition): number | undefined {
     ? undefined
     : position.after + position.rank / (position.rank + 1);
 }
+export const MAX_SETTLED_REQUESTS = 5000;
+
+/** Encode a thin index pointer referencing the single canonical identity payload. */
+export function encodeIndexPointer(id: string, sourceOrder?: number): string {
+  return JSON.stringify(
+    sourceOrder === undefined ? { ref: id } : { ref: id, sourceOrder },
+  );
+}
+
+/** Decode either a thin index pointer or a legacy full-JSON index entry. */
+export function decodeIndexEntry(
+  raw: string,
+  resolve: (id: string) => RetainedRequest | undefined,
+): Message | undefined {
+  const parsed = JSON.parse(raw) as
+    | { ref?: unknown; sourceOrder?: unknown }
+    | Message;
+  if (
+    parsed && typeof parsed === "object" && "ref" in parsed &&
+    typeof parsed.ref === "string"
+  ) {
+    const record = resolve(parsed.ref);
+    if (!record?.outcome) return undefined;
+    return typeof parsed.sourceOrder === "number"
+      ? { ...record.outcome, sourceOrder: parsed.sourceOrder }
+      : record.outcome;
+  }
+  return parsed as Message;
+}
+
 const prefix = (sessionID: string, kind: string) =>
   `requests/${kind}/${encodeURIComponent(sessionID)}/`;
+const settledPrefix = "requests/settled/";
+const settledCountKey = "requests/settled-count";
+const ascending = (value: number) =>
+  String(Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(value))))
+    .padStart(16, "0");
+const settledKey = (sessionID: string, id: string, created: number) =>
+  `${settledPrefix}${ascending(created)}/${encodeURIComponent(sessionID)}/${
+    encodeURIComponent(id)
+  }`;
 const reverseID = (id: string) =>
   Array.from(
     id.split(""),
@@ -94,6 +133,11 @@ export class V2RequestRetention implements RequestRetention {
   // Pre-composition staging and standalone adapter tests; production binds before start.
   #pending = new Map<string, string>();
   #storage?: PluginStorage;
+  constructor(readonly maxSettled = MAX_SETTLED_REQUESTS) {
+    if (!Number.isSafeInteger(maxSettled) || maxSettled < 1) {
+      throw new TypeError("Invalid settled request retention cap");
+    }
+  }
   bind(storage: PluginStorage): void {
     const version = storage.get("requests/schema");
     if (version !== undefined && version !== "1") {
@@ -148,30 +192,78 @@ export class V2RequestRetention implements RequestRetention {
   #keys(value: RetainedRequest): [string, string][] {
     const { outcome, position } = value;
     if (!outcome) return [];
-    const { sourceOrder: _, ...stored } = outcome;
     const edge = { created: outcome.time.created, id: outcome.id };
     const keys: [string, string][] = [[
       prefix(value.sessionID, "timeline") + clockKey(edge),
-      JSON.stringify(stored),
+      encodeIndexPointer(value.id),
     ]];
     const order = position && positionOrder(position);
     if (order !== undefined) {
       keys.push([
         prefix(value.sessionID, "sequence") +
         sequenceKey(position!.after!, position!.rank),
-        JSON.stringify({ ...stored, sourceOrder: order }),
+        encodeIndexPointer(value.id, order),
       ]);
     } else if (position) {
       // Pending and clock positions keep a clock placement, so an
       // interrupted resolution never leaves the record without a page index.
       keys.push([
         prefix(value.sessionID, "unanchored") + clockKey(edge),
-        JSON.stringify(stored),
+        encodeIndexPointer(value.id),
       ]);
     }
     return keys;
   }
-  #replace(previous: RetainedRequest | undefined, value?: RetainedRequest) {
+  #settledKeyOf(value: RetainedRequest): string | undefined {
+    return value.outcome
+      ? settledKey(value.sessionID, value.id, value.outcome.time.created)
+      : undefined;
+  }
+  #adjustSettledCount(delta: number): number {
+    const current = Number(this.#get(settledCountKey) ?? 0);
+    const next = Math.max(0, current + delta);
+    this.#set(settledCountKey, String(next));
+    return next;
+  }
+  #pruneSettled(): void {
+    const count = Number(this.#get(settledCountKey) ?? 0);
+    if (count <= this.maxSettled) return;
+    let remaining = count - this.maxSettled;
+    while (remaining > 0) {
+      const batch = this.#scan({
+        prefix: settledPrefix,
+        limit: Math.min(remaining, 100),
+      });
+      if (!batch.length) {
+        this.#set(settledCountKey, "0");
+        break;
+      }
+      for (const entry of batch) {
+        const tail = entry.key.slice(settledPrefix.length);
+        const parts = tail.split("/");
+        if (parts.length >= 3) {
+          const sessionID = decodeURIComponent(parts[1]);
+          const id = decodeURIComponent(parts.slice(2).join("/"));
+          const previous = this.#read(sessionID, id);
+          if (previous) {
+            this.#replace(previous, undefined, false);
+          } else {
+            this.#delete(entry.key);
+            this.#adjustSettledCount(-1);
+          }
+        } else {
+          this.#delete(entry.key);
+          this.#adjustSettledCount(-1);
+        }
+        remaining--;
+      }
+    }
+  }
+  #replace(
+    previous: RetainedRequest | undefined,
+    value?: RetainedRequest,
+    prune = true,
+  ) {
     if (
       previous?.outcome &&
       JSON.stringify(this.#keys(previous).map(([key]) => key)) !==
@@ -182,13 +274,21 @@ export class V2RequestRetention implements RequestRetention {
         String(this.revision(previous.sessionID) + 1),
       );
     }
+    const previousSettled = previous ? this.#settledKeyOf(previous) : undefined;
+    const nextSettled = value ? this.#settledKeyOf(value) : undefined;
     if (previous) {
       for (const [key] of this.#keys(previous)) {
         this.#delete(key);
       }
+      if (previousSettled && previousSettled !== nextSettled) {
+        this.#delete(previousSettled);
+      }
     }
     if (value) {
       for (const [key, row] of this.#keys(value)) this.#set(key, row);
+      if (nextSettled && nextSettled !== previousSettled) {
+        this.#set(nextSettled, "");
+      }
       const { outcome, ...rest } = value;
       if (outcome) {
         const { sourceOrder: _, ...stored } = outcome;
@@ -208,6 +308,9 @@ export class V2RequestRetention implements RequestRetention {
           encodeURIComponent(previous.id),
       );
     }
+    const delta = (nextSettled ? 1 : 0) - (previousSettled ? 1 : 0);
+    if (delta !== 0) this.#adjustSettledCount(delta);
+    if (prune && nextSettled && delta > 0) this.#pruneSettled();
   }
   put(value: RetainedRequest): Promise<void> {
     this.#write(() =>
@@ -258,9 +361,13 @@ export class V2RequestRetention implements RequestRetention {
       after = start === undefined ? undefined : key + start;
     } else if (before) after = key + clockKey(before);
     return Promise.resolve(
-      this.#scan({ prefix: key, after, limit }).map(({ value }) =>
-        JSON.parse(value) as Message
-      ),
+      this.#scan({ prefix: key, after, limit }).flatMap(({ value }) => {
+        const message = decodeIndexEntry(
+          value,
+          (id) => this.#read(sessionID, id),
+        );
+        return message ? [message] : [];
+      }),
     );
   }
   cutoff(sessionID: string, seq?: number | null): number | undefined {
@@ -282,9 +389,15 @@ export class V2RequestRetention implements RequestRetention {
       if (!rows.length) break;
       this.#write(() => {
         for (const row of rows) {
-          const id = requestKey(String(JSON.parse(row.value).id));
+          const parsed = JSON.parse(row.value) as {
+            ref?: unknown;
+            id?: unknown;
+          };
+          const id = typeof parsed.ref === "string"
+            ? parsed.ref
+            : requestKey(String(parsed.id));
           const previous = this.#read(sessionID, id);
-          if (previous) this.#replace(previous);
+          if (previous) this.#replace(previous, undefined, false);
           else this.#delete(row.key);
           retired++;
         }
@@ -311,7 +424,24 @@ export class V2RequestRetention implements RequestRetention {
           : this.#scan({ prefix: prefix(sessionID, kind), limit: 100 });
         if (!rows.length) break;
         this.#write(() => {
-          for (const row of rows) this.#delete(row.key);
+          let removedSettled = 0;
+          for (const row of rows) {
+            if (
+              kind === "identity" && "value" in row &&
+              typeof row.value === "string"
+            ) {
+              try {
+                const record = JSON.parse(row.value) as RetainedRequest;
+                const key = this.#settledKeyOf(record);
+                if (key && this.#get(key) !== undefined) {
+                  this.#delete(key);
+                  removedSettled++;
+                }
+              } catch { /* ignore malformed legacy row during removal */ }
+            }
+            this.#delete(row.key);
+          }
+          if (removedSettled) this.#adjustSettledCount(-removedSettled);
         });
       }
     }
