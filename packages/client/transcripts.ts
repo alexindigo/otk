@@ -15,6 +15,21 @@ import { createTranscript, type TranscriptOwner } from "./transcript.ts";
 import { createSessionVerdicts } from "./session-verdicts.ts";
 import { createState, type StateFactory } from "./state.ts";
 import type { LocalCache } from "./local-cache.ts";
+import {
+  MAX_WARM_FINISHED,
+  selectAttentionWarm,
+  selectSupervisionRetained,
+} from "./transcript-warming.ts";
+
+export {
+  MAX_WARM_FINISHED,
+  selectAttentionWarm,
+  selectSupervisionRetained,
+} from "./transcript-warming.ts";
+
+type SupervisionEntity = NonNullable<
+  Parameters<typeof entityRetainsTranscript>[0]
+>;
 
 export type {
   TranscriptGapState,
@@ -159,13 +174,17 @@ export function createTranscripts(o: {
     serial = 0;
   const supervision = new Map<string, {
     retained: Set<string>;
+    eligible: Map<string, SupervisionEntity>;
+    liveFinishes: Set<string>;
     release(): void;
   }>();
   let scopeWarm = new Map<string, BodyTarget>(), applying = false;
   // The sidecar's Session Directory refusals: a refused session leaves warm
   // supervision at once (it stays visible) and is never read again here.
   const verdicts = createSessionVerdicts(o.entry, (target) => {
-    supervision.get(target.sidecarId)?.retained.delete(target.sessionID);
+    const state = supervision.get(target.sidecarId);
+    state?.eligible.delete(target.sessionID);
+    state?.retained.delete(target.sessionID);
     if (!applying) queueMicrotask(() => !stopped && applyTemperature(target));
   });
   const policy = (server: string) =>
@@ -361,14 +380,44 @@ export function createTranscripts(o: {
     if (stopped || supervision.has(server)) return;
     const entities = o.entities?.(server);
     if (!entities) return;
-    const retained = new Set<string>(), pending = new Set<string>();
+    const retained = new Set<string>(),
+      eligible = new Map<string, SupervisionEntity>(),
+      arrived = new Map<string, number>(),
+      liveFinishes = new Set<string>(),
+      pending = new Set<string>();
     const prefix = entityKey("session", "");
-    let baseline = false, scheduled = false;
+    let baseline = false, scheduled = false, arrivalSeq = 0;
+    const syncCandidate = (
+      id: string,
+      value: SupervisionEntity | undefined,
+    ) => {
+      const keep = entityRetainsTranscript(value) &&
+        !o.entry(server, id)?.deleted &&
+        verdicts.refused({ sidecarId: server, sessionID: id }) === undefined;
+      if (keep) {
+        const prev = eligible.get(id);
+        eligible.set(id, value);
+        if (
+          value.state === "finished" &&
+          (prev?.state !== "finished" || prev.terminal !== value.terminal)
+        ) {
+          arrived.set(id, ++arrivalSeq);
+        }
+        if (value.terminalOrigin === "live") liveFinishes.add(id);
+        else if (value.terminalOrigin === "historical") liveFinishes.delete(id);
+      } else {
+        eligible.delete(id);
+        arrived.delete(id);
+        liveFinishes.delete(id);
+      }
+    };
     const update = (keys: readonly string[] | "all") => {
       if (keys === "all") baseline = true;
-      else {for (const k of keys) {
+      else {
+        for (const k of keys) {
           if (k.startsWith(prefix)) pending.add(k.slice(prefix.length));
-        }}
+        }
+      }
       if (scheduled || (!baseline && !pending.size)) return;
       scheduled = true;
       queueMicrotask(() => {
@@ -381,27 +430,38 @@ export function createTranscripts(o: {
           pending.clear();
           return;
         }
-        const next = baseline
-          ? new Set(
-            [...entities.values()].filter(entityRetainsTranscript)
-              .map(({ id }) => id),
-          )
-          : undefined;
-        if (next) {
-          for (const id of retained) pending.add(id);
-          for (const id of next) pending.add(id);
+        if (baseline) {
+          const seen = new Set<string>();
+          for (const entity of entities.values()) {
+            if (entity.kind !== "session") continue;
+            seen.add(entity.id);
+            syncCandidate(entity.id, entity);
+          }
+          for (const id of [...eligible.keys()]) {
+            if (!seen.has(id)) syncCandidate(id, undefined);
+          }
+        } else {
+          for (const id of pending) {
+            syncCandidate(id, entities.get(entityKey("session", id)));
+          }
         }
+        const next = selectSupervisionRetained(eligible.values(), {
+          maxFinished: MAX_WARM_FINISHED,
+          arrivedOrder: arrived,
+          liveFinishes,
+        });
         const changed: BodyTarget[] = [];
-        for (const id of pending) {
-          const keep = (next?.has(id) ??
-            entityRetainsTranscript(entities.get(entityKey("session", id)))) &&
-            !o.entry(server, id)?.deleted &&
-            verdicts.refused({ sidecarId: server, sessionID: id }) ===
-              undefined;
-          if (keep === retained.has(id)) continue;
-          if (keep) retained.add(id);
-          else retained.delete(id);
-          changed.push({ sidecarId: server, sessionID: id });
+        for (const id of [...retained]) {
+          if (!next.has(id)) {
+            retained.delete(id);
+            changed.push({ sidecarId: server, sessionID: id });
+          }
+        }
+        for (const id of next) {
+          if (!retained.has(id)) {
+            retained.add(id);
+            changed.push({ sidecarId: server, sessionID: id });
+          }
         }
         baseline = false;
         pending.clear();
@@ -414,8 +474,21 @@ export function createTranscripts(o: {
         if (changed.length) pump();
       });
     };
-    const release = entities.observeChanges(update);
-    supervision.set(server, { retained, release });
+    const releaseChanges = entities.observeChanges(update);
+    const releaseTransitions = entities.subscribe?.((transition) => {
+      if (!transition.key.startsWith(prefix)) return;
+      const id = transition.key.slice(prefix.length);
+      if (transition.to === "finished" && transition.origin === "live") {
+        liveFinishes.add(id);
+      } else if (transition.to !== "finished") {
+        liveFinishes.delete(id);
+      }
+    });
+    const release = () => {
+      releaseChanges();
+      releaseTransitions?.();
+    };
+    supervision.set(server, { retained, eligible, liveFinishes, release });
     update("all");
   };
   const reconcile = () => {
@@ -572,9 +645,13 @@ export function createTranscripts(o: {
         policies.set(server, messagePolicy(frame.messages));
       }
       if (frame.t === "inbox.snapshot") {
-        const list = (frame.inbox.attention ?? []).map((item) =>
-          item.sessionID
-        );
+        const entities = o.entities?.(server);
+        const list = selectAttentionWarm(frame.inbox.attention ?? [], {
+          maxFinished: MAX_WARM_FINISHED,
+          entity: (id) => entities?.get(entityKey("session", id)),
+          entry: (id) => o.entry(server, id),
+          liveFinishes: supervision.get(server)?.liveFinishes,
+        });
         if (list.length) {
           attentionSessions.set(server, list);
           attentionSet.set(server, new Set(list));
