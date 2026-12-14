@@ -405,6 +405,7 @@ export function hostContractAdapter(
   options: ContractHostOptions,
 ): Harness & {
   placeChanged(): Promise<void>;
+  observeDurableRemoval(id: string): void;
   activeSessions?(signal: AbortSignal): Promise<number>;
 } {
   const { environment, settings, registration, publication, bridgeDeps } =
@@ -1717,6 +1718,11 @@ export function hostContractAdapter(
   return {
     core,
     placeChanged,
+    observeDurableRemoval(id) {
+      if (acceptsSession(id)) {
+        activeReportBridge()?.observeDurableRemoval(id as SessionID);
+      }
+    },
     storage(records) {
       storage = legacyRecordStorage(records);
     },

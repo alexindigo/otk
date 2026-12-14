@@ -473,6 +473,35 @@ Deno.test("deleted request routes cannot publish a late read across same-stream 
   assertEquals(index.getMetadata(session)?.directory, "");
 });
 
+Deno.test("an accepted durable tombstone fences every active report stream until a new native upsert", function testDurableRemovalFencesReports() {
+  const { bridge, stream, calls, retirements } = fixture(["questions.list"]);
+  bridge.sessions({ stream, upsert: [{ id: session }] });
+  const other = bridge.open({}).stream;
+  bridge.sessions({ stream: other, upsert: [{ id: session }] });
+  const { token } = bridge.markRequests({ session });
+  bridge.observeDurableRemoval(session);
+  bridge.observeDurableRemoval(session);
+  assertEquals(retirements, [
+    ["session-ended", session, "deleted"],
+    ["release", session],
+    ["reset-clock", session],
+  ]);
+  const before = calls.length;
+  bridge.sessions({ stream, activity: [{ session, state: "busy" }] });
+  const items = [{ id: "stale", kind: "question" }];
+  bridge.requests({ stream: other, session, upsert: items });
+  assertEquals(
+    bridge.mergeListed([sessionFactToMetadata({ id: session })]),
+    [],
+  );
+  assertEquals(calls.length, before);
+
+  bridge.sessions({ stream: other, upsert: [{ id: session }] });
+  assertEquals(calls.slice(before), [["upsert", session, "unknown"]]);
+  bridge.applyPulledRequests({ session, token, items });
+  assertEquals(bridge.requestViews(session), []);
+});
+
 Deno.test("retained outcomes cannot cross deletion but still apply to uninterrupted sessions", async function testDeletedRetainedOutcome() {
   const index = new SessionIndex();
   const outcomes = Promise.withResolvers<SessionsLiveOutcomesResult>();

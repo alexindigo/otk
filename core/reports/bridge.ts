@@ -183,6 +183,7 @@ export interface ReportBridge extends ReportPort {
     signal?: AbortSignal,
   ): Promise<void> | undefined;
   mergeListed(items: readonly SessionMetadata[]): SessionMetadata[];
+  observeDurableRemoval(session: SessionID): void;
   hasTranscriptSnapshot(id: SessionID): boolean;
   projectHeldPageMessage(id: SessionID, fact: MessageFact): Message;
   recovery(id: SessionID, retry?: boolean): MessagePage["recovering"];
@@ -1274,11 +1275,7 @@ export function createReportBridge(
       const previous = upserts.get(id) ?? sink.index?.getMetadata(id) ??
         metadata.get(id)?.value;
       upserts.delete(id);
-      stream.sessions.delete(id);
-      metadata.delete(id);
-      retireDeletedTranscript(id);
-      pending.delete(id);
-      requestRoutes.remove(id);
+      retireSessionRoutes(id);
       if (retainRemoval) retainRemoval(id, previous);
       else sink.indexRemove(id);
     }
@@ -1319,6 +1316,22 @@ export function createReportBridge(
       ) {
         replayRequestRoutes(value.id);
       }
+    }
+  }
+  function retireSessionRoutes(id: SessionID): void {
+    for (const stream of streams.values()) stream.sessions.delete(id);
+    metadata.delete(id);
+    retireDeletedTranscript(id);
+    pending.delete(id);
+    requestRoutes.remove(id);
+  }
+  function observeDurableRemoval(id: SessionID): void {
+    try {
+      synchronizeStart();
+      // The worker has already committed the tombstone in the index.
+      if (!deleted.has(id)) retireSessionRoutes(id);
+    } catch (error) {
+      log({ report: "durable removal", error });
     }
   }
   function retireDeletedTranscript(id: SessionID): void {
@@ -3194,6 +3207,7 @@ export function createReportBridge(
     listQuestions,
     refreshQuestions,
     mergeListed,
+    observeDurableRemoval,
     hasTranscriptSnapshot,
     projectHeldPageMessage,
     recovery,

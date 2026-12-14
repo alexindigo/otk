@@ -545,7 +545,8 @@ export async function start(
             },
           },
           policy: cfg.digest,
-          deletionChanged: (id, deleted) => {
+          deletionChanged: (id, deleted): void => {
+            if (deleted) hosted.observeDurableRemoval(id);
             deletionChanged?.(id, deleted);
           },
         },

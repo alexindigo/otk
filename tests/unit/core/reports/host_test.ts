@@ -3323,6 +3323,27 @@ Deno.test("the worker observes only accepted native activity and transcript repo
   }
 });
 
+Deno.test("the host preserves the index tombstone against native activity from the same start", async function testHostDurableRemoval() {
+  const f = fixture();
+  await f.harness.core.start(f.sink);
+  try {
+    const stream = f.liveStream();
+    f.reporter.sessions({ stream, upsert: [session] });
+    f.harness.observeDurableRemoval(id);
+    const before = f.calls.length;
+    f.reporter.sessions({ stream, activity: [{ session: id, state: "busy" }] });
+    assertEquals(f.calls.length, before);
+    f.reporter.sessions({ stream, upsert: [session] });
+    assert(
+      f.calls.slice(before).some(([kind, row]) =>
+        kind === "upsert" && (row as { id: string }).id === id
+      ),
+    );
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
 Deno.test("the hosting worker observes only proven population in the reported scope", async function testWorkerProjectPopulation() {
   const observed: string[] = [];
   const f = fixture(
