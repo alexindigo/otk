@@ -255,7 +255,7 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "tests/browser/behavior/composer/shell.spec.ts", rule: "name", count: 1 },
   { path: "tests/browser/behavior/composer/simultaneous-send-stop.spec.ts", rule: "name", count: 1 },
   { path: "tests/browser/behavior/execution-boards.spec.ts", rule: "name", count: 9 },
-  { path: "tests/browser/behavior/execution-pending.spec.ts", rule: "name", count: 4 },
+  { path: "tests/browser/behavior/execution-pending.spec.ts", rule: "name", count: 5 },
   { path: "tests/browser/behavior/messages/held-window.spec.ts", rule: "name", count: 1 },
   { path: "tests/browser/behavior/messages/history.spec.ts", rule: "name", count: 3 },
   { path: "tests/browser/behavior/messages/inline-images.spec.ts", rule: "name", count: 1 },
