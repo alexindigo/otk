@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { derivedValue, type HelperProgress } from "@otk/protocol";
 import { assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import type { DigestDelta, SessionMetadata } from "@otk/protocol";
+import type { NativeMetadata } from "../native-metadata.ts";
 import {
   OpencodeV2TranscriptDigestSink,
   type V2DigestStorage,
 } from "../digest.ts";
 import { opencodeV2DigestMigrations } from "../digest-migrations.ts";
 import type { V2Client } from "../client.ts";
+import type { HelperAggregate } from "../transcript-reads.ts";
 import { cfg } from "../../../tests/support/config.ts";
 
 Deno.test("V2 helper revalidation publishes only semantic changes, not scan generations", async () => {
@@ -17,9 +17,9 @@ Deno.test("V2 helper revalidation publishes only semantic changes, not scan gene
     db.exec(await Deno.readTextFile(migration.sql));
   }
   let saved: ReturnType<V2DigestStorage["read"]>;
-  const publications: DigestDelta[] = [];
+  const publications: Parameters<V2DigestStorage["write"]>[1][] = [];
   let available = true, count = 0, idle = 0, title = "Helper";
-  let current: HelperProgress["current"];
+  let current: HelperAggregate["current"];
   const client = {
     service: { pid: 1 },
     read: <T>(run: (api: unknown) => Promise<T>) =>
@@ -45,7 +45,7 @@ Deno.test("V2 helper revalidation publishes only semantic changes, not scan gene
       turn: () => undefined,
       known: () => [],
       transaction: (run) => run(),
-      write: (metadata: SessionMetadata, delta) => {
+      write: (metadata: NativeMetadata, delta) => {
         saved = {
           metadata,
           summary: delta.summary,
@@ -129,11 +129,21 @@ Deno.test("V2 helper revalidation publishes only semantic changes, not scan gene
     idle = 5;
     await scan();
     assertEquals(saved?.helper?.revision, 5);
-    assertEquals(derivedValue(saved?.helper?.progress)?.time?.end, 5);
-    const viewed = await sink.readers["opcv2.helper.progress"]!({
-      sessionID: "opcv2-ses_helper",
-    }, new AbortController().signal);
-    assertEquals(derivedValue(viewed.progress)?.time, { start: 1, end: 5 });
+    const progress = saved?.helper?.progress;
+    assertEquals(
+      progress?.state === "known" ? progress.value.time?.end : undefined,
+      5,
+    );
+    const viewed = await sink.helperProgress(
+      "opcv2-ses_helper",
+      new AbortController().signal,
+    );
+    assertEquals(
+      viewed.progress.state === "known"
+        ? viewed.progress.value.time
+        : undefined,
+      { start: 1, end: 5 },
+    );
     assertEquals(
       viewed.progress.state === "known" && viewed.progress.final,
       true,
@@ -184,9 +194,7 @@ Deno.test("V2 helper revalidation publishes only semantic changes, not scan gene
     };
     await assertRejects(
       () =>
-        sink.readers["opcv2.helper.progress"]!({
-          sessionID: "opcv2-ses_helper",
-        }, new AbortController().signal),
+        sink.helperProgress("opcv2-ses_helper", new AbortController().signal),
       Error,
       "V2 helper source changed",
     );

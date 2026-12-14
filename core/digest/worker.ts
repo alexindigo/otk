@@ -52,6 +52,7 @@ import { ReaderExecution, resolveReader } from "./reader-execution.ts";
 import { openInstanceStorage } from "./reader-storage.ts";
 import { readerReadCodec } from "./reader-read-codec.ts";
 import { sessionFactToMetadata } from "../reports/bridge.ts";
+import { hostedFailure } from "../reports/contract-failure.ts";
 import {
   providerReadMember,
   readerDeliveryPatch,
@@ -1539,9 +1540,10 @@ function handle(message: ToWorker): void {
                     entries = await sink!.hydrate(message.sessions, signal);
                   } catch (error) {
                     signal.throwIfAborted();
+                    const failure = hostedFailure(error);
                     if (
-                      !(error instanceof OperationFailure) ||
-                      error.outcome !== "unavailable" ||
+                      !(failure instanceof OperationFailure) ||
+                      failure.outcome !== "unavailable" ||
                       store!.summary(message.sessions).length !==
                         message.sessions.length
                     ) throw error;
@@ -1713,21 +1715,22 @@ function handle(message: ToWorker): void {
                   await publishRead(message, signal);
                 } catch (error) {
                   signal.throwIfAborted();
+                  const failure = hostedFailure(error);
                   post({
                     t: "read.failure",
                     run: run!,
                     id: message.id,
-                    outcome: error instanceof OperationFailure &&
-                        error.outcome === "rejected"
+                    outcome: failure instanceof OperationFailure &&
+                        failure.outcome === "rejected"
                       ? "rejected"
                       : "unavailable",
-                    failure: preserveFailure(error, {
-                      code: error instanceof OperationFailure &&
-                          error.outcome !== "unknown"
-                        ? error.code
+                    failure: preserveFailure(failure, {
+                      code: failure instanceof OperationFailure &&
+                          failure.outcome !== "unknown"
+                        ? failure.code
                         : "native.unavailable",
-                      retry: error instanceof OperationFailure &&
-                          error.outcome === "rejected"
+                      retry: failure instanceof OperationFailure &&
+                          failure.outcome === "rejected"
                         ? "new-intent"
                         : "same-intent",
                       diagnosticID: crypto.randomUUID(),

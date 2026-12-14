@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { derivedValue } from "@otk/protocol";
 import { assert, assertEquals } from "@std/assert";
+import { derivedValue } from "../native-derived.ts";
 import { DatabaseSync } from "node:sqlite";
-import type { DigestDelta } from "@otk/protocol";
-import { OpencodeV2TranscriptDigestSink } from "../digest.ts";
+import {
+  OpencodeV2TranscriptDigestSink,
+  type V2DigestStorage,
+} from "../digest.ts";
 import { opencodeV2DigestMigrations } from "../digest-migrations.ts";
 import type { V2Client } from "../client.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -49,7 +51,8 @@ for (
   ]
 ) {
   Deno.test(`V2 session usage requires reported constituent usage: ${example.name}`, async () => {
-    const db = new DatabaseSync(":memory:"), deltas: DigestDelta[] = [];
+    const db = new DatabaseSync(":memory:"),
+      deltas: Parameters<V2DigestStorage["write"]>[1][] = [];
     for (const migration of opencodeV2DigestMigrations.migrations) {
       db.exec(await Deno.readTextFile(migration.sql));
     }

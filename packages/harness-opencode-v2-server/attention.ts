@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { sessionAncestors, type SessionLookup } from "@otk/protocol";
+import { sessionAncestors, type SessionLookup } from "./session-ancestry.ts";
 
 /** One projection for native request ownership, including every loaded ancestor. */
 export function pendingAttention(

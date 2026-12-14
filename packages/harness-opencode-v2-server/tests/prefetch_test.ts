@@ -4,7 +4,7 @@ import {
 } from "../../../tests/support/transcript-publication.ts";
 import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import type { MessagePolicy } from "@otk/protocol";
+import type { MessagePolicy } from "../native-policies.ts";
 import type { V2Client } from "../client.ts";
 import type { NativeMessage, NativeSession } from "../messages.ts";
 import type { PrefetchPage, TranscriptFacts } from "../transcript-reads.ts";
@@ -79,7 +79,7 @@ function fixture(
     failureFacts: requestFailureFacts,
     read: <T>(run: (api: unknown) => Promise<T>) => run(api),
   } as unknown as V2Client;
-  const recoveries: import("@otk/protocol").PublicFailure[] = [];
+  const recoveries: import("@otk/contract").PublicFailureFact[] = [];
   const value = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => client,

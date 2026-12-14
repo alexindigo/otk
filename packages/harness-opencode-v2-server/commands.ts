@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError } from "@otk/harness";
+import { MAX_UPLOAD_BYTES, uploadSize } from "./native-upload.ts";
+import type { CommandInput } from "./submission-facts.ts";
+import { ascendingID } from "./native-identity.ts";
 import {
-  ascendingID,
-  type AttachmentPolicy,
-  type CommandInput,
-  type CommandOption,
-  MAX_UPLOAD_BYTES,
-  OperationFailure,
-  uploadSize,
-} from "@otk/protocol";
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
+import type { CommandOption } from "./catalog-facts.ts";
+import type { AttachmentPolicy } from "./native-policies.ts";
 import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
 import type { ActionOperation, OpenCodeClient, V2Client } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";

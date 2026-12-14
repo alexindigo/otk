@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { projectEditor } from "../project-edit.ts";
 import type { V2Client } from "../client.ts";
 import type { Call } from "@otk/contract";
-import { OperationFailure } from "@otk/protocol";
 
 const readCall: Call = { signal: new AbortController().signal };
 

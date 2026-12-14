@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
+import { boundImageResponse, imageEncodedLimit } from "./image-reads.ts";
+import {
   errorTag,
   type OpenCodeClient,
   type V2Client,
   V2HttpFailure,
   V2MissingSession,
 } from "./client.ts";
-import {
-  boundImageResponse,
-  HarnessError,
-  imageEncodedLimit,
-} from "@otk/harness";
-import { OperationFailure } from "@otk/protocol";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import type { V2Event } from "./stream.ts";
 export type NativeMessage = Awaited<

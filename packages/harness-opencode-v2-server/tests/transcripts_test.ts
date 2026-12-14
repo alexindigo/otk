@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { fixtureToolCall } from "../../../tests/support/transcript-observation.ts";
+import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
 import {
   testPublication,
 } from "../../../tests/support/transcript-publication.ts";
@@ -8,6 +10,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { mapMessage, mapTool, partID } from "../map.ts";
 import { factsFrom, scalarMessage } from "../transcript-reads.ts";
 import { Messages, type NativeMessage } from "../messages.ts";
+import { toolImagePartID } from "../image-reads.ts";
 import { MessagePrefetchCache } from "../prefetch.ts";
 import { Transcript } from "../transcript.ts";
 import {
@@ -16,15 +19,15 @@ import {
 } from "../request-failure.ts";
 import type { V2Client } from "../client.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";
-import { createTranscriptProjection, emptyContent, reduce } from "@otk/client";
-import type { ContentOp, MessagePolicy } from "@otk/protocol";
-import type { SessionsReport, TranscriptReport } from "@otk/contract";
 import {
-  mergePromptSelection,
-  OperationFailure,
-  usageHeader,
-  UsageLedger,
-} from "@otk/protocol";
+  observeTranscriptUsage,
+  replayTranscript,
+} from "../../../tests/support/transcript-observation.ts";
+import type { MessagePolicy } from "../native-policies.ts";
+import type { SessionsReport, TranscriptReport } from "@otk/contract";
+type ContentOp = Parameters<
+  Parameters<typeof legacyTranscriptFixture>[0]["content"]
+>[1];
 const id = ids.encode("ses_fixture");
 const policy: MessagePolicy = {
   bridgepages: 4,
@@ -133,6 +136,41 @@ Deno.test("V2 reports native starts, append offsets and canonical ends through t
       kind: "text",
       text: "one\ntwo",
     }]);
+    const toolID = "tool_report";
+    const uri = `media:${"c".repeat(64)}`;
+    const tool = { ...data, id: toolID };
+    await transcript.event({
+      type: "session.tool.input.started",
+      data: { ...tool, name: "read" },
+    });
+    await transcript.event({
+      type: "session.tool.called",
+      data: { ...tool, input: { path: "/result" } },
+    });
+    await transcript.event({
+      type: "session.tool.success",
+      data: {
+        ...tool,
+        content: [
+          { type: "text", text: "before" },
+          { type: "file", name: "Result", mime: "image/png", uri },
+          { type: "text", text: "after" },
+        ],
+      },
+    });
+    const output = reports.flatMap(({ upsert }) => upsert?.parts ?? [])
+      .findLast(({ part }) => part.kind === "tool")?.part.call?.outputContent;
+    assertEquals(output?.items, [
+      { kind: "text", text: "before" },
+      {
+        kind: "file",
+        uri,
+        name: "Result",
+        mime: "image/png",
+        picture: { messageID: msg, partID: toolImagePartID(toolID, 1) },
+      },
+      { kind: "text", text: "after" },
+    ]);
   } finally {
     await transcript.stop();
   }
@@ -324,7 +362,7 @@ Deno.test("V2 live historical tools and snapshot checkpoints use the same interp
       assertEquals(
         op.part.call,
         referenced(
-          { kind: "tool", id: op.part.id, call: expected },
+          { kind: "tool", id: op.part.id, call: fixtureToolCall(expected) },
           op.messageID,
         ).call,
       );
@@ -536,38 +574,6 @@ Deno.test("an already-observed API revert is not invalidated again by its delaye
   assertEquals(notices.length, 1);
   await transcript.stop();
 });
-Deno.test("V2 model selection replaces its variant in content and latest-prompt metadata", () => {
-  const model = { provider: "fake", model: "first" },
-    next = { provider: "fake", model: "second" };
-  const first = reduce(emptyContent(), {
-    op: "session.selection",
-    selection: { agent: "build", model, variant: "deep" },
-  });
-  const wire = JSON.parse(
-    JSON.stringify({
-      op: "session.selection",
-      selection: { model: next, variant: undefined },
-    }),
-  );
-  assertEquals(reduce(first, wire).selection, {
-    agent: "build",
-    model: next,
-    variant: undefined,
-  });
-  assertEquals(
-    mergePromptSelection({
-      id: "prompt",
-      agent: "build",
-      model,
-      variant: "deep",
-    }, wire.selection),
-    { id: "prompt", agent: "build", model: next, variant: undefined },
-  );
-  assertEquals(
-    mergePromptSelection({ model, variant: "deep" }, { agent: "plan" }),
-    { agent: "plan", model, variant: "deep" },
-  );
-});
 Deno.test("V2 content ordinal identity counts text and reasoning independently, tool calls by ID", () => {
   const raw = assistant("msg_fork_10");
   raw.content = [
@@ -665,7 +671,7 @@ Deno.test("V2 all native message kinds are context or controls, never fake real 
     return m ? [m] : [];
   });
   assertEquals(mapped.length, rows.length);
-  const projection = createTranscriptProjection();
+  const projection = replayTranscript([]);
   projection.reset(mapped);
   projection.busy(true);
   assertEquals([...projection.state.queuedIDs], []);
@@ -703,7 +709,7 @@ Deno.test("V2 real-user anchors and selection follow seq, not copied clocks or f
   assertEquals(facts.contexts.msg_fork_12.replyTo, "msg_fork_9");
   assertEquals(facts.contexts.msg_fork_14.replyTo, "msg_fork_13");
   assertEquals(facts.metadata.prompt?.agent, "plan");
-  const projection = createTranscriptProjection();
+  const projection = replayTranscript([]);
   projection.reset(
     [...rows].reverse().flatMap((r) => {
       const m = mapMessage(r, id, facts.contexts[r.id]);
@@ -843,7 +849,7 @@ for (const kind of ["text", "reasoning"] as const) {
     raw.content = kind === "text"
       ? [{ type: "text", text: "" }]
       : [{ type: "reasoning", text: "", time: { created: 3 } }];
-    const projection = createTranscriptProjection();
+    const projection = replayTranscript([]);
     const api = {
       session: {
         inbox: { list: () => Promise.resolve([]) },
@@ -968,19 +974,14 @@ Deno.test("V2 page acquisition observes a failed recovery without retrying or hi
   }
 });
 Deno.test("V2 retry reopens the same message only with explicit new-start authority", async () => {
-  const projection = createTranscriptProjection(), ledger = new UsageLedger(id);
+  const { projection, ledger, content } = observeTranscriptUsage(id);
   const t = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => {
       throw new Error("no reads expected");
     },
     policy,
-    content: (_id, op) => {
-      projection.apply(op);
-      if (op.op === "message.upsert" && op.message.role === "assistant") {
-        ledger.upsert(usageHeader(op.message), op.restart);
-      }
-    },
+    content,
     invalidated: () => {},
     diagnostic: () => {},
   });
@@ -1053,7 +1054,7 @@ Deno.test("V2 unknown native content stays bounded and cannot become a prompt an
   assertEquals(future.role, "context");
   assert(future.source?.truncated);
   assertEquals(future.source?.preview?.length, 16384);
-  assertEquals(createTranscriptProjection().state.queuedIDs.size, 0);
+  assertEquals(replayTranscript([]).state.queuedIDs.size, 0);
 });
 Deno.test("V2 untested cutoff scan uses bounded ordinary pages and preserves exact continuation", async () => {
   const requests: Record<string, unknown>[] = [],
@@ -1275,7 +1276,7 @@ Deno.test("V2 unsubscribe cancels and joins an in-flight reconnect body backfill
 });
 Deno.test("V2 stale completed page cannot retire a newer retry or restore its finish marker", async () => {
   const raw = assistant("msg_retry_snapshot", 1),
-    projection = createTranscriptProjection(),
+    projection = replayTranscript([]),
     gate = Promise.withResolvers<void>(),
     entered = Promise.withResolvers<void>();
   let block = false;

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { SelectionFact } from "@otk/contract";
-import { HarnessError } from "@otk/harness";
+import type { NativeSessionView } from "./session-view.ts";
+import { ascendingID } from "./native-identity.ts";
 import {
-  ascendingID,
-  type ContentSession,
-  OperationFailure,
-} from "@otk/protocol";
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
+import type { SelectionFact } from "@otk/contract";
 import type { ActionOperation, V2Client } from "./client.ts";
 import {
   Messages,
@@ -47,7 +47,7 @@ export async function selectAction(
   });
 }
 
-type Revert = NonNullable<ContentSession["revert"]>;
+type Revert = NonNullable<NativeSessionView["revert"]>;
 type RevertPrompt = NonNullable<Revert["prompt"]>;
 /** A V2 stage previews only literal text and native history-file references. */
 type NativeRevert = Omit<Revert, "prompt"> & {
@@ -72,7 +72,7 @@ export async function revertSession(
   client: V2Client,
   raw: NativeSession,
   signal?: AbortSignal,
-): Promise<Omit<ContentSession, "revert"> & { revert?: NativeRevert }> {
+): Promise<Omit<NativeSessionView, "revert"> & { revert?: NativeRevert }> {
   const { revert, ...mapped } = mapSession(raw);
   let records = revertRecords.get(client);
   if (!records) revertRecords.set(client, records = new Map());

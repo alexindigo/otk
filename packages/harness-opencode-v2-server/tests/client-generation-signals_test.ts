@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
 import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
-import { OperationFailure } from "@otk/protocol";
 import { V2Client } from "../client.ts";
 
 function held() {

@@ -333,6 +333,18 @@ Deno.test("docker login hint augments only structured provider-auth prompt rejec
         hinted.facts?.reason,
         "Connect provider\nLog in: podman exec -it otk-oc-work opencode auth login; podman exec -it otk-oc-work claude auth login --claudeai",
       );
+      failure = new OperationFailure(
+        "rejected",
+        "native.rejected",
+        undefined,
+        { reason: "Connect provider", status: 403 },
+        undefined,
+        true,
+      );
+      const hostedHint = await assertRejects(prompt, OperationFailure);
+      assertEquals(hostedHint.diagnosticID, failure.diagnosticID);
+      assertEquals(hostedHint.cause, undefined);
+      assertEquals(hostedHint.facts, hinted.facts);
       failure = new OperationFailure("rejected", "native.rejected", {
         detail: { kind: "UnauthorizedError" },
       }, { reason: "ProviderAuthError" });

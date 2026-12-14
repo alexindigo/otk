@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Storage, StorageWrite } from "@otk/contract";
-import type { Message } from "@otk/protocol";
+import type { mapMessage } from "./classify.ts";
 import { putRecord, Records } from "./records.ts";
+
+type RetainedMessage = ReturnType<typeof mapMessage>;
 
 /**
  * Plugin position of an ephemeral native observation (form/permission
@@ -28,7 +30,7 @@ export interface RetainedRequest {
   sessionID: string;
   request?: Record<string, unknown>;
   /** Stored without `sourceOrder`; the position projects it. */
-  outcome?: Message;
+  outcome?: RetainedMessage;
   position?: RequestPosition;
 }
 export interface RequestEdge {
@@ -61,7 +63,7 @@ export interface RequestRetention {
     before: RequestEdge | undefined,
     limit: number,
     index?: RequestIndex,
-  ): Promise<readonly Message[]>;
+  ): Promise<readonly RetainedMessage[]>;
   /** Native revert boundary sequence staged for a session, if known. */
   cutoff(sessionID: string, seq?: number | null): Promise<number | undefined>;
   /** Retires sequence-anchored observations at or after a committed boundary. */
@@ -81,7 +83,7 @@ export async function retainedRequestMessage(
   requests: Pick<RequestRetention, "get" | "cutoff">,
   sessionID: string,
   messageID: string,
-): Promise<Message | undefined> {
+): Promise<RetainedMessage | undefined> {
   const row = await requests.get(sessionID, requestKey(messageID));
   if (!row?.outcome || row.outcome.id !== messageID) return;
   const cutoff = await requests.cutoff(sessionID);
@@ -288,7 +290,7 @@ export class V2RequestRetention implements RequestRetention {
     before: RequestEdge | undefined,
     limit: number,
     index: RequestIndex = "timeline",
-  ): Promise<readonly Message[]> {
+  ): Promise<readonly RetainedMessage[]> {
     const key = prefix(sessionID, index);
     let after: string | undefined;
     if (index === "sequence") {
@@ -300,7 +302,7 @@ export class V2RequestRetention implements RequestRetention {
     } else if (before) after = key + clockKey(before);
     return await this.#records.ordered(async () =>
       (await this.#records.scan(key, limit, after)).map(({ value }) =>
-        JSON.parse(value) as Message
+        JSON.parse(value) as RetainedMessage
       )
     );
   }

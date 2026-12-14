@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { nativeToolFact } from "../transcript-reports.ts";
+import { observedToolResult } from "../../../tests/support/transcript-observation.ts";
 import {
   testPublication,
 } from "../../../tests/support/transcript-publication.ts";
 import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
 import { referenced } from "../native-source.ts";
 import { assert, assertEquals } from "@std/assert";
-import {
-  type ContentOp,
-  type ExternalPart,
-  isRealPrompt,
-  type MessagePolicy,
-} from "@otk/protocol";
+import { isRealPrompt } from "../native-message-state.ts";
+import type { MessagePolicy } from "../native-policies.ts";
 import { inboxMessage, mapMessage, mapTool } from "../map.ts";
+
+type ExternalPart = Extract<
+  ReturnType<typeof mapMessage>["parts"][number],
+  { kind: "external" }
+>;
+type ContentOp = Parameters<
+  Parameters<typeof legacyTranscriptFixture>[0]["content"]
+>[1];
 import type { NativeMessage } from "../messages.ts";
 import { subagentBody } from "../tool-results.ts";
 
@@ -462,8 +468,9 @@ Deno.test("TL1b keeps raw streaming input, all residual fields and ordered text/
   };
   const call = mapTool(raw);
   assertEquals(JSON.parse(call.source!.payload!), raw);
-  assertEquals(call.outputContent?.kind, "blocks");
-  const rendered = JSON.stringify(call.outputContent);
+  const result = observedToolResult(nativeToolFact(call).outputContent);
+  assertEquals(result?.kind, "blocks");
+  const rendered = JSON.stringify(result);
   assert(rendered.indexOf("first") < rendered.indexOf("chart.png"));
   assert(rendered.indexOf("chart.png") < rendered.indexOf("last"));
   assert(rendered.indexOf("last") < rendered.indexOf("report.pdf"));
@@ -698,8 +705,9 @@ Deno.test("V2 foreground subagent and migrated task decode prose to blocks witho
       },
     });
     assertEquals(call.output, output);
-    assertEquals(call.outputContent?.kind, "blocks");
-    const rendered = JSON.stringify(call.outputContent);
+    const result = observedToolResult(nativeToolFact(call).outputContent);
+    assertEquals(result?.kind, "blocks");
+    const rendered = JSON.stringify(result);
     assert(rendered.includes('"i":"strong"'));
     assert(rendered.includes('"b":"table"'));
     assert(!rendered.includes("<subagent"));

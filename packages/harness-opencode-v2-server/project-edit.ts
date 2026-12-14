@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import {
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
 import type {
   ContractFailure,
   NativeProjectSettingsFact,
@@ -6,12 +10,6 @@ import type {
   ProjectsNativeEditInput,
   WorkspaceFact,
 } from "@otk/contract";
-import {
-  assertProjectEditBase,
-  OperationFailure,
-  type ProjectEditSnapshot,
-} from "@otk/protocol";
-import { HarnessError } from "@otk/harness";
 import { nativeEffect, type V2Client } from "./client.ts";
 import {
   type NativeProject,
@@ -31,27 +29,13 @@ function projectDirectory(workspace: WorkspaceFact): string {
   return workspace.path;
 }
 
-function settingsFact(
-  snapshot: ProjectEditSnapshot,
-): NativeProjectSettingsFact {
-  return {
-    project: { id: snapshot.projectID },
-    workspace: { kind: "directory", path: snapshot.directory },
-    iconSource: snapshot.iconSource,
-    values: snapshot.values,
-    fields: snapshot.fields,
-    colors: snapshot.colors,
-    hints: snapshot.hints,
-  };
-}
-
 function snapshot(
   project: NativeProject,
   directory: string,
-): ProjectEditSnapshot {
+): NativeProjectSettingsFact {
   return {
-    directory,
-    projectID: project.id,
+    project: { id: project.id },
+    workspace: { kind: "directory", path: directory },
     iconSource: project.icon?.url,
     values: {
       name: project.name ?? "",
@@ -73,6 +57,37 @@ function snapshot(
     }, { variable: "$OPENCODE_WORKTREE_PATH", description: "New worktree" }],
   };
 }
+
+/** The native PATCH has no revision precondition, so compare before admission. */
+function assertProjectEditBase(
+  target: { directory: string; projectID: string },
+  current:
+    & Pick<NativeProjectSettingsFact, "workspace" | "project" | "fields">
+    & Partial<Pick<NativeProjectSettingsFact, "values">>,
+  patch: ProjectsNativeEditInput["patch"],
+  expected?: ProjectsNativeEditInput["expected"],
+): void {
+  const names = Object.keys(patch);
+  if (
+    current.project.id !== target.projectID ||
+    current.workspace.path !== target.directory ||
+    names.some((name) => !current.fields.includes(name))
+  ) {
+    throw new OperationFailure("rejected", "project.target", undefined, {
+      reason:
+        "The project or its writable fields changed. Reopen project settings.",
+    });
+  }
+  if (
+    expected && names.some((name) => current.values?.[name] !== expected[name])
+  ) {
+    throw new OperationFailure("rejected", "project.conflict", undefined, {
+      reason: "A setting changed elsewhere before it could be saved.",
+      recovery: "Review the current value before saving again.",
+    });
+  }
+}
+
 export function projectEditor(
   client: () => V2Client,
   changed: (project: NativeProject) => void,
@@ -89,9 +104,7 @@ export function projectEditor(
   }
   return {
     async read({ workspace }, { signal }) {
-      return {
-        settings: settingsFact(await read(projectDirectory(workspace), signal)),
-      };
+      return { settings: await read(projectDirectory(workspace), signal) };
     },
     async edit({ workspace, projectID, patch, expected }, call) {
       const directory = projectDirectory(workspace);
@@ -101,7 +114,7 @@ export function projectEditor(
         call.signal,
         expected,
       );
-      return { settings: settingsFact(await effect(nativeEffect(call))) };
+      return { settings: await effect(nativeEffect(call)) };
     },
   };
   async function prepare(
@@ -116,12 +129,14 @@ export function projectEditor(
       ? await readNativeProject(c, directory, signal)
       : undefined;
     const baseline = project ? snapshot(project, directory) : {
-      directory,
-      projectID: expected ? "" : (await c.read(
-        (api) => api.location.get({ location: { directory } }, { signal }),
-        signal,
-        "interactive",
-      )).project.id,
+      workspace: { kind: "directory", path: directory },
+      project: {
+        id: expected ? "" : (await c.read(
+          (api) => api.location.get({ location: { directory } }, { signal }),
+          signal,
+          "interactive",
+        )).project.id,
+      },
       fields: [...fields],
     };
     assertProjectEditBase(target, baseline, patch, expected);
@@ -151,9 +166,9 @@ export function projectEditor(
         ? snapshot(project, target.directory)
         : undefined;
       if (
-        result?.projectID !== target.projectID ||
+        result?.project.id !== target.projectID ||
         Object.entries(patch).some(([field, value]) =>
-          result.values[field as keyof typeof result.values] !== value
+          result.values[field] !== value
         )
       ) {
         throw new OperationFailure(

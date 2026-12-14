@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
+import { helperResultFailure } from "../helper-failure.ts";
 import { mapMessage } from "../map.ts";
 import type { NativeMessage } from "../messages.ts";
 
@@ -62,4 +63,28 @@ Deno.test("V2 prefers the native routing failure over result prose", () => {
     model: { provider: "openai", model: "gpt-6.2-sol" },
   });
   assertEquals(part.failure?.facts?.recovery, undefined);
+});
+
+Deno.test("a named native missing-model cause provides helper retry selection", function testHelperFailureModel() {
+  const facts = { reason: "Native helper could not start" };
+  const cause = {
+    name: "ProviderModelNotFoundError",
+    data: { providerID: "provider", modelID: "model" },
+  };
+  const failure = helperResultFailure(
+    facts,
+    "one",
+    "child",
+    undefined,
+    cause,
+    "agent",
+  );
+  assertEquals(failure.facts?.helperStart, {
+    model: { provider: "provider", model: "model" },
+    agent: "agent",
+  });
+  const unclassified = helperResultFailure(facts, "two", "child", undefined, {
+    message: "Model not found: provider/model",
+  });
+  assertEquals(unclassified.facts?.helperStart, undefined);
 });

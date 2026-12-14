@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  observedCatalogIndex,
+  testPublication,
+} from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import type { RequestsReport, SessionID } from "@otk/contract";
-import { type DigestPort, SessionIndex } from "@otk/harness";
 import {
   type OpencodeV2ServerAdapter,
   registration,
 } from "@otk/harness-opencode-v2-server";
-import type { SessionMetadata } from "@otk/protocol";
 import type { V2Event } from "../stream.ts";
 import type { SessionFacts } from "../metadata.ts";
 import { reportedReads } from "../../../core/reports/reads.ts";
@@ -20,11 +21,11 @@ import { resources } from "../../../tests/support/resources.ts";
 import { v2TerminalReader } from "../../../tests/support/v2-terminal-reader.ts";
 
 async function fixture(options?: {
-  digest?: DigestPort;
+  digest?: Parameters<typeof hostedFixture>[2]["digest"];
   terminalHistory?: string;
   stored?: SessionFacts[];
   retainedSessions?: string[];
-  publish?(entry: SessionMetadata): void;
+  publish?: Parameters<typeof observedCatalogIndex>[0];
   cold?: {
     permissions: Parameters<
       OpencodeV2ServerAdapter["pending"]["replacePermissions"]
@@ -35,16 +36,7 @@ async function fixture(options?: {
 }) {
   const cold = options?.cold;
   const root = await tempDir("dispatch-lag-"), settings = cfg();
-  class ObservedIndex extends SessionIndex {
-    override upsertCatalog(...args: Parameters<SessionIndex["upsertCatalog"]>) {
-      super.upsertCatalog(...args);
-      for (const { id } of args[0]) {
-        const row = this.getMetadata(id);
-        if (row) options?.publish?.(row);
-      }
-    }
-  }
-  const index = new ObservedIndex(),
+  const index = observedCatalogIndex(options?.publish),
     calls: string[] = [],
     events: string[] = [];
   const permissionPublications: { id: string; ancestors: string[] }[] = [];

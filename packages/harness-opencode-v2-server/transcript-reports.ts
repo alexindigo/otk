@@ -15,6 +15,7 @@ import type {
 } from "@otk/contract";
 import { activityBodySource, type mapMessage } from "./classify.ts";
 import { reportedSessionRead } from "./metadata.ts";
+import type { mapTool } from "./tool-interpretation.ts";
 import { referenced } from "./native-source.ts";
 import type { Transcript } from "./transcript.ts";
 
@@ -131,11 +132,13 @@ export function nativeToolFact(
     tool,
     children,
     outputContent,
+    outputItems,
     progress: _progress,
     childSessionID,
     outputTruncated,
     ...body
   } = {
+    outputItems: undefined as ReturnType<typeof mapTool>["outputItems"],
     progress: undefined,
     childSessionID: undefined,
     outputTruncated: undefined,
@@ -149,7 +152,9 @@ export function nativeToolFact(
       : undefined,
     childSessionID: childSessionID as SessionID | undefined,
     children: children?.map(nativeToolFact),
-    outputContent: outputContent?.kind === "blocks"
+    outputContent: outputItems
+      ? { kind: "blocks", text: call.output, items: outputItems }
+      : outputContent?.kind === "blocks"
       ? { kind: "blocks", text: call.output }
       : outputContent,
   };
@@ -167,8 +172,8 @@ export function nativePartFact(part: MappedPart, messageID: string): PartFact {
       return { ...identity, source, text: partText(part) };
     }
     case "tool": {
-      const portable = referenced(structuredClone(part), messageID);
-      return { ...portable, call: nativeToolFact(portable.call) };
+      const call = nativeToolFact(part.call);
+      return referenced(structuredClone({ ...part, call }), messageID);
     }
     case "external": {
       const { activity, failure, ...identity } = part;

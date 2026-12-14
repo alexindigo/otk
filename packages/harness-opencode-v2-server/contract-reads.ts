@@ -7,6 +7,7 @@ import type {
   DirectoryCatalogValues,
   DirectoryCatalogWatchResult,
   PromptHistoryFact,
+  PromptPartFact,
   SessionAgentFact,
   SessionModelsResult,
   UploadedAttachmentFact,
@@ -22,7 +23,6 @@ import { questionFact } from "./pending.ts";
 type Catalog = Awaited<ReturnType<V2Catalogs["watch"]>>;
 type Models = Awaited<ReturnType<V2Catalogs["models"]["listModels"]>>;
 type Agent = Awaited<ReturnType<V2Catalogs["agents"]["listAgents"]>>[number];
-type History = NonNullable<Awaited<ReturnType<HistoryReads["entry"]>>>;
 interface ImageReads {
   attachment(
     input: {
@@ -133,38 +133,30 @@ function catalogFacts({ paths, values }: Catalog): DirectoryCatalogWatchResult {
   };
 }
 
-function catalogKinds(
-  values: readonly string[],
-): (keyof DirectoryCatalogValues)[] {
-  return values.flatMap(function supported(kind) {
-    switch (kind) {
-      case "agents":
-      case "commands":
-      case "skills":
-      case "models":
-      case "resources":
-      case "resourceTemplates":
-      case "files":
-      case "questions":
-      case "config":
-      case "project":
-      case "repository":
-        return [kind];
-      default:
-        return [];
-    }
-  });
-}
-
 function legacyRef({ message, part }: AttachmentReference) {
   return { messageID: message, partID: part };
 }
 
-export function historyFact(value: History): PromptHistoryFact {
+type HistoryProjection = Omit<PromptHistoryFact, "parts"> & {
+  parts: (Omit<PromptPartFact, "range"> & {
+    range?: { start: number; end?: number };
+  })[];
+};
+
+/** Older host-owned fixture reads can still supply open-ended path ranges. */
+type HistoryPort = Omit<HistoryReads, "entry" | "listHistory"> & {
+  entry(
+    ...input: Parameters<HistoryReads["entry"]>
+  ): Promise<HistoryProjection | undefined>;
+  listHistory(
+    ...input: Parameters<HistoryReads["listHistory"]>
+  ): Promise<HistoryProjection[]>;
+};
+
+export function historyFact(value: HistoryProjection): PromptHistoryFact {
   return {
     ...value,
     parts: value.parts.map(function readPart(part) {
-      if (part.kind !== "file" || part.source !== "path") return part;
       const { range, ...rest } = part;
       if (!range) return rest;
       if (range.end === undefined) {
@@ -190,7 +182,7 @@ export function contractReads(
   catalogs: V2Catalogs | undefined,
   indexedUsage: boolean,
   images: ImageReads | undefined,
-  history: HistoryReads | undefined,
+  history: HistoryPort | undefined,
   changed: () => void,
 ): AdapterCapabilities {
   return {
@@ -269,9 +261,9 @@ export function contractReads(
           callRead(
             call,
             async (signal) => ({
-              items:
-                (await history.listHistory(signal, directoryPath(workspace)))
-                  .map(historyFact),
+              items: (
+                await history.listHistory(signal, directoryPath(workspace))
+              ).map(historyFact),
             }),
           ),
         attachment: ({ ref }, call) =>
@@ -372,22 +364,16 @@ function directoryCatalog(
         if (intent !== "warm" && intent !== "consumer") {
           refuse("unsupported", "Unknown catalog intent.");
         }
-        const known = catalogKinds(kinds);
-        if (known.length) {
-          await catalogs.demand(directory, {
-            kinds: known,
-            intent: intent === "warm" ? "warm" : "consumer",
-          }, signal);
-        }
+        await catalogs.demand(directory, {
+          kinds,
+          intent: intent === "warm" ? "warm" : "consumer",
+        }, signal);
         return {};
       }),
     refresh: ({ workspace, kinds }, call) =>
       callRead(call, async (signal) => {
-        const known = kinds && catalogKinds(kinds);
         const directory = directoryPath(workspace);
-        if (!known || known.length) {
-          await catalogs.refresh(directory, signal, known);
-        }
+        await catalogs.refresh(directory, signal, kinds);
         return {};
       }),
   };

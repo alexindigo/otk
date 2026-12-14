@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
-import { type ContentOp, type MessagePolicy, sourceAt } from "@otk/protocol";
+import { parseSourceRef, sourceAt } from "../native-source.ts";
+import { assert, assertEquals } from "@std/assert";
+import type { MessagePolicy } from "../native-policies.ts";
 import { bounded, test } from "../../../tests/support/resources.ts";
+import { assertHostedReadRejects } from "../../../tests/support/hosted-failures.ts";
 import { mapMessage } from "../map.ts";
-import { HarnessError } from "@otk/harness";
 import type { NativeMessage } from "../messages.ts";
-import { parseSourceRef } from "../native-source.ts";
 import { hostedTranscript } from "./hosted-transcript-fixture.ts";
+
+type ContentOp = Parameters<
+  NonNullable<Parameters<typeof hostedTranscript>[1]["content"]>
+>[1];
 
 const sid = "opcv2-ses_fixture";
 const policy: MessagePolicy = {
@@ -89,10 +93,9 @@ test("V2 loaded records carry references; a Source read derives the exact source
   fail = true;
   // Every failure says why, in the plugin's words, with a fitting next step.
   async function failure(ref: string) {
-    const error = await assertRejects(() =>
+    const error = await assertHostedReadRejects(() =>
       source!.getSource(sid, ref, new AbortController().signal)
     );
-    assert(error instanceof HarnessError);
     return [error.code, error.facts?.reason, error.facts?.recovery];
   }
   assertEquals(await failure(part.source.ref), [

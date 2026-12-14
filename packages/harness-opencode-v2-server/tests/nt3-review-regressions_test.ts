@@ -2,7 +2,10 @@
 import { bounded, test } from "../../../tests/support/resources.ts";
 import { hostedTranscript } from "./hosted-transcript-fixture.ts";
 import { assert, assertEquals } from "@std/assert";
-import { createTranscriptProjection } from "@otk/client";
+import {
+  observeTranscript,
+  replayTranscript,
+} from "../../../tests/support/transcript-observation.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";
 import type { NativeMessage } from "../messages.ts";
 import { mapMessage } from "../classify.ts";
@@ -21,8 +24,7 @@ async function fixture(status = "completed") {
     summary: "Old summary",
     time: { created: 1 },
   } as NativeMessage;
-  const projection = createTranscriptProjection();
-  const updates: Parameters<typeof projection.apply>[0][] = [];
+  const { projection, updates, content } = observeTranscript();
   let dispatched: PromiseWithResolvers<void> | undefined;
   const { host: { core }, frame } = await hostedTranscript(
     function readNativeNT3(path, query) {
@@ -53,10 +55,7 @@ async function fixture(status = "completed") {
     },
     {
       content(id, op) {
-        if (id === sid) {
-          updates.push(op);
-          projection.apply(op);
-        }
+        if (id === sid) content(id, op);
         if (id === barrierSession && op.op === "session.selection") {
           dispatched?.resolve();
         }
@@ -183,9 +182,10 @@ for (const phase of ["delta", "ended"] as const) {
       reason: "manual",
       text: "Current summary",
     });
-    const live = createTranscriptProjection();
-    for (const op of f.updates.slice(0, beforePage)) live.apply(op);
-    for (const op of f.updates.slice(afterPage)) live.apply(op);
+    const live = replayTranscript([
+      ...f.updates.slice(0, beforePage),
+      ...f.updates.slice(afterPage),
+    ]);
     const current = live.messages().find((m) => m.id === "msg_current")!;
     assert(JSON.stringify(current).includes("Current summary"));
     if (phase === "ended") {

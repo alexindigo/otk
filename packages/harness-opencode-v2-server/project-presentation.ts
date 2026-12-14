@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { CatalogProject, CatalogRepository } from "@otk/protocol";
 import type { NativeProjectFact, NativeProjectListResult } from "@otk/contract";
 import type { V2Client } from "./client.ts";
 import {
+  type CatalogProject,
+  type CatalogRepository,
   type ProjectMetadata,
   projectMetadata,
   type ProjectSeed,
-} from "@otk/harness";
+} from "./project-facts.ts";
 
 /** Native avatar variants resolved at the plugin boundary, not in shared UI. */
 export const projectColors: Readonly<Record<string, string>> = {
@@ -30,8 +31,10 @@ export interface NativeProject {
   icon?: { override?: string; url?: string; color?: string };
   commands?: { start?: string };
 }
-export function nativeProjectMetadata(project: Record<string, unknown>) {
-  return projectMetadata(project, "canonical", (value) => {
+export function nativeProjectMetadata(
+  project: Record<string, unknown>,
+): ProjectMetadata | undefined {
+  return projectMetadata(project, function presentation(value) {
     const { id, name, color } = projectPresentation({
       ...value,
       canonical: "/",
@@ -70,7 +73,7 @@ export class V2ProjectInventory {
   }
 }
 
-/** The legacy digest read still supplies seeds; preserve unknown populations. */
+/** Preserve unknown populations independently of current project identity. */
 export function reportedProjects(
   seeds: readonly ProjectSeed[],
 ): NativeProjectListResult {

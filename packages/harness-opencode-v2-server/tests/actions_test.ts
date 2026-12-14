@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
 import { assertEquals, assertObjectMatch, assertRejects } from "@std/assert";
 import type { SessionID } from "@otk/contract";
-import { type OperationContext, OperationFailure } from "@otk/protocol";
+import type { ActionOperation } from "../native-operation.ts";
 import { callAction, V2Client } from "../client.ts";
 import { V2Pending } from "../pending.ts";
 import { interrupt } from "../interrupt.ts";
@@ -130,7 +131,7 @@ function fixture() {
     progress() {},
     checkpoint: () => Promise.resolve(),
     key: { principal: "p", clientID: "c", key: "k" },
-  } as unknown as OperationContext;
+  } as unknown as ActionOperation;
   const client = new V2Client(
     { endpoint: { url: "http://localhost:4000" }, pid: 1, version: "2.2.6" },
     1000,

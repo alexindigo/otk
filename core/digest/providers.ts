@@ -2,6 +2,8 @@
 /** Application composition for native providers. Scheduler/bridge know no codec. */
 import {
   arrayReadCodec,
+  catalogFileCodec,
+  catalogModelCodec,
   type DigestPolicy,
   type DigestSink,
   historyAttachmentCodec,
@@ -29,11 +31,9 @@ import {
   opencodeV1ReadCodecs,
 } from "@otk/harness-opencode-v1";
 import {
-  catalogReadCodecs,
   indexBackground as v2BackgroundIndex,
   opencodeV2DigestMigrations,
   OpencodeV2DigestSink,
-  transcriptReadCodecs,
   type V2NativeConfig,
 } from "@otk/harness-opencode-v2-server";
 import { upgradeRead } from "../features/opencode-v2-upgrade.ts";
@@ -42,8 +42,16 @@ const v2Provider = "opencode-v2-server";
 
 /** Legacy transport; none of these codecs belong to the V2 native reader. */
 export const v2ReadCodecs: ProviderReadCodecs = {
-  ...transcriptReadCodecs,
-  ...catalogReadCodecs,
+  "catalog.project": arrayReadCodec(),
+  "catalog.repository": arrayReadCodec(),
+  "catalog.agents": arrayReadCodec(),
+  "catalog.commands": arrayReadCodec(),
+  "catalog.skills": arrayReadCodec(),
+  "catalog.models": catalogModelCodec,
+  "catalog.resources": arrayReadCodec(),
+  "catalog.resourceTemplates": arrayReadCodec(),
+  "catalog.config": arrayReadCodec(),
+  "catalog.files": catalogFileCodec,
   "history.list": arrayReadCodec(),
   "history.entries": arrayReadCodec(),
   "history.attachments": historyAttachmentCodec,

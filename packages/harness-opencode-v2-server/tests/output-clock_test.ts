@@ -3,7 +3,7 @@ import { testPublication } from "../../../tests/support/transcript-publication.t
 import { assert, assertEquals } from "@std/assert";
 import { cfg } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
-import { isAssistantTerminal } from "@otk/protocol";
+import { isAssistantTerminal } from "../native-message-state.ts";
 import type { NativeMessage } from "../messages.ts";
 import { factsFrom, scalarMessage } from "../transcript-reads.ts";
 import { hostedTranscript } from "./hosted-transcript-fixture.ts";

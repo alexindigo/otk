@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-} from "../../../tests/support/transcript-publication.ts";
-import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
+import { test } from "../../../tests/support/resources.ts";
+import { waitFor } from "../../../tests/support/wait-for.ts";
+import { hostedTranscript } from "./hosted-transcript-fixture.ts";
 import { assert, assertEquals } from "@std/assert";
-import type { MessagePolicy } from "@otk/protocol";
-import type { V2Client } from "../client.ts";
+import type { MessagePolicy } from "../native-policies.ts";
 import { sourceRef } from "../native-source.ts";
-import { V2Pending } from "../pending.ts";
-import { V2RequestRetention } from "../request-retention.ts";
+import type { V2Pending } from "../pending.ts";
 
 const policy: MessagePolicy = {
   bridgepages: 4,
@@ -26,31 +23,48 @@ const policy: MessagePolicy = {
 const sid = "opcv2-ses_fixture", location = { directory: "/repo" };
 
 for (const kind of ["question", "permission"] as const) {
-  Deno.test(`V2 ${kind} first observed in an inventory keeps its facts through settlement`, async () => {
-    const requests = new V2RequestRetention();
-    const transcript = legacyTranscriptFixture({
-      publication: testPublication(),
-      requests,
-      client: () => {
-        throw new Error("No native read expected");
+  test(`V2 ${kind} first observed in an inventory keeps its facts through settlement`, async () => {
+    const bodyReads: string[] = [];
+    let seedingSession = true;
+    const session = {
+      id: "ses_fixture",
+      projectID: "project",
+      location,
+      time: { created: 1, updated: 1 },
+    };
+    const {
+      host: { core, native: { transcript, pending }, capabilities },
+      frame,
+    } = await hostedTranscript(
+      function observeNativeRead(path) {
+        if (path === "/api/session") {
+          return Response.json({ data: [session], cursor: {} });
+        }
+        if (path === "/api/session/ses_fixture") {
+          return Response.json({ data: session });
+        }
+        if (seedingSession && path === "/api/session/ses_fixture/message") {
+          return Response.json({ data: [], cursor: {} });
+        }
+        if (path.startsWith("/api/session/ses_fixture/message")) {
+          bodyReads.push(path);
+        }
+        return undefined;
       },
+      {},
       policy,
-      content() {},
-      diagnostic() {},
-      invalidated() {},
-    });
-    // The pending owner reports every admission, as the adapter wires it.
-    const pending = new V2Pending(
-      () => ({}) as V2Client,
-      () => undefined,
-      () => {},
-      (sessionID, id, request) =>
-        void requests.observe({ id, sessionID, request }),
     );
+    const { requests } = transcript;
+    const source = capabilities.source!;
     const text = kind === "question"
       ? "Keep this question from the inventory"
       : "Keep this permission from the inventory";
     try {
+      const inventory = await core.listSessions({
+        directory: location.directory,
+      });
+      seedingSession = false;
+      assertEquals(inventory.items.map(({ id }) => id), [sid]);
       await transcript.event({
         type: "session.step.started",
         durable: { seq: 20, aggregateID: "ses_fixture" },
@@ -73,7 +87,7 @@ for (const kind of ["question", "permission"] as const) {
             }],
           }] as unknown as Parameters<V2Pending["replaceForms"]>[1],
         );
-        await transcript.event({
+        frame({
           type: "form.cancelled",
           created: 2,
           data: { sessionID: "ses_fixture", id: "frm_1" },
@@ -89,7 +103,7 @@ for (const kind of ["question", "permission"] as const) {
             message: text,
           }] as unknown as Parameters<V2Pending["replacePermissions"]>[1],
         );
-        await transcript.event({
+        frame({
           type: "permission.replied",
           created: 2,
           data: {
@@ -99,7 +113,12 @@ for (const kind of ["question", "permission"] as const) {
           },
         });
       }
-      const view = await transcript.source(
+      const requestID = kind === "question" ? "frm_1" : "per_1";
+      await waitFor(
+        () => requests.get(sid, requestID),
+        (row) => row?.outcome !== undefined,
+      );
+      const view = await source.getSource(
         sid,
         sourceRef({
           origin: "request",
@@ -109,7 +128,6 @@ for (const kind of ["question", "permission"] as const) {
         new AbortController().signal,
       );
       assert(view.preview.includes(text), view.preview);
-      const requestID = kind === "question" ? "frm_1" : "per_1";
       const settled = structuredClone(await requests.get(sid, requestID));
       assert(settled?.outcome);
       assertEquals(settled.position, { after: 20, rank: 1, basis: "stream" });
@@ -140,7 +158,7 @@ for (const kind of ["question", "permission"] as const) {
           positioned,
         );
         assertEquals(
-          await transcript.source(
+          await source.getSource(
             sid,
             sourceRef({
               origin: "request",
@@ -164,24 +182,19 @@ for (const kind of ["question", "permission"] as const) {
       );
       assert(after?.outcome);
       assert(!JSON.stringify(after.request).includes("late"));
+      assertEquals(bodyReads, []);
     } finally {
-      await transcript.stop();
+      await core.stop();
     }
   });
 
-  Deno.test(`V2 ${kind} native facts refresh before settlement and admit a distinct identity`, async () => {
-    const requests = new V2RequestRetention();
-    const transcript = legacyTranscriptFixture({
-      publication: testPublication(),
-      requests,
-      client: () => {
-        throw new Error("No native body read expected");
-      },
+  test(`V2 ${kind} native facts refresh before settlement and admit a distinct identity`, async () => {
+    const { host: { core, native: { transcript } } } = await hostedTranscript(
+      () => undefined,
+      {},
       policy,
-      content() {},
-      diagnostic() {},
-      invalidated() {},
-    });
+    );
+    const { requests } = transcript;
     try {
       const requestID = kind === "question" ? "frm_pending" : "per_pending";
       for (const revision of [1, 2]) {
@@ -204,7 +217,7 @@ for (const kind of ["question", "permission"] as const) {
       assertEquals((await requests.get(sid, request.id))?.request, request);
       assertEquals((await requests.get(sid, requestID))?.request?.revision, 2);
     } finally {
-      await transcript.stop();
+      await core.stop();
     }
   });
 }

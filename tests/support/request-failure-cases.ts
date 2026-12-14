@@ -10,6 +10,7 @@ import {
 /** Test cases accept ports: private plugin code is tested from its own package. */
 export function requestFailureCases(version: string, ports: {
   submit(fetcher: typeof fetch): Promise<unknown>;
+  operationFailure?: typeof OperationFailure;
   credentialFacts(raw: unknown): FailureFacts;
   facts(
     raw: unknown,
@@ -71,7 +72,7 @@ export function requestFailureCases(version: string, ports: {
           ports.submit(() =>
             Promise.resolve(Response.json(sample, { status: sample.status }))
           ),
-        OperationFailure,
+        ports.operationFailure ?? OperationFailure,
       );
       assertEquals(error.outcome, "rejected");
       assertEquals(error.facts?.status, sample.status);

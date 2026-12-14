@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DatabaseSync } from "node:sqlite";
-import type { DeliveryScan, DeliveryWitness } from "@otk/harness";
+import type { DeliveryScan } from "./delivery-index.ts";
 import { millis, record, text } from "./map.ts";
 import { opencodeV2SessionID as ids, optionalSessionID } from "./ids.ts";
 import { interpretTool, toolScalarSQL } from "./tool-interpretation.ts";
@@ -10,6 +10,12 @@ export interface Receipt {
   receipt: string;
   received: number;
   started?: number;
+}
+
+/** One exact native message, optionally restricted to its named tool call. */
+export interface DeliveryWitness {
+  id: string;
+  call?: string;
 }
 /** Only materialized parent results qualify. Enqueue/job state is not input. */
 export function deliveryReceipt(

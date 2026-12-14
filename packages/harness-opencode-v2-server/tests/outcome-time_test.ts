@@ -2,7 +2,10 @@
 import { assert, assertEquals } from "@std/assert";
 import { mapMessage } from "../map.ts";
 import { requestFailureRecord } from "../request-failure.ts";
-import { createTranscriptProjection, messagePresentation } from "@otk/client";
+import {
+  observedOutcomeTime,
+  replayTranscript,
+} from "../../../tests/support/transcript-observation.ts";
 
 const raw = {
   id: "failed-call",
@@ -24,7 +27,7 @@ Deno.test("failed calls keep their native outcome time without a streamed clock"
     at: 1500,
     source: "completed",
   });
-  assertEquals(messagePresentation(message).time?.outcome, message.outcomeTime);
+  assertEquals(observedOutcomeTime(message), message.outcomeTime);
 });
 Deno.test("aborted calls keep their native completion time", () => {
   const message = mapMessage(
@@ -52,7 +55,7 @@ Deno.test("settlement without native endpoint clocks stays explicitly unknown", 
     state: "unknown",
     reason: "No native completion, error or part timestamp was recorded.",
   });
-  assertEquals(messagePresentation(message).time?.outcome, message.outcomeTime);
+  assertEquals(observedOutcomeTime(message), message.outcomeTime);
 });
 Deno.test("failed-idle and interrupted-idle records carry the native event time", () => {
   for (const outcome of ["failed", "interrupted", "succeeded"] as const) {
@@ -75,7 +78,7 @@ Deno.test("failed-idle and interrupted-idle records carry the native event time"
   }
 });
 Deno.test("grouped failed run retains the last assistant's outcome independently of digest timing", () => {
-  const projection = createTranscriptProjection();
+  const projection = replayTranscript([]);
   const message = mapMessage(raw, "opcv2-s", { order: 2, replyTo: "prompt" });
   projection.reset([
     mapMessage(
@@ -86,12 +89,12 @@ Deno.test("grouped failed run retains the last assistant's outcome independently
     message,
   ]);
   const reply = projection.state.repliesByID["reply:prompt"].message;
-  assertEquals(messagePresentation(reply).time?.outcome, {
+  assertEquals(observedOutcomeTime(reply), {
     state: "known",
     at: 1500,
     source: "completed",
   });
-  assertEquals(messagePresentation(reply, undefined, "saved").time?.outcome, {
+  assertEquals(observedOutcomeTime(reply, "saved"), {
     state: "known",
     at: 1500,
     source: "completed",
@@ -120,6 +123,7 @@ Deno.test("an interrupted call without completed uses its last native part clock
     source: "part",
   });
 });
+
 Deno.test("retained failures use their native error clock, not HTTP observation time", () => {
   const failure = {
     code: "native.execution",

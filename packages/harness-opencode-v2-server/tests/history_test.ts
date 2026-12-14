@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { HistoryReader, localHistory } from "../history.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";
-import { OperationFailure } from "@otk/protocol";
 
 function fixture(file = ":memory:") {
   const db = new DatabaseSync(file);

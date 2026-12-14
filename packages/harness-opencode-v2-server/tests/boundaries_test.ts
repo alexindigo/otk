@@ -1,19 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { hostedTranscript } from "./hosted-transcript-fixture.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { deriveInboxMessage, mapMessage } from "../classify.ts";
 import type { NativeMessage } from "../messages.ts";
-import { type ExternalPart, OperationFailure } from "@otk/protocol";
-import { createTranscriptProjection } from "@otk/client";
+import { observeTranscript } from "../../../tests/support/transcript-observation.ts";
 import { eventMessage } from "../messages.ts";
 import { mapMessage as projectNative } from "../map.ts";
 import { referenced } from "../native-source.ts";
 
+type ExternalPart = Extract<
+  ReturnType<typeof mapMessage>["parts"][number],
+  { kind: "external" }
+>;
 const sid = "opcv2-ses_fixture";
 /** Only the named durable records can be read; any other read is a defect. */
 async function liveFixture(records: Record<string, NativeMessage> = {}) {
-  const projection = createTranscriptProjection();
+  const { projection, content } = observeTranscript();
   const { host: { core, native } } = await hostedTranscript(
     function readRecord(path) {
       const match = /^\/api\/session\/ses_fixture\/message\/([^/]+)$/.exec(
@@ -26,7 +30,7 @@ async function liveFixture(records: Record<string, NativeMessage> = {}) {
         message: "No native body read permitted",
       }, { status: 400 });
     },
-    { content: (_id, op) => projection.apply(op) },
+    { content },
   );
   const { transcript } = native;
   transcript.options.sequence = () => Promise.resolve(8);

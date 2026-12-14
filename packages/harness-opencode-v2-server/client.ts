@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { OpenCode, type OpenCodeClient } from "@opencode/client";
 import type { Call, ContractFailure } from "@otk/contract";
-import { HarnessError, markSessionNotFound } from "@otk/harness";
+import type { ApprovalOptionFact } from "@otk/contract";
 import {
-  FailureCause,
   type FailureFacts,
-  type OperationContext,
-  OperationFailure,
-  type PermissionOption,
-} from "@otk/protocol";
+  V2FailureCause as FailureCause,
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
+import { type ActionOperation, awaitOperation } from "./native-operation.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { DiscoveredService } from "./discovery.ts";
 import { serviceHeaders } from "./discovery.ts";
@@ -31,26 +31,17 @@ export function nativeEffect(call: Call): NativeEffect {
   return {
     signal,
     beforeEffect: function beforeEffect() {
-      return operation?.beforeEffect() ?? Promise.resolve();
+      return operation
+        ? awaitOperation(operation.beforeEffect())
+        : Promise.resolve();
     },
     wait: function wait<T>(until: Promise<T>) {
-      return operation?.wait({ until }) ?? until;
+      return operation ? awaitOperation(operation.wait({ until })) : until;
     },
   };
 }
 
-/** The shared action owner does not need a wire request identity. */
-export type ActionOperation = Omit<OperationContext, "key"> & {
-  key?: Pick<OperationContext["key"], "key" | "origin">;
-};
-
-type ActionArgument<T> = T extends OperationContext ? ActionOperation : T;
-/** Transitional projection of an old port onto the native action lifetime. */
-export type NativeActions<T> = {
-  [K in keyof T]: NonNullable<T[K]> extends (...args: infer A) => infer R
-    ? (...args: { [I in keyof A]: ActionArgument<A[I]> }) => R
-    : T[K];
-};
+export type { ActionOperation } from "./native-operation.ts";
 
 export function refuse(code: string, text: string): never {
   throw new OperationFailure("rejected", code, undefined, { reason: text });
@@ -103,7 +94,11 @@ export async function callAction<T>(
         dispatched = true;
       },
       async checkpoint(kind, receipt) {
-        await operation?.checkpoint({ kind, data: receipt.value });
+        if (operation) {
+          await awaitOperation(
+            operation.checkpoint({ kind, data: receipt.value }),
+          );
+        }
       },
       progress(value) {
         operation?.progress({ text: value.code });
@@ -144,7 +139,7 @@ export const permissionOptions = Object.freeze(
       kind: "allow_always",
     }),
     Object.freeze({ id: "reject", label: "Reject", kind: "reject_once" }),
-  ] as const satisfies readonly PermissionOption[],
+  ] as const satisfies readonly ApprovalOptionFact[],
 );
 
 export function permissionDecision(optionId: string) {
@@ -158,10 +153,13 @@ export class V2MissingSession extends HarnessError {
     super(
       "session",
       "That session is no longer available.",
-      facts ?? { reason: "That session is no longer available.", status: 404 },
+      {
+        ...(facts ??
+          { reason: "That session is no longer available.", status: 404 }),
+        sessionAbsent: true,
+      },
+      "rejected",
     );
-    // Built only from native's SessionNotFoundError.
-    markSessionNotFound(this);
   }
 }
 export class V2HttpFailure extends FailureCause {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type Block, toolImagePartID, type ToolResult } from "@otk/protocol";
-import { markdown } from "@otk/content";
-import { fileLanguage } from "@otk/content";
+import { toolImagePartID } from "./image-reads.ts";
+import type { ToolResultFact, ToolResultItemFact } from "@otk/contract";
+import { resultFileLanguage } from "./result-file-language.ts";
 import { join } from "@std/path";
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value)
@@ -25,6 +25,21 @@ export function subagentBody(
     ? output.slice(prefix.length, -suffix.length)
     : undefined;
 }
+type Result<
+  K extends ToolResultFact["kind"],
+  Fields extends keyof ToolResultFact,
+> =
+  & ToolResultFact
+  & { kind: K }
+  & Required<Pick<ToolResultFact, Fields>>;
+type StructuredResult =
+  | Result<"file", "text" | "startLine" | "endLine" | "truncated">
+  | Result<"paths", "paths" | "truncated">
+  | Result<"matches", "matches" | "truncated">
+  | Result<"skill", "text" | "directory" | "paths">
+  | Result<"text", "text">;
+type BlockResult = { kind: "blocks"; items: ToolResultItemFact[] };
+type ParsedToolResult = StructuredResult | BlockResult;
 /** Preserve native item order and media beside text. Literal outputs remain
  * literal; only delegation prose is Markdown. The full native call is in source. */
 export function toolContent(
@@ -33,7 +48,7 @@ export function toolContent(
   input: Record<string, unknown>,
   metadata: Record<string, unknown>,
   owner?: { messageID: string; toolID: string },
-): ToolResult | undefined {
+): ParsedToolResult | undefined {
   if (!content?.length) return;
   if (content.length === 1 && record(content[0]).type === "text") {
     return toolResult(
@@ -44,60 +59,49 @@ export function toolContent(
       metadata,
     );
   }
-  const blocks = content.flatMap((item, ordinal): Block[] => {
-    const value = record(item);
-    if (value.type === "text" && typeof value.text === "string") {
-      const result = toolResult(
-        name,
-        value.text,
-        metadata.truncated === true,
-        input,
-        metadata,
-      );
-      return result?.kind === "blocks"
-        ? result.blocks
-        : [{ b: "code", text: value.text }];
-    }
-    if (value.type === "file" && typeof value.uri === "string") {
-      const name = typeof value.name === "string" ? value.name : "File",
-        mime = typeof value.mime === "string" ? value.mime : "unknown";
-      return [
-        {
-          b: "paragraph",
-          inline: [{ i: "text", text: `${name} (${mime}) ` }, {
-            i: "code",
-            text: value.uri,
-          }],
-        },
-        ...(mime.startsWith("image/")
-          ? [{
-            b: "paragraph" as const,
-            inline: [{
-              i: "image" as const,
-              src: value.uri,
-              alt: name,
-              ...(owner &&
-                /^(?:data:image\/|media:[a-f0-9]{64}$)/i.test(value.uri) && {
-                picture: {
-                  messageID: owner.messageID,
-                  partID: toolImagePartID(owner.toolID, ordinal),
-                },
-              }),
-            }],
-          }]
-          : []),
-      ];
-    }
-    return [{ b: "code", text: JSON.stringify(item) }];
-  });
-  return { kind: "blocks", blocks };
+  return {
+    kind: "blocks",
+    items: content.flatMap(function item(raw, ordinal): ToolResultItemFact[] {
+      const value = record(raw);
+      if (value.type === "text" && typeof value.text === "string") {
+        const result = toolResult(
+          name,
+          value.text,
+          metadata.truncated === true,
+          input,
+          metadata,
+        );
+        return result?.kind === "blocks"
+          ? result.items
+          : [{ kind: "text", text: value.text }];
+      }
+      if (value.type === "file" && typeof value.uri === "string") {
+        const mime = typeof value.mime === "string" ? value.mime : "unknown";
+        return [{
+          kind: "file",
+          uri: value.uri,
+          name: typeof value.name === "string" ? value.name : "File",
+          mime,
+          ...(owner && mime.startsWith("image/") &&
+            /^(?:data:image\/|media:[a-f0-9]{64}$)/i.test(value.uri) && {
+            picture: {
+              messageID: owner.messageID,
+              partID: toolImagePartID(owner.toolID, ordinal),
+            },
+          }),
+        }];
+      }
+      return [{ kind: "text", text: JSON.stringify(raw) }];
+    }),
+  };
 }
+
 /** Historical model envelopes retained verbatim by stock V1 -> V2 migration. */
 function legacyRead(
   output: string,
   display: Record<string, unknown>,
   truncated: boolean,
-): ToolResult | undefined {
+): StructuredResult | undefined {
   if (display.type === "directory") {
     const match =
       /^<path>([^\n]+)<\/path>\n<type>directory<\/type>\n<entries>\n([\s\S]*)\n\n\((?:\d+ entries|Showing \d+ of \d+ entries\.[^\n]*)\)\n<\/entries>$/
@@ -156,7 +160,7 @@ function legacyRead(
   return {
     kind: "file",
     text,
-    lang: fileLanguage(match[1]),
+    lang: resultFileLanguage(match[1]),
     startLine,
     endLine,
     totalLines,
@@ -170,7 +174,7 @@ export function toolResult(
   truncated: boolean,
   input: Record<string, unknown> = {},
   metadata: Record<string, unknown> = {},
-): ToolResult | undefined {
+): ParsedToolResult | undefined {
   if (output === undefined) return;
   const lines = output.split("\n");
   if (name === "read") {
@@ -206,7 +210,7 @@ export function toolResult(
         kind: "file",
         text: body.join("\n"),
         lang: typeof input.path === "string"
-          ? fileLanguage(input.path)
+          ? resultFileLanguage(input.path)
           : undefined,
         startLine: start,
         endLine: end,
@@ -303,12 +307,19 @@ export function toolResult(
       typeof metadata.sessionID === "string" ? metadata.sessionID : undefined,
       typeof metadata.status === "string" ? metadata.status : undefined,
     );
-    if (body !== undefined) return { kind: "blocks", blocks: markdown(body) };
+    if (body !== undefined) {
+      return {
+        kind: "blocks",
+        items: [{ kind: "text", format: "markdown", text: body }],
+      };
+    }
     const match =
       /^<task id="[^"\n]+" state="(?:running|completed|error)">\n(?:<summary>[^\n]*<\/summary>\n)?<(task_result|task_error)>\n([\s\S]*)\n<\/\1>\n<\/task>$/
         .exec(output);
-    if (match) return { kind: "blocks", blocks: markdown(match[2]) };
-    return { kind: "blocks", blocks: markdown(output) };
+    return {
+      kind: "blocks",
+      items: [{ kind: "text", format: "markdown", text: match?.[2] ?? output }],
+    };
   }
   if (name === "skill") {
     const match =

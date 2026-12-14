@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import { derivedValue, type DigestDelta } from "@otk/protocol";
+import { derivedValue } from "../native-derived.ts";
 import {
   OpencodeV2TranscriptDigestSink,
   type V2DigestStorage,
@@ -10,7 +10,9 @@ import { opencodeV2DigestMigrations } from "../digest-migrations.ts";
 import { V2NativeDb } from "../native-db.ts";
 import type { V2Client } from "../client.ts";
 import { cfg } from "../../../tests/support/config.ts";
-import { DigestScheduler } from "@otk/harness";
+import { fixtureDigestScheduler } from "../../../tests/support/v2-terminal-reader.ts";
+
+type DigestDelta = Parameters<V2DigestStorage["write"]>[1];
 
 const id = "opcv2-ses_one";
 const zero = {
@@ -446,17 +448,7 @@ Deno.test("V2 fully indexed idle population schedules no digest work or SQLite w
   const f = await fixture(true), keys: string[] = [];
   const policy = { ...cfg().digest, cpu: 1, background: true, idlems: 1 };
   let steps = 0, helperSteps = 0;
-  const scheduler = new DigestScheduler(policy, {
-    freeMemory: () => Number.MAX_SAFE_INTEGER,
-    sleep: (ms, signal) =>
-      new Promise<void>((resolve, reject) => {
-        const t = setTimeout(resolve, ms);
-        signal.addEventListener("abort", () => {
-          clearTimeout(t);
-          reject(signal.reason);
-        }, { once: true });
-      }),
-  });
+  const scheduler = fixtureDigestScheduler(policy);
   scheduler.register({
     identity: f.sink.identity,
     catalog: f.sink.catalog.bind(f.sink),

@@ -1,28 +1,30 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
-import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
-import { HarnessError } from "@otk/harness";
+import type { RequestOrigin } from "./native-operation.ts";
+import type { PromptDeliveryFact } from "@otk/contract";
+import { promptPost } from "./native-operation.ts";
+import { MAX_UPLOAD_BYTES, uploadSize } from "./native-upload.ts";
 import {
   type AheadKind,
-  type AttachmentPolicy,
-  MAX_UPLOAD_BYTES,
   nativeAhead,
-  OperationFailure,
   type PromptBlocked,
-  type PromptDeliveryCapability,
   type PromptEvidence,
   type PromptInput,
   type PromptPart,
   type PromptReceipt,
-  uploadSize,
   type WithdrawReceipt,
-} from "@otk/protocol";
+} from "./submission-facts.ts";
+import {
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
+import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
+import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
+import type { AttachmentPolicy } from "./native-policies.ts";
 import type { ActionOperation, OpenCodeClient, V2Client } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { interrupt } from "./interrupt.ts";
 import { Messages } from "./messages.ts";
 import { applySelection } from "./selection.ts";
-import { promptPost } from "@otk/protocol";
 type NativeInput = Parameters<OpenCodeClient["session"]["prompt"]>[0];
 type Prepared = Pick<NativeInput, "text" | "files" | "agents">;
 
@@ -247,7 +249,7 @@ export async function preparePrompt(
 /** Native 2.x: a durable inbox admits Queue and Steer at any time, and an
  * exact pending item can be cancelled until it is promoted. It reserves no
  * turn: native promotes steers, including notifications, before Queue. */
-export const v2PromptDelivery: PromptDeliveryCapability = {
+export const v2PromptDelivery: PromptDeliveryFact = {
   queue: "native",
   steer: true,
   recall: "native-pending",
@@ -357,7 +359,7 @@ export class V2Prompt {
     readonly submitted?: (
       sessionID: string,
       messageID: string,
-      origin: import("@otk/protocol").RequestOrigin,
+      origin: RequestOrigin,
     ) => Promise<void>,
     readonly reader: Messages = new Messages(client),
   ) {}

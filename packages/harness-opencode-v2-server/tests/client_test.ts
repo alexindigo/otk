@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
+import { promptPost } from "../native-operation.ts";
 import {
-  type OperationContext,
-  OperationFailure,
-  promptPost,
-} from "@otk/protocol";
-import { HarnessError, isSessionNotFound } from "@otk/harness";
+  isSessionNotFound,
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "../native-failures.ts";
+import { assertEquals, assertRejects } from "@std/assert";
+import type { ActionOperation } from "../native-operation.ts";
 import { V2Client, V2HttpFailure, V2MissingSession } from "../client.ts";
 const service = {
   endpoint: { url: "http://127.0.0.1:42" },
@@ -146,9 +147,9 @@ Deno.test("V2 effect HTTP provenance tolerates non-record error bodies", async (
 
 Deno.test("V2 effects fence every exchange, do not expire at finite-read deadlines, and classify lost outcomes without replay", async () => {
   let fences = 0, calls = 0;
-  const operation: OperationContext = {
+  const operation: ActionOperation = {
     signal: new AbortController().signal,
-    key: { key: "key", clientID: "client", window: "window" },
+    key: { key: "key" },
     progress() {},
     beforeEffect: () => {
       fences++;
@@ -495,9 +496,9 @@ Deno.test("V2 generation loss during the effect fence is unavailable and never d
     undefined,
     lifetime.signal,
   );
-  const operation: OperationContext = {
+  const operation: ActionOperation = {
     signal: new AbortController().signal,
-    key: { key: "key", clientID: "client", window: "window" },
+    key: { key: "key" },
     progress() {},
     beforeEffect: () => {
       entered.resolve();
@@ -530,7 +531,7 @@ Deno.test("V2 last prompt check can read native state without dispatching the pr
   });
   const operation = {
     signal,
-    key: { key: "key", clientID: "client", window: "window" },
+    key: { key: "key" },
     progress() {
       attempts++;
     },

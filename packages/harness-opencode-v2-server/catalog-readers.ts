@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { basename, isAbsolute, relative, resolve } from "@std/path";
-import {
-  arrayReadCodec,
-  catalogFileCodec,
-  catalogModelCodec,
-  ignoredFiles,
-  type ProviderReadCodecs,
-  type ProviderReaders,
-} from "@otk/harness";
+import { ignoredFiles } from "@otk/harness";
+import type { NativeCatalogReaders } from "./catalog-facts.ts";
 import type {
   AgentColor,
   CatalogAgent,
@@ -18,7 +12,7 @@ import type {
   ModelCostTier,
   ModelRef,
   SkillOption,
-} from "@otk/protocol";
+} from "./catalog-facts.ts";
 import type { OpenCodeClient, V2Client } from "./client.ts";
 import { nativeCommands } from "./command-vocabulary.ts";
 import { readProject, readRepository } from "./project-presentation.ts";
@@ -306,7 +300,7 @@ export function mapModels(
 export function catalogReaders(
   client: () => V2Client,
   wait: <T>(value: Promise<T>) => Promise<T> = (value) => value,
-): ProviderReaders {
+): NativeCatalogReaders {
   return {
     "catalog.project": ({ directory }, signal) =>
       readProject(client(), directory, signal),
@@ -431,15 +425,3 @@ export function catalogReaders(
     },
   };
 }
-export const catalogReadCodecs: ProviderReadCodecs = {
-  "catalog.project": arrayReadCodec(),
-  "catalog.repository": arrayReadCodec(),
-  "catalog.agents": arrayReadCodec(),
-  "catalog.commands": arrayReadCodec(),
-  "catalog.skills": arrayReadCodec(),
-  "catalog.models": catalogModelCodec,
-  "catalog.resources": arrayReadCodec(),
-  "catalog.resourceTemplates": arrayReadCodec(),
-  "catalog.config": arrayReadCodec(),
-  "catalog.files": catalogFileCodec,
-};

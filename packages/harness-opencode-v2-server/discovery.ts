@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { V2NativeError as HarnessError } from "./native-failures.ts";
 import { type Endpoint, Service } from "@opencode/client/service";
-import { HarnessError } from "@otk/harness";
 
 export type VersionProbe =
   | { kind: "opencode-v2-server"; version: string; pid: number }

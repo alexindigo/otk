@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { assertHostedReadRejects } from "../../../tests/support/hosted-failures.ts";
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { hostedFixture } from "../../../tests/support/hosted-registration.ts";
 import { cfg } from "../../../tests/support/config.ts";
-import { assertEquals, assertRejects } from "@std/assert";
-import { HarnessError } from "@otk/harness";
+import { assertEquals } from "@std/assert";
 import { factsFrom, scalarMessage } from "../transcript-reads.ts";
 import type { V2Client } from "../client.ts";
-import type {
-  Message,
-  MessagePolicy,
-  MessageSnapshotScope,
-} from "@otk/protocol";
+import type { MessagePolicy } from "../native-policies.ts";
 import type { NativeMessage, NativeSession } from "../messages.ts";
 import { registration } from "../registration.ts";
 
@@ -84,7 +80,13 @@ function fixture(revert?: NativeSession["revert"]) {
       source: "sql",
     });
   };
-  function snapshot(scope: MessageSnapshotScope, signal?: AbortSignal) {
+  type HostSnapshotInput = Parameters<
+    NonNullable<typeof core.snapshotMessages>
+  >[1];
+  function snapshot(
+    scope: NonNullable<HostSnapshotInput["scope"]>,
+    signal?: AbortSignal,
+  ) {
     return core.snapshotMessages!(id, { scope }, signal);
   }
   return { transcript, publication, snapshot, id, reads, scans: () => scans };
@@ -122,7 +124,9 @@ Deno.test("V2 scoped archive reads only requested bodies and validates without b
 
 Deno.test("V2 scoped archive resolves retained display IDs without a native body read", async () => {
   const { transcript, snapshot, id, reads } = fixture();
-  const retained: Message = {
+  const retained: NonNullable<
+    Parameters<typeof transcript.requests.put>[0]["outcome"]
+  > = {
     id: "request:failure:fixture",
     sessionID: id,
     role: "context",
@@ -167,13 +171,12 @@ Deno.test("a cold V2 witness-only snapshot reads the staged boundary without acq
 Deno.test("V2 single-body history does not fall back to reconstructing missing context", async () => {
   const { transcript, snapshot, reads, scans } = fixture({ messageID: "p" });
   try {
-    const error = await assertRejects(
+    const error = await assertHostedReadRejects(
       () =>
         snapshot({
           messageIDs: ["p"],
           bodyOnly: true,
         }),
-      HarnessError,
     );
     assertEquals(error.code, "unsupported");
     assertEquals(reads, []);

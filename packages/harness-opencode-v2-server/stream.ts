@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
 import type { DiscoveredService } from "./discovery.ts";
 import { serviceHeaders } from "./discovery.ts";
 import { V2Client } from "./client.ts";
-import { OperationFailure } from "@otk/protocol";
-import type { EventDispatchPressure } from "@otk/harness";
+import type { EventDispatchPressure } from "./native-policies.ts";
 import type { NativeReadAdmission } from "./native-readiness.ts";
 
 export const V2_SILENCE_MS = 45_000;

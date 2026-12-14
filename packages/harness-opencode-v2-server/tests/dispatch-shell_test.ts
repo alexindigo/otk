@@ -3,8 +3,13 @@ import {
   testPublication,
 } from "../../../tests/support/transcript-publication.ts";
 import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
+
+type ContentOp = Parameters<
+  Parameters<typeof legacyTranscriptFixture>[0]["content"]
+>[1];
+type Message = Extract<ContentOp, { op: "message.upsert" }>["message"];
+
 import { assert, assertEquals } from "@std/assert";
-import type { ContentOp, Message } from "@otk/protocol";
 import { V2Client } from "../client.ts";
 import type { NativeMessage } from "../messages.ts";
 import { factsFrom, scalarMessage } from "../transcript-reads.ts";

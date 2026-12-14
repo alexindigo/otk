@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
 import { assertEquals, assertRejects } from "@std/assert";
-import { type OperationContext, OperationFailure } from "@otk/protocol";
+import type { ActionOperation } from "../native-operation.ts";
 import { V2Client } from "../client.ts";
 import { parkedShellResult, V2Shells } from "../shells.ts";
 
@@ -123,7 +124,7 @@ Deno.test("V2 shell interruption discovers current and original locations, exclu
       fences++;
       return Promise.resolve();
     },
-  } as unknown as OperationContext);
+  } as unknown as ActionOperation);
   assertEquals(removed, ["sh_current", "sh_original"]);
   assertEquals(fences, 3);
   assertEquals(owner.busy("ses_other"), false);
