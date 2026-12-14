@@ -47,7 +47,12 @@ import {
 import { questionStep } from "./turn-timing.ts";
 import { partClocks, timingEvidence } from "./turn-timing.ts";
 import type { OpencodeV1Config } from "./config.ts";
-import type { BackgroundIndexCapability } from "@otk/contract";
+import type {
+  BackgroundIndexCapability,
+  ReaderReadInput,
+  SessionsListInput,
+} from "@otk/contract";
+import { readSessionListFacts } from "./sessions.ts";
 import { harnessDb } from "./config.ts";
 import { Client, HttpFailure, NativeRequestFailure } from "./client.ts";
 import { Messages } from "./messages.ts";
@@ -86,6 +91,7 @@ export function indexBackground(
     },
     reads: [
       "sessions.identities",
+      "sessions.list",
       "history.list",
       "history.entry",
       "history.attachment",
@@ -585,6 +591,18 @@ export class OpencodeV1DigestSink implements DigestSink {
     this.#connected = true;
     this.#connection = value;
   }
+  readContract(
+    { member, input }: ReaderReadInput,
+    signal: AbortSignal,
+  ): Promise<unknown> | undefined {
+    if (member !== "sessions.list") return;
+    return readSessionListFacts(
+      input as SessionsListInput,
+      signal,
+      this.readers["sessions.list"]!,
+    );
+  }
+
   async transcriptMetadata(
     sessionID: string,
     turns: readonly string[],

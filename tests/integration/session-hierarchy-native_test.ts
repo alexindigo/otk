@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
+import type { SessionID, SessionsListResult } from "@otk/contract";
 import { assertIdentityFields } from "../support/identity-assertions.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { test } from "../support/resources.ts";
@@ -45,9 +46,10 @@ test(`native ${nativeVersion}: moved children retain their family and local anch
     childID = child.id;
   }
   // Exercise the public worker read port, not a package-private SQL reader.
+  const nativeReader = nativeDigest(oc, true);
   const bridge = new DigestBridge({
     statePath: oc.root + "/hierarchy",
-    ...nativeDigest(oc),
+    ...nativeReader,
     policy: cfg().digest,
     publish() {},
   });
@@ -82,6 +84,34 @@ test(`native ${nativeVersion}: moved children retain their family and local anch
       limit: 20,
     }, options);
     assertEquals(children.items.map((row) => row.id), [childID]);
+    if (nativeReader.background) {
+      const { signal } = new AbortController();
+      const result = await bridge.readMember({
+        member: "sessions.list",
+        input: {
+          workspace: { kind: "directory", path: oc.directory },
+          parentID: parent.id as SessionID,
+          limit: 20,
+        },
+      }, signal);
+      assert(result.served);
+      const { items, sourceGeneration } = result.value as SessionsListResult;
+      assertEquals(
+        items.map(function child(row) {
+          return {
+            id: row.id,
+            workspace: row.workspace,
+            parentID: row.parentID,
+          };
+        }),
+        [{
+          id: childID as SessionID,
+          workspace: { kind: "directory", path: directory },
+          parentID: parent.id as SessionID,
+        }],
+      );
+      assertEquals(sourceGeneration, children.generation);
+    }
     const hierarchy = new SessionHierarchy();
     await hierarchy.prepare(
       local.items,

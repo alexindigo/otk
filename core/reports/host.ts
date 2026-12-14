@@ -18,6 +18,7 @@ import type {
   SessionIdentitiesInput,
   SessionIdentitiesResult,
   SessionModelsResult,
+  SessionsListInput,
   Settings,
   Storage,
   UsageReadInput,
@@ -1053,17 +1054,20 @@ export function hostContractAdapter(
     },
     async listSessions({ directory, parentID, query, before, limit }, signal) {
       const admitted = generation;
-      const result = await contractResult(adapter.sessions.list(
-        omitUndefined({
-          workspace: { kind: "directory", path: directory },
-          parentID: parentID == null ? undefined : parentID as SessionID,
-          rootsOnly: parentID === null ? true : undefined,
-          query,
-          cursor: before,
-          limit,
+      const context = call(signal);
+      const input: SessionsListInput = omitUndefined({
+        workspace: { kind: "directory", path: directory },
+        parentID: parentID == null ? undefined : parentID as SessionID,
+        rootsOnly: parentID === null ? true : undefined,
+        query,
+        cursor: before,
+        limit,
+      });
+      const result = await contractResult(
+        read("sessions.list", input, context, function listInAdapter() {
+          return adapter.sessions.list(input, context);
         }),
-        call(signal),
-      ));
+      );
       if (admitted !== generation) {
         throw new HarnessError("unavailable", "Session list authority changed");
       }

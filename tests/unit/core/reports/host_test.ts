@@ -2124,6 +2124,69 @@ Deno.test("host starts and replaces the reader, falls back on its missing reads 
   ]);
 });
 
+Deno.test("hosted session lists preserve their native cursor and fall back only on unsupported worker reads", async function testHostedListReader() {
+  const requests: unknown[] = [];
+  let answer: "served" | "unsupported" | "failed" = "served";
+  const { harness, sink, calls } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      scope() {},
+      release() {},
+      readMember(input) {
+        requests.push(input);
+        if (answer === "failed") {
+          return Promise.reject(new Error("Worker stopped"));
+        }
+        if (answer === "unsupported") return Promise.resolve({ served: false });
+        return Promise.resolve({
+          served: true,
+          value: {
+            items: [{ ...session, title: "Worker title" }],
+            cursor: "native-older",
+            sourceGeneration: "native-cut",
+          },
+        });
+      },
+    },
+  );
+  const { core } = harness;
+  const input = { directory: workspace.path, parentID: null, limit: 8 };
+  try {
+    await core.start(sink);
+    const page = await core.listSessions(input);
+    assertEquals(page.items.map((row) => row.title), ["Worker title"]);
+    assertEquals(page.older, "native-older");
+    assertEquals(JSON.parse(String(page.generation))[1], "native-cut");
+    assertEquals(requests, [{
+      member: "sessions.list",
+      input: { workspace, rootsOnly: true, limit: 8 },
+    }]);
+    assertEquals(calls.filter(([kind]) => kind === "list"), []);
+
+    answer = "failed";
+    await assertRejects(
+      () => core.listSessions(input),
+      Error,
+      "Worker stopped",
+    );
+    assertEquals(calls.filter(([kind]) => kind === "list"), []);
+
+    answer = "unsupported";
+    const fallback = await core.listSessions(input);
+    assertEquals(fallback.items.map((row) => row.id), [id]);
+    assertEquals(calls.filter(([kind]) => kind === "list").length, 1);
+  } finally {
+    await core.stop();
+  }
+});
+
 Deno.test("host advertises complete declared groups and retains their identity", async function testGroupDeclarations() {
   const { harness, sink, declare } = fixture(undefined, true, environment, {
     commands: {

@@ -54,6 +54,10 @@ import {
 import type { ReaderReadResult } from "./reader-generations.ts";
 
 export interface NativeReader extends Pick<DigestSink, "detail"> {
+  readContract?(
+    input: ReaderReadInput,
+    signal: AbortSignal,
+  ): Promise<unknown> | undefined;
   readerInventory?(
     cursor: string | undefined,
     limit: number,
@@ -356,7 +360,10 @@ export function createProviderReader(
         });
         return { cursor: next, done: result.complete };
       },
-      async read({ member, input }, { signal }) {
+      async read(request, { signal }) {
+        const ownRead = native.readContract?.(request, signal);
+        if (ownRead) return await ownRead;
+        const { member, input } = request;
         switch (member) {
           case "sessions.identities": {
             const { ids } = input as SessionIdentitiesInput;

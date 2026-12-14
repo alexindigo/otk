@@ -15,7 +15,12 @@ import {
 } from "@otk/store";
 import { selectDigestProvider, type WorkerDigestSink } from "./providers.ts";
 import { reconcileProjectEvidence } from "@otk/harness";
-import type { NativeReadLane, ProviderReadCodecs } from "@otk/harness";
+import type {
+  NativeReadLane,
+  ProviderReadCodec,
+  ProviderReadCodecs,
+} from "@otk/harness";
+import type { ReaderReadInput } from "@otk/contract";
 import {
   type DigestDelta,
   errorMessage,
@@ -44,6 +49,7 @@ import { diagnosticsLog } from "../diagnostics-log.ts";
 import { openProviderArea, providerAreaPath } from "./provider-area.ts";
 import { ReaderExecution, resolveReader } from "./reader-execution.ts";
 import { openInstanceStorage } from "./reader-storage.ts";
+import { readerReadCodec } from "./reader-read-codec.ts";
 import { sessionFactToMetadata } from "../reports/bridge.ts";
 import {
   providerReaderMembers,
@@ -233,23 +239,38 @@ async function publishRead<K extends keyof ProviderReadKinds>(
   message: { kind: K; input: ProviderReadKinds[K]["input"]; id: number },
   signal: AbortSignal,
 ): Promise<void> {
-  const reader = sink!.readers[message.kind], codec = readCodecs[message.kind];
-  if (!reader || !codec) throw new Error("Provider read not selected");
+  const reader = sink!.readers[message.kind];
+  const codec =
+    (message.kind === "reader.foreground"
+      ? readerReadCodec
+      : readCodecs[message.kind]) as ProviderReadCodec<K> | undefined;
+  if (!codec || (message.kind !== "reader.foreground" && !reader)) {
+    throw new Error("Provider read not selected");
+  }
   const turn = execution.getStore()!.turn;
-  const value = await readProviderMember(
-    message.kind,
-    message.input,
-    readerMembers,
-    function read(input) {
-      return contractReader!.read(input, signal, turn);
-    },
-    function legacy() {
-      return reader(message.input, signal);
-    },
-  );
+  async function readMember(input: ReaderReadInput) {
+    if (!contractReader || !readerMembers.has(input.member)) {
+      return { served: false as const };
+    }
+    return await contractReader.read(input, signal, turn);
+  }
+  const value = message.kind === "reader.foreground"
+    ? await readMember(message.input as ReaderReadInput)
+    : await readProviderMember(
+      message.kind,
+      message.input,
+      readerMembers,
+      readMember,
+      function legacy() {
+        return reader!(message.input, signal);
+      },
+    );
   signal.throwIfAborted();
   execution.getStore()?.publishing?.();
-  const chunks = codec.chunks(value, policy.publishrows)[Symbol.iterator]();
+  const chunks = codec.chunks(
+    value as ProviderReadKinds[K]["result"],
+    policy.publishrows,
+  )[Symbol.iterator]();
   let current = chunks.next(), part = 0;
   while (!current.done) {
     const next = chunks.next();
