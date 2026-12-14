@@ -132,6 +132,84 @@ Deno.test("V2 reports native starts, append offsets and canonical ends through t
     await transcript.stop();
   }
 });
+Deno.test("V2 report text survives a transport disconnect only for a viewed session", async function () {
+  const reports: TranscriptReport[] = [];
+  const stream = "v2-native";
+  const transcript = new Transcript({
+    publication: testPublication(),
+    client() {
+      throw new Error("Native read not expected");
+    },
+    policy,
+    reports: {
+      stream: () => stream,
+      port: {
+        open: () => ({ stream }),
+        close() {},
+        status() {},
+        sessions() {},
+        transcript: (value) => reports.push(value),
+        projects() {},
+        requests() {},
+      },
+    },
+    content(_session, op) {
+      throw new Error(`Unexpected legacy content ${op.op}`);
+    },
+    diagnostic(error) {
+      throw error;
+    },
+    invalidated() {},
+  });
+  const unviewed = ids.encode("ses_unviewed");
+  transcript.subscriptions(id, 1);
+  try {
+    const sessions = [[id, "ses_fixture"], [unviewed, "ses_unviewed"]];
+    for (const [session, native] of sessions) {
+      const msg = `msg_${native}`;
+      const data = { sessionID: native, assistantMessageID: msg };
+      await transcript.event({
+        type: "session.step.started",
+        created: 1,
+        data: {
+          ...data,
+          agent: "build",
+          model: { id: "fake", providerID: "test" },
+        },
+      });
+      await transcript.event({
+        type: "session.text.started",
+        data: { ...data, ordinal: 0 },
+      });
+      await transcript.event({
+        type: "session.text.delta",
+        data: { ...data, ordinal: 0, delta: "one\n" },
+      });
+      assertEquals(reports.at(-1)?.session, session);
+    }
+    transcript.disconnect();
+    const cut = reports.length;
+    for (const native of ["ses_fixture", "ses_unviewed"]) {
+      await transcript.event({
+        type: "session.text.delta",
+        data: {
+          sessionID: native,
+          assistantMessageID: `msg_${native}`,
+          ordinal: 0,
+          delta: "two",
+        },
+      });
+    }
+    assertEquals(reports.slice(cut).flatMap((value) => value.append ?? []), [{
+      message: "msg_ses_fixture",
+      part: partID("msg_ses_fixture", "text", 0),
+      offset: 4,
+      text: "two",
+    }]);
+  } finally {
+    await transcript.stop();
+  }
+});
 Deno.test("V2 Source follows acquired live tool progress without a persisted message read", async () => {
   const updates: ContentOp[] = [];
   const transcript = new Transcript({
@@ -1661,3 +1739,69 @@ for (const failure of ["none", "hidden", "retained"] as const) {
     }
   });
 }
+
+Deno.test("V2 reported step.ended without a live baseline reports activity ended without legacy recovery reads", async () => {
+  let messageGets = 0;
+  const activities: unknown[] = [];
+  const api = {
+    session: {
+      message: {
+        get: () => {
+          messageGets++;
+          return Promise.resolve(assistant("msg_unseeded", 1));
+        },
+      },
+    },
+  };
+  const client = {
+    service: { version: "2.2.6" },
+    read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+  } as unknown as V2Client;
+  const stream = "v2-native";
+  const t = new Transcript({
+    publication: testPublication(),
+    client: () => client,
+    policy,
+    reports: {
+      stream: () => stream,
+      port: {
+        open: () => ({ stream }),
+        close() {},
+        status() {},
+        sessions(report) {
+          if (report.activity) activities.push(...report.activity);
+        },
+        transcript() {},
+        projects() {},
+        requests() {},
+      },
+    },
+    content() {},
+    invalidated() {},
+    diagnostic(error) {
+      throw error;
+    },
+  });
+  try {
+    t.subscriptions(id, 1);
+    await t.event({
+      type: "session.step.ended",
+      created: 4,
+      data: {
+        sessionID: "ses_fixture",
+        assistantMessageID: "msg_unseeded",
+        finish: "stop",
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(messageGets, 0);
+    assertEquals(activities, [{
+      session: id,
+      state: "ended",
+      reply: "msg_unseeded",
+      at: 4,
+    }]);
+  } finally {
+    await t.stop();
+  }
+});

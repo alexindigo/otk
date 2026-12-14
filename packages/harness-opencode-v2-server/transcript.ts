@@ -1362,8 +1362,9 @@ export class Transcript {
     }
   }
   disconnect(): void {
-    if (this.#reports) this.#reports.releaseText();
-    else this.publication.disconnect();
+    if (this.#reports) {
+      this.#reports.suspendText((id) => this.#subscriptions.has(id));
+    } else this.publication.disconnect();
     this.#archiveGeneration = randomID();
     this.#retireBaseline();
     this.#releaseShellLookups();
@@ -3581,7 +3582,7 @@ export class Transcript {
         const message = this.#map(raw, id, contextFor(raw.id));
         if (message) this.#publish(id, { op: "message.upsert", message });
       }
-      this.recovery.terminal(id);
+      if (!this.#reports) this.recovery.terminal(id);
       return;
     }
     const messageID = text(d.assistantMessageID);
@@ -3880,6 +3881,14 @@ export class Transcript {
             messageID,
             event.created === undefined ? {} : { at: event.created },
           );
+          if (this.#reports) {
+            this.#reports.activity(id, {
+              state: "ended",
+              reply: messageID,
+              at: event.created,
+            });
+            return;
+          }
           this.recovery.touch(id, messageID, `${messageID}:finish`);
           this.recovery.terminal(id, messageID);
           return;
@@ -3942,7 +3951,7 @@ export class Transcript {
               : {}),
           },
         });
-        this.recovery.terminal(id, messageID);
+        if (!this.#reports) this.recovery.terminal(id, messageID);
         this.#live.delete(messageID);
         let finished = this.#finished.get(id);
         if (!finished) this.#finished.set(id, finished = new Map());

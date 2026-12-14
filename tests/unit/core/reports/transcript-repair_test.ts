@@ -26,6 +26,9 @@ Deno.test("V2 recovery admission bounds reads, joins cancellation, and collapses
     apply: function apply() {
       return true;
     },
+    settled: function settled() {
+      return false;
+    },
     publish: function publish() {},
     reconcile: function reconcile() {
       reconciles++;
@@ -55,8 +58,10 @@ Deno.test("report repair is keyed, exposes failure and reads again only on expli
   const gates = [
     Promise.withResolvers<MessageFact>(),
     Promise.withResolvers<MessageFact>(),
+    Promise.withResolvers<MessageFact>(),
   ];
   const unavailable = Promise.withResolvers<void>(),
+    checkpointed = Promise.withResolvers<void>(),
     ready = Promise.withResolvers<void>();
   const states: string[] = [], applied: string[] = [];
   let reads = 0;
@@ -71,7 +76,11 @@ Deno.test("report repair is keyed, exposes failure and reads again only on expli
     },
     apply: function apply(_key, fact) {
       applied.push(fact.id);
+      if (applied.length === 1) checkpointed.resolve();
       return true;
+    },
+    settled: function settled(fact) {
+      return fact.time.completed !== undefined;
     },
     publish: function publish(_key, _part, _generation, state) {
       states.push(state);
@@ -100,10 +109,122 @@ Deno.test("report repair is keyed, exposes failure and reads again only on expli
     time: { created: 1 },
     parts: [],
   });
-  await ready.promise;
+  await checkpointed.promise;
+  await Promise.resolve();
   assertEquals(reads, 2);
   assertEquals(applied, ["reply"]);
-  assertEquals(states, ["recovering", "unavailable", "recovering", "ready"]);
+  assertEquals(states, ["recovering", "unavailable", "recovering"]);
+  assertEquals(repair.snapshot(session), [{
+    messageID: "reply",
+    partID: "first",
+    generation: 2,
+    state: "recovering",
+  }]);
+  repair.terminal(session, "reply");
+  gates[2].resolve({
+    id: "reply",
+    role: "assistant",
+    time: { created: 1 },
+    parts: [],
+  });
+  await ready.promise;
+  assertEquals(reads, 3);
+  assertEquals(applied, ["reply", "reply"]);
+  assertEquals(states, [
+    "recovering",
+    "unavailable",
+    "recovering",
+    "recovering",
+    "ready",
+  ]);
   assertEquals(repair.snapshot(session), []);
   await repair.stop();
+});
+
+function repairFixture(facts: MessageFact[]) {
+  const states: string[] = [];
+  let reads = 0;
+  const settledRead = Promise.withResolvers<void>();
+  const repair = new TranscriptRepair({
+    policy: { recoveryconcurrency: 1, recoverypending: 4 },
+    wanted: function wanted() {
+      return true;
+    },
+    read: function read() {
+      return Promise.resolve(facts[reads++]);
+    },
+    apply: function apply() {
+      return true;
+    },
+    settled: function settled(fact) {
+      return fact.time.completed !== undefined;
+    },
+    publish: function publish(_key, _part, _generation, state) {
+      states.push(state);
+      if (state === "ready") settledRead.resolve();
+    },
+    reconcile: function reconcile() {},
+    failed: function failed() {},
+  });
+  return {
+    repair,
+    states,
+    settledRead: settledRead.promise,
+    reads: function count() {
+      return reads;
+    },
+  };
+}
+
+async function drainReads(): Promise<void> {
+  for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+}
+
+Deno.test("a non-terminal repair point stays recovering and owns later deltas until the terminal re-read", async function testRecoveringUntilTerminal() {
+  const point: MessageFact = {
+    id: "reply",
+    role: "assistant",
+    time: { created: 1 },
+    parts: [{ id: "text", kind: "text", text: "checkpoint" }],
+  };
+  const fixture = repairFixture([point, {
+    ...point,
+    time: { created: 1, completed: 2 },
+  }]);
+  const { repair } = fixture;
+  repair.request(session, "reply", "text");
+  await drainReads();
+  assertEquals(fixture.reads(), 1);
+  assertEquals(fixture.states, ["recovering"]);
+  assertEquals(repair.owns(session, "reply", "text"), true);
+  repair.request(session, "reply", "text");
+  repair.retry(session);
+  await drainReads();
+  assertEquals(fixture.reads(), 1);
+  repair.terminal(session, "other");
+  assertEquals(fixture.reads(), 1);
+  repair.terminal(session, "reply");
+  await fixture.settledRead;
+  assertEquals(fixture.reads(), 2);
+  assertEquals(fixture.states, ["recovering", "recovering", "ready"]);
+  assertEquals(repair.owns(session, "reply", "text"), false);
+  repair.terminal(session);
+  await drainReads();
+  assertEquals(fixture.reads(), 2);
+  await repair.stop();
+});
+
+Deno.test("a settled repair point is ready without a terminal edge", async function testSettledPoint() {
+  const fixture = repairFixture([{
+    id: "reply",
+    role: "assistant",
+    time: { created: 1, completed: 2 },
+    parts: [],
+  }]);
+  fixture.repair.request(session, "reply", "text");
+  await fixture.settledRead;
+  assertEquals(fixture.reads(), 1);
+  assertEquals(fixture.states, ["recovering", "ready"]);
+  assertEquals(fixture.repair.snapshot(session), []);
+  await fixture.repair.stop();
 });
