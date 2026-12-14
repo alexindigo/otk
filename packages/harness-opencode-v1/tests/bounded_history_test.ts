@@ -80,9 +80,18 @@ for (const mode of ["SQL", "API"] as const) {
       const writer = new DatabaseSync(db);
       writer.exec("BEGIN");
       const clone = writer.prepare(
-        "INSERT INTO session (id,project_id,slug,directory,title,version,time_created,time_updated) SELECT ?,project_id,?,directory,?,version,time_created,time_updated FROM session LIMIT 1",
+        "INSERT INTO session (id,project_id,slug,directory,title,version,time_created,time_updated) SELECT ?,project_id,?,?,?,version,?,? FROM session LIMIT 1",
       );
-      for (const id of ["parent", "child"]) clone.run(id, id, id);
+      for (const id of ["parent", "child"]) {
+        clone.run(
+          id,
+          id,
+          session.directory,
+          id,
+          session.time.created,
+          session.time.updated,
+        );
+      }
       const message = writer.prepare(
         "INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES (?,?,?,?,?)",
       );

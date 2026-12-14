@@ -136,6 +136,70 @@ test("revert identities need no optional body columns and never write native dat
   assertEquals(await Deno.readFile(file), before);
 });
 
+test("revert evidence joins a proven session's staged IDs and prompt without exposing upload bytes", async function testRevertEvidence() {
+  const file = await fixture();
+  const native = new DatabaseSync(file);
+  try {
+    native.exec(`
+      CREATE TABLE session (id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+      CREATE TABLE part (id TEXT, message_id TEXT, data TEXT);
+      INSERT INTO session VALUES ('session', '/project', 1, 4);
+      INSERT INTO message VALUES
+        ('a', 'session', 2, '{"role":"user"}'),
+        ('b', 'session', 3, '{"role":"user"}'),
+        ('c', 'other', 4, '{"role":"user"}');
+      INSERT INTO part VALUES
+        ('upload', 'a', '{"type":"file","filename":"one.png","url":"data:image/png;base64,YQ=="}');
+    `);
+  } finally {
+    native.close();
+  }
+  const session = {
+    id: "session",
+    directory: "/project",
+    time: { created: 1, updated: 4 },
+  };
+  const signal = new AbortController().signal;
+  const reader = new BootstrapDb(file);
+  function evidence(value: typeof session) {
+    return reader.revertEvidence(
+      value,
+      "a",
+      { maxrefs: 1, maxbytes: 1024 },
+      signal,
+    );
+  }
+  try {
+    assertEquals(evidence(session), {
+      messageIDs: ["a", "b"],
+      prompt: {
+        input: "",
+        mode: "normal",
+        parts: [{
+          kind: "file",
+          source: "history",
+          name: "one.png",
+          mime: "image/png",
+          size: 1,
+          messageID: "a",
+          partID: "upload",
+        }],
+        time: 2,
+      },
+    });
+    assertEquals(
+      evidence({ ...session, time: { created: 2, updated: 4 } }),
+      undefined,
+    );
+    assertEquals(evidence({ ...session, directory: "/foreign" }), undefined);
+    await Deno.rename(file, `${file}.retired`);
+    assertEquals(evidence(session), undefined);
+  } finally {
+    reader.close();
+  }
+});
+
 test("bootstrap DB distinguishes an authoritative empty hint set from a failed query", async () => {
   const file = await fixture(), db = new DatabaseSync(file);
   db.exec(

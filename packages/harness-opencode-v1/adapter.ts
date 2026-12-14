@@ -1552,21 +1552,28 @@ export class OpencodeV1Adapter implements Adapter {
     priority: import("@otk/harness").ProviderReadOptions["priority"],
   ): Promise<RevertInfo> {
     const id = ids.encode(session.id), boundaryID = session.revert!.messageID;
-    let messageIDs = this.#db.revertedMessageIDs(id, boundaryID);
-    if (!messageIDs?.includes(boundaryID)) messageIDs = undefined;
-    let prompt: import("@otk/protocol").HistoryEntry | undefined;
-    try {
-      prompt = await this.#history.entry(
-        id,
-        boundaryID,
-        signal,
-        priority,
+    const connection = this.#connection;
+    const owned = signal ?? new AbortController().signal;
+    const readNativeRevert = () => {
+      if (connection !== this.#connection) {
+        throw new HarnessError("unavailable", "Session connection changed");
+      }
+      return Promise.resolve(
+        this.#db.revertEvidence(
+          session,
+          boundaryID,
+          this.cfg.attachments,
+          owned,
+        ),
       );
-    } catch (error) {
-      signal?.throwIfAborted();
-      // An unavailable native DB retains the existing API fallback boundary.
-      if (messageIDs !== undefined) throw error;
-    }
+    };
+    const evidence = await this.client.readiness.run(
+      owned,
+      readNativeRevert,
+      priority === "background" ? "background" : "interactive",
+    );
+    let messageIDs = evidence?.messageIDs;
+    let prompt = evidence?.prompt;
     if (messageIDs === undefined) {
       messageIDs = [];
       let boundary: import("./messages.ts").NativeMessage | undefined;

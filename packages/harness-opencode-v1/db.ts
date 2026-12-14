@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { DiagnosticSink } from "@otk/protocol";
+import type {
+  AttachmentPolicy,
+  DiagnosticSink,
+  HistoryEntry,
+} from "@otk/protocol";
 import { DatabaseSync } from "node:sqlite";
 import { cachedStatements } from "@otk/harness";
 import type { NativeMessage } from "./messages.ts";
-import type { Info, RawPart } from "./types.ts";
+import type { Info, RawPart, Session } from "./types.ts";
 import type { UsageMessage } from "@otk/protocol";
 import { reportedNumber, reportedTokens } from "./usage-values.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { runningDirectories, terminalSessions } from "./db-hints.ts";
 import { readMessageClock } from "./message-clock.ts";
 import { nativeFileIdentity } from "./native-file-identity.ts";
+import { HistoryReader } from "./history.ts";
 /** Never creates or writes the harness database; schema checks name query columns. */
 export class BootstrapDb {
   #connection?: DatabaseSync | null;
@@ -162,6 +167,55 @@ export class BootstrapDb {
       }
     } catch {
       return;
+    }
+  }
+  /** Read the staged identities and usable prompt from the same proven source. */
+  revertEvidence(
+    session: Pick<Session, "id" | "directory" | "time">,
+    boundary: string,
+    policy: Pick<AttachmentPolicy, "maxrefs" | "maxbytes">,
+    signal: AbortSignal,
+  ): { messageIDs: string[]; prompt?: HistoryEntry } | undefined {
+    signal.throwIfAborted();
+    const db = this.#db;
+    if (!db) return;
+    const nativeDb = db;
+    function currentDatabase() {
+      return nativeDb;
+    }
+    db.exec("BEGIN");
+    try {
+      if (!this.#revertFileMatches(db, session)) return;
+      const id = ids.encode(session.id);
+      const messageIDs = this.revertedMessageIDs(id, boundary);
+      if (!messageIDs?.includes(boundary)) return;
+      const reader = new HistoryReader(
+        currentDatabase,
+        policy,
+        undefined,
+        this.diagnostic,
+      );
+      const [prompt] = reader.entries(
+        [{ sessionID: id, messageID: boundary }],
+        signal,
+      );
+      if (this.#revertFileMatches(db, session)) return { messageIDs, prompt };
+    } finally {
+      // Release the read snapshot without writing native data.
+      db.exec("ROLLBACK");
+    }
+  }
+  #revertFileMatches(
+    db: DatabaseSync,
+    session: Pick<Session, "id" | "directory" | "time">,
+  ): boolean {
+    try {
+      return nativeFileIdentity(this.file) === this.#identity &&
+        !!db.prepare(
+          "SELECT 1 FROM session WHERE id=? AND directory=? AND time_created=?",
+        ).get(session.id, session.directory, session.time.created);
+    } catch {
+      return false;
     }
   }
   /** Bounded, metadata-only projections; never hydrate child text/tool output. */
