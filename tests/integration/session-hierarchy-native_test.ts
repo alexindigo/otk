@@ -3,14 +3,16 @@ import { assert, assertEquals } from "@std/assert";
 import type { SessionID, SessionsListResult } from "@otk/contract";
 import { assertIdentityFields } from "../support/identity-assertions.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
-import { test } from "../support/resources.ts";
+import { test, withResources } from "../support/resources.ts";
 import { nativeKind, nativeVersion } from "../support/native.ts";
-import { nativeDigest } from "../support/native-testing.ts";
+import { nativeDigest, selectedNative } from "../support/native-testing.ts";
 import { cfg } from "../support/config.ts";
 import { OpencodeTest, waitFor } from "../support/opencode.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
+import { InstanceDigest } from "../../core/digest/runtime.ts";
 import { SessionHierarchy } from "../../core/index/session-hierarchy.ts";
+import { IndexStore } from "../../core/index/store.ts";
 
 test(`native ${nativeVersion}: moved children retain their family and local anchor`, async () => {
   const fake = new FakeLlm();
@@ -137,4 +139,64 @@ test(`native ${nativeVersion}: moved children retain their family and local anch
   } finally {
     await bridge.stop();
   }
+});
+
+Deno.test({
+  name:
+    "A10 installs a cold terminal child and its nonterminal ancestor without list demand",
+  ignore: !nativeVersion.startsWith("1."),
+  fn: function testColdTerminalAncestry() {
+    return withResources("cold terminal ancestry", async () => {
+      const fake = new FakeLlm();
+      const native = await selectedNative(fake);
+      assert("session" in native);
+      const parent = await native.createSession("Untouched ancestor");
+      const child = await native.session<{ id: string }>("/session", {
+        method: "POST",
+        body: { title: "Completed child", parentID: parent.id },
+      });
+      fake.queue({ chunks: ["Child finished before reader startup"] });
+      await native.prompt(child.id, "Finish with a short reply.");
+      await waitFor(
+        () =>
+          native.request<{
+            info: { role: string; time: { completed?: number } };
+          }[]>(`/session/${child.id}/message?limit=5`),
+        (rows) =>
+          rows.some(({ info }) =>
+            info.role === "assistant" && !!info.time.completed
+          ),
+      );
+      const index = new IndexStore();
+      const digest = new InstanceDigest(
+        {
+          id: "terminal-ancestry",
+          digestStatePath: native.root + "/terminal-ancestry",
+        },
+        {
+          ...nativeDigest(native, true),
+          managedReader: true,
+          policy: cfg().digest,
+        },
+        function diagnostic() {},
+      );
+      digest.bindIndex(index);
+      try {
+        await digest.bridge.start();
+        assertEquals(index.getMetadata(parent.id), undefined);
+        assertEquals(index.getMetadata(child.id), undefined);
+        digest.bridge.readerStatus(true);
+        const terminal = await waitFor(
+          () => index.getMetadata(child.id),
+          (row) => row?.activity?.outcome === "succeeded",
+        );
+        assertEquals(terminal?.parentID, parent.id);
+        const ancestor = index.getMetadata(parent.id);
+        assertEquals(ancestor?.title, "Untouched ancestor");
+        assertEquals(ancestor?.activity?.terminal, undefined);
+      } finally {
+        await digest.stop();
+      }
+    });
+  },
 });

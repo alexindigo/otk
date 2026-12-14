@@ -535,6 +535,7 @@ export async function start(
         {
           reads: opencodeV1ReadCodecs,
           provider: "opencode-v1",
+          managedReader: true,
           background: {
             setup(input, call) {
               return background.setup(input, call);

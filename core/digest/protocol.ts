@@ -56,6 +56,7 @@ export type ToWorker =
       provider: string;
       generation?: number;
       readerMembers?: readonly string[];
+      managedReader?: true;
       statePath: string;
       native: DigestNativeConfig;
       policy: DigestPolicy;
@@ -65,6 +66,8 @@ export type ToWorker =
       storageRecovery?: true;
     }
     | { t: "catalog"; connection: number }
+    | { t: "reader.ready" }
+    | { t: "reader.disconnected" }
     | { t: "retained.list"; input: import("@otk/protocol").SessionListInput }
     | { t: "projects"; connection: number; directory?: string }
     | {
@@ -140,6 +143,7 @@ export type FromWorker =
     | { t: "transcript"; sessionID: string; metadata: TranscriptMetadata }
     | {
       t: "catalog";
+      terminalInventory?: true;
       connection: number;
       entries: SessionMetadata[];
       part: number;

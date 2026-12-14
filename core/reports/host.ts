@@ -19,6 +19,7 @@ import type {
   SessionIdentitiesResult,
   SessionModelsResult,
   SessionsListInput,
+  SessionsLiveOutcomesResult,
   Settings,
   Storage,
   UsageReadInput,
@@ -116,6 +117,7 @@ export interface ContractHostOptions {
         input: ReaderReadInput,
         signal: AbortSignal,
       ): Promise<ReaderReadResult>;
+      readerStatus?(ready: boolean, replace?: boolean): void;
     };
   bridgeDeps: Pick<
     ReportBridgeOptions,
@@ -387,6 +389,7 @@ export function hostContractAdapter(
   let bridge: ReportBridge | undefined;
   let started = false;
   let reader: ReaderGenerations | undefined;
+  let installedReaderReady = false;
   let sink = options.sink;
   let placed: EnvironmentView | undefined;
   let synchronizing = Promise.resolve();
@@ -472,6 +475,14 @@ export function hostContractAdapter(
       }
       current.status(value);
       if (value.readerSetupChanged) replaceReader();
+      if (!reader && options.digest?.readerStatus) {
+        if (value.readerSetupChanged) {
+          options.digest.readerStatus(true, installedReaderReady);
+          installedReaderReady = true;
+        } else if (value.state === "reconnecting") {
+          options.digest.readerStatus(false);
+        }
+      }
       if (value.state === "reconnecting") refreshAgentColors(false);
       if (value.state === "connected") resumeAgentColors();
       if (value.changed?.includes("catalogs.session.agents")) {
@@ -599,6 +610,7 @@ export function hostContractAdapter(
   async function detach() {
     publication.ownerLost();
     life.abort();
+    options.digest?.readerStatus?.(false);
     requestPulls.clear();
     agentColors.clear();
     try {
@@ -877,16 +889,35 @@ export function hostContractAdapter(
           if (!life.signal.aborted) notify(formListeners, "forms");
         },
         readOutcomes: adapter.capabilities?.["sessions.live"]?.outcomes &&
-          function readOutcomes(input, { signal }) {
+          async function readOutcomes(input, { signal }) {
             if (!isDeclared("sessions.live.outcomes")) {
-              return Promise.resolve({ items: [] });
+              return { items: [] };
             }
-            return contractResult(
+            const context = call(signal);
+            const local = await contractResult(
               adapter.capabilities!["sessions.live"]!.outcomes!(
                 input,
-                call(signal),
+                context,
               ),
             );
+            const known = new Map(local.items.map((item) => [item.id, item]));
+            const ids = input.ids.filter((id) => !known.get(id)?.terminal);
+            if (!ids.length) return local;
+            const history = await read<SessionsLiveOutcomesResult>(
+              "sessions.live.outcomes",
+              { ids },
+              context,
+              function unsupported() {
+                return Promise.resolve({ items: [] });
+              },
+            );
+            const requested = new Set(ids);
+            for (const item of history.items) {
+              if (item.terminal && requested.has(item.id)) {
+                known.set(item.id, item);
+              }
+            }
+            return { items: [...known.values()] };
           },
         readProjects: adapter.capabilities?.["projects.native"]?.list &&
           function readProjects(signal) {

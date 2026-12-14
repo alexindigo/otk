@@ -50,9 +50,15 @@ import type { OpencodeV1Config } from "./config.ts";
 import type {
   BackgroundIndexCapability,
   ReaderReadInput,
+  ReaderReportInput,
+  SessionID,
   SessionsListInput,
+  SessionsLiveInput,
+  SessionsLiveOutcomesResult,
 } from "@otk/contract";
 import { readSessionListFacts } from "./sessions.ts";
+import { sessionFact, terminalFact } from "./report-facts.ts";
+import { TerminalInventory } from "./terminal-inventory.ts";
 import { harnessDb } from "./config.ts";
 import { Client, HttpFailure, NativeRequestFailure } from "./client.ts";
 import { Messages } from "./messages.ts";
@@ -92,6 +98,7 @@ export function indexBackground(
     reads: [
       "sessions.identities",
       "sessions.list",
+      "sessions.live.outcomes",
       "history.list",
       "history.entry",
       "history.attachment",
@@ -271,6 +278,14 @@ export class OpencodeV1DigestSink implements DigestSink {
   #connected = false;
   #nativeVerified = false;
   #projectVerified = false;
+  #terminalScan?: {
+    connection: number;
+    native: DigestNativeDb;
+    inventory: TerminalInventory;
+    parents: Set<string>;
+    complete?: ReaderReportInput;
+    deliveryAfter?: string;
+  };
   #observation = 0;
   #observed = new Map<string, number>();
   #deletions = new Map<string, number>();
@@ -414,15 +429,6 @@ export class OpencodeV1DigestSink implements DigestSink {
               ),
           ),
         );
-      },
-      "supervision.terminals": ({ after }, signal) => {
-        signal.throwIfAborted();
-        const native = this.#native;
-        if (
-          !native || !(this.#nativeVerified || this.#projectVerified) ||
-          native.fileIdentity() !== native.identity
-        ) return Promise.resolve([]);
-        return Promise.resolve(native.terminals(after, policy.publishrows));
       },
       "opcv1.message.prefetch": async (input, signal) => {
         const page = await this.#messages.page(
@@ -595,6 +601,9 @@ export class OpencodeV1DigestSink implements DigestSink {
     { member, input }: ReaderReadInput,
     signal: AbortSignal,
   ): Promise<unknown> | undefined {
+    if (member === "sessions.live.outcomes") {
+      return this.readTerminalOutcomes(input as SessionsLiveInput, signal);
+    }
     if (member !== "sessions.list") return;
     return readSessionListFacts(
       input as SessionsListInput,
@@ -1084,6 +1093,121 @@ export class OpencodeV1DigestSink implements DigestSink {
     if (this.storage.publishAll) await this.storage.publishAll(values);
     else for (const value of values) await this.storage.publish(value);
   }
+  async readerInitialScan(
+    limit: number,
+    signal: AbortSignal,
+    sourceChanged: () => void,
+  ): Promise<{ done: boolean; report?: ReaderReportInput }> {
+    signal.throwIfAborted();
+    const connection = this.#connection;
+    let scan = this.#terminalScan;
+    if (!scan || scan.connection !== connection) {
+      const native = await this.#terminalSource(signal, connection);
+      if (!native) return { done: true };
+      scan = this.#terminalScan = {
+        connection,
+        native,
+        inventory: new TerminalInventory(native),
+        parents: new Set(),
+      };
+    }
+    const { native } = scan;
+    try {
+      this.#assertTerminalSource(signal, connection, native);
+    } catch (error) {
+      signal.throwIfAborted();
+      this.#terminalScan = undefined;
+      sourceChanged();
+      throw error;
+    }
+    if (!scan.complete) {
+      const page = scan.inventory.scan(limit);
+      for (const row of page.report?.sessions ?? []) {
+        if (row.activity?.terminal && row.parentID) {
+          scan.parents.add(row.parentID);
+        }
+      }
+      if (!page.done) return page;
+      scan.complete = page.report;
+    }
+    const parentID = scan.parents.values().next().value;
+    if (!parentID) {
+      this.#terminalScan = undefined;
+      return { done: true, report: scan.complete };
+    }
+    const delivery = await this.readers["supervision.deliveries"]!({
+      parentID,
+      after: scan.deliveryAfter,
+    }, signal);
+    this.#assertTerminalSource(signal, connection, native);
+    scan.deliveryAfter = delivery.after;
+    if (delivery.after === undefined) scan.parents.delete(parentID);
+    const keys = delivery.updates.map(({ id }) => id);
+    return {
+      done: false,
+      report: { sessions: native.terminalsFor(keys).map(sessionFact) },
+    };
+  }
+
+  async readTerminalOutcomes(
+    { ids: wanted }: SessionsLiveInput,
+    signal: AbortSignal,
+  ): Promise<SessionsLiveOutcomesResult> {
+    signal.throwIfAborted();
+    const keys = [...new Set(wanted.filter(ids.owns))];
+    if (!keys.length) return { items: [] };
+    const connection = this.#connection;
+    const native = await this.#terminalSource(signal, connection);
+    if (!native) return { items: [] };
+    const items: SessionsLiveOutcomesResult["items"][number][] = [];
+    for (let offset = 0; offset < keys.length; offset += this.policy.batch) {
+      this.#assertTerminalSource(signal, connection, native);
+      for (
+        const row of native.terminalsFor(
+          keys.slice(offset, offset + this.policy.batch),
+        )
+      ) {
+        if (this.storage.read(row.id)?.deleted) continue;
+        items.push({
+          id: row.id as SessionID,
+          parentID: row.parentID as SessionID | undefined,
+          terminal: terminalFact(row.activity),
+        });
+      }
+      if (offset + this.policy.batch < keys.length) {
+        await this.wait(new Promise((resolve) => setTimeout(resolve, 0)));
+      }
+    }
+    return { items };
+  }
+
+  async #terminalSource(
+    signal: AbortSignal,
+    connection: number,
+  ): Promise<DigestNativeDb | undefined> {
+    const native = this.#projectVerified
+      ? this.#native
+      : await this.#metadataSource(signal);
+    if (!native) {
+      signal.throwIfAborted();
+      return;
+    }
+    this.#assertTerminalSource(signal, connection, native);
+    return native;
+  }
+
+  #assertTerminalSource(
+    signal: AbortSignal,
+    connection: number,
+    native: DigestNativeDb,
+  ): void {
+    signal.throwIfAborted();
+    if (
+      this.#closed || connection !== this.#connection ||
+      native !== this.#native || native.fileIdentity() !== native.identity
+    ) throw new Error("Native terminal source was replaced");
+  }
+
   /** Called only after requested high/normal work has drained. */
   async readerInventory(
     after: string | undefined,

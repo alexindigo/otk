@@ -6,6 +6,7 @@ import type {
   Call,
   CheckResult,
   MessageFact,
+  ReaderReadInput,
   ReportPort,
   SessionFact,
   SessionID,
@@ -4228,4 +4229,78 @@ Deno.test("host maps prompt, permissions, model and agent lists, creation and su
     idempotencyKey: '["client","intent-key"]',
   }]);
   await core.stop();
+});
+
+Deno.test("terminal-only demand asks the A10 reader only for missing live outcomes", async function testKeyedTerminalOutcomes() {
+  const reads: ReaderReadInput[] = [];
+  const f = fixture(
+    undefined,
+    true,
+    undefined,
+    {
+      "sessions.live": {
+        outcomes: () =>
+          Promise.resolve({
+            items: [{ id, terminal: { terminal: 10, runID: "live" } }],
+          }),
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      readMember(input) {
+        reads.push(input);
+        return Promise.resolve({
+          served: true,
+          value: {
+            items: [
+              {
+                id: child,
+                parentID: id,
+                terminal: { terminal: 4, runID: "cold" },
+              },
+              { id, terminal: { terminal: 8, runID: "older" } },
+            ],
+          },
+        });
+      },
+      scope() {},
+      release() {},
+      hydrate: () => Promise.resolve(),
+    },
+  );
+  await f.harness.core.start({
+    ...f.sink,
+    retainedSessions: [],
+    retainedTerminalSessions: [id, child],
+  });
+  try {
+    f.reporter.sessions({
+      stream: f.liveStream(),
+      upsert: [session, { ...session, id: child, parentID: id }],
+      bootstrapped: true,
+    });
+    await new Promise<void>(function nextTurn(resolve) {
+      setTimeout(resolve, 0);
+    });
+    assertEquals(reads, [{
+      member: "sessions.live.outcomes",
+      input: { ids: [child] },
+    }]);
+    const published = f.calls.filter(([kind]) => kind === "upsert")
+      .map(([, row]) => row as { id: string; activity?: { runID?: string } });
+    assertEquals(
+      published.filter((row) => row.id === id).at(-1)?.activity?.runID,
+      "live",
+    );
+    assertEquals(
+      published.filter((row) => row.id === child).at(-1)?.activity?.runID,
+      "cold",
+    );
+    assertEquals(f.calls.some(([kind]) => kind === "hold"), false);
+  } finally {
+    await f.harness.core.stop();
+  }
 });

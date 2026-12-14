@@ -63,11 +63,15 @@ export interface DigestBridgeOptions {
   provider: string;
   native?: DigestNativeConfig;
   background?: BackgroundIndexCapability;
+  managedReader?: true;
   policy: DigestPolicy;
   publish(value: DigestPublication): void;
   diagnostic?(error: Error): void;
   unready?(sessionIDs: readonly string[]): void;
-  metadata?(entries: readonly SessionMetadata[]): void;
+  metadata?(
+    entries: readonly SessionMetadata[],
+    terminalInventory?: true,
+  ): void;
   section?: SectionObserver;
   pressure?(value: DigestPressure): void;
   admission?(): void;
@@ -116,6 +120,7 @@ export class DigestBridge implements DigestPort {
   #worker?: Worker;
   #run = "";
   #readerGeneration = 0;
+  #readerReady = false;
   #opening?: AbortController;
   #replacement?: Promise<void>;
   #id = 0;
@@ -261,6 +266,18 @@ export class DigestBridge implements DigestPort {
     });
     void this.#start.catch(this.options.diagnostic);
   }
+  /** The native adapter publishes its live inventory before the reader scans. */
+  readerStatus(ready: boolean, replace = false): void {
+    if (!this.options.managedReader) return;
+    const changed = this.#readerReady !== ready;
+    this.#readerReady = ready;
+    const worker = this.#worker;
+    if (!worker || this.#stop || this.#replacement) return;
+    if (ready && replace) this.#replaceReader(worker);
+    else if (changed && this.#running) {
+      this.#post({ t: ready ? "reader.ready" : "reader.disconnected" });
+    }
+  }
   async #open(): Promise<void> {
     const opening = this.#opening = new AbortController();
     const native = await prepareReaderSetup(
@@ -356,7 +373,10 @@ export class DigestBridge implements DigestPort {
             pending.reject(error);
           } else this.options.diagnostic?.(error);
         } else if (data.t === "catalog" && data.id === 0) {
-          this.options.metadata?.(data.entries);
+          if (
+            !data.terminalInventory ||
+            this.#readerReady && data.connection === this.#connection
+          ) this.options.metadata?.(data.entries, data.terminalInventory);
         } else this.#pending.get(data.id)?.receive(data);
       }
       if (
@@ -384,6 +404,7 @@ export class DigestBridge implements DigestPort {
       generation: ++this.#readerGeneration,
       readerMembers: this.options.background &&
         (this.options.background.reads ?? []),
+      managedReader: this.options.managedReader,
       statePath: this.options.statePath,
       native,
       policy: this.options.policy,
@@ -438,6 +459,7 @@ export class DigestBridge implements DigestPort {
               }
             }
             this.#running = true;
+            if (this.#readerReady) this.#post({ t: "reader.ready" });
             this.#scheduleDirty();
             for (const [directory, active] of this.#discoveryProjects) {
               this.#post({ t: "discovery.project", directory, active });

@@ -18,6 +18,7 @@ import type {
   PromptHistoryFact,
   PromptPartFact,
   ReaderReadInput,
+  ReaderReportInput,
   SessionFact,
   SessionID,
   SessionIdentitiesInput,
@@ -58,6 +59,11 @@ export interface NativeReader extends Pick<DigestSink, "detail"> {
     input: ReaderReadInput,
     signal: AbortSignal,
   ): Promise<unknown> | undefined;
+  readerInitialScan?(
+    limit: number,
+    signal: AbortSignal,
+    sourceChanged: () => void,
+  ): Promise<{ report?: ReaderReportInput; done: boolean }>;
   readerInventory?(
     cursor: string | undefined,
     limit: number,
@@ -291,9 +297,11 @@ export function sessionFact(entry: SessionMetadata): SessionFact {
 export function createProviderReader(
   native: NativeReader,
   reconcileRetained = false,
+  initialScan = false,
 ): CreateReader {
   return function createReader({ host }) {
     let position = 0;
+    let initial = initialScan && !!native.readerInitialScan;
     let inventory = reconcileRetained && native.readerInventory
       ? new Set<SessionID>()
       : undefined;
@@ -302,6 +310,27 @@ export function createProviderReader(
       async scan({ cursor, budget }, call) {
         if (cursor !== undefined && cursor !== String(position)) {
           throw new Error("Reader cursor was replaced");
+        }
+        if (initial) {
+          try {
+            const page = await native.readerInitialScan!(
+              budget.items,
+              call.signal,
+              function sourceChanged() {
+                host.sourceChanged({
+                  reason: "native terminal source replaced",
+                });
+              },
+            );
+            call.signal.throwIfAborted();
+            const next = String(++position);
+            if (page.report) host.report({ ...page.report, cursor: next });
+            initial = !page.done;
+            return { cursor: next, done: page.done };
+          } catch (error) {
+            initial = false;
+            throw error;
+          }
         }
         if (inventory) {
           const page = await native.readerInventory!(

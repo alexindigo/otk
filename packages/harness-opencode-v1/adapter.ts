@@ -377,6 +377,7 @@ export class OpencodeV1Adapter implements Adapter {
   #records: RecordProjection;
   #reverts = new Map<string, string>();
   #connection = 0;
+  #readerConnection = 0;
   #digestRevision = 0;
   #retired = new Set<string>();
   #hydrated = new Set<string>();
@@ -1828,6 +1829,13 @@ export class OpencodeV1Adapter implements Adapter {
       ...(restarted && { instanceRestarted: true }),
     }).stream;
   }
+  #readyReader(controller: AbortController): void {
+    if (
+      !this.#current(controller) || this.#readerConnection === this.#connection
+    ) return;
+    this.#readerConnection = this.#connection;
+    this.cfg.report.status({ readerSetupChanged: true });
+  }
   async #loop(signal: AbortSignal): Promise<void> {
     const backoff = new Backoff(this.cfg.harness.reconnectmax);
     let first = true;
@@ -1901,6 +1909,7 @@ export class OpencodeV1Adapter implements Adapter {
                   if (!this.#current(controller)) break;
                   await this.#handle(pending, controller);
                 }
+                this.#readyReader(controller);
                 review = reviewActivity(
                   controller.signal,
                   () => this.#reviewActivity(controller),
@@ -2199,21 +2208,15 @@ export class OpencodeV1Adapter implements Adapter {
       } while (cursor);
     }
     const previousPermissions = new Map(this.#permissions);
-    // Only positive terminal history is startup demand. It borrows the existing
-    // source-proven worker connection and credited, bounded read channel.
+    // A hosted instance gets historical terminal evidence through its A10 scan.
+    // Standalone reads have only their local candidate and native API catalog.
     let after = "";
     const terminalParents = new Set<string>();
-    for (;;) {
+    while (!this.digest) {
       if (!this.#current(controller)) return;
       let rows: IndexEntry[];
       try {
-        rows = this.digest
-          ? await this.digest.read("supervision.terminals", { after }, {
-            owner: `supervision:${connection}`,
-            priority: "attention",
-            signal: controller.signal,
-          })
-          : this.#db.terminals(after, budget);
+        rows = this.#db.terminals(after, budget);
       } catch (error) {
         if (!this.#current(controller)) return;
         this.diagnostic("warn", "terminal evidence unavailable", error);
@@ -2222,12 +2225,9 @@ export class OpencodeV1Adapter implements Adapter {
       if (!rows.length) break;
       await each(rows, (row) => {
         const previous = entries.get(row.id);
-        // The standalone DB is only a candidate source until its identity agrees
-        // with this connection's API catalog. The worker already proves its file.
         if (
-          !this.digest &&
-          (!previous || previous.directory !== row.directory ||
-            previous.timeCreated !== row.timeCreated)
+          !previous || previous.directory !== row.directory ||
+          previous.timeCreated !== row.timeCreated
         ) return;
         if (row.parentID) terminalParents.add(row.parentID);
         // Source-proven durable completions are terminal evidence themselves.
@@ -2591,9 +2591,6 @@ export class OpencodeV1Adapter implements Adapter {
         (error) =>
           this.diagnostic("warn", "delivery evidence unavailable", error),
       );
-      for (const parent of terminalParents) {
-        this.#deliveries.request(parent);
-      }
     }
     sink.projectAuthority?.(hints ? "current" : "unknown");
   }
@@ -2867,7 +2864,10 @@ export class OpencodeV1Adapter implements Adapter {
         this.#disconnect(controller);
         throw error;
       }
-      if (this.#current(controller)) sink.bootstrapComplete();
+      if (this.#current(controller)) {
+        sink.bootstrapComplete();
+        this.#readyReader(controller);
+      }
       return;
     }
     const info = p.info as Info | undefined;

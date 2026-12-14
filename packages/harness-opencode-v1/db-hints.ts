@@ -87,6 +87,28 @@ export function terminalSessions(
   after: string,
   limit: number,
 ): SessionMetadata[] {
+  return readTerminals(db, { after, limit });
+}
+
+/** Terminal-only demand never enumerates unrelated sessions. */
+export function terminalSessionsFor(
+  db: DatabaseSync,
+  wanted: readonly string[],
+): SessionMetadata[] {
+  return wanted.length ? readTerminals(db, { wanted }) : [];
+}
+
+function readTerminals(
+  db: DatabaseSync,
+  scope: { after: string; limit: number } | { wanted: readonly string[] },
+): SessionMetadata[] {
+  const keyed = "wanted" in scope;
+  const filter = keyed
+    ? "s.id IN (SELECT value FROM json_each(?))"
+    : "s.id > ?";
+  const values = keyed
+    ? [JSON.stringify(scope.wanted.map(ids.decode)), scope.wanted.length]
+    : [scope.after ? ids.decode(scope.after) : "", scope.limit];
   return db.prepare(
     `SELECT selected.*, (SELECT count(*) FROM (SELECT 1 ${
       terminalRows("selected")
@@ -94,10 +116,10 @@ export function terminalSessions(
        AND (${terminalClock})=selected.terminal LIMIT 2)) AS terminal_matches
      FROM (SELECT ${sessionProjection(db)},${outcomeProjection("s")},${
       latest("s", "m.id")
-    } AS run_id FROM session s WHERE s.id>? AND ${
+    } AS run_id FROM session s WHERE ${filter} AND ${
       latest("s", terminalClock)
     }>0 ORDER BY s.id LIMIT ?) selected`,
-  ).all(after ? ids.decode(after) : "", limit).map((row) => ({
+  ).all(...values).map((row) => ({
     ...nativeMetadata(row),
     activity: {
       terminal: Number(row.terminal),

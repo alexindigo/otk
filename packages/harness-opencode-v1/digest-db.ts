@@ -13,6 +13,7 @@ import {
   runningDirectories,
   sessionProjection,
   terminalSessions,
+  terminalSessionsFor,
 } from "./db-hints.ts";
 import { promptEvidenceSQL } from "./records.ts";
 import { inheritedVariant } from "./selection.ts";
@@ -119,6 +120,10 @@ export class DigestNativeDb {
   terminals(after: string, limit: number): SessionMetadata[] {
     this.observe?.("supervision-terminals");
     return terminalSessions(this.db, after, limit);
+  }
+  terminalsFor(wanted: readonly string[]): SessionMetadata[] {
+    this.observe?.("supervision-terminal-keys");
+    return terminalSessionsFor(this.db, wanted);
   }
   catalog(after: string, limit: number): SessionMetadata[] {
     this.observe?.("catalog");

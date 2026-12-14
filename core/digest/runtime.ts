@@ -4,6 +4,7 @@ import {
   type DiagnosticSink,
   isCancellation,
   latestTerminal,
+  type SessionMetadata,
 } from "@otk/protocol";
 import type { ServingDiagnostics } from "../diagnostics.ts";
 import type { OwnershipMap } from "../index/ownership.ts";
@@ -42,7 +43,12 @@ export class InstanceDigest {
     options:
       & Pick<
         DigestBridgeOptions,
-        "provider" | "native" | "background" | "policy" | "reads"
+        | "provider"
+        | "native"
+        | "background"
+        | "managedReader"
+        | "policy"
+        | "reads"
       >
       & {
         /** V2's cache metadata may be older than the live row. */
@@ -58,6 +64,7 @@ export class InstanceDigest {
       provider: options.provider,
       native: options.native,
       background: options.background,
+      managedReader: options.managedReader,
       policy: options.policy,
       reads: options.reads,
       statePath: descriptor.digestStatePath,
@@ -69,8 +76,14 @@ export class InstanceDigest {
         (() => diagnostics.admission!(instance)),
       diagnostic: (error) =>
         diagnostic("warn", `session digest (${instance})`, error),
-      metadata: (entries) => {
-        this.#index?.upsertCatalog(entries, (entry, current) => {
+      metadata: (entries, terminalInventory) => {
+        const index = this.#index;
+        if (!index) return;
+        const admitted = terminalInventory
+          ? entries.filter(({ id }) => !index.get(id)?.deleted)
+          : entries;
+        index.upsertCatalog(admitted, (entry, current) => {
+          if (terminalInventory) return mergeTerminalInventory(entry, current);
           if (!current) return entry;
           if (
             options.keepNewerMetadata && current.timeUpdated > entry.timeUpdated
@@ -132,6 +145,33 @@ export class InstanceDigest {
     if (this.#index) throw new Error("Instance digest index already bound");
     this.#index = index;
   }
+}
+
+/** Historical evidence cannot clear active work, requests or a newer finish. */
+function mergeTerminalInventory(
+  entry: SessionMetadata,
+  current?: SessionMetadata,
+): SessionMetadata {
+  if (!current) return entry;
+  const latest = current.timeUpdated >= entry.timeUpdated ? current : entry;
+  const terminal = latestTerminal(entry.activity, current.activity);
+  const delivered = entry.activity?.delivered ?? current.activity?.delivered;
+  return {
+    ...latest,
+    status: current.status,
+    retry: current.retry,
+    attention: current.attention,
+    activityAuthority: current.activityAuthority,
+    activity: {
+      ...current.activity,
+      ...terminal,
+      ...(delivered && delivered.parentID === latest.parentID &&
+          delivered.runID === terminal?.runID &&
+          delivered.terminal === terminal?.terminal
+        ? { delivered }
+        : { delivered: undefined }),
+    },
+  };
 }
 
 type InboxReplay = {

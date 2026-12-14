@@ -13,7 +13,7 @@ import {
 import type { DigestDelta, SessionMetadata } from "@otk/protocol";
 import type { DigestPublication } from "@otk/harness";
 import { tempDir, test } from "../../../tests/support/resources.ts";
-import type { Storage } from "@otk/contract";
+import type { SessionID, Storage } from "@otk/contract";
 import { hydratedFacts } from "../hydrated-facts.ts";
 
 const policy = {
@@ -190,18 +190,74 @@ test("terminal inventory accepts native session identity verification without pr
       id: "opcv1-ses_one",
       directory: "/p",
     }]);
-    const rows = await f.sink.readers["supervision.terminals"]!(
-      { after: "" },
+    const page = await f.sink.readerInitialScan(
+      2,
       signal,
+      function unexpectedReplacement() {
+        throw new Error("The fixture file was never replaced");
+      },
     );
+    const rows = page.report!.sessions!;
     assertEquals(
       rows.map((row) => ({
         id: row.id,
-        terminal: row.activity?.terminal,
+        terminal: row.activity?.terminal?.terminal,
       })),
-      [{ id: "opcv1-ses_one", terminal: 20 }],
+      [{ id: "opcv1-ses_one" as SessionID, terminal: 20 }],
     );
     assertEquals(f.queries.scans, 0);
+  } finally {
+    f.close();
+  }
+});
+test("V1 A10 scan and keyed outcomes preserve source-proven terminal evidence", async function testA10TerminalEvidence() {
+  const f = await fixture();
+  const signal = new AbortController().signal;
+  try {
+    f.seed("answer", .25, 10);
+    const changed = function unexpectedReplacement() {
+      throw new Error("The fixture file was never replaced");
+    };
+    const scan = await f.sink.readerInitialScan(2, signal, changed);
+    const [fact] = scan.report!.sessions!;
+    assertEquals(fact.id, "opcv1-ses_one");
+    assertEquals(fact.activity?.terminal?.terminal, 20);
+    assertEquals((await f.sink.readerInitialScan(2, signal, changed)).report, {
+      complete: {
+        scope: { kind: "terminals" },
+        ids: ["opcv1-ses_one" as SessionID],
+        authority: "current",
+      },
+    });
+    const { items } = await f.sink.readTerminalOutcomes({
+      ids: ["opcv1-ses_one", "opcv1-missing"] as SessionID[],
+    }, signal);
+    assertEquals(items.map(({ id, terminal }) => ({ id, terminal })), [{
+      id: "opcv1-ses_one" as SessionID,
+      terminal: fact.activity?.terminal,
+    }]);
+    assertEquals(f.queries.scans, 0);
+  } finally {
+    f.close();
+  }
+});
+test("V1 A10 terminal inventory rejects a replaced native file before certifying the cut", async function testTerminalSourceReplacement() {
+  const f = await fixture();
+  const signal = new AbortController().signal;
+  let replaced = 0;
+  function sourceChanged() {
+    replaced++;
+  }
+  try {
+    f.seed("answer", .25, 10);
+    const first = await f.sink.readerInitialScan(1, signal, sourceChanged);
+    assertEquals(first.done, false);
+    assertEquals(first.report?.sessions?.length, 1);
+    await Deno.rename(f.nativePath, f.nativePath + ".retired");
+    await assertRejects(() =>
+      f.sink.readerInitialScan(1, signal, sourceChanged)
+    );
+    assertEquals(replaced, 1);
   } finally {
     f.close();
   }
