@@ -558,7 +558,6 @@ export async function start(
         { ...cfg, harness: instance.native },
         fetch,
         {
-          hydrate: digest.bridge.hydrate.bind(digest.bridge),
           read: digest.bridge.read.bind(digest.bridge),
           release: digest.bridge.release.bind(digest.bridge),
           transcriptMetadata: digest.bridge.transcriptMetadata.bind(

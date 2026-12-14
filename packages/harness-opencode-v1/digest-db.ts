@@ -9,6 +9,7 @@ import type { SessionMetadata } from "@otk/protocol";
 import type { SessionIdentity } from "@otk/harness";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import {
+  lookupNativeMetadata,
   nativeMetadata as metadata,
   runningDirectories,
   sessionProjection,
@@ -200,11 +201,7 @@ export class DigestNativeDb {
   }
   lookup(sessions: readonly string[]): SessionMetadata[] {
     this.observe?.("identity");
-    return this.db.prepare(
-      `SELECT ${
-        sessionProjection(this.db)
-      } FROM session s JOIN json_each(?) wanted ON wanted.value=s.id ORDER BY s.id`,
-    ).all(JSON.stringify(sessions.map(ids.decode))).map(metadata);
+    return lookupNativeMetadata(this.db, sessions);
   }
   /** Bounded identity proof; malformed or unreported headers are never empty. */
   emptySessions(sessions: readonly string[]): string[] {

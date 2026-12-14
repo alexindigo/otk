@@ -811,17 +811,27 @@ export class OpencodeV1DigestSink implements DigestSink {
     }
     const result = await sessionDirectory(
       (id) => this.storage.read(id)?.metadata.directory,
-      (id, signal) =>
-        this.#client.json<Session>(
-          `/session/${encodeURIComponent(ids.decode(id))}`,
-          { lane: "background", signal },
-        ),
+      this.#readNativeSession.bind(this),
     ).validate(unique, signal);
     signal.throwIfAborted();
     if (this.#closed || connection !== this.#connection) {
       throw new Error("Native identity generation changed");
     }
     return result;
+  }
+  async #readNativeSession(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<Session> {
+    const rawID = ids.decode(id);
+    const row = await this.#client.json<Session>(
+      `/session/${encodeURIComponent(rawID)}`,
+      { lane: "background", signal },
+    );
+    if (row.id !== rawID || typeof row.directory !== "string") {
+      throw new Error("Native session identity mismatch");
+    }
+    return row;
   }
   async hydrate(
     wanted: readonly string[],
@@ -837,10 +847,7 @@ export class OpencodeV1DigestSink implements DigestSink {
       if (!native) {
         for (const id of keys) {
           try {
-            const raw = await this.#client.json<Session>(
-              `/session/${encodeURIComponent(ids.decode(id))}`,
-              { lane: "background", signal },
-            );
+            const raw = await this.#readNativeSession(id, signal);
             rows.push(mapIndex(raw));
           } catch (error) {
             if (
@@ -1242,7 +1249,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     const keys = [...new Set(wanted.filter(ids.owns))];
     if (!keys.length) return { items: [] };
     const connection = this.#connection;
-    const native = await this.#terminalSource(signal, connection);
+    const native = await this.#terminalOutcomeSource(keys, signal, connection);
     if (!native) return { items: [] };
     const items: SessionsLiveOutcomesResult["items"][number][] = [];
     for (let offset = 0; offset < keys.length; offset += this.policy.batch) {
@@ -1264,6 +1271,33 @@ export class OpencodeV1DigestSink implements DigestSink {
       }
     }
     return { items };
+  }
+
+  /** A request for terminal outcomes never opens the native session catalog. */
+  async #terminalOutcomeSource(
+    keys: readonly string[],
+    signal: AbortSignal,
+    connection: number,
+  ): Promise<DigestNativeDb | undefined> {
+    if (this.#projectVerified || this.#nativeVerified) {
+      return await this.#terminalSource(signal, connection);
+    }
+    const native = this.#native;
+    if (!native) return;
+    const nativeDirectory = sessionDirectory(
+      () => undefined,
+      this.#readNativeSession.bind(this),
+    );
+    for (const id of keys) {
+      const [sample] = await nativeDirectory.validate([id], signal);
+      this.#assertTerminalSource(signal, connection, native);
+      if (
+        sample && native.identities([id])[0]?.directory === sample.directory
+      ) {
+        this.#nativeVerified = true;
+        return native;
+      }
+    }
   }
 
   async #terminalSource(

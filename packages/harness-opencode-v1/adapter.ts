@@ -386,6 +386,7 @@ export class OpencodeV1Adapter implements Adapter {
   #readerConnection = 0;
   #retired = new Set<string>();
   #hydrated = new Set<string>();
+  #routingSample?: Pick<Session, "id" | "directory">;
   #ignoredEvents = new Map<string, number>();
   get ignoredEvents(): ReadonlyMap<string, number> {
     return new Map(this.#ignoredEvents);
@@ -402,7 +403,6 @@ export class OpencodeV1Adapter implements Adapter {
       & Pick<
         DigestPort,
         | "admission"
-        | "hydrate"
         | "projects"
         | "read"
         | "release"
@@ -944,10 +944,13 @@ export class OpencodeV1Adapter implements Adapter {
   }
   async #hydrate(
     wanted: readonly string[],
-    signal = new AbortController().signal,
+    signal: AbortSignal,
+    publish = false,
   ): Promise<void> {
+    const connection = this.#connection;
     const remaining = new Set(wanted);
     const done = new Set<string>();
+    const facts = hydratedFacts(this.cfg.context?.storage);
     while (remaining.size) {
       signal.throwIfAborted();
       const keys = [...remaining].filter(function unvisited(id) {
@@ -955,27 +958,40 @@ export class OpencodeV1Adapter implements Adapter {
       });
       remaining.clear();
       if (!keys.length) break;
-      const missing = keys.filter((id) => !this.#hydrated.has(id));
-      if (missing.length && this.digest?.hydrate) {
-        await this.digest.hydrate(missing, signal);
-        signal.throwIfAborted();
-        await this.#rememberHydrated(missing, signal);
-      } else if (missing.length) {
-        for (const id of missing) {
-          const raw = await this.client.json<Session>(
-            `/session/${encodeURIComponent(ids.decode(id))}`,
-            { lane: "interactive", signal },
-          );
-          const metadata = mapIndex(raw), current = this.#cache.row(id);
-          this.#sink.session(
-            current
-              ? {
-                ...metadata,
-                status: current.status,
-                attention: current.attention,
-              }
-              : metadata,
-          );
+      const missing = keys.filter((id) =>
+        !this.#hydrated.has(id) && !this.#retired.has(id)
+      );
+      for (
+        let offset = 0;
+        offset < missing.length;
+        offset += this.cfg.digest.batch
+      ) {
+        const requested = missing.slice(offset, offset + this.cfg.digest.batch);
+        const entries = await this.#readRoutingMetadata(requested, signal);
+        const rows = new Map(entries.map(function indexed(row) {
+          return [row.id, row] as const;
+        }));
+        for (const id of requested) {
+          if (this.#retired.has(id)) continue;
+          const row = rows.get(id);
+          const current = this.#cache.row(id);
+          // A status-only placeholder cannot establish a prior native identity.
+          const previous = row || current?.timeCreated
+            ? current
+            : await facts.read(id, signal);
+          signal.throwIfAborted();
+          if (connection !== this.#connection) {
+            throw new HarnessError("unavailable", "Session connection changed");
+          }
+          if (this.#retired.has(id)) continue;
+          if (row) {
+            const value = this.#mergeRoutingMetadata(row, current);
+            if (publish) this.#sink.session(value);
+            else this.#remember(value);
+          } else if (previous) {
+            this.retireSession(id);
+            this.#sink.remove(id, previous);
+          }
         }
       }
       for (const id of keys) {
@@ -985,6 +1001,99 @@ export class OpencodeV1Adapter implements Adapter {
         if (parent && !done.has(parent)) remaining.add(parent);
       }
     }
+  }
+
+  async #readRoutingMetadata(
+    wanted: readonly string[],
+    signal: AbortSignal,
+  ): Promise<IndexEntry[]> {
+    const connection = this.#connection;
+    const assertCurrent = () => {
+      signal.throwIfAborted();
+      if (connection !== this.#connection) {
+        throw new HarnessError("unavailable", "Session connection changed");
+      }
+    };
+    try {
+      const sample = this.#routingSample;
+      if (sample && this.#db.routingReadable) {
+        const readRouting = () =>
+          Promise.resolve(this.#db.routingMetadata(wanted, [sample]));
+        const entries = await this.client.readiness.run(
+          signal,
+          readRouting,
+          "background",
+        );
+        assertCurrent();
+        if (entries) return entries;
+      }
+      this.#routingSample = undefined;
+      // A routing acquisition proves only demanded IDs, even after restart.
+      // The first positive native result authorizes later bounded file reads.
+      let witness: Pick<Session, "id" | "directory"> | undefined;
+      const entries: IndexEntry[] = [];
+      for (const id of wanted) {
+        try {
+          const raw = await this.client.json<Session>(
+            `/session/${encodeURIComponent(ids.decode(id))}`,
+            { lane: "background", signal },
+          );
+          assertCurrent();
+          if (ids.encode(raw.id) !== id) {
+            throw new HarnessError(
+              "session",
+              "Native routing ID did not match the requested session",
+            );
+          }
+          witness ??= { id: raw.id, directory: raw.directory };
+          entries.push(mapIndex(raw));
+        } catch (error) {
+          signal.throwIfAborted();
+          if (
+            !(error instanceof NativeRequestFailure) ||
+            !(error.original instanceof HttpFailure) ||
+            error.original.status !== 404
+          ) throw error;
+        }
+      }
+      assertCurrent();
+      this.#routingSample = witness;
+      return entries;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (
+        !(error instanceof NativeRequestFailure) ||
+        error.outcome !== "unavailable"
+      ) {
+        throw error;
+      }
+      const facts = hydratedFacts(this.cfg.context?.storage);
+      const rows = await Promise.all(wanted.map(function retained(id) {
+        return facts.read(id, signal);
+      }));
+      assertCurrent();
+      if (
+        rows.every(function recorded(row): row is IndexEntry {
+          return row !== undefined;
+        })
+      ) {
+        return rows;
+      }
+      throw error;
+    }
+  }
+
+  #mergeRoutingMetadata(row: IndexEntry, current?: IndexEntry): IndexEntry {
+    return current
+      ? {
+        ...row,
+        status: current.status,
+        retry: current.retry,
+        activity: current.activity,
+        activityAuthority: current.activityAuthority,
+        attention: current.attention,
+      }
+      : row;
   }
 
   #start(retainedSessions: readonly SessionID[] = []): Promise<void> {
@@ -1033,20 +1142,8 @@ export class OpencodeV1Adapter implements Adapter {
     for (const id of ids) {
       const row = await facts.read(id, signal);
       signal.throwIfAborted();
-      if (!row) continue;
-      const current = this.#cache.row(id);
-      this.#remember(
-        current
-          ? {
-            ...row,
-            status: current.status,
-            retry: current.retry,
-            activity: current.activity,
-            activityAuthority: current.activityAuthority,
-            attention: current.attention,
-          }
-          : row,
-      );
+      if (!row || this.#retired.has(id)) continue;
+      this.#remember(this.#mergeRoutingMetadata(row, this.#cache.row(id)));
     }
   }
   #reportSessions(entries: IndexEntry[], complete = false): void {
@@ -2108,6 +2205,7 @@ export class OpencodeV1Adapter implements Adapter {
     if (!this.#current(controller)) return;
     const sink = this.#sink;
     this.#hydrated.clear();
+    this.#routingSample = undefined;
     this.#unknownAppendBase.clear();
     this.#records.release();
     this.#reverts.clear();
@@ -2847,7 +2945,7 @@ export class OpencodeV1Adapter implements Adapter {
       // Pending input is mandatory demand even when no view has acquired the
       // asking session. Use the same keyed routing owner as cold inventory.
       try {
-        await this.#hydrate([sessionID], controller.signal);
+        await this.#hydrate([sessionID], controller.signal, true);
       } catch (error) {
         if (!this.#current(controller)) return;
         // Unavailable routing cannot discard an authoritative received request.

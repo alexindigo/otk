@@ -9,7 +9,7 @@ import { cfg } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
 import type { Storage } from "@otk/contract";
-import { hydratedFacts } from "../hydrated-facts.ts";
+import { opencodeV1SessionID as ids } from "../ids.ts";
 
 /** One adapter whose routing metadata is current or unavailable. */
 test("V1 storage failure cannot veto permission or question retirement", async () => {
@@ -194,24 +194,13 @@ async function routedAdapter(
       return Promise.resolve({});
     },
   };
-  const nativeFacts = hydratedFacts(factStorage);
   const digest: DigestPort = {
     start: () => Promise.resolve(),
     stop: () => Promise.resolve(),
     projects: () => Promise.resolve({ projects: [], hints: [] }),
     catalog: () => Promise.reject(new Error("No population catalog")),
-    async hydrate(ids, signal) {
-      if (unavailable) {
-        return Promise.reject(new Error("Metadata unavailable"));
-      }
-      const rows = ids.map(function nativeSession(id) {
-        return id === child.id ? child : parent;
-      });
-      await nativeFacts.remember(rows, signal ?? new AbortController().signal);
-      for (const [i, id] of ids.entries()) {
-        hydrated.push(id);
-        index.upsertMetadata(rows[i]);
-      }
+    hydrate() {
+      return Promise.reject(new Error("Routing reentered the private worker"));
     },
     read: ((kind) => {
       // The first question list establishes its directory inventory authority.
@@ -244,6 +233,23 @@ async function routedAdapter(
       const path = new URL(String(input)).pathname;
       if (path === "/global/health") {
         return Promise.resolve(Response.json({ version: "1.18.34" }));
+      }
+      if (path === "/session/parent" || path === "/session/child") {
+        if (unavailable) {
+          return Promise.resolve(new Response(null, { status: 503 }));
+        }
+        const row = path.endsWith("/child") ? child : parent;
+        hydrated.push(row.id);
+        return Promise.resolve(Response.json({
+          id: ids.decode(row.id),
+          parentID: "parentID" in row && row.parentID
+            ? ids.decode(row.parentID)
+            : undefined,
+          directory: row.directory,
+          projectID: row.projectID,
+          title: row.title,
+          time: { created: row.timeCreated, updated: row.timeUpdated },
+        }));
       }
       assertEquals(path, "/global/event");
       return Promise.resolve(

@@ -11,7 +11,12 @@ import type { Info, RawPart, Session } from "./types.ts";
 import type { UsageMessage } from "@otk/protocol";
 import { reportedNumber, reportedTokens } from "./usage-values.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
-import { runningDirectories, terminalSessions } from "./db-hints.ts";
+import {
+  lookupNativeMetadata,
+  runningDirectories,
+  sessionSampleMatches,
+  terminalSessions,
+} from "./db-hints.ts";
 import { readMessageClock } from "./message-clock.ts";
 import { nativeFileIdentity } from "./native-file-identity.ts";
 import { HistoryReader } from "./history.ts";
@@ -55,6 +60,34 @@ export class BootstrapDb {
     } catch (e) {
       this.close();
       this.diagnostic("warn", "harness db: using API fallback", e);
+    }
+  }
+  get routingReadable(): boolean {
+    if (!this.#db) return false;
+    try {
+      return nativeFileIdentity(this.file) === this.#identity;
+    } catch {
+      return false;
+    }
+  }
+
+  routingMetadata(
+    ids: readonly string[],
+    sample: readonly Pick<Session, "id" | "directory">[],
+  ): ReturnType<typeof lookupNativeMetadata> | undefined {
+    const db = this.#db;
+    if (!db || !this.routingReadable) return;
+    try {
+      db.exec("BEGIN");
+      try {
+        if (!sessionSampleMatches(db, sample)) return;
+        const entries = lookupNativeMetadata(db, ids);
+        if (this.routingReadable) return entries;
+      } finally {
+        db.exec("ROLLBACK");
+      }
+    } catch {
+      // The keyed API can still prove routing when the native file is unusable.
     }
   }
   /** A held native session is a point witness for the existing read-only file. */

@@ -267,6 +267,32 @@ test("V1 A10 scan and keyed outcomes preserve source-proven terminal evidence", 
     f.close();
   }
 });
+test("V1 keyed outcomes prove a cold reader by the requested identity", async function testKeyedOutcomeSource() {
+  const f = await fixture();
+  const signal = new AbortController().signal;
+  const id = "opcv1-ses_one" as SessionID;
+  function noPopulation() {
+    throw new Error("Keyed outcomes must not request the native catalog");
+  }
+  try {
+    f.seed("answer", .25, 10);
+    f.duringCatalog(noPopulation);
+    const { items } = await f.sink.readTerminalOutcomes({ ids: [id] }, signal);
+    assertEquals(items.map(({ id, terminal }) => [id, terminal?.terminal]), [
+      [id, 20],
+    ]);
+    f.restart();
+    f.native.exec("UPDATE session SET directory='/foreign'");
+    f.duringCatalog(noPopulation);
+    assertEquals(
+      await f.sink.readTerminalOutcomes({ ids: [id] }, signal),
+      { items: [] },
+    );
+    assertEquals(f.queries.scans, 0);
+  } finally {
+    f.close();
+  }
+});
 test("V1 A10 terminal inventory rejects a replaced native file before certifying the cut", async function testTerminalSourceReplacement() {
   const f = await fixture();
   const signal = new AbortController().signal;

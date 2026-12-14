@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DatabaseSync } from "node:sqlite";
 import type { SessionMetadata, TerminalEvidence } from "@otk/protocol";
-import type { Info } from "./types.ts";
+import type { Info, Session } from "./types.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 
 /** Completion/error is terminal evidence; an unfinished latest call is not. */
@@ -68,7 +68,7 @@ export function nativeMetadata(row: Record<string, unknown>): SessionMetadata {
 }
 
 /** Older V1 databases do not record an agent on the session. */
-export function sessionProjection(db: DatabaseSync): string {
+function sessionMetadataProjection(db: DatabaseSync): string {
   const columns = db.prepare("PRAGMA table_info(session)").all();
   const agent = columns.some((row) => row.name === "agent")
     ? "s.agent"
@@ -76,9 +76,34 @@ export function sessionProjection(db: DatabaseSync): string {
   const marker = columns.some((row) => row.name === "metadata")
     ? `json_extract(s.metadata,'$."otk.task-create"')`
     : "NULL";
-  return `s.id,s.parent_id,s.directory,s.project_id,s.title,s.time_created,s.time_updated,s.time_archived,${agent},${
-    terminalProjection("s")
-  },${marker} AS task_create_marker`;
+  return `s.id,s.parent_id,s.directory,s.project_id,s.title,s.time_created,s.time_updated,s.time_archived,${agent},${marker} AS task_create_marker`;
+}
+
+export function sessionProjection(db: DatabaseSync): string {
+  return `${sessionMetadataProjection(db)},${terminalProjection("s")}`;
+}
+
+/** Keyed native routing never requires catalog or message enumeration. */
+export function lookupNativeMetadata(
+  db: DatabaseSync,
+  sessions: readonly string[],
+): SessionMetadata[] {
+  return db.prepare(
+    `SELECT ${
+      sessionMetadataProjection(db)
+    } FROM session s JOIN json_each(?) wanted ON wanted.value=s.id ORDER BY s.id`,
+  ).all(JSON.stringify(sessions.map(ids.decode))).map(nativeMetadata);
+}
+
+export function sessionSampleMatches(
+  db: DatabaseSync,
+  sample: readonly Pick<Session, "id" | "directory">[],
+): boolean {
+  if (!sample.length) return !db.prepare("SELECT 1 FROM session LIMIT 1").get();
+  const find = db.prepare("SELECT 1 FROM session WHERE id=? AND directory=?");
+  return sample.every(function reported(row) {
+    return !!find.get(row.id, row.directory);
+  });
 }
 
 /** Bounded positive terminal inventory, never bodies or unfinished candidates. */

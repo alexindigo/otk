@@ -102,6 +102,43 @@ test("a held message clock uses only the matching native file and directory", as
   }
 });
 
+test("keyed routing reads only identities from the proven native file", async function testKeyedRoutingProof() {
+  const file = await fixture(), native = new DatabaseSync(file);
+  try {
+    native.exec(`
+      CREATE TABLE session (id TEXT, parent_id TEXT, project_id TEXT, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER);
+      CREATE TABLE message (id TEXT, session_id TEXT, data TEXT);
+      INSERT INTO session VALUES
+        ('parent', NULL, 'project', 'Parent', '/workspace', 1, 1, NULL),
+        ('child', 'parent', 'project', 'Child', '/workspace', 2, 3, NULL);
+    `);
+  } finally {
+    native.close();
+  }
+  const reader = new BootstrapDb(file);
+  const witness = [{ id: "parent", directory: "/workspace" }];
+  try {
+    assertEquals(
+      reader.routingMetadata(["opcv1-child"], [{
+        id: "parent",
+        directory: "/foreign",
+      }]),
+      undefined,
+    );
+    assertEquals(reader.routingMetadata(["opcv1-absent"], witness), []);
+    assertEquals(
+      reader.routingMetadata(["opcv1-child"], witness)?.map(function link(row) {
+        return [row.id, row.parentID];
+      }),
+      [["opcv1-child", "opcv1-parent"]],
+    );
+    await Deno.rename(file, `${file}.retired`);
+    assertEquals(reader.routingMetadata(["opcv1-child"], witness), undefined);
+  } finally {
+    reader.close();
+  }
+});
+
 test("bootstrap DB degrades on missing schema without creating a missing database", async () => {
   const missing = await fixture(), reader = new BootstrapDb(missing);
   assertEquals(reader.possiblyRunningDirectories(0), undefined);
