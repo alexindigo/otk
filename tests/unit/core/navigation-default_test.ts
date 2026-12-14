@@ -4,6 +4,7 @@ import type { HarnessCore } from "@otk/harness";
 import type { IndexMetadata, ProjectStatus } from "@otk/protocol";
 import {
   NavigationDefault,
+  projectDefaultResult,
   rememberedOutcome,
 } from "../../../core/features/navigation-default.ts";
 import { SessionHierarchy } from "../../../core/index/session-hierarchy.ts";
@@ -388,3 +389,38 @@ for (const change of ["deleted", "moved", "cyclic"] as const) {
     assertEquals(await pending, { destination: "tstv1-new" });
   });
 }
+
+Deno.test("navigation.default returns taskDestination in one call when taskDestination resolver is provided", async () => {
+  const f = fixture();
+  const node = f.hierarchy.node("tstv1-new")!;
+  const destination = { directory: "/repo", hierarchy: node };
+  assertEquals(
+    projectDefaultResult("tstv1-new", "selected", () => destination),
+    {
+      destination: "tstv1-new",
+      remembered: "selected",
+      taskDestination: destination,
+    },
+  );
+  const resolver = new NavigationDefault({
+    hierarchy: f.hierarchy,
+    scopes: () => ["/repo", "/repo/src"],
+    entries: (directory) => f.rows.filter((row) => row.directory === directory),
+    status: (id) => f.states.get(id) ?? "none",
+    taskDestination: (id) => id === "tstv1-new" ? destination : null,
+  });
+  assertEquals(
+    await resolver.resolve(f.core, {
+      directory: "/repo",
+      includeDestination: true,
+    }),
+    {
+      destination: "tstv1-new",
+      taskDestination: destination,
+    },
+  );
+  assertEquals(
+    await resolver.resolve(f.core, { directory: "/repo" }),
+    { destination: "tstv1-new" },
+  );
+});
