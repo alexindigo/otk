@@ -102,7 +102,7 @@ Deno.test("replacement fences reports and reads and joins before creating the ne
   connections[0].report({ cursor: "discard" });
   connections[0].sourceChanged();
   result.resolve({ served: true, value: "old" });
-  await assertRejects(() => read, DOMException);
+  assertEquals(await read, { served: false });
   assertEquals(calls, ["setup", "spawn:1", "close:1"]);
   close.resolve();
   assertEquals(
@@ -123,6 +123,60 @@ Deno.test("replacement fences reports and reads and joins before creating the ne
     "spawn:2",
     "close:2",
   ]);
+});
+
+Deno.test("reader replacement preserves caller cancellation and real read errors", async function testCancellation() {
+  const life = new AbortController();
+  const cancelled = new DOMException("Caller cancelled", "AbortError");
+  const started = Promise.withResolvers<void>();
+  const failed = new Error("Native read failed");
+  const owner = new ReaderGenerations({
+    name: "test-reader",
+    capability: {
+      setup: () => Promise.resolve({ setup: null }),
+      reads: ["history.entry"],
+    },
+    spawn() {
+      return {
+        read({ input }, signal) {
+          if (input === "error") return Promise.reject(failed);
+          signal.throwIfAborted();
+          started.resolve();
+          return new Promise((_, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), {
+              once: true,
+            });
+          });
+        },
+        close: () => Promise.resolve(),
+        terminate() {
+          throw new Error("cooperative reader must not be terminated");
+        },
+      };
+    },
+    report() {},
+    diagnostic(error) {
+      throw error;
+    },
+  });
+  try {
+    await owner.replace();
+    const failure = await assertRejects(() =>
+      owner.read({ member: "history.entry", input: "error" }, life.signal)
+    );
+    assertEquals(failure, failed);
+    const reading = owner.read(
+      { member: "history.entry", input: {} },
+      life.signal,
+    );
+    await started.promise;
+    life.abort(cancelled);
+    await owner.replace();
+    const aborted = await assertRejects(() => reading, DOMException);
+    assertEquals(aborted, cancelled);
+  } finally {
+    await owner.stop();
+  }
 });
 
 Deno.test("reader stop terminates after a missed join and does not wait for cancelled setup", async function testStop() {

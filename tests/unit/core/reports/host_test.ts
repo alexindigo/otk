@@ -2254,6 +2254,70 @@ Deno.test("host starts and replaces the reader, falls back on its missing reads 
   ]);
 });
 
+Deno.test("a host read interrupted by reader replacement uses the adapter fallback", async function testReaderFallback() {
+  const entered = Promise.withResolvers<void>();
+  let fallback = 0;
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "index.background": {
+        reads: ["history.entry"],
+        setup: () => Promise.resolve({ setup: null }),
+      },
+      history: {
+        entry() {
+          fallback++;
+          return Promise.resolve({});
+        },
+        list: () => Promise.resolve({ items: [] }),
+        attachment: () =>
+          Promise.resolve({
+            attachment: { name: "f", mime: "m", dataBase64: "" },
+          }),
+        attachments: () => Promise.resolve({ items: [] }),
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    {
+      spawn() {
+        return {
+          read(_input, signal) {
+            entered.resolve();
+            return new Promise((_, reject) => {
+              signal.addEventListener("abort", () => reject(signal.reason), {
+                once: true,
+              });
+            });
+          },
+          close: () => Promise.resolve(),
+          terminate() {
+            throw new Error("cooperative reader must join");
+          },
+        };
+      },
+      report() {},
+    },
+  );
+  try {
+    await f.harness.core.start(f.sink);
+    const { signal } = new AbortController();
+    const history = f.harness.capabilities.history!;
+    const reading = history.entry(id, "m", signal);
+    void reading.catch(() => {});
+    await entered.promise;
+    f.readerSetupChanged();
+    assertEquals(await reading, undefined);
+    assertEquals(fallback, 1);
+    assertEquals(signal.aborted, false);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
 Deno.test("host advertises complete declared groups and retains their identity", async function testGroupDeclarations() {
   const { harness, sink, declare } = fixture(undefined, true, environment, {
     commands: {

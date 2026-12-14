@@ -111,6 +111,10 @@ interface QueuedDeletion {
 type Command = ToWorker extends infer T
   ? T extends ToWorker ? Omit<T, "run" | "id"> : never
   : never;
+
+/** An intentional lifecycle change, distinct from a caller abort or worker failure. */
+class ReaderGenerationEnded extends StoppedError {}
+
 /** Serving-isolate transport only. All native and derived SQLite stays in the worker. */
 export class DigestBridge implements DigestPort {
   #adapterArea?: ReturnType<typeof openInstanceStorage>;
@@ -267,7 +271,7 @@ export class DigestBridge implements DigestPort {
   }
   start(): Promise<void> {
     if (this.#stop) {
-      return Promise.reject(new StoppedError("Digest bridge is stopped"));
+      return Promise.reject(new ReaderGenerationEnded("Digest bridge stopped"));
     }
     clearTimeout(this.#retry);
     this.#retry = undefined;
@@ -277,7 +281,7 @@ export class DigestBridge implements DigestPort {
   #replaceReader(worker: Worker): void {
     if (this.#stop || this.#replacement || worker !== this.#worker) return;
     this.#running = false;
-    const error = new StoppedError("Reader generation replaced");
+    const error = new ReaderGenerationEnded("Reader generation replaced");
     for (const pending of this.#pending.values()) pending.reject(error);
     this.#pending.clear();
     for (const shared of this.#shared.values()) shared.controller.abort(error);
@@ -561,13 +565,17 @@ export class DigestBridge implements DigestPort {
       }
     }
   }
-  #request<T>(
+  async #request<T>(
     command: Command,
     signal: AbortSignal,
     reduce: (value: FromWorker) => { value: T } | undefined,
     promotion?: AbortSignal,
   ): Promise<T> {
     signal.throwIfAborted();
+    if (this.#stop) throw new ReaderGenerationEnded("Digest bridge stopped");
+    if (this.#replacement) {
+      throw new ReaderGenerationEnded("Reader generation replaced");
+    }
     const gate = Promise.withResolvers<T>();
     const id = this.#id + 1;
     const worker = this.#worker, run = this.#run;
@@ -614,12 +622,32 @@ export class DigestBridge implements DigestPort {
       this.#pending.delete(id);
       gate.reject(error);
     }
-    return gate.promise.finally(() => {
+    try {
+      return await gate.promise;
+    } finally {
       signal.removeEventListener("abort", abort);
       promotion?.removeEventListener("abort", promote);
-    });
+    }
   }
   async admission(
+    signal: AbortSignal,
+    lane: import("@otk/harness").NativeReadLane,
+  ): Promise<() => void> {
+    for (;;) {
+      signal.throwIfAborted();
+      try {
+        return await this.#acquireAdmission(signal, lane);
+      } catch (error) {
+        signal.throwIfAborted();
+        if (this.#stop || !(error instanceof ReaderGenerationEnded)) {
+          throw error;
+        }
+        // Foreground work still needs a permit. Requeue on the new owner;
+        // the retired worker never transfers its permits across generations.
+      }
+    }
+  }
+  async #acquireAdmission(
     signal: AbortSignal,
     lane: import("@otk/harness").NativeReadLane,
   ): Promise<() => void> {
@@ -830,6 +858,20 @@ export class DigestBridge implements DigestPort {
     );
   }
   async readMember(
+    request: ReaderReadInput,
+    signal: AbortSignal,
+  ): Promise<ReaderReadResult> {
+    signal.throwIfAborted();
+    if (this.#stop) return { served: false };
+    try {
+      return await this.#readCurrentMember(request, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof ReaderGenerationEnded) return { served: false };
+      throw error;
+    }
+  }
+  async #readCurrentMember(
     { member, input }: ReaderReadInput,
     signal: AbortSignal,
   ): Promise<ReaderReadResult> {
@@ -1245,13 +1287,13 @@ export class DigestBridge implements DigestPort {
   }
   #scheduleDirty(): void {
     if (
-      this.#worker && !this.#stop && this.#dirty.size &&
+      this.#running && !this.#stop && this.#dirty.size &&
       !this.#dirtyScheduled && !this.#dirtyInFlight
     ) {
       this.#dirtyScheduled = true;
       this.#task(() => {
         this.#dirtyScheduled = false;
-        if (!this.#worker || this.#stop || this.#dirtyInFlight) return;
+        if (!this.#running || this.#stop || this.#dirtyInFlight) return;
         const connection = this.#connection;
         const queued = [...this.#dirty.values()].slice(
           0,
@@ -1381,12 +1423,12 @@ export class DigestBridge implements DigestPort {
   async #close(): Promise<void> {
     this.#adapterArea?.close();
     this.#adapterArea = undefined;
-    this.#opening?.abort(new StoppedError("Digest bridge stopped"));
+    const released = new ReaderGenerationEnded("Digest bridge stopped");
+    this.#opening?.abort(released);
     clearTimeout(this.#retry);
     this.#retry = undefined;
     this.#running = false;
     if (this.#replacement) await this.#replacement;
-    const released = new StoppedError("Digest bridge stopped");
     // Retire caller authority immediately; joining worker cleanup must not leave
     // startup or other read gates able to resolve from a late accepted frame.
     for (const pending of this.#pending.values()) pending.reject(released);
