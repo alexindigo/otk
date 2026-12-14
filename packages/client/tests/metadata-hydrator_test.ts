@@ -20,6 +20,8 @@ import {
   MetadataHydrator,
   planNextHydrationStep,
   projectScopesKey,
+  sessionsHydrationStamp,
+  tasksAttemptStamp,
 } from "../metadata-hydrator.ts";
 
 const defaultSettings: HydrationSettings = {
@@ -491,5 +493,210 @@ Deno.test("MetadataHydrator sends no tasks.list for task lists an inbox snapshot
   assertEquals(calls.filter((call) => call.startsWith("projectTasks")), [
     "projectTasks:/view",
   ]);
+  hydrator.stop();
+});
+
+Deno.test("sessionsHydrationStamp ignores churning counts while historyPending and restores full stamp once clear", () => {
+  const s1 = summary("/other", { lastActivity: 100, sessionCount: 1 });
+  const s2 = summary("/other", { lastActivity: 900, sessionCount: 20 });
+  const sScope = summary("/other", {
+    lastActivity: 900,
+    sessionCount: 20,
+    scopes: ["/other", "/other-wt"],
+  });
+  assertEquals(
+    sessionsHydrationStamp(s1, defaultSettings, true),
+    sessionsHydrationStamp(s2, defaultSettings, true),
+  );
+  assertEquals(
+    sessionsHydrationStamp(s2, defaultSettings, true) !==
+      sessionsHydrationStamp(sScope, defaultSettings, true),
+    true,
+  );
+  assertEquals(
+    sessionsHydrationStamp(s1, defaultSettings, false) !==
+      sessionsHydrationStamp(s2, defaultSettings, false),
+    true,
+  );
+  assertEquals(
+    sessionsHydrationStamp(s2, defaultSettings, true) !==
+      sessionsHydrationStamp(s2, defaultSettings, false),
+    true,
+  );
+});
+
+Deno.test("tasksAttemptStamp keys attempts by taskVersion, tasksPageSize, and cursor", () => {
+  const v1 = summary("/p", { taskVersion: 1 });
+  const v2 = summary("/p", { taskVersion: 2 });
+  assertEquals(
+    tasksAttemptStamp(v1, defaultSettings, undefined),
+    JSON.stringify([1, 50, null]),
+  );
+  assertEquals(
+    tasksAttemptStamp(v1, defaultSettings, "0:t1") !==
+      tasksAttemptStamp(v1, defaultSettings, undefined),
+    true,
+  );
+  assertEquals(
+    tasksAttemptStamp(v1, defaultSettings, undefined) !==
+      tasksAttemptStamp(v2, defaultSettings, undefined),
+    true,
+  );
+  assertEquals(
+    tasksAttemptStamp(v1, { tasksPageSize: 25 }, undefined) !==
+      tasksAttemptStamp(v1, defaultSettings, undefined),
+    true,
+  );
+});
+
+Deno.test("MetadataHydrator hydrates other project sessions once while historyPending and reconciles once when cleared", async () => {
+  const cache = new LocalCache("http://localhost:1504", {
+    storage: createMemoryCacheStorage(),
+    principalStore: fakePrincipalStore(),
+    now: () => 10,
+  });
+  cache.setPrincipal("alice");
+  cache.setHistoryPending(true);
+  const calls: string[] = [];
+  const rpc: HydrationRpc = {
+    taskSessions: () => Promise.resolve([]),
+    projectSessions: (dir) => {
+      calls.push(`projectSessions:${dir}`);
+      return Promise.resolve(listPage([]));
+    },
+    projectTasks: () => Promise.resolve([]),
+  };
+  const hydrator = new MetadataHydrator({
+    cache,
+    rpc,
+    settings: defaultSettings,
+    historyPending: true,
+  });
+  const baseCur = summary("/cur", {
+    taskVersion: 0,
+    lastActivity: 1000,
+    sessionCount: 1,
+  });
+  const initialOther = summary("/other", {
+    taskVersion: 0,
+    lastActivity: 100,
+    sessionCount: 1,
+  });
+  const initialSummaries = { "/cur": baseCur, "/other": initialOther };
+  hydrator.deliver(
+    initialSummaries,
+    deliveredProjectTasks({
+      summaries: initialSummaries,
+      tasks: [],
+      covered: "/cur",
+    }),
+  );
+  // Simulate 20 incremental v2-historical-publication chunks updating sessionCount/lastActivity.
+  for (let i = 1; i <= 20; i++) {
+    const other = summary("/other", {
+      taskVersion: 0,
+      lastActivity: 100 + i * 10,
+      sessionCount: i,
+    });
+    hydrator.sync({
+      currentDirectory: "/cur",
+      summaries: { "/cur": baseCur, "/other": other },
+      tasks: [],
+      historyPending: true,
+    });
+    await hydrator.drain();
+  }
+  assertEquals(calls, ["projectSessions:/other"]);
+
+  // Transition historyPending -> false: cached stamp (110 / 1) differs from final (300 / 20),
+  // so exactly 1 reconciliation sessions.list runs and then stops.
+  cache.setHistoryPending(false);
+  hydrator.setHistoryPending(false);
+  await hydrator.drain();
+  assertEquals(calls, ["projectSessions:/other", "projectSessions:/other"]);
+
+  // Subsequent sync with unchanged final summary triggers 0 additional RPCs.
+  hydrator.sync({
+    currentDirectory: "/cur",
+    summaries: {
+      "/cur": baseCur,
+      "/other": summary("/other", {
+        taskVersion: 0,
+        lastActivity: 300,
+        sessionCount: 20,
+      }),
+    },
+    tasks: [],
+  });
+  await hydrator.drain();
+  assertEquals(calls, ["projectSessions:/other", "projectSessions:/other"]);
+  hydrator.stop();
+});
+
+Deno.test("MetadataHydrator does not tight-loop on a rejecting tasks.list RPC", async () => {
+  const cache = new LocalCache("http://localhost:1505", {
+    storage: createMemoryCacheStorage(),
+    principalStore: fakePrincipalStore(),
+    now: () => 10,
+  });
+  cache.setPrincipal("alice");
+  const calls: string[] = [];
+  let failTasks = true;
+  const rpc: HydrationRpc = {
+    taskSessions: () => Promise.resolve([]),
+    projectSessions: () => Promise.resolve(listPage([])),
+    projectTasks: (dir) => {
+      calls.push(`projectTasks:${dir}`);
+      if (failTasks && calls.length < 10) {
+        return Promise.reject(new Error("transient tasks.list failure"));
+      }
+      return Promise.resolve([]);
+    },
+  };
+  const hydrator = new MetadataHydrator({
+    cache,
+    rpc,
+    settings: defaultSettings,
+  });
+  const summaries = {
+    "/cur": summary("/cur", { taskVersion: 1 }),
+  };
+  hydrator.sync({ currentDirectory: "/cur", summaries, tasks: [] });
+  await hydrator.drain();
+  assertEquals(calls, ["projectTasks:/cur"]);
+
+  // Re-syncing the same taskVersion does not retry the failed call.
+  hydrator.sync({ currentDirectory: "/cur", summaries, tasks: [] });
+  await hydrator.drain();
+  assertEquals(calls, ["projectTasks:/cur"]);
+
+  // Bumping taskVersion allows a fresh attempt.
+  failTasks = false;
+  hydrator.sync({
+    currentDirectory: "/cur",
+    summaries: { "/cur": summary("/cur", { taskVersion: 2 }) },
+    tasks: [],
+  });
+  await hydrator.drain();
+  assertEquals(calls, ["projectTasks:/cur", "projectTasks:/cur"]);
+
+  // reset() clears attempted tasks so a previously failed version can retry cleanly.
+  failTasks = true;
+  hydrator.sync({
+    currentDirectory: "/cur",
+    summaries: { "/cur": summary("/cur", { taskVersion: 3 }) },
+    tasks: [],
+  });
+  await hydrator.drain();
+  assertEquals(calls.length, 3);
+  hydrator.reset();
+  failTasks = false;
+  hydrator.sync({
+    currentDirectory: "/cur",
+    summaries: { "/cur": summary("/cur", { taskVersion: 3 }) },
+    tasks: [],
+  });
+  await hydrator.drain();
+  assertEquals(calls.length, 4);
   hydrator.stop();
 });
