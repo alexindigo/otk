@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import { hostedNativePages } from "./hosted-native-pages.ts";
 import {
   assert,
   assertEquals,
@@ -438,7 +439,6 @@ Deno.test("V1 retained outcomes compose with native history in ten-row pages wit
     );
   };
   const transcript = new Transcript({
-    publication: testPublication(settings.messages),
     reader,
     raw: () =>
       Promise.resolve({
@@ -458,22 +458,30 @@ Deno.test("V1 retained outcomes compose with native history in ten-row pages wit
         archived: false,
       }),
     decorate: (message) => message,
-    summaries: () => ({}),
     metadata: () => Promise.resolve({ boundaries: [], prompt: { id: "m12" } }),
     retained: (id, before, limit) => retained.page(id, before, limit),
   });
+  const { core } = hostedNativePages(
+    transcript,
+    settings,
+    testPublication(settings.messages),
+  );
   const all: string[] = [];
   let before: string | undefined;
-  do {
-    const page = await transcript.page("opcv1-s", before);
-    assert(page.items.length <= 10);
-    all.push(...page.items.map((message) => message.id));
-    before = page.older ?? undefined;
-    assert(all.length <= 32, "pagination must advance");
-  } while (before);
-  assertEquals(all.length, 32);
-  assertEquals(new Set(all).size, 32);
-  transcript.release();
+  try {
+    do {
+      const page = await core.listMessages("opcv1-s", { before });
+      assert(page.items.length <= 10);
+      all.push(...page.items.map((message) => message.id));
+      before = page.older ?? undefined;
+      assert(all.length <= 32, "pagination must advance");
+    } while (before);
+    assertEquals(all.length, 32);
+    assertEquals(new Set(all).size, 32);
+  } finally {
+    transcript.release();
+    await core.stop();
+  }
   // Retained-only visible pages must not displace the native prompt anchor in
   // independently composed adapters without the application's metadata worker.
   const standaloneReader = new Messages(reader.client, () => "/p");
@@ -486,12 +494,18 @@ Deno.test("V1 retained outcomes compose with native history in ten-row pages wit
     reader: standaloneReader,
     metadata: undefined,
   });
+  const standaloneHost = hostedNativePages(
+    standalone,
+    settings,
+    testPublication(settings.messages),
+  );
   try {
-    const page = await standalone.page("opcv1-s");
+    const page = await standaloneHost.core.listMessages("opcv1-s", {});
     assert(page.items.every((row) => row.role === "context"));
     assertEquals(page.prompt?.id, "m12");
   } finally {
     standalone.release();
+    await standaloneHost.core.stop();
   }
 });
 

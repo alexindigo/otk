@@ -4,6 +4,7 @@ import type {
   PartFact,
   SessionID,
   ToolCallFact,
+  TranscriptReport,
 } from "@otk/contract";
 import type { mapMessage, mapPart } from "./map.ts";
 import { activityText } from "./records.ts";
@@ -12,6 +13,36 @@ import type { RawPart } from "./types.ts";
 type MappedMessage = ReturnType<typeof mapMessage>;
 type MappedPart = ReturnType<typeof mapPart>;
 type MappedToolCall = Extract<MappedPart, { kind: "tool" }>["call"];
+
+export function messageChange(
+  message: MappedMessage,
+  native?: readonly RawPart[],
+): Omit<TranscriptReport, "stream" | "session"> {
+  return { upsert: { messages: [transcriptMessageFact(message, native)] } };
+}
+
+export function partChange(
+  message: string,
+  mapped: MappedPart,
+  raw?: RawPart,
+  lastOutput?: number,
+): Omit<TranscriptReport, "stream" | "session"> {
+  const part = transcriptPartFact(mapped, raw);
+  return {
+    upsert: { parts: [{ message, part }] },
+    ...(lastOutput !== undefined && { clocks: [{ message, lastOutput }] }),
+    ...((part.kind === "text" || part.kind === "reasoning") && raw &&
+        raw.time?.start === undefined && raw.text !== undefined
+      ? {
+        final: [{
+          key: { message, part: part.id },
+          text: raw.text,
+          kind: part.kind,
+        }],
+      }
+      : {}),
+  };
+}
 
 function toolFact(call: MappedToolCall): ToolCallFact {
   const {

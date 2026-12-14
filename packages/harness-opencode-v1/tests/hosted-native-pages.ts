@@ -65,9 +65,12 @@ export function hostedNativePages(
   );
   return {
     core,
-    async start(id: SessionID) {
+    async start(
+      id: SessionID,
+      invalidate: (value: unknown) => void = () => {},
+    ) {
       await core.start({
-        invalidate() {},
+        invalidate,
         connection() {},
         indexReset() {},
         indexUpsert() {},

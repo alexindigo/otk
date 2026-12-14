@@ -14,7 +14,7 @@ import {
   sourceAt,
   type TerminalEvidence,
 } from "@otk/protocol";
-import type { ContentOp, RevertInfo, Todo } from "@otk/protocol";
+import type { RevertInfo, Todo } from "@otk/protocol";
 import type { SessionMetadata as IndexEntry } from "@otk/protocol";
 import type {
   Adapter,
@@ -115,8 +115,11 @@ import { sessionCreation } from "./session-creation.ts";
 import { sessionDirectory } from "./directory.ts";
 import { Messages } from "./messages.ts";
 import { connectionPublication } from "./publication.ts";
+import { historyEntryFact } from "./history-mapping.ts";
 import { NativeTextReports } from "./transcript-reports.ts";
 import {
+  messageChange,
+  partChange,
   transcriptMessageFact,
   transcriptPartFact,
 } from "./transcript-facts.ts";
@@ -421,16 +424,14 @@ export class OpencodeV1Adapter implements Adapter {
         if (after) this.#questionFresh.set(after.request.id, this.#connection);
         const old = before?.request.sessionID, next = after?.request.sessionID;
         if (old && old !== next) {
-          this.#sink?.content(old, {
-            op: "question.remove",
-            sessionID: old,
-            requestID: before!.request.id,
+          this.#sink?.requests(old, {
+            view: "question",
+            remove: [before!.request.id],
           });
         }
         if (after) {
-          this.#sink?.content(after.request.sessionID, {
-            op: "question.upsert",
-            request: after.request,
+          this.#sink?.requests(after.request.sessionID, {
+            upsert: [questionFact(after.request, true)],
           });
         }
         for (
@@ -477,10 +478,7 @@ export class OpencodeV1Adapter implements Adapter {
       cfg.messages.recoverypending,
       (id) => {
         if (!this.#stopped && this.#viewers.has(id)) {
-          this.#sink.content(
-            id,
-            { op: "stream.reconcile" },
-          );
+          this.#sink.transcript(id, { metadataIncomplete: true });
         }
       },
       (error) => this.diagnostic("warn", "message clock", error),
@@ -534,9 +532,6 @@ export class OpencodeV1Adapter implements Adapter {
         else this.#selectionIntents.release(ids.decode(id));
         this.#releaseRevert(id);
       },
-      reconciled: (id, messageID, partID) => {
-        if (partID === undefined) this.#replyOutput.release(id, messageID);
-      },
       reader: this.#messages,
       openText: (session, message, part) =>
         this.#textReports.openSource(session, message, part),
@@ -575,9 +570,6 @@ export class OpencodeV1Adapter implements Adapter {
           this.#records.seed(raw);
         }
         return message;
-      },
-      summaries: function noNativeTurnProjection() {
-        return {};
       },
       retained: async (id, before, limit) =>
         (await this.#retention.readPage(id, before, limit)).map(
@@ -1407,10 +1399,10 @@ export class OpencodeV1Adapter implements Adapter {
     };
     await this.#retention.retain({ ...record, message: resumed });
     if (this.#viewers.has(sessionID)) {
-      this.#sink?.content(sessionID, {
-        op: "message.upsert",
-        message: recordReference(resumed),
-      });
+      this.#sink?.transcript(
+        sessionID,
+        messageChange(recordReference(resumed)),
+      );
     }
   }
   #deliveries?: DeliveryBackfill;
@@ -1504,7 +1496,7 @@ export class OpencodeV1Adapter implements Adapter {
     this.#records.release(ids.decode(id));
     this.#selectionIntents.release(ids.decode(id));
     this.#releaseRevert(id);
-    this.#transcript.releaseView(id);
+    this.#transcript.release(id);
   }
   #directory(id: string): string | undefined {
     return this.#cache.row(id)?.directory;
@@ -1700,7 +1692,7 @@ export class OpencodeV1Adapter implements Adapter {
       error.facts.origin = failure.facts.origin;
     }
     if (this.#viewers.has(sessionID)) {
-      this.#sink.content(sessionID, { op: "message.upsert", message });
+      this.#sink.transcript(sessionID, messageChange(message));
     }
     // Retained failure and inline observation borrow one diagnostic. Launch
     // failures consume their existing token; preparation failures have no launch.
@@ -2677,25 +2669,13 @@ export class OpencodeV1Adapter implements Adapter {
     for (const [key, pending] of this.#permissions) {
       if (pending.request.sessionID !== id) continue;
       this.#permissions.delete(key);
-      {
-        sink.content(id, {
-          op: "permission.remove",
-          requestID: key,
-          sessionID: id,
-        });
-      }
+      sink.requests(id, { remove: [key] });
     }
     for (const { request } of this.#questions.values()) {
       if (request.sessionID !== id) continue;
       const key = request.id;
       this.#question(key);
-      {
-        sink.content(id, {
-          op: "question.remove",
-          requestID: key,
-          sessionID: id,
-        });
-      }
+      sink.requests(id, { remove: [key], view: "question" });
     }
     if (!this.digest) {
       this.#retired.add(id);
@@ -2990,9 +2970,8 @@ export class OpencodeV1Adapter implements Adapter {
       if (!this.digest) this.#retired.delete(mapped.id);
       const previousCutoff = this.#reverts.get(mapped.id);
       if (session.revert && previousCutoff !== session.revert.messageID) {
-        sink.heldRepair?.(mapped.id, {
-          kind: "revert",
-          boundaryID: session.revert.messageID,
+        sink.transcript(mapped.id, {
+          invalid: { kind: "tail", from: session.revert.messageID },
         });
       }
       this.#transcript.observe(session);
@@ -3035,12 +3014,17 @@ export class OpencodeV1Adapter implements Adapter {
             !this.#viewers.has(mapped.id) ||
             this.#revertReads.get(mapped.id) !== local
           ) return;
-          sink.content(mapped.id, {
-            op: "session.revert",
-            boundaryID: revert?.boundaryID,
-            messageIDs: revert?.messageIDs ?? [],
-            files: revert?.files || [],
-            prompt: revert?.prompt,
+          sink.transcript(mapped.id, {
+            state: revert?.boundaryID
+              ? {
+                revert: {
+                  boundaryID: revert.boundaryID,
+                  messageIDs: revert.messageIDs ?? [],
+                  files: revert.files || [],
+                  prompt: revert.prompt && historyEntryFact(revert.prompt),
+                },
+              }
+              : { cleared: ["revert"] },
           });
         }).catch((error) => {
           if (!signal.aborted) {
@@ -3113,10 +3097,7 @@ export class OpencodeV1Adapter implements Adapter {
           turn.retryRecord = key;
         }
         if (this.#viewers.has(sessionID)) {
-          sink.content(sessionID, {
-            op: "message.upsert",
-            message: recordReference(message),
-          });
+          sink.transcript(sessionID, messageChange(recordReference(message)));
         }
       } else if (status.type === "busy") {
         await this.#resumeRetry(sessionID);
@@ -3249,10 +3230,7 @@ export class OpencodeV1Adapter implements Adapter {
         message: retained,
       });
       if (this.#viewers.has(sessionID)) {
-        sink.content(sessionID, {
-          op: "message.upsert",
-          message: retained,
-        });
+        sink.transcript(sessionID, messageChange(retained));
       }
       this.#errors.native(sessionID, {
         failure: retainedFailure,
@@ -3278,17 +3256,10 @@ export class OpencodeV1Adapter implements Adapter {
       });
       if (previous !== sessionID) {
         if (previous) {
-          sink.content(previous, {
-            op: "permission.remove",
-            requestID: request.id,
-            sessionID: previous,
-          });
+          sink.requests(previous, { remove: [request.id] });
         }
       }
-      sink.content(sessionID, {
-        op: "permission.upsert",
-        request: mapped,
-      });
+      sink.requests(sessionID, { upsert: [permissionFact(mapped, true)] });
       await this.#errors.retainHistory(
         sessionID,
         `permission.ask:${request.id}`,
@@ -3307,11 +3278,7 @@ export class OpencodeV1Adapter implements Adapter {
       const previous = this.#permissions.get(String(p.requestID));
       this.#permissions.delete(String(p.requestID));
       const owner = previous?.request.sessionID ?? sessionID;
-      sink.content(owner, {
-        op: "permission.remove",
-        requestID: String(p.requestID),
-        sessionID: owner,
-      });
+      sink.requests(owner, { remove: [String(p.requestID)] });
       const key = `permission:${String(p.requestID)}`;
       await this.#errors.retainHistory(sessionID, key, async () => {
         const retained = await this.#retention.read(sessionID, key);
@@ -3332,10 +3299,7 @@ export class OpencodeV1Adapter implements Adapter {
           message,
         });
         if (this.#viewers.has(sessionID)) {
-          sink.content(sessionID, {
-            op: "message.upsert",
-            message: recordReference(message),
-          });
+          sink.transcript(sessionID, messageChange(recordReference(message)));
         }
       });
       return;
@@ -3383,10 +3347,7 @@ export class OpencodeV1Adapter implements Adapter {
           message,
         });
         if (this.#viewers.has(sessionID)) {
-          sink.content(sessionID, {
-            op: "message.upsert",
-            message: recordReference(message),
-          });
+          sink.transcript(sessionID, messageChange(recordReference(message)));
         }
       });
       return;
@@ -3544,28 +3505,26 @@ export class OpencodeV1Adapter implements Adapter {
     ) return;
     if (!this.#viewers.has(sessionID)) {
       if (type === "message.removed") {
-        sink.heldContent?.(sessionID, {
-          op: "message.remove",
-          messageID: String(p.messageID),
+        sink.transcript(sessionID, {
+          remove: { messages: [String(p.messageID)] },
         });
       } else if (type === "message.part.removed") {
-        sink.heldContent?.(sessionID, {
-          op: "part.remove",
-          messageID: String(p.messageID),
-          partID: String(p.partID),
+        sink.transcript(sessionID, {
+          remove: {
+            parts: [{ message: String(p.messageID), part: String(p.partID) }],
+          },
         });
       } else if (type === "message.part.updated" && raw && !reportedText) {
-        sink.content(sessionID, {
-          op: "part.upsert",
-          messageID: raw.messageID,
-          part: mapPart(raw),
-        }, [raw]);
+        sink.transcript(
+          sessionID,
+          partChange(raw.messageID, mapPart(raw), raw),
+        );
       }
       return;
     }
-    const content = (op: ContentOp, native?: readonly RawPart[]) => {
+    const report = (change: Parameters<Publication["transcript"]>[1]) => {
       if (this.#current(controller) && this.#viewers.has(sessionID)) {
-        sink.content(sessionID, op, native);
+        sink.transcript(sessionID, change);
       }
     };
     switch (type) {
@@ -3582,20 +3541,18 @@ export class OpencodeV1Adapter implements Adapter {
           );
           if (!this.#current(controller)) return;
           const boundaries = message.role === "assistant" ? message.parts : [];
-          content({
-            op: "message.upsert",
-            message: message.role === "assistant"
-              ? { ...message, parts: [] }
-              : message,
-          }, native.parts);
+          report(messageChange(
+            message.role === "assistant" ? { ...message, parts: [] } : message,
+            native.parts,
+          ));
           if (
             message.role === "assistant" &&
             this.#transcript.questionEdge(sessionID, message.replyTo)
           ) {
-            content({ op: "stream.reconcile" });
+            report({ metadataIncomplete: true });
           }
           for (const part of boundaries) {
-            content({ op: "part.upsert", messageID: message.id, part });
+            report(partChange(message.id, part));
           }
           if (
             message.role === "assistant" &&
@@ -3610,11 +3567,7 @@ export class OpencodeV1Adapter implements Adapter {
               controller.signal,
               (lastOutput) => {
                 if (this.#current(controller) && this.#viewers.has(sessionID)) {
-                  content({
-                    op: "message.clock",
-                    messageID,
-                    lastOutput,
-                  });
+                  report({ clocks: [{ message: messageID, lastOutput }] });
                 }
               },
             );
@@ -3622,7 +3575,7 @@ export class OpencodeV1Adapter implements Adapter {
         }
         break;
       case "message.removed":
-        content({ op: "message.remove", messageID: String(p.messageID) });
+        report({ remove: { messages: [String(p.messageID)] } });
         break;
       case "message.part.updated": {
         if (!raw) break;
@@ -3630,22 +3583,16 @@ export class OpencodeV1Adapter implements Adapter {
         // approval part inside plan_exit's agent-bearing user record.
         const intent = this.#selectionIntents.part(raw);
         if (record && (record.info.role === "user" || record.info.summary)) {
-          content({
-            op: "message.upsert",
-            message: mapMessage(record.info, record.parts),
-          }, record.parts);
+          report(
+            messageChange(mapMessage(record.info, record.parts), record.parts),
+          );
           break;
         }
         if (reportedText) break;
         const part = mapPart(raw);
         if (part.kind === "tool" && intent) part.call.selectionIntent = intent;
         const lastOutput = this.#replyOutput.time(sessionID, raw.messageID);
-        content({
-          op: "part.upsert",
-          messageID: raw.messageID,
-          part,
-          ...(lastOutput === undefined ? {} : { lastOutput }),
-        }, [raw]);
+        report(partChange(raw.messageID, part, raw, lastOutput));
         if (
           raw.tool === "question" && raw.state?.status !== "pending" &&
           this.#transcript.questionEdge(
@@ -3654,7 +3601,7 @@ export class OpencodeV1Adapter implements Adapter {
             true,
           )
         ) {
-          content({ op: "stream.reconcile" });
+          report({ metadataIncomplete: true });
         }
         break;
       }
@@ -3670,15 +3617,15 @@ export class OpencodeV1Adapter implements Adapter {
         if (changed) {
           const { message: record, part: raw } = changed;
           if (record.info.role === "user" || record.info.summary) {
-            content({
-              op: "message.upsert",
-              message: mapMessage(record.info, record.parts),
-            }, record.parts);
-          } else {content({
-              op: "part.upsert",
-              messageID: raw.messageID,
-              part: mapPart(raw),
-            }, [raw]);}
+            report(
+              messageChange(
+                mapMessage(record.info, record.parts),
+                record.parts,
+              ),
+            );
+          } else {
+            report(partChange(raw.messageID, mapPart(raw), raw));
+          }
           break;
         }
         if (
@@ -3697,10 +3644,10 @@ export class OpencodeV1Adapter implements Adapter {
         break;
       }
       case "message.part.removed":
-        content({
-          op: "part.remove",
-          messageID: String(p.messageID),
-          partID: String(p.partID),
+        report({
+          remove: {
+            parts: [{ message: String(p.messageID), part: String(p.partID) }],
+          },
         });
         {
           const record = this.#records.get(
@@ -3708,25 +3655,28 @@ export class OpencodeV1Adapter implements Adapter {
             String(p.messageID),
           );
           if (record && (record.info.role === "user" || record.info.summary)) {
-            content({
-              op: "message.upsert",
-              message: mapMessage(record.info, record.parts),
-            }, record.parts);
+            report(
+              messageChange(
+                mapMessage(record.info, record.parts),
+                record.parts,
+              ),
+            );
           }
         }
         break;
       case "todo.updated":
-        content({
-          op: "todo.set",
-          items: (p.todos as Todo[]).map((todo) => ({
-            content: todo.content,
-            status: todo.status,
-            priority: todo.priority,
-          })),
+        report({
+          state: {
+            todos: (p.todos as Todo[]).map((todo) => ({
+              content: todo.content,
+              status: todo.status,
+              priority: todo.priority,
+            })),
+          },
         });
         break;
       case "session.diff":
-        content({ op: "diff.set", files: mapDiffs(p.diff as RawDiff[]) });
+        report({ state: { diff: mapDiffs(p.diff as RawDiff[]) } });
         break;
       default:
         this.#ignored(type);

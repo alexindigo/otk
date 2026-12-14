@@ -141,21 +141,25 @@ export function reportedPageRead(
                 "Session presentation unavailable",
               );
             }
-            const page = omitUndefined(buildMessagePage({
-              session: presentation,
-              ...cut,
-              prompt: activePagePrompt(native.page) ?? native.prompt ??
-                cut.prompt,
-              older: native.older,
-              from: capture.from,
-              clock: sealed.clock,
-              version,
-              catchup,
-              recovering,
-              questionTurns: questions.turns(cut.items) ?? native.questionTurns,
-              turns: pageReplyRanges(native.page) ?? native.turns ??
-                pageTurnBoundaries(cut.items),
-            }));
+            const page = omitUndefined(
+              buildMessagePage({
+                session: presentation,
+                ...cut,
+                prompt: activePagePrompt(native.page) ?? native.prompt ??
+                  cut.prompt,
+                older: native.older,
+                from: capture.from,
+                clock: sealed.clock,
+                version,
+                catchup,
+                recovering,
+                questionTurns: questions.turns(cut.items) ??
+                  native.questionTurns,
+                turns: pageReplyRanges(native.page) ?? native.turns ??
+                  pageTurnBoundaries(cut.items),
+              }),
+              { preserveIdentity: true },
+            );
             if (bridge) bridge.attachHelpers(page);
             else {
               pageHelperSummaries(page, function noObservation() {

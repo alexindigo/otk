@@ -16,6 +16,8 @@ import type { SessionErrorState } from "@otk/protocol";
 import { sessionErrorMessage } from "@otk/protocol";
 import type { SessionID } from "@otk/contract";
 import { hostedNativePages } from "./hosted-native-pages.ts";
+import { createReportBridge } from "../../../core/reports/bridge.ts";
+import { sessionReadFact } from "../report-facts.ts";
 
 Deno.test("V1 warm point and page metadata borrow current errors without reacquiring cached native info", async () => {
   const settings = cfg();
@@ -50,7 +52,6 @@ Deno.test("V1 warm point and page metadata borrow current errors without reacqui
     },
     ...{ errorState: () => state },
     decorate: (message) => message,
-    summaries: () => ({}),
   });
   const { core } = hostedNativePages(transcript, settings, publication);
   try {
@@ -148,7 +149,6 @@ for (
         return mapSession(value);
       },
       decorate: (message) => message,
-      summaries: () => ({}),
     });
     const host = hostedNativePages(transcript, settings, publication);
     await host.start(id);
@@ -300,7 +300,6 @@ for (const update of ["body", "selection"] as const) {
         }
         return message;
       },
-      summaries: () => ({}),
       metadata: () => {
         metadata++;
         return Promise.resolve({ boundaries: [], prompt: selection() });
@@ -493,7 +492,6 @@ Deno.test("@load @messages prefetched bodies and scalar metadata reuse current r
     raw: () => Promise.resolve(raw),
     info: (raw) => Promise.resolve(mapSession(raw)),
     decorate: (m) => m,
-    summaries: () => ({}),
     metadata: () => {
       metadata++;
       return Promise.resolve({ boundaries: [], prompt: { id: "new" } });
@@ -582,7 +580,6 @@ Deno.test("@load @messages native page publishes atomic bodies before held metad
     raw: () => Promise.resolve(raw),
     info: (value) => Promise.resolve(mapSession(value)),
     decorate: (message) => message,
-    summaries: () => ({}),
     metadata: async () => {
       await held.promise;
       return { prompt: { id: "m" }, boundaries: [] };
@@ -823,7 +820,6 @@ Deno.test("V1 scalar witnesses reuse prefetched selection until its evidence cha
     raw: () => Promise.resolve(raw),
     info: (raw) => Promise.resolve(mapSession(raw)),
     decorate: (message) => message,
-    summaries: () => ({}),
     metadata: function metadata() {
       scalars++;
       return Promise.resolve({ boundaries: [], prompt: { id: "new", agent } });
@@ -1026,7 +1022,6 @@ Deno.test("concurrent initial viewers share one raw session read and one caller 
     },
     info: (value) => Promise.resolve(mapSession(value)),
     decorate: (message) => message,
-    summaries: () => ({}),
   });
   const { core } = hostedNativePages(
     transcript,
@@ -1067,7 +1062,6 @@ Deno.test("a rollback observed while initial session metadata is held retires th
     raw: () => held.promise,
     info: (value) => Promise.resolve(mapSession(value)),
     decorate: (message) => message,
-    summaries: () => ({}),
   });
   const { core } = hostedNativePages(
     transcript,
@@ -1107,7 +1101,6 @@ Deno.test("ordinary observations during initial metadata acquisition preserve pa
     },
     info: (value) => Promise.resolve(mapSession(value)),
     decorate: (message) => message,
-    summaries: () => ({}),
   });
   const { core } = hostedNativePages(transcript, settings, publication);
   const reading = core.listMessages("opcv1-s", {});
@@ -1150,7 +1143,6 @@ Deno.test("cold session observations do not become a second native session index
     },
     info: (value) => Promise.resolve(mapSession(value)),
     decorate: (message) => message,
-    summaries: () => ({}),
   });
   transcript.observe(raw);
   await transcript.readPageFacts("opcv1-s");
@@ -1188,7 +1180,6 @@ Deno.test("an independent session lookup joins newer rollback authority instead 
           },
       }),
     decorate: (message) => message,
-    summaries: () => ({}),
   });
   await transcript.readPageFacts("opcv1-s");
   const reading = transcript.session("opcv1-s");
@@ -1199,6 +1190,7 @@ Deno.test("an independent session lookup joins newer rollback authority instead 
 
 Deno.test("native transcript authority versions change for rollback/restore and producer resets, never ordinary metadata or demand release", async () => {
   const settings = cfg();
+  const id = "opcv1-s" as SessionID;
   const publication = testPublication(settings.messages);
   const { replay } = publication;
   const raw: Session = {
@@ -1210,7 +1202,6 @@ Deno.test("native transcript authority versions change for rollback/restore and 
   };
   const invalidations: unknown[] = [];
   const transcript = new Transcript({
-    publication,
     reader: new Messages(
       new Client(settings.harness, () => Promise.resolve(Response.json([]))),
       () => "/p",
@@ -1218,36 +1209,80 @@ Deno.test("native transcript authority versions change for rollback/restore and 
     raw: () => Promise.resolve(raw),
     info: (value) => Promise.resolve(mapSession(value)),
     decorate: (message) => message,
-    summaries: () => ({}),
-    invalidated: (value) => invalidations.push(value),
   });
-  const first = await transcript.page("opcv1-s");
-  transcript.observe({
-    ...raw,
-    title: "Renamed",
-    time: { created: 1, updated: 2 },
+  const host = hostedNativePages(transcript, settings, publication);
+  function invalidate(value: unknown) {
+    invalidations.push(value);
+  }
+  const bridge = createReportBridge({
+    publication,
+    sink: {
+      invalidate,
+      connection() {},
+      indexReset() {},
+      indexUpsert() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+    },
+    now: Date.now,
+    diagnostic() {},
+    startGeneration: () => 0,
   });
-  assertEquals(invalidations, []);
-  assertEquals(replay.version("opcv1-s"), first.version);
-  const reverted = { ...raw, revert: { messageID: "cutoff" } };
-  transcript.observe(reverted);
-  transcript.observe(reverted);
-  assertEquals(invalidations, [{
-    sessionID: "opcv1-s",
-    version: { generation: 0, revision: 1 },
-  }]);
-  assertEquals(replay.version("opcv1-other"), first.version);
-  transcript.observe(raw);
-  assertEquals(invalidations.at(-1), {
-    sessionID: "opcv1-s",
-    version: { generation: 0, revision: 2 },
-  });
-  transcript.release("opcv1-s");
-  assertEquals(invalidations.length, 2);
-  assertEquals(replay.version("opcv1-s"), { generation: 0, revision: 2 });
-  transcript.invalidate();
-  assertEquals(invalidations.at(-1), {
-    version: { generation: 1, revision: 0 },
-  });
-  assertEquals(replay.version("opcv1-other"), { generation: 1, revision: 0 });
+  const { stream } = bridge.open({});
+  function observe(value: Session) {
+    transcript.observe(value);
+    bridge.sessions({ stream, upsert: [sessionReadFact(mapSession(value))] });
+    bridge.transcript({
+      stream,
+      session: id,
+      state: value.revert
+        ? {
+          revert: {
+            boundaryID: value.revert.messageID,
+            messageIDs: [],
+            files: [],
+          },
+        }
+        : { cleared: ["revert"] },
+    });
+  }
+  try {
+    const first = await host.core.listMessages("opcv1-s", {});
+    observe({
+      ...raw,
+      title: "Renamed",
+      time: { created: 1, updated: 2 },
+    });
+    assertEquals(invalidations, []);
+    assertEquals(replay.version("opcv1-s"), first.version);
+    const reverted = { ...raw, revert: { messageID: "cutoff" } };
+    observe(reverted);
+    observe(reverted);
+    assertEquals(invalidations, [{
+      sessionID: "opcv1-s",
+      version: { generation: 0, revision: 1 },
+    }]);
+    assertEquals(replay.version("opcv1-other"), first.version);
+    observe(raw);
+    assertEquals(invalidations.at(-1), {
+      sessionID: "opcv1-s",
+      version: { generation: 0, revision: 2 },
+    });
+    transcript.release("opcv1-s");
+    publication.release("opcv1-s");
+    assertEquals(invalidations.length, 2);
+    assertEquals(replay.version("opcv1-s"), { generation: 0, revision: 2 });
+    bridge.close({ stream });
+    transcript.invalidate();
+    await host.start(id, invalidate);
+    assertEquals(invalidations.at(-1), {
+      version: { generation: 1, revision: 0 },
+    });
+    assertEquals(replay.version("opcv1-other"), { generation: 1, revision: 0 });
+  } finally {
+    bridge.dispose();
+    transcript.release();
+    await host.core.stop();
+  }
 });

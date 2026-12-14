@@ -54,7 +54,6 @@ function fixture() {
       return Promise.resolve(mapSession(raw));
     },
     decorate: (message) => message,
-    summaries: () => ({}),
   });
   function unexpectedRead(): Promise<never> {
     return Promise.reject(new Error("Unexpected read outside archive"));
