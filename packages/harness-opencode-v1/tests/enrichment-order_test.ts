@@ -31,7 +31,12 @@ Deno.test("optional boundary recall retains its non-urgent provider-read priorit
 });
 
 test("accepted deletion retires optional reads before its digest acknowledgement", async () => {
-  const clock = Promise.withResolvers<{ lastOutput: number | null }>();
+  const clock = Promise.withResolvers<Response>();
+  const clockResponse = () =>
+    Response.json({
+      info: { id: "msg_deleted", sessionID: "ses_deleted" },
+      parts: [{ type: "text", time: { end: 5 } }],
+    });
   const deletion = Promise.withResolvers<void>();
   let clockSignal: AbortSignal | undefined, deleting = false;
   const session: Session = {
@@ -57,11 +62,7 @@ test("accepted deletion retires optional reads before its digest acknowledgement
     detail: () => Promise.reject(new Error("Unexpected detail")),
     transcriptMetadata: () => Promise.reject(new Error("Unexpected metadata")),
     deleteIntent: () => Promise.resolve(),
-    read: ((kind, _input, options) => {
-      if (kind === "message.clock") {
-        clockSignal = options.signal;
-        return clock.promise;
-      }
+    read: ((kind) => {
       if (kind === "catalog.agents") return Promise.resolve([]);
       return Promise.reject(new Error(`Unexpected read ${kind}`));
     }) as DigestPort["read"],
@@ -75,6 +76,10 @@ test("accepted deletion retires optional reads before its digest acknowledgement
       const path = new URL(String(input)).pathname;
       if (path === "/global/health") {
         return Promise.resolve(Response.json({ version: "1.18.34" }));
+      }
+      if (path === "/session/ses_deleted/message/msg_deleted") {
+        clockSignal = init?.signal ?? undefined;
+        return clock.promise;
       }
       assertEquals(path, "/global/event");
       return Promise.resolve(
@@ -161,11 +166,11 @@ test("accepted deletion retires optional reads before its digest acknowledgement
       true,
       "native deletion is authority before worker acknowledgement",
     );
-    clock.resolve({ lastOutput: 5 });
+    clock.resolve(clockResponse());
     await new Promise((resolve) => setTimeout(resolve, 0));
     assertEquals(ops.some((op) => op.op === "message.clock"), false);
   } finally {
-    clock.resolve({ lastOutput: 5 });
+    clock.resolve(clockResponse());
     deletion.resolve();
     await adapter.core.stop();
   }

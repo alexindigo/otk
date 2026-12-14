@@ -476,7 +476,7 @@ export class OpencodeV1Adapter implements Adapter {
     const catalogReads = cfg.admission ? executor : compatibilityReads;
     this.#catalogReads = catalogReads;
     this.#clocks = new MessageClocks(
-      cfg.admission ? executor : compatibilityReads,
+      executor,
       cfg.messages.recoverypending,
       (id) => {
         if (!this.#stopped && this.#viewers.has(id)) {

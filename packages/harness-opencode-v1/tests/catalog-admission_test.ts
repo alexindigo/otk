@@ -3,6 +3,11 @@ import type { AdmissionLease } from "@otk/contract";
 import { assertEquals } from "@std/assert";
 import { cfg } from "../../../tests/support/config.ts";
 import { CatalogExecutor } from "../catalog-executor.ts";
+import { opencodeV1ReadCodecs } from "../provider-reads.ts";
+
+Deno.test("held completion clocks do not expose a private worker read", function testClockReadBoundary() {
+  assertEquals(Object.hasOwn(opencodeV1ReadCodecs, "message.clock"), false);
+});
 
 Deno.test("V1 catalog reads wait for the hosted native permit and release it after exchange", async function testHostedCatalogAdmission() {
   const settings = cfg();

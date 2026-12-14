@@ -405,7 +405,7 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "tests/integration/directory-catalogs_test.ts", rule: "name", count: 12 },
   { path: "tests/integration/disclosure-failures-native_test.ts", rule: "name", count: 1 },
   { path: "tests/integration/enrichment-order_test.ts", rule: "import", count: 1 },
-  { path: "tests/integration/enrichment-order_test.ts", rule: "name", count: 8 },
+  { path: "tests/integration/enrichment-order_test.ts", rule: "name", count: 4 },
   { path: "tests/integration/failure-contract-native_test.ts", rule: "name", count: 3 },
   { path: "tests/integration/fixture-lifetime_test.ts", rule: "name", count: 13 },
   { path: "tests/integration/fixture-readiness_test.ts", rule: "name", count: 8 },

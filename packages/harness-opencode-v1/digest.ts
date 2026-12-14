@@ -7,7 +7,6 @@ import {
   v1SqlImageFacts,
 } from "./task-images.ts";
 import { projectFileMatches, readProvenProjectSeeds } from "./project-seeds.ts";
-import { messageOutput, readMessageClock } from "./message-clock.ts";
 import { catalogReaders } from "./catalog-reads.ts";
 import { HistoryReader } from "./history.ts";
 import { sessionDirectory } from "./directory.ts";
@@ -443,21 +442,6 @@ export class OpencodeV1DigestSink implements DigestSink {
         return result;
       },
       ...catalogReaders(this.#client, readiness.admission),
-      "message.clock": async (input, signal) => {
-        const connection = this.#connection;
-        const native = await this.#metadataSource(signal);
-        signal.throwIfAborted();
-        if (this.#closed || connection !== this.#connection) {
-          throw new Error("Clock authority changed");
-        }
-        if (native && native.fileIdentity() === native.identity) {
-          return readMessageClock(native.db, input.sessionID, input.messageID);
-        }
-        return messageOutput(
-          (await this.#messages.get(input.sessionID, input.messageID, signal))
-            .parts,
-        );
-      },
       "identity.batch": (input, signal) => this.identities(input.ids, signal),
       "history.list": (input, signal) =>
         this.#historyRead(
