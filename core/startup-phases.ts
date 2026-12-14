@@ -57,15 +57,15 @@ export function beginSeedSlice(
   work: "prepare" | "install",
   budgetMs: number,
   now: () => number = () => performance.now(),
-): () => void {
+): (rows?: number) => void {
   assertServingTurn();
   const started = now();
   section(`index:seed-${work}-start`, 0);
-  return function endSeedSlice() {
+  return function endSeedSlice(rows = 0) {
     const elapsed = now() - started;
     const micros = Math.round(elapsed * 1000);
     section(`index:seed-${work}-end`, elapsed, {
-      rows: 0,
+      rows,
       budgetUs: Math.round(budgetMs * 1000),
       assemblyUs: work === "prepare" ? micros : 0,
       transactionUs: 0,

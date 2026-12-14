@@ -56,15 +56,17 @@ export async function publishProjectSlices<T>(
       const end = section &&
         beginSeedSlice(section, "install", seedPreparationBudgetMs);
       const deadline = performance.now() + seedPreparationBudgetMs;
+      let processed = 0;
       try {
         for (let rows = 0; rows < 128; rows++) {
           const step = work.next();
+          processed++;
           if (step.done) return step;
           if (performance.now() >= deadline) break;
         }
         return "more" as const;
       } finally {
-        end?.();
+        end?.(processed);
       }
     });
     if (slice !== "more") return slice?.value;
@@ -186,42 +188,49 @@ export class ProjectSummaries {
     );
   }
 
-  /** Scope work to the producer's lifetime. Retry only when a real identity
-   * change invalidates the candidate, not on a fixed retry count. */
-  async seedNative(
+  #seedQueue: Promise<void> = Promise.resolve();
+
+  /** Scope work to the producer's lifetime. Serialize concurrent calls so they
+   * do not race and invalidate each other; retry only on a real external change. */
+  seedNative(
     values: readonly ProjectSeed[],
     instance: string,
     current: () => boolean,
     publishHierarchy: (entries: readonly IndexMetadata[]) => void,
     section?: SectionObserver,
   ): Promise<void> {
-    while (current()) {
-      const plan = await this.identity.prepareLearn(values, instance, {
-        current,
-        startSlice: section &&
-          (() => beginSeedSlice(section, "prepare", seedPreparationBudgetMs)),
-      });
-      if (!plan || !this.identity.isPreparedLearnCurrent(plan)) continue;
-      const installed = await runServingTurn(() => {
-        if (!current() || !this.identity.isPreparedLearnCurrent(plan)) {
-          return false;
-        }
-        const endSlice = section &&
-          beginSeedSlice(section, "install", seedPreparationBudgetMs);
-        try {
-          const affected = this.#installSeeds(
-            values,
-            instance,
-            () => this.identity.finishPreparedLearn(plan),
-          );
-          publishHierarchy(affected);
-        } finally {
-          endSlice?.();
-        }
-        return true;
-      });
-      if (installed) return;
-    }
+    const run = async (): Promise<void> => {
+      while (current()) {
+        const plan = await this.identity.prepareLearn(values, instance, {
+          current,
+          startSlice: section &&
+            (() => beginSeedSlice(section, "prepare", seedPreparationBudgetMs)),
+        });
+        if (!plan || !this.identity.isPreparedLearnCurrent(plan)) continue;
+        const installed = await runServingTurn(() => {
+          if (!current() || !this.identity.isPreparedLearnCurrent(plan)) {
+            return false;
+          }
+          const endSlice = section &&
+            beginSeedSlice(section, "install", seedPreparationBudgetMs);
+          try {
+            const affected = this.#installSeeds(
+              values,
+              instance,
+              () => this.identity.finishPreparedLearn(plan),
+            );
+            publishHierarchy(affected);
+          } finally {
+            endSlice?.(values.length);
+          }
+          return true;
+        });
+        if (installed) return;
+      }
+    };
+    const next = this.#seedQueue.then(run, run);
+    this.#seedQueue = next.catch(() => {});
+    return next;
   }
 
   #installSeeds(
