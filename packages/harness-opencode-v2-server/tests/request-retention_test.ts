@@ -8,6 +8,9 @@ import { resources, tempDir, test } from "../../../tests/support/resources.ts";
 import { HelperEdges } from "../helper-edges.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";
 import {
+  decodeIndexEntry,
+  encodeIndexPointer,
+  MAX_SETTLED_REQUESTS,
   positionOrder,
   type RequestPosition,
   V2RequestRetention,
@@ -315,6 +318,80 @@ test("V2 observation positions rank within a native sequence gap, bound pages, k
   assertEquals(await retention.cutoff(sid, null), undefined);
   await retention.remove(sid);
   assertEquals(await retention.page(sid, undefined, 10), []);
+});
+
+test("V2RequestRetention deduplicates index payloads, reads legacy full-JSON entries, and prunes beyond maxSettled", async () => {
+  const root = await tempDir("v2-request-retention-bounds-");
+  const { store, close } = testPluginRecords(root);
+  resources().defer("bounded retention storage", close);
+  assertEquals(MAX_SETTLED_REQUESTS, 5000);
+  assertEquals(encodeIndexPointer("req1"), '{"ref":"req1"}');
+  assertEquals(
+    encodeIndexPointer("req1", 7.5),
+    '{"ref":"req1","sourceOrder":7.5}',
+  );
+  const scope = store.scope("opencode-v2-server");
+  const storage = legacyRecordStorage(scope);
+  const retention = new V2RequestRetention(() => storage, 3);
+  await retention.initialize();
+  const largePayload = "x".repeat(400);
+  for (let i = 1; i <= 5; i++) {
+    const id = `r${i}`;
+    await retention.put({
+      sessionID: "s-cap",
+      id,
+      outcome: {
+        id: `request:${id}`,
+        sessionID: "s-cap",
+        role: "context",
+        time: { created: i * 10 },
+        parts: [{
+          kind: "text",
+          id: `p-${i}-${largePayload}`,
+          synthetic: false,
+          text: "",
+        }],
+      },
+      position: { after: i, rank: 1, basis: "stream" },
+    });
+  }
+  // Index rows store thin pointers rather than duplicating the large payload.
+  const timelineRows = scope.scan({
+    prefix: "requests/timeline/s-cap/",
+    limit: 10,
+  });
+  assertEquals(timelineRows.length, 3);
+  for (const row of timelineRows) {
+    assertEquals(row.value.includes(largePayload), false);
+  }
+  const sequenceRows = scope.scan({
+    prefix: "requests/sequence/s-cap/",
+    limit: 10,
+  });
+  assertEquals(sequenceRows.length, 3);
+  for (const row of sequenceRows) {
+    assertEquals(row.value.includes(largePayload), false);
+  }
+  // Oldest two settled requests (r1, r2) were pruned; newest three remain.
+  assertEquals(
+    (await retention.page("s-cap", undefined, 10)).map((m) => m.id),
+    ["request:r5", "request:r4", "request:r3"],
+  );
+  assertEquals(await retention.get("s-cap", "r1"), undefined);
+  assertEquals(await retention.get("s-cap", "r2"), undefined);
+
+  // Legacy full-JSON index entries continue decoding seamlessly.
+  const legacy = {
+    id: "request:legacy",
+    sessionID: "s-legacy",
+    role: "context" as const,
+    time: { created: 99 },
+    parts: [],
+  };
+  assertEquals(
+    decodeIndexEntry(JSON.stringify(legacy), () => undefined),
+    legacy,
+  );
 });
 
 test("V2 queues rank allocation with each atomic placement", async () => {

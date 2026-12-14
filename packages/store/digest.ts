@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { FeatureMigrations } from "./migrations.ts";
 import { SqliteDb, type SqliteOptions } from "./sqlite.ts";
+import { DEFAULT_JOURNAL_SIZE_LIMIT_BYTES } from "./wal-checkpoint.ts";
+
+/** Worker/provider DigestDb options: enable off-thread WAL checkpointing. */
+export function digestWorkerDbOptions(options: SqliteOptions): SqliteOptions {
+  return {
+    ...options,
+    backgroundCheckpoint: options.backgroundCheckpoint ?? true,
+  };
+}
 
 /** A derived database; its selected migrations never touch the user-data file. */
 export class DigestDb extends SqliteDb {
@@ -10,6 +19,9 @@ export class DigestDb extends SqliteDb {
     options: SqliteOptions,
   ) {
     super(path, "digest.db", migrations, options);
+    const limit = options.checkpoint?.journalSizeLimitBytes ??
+      DEFAULT_JOURNAL_SIZE_LIMIT_BYTES;
+    this.connection.exec(`PRAGMA journal_size_limit=${limit}`);
   }
 }
 export interface DigestUsageRecord {

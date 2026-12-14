@@ -11,6 +11,7 @@ import {
   digestMigrations,
   DigestStore,
   digestTurnCursor,
+  digestWorkerDbOptions,
   processStorage,
 } from "@otk/store";
 import { selectDigestProvider, type WorkerDigestSink } from "./providers.ts";
@@ -780,18 +781,20 @@ async function start(
       );
     db = await sqliteRetry(
       () =>
-        new DigestDb(message.statePath, [
-          digestMigrations,
-        ], {
-          busyms: 0,
-          diagnostic: (text) =>
-            diagnosticsLog("info")(
-              "info",
-              message.instance === undefined
-                ? text
-                : `digest (${message.instance}): ${text}`,
-            ),
-        }),
+        new DigestDb(
+          message.statePath,
+          [digestMigrations],
+          digestWorkerDbOptions({
+            busyms: 0,
+            diagnostic: (text) =>
+              diagnosticsLog("info")(
+                "info",
+                message.instance === undefined
+                  ? text
+                  : `digest (${message.instance}): ${text}`,
+              ),
+          }),
+        ),
       lifetime.signal,
       policy,
       wait,

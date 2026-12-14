@@ -323,7 +323,8 @@ export class InboxFeature implements FrameSource {
   ): readonly string[] {
     const user = this.user;
     return candidates.filter((id) =>
-      this.#finishes.has(id) && this.#unseen(id, user)
+      (this.#finishes.get(id) ?? 0) > 0 && !this.#inClosedTask(id) &&
+      this.#unseen(id, user)
     );
   }
   async restoreUnseenProjects(

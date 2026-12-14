@@ -82,7 +82,7 @@ import {
   session,
   type SessionFacts,
 } from "./metadata.ts";
-import { applyStartupChunks } from "./startup-chunks.ts";
+import { applyStartupChunks, runBoundedConcurrency } from "./startup-chunks.ts";
 import { V2Catalogs } from "./catalogs.ts";
 import { Transcript } from "./transcript.ts";
 import {
@@ -1651,8 +1651,11 @@ export class OpencodeV2ServerAdapter implements Adapter {
         .map((row) => row.sessionID),
       ...this.#retainedSessions.filter(ids.is).map((id) => ids.decode(id)),
     ]);
-    for (const location of locations) {
-      const readers = [
+    await runBoundedConcurrency(
+      locations,
+      8,
+      async (location) => {
+        const readers = [
           [
             "permission",
             () =>
@@ -1720,7 +1723,9 @@ export class OpencodeV2ServerAdapter implements Adapter {
             }
           }),
         );
-    }
+      },
+      signal,
+    );
     // A live request can arrive while its directory's inventory is in flight.
     // Resolve those native owners before allowing the captured inventory to
     // decide absence. No per-event location read is needed on the stream path.
