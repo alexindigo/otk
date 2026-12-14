@@ -17,7 +17,7 @@ import { helperFailure } from "./request-failure.ts";
 
 const activityBodies = new WeakMap<ReturnType<typeof markdown>, string>();
 
-function activityBody(text: string): ReturnType<typeof markdown> {
+export function activityBody(text: string): ReturnType<typeof markdown> {
   const blocks = markdown(text);
   activityBodies.set(blocks, text);
   return blocks;
