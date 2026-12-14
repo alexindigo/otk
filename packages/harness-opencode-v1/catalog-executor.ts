@@ -14,6 +14,7 @@ import { harnessDb, type OpencodeV1Config } from "./config.ts";
 import { HistoryDatabase } from "./history.ts";
 import { catalogReaders } from "./catalog-reads.ts";
 import { Messages } from "./messages.ts";
+import type { PrefetchPage } from "./message-prefetch.ts";
 import { messageOutput } from "./message-clock.ts";
 import { SessionLists } from "./session-lists.ts";
 import { opencodeV1IsolatedReads } from "./provider-reads.ts";
@@ -77,6 +78,21 @@ export class CatalogExecutor implements ProviderReadPort {
   requested(): void {
     this.#start().requested();
   }
+  prefetch(
+    signal: AbortSignal,
+    read: (signal: AbortSignal) => Promise<PrefetchPage>,
+  ): Promise<PrefetchPage> {
+    return this.#start().execute(
+      function speculativePage(owned, turn) {
+        return turn.join(read(owned));
+      },
+      signal,
+      "background",
+      false,
+      false,
+      true,
+    );
+  }
   #readAdmission(): ReadAdmission {
     return this.#admission ??= new ReadAdmission(
       undefined,
@@ -128,15 +144,6 @@ export class CatalogExecutor implements ProviderReadPort {
             harnessDb(this.cfg),
           );
           const readers: ProviderReaders = {
-            "opcv1.message.prefetch": async (input, signal) => ({
-              page: await new Messages(client, this.directory).page(
-                input.sessionID,
-                input.limit,
-                input.before,
-                input.directory,
-                signal,
-              ),
-            }),
             "sessions.list": (input, signal) => {
               const lists = this.#lists ??= new SessionLists(
                 client,

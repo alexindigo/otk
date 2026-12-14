@@ -707,15 +707,14 @@ Deno.test("V1 hosted page publishes its bodies while native scalar metadata is h
     policy: settings.digest,
     publish() {},
   });
-  digest.admission = function admit(signal) {
+  digest.admission = function admit(signal, lane) {
     signal.throwIfAborted();
+    if (lane === "background") {
+      return Promise.reject(
+        new Error("Speculative reads are unavailable in this fixture"),
+      );
+    }
     return Promise.resolve(function release() {});
-  };
-  digest.read = function prefetchUnavailable(kind) {
-    assertEquals(kind, "opcv1.message.prefetch");
-    return Promise.reject(
-      new Error("Speculative reads are unavailable in this fixture"),
-    );
   };
   digest.transcriptMetadata = async function metadata() {
     entered.resolve();

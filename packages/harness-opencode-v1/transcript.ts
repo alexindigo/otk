@@ -222,7 +222,7 @@ export class Transcript {
   #cache?: MessagePrefetchCache;
   #prefetch = new Map<
     string,
-    { session: string; controller: AbortController }
+    { session: string; controller: AbortController; settled: Promise<void> }
   >();
   #baselines = new Map<string, Baseline>();
   #generations = new Map<string, number>();
@@ -300,9 +300,8 @@ export class Transcript {
   /** Mutations retire cached payloads without replacing the body epoch. */
   changed(id?: string): void {
     this.#cache?.clear(id);
-    for (const [key, work] of this.#prefetch) {
+    for (const work of this.#prefetch.values()) {
       if (id !== undefined && work.session !== id) continue;
-      this.#prefetch.delete(key);
       work.controller.abort();
     }
   }
@@ -319,9 +318,13 @@ export class Transcript {
     if (!before || !this.#cache || !this.options.prefetch) return;
     const key = this.#key(id, baseline, before);
     if (this.#cache.get(key) || this.#prefetch.has(key)) return;
-    const work = { session: id, controller: new AbortController() };
+    const work = {
+      session: id,
+      controller: new AbortController(),
+      settled: Promise.resolve(),
+    };
     this.#prefetch.set(key, work);
-    void this.options.prefetch({
+    work.settled = this.options.prefetch({
       sessionID: id,
       directory: baseline.raw.directory,
       before,
@@ -329,6 +332,7 @@ export class Transcript {
       cutoff: baseline.raw.revert?.messageID,
     }, work.controller.signal).then((value) => {
       if (
+        work.controller.signal.aborted ||
         this.#prefetch.get(key) !== work ||
         baseline !== this.#baselines.get(id) ||
         key !== this.#key(id, baseline, before)
@@ -659,13 +663,15 @@ export class Transcript {
     const cached = !snapshot && native
       ? this.#cache?.get(this.#key(id, owner, native))
       : undefined;
-    // A requested miss cancels only speculative ownership, never another caller.
+    // Different I/O lanes can coexist. This exact page's replacement must join
+    // a canceled speculative exchange before starting, without holding a permit.
     if (!snapshot && !cached && native) {
       const key = this.#key(id, owner, native),
         work = this.#prefetch.get(key);
       if (work) {
-        this.#prefetch.delete(key);
         work.controller.abort();
+        await work.settled;
+        signal.throwIfAborted();
       }
     }
     metadata = cached?.metadata ?? metadata;

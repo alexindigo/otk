@@ -21,3 +21,19 @@ Deno.test("A10 foreground results keep their contract shape across bounded frame
     assertEquals(result.finish(), value);
   }
 });
+
+Deno.test("A10 transport bounds frames and roundtrips multibyte payload and metadata", function metadataFrames() {
+  const value = {
+    served: true as const,
+    value: {
+      page: { items: [], next: "\u00e9".repeat(70_000) },
+      metadata: { boundaries: [] },
+    },
+  };
+  const builder = readerReadCodec.create();
+  for (const chunk of readerReadCodec.chunks(value, 1)) {
+    assertEquals(chunk.length <= 43692, true);
+    builder.append(chunk);
+  }
+  assertEquals(builder.finish(), value);
+});

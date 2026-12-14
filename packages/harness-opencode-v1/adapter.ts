@@ -101,6 +101,7 @@ import type {
 } from "./types.ts";
 import { Backoff, Watchdog, type WatchdogTimers } from "./watchdog.ts";
 import { prompt, v1PromptDelivery } from "./prompt.ts";
+import { readPrefetchedPage } from "./message-prefetch.ts";
 import { submissionID } from "./submission-id.ts";
 import { files } from "./files.ts";
 import { mapQuestion, questions } from "./questions.ts";
@@ -469,15 +470,15 @@ export class OpencodeV1Adapter implements Adapter {
           this.diagnostic("warn", "pending question history", error)
         ),
     );
-    const catalogReads = digest ??
-      (this.#catalogExecutor = new CatalogExecutor(
-        cfg,
-        cfg.digest,
-        cfg.catalogs.concurrency,
-        cfg.catalogs.statconcurrency,
-        fetcher,
-        (id) => this.#directory(id),
-      ));
+    const executor = this.#catalogExecutor = new CatalogExecutor(
+      cfg,
+      cfg.digest,
+      cfg.catalogs.concurrency,
+      cfg.catalogs.statconcurrency,
+      fetcher,
+      (id) => this.#directory(id),
+    );
+    const catalogReads = digest ?? executor;
     this.#catalogReads = catalogReads;
     this.#clocks = new MessageClocks(
       catalogReads,
@@ -530,6 +531,7 @@ export class OpencodeV1Adapter implements Adapter {
           { lane: "interactive", signal },
         ),
     );
+    const metadata = digest?.transcriptMetadata.bind(digest);
     this.#transcript = new Transcript({
       retire: (id) => {
         this.#clocks.release(id);
@@ -544,12 +546,10 @@ export class OpencodeV1Adapter implements Adapter {
       policy: cfg.messages,
       requested: () => this.#catalogExecutor?.requested(),
       prefetch: (input, signal) =>
-        this.#catalogReads.read("opcv1.message.prefetch", input, {
-          owner: `message-prefetch:${crypto.randomUUID()}`,
-          priority: "background",
-          optional: true,
+        executor.prefetch(
           signal,
-        }),
+          (owned) => readPrefetchedPage(this.#messages, input, owned, metadata),
+        ),
       raw: (id, signal) =>
         this.client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
@@ -567,10 +567,7 @@ export class OpencodeV1Adapter implements Adapter {
         };
       },
       errorState: (id) => this.#errors.snapshot(id),
-      metadata: digest
-        ? (id, turns, signal, cutoff, boundary) =>
-          digest.transcriptMetadata(id, turns, signal, cutoff, boundary)
-        : undefined,
+      metadata,
       decorate: (message, raw, _directory, snapshot) => {
         if (!snapshot && this.#viewers.has(message.sessionID)) {
           this.#records.seed(raw);
@@ -1426,6 +1423,7 @@ export class OpencodeV1Adapter implements Adapter {
     this.#failureAttempts.clear();
     this.#abortCommands();
     this.#errors.reset();
+    this.#transcript.release();
     await this.catalogs.stop();
     await this.#catalogExecutor?.stop();
     this.#permissions.clear();
@@ -1442,7 +1440,6 @@ export class OpencodeV1Adapter implements Adapter {
     this.#selectionIntents.clear();
     this.#reverts.clear();
     this.#revertRecords.clear();
-    this.#transcript.release();
     this.#retired.clear();
     this.#closeReport();
     this.#cache.clear();

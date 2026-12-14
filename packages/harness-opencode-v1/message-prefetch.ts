@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ProviderReadCodec, TranscriptMetadata } from "@otk/harness";
+import type { DigestBoundary, TranscriptMetadata } from "@otk/harness";
 import type { Messages } from "./messages.ts";
 
 export interface PrefetchInput {
@@ -13,43 +13,47 @@ export interface PrefetchPage {
   page: Awaited<ReturnType<Messages["page"]>>;
   metadata?: TranscriptMetadata;
 }
-declare module "@otk/harness" {
-  interface ProviderReadKinds {
-    "opcv1.message.prefetch": {
-      input: PrefetchInput;
-      result: PrefetchPage;
-      chunk: string;
-    };
+
+export type ReadTranscriptMetadata = (
+  id: string,
+  turns: readonly string[],
+  signal: AbortSignal,
+  cutoff?: string,
+  boundary?: DigestBoundary,
+) => Promise<TranscriptMetadata>;
+
+/** Native speculation has background admission and the cache owner's signal. */
+export async function readPrefetchedPage(
+  messages: Pick<Messages, "page">,
+  input: PrefetchInput,
+  signal: AbortSignal,
+  metadata?: ReadTranscriptMetadata,
+): Promise<PrefetchPage> {
+  const page = await messages.page(
+    input.sessionID,
+    input.limit,
+    input.before,
+    input.directory,
+    signal,
+    "background",
+  );
+  signal.throwIfAborted();
+  if (!metadata) return { page };
+  const turns = new Set<string>();
+  for (const { info } of page.items) {
+    if (info.role === "assistant") turns.add(info.parentID ?? info.id);
   }
+  const oldest = page.items[0]?.info;
+  const facts = await metadata(
+    input.sessionID,
+    [...turns],
+    signal,
+    input.cutoff,
+    oldest && { messageID: oldest.id, created: oldest.time.created },
+  );
+  signal.throwIfAborted();
+  return { page, metadata: facts };
 }
-/** Byte-bounded transient fragments, never a durable digest publication. */
-export const messagePrefetchCodec: ProviderReadCodec<"opcv1.message.prefetch"> =
-  {
-    *chunks(value) {
-      const bytes = new TextEncoder().encode(JSON.stringify(value));
-      for (let at = 0; at < bytes.length; at += 32768) {
-        yield btoa(String.fromCharCode(...bytes.subarray(at, at + 32768)));
-      }
-    },
-    create() {
-      const chunks: Uint8Array[] = [];
-      return {
-        append: (chunk) =>
-          chunks.push(Uint8Array.from(atob(chunk), (c) => c.charCodeAt(0))),
-        finish() {
-          const bytes = new Uint8Array(
-            chunks.reduce((n, c) => n + c.length, 0),
-          );
-          let at = 0;
-          for (const chunk of chunks) {
-            bytes.set(chunk, at);
-            at += chunk.length;
-          }
-          return JSON.parse(new TextDecoder().decode(bytes));
-        },
-      };
-    },
-  };
 
 /** Aggregate FIFO, charged for the complete retained key and encoded value. */
 export class MessagePrefetchCache {
