@@ -169,6 +169,7 @@ export interface DigestSink {
   /** Plugin-private durable acknowledgement projection, no native I/O. */
   delivered?(
     ids: readonly string[],
+    targets?: Readonly<Record<string, { parentID: string; runID: string }>>,
   ): import("./provider-reads.ts").DeliveryScalar[];
   identity: string;
   catalog(

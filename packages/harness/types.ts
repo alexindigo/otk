@@ -192,6 +192,8 @@ export interface SessionIdentity {
   directory: string;
   projectID?: string;
   parentID?: string;
+  archived?: boolean;
+  delivered?: import("@otk/protocol").DeliveredEvidence;
 }
 export type SessionIdentityPriority = "user" | "background";
 export interface HarnessCore {
