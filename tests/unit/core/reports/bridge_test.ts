@@ -95,10 +95,12 @@ Deno.test("report projection preserves structured execution and record failures"
     field: undefined,
     facts: { ...failure.facts, status: undefined },
   };
+  const outcomeTime = { state: "unknown", reason: "No native clock" } as const;
   const message = messageFactToMessage(session, {
     id: "failure",
     role: "context",
     time: { created: 10 },
+    outcomeTime,
     runStatus: {
       turnID: "prompt",
       at: 10,
@@ -113,6 +115,7 @@ Deno.test("report projection preserves structured execution and record failures"
     }],
   });
   assert(message.role === "context" && message.runStatus?.state === "failed");
+  assertEquals(message.outcomeTime, outcomeTime);
   assertEquals(message.runStatus.failure, failure);
   assert(!Object.hasOwn(message.runStatus.failure!, "field"));
   assert(!Object.hasOwn(message.runStatus.failure!.facts!, "status"));
@@ -1593,10 +1596,11 @@ Deno.test("V2 stale completed page cannot retire a newer retry or restore its fi
   const { bridge, publication, ops, stream } = liveFixture();
   const scope = { session, stream };
   const reply = "msg_retry_snapshot";
-  const current = {
+  const current: MessageFact = {
     id: reply,
     role: "assistant",
     time: { created: 1 },
+    outcomeTime: { state: "known", at: 2, source: "completed" },
     terminal: true,
     parts: [],
   };
@@ -1625,6 +1629,7 @@ Deno.test("V2 stale completed page cannot retire a newer retry or restore its fi
         restart.message.role === "assistant",
     );
     assertEquals(restart.message.terminal, false);
+    assert(!Object.hasOwn(restart.message, "outcomeTime"));
     bridge.transcript({ ...scope, upsert: { messages: [current] } });
     bridge.sessions({
       stream,

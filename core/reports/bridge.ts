@@ -401,10 +401,14 @@ export function messageFactToMessage(
   };
   const model = fact.model &&
     { model: fact.model.model, provider: fact.model.provider ?? "" };
+  const outcome = fact.outcomeTime === undefined
+    ? {}
+    : { outcomeTime: fact.outcomeTime };
   if (fact.role === "assistant") {
     // Legacy V2 classify.ts:359-360 uses unknown (null) cost and token counts.
     return {
       ...base,
+      ...outcome,
       role: "assistant",
       agent: fact.agent ?? "",
       model: model ?? { provider: "", model: "" },
@@ -447,6 +451,7 @@ export function messageFactToMessage(
   }
   return {
     ...base,
+    ...outcome,
     role: "context",
     replyTo: fact.replyTo,
     revert: fact.revert,
@@ -1419,8 +1424,9 @@ export function createReportBridge(
     { at, attempt, cause }: ActivityFact,
   ) {
     const { completed: _completed, ...time } = body.time;
+    const { outcomeTime: _outcomeTime, ...message } = body;
     return {
-      ...body,
+      ...message,
       parts: [],
       terminal: false,
       interrupted: false,

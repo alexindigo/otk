@@ -118,7 +118,7 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "packages/harness-opencode-v1/readiness.ts", rule: "adapter-import", count: 1 },
   { path: "packages/harness-opencode-v1/record-retention.ts", rule: "adapter-import", count: 2 },
   { path: "packages/harness-opencode-v1/records.ts", rule: "adapter-import", count: 3 },
-  { path: "packages/harness-opencode-v1/request-failure.ts", rule: "adapter-import", count: 3 },
+  { path: "packages/harness-opencode-v1/request-failure.ts", rule: "adapter-import", count: 2 },
   { path: "packages/harness-opencode-v1/resources.ts", rule: "adapter-import", count: 1 },
   { path: "packages/harness-opencode-v1/revert.ts", rule: "adapter-import", count: 2 },
   { path: "packages/harness-opencode-v1/selection.ts", rule: "adapter-import", count: 1 },

@@ -157,7 +157,7 @@ export function transcriptMessageFact(
     const { origin, agent, model, variant } = message;
     return { ...base, origin, agent, model, variant };
   }
-  const { replyTo, runStatus: status } = message;
+  const { replyTo, outcomeTime, runStatus: status } = message;
   const runStatus: MessageFact["runStatus"] = status && {
     turnID: status.turnID,
     at: status.at,
@@ -167,12 +167,20 @@ export function transcriptMessageFact(
   };
   const runFailure = status?.state === "failed" ? status.failure : undefined;
   if (role === "context") {
-    return { ...base, replyTo, runStatus, runFailure, revert: message.revert };
+    return {
+      ...base,
+      replyTo,
+      ...(outcomeTime && { outcomeTime }),
+      runStatus,
+      runFailure,
+      revert: message.revert,
+    };
   }
   const { agent, model, terminal, tokens, cost, error, interrupted } = message;
   return {
     ...base,
     replyTo,
+    ...(outcomeTime && { outcomeTime }),
     runStatus,
     runFailure,
     agent,

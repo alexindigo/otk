@@ -19,10 +19,10 @@ import {
 } from "./records.ts";
 import {
   fileImagePartID,
-  outcomeTime,
   promptTextBlocks,
   referenceSources,
 } from "@otk/protocol";
+import { outcomeTime } from "./native-outcome-time.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { permissionOptions } from "./permissions.ts";
 import type {
