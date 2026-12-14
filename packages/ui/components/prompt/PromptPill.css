@@ -25,9 +25,13 @@
 }
 .otk-prompt-pill .otk-prompt-pill-slot {
   block-size: var(--pill-slot);
+  min-inline-size: 0;
+  min-block-size: 0;
   aspect-ratio: 1;
   display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   place-items: center;
+  overflow: hidden;
   border-radius: 50%;
   flex: none;
 }
@@ -36,10 +40,14 @@
   block-size: var(--icon-compact);
 }
 .otk-prompt-pill-slot img {
+  display: block;
   inline-size: 100%;
   block-size: 100%;
+  max-inline-size: 100%;
+  max-block-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 0;
   object-fit: contain;
-  border-radius: inherit;
 }
 .otk-prompt-pill-lead {
   color: var(--otk-accent-text);
