@@ -8,6 +8,7 @@ import type {
 } from "@otk/contract";
 import type { mapMessage, mapPart } from "./map.ts";
 import { activityText } from "./records.ts";
+import { taskEnvelope } from "./tool-results.ts";
 import type { RawPart } from "./types.ts";
 
 type MappedMessage = ReturnType<typeof mapMessage>;
@@ -54,6 +55,11 @@ function toolFact(call: MappedToolCall): ToolCallFact {
     progress: _progress,
     ...native
   } = { progress: undefined, outputTruncated: undefined, ...call };
+  const blocks = outputContent?.kind === "blocks";
+  // The structured task result omits the envelope; exact source retains it.
+  const task = blocks && call.output && tool === "task"
+    ? taskEnvelope(call.output)
+    : undefined;
   return {
     ...native,
     kind: tool,
@@ -62,8 +68,8 @@ function toolFact(call: MappedToolCall): ToolCallFact {
       : undefined,
     childSessionID: childSessionID as SessionID | undefined,
     children: children?.map(toolFact),
-    outputContent: outputContent?.kind === "blocks"
-      ? { kind: "blocks", text: call.output }
+    outputContent: blocks
+      ? { kind: "blocks", text: task?.text ?? call.output }
       : outputContent,
   };
 }
