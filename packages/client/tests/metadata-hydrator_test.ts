@@ -22,6 +22,7 @@ import {
   projectScopesKey,
   sessionsHydrationStamp,
   tasksAttemptStamp,
+  taskSessionsStamp,
 } from "../metadata-hydrator.ts";
 
 const defaultSettings: HydrationSettings = {
@@ -698,5 +699,140 @@ Deno.test("MetadataHydrator does not tight-loop on a rejecting tasks.list RPC", 
   });
   await hydrator.drain();
   assertEquals(calls.length, 4);
+  hydrator.stop();
+});
+
+Deno.test("taskSessionsStamp keys attempts by task id and sessions list", () => {
+  assertEquals(
+    taskSessionsStamp({ id: "t1", sessions: ["s1", "s2"] }),
+    JSON.stringify(["t1", "s1", "s2"]),
+  );
+  assertEquals(
+    taskSessionsStamp({ id: "t1", sessions: ["s1"] }) !==
+      taskSessionsStamp({ id: "t1", sessions: ["s1", "s2"] }),
+    true,
+  );
+  assertEquals(
+    taskSessionsStamp({ id: "t1", sessions: ["s1"] }) !==
+      taskSessionsStamp({ id: "t2", sessions: ["s1"] }),
+    true,
+  );
+});
+
+Deno.test("MetadataHydrator does not tight-loop on a rejecting tasks.sessionsList RPC and retries on sessions change or reset", async () => {
+  const cache = new LocalCache("http://localhost:1506", {
+    storage: createMemoryCacheStorage(),
+    principalStore: fakePrincipalStore(),
+    now: () => 10,
+  });
+  cache.setPrincipal("alice");
+  const calls: string[] = [];
+  const delivered: string[] = [];
+  let failTaskSessions = true;
+  const rpc: HydrationRpc = {
+    taskSessions: (id) => {
+      calls.push(`taskSessions:${id}`);
+      if (failTaskSessions && calls.length < 10) {
+        return Promise.reject(
+          new Error(
+            "Session tstv1-bad belongs to unavailable instance p-dead",
+          ),
+        );
+      }
+      return Promise.resolve([{
+        id: `tstv1-${id}-${calls.length}`,
+        directory: "/cur",
+        title: `Loaded ${id}`,
+        timeCreated: 1,
+      }]);
+    },
+    projectSessions: () => Promise.resolve(listPage([])),
+    projectTasks: () => Promise.resolve([]),
+  };
+  const hydrator = new MetadataHydrator({
+    cache,
+    rpc,
+    settings: defaultSettings,
+    onTaskSessions: (_dir, taskID, sessions) => {
+      delivered.push(`${taskID}:${sessions[0]?.id ?? "none"}`);
+    },
+  });
+  const summaries = {
+    "/cur": summary("/cur", { taskVersion: 0 }),
+  };
+  const t1Initial: TaskRecord = {
+    id: "t1",
+    directory: "/cur",
+    name: "Task 1",
+    order: 0,
+    sessions: ["tstv1-bad"],
+  };
+  hydrator.sync({ currentDirectory: "/cur", summaries, tasks: [t1Initial] });
+  await hydrator.drain();
+  assertEquals(calls, ["taskSessions:t1"]);
+  assertEquals(delivered, []);
+
+  // Re-syncing the same task sessions list does not retry the failed call.
+  hydrator.sync({ currentDirectory: "/cur", summaries, tasks: [t1Initial] });
+  await hydrator.drain();
+  assertEquals(calls, ["taskSessions:t1"]);
+
+  // Changing task.sessions allows a fresh attempt and delivers the result.
+  failTaskSessions = false;
+  const t1Expanded: TaskRecord = {
+    ...t1Initial,
+    sessions: ["tstv1-bad", "tstv1-ok"],
+  };
+  hydrator.sync({ currentDirectory: "/cur", summaries, tasks: [t1Expanded] });
+  await hydrator.drain();
+  assertEquals(calls, ["taskSessions:t1", "taskSessions:t1"]);
+  assertEquals(delivered, ["t1:tstv1-t1-2"]);
+
+  // Further changing task.sessions after a successful hydration re-hydrates once.
+  const t1Trimmed: TaskRecord = {
+    ...t1Initial,
+    sessions: ["tstv1-ok"],
+  };
+  hydrator.sync({ currentDirectory: "/cur", summaries, tasks: [t1Trimmed] });
+  await hydrator.drain();
+  assertEquals(calls, [
+    "taskSessions:t1",
+    "taskSessions:t1",
+    "taskSessions:t1",
+  ]);
+  assertEquals(delivered, ["t1:tstv1-t1-2", "t1:tstv1-t1-3"]);
+
+  // reset() clears attempted task sessions so a previously failed task retries cleanly.
+  failTaskSessions = true;
+  const t2: TaskRecord = {
+    id: "t2",
+    directory: "/cur",
+    name: "Task 2",
+    order: 1,
+    sessions: ["tstv1-unavail"],
+  };
+  hydrator.sync({
+    currentDirectory: "/cur",
+    summaries,
+    tasks: [t1Trimmed, t2],
+  });
+  await hydrator.drain();
+  assertEquals(calls.filter((c) => c === "taskSessions:t2"), [
+    "taskSessions:t2",
+  ]);
+
+  hydrator.reset();
+  failTaskSessions = false;
+  hydrator.sync({
+    currentDirectory: "/cur",
+    summaries,
+    tasks: [t1Trimmed, t2],
+  });
+  await hydrator.drain();
+  assertEquals(calls.filter((c) => c === "taskSessions:t2"), [
+    "taskSessions:t2",
+    "taskSessions:t2",
+  ]);
+  assertEquals(delivered.at(-1), "t2:tstv1-t2-5");
   hydrator.stop();
 });
