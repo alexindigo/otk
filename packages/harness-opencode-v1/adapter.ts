@@ -2137,13 +2137,8 @@ export class OpencodeV1Adapter implements Adapter {
     }
     const retained = new Set([...demanded, ...this.#inventoryReferences]);
     if (seeds && retained.size) {
-      await this.digest?.hydrate?.(
-        [...retained],
-        controller.signal,
-        true,
-      );
-      if (!this.#current(controller)) return;
       await this.#rememberHydrated(retained, controller.signal);
+      if (!this.#current(controller)) return;
       for (const id of retained) {
         const entry = this.#cache.row(id);
         if (entry) entries.set(id, entry);

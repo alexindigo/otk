@@ -3404,6 +3404,49 @@ Deno.test("retained terminal inventory does not hold the body transcript", async
   }
 });
 
+Deno.test("the host replays only retained IDs from its own worker before native startup", async function testWorkerRetainedReplay() {
+  const entered = Promise.withResolvers<void>();
+  const replay = Promise.withResolvers<void>();
+  const requests: unknown[] = [];
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      scope() {},
+      release() {},
+      hydrate(ids, signal, retained) {
+        signal.throwIfAborted();
+        requests.push([ids, retained]);
+        entered.resolve();
+        return replay.promise;
+      },
+    },
+    () => Promise.resolve(),
+  );
+  const opening = f.harness.core.start({
+    ...f.sink,
+    retainedTerminalSessions: [child, "tstv2-foreign"],
+  });
+  try {
+    await Promise.race([entered.promise, opening]);
+    assertEquals(requests, [[[child], true]]);
+    assertEquals(f.calls.some(([name]) => name === "start"), false);
+    replay.resolve();
+    await opening;
+    assertEquals(f.calls.some(([name]) => name === "start"), true);
+  } finally {
+    replay.resolve();
+    await opening.catch(function settled() {});
+    await f.harness.core.stop();
+  }
+});
+
 Deno.test("a hosted start invalidates only its own transcript epoch before bootstrap", async function testHostStartEpoch() {
   const first = fixture(), other = fixture();
   const { harness, sink, publication, calls } = first;

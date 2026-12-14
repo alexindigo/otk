@@ -618,7 +618,10 @@ export function hostContractAdapter(
     bridgeDeps.diagnostic({ report: "reader", error });
   }
 
-  async function startDigest(signal: AbortSignal): Promise<void> {
+  async function startDigest(
+    signal: AbortSignal,
+    retainedSessions: readonly SessionID[],
+  ): Promise<void> {
     const start = options.startDigest;
     if (!start) return;
     signal.throwIfAborted();
@@ -630,6 +633,16 @@ export function hostContractAdapter(
     try {
       await Promise.race([start(), cancelled.promise]);
       signal.throwIfAborted();
+      const retained = retainedSessions.filter(acceptsSession);
+      const digest = options.digest;
+      if (retained.length && digest?.hydrate) {
+        // Replay last-good metadata without acquiring new native inventory.
+        await Promise.race([
+          digest.hydrate(retained, signal, true),
+          cancelled.promise,
+        ]);
+        signal.throwIfAborted();
+      }
     } finally {
       signal.removeEventListener("abort", abort);
     }
@@ -1021,7 +1034,9 @@ export function hostContractAdapter(
         // A start owns a new transcript epoch. Publish it before the adapter
         // can synchronously report its first snapshot or bootstrap completion.
         startTranscriptEpoch(bound);
-        if (options.startDigest) await startDigest(life.signal);
+        if (options.startDigest) {
+          await startDigest(life.signal, retainedSessions);
+        }
         await contractResult(adapter.start(
           retainedSessions.length ? { ...input, retainedSessions } : input,
           call(),
