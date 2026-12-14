@@ -572,6 +572,9 @@ export async function start(
         settings: {},
         publication: transcript,
         digest: digest.bridge,
+        startDigest() {
+          return digest.bridge.start();
+        },
         adapterStorage: function adapterStorage() {
           return digest.adapterStorage;
         },

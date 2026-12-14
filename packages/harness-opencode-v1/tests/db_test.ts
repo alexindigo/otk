@@ -58,6 +58,17 @@ test("bootstrap DB selects only recent incomplete/pending directories and leaves
   assertEquals(await Deno.readFile(file), before);
 });
 
+test("closing a bootstrap reader before its first read never opens SQLite", async function testUnusedBootstrapReader() {
+  const file = await fixture();
+  let diagnostics = 0;
+  const retired = new BootstrapDb(file, function diagnosed() {
+    diagnostics++;
+  }, { deferOpen: true });
+  retired.close();
+  assertEquals(retired.possiblyRunningDirectories(0), undefined);
+  assertEquals(diagnostics, 0);
+});
+
 test("bootstrap DB degrades on missing schema without creating a missing database", async () => {
   const missing = await fixture(), reader = new BootstrapDb(missing);
   assertEquals(reader.possiblyRunningDirectories(0), undefined);

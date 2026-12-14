@@ -10,22 +10,33 @@ import { opencodeV1SessionID as ids } from "./ids.ts";
 import { runningDirectories, terminalSessions } from "./db-hints.ts";
 /** Never creates or writes the harness database; schema checks name query columns. */
 export class BootstrapDb {
-  #db: DatabaseSync | null = null;
+  #connection?: DatabaseSync | null;
   constructor(
     readonly file: string,
     readonly diagnostic: DiagnosticSink = () => {},
+    options?: { deferOpen: true },
   ) {
+    if (!options?.deferOpen) this.open();
+  }
+
+  get #db(): DatabaseSync | null {
+    this.open();
+    return this.#connection ?? null;
+  }
+  /** The adapter opens only after startup is admitted; direct readers open eagerly. */
+  open(): void {
+    if (this.#connection !== undefined) return;
     try {
-      this.#db = cachedStatements(new DatabaseSync(file, { readOnly: true }));
+      const db = this.#connection = cachedStatements(
+        new DatabaseSync(this.file, { readOnly: true }),
+      );
       const required = {
         session: ["id", "directory", "time_updated"],
         message: ["id", "session_id", "data"],
       };
       for (const [table, names] of Object.entries(required)) {
         const columns = new Set(
-          this.#db.prepare(`PRAGMA table_info(${table})`).all().map((r) =>
-            r.name
-          ),
+          db.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name),
         );
         const missing = names.filter((name) => !columns.has(name));
         if (missing.length) {
@@ -296,7 +307,7 @@ export class BootstrapDb {
     }
   }
   close(): void {
-    this.#db?.close();
-    this.#db = null;
+    this.#connection?.close();
+    this.#connection = null;
   }
 }

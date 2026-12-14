@@ -11,6 +11,7 @@ test("selected digest bootstrap prepares attention and publishes metadata within
   const root = await tempDir("metadata-budget-");
   const settings = cfg();
   settings.harness.db = root + "/absent.db";
+  settings.digest.publishrows = 2;
   const index = new SessionIndex();
   let tick = 0, preparing = false, historyReads = 0;
   const prepared = new Map<number, Set<string>>();
@@ -53,8 +54,6 @@ test("selected digest bootstrap prepares attention and publishes metadata within
     });
   }
   const digest = {
-    publishrows: 2,
-    start: () => Promise.resolve(),
     catalog: () => {
       for (const entry of entries) index.upsertMetadata(entry);
       preparing = true;
@@ -78,7 +77,6 @@ test("selected digest bootstrap prepares attention and publishes metadata within
     deleteIntent: () => Promise.resolve(),
     scope() {},
     release() {},
-    stop: () => Promise.resolve(),
   };
   const declared = registration(
     settings,

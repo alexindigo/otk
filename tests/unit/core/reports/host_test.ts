@@ -170,6 +170,7 @@ function fixture(
   },
   reader?: Parameters<typeof hostContractAdapter>[0]["reader"],
   digest?: Parameters<typeof hostContractAdapter>[0]["digest"],
+  startDigest?: Parameters<typeof hostContractAdapter>[0]["startDigest"],
 ) {
   const calls: unknown[][] = [];
   const publication = new TranscriptPublication({
@@ -419,6 +420,7 @@ function fixture(
     publication,
     reader,
     digest,
+    startDigest,
     bridgeDeps: {
       recoveryPolicy: reads?.message
         ? { recoveryconcurrency: 1, recoverypending: 4 }
@@ -3246,6 +3248,36 @@ Deno.test("a hosted start cannot replace a live sink or overlap teardown", async
     assertEquals(calls.filter(([name]) => name === "start").length, 2);
   } finally {
     await core.stop();
+  }
+});
+
+Deno.test("host stop cancels adapter startup while the instance worker is opening", async function testWorkerBootstrapCancellation() {
+  const entered = Promise.withResolvers<void>();
+  const worker = Promise.withResolvers<void>();
+  const { harness, sink, calls } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    function startDigest() {
+      entered.resolve();
+      return worker.promise;
+    },
+  );
+  const opening = assertRejects(() => harness.core.start(sink));
+  try {
+    await Promise.race([entered.promise, opening]);
+    await harness.core.stop();
+    await opening;
+    assertEquals(calls.some(([kind]) => kind === "start"), false);
+  } finally {
+    worker.resolve();
+    await harness.core.stop();
   }
 });
 

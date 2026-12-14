@@ -399,7 +399,10 @@ export class OpencodeV1Adapter implements Adapter {
   constructor(
     readonly cfg: OpencodeV1AdapterConfig,
     fetcher = fetch,
-    readonly digest?: DigestPort,
+    readonly digest?: Omit<
+      DigestPort,
+      "detail" | "publishrows" | "start" | "stop"
+    >,
     readonly diagnostic: DiagnosticSink = () => {},
     watchdogTimers?: WatchdogTimers,
   ) {
@@ -512,7 +515,9 @@ export class OpencodeV1Adapter implements Adapter {
         return this.catalogs.warmModels(directory);
       }.bind(this);
     }
-    this.#db = new BootstrapDb(harnessDb(cfg), this.diagnostic);
+    this.#db = new BootstrapDb(harnessDb(cfg), this.diagnostic, {
+      deferOpen: true,
+    });
     this.#history = new History(
       compatibilityReads,
       cfg.attachments,
@@ -992,9 +997,10 @@ export class OpencodeV1Adapter implements Adapter {
       task: Promise.resolve(),
     };
     this.#sink = this.#publication(run.controller.signal);
-    const opening = this.#retention.open().then(() => this.digest?.start());
+    const opening = this.#retention.open();
     run.task = opening.then(async () => {
       if (!run.controller.signal.aborted) {
+        this.#db.open();
         await this.#loop(run.controller.signal);
       }
     });
@@ -1437,12 +1443,8 @@ export class OpencodeV1Adapter implements Adapter {
     this.#retired.clear();
     this.#closeReport();
     this.#cache.clear();
-    // Stop the digest before joining opening: its retired startup gate wakes
-    // the adapter's run task, including when a signal arrived during startup.
-    const digestStop = this.digest?.stop();
     const completed = await Promise.allSettled([
       this.#run?.task,
-      digestStop,
       ...[...this.#commands.values()].map((request) => request.task),
     ]);
     await Promise.all(this.#deliveryWrites);
@@ -2074,7 +2076,7 @@ export class OpencodeV1Adapter implements Adapter {
     // Catalog preparation and live publication share one cooperative budget.
     // Bounding only the final writes leaves error/attention reconciliation as
     // an inventory-sized synchronous section on reconnect.
-    const budget = this.digest?.publishrows ?? this.cfg.digest.publishrows;
+    const budget = this.cfg.digest.publishrows;
     let quota = budget;
     let until = performance.now() + this.cfg.digest.slicems;
     const each = async <T>(values: Iterable<T>, apply: (value: T) => void) => {

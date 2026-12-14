@@ -112,6 +112,8 @@ export interface ContractHostOptions {
   settings: Settings;
   sink?: HarnessSink;
   publication: TranscriptIngress;
+  /** The instance owns the worker lifetime across adapter placement. */
+  startDigest?(): Promise<void>;
   /** OTK-only scheduler and projection leases, never passed to the adapter. */
   digest?:
     & Pick<DigestPort, "scope" | "release" | "hydrate">
@@ -605,6 +607,23 @@ export function hostContractAdapter(
     bridgeDeps.diagnostic({ report: "reader", error });
   }
 
+  async function startDigest(signal: AbortSignal): Promise<void> {
+    const start = options.startDigest;
+    if (!start) return;
+    signal.throwIfAborted();
+    const cancelled = Promise.withResolvers<never>();
+    function abort(): void {
+      cancelled.reject(signal.reason);
+    }
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      await Promise.race([start(), cancelled.promise]);
+      signal.throwIfAborted();
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
+  }
+
   async function read<T>(
     member: string,
     input: unknown,
@@ -979,6 +998,7 @@ export function hostContractAdapter(
         // A start owns a new transcript epoch. Publish it before the adapter
         // can synchronously report its first snapshot or bootstrap completion.
         startTranscriptEpoch(bound);
+        if (options.startDigest) await startDigest(life.signal);
         await contractResult(adapter.start(
           retainedSessions.length ? { ...input, retainedSessions } : input,
           call(),
