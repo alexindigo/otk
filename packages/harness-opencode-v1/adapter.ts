@@ -774,9 +774,7 @@ export class OpencodeV1Adapter implements Adapter {
         },
       };
     }
-    const readUsage = digest
-      ? digest.detail.bind(digest)
-      : usage(this.#db, this.#messages, directory).getUsage;
+    const readUsage = usage(this.#db, this.#messages, directory).getUsage;
     this.usage = {
       async get({ id, turnID }, { signal }) {
         signal.throwIfAborted();
