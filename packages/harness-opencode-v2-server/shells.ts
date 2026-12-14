@@ -114,13 +114,14 @@ export class V2Shells {
     client: V2Client,
     locations: readonly Location[],
     signal: AbortSignal,
+    lane: Parameters<V2Client["read"]>[2] = "background",
   ): Promise<RunningShell[]> {
     const rows: RunningShell[] = [];
     for (const location of locations) {
       const result = await client.read(
         (api) => api.shell.list({ location }, { signal }),
         signal,
-        "background",
+        lane,
       );
       for (const info of result.data) {
         const shell = this.#map(info, location);
@@ -138,6 +139,7 @@ export class V2Shells {
     client: V2Client,
     signal: AbortSignal,
     current: () => boolean,
+    lane: Parameters<V2Client["read"]>[2] = "activity",
   ): Promise<Set<string>> {
     const captured = [...this.#running.values()];
     const locations = new Map(captured.map((shell) => [
@@ -145,7 +147,7 @@ export class V2Shells {
       shell.location,
     ]));
     const present = new Set(
-      (await this.snapshot(client, [...locations.values()], signal)).map((
+      (await this.snapshot(client, [...locations.values()], signal, lane)).map((
         { id },
       ) => id),
     );

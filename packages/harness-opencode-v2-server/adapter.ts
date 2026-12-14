@@ -46,7 +46,7 @@ import type {
   Storage,
   StreamID,
 } from "@otk/contract";
-import { reviewActivity } from "./activity-review.ts";
+import { createSerializedReview, reviewActivity } from "./activity-review.ts";
 import {
   type ErrorObservation,
   sessionErrorMessage,
@@ -277,6 +277,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
   readonly #cache = new V2SessionCache();
   #running = new Map<string, number>();
   #activityReview?: Promise<void>;
+  #activityReviewGuard?: ReturnType<typeof createSerializedReview>;
   #finished = new Map<string, TerminalEvidence>();
   #version = "";
   #generation = 0;
@@ -357,13 +358,29 @@ export class OpencodeV2ServerAdapter implements Adapter {
               bootstrapped: true,
             });
           }
-          this.#activityReview = reviewActivity(client.signal, () => {
-            if (this.#running.size || this.#shells.sessions().length) {
-              this.#refresh?.request();
-            }
-          });
+          this.#activityReviewGuard?.cancel();
+          const review = this.#activityReviewGuard = createSerializedReview(
+            client.signal,
+            (signal, current) =>
+              this.#reviewActivity(
+                client,
+                signal,
+                () => current() && generation === this.#generation,
+              ),
+          );
+          this.#activityReview = reviewActivity(
+            client.signal,
+            async () => {
+              if (this.#running.size || this.#shells.sessions().length) {
+                await review.run();
+              }
+            },
+            config.activityReviewMs,
+          );
         },
         disconnected: (generation) => {
+          this.#activityReviewGuard?.cancel();
+          this.#activityReviewGuard = undefined;
           this.#refresh?.cancel();
           this.#metadataRefresh.clear();
           this.#activeRead = undefined;
@@ -795,6 +812,8 @@ export class OpencodeV2ServerAdapter implements Adapter {
     this.#errors.reset();
     await this.catalogs?.stop();
     await stream;
+    this.#activityReviewGuard?.cancel();
+    this.#activityReviewGuard = undefined;
     await this.#activityReview;
     await this.#refresh?.stop();
     await Promise.all(this.#deliveryWrites);
