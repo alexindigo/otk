@@ -17,11 +17,10 @@ export function catalogConsumer(
     create(context) {
       native = new OpencodeV1Adapter(
         { ...config, context, report: context.report },
-        undefined,
         fetcher,
         reader,
       );
-      return native.contract();
+      return native;
     },
   }, config.messages);
   return Object.assign(hosted, { catalogs: native.catalogs });

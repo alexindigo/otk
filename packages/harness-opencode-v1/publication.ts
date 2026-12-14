@@ -6,8 +6,9 @@ import type {
   StreamID,
   TranscriptReport,
 } from "@otk/contract";
-import type { HarnessSink } from "@otk/harness";
+import type { ContentOp } from "@otk/protocol";
 import { permissionFact, projectFacts, questionFact } from "./report-facts.ts";
+import type { nativeProjectMetadata } from "./project-presentation.ts";
 import { historyEntryFact } from "./history-mapping.ts";
 import {
   transcriptMessageFact,
@@ -15,7 +16,6 @@ import {
 } from "./transcript-facts.ts";
 import type { RawPart } from "./types.ts";
 
-type ContentOp = Parameters<HarnessSink["content"]>[1];
 type SessionMetadata = Parameters<
   typeof import("./report-facts.ts").sessionFact
 >[0];
@@ -93,13 +93,10 @@ export function transcriptChange(
   }
 }
 
-type Observations =
-  & Partial<Pick<HarnessSink, "invalidate">>
-  & {
-    content(id: string, event: ContentOp): void;
-    session(entry: SessionMetadata): void;
-    packet(entries: SessionMetadata[]): void;
-  };
+interface Observations {
+  session(entry: SessionMetadata): void;
+  packet(entries: SessionMetadata[]): void;
+}
 
 /** Async work captures this connection's port, never a replacement's sink. */
 export function connectionPublication(
@@ -164,7 +161,7 @@ export function connectionPublication(
       });
     },
     projectMetadata(
-      project: Parameters<NonNullable<HarnessSink["projectMetadata"]>>[0],
+      project: NonNullable<ReturnType<typeof nativeProjectMetadata>>,
       origin: "event" | "edit",
     ) {
       const active = stream();
@@ -229,13 +226,15 @@ export function connectionPublication(
         default: {
           const change = transcriptChange(event, native);
           if (change) transcript(id, change);
-          else target.content(id, event);
         }
       }
     },
     heldRepair(
       id: string,
-      repair: Parameters<NonNullable<HarnessSink["heldRepair"]>>[1],
+      repair:
+        | { kind: "compaction" }
+        | { kind: "revert"; boundaryID: string }
+        | { kind: "message"; messageID: string },
     ) {
       if (repair.kind === "compaction") {
         transcript(id, { invalid: { kind: "compaction" } });
@@ -247,7 +246,7 @@ export function connectionPublication(
     },
     heldContent(
       id: string,
-      event: Parameters<NonNullable<HarnessSink["heldContent"]>>[1],
+      event: ContentOp,
     ) {
       const change = transcriptChange(event);
       if (change) transcript(id, change);
@@ -255,9 +254,6 @@ export function connectionPublication(
     bootstrapComplete() {
       const active = stream();
       if (active) report.sessions({ stream: active, bootstrapped: true });
-    },
-    invalidate(value: Parameters<HarnessSink["invalidate"]>[0]) {
-      if (!signal.aborted) target.invalidate?.(value);
     },
   };
 }

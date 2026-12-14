@@ -196,12 +196,11 @@ async function recording(
           admission: context.admission,
           context,
         },
-        undefined,
         fetcher,
         undefined,
         undefined,
         watchdogClock,
-      ).contract();
+      );
     };
   }
   const adapter = hostedRegistration(declared, settings.messages);

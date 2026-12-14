@@ -109,10 +109,9 @@ here. Depends only on `@otk/protocol`, `@otk/content` and `@otk/harness` plus
 the existing pinned standard path library and Node SQLite.
 
 ```ts
-import type { Harness } from "@otk/harness";
-import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
+import { registration } from "@otk/harness-opencode-v1";
 
-const harness: Harness = new OpencodeV1Adapter({
+const adapter = registration({
   harness: {
     url: "http://127.0.0.1:4097",
     username: "opencode",
@@ -148,21 +147,8 @@ const harness: Harness = new OpencodeV1Adapter({
     recoverypending: 128,
   },
 });
-try {
-  await harness.core.start({
-    connection: (state) => console.log(state),
-    indexReset: (sessions) => console.table(sessions),
-    indexUpsert: (session) => console.log(session),
-    indexRemove: (id) => console.log("removed", id),
-    content: () => {},
-    bootstrapComplete: () => {},
-    invalidate: () => {},
-  });
-  // Keep the consumer alive while observing the index stream.
-  await new Promise((resolve) => setTimeout(resolve, 5000));
-} finally {
-  await harness.core.stop();
-}
+// Pass the registration to a contract host, or call adapter.create(context)
+// with your own Context and a ReportPort that consumes the adapter's reports.
 ```
 
 Run a consumer with Deno's network/read/environment permissions and
@@ -170,11 +156,10 @@ Run a consumer with Deno's network/read/environment permissions and
 OTK sidecar is required; start a stock server separately. Empty `db` resolves
 through `XDG_DATA_HOME`/`HOME` using the native default. There are no sidecar
 auth/state inputs. Optional capabilities are implemented in feature-owned
-modules and share one session-directory resolver. Use `core` for
-lifecycle/session queries and `capabilities.<name>` for optional operations. The
-adapter exposes the same honest optional capability map as `Harness`; consumers
-check or `requireCapability` at their operation boundary. Augmenting the open
-protocol contract never promises that this stock adapter installs that port.
+modules and share one session-directory resolver. Use the instance's lifecycle,
+`sessions` and `messages` for required operations. Check `capabilities` before
+using optional operations. OTK hosts this registration via
+`hostContractAdapter`.
 
 `sessionActions.rename` resolves the target's directory and sends native
 `PATCH /session/{id}` with `{title}`, returning the neutral mapped session. The

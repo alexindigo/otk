@@ -794,19 +794,31 @@ export function hostContractAdapter(
     return demand.colors?.get(agent);
   }
 
-  function publishPageColors(page: MessagePage): void {
-    const colors = new Map<string, AgentColor>();
-    for (const message of page.items) {
-      if (!("agent" in message) || !message.agent) continue;
-      const color = agentColor(page.sessionID as SessionID, message.agent);
-      if (color) colors.set(message.agent, color);
+  function decoratePageColors(page: MessagePage): (() => void) | undefined {
+    const id = page.sessionID as SessionID;
+    if (!publication.subscribed(id)) {
+      // The adapter's directory catalog retains demand across a native reset.
+      // A one-shot page may warm it without subscribing to live color updates.
+      if (page.items.some((message) => "agent" in message && message.agent)) {
+        readAgentColors(id, { agents: new Set() });
+      }
+      return;
     }
-    if (colors.size) {
-      publication.publish(page.sessionID, {
+    const colors = new Map<string, AgentColor>();
+    page.items = page.items.map(function decorate(message) {
+      if (!("agent" in message) || !message.agent) return message;
+      const color = agentColor(id, message.agent);
+      if (!color) return message;
+      colors.set(message.agent, color);
+      return { ...message, agentColor: color };
+    });
+    if (!colors.size) return;
+    return function publishColors() {
+      publication.publish(id, {
         op: "agent.colors",
         colors: Object.fromEntries(colors),
       });
-    }
+    };
   }
 
   function placeChanged(): Promise<void> {
@@ -1096,7 +1108,7 @@ export function hostContractAdapter(
           });
         },
       borrow: borrowPage,
-      colors: publishPageColors,
+      colors: decoratePageColors,
       summaries: function summaries(id) {
         return sink?.index?.snapshotEntry(id)?.digest.turns ?? {};
       },

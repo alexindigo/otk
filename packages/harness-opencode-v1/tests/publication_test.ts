@@ -8,8 +8,6 @@ Deno.test("connection publication ports permanently drop every publication after
   const target: Parameters<typeof connectionPublication>[0] = {
     packet: () => calls.push("reset"),
     session: () => calls.push("upsert"),
-    content: () => calls.push("content"),
-    invalidate: () => calls.push("invalidated"),
   };
   const report: ReportPort = {
     open: () => ({ stream: "live" }),
@@ -53,7 +51,7 @@ Deno.test("connection publication ports permanently drop every publication after
     sink.heldContent?.("s", { op: "message.remove", messageID: "m" });
     sink.heldRepair?.("s", { kind: "message", messageID: "m" });
     sink.bootstrapComplete();
-    sink.invalidate({ version: { generation: 1, revision: 0 } });
+    sink.transcript("s", { invalid: { kind: "compaction" } });
     sink.error({
       code: "inventory",
       message: "Safe inventory failure",

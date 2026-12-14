@@ -14,6 +14,7 @@ export function hostedRegistration(
   publication = testPublication(messages),
   storage?: Context["storage"],
 ) {
+  let contract!: Adapter;
   const host = hostContractAdapter({
     registration: declared,
     environment: { id: "test", epoch: 1, facets: {} },
@@ -25,7 +26,7 @@ export function hostedRegistration(
       },
     }),
     adapter(report, ports) {
-      return declared.create({
+      return contract = declared.create({
         instanceID: "test" as InstanceID,
         report,
         get storage() {
@@ -64,5 +65,5 @@ export function hostedRegistration(
       },
     });
   };
-  return host;
+  return Object.assign(host, { contract });
 }

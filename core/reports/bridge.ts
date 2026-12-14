@@ -1142,7 +1142,7 @@ export function createReportBridge(
           indexed.value = {
             ...row,
             activityAuthority: "stale",
-            ...(legacyPackets && row.activity?.work
+            ...(row.activity?.work
               ? {
                 activity: {
                   ...row.activity,

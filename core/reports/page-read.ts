@@ -56,7 +56,7 @@ interface PageReadOptions {
   session?(id: string, signal?: AbortSignal): Promise<ContentSession>;
   presentSession?(fact: SessionFact): ContentSession;
   borrow?(id: string): () => void;
-  colors?(page: MessagePage): void;
+  colors?(page: MessagePage): (() => void) | undefined;
   summaries?(id: string): Parameters<typeof enrichPageTurns>[1];
 }
 
@@ -162,8 +162,9 @@ export function reportedPageRead(
                 return undefined;
               });
             }
+            const publishColors = options.colors?.(page);
             opts.publish?.(page);
-            options.colors?.(page);
+            publishColors?.();
             let result = page;
             if (native.scalarWitness !== undefined && options.scalars) {
               assertCurrentCapture();
