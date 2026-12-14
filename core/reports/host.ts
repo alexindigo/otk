@@ -22,6 +22,7 @@ import type {
   SessionsLiveOutcomesResult,
   Settings,
   Storage,
+  TranscriptReport,
   UsageReadInput,
 } from "@otk/contract";
 import {
@@ -127,6 +128,15 @@ export interface ContractHostOptions {
         id: string,
         metadata?: import("@otk/protocol").SessionMetadata,
       ): void;
+      observeMetadata?(
+        row: import("@otk/protocol").SessionMetadata,
+        previous?: import("@otk/protocol").SessionMetadata,
+      ): void;
+      observeTranscript?(
+        input: TranscriptReport,
+        row?: import("@otk/protocol").SessionMetadata,
+      ): void;
+      attention?(id: string): void;
       withRemovalIntent?(
         id: string,
         remove: () => Promise<void>,
@@ -924,6 +934,15 @@ export function hostContractAdapter(
           if (!life.signal.aborted) notify(formListeners, "forms");
         },
         retainRemoval: options.digest?.observeRemoval?.bind(options.digest),
+        observeMetadata: options.startDigest
+          ? options.digest?.observeMetadata?.bind(options.digest)
+          : undefined,
+        observeTranscript: options.startDigest
+          ? options.digest?.observeTranscript?.bind(options.digest)
+          : undefined,
+        observeAttention: options.startDigest
+          ? options.digest?.attention?.bind(options.digest)
+          : undefined,
         readOutcomes: adapter.capabilities?.["sessions.live"]?.outcomes &&
           async function readOutcomes(input, { signal }) {
             if (!isDeclared("sessions.live.outcomes")) {

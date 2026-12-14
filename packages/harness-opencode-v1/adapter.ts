@@ -384,7 +384,6 @@ export class OpencodeV1Adapter implements Adapter {
   #reverts = new Map<string, string>();
   #connection = 0;
   #readerConnection = 0;
-  #digestRevision = 0;
   #retired = new Set<string>();
   #hydrated = new Set<string>();
   #ignoredEvents = new Map<string, number>();
@@ -401,7 +400,7 @@ export class OpencodeV1Adapter implements Adapter {
     fetcher = fetch,
     readonly digest?: Omit<
       DigestPort,
-      "detail" | "publishrows" | "start" | "stop"
+      "detail" | "observe" | "publishrows" | "start" | "stop"
     >,
     readonly diagnostic: DiagnosticSink = () => {},
     watchdogTimers?: WatchdogTimers,
@@ -2709,60 +2708,6 @@ export class OpencodeV1Adapter implements Adapter {
       : p.sessionID ?? (p.info as Info)?.sessionID ??
         (p.part as RawPart)?.sessionID;
     const sessionID = typeof nativeID === "string" ? ids.encode(nativeID) : "";
-    if (this.digest && typeof nativeID === "string") {
-      const id = sessionID, revision = ++this.#digestRevision;
-      if (
-        [
-          "session.created",
-          "session.updated",
-          "message.updated",
-          "message.removed",
-          "message.part.updated",
-          "message.part.removed",
-          "session.status",
-          "session.idle",
-          "session.error",
-          "permission.asked",
-          "question.asked",
-        ].includes(type)
-      ) {
-        this.digest.observe(this.#connection, [{
-          sessionID: id,
-          ...(event.directory
-            ? {
-              metadata: {
-                ...(type === "session.created" || type === "session.updated"
-                  ? mapIndex(p.info as Session)
-                  : this.#activityEntry(id, event.directory)),
-                status: "idle" as const,
-                retry: undefined,
-                attention: {
-                  permissions: 0,
-                  questions: 0,
-                  childPermissions: 0,
-                  childQuestions: 0,
-                },
-              },
-            }
-            : {}),
-          revision,
-          reason: type === "session.created" || type === "session.updated"
-            ? "metadata"
-            : type.startsWith("message.")
-            ? "messages"
-            : "attention",
-          ...(type === "message.updated"
-            ? { messages: [(p.info as Info).id] }
-            : type === "message.removed"
-            ? { messages: [String(p.messageID)] }
-            : type.startsWith("message.part.")
-            ? {
-              messages: [String((p.part as RawPart)?.messageID ?? p.messageID)],
-            }
-            : {}),
-        }]);
-      }
-    }
     if (type === "server.instance.disposed") {
       this.#textReports.release();
       this.#replyOutput.release();
@@ -2790,8 +2735,7 @@ export class OpencodeV1Adapter implements Adapter {
     }
     const info = p.info as Info | undefined;
     const raw = p.part as RawPart | undefined;
-    // Digest observation above owns durable generations. Fence only the live
-    // projections here, before they can create state for this retired session.
+    // A retired session cannot reopen through a message or an activity report.
     if (
       this.#retired.has(sessionID) &&
       type !== "session.created" && type !== "session.updated" &&

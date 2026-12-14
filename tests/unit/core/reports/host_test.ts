@@ -3281,6 +3281,48 @@ Deno.test("host stop cancels adapter startup while the instance worker is openin
   }
 });
 
+Deno.test("the worker observes only accepted native activity and transcript reports", async function testWorkerReportAuthority() {
+  const observed: unknown[] = [];
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      scope() {},
+      release() {},
+      hydrate: () => Promise.resolve(),
+      attention(sessionID) {
+        observed.push(sessionID);
+      },
+      observeTranscript({ session, changed }, row) {
+        observed.push([session, changed, row?.directory]);
+      },
+    },
+    () => Promise.resolve(),
+  );
+  await f.harness.core.start(f.sink);
+  try {
+    const stream = f.liveStream();
+    f.reporter.sessions({
+      stream,
+      upsert: [session],
+      activity: [{ session: id, state: "busy" }],
+    });
+    f.reporter.transcript({ stream, session: id, changed: ["live-edit"] });
+    f.reporter.close({ stream });
+    f.reporter.sessions({ stream, activity: [{ session: id, state: "idle" }] });
+    f.reporter.transcript({ stream, session: id, changed: ["stale-edit"] });
+    assertEquals(observed, [id, [id, ["live-edit"], workspace.path]]);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
 Deno.test("retained terminal inventory does not hold the body transcript", async function testRetainedTerminalOnly() {
   const { harness, sink, calls } = fixture();
   await harness.core.start({

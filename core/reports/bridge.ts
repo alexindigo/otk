@@ -120,6 +120,9 @@ export interface ReportBridgeOptions {
   refreshRequests?(ids: readonly SessionID[]): void;
   formsChanged?(): void;
   retainRemoval?(id: SessionID, metadata?: SessionMetadata): void;
+  observeMetadata?(row: SessionMetadata, previous?: SessionMetadata): void;
+  observeTranscript?(input: TranscriptReport, row?: SessionMetadata): void;
+  observeAttention?(id: SessionID): void;
   readQuestions?(id: SessionID, signal?: AbortSignal): Promise<void>;
   readProjects?(signal: AbortSignal): Promise<NativeProjectListResult>;
   agentColor?(
@@ -932,6 +935,9 @@ export function createReportBridge(
     refreshRequests,
     formsChanged,
     retainRemoval,
+    observeMetadata,
+    observeTranscript,
+    observeAttention,
     readQuestions,
     readProjects,
     readRepair,
@@ -1297,6 +1303,7 @@ export function createReportBridge(
     if (batch) sink.indexReset(rows);
     for (const [position, value] of rows.entries()) {
       if (!batch) sink.indexUpsert(value);
+      observeMetadata?.(value, previous[position]);
       requestRoutes.refresh(value.id, value.activityAuthority);
       if (!pending.has(value.id as SessionID)) {
         projectRequestAttention(
@@ -1371,6 +1378,7 @@ export function createReportBridge(
       helperActivityStreams.set(session, streamID);
       helpers.activity(fact);
       projectActivity(fact);
+      observeAttention?.(session);
       if (state === "busy" && reply) publication.replyOpened(session, reply);
       if (state === "idle" || state === "ended") {
         if (reply) publication.replyEnded(session, reply);
@@ -2323,6 +2331,10 @@ export function createReportBridge(
       let view = transcripts.get(session);
       const replace = view !== undefined && view.stream !== input.stream;
       if (replace && !input.snapshot && !suspended.has(session)) return;
+      observeTranscript?.(
+        input,
+        sink.index?.getMetadata(session) ?? metadata.get(session)?.value,
+      );
       for (const message of input.changed ?? []) {
         publication.replay.observeWitness(session, message);
       }
@@ -2801,6 +2813,7 @@ export function createReportBridge(
       }
       if (state.present.size) acquireRequestRoute(session, input.stream);
       projectRequestAttention(session, state);
+      if (input.upsert?.length) observeAttention?.(session);
       if (formChanged) formsChanged?.();
     } catch (error) {
       log({

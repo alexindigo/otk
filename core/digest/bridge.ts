@@ -135,6 +135,7 @@ export class DigestBridge implements DigestPort {
   #start?: Promise<void>;
   #stop?: Promise<void>;
   #dirty = new Map<string, QueuedDirty>();
+  #reportRevision = 0;
   #dirtyScheduled = false;
   #dirtyInFlight = false;
   #fineKeys = 0;
@@ -1198,6 +1199,41 @@ export class DigestBridge implements DigestPort {
     }
     this.#scheduleDirty();
   }
+  observeMetadata(row: SessionMetadata, previous?: SessionMetadata): void {
+    if (
+      row.activityAuthority === "stale" || !row.directory ||
+      !digestMetadataChanged(row, previous)
+    ) return;
+    this.observe(this.#connection, [{
+      sessionID: row.id,
+      revision: ++this.#reportRevision,
+      reason: "metadata",
+      metadata: nativeScalarMetadata(row),
+    }]);
+  }
+
+  observeTranscript(
+    report: import("@otk/contract").TranscriptReport,
+    row?: SessionMetadata,
+  ): void {
+    if (!this.options.managedReader) return;
+    const messages = new Set(report.changed ?? []);
+    for (const id of report.remove?.messages ?? []) messages.add(id);
+    for (const { message } of report.remove?.parts ?? []) messages.add(message);
+    if (!messages.size && !report.invalid) return;
+    const sessionID = report.session;
+    const revision = ++this.#reportRevision;
+    const keys = [...messages];
+    const metadata = row?.directory ? nativeScalarMetadata(row) : undefined;
+    this.observe(this.#connection, [{
+      sessionID,
+      revision,
+      reason: "messages",
+      messages: report.invalid ? undefined : keys,
+      metadata,
+    }]);
+  }
+
   attention(sessionID: string): void {
     this.observe(this.#connection, [{
       sessionID,
@@ -1399,4 +1435,36 @@ export class DigestBridge implements DigestPort {
       this.#interactive.clear();
     }
   }
+}
+
+function digestMetadataChanged(
+  next: SessionMetadata,
+  previous?: SessionMetadata,
+): boolean {
+  if (!previous) return true;
+  return next.parentID !== previous.parentID ||
+    next.directory !== previous.directory ||
+    next.projectID !== previous.projectID ||
+    next.title !== previous.title ||
+    next.timeCreated !== previous.timeCreated ||
+    next.timeUpdated !== previous.timeUpdated ||
+    next.archived !== previous.archived ||
+    next.checkoutRoot !== previous.checkoutRoot ||
+    next.agent !== previous.agent;
+}
+
+function nativeScalarMetadata(row: SessionMetadata): SessionMetadata {
+  return {
+    ...row,
+    status: "idle",
+    retry: undefined,
+    activity: undefined,
+    activityAuthority: undefined,
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
 }
