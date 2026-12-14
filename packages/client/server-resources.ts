@@ -577,6 +577,8 @@ export function createServerResources(o: {
     }
     return cache;
   };
+  const isHistoryPending = (id: string): boolean =>
+    (historyPendingByServer.get(id)?.size ?? 0) > 0;
   const hydrator = (id: string): MetadataHydrator => {
     let owner = hydrators.get(id);
     if (!owner) {
@@ -584,6 +586,7 @@ export function createServerResources(o: {
       owner = new MetadataHydrator({
         cache: localCache(id),
         settings: conn.hydrationSettings,
+        historyPending: isHistoryPending(id),
         rpc: {
           taskSessions: (taskID, signal) =>
             conn.rpc.call("tasks.sessionsList", { taskID }, signal),
@@ -627,13 +630,17 @@ export function createServerResources(o: {
         ) => item.id) ?? [],
       );
       historyPendingByServer.set(id, pending);
-      localCache(id).setHistoryPending(pending.size > 0);
+      const active = pending.size > 0;
+      localCache(id).setHistoryPending(active);
+      hydrators.get(id)?.setHistoryPending(active);
     } else if (frame.t === "harness" && frame.target) {
       const pending = historyPendingByServer.get(id) ?? new Set<string>();
       if (frame.target.historyPending) pending.add(frame.target.id);
       else pending.delete(frame.target.id);
       historyPendingByServer.set(id, pending);
-      localCache(id).setHistoryPending(pending.size > 0);
+      const active = pending.size > 0;
+      localCache(id).setHistoryPending(active);
+      hydrators.get(id)?.setHistoryPending(active);
     }
   };
   const persistRoster = (id: string) => {
@@ -676,6 +683,7 @@ export function createServerResources(o: {
       currentDirectory: visible?.project.sidecarId === id
         ? visible.project.directory
         : undefined,
+      historyPending: isHistoryPending(id),
     });
   };
   const missingOrder = new Map<string, Set<string>>();
