@@ -9,6 +9,19 @@ import {
 } from "../../core/reports/host.ts";
 import { testPublication } from "./transcript-publication.ts";
 
+export type HostedSink = Parameters<
+  ReturnType<typeof hostedRegistration>["core"]["start"]
+>[0];
+export type HostedContentOp = Parameters<HostedSink["content"]>[1];
+export type HostedSessionMetadata = Parameters<HostedSink["indexUpsert"]>[0];
+
+export const testAdmission: NonNullable<Context["admission"]> = {
+  acquire(_input, { signal }) {
+    signal.throwIfAborted();
+    return Promise.resolve({ release() {} });
+  },
+};
+
 /** Exercise an adapter through the production contract host in a native fixture. */
 export function hostedRegistration(
   declared: Omit<Registration, "create"> & {
@@ -18,6 +31,7 @@ export function hostedRegistration(
   publication = testPublication(messages),
   storage?: Context["storage"],
   digest?: ContractHostOptions["digest"],
+  admission?: Context["admission"],
 ) {
   let contract!: Adapter;
   const host = hostContractAdapter({
@@ -45,6 +59,7 @@ export function hostedRegistration(
         get catalogSnapshots() {
           return ports.catalogSnapshots;
         },
+        admission,
         log() {},
       });
     },

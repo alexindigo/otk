@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import {
+  type HostedContentOp as ContentOp,
+  hostedRegistration,
+} from "../../../tests/support/hosted-registration.ts";
 import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
@@ -8,7 +11,6 @@ import { loadServiceConfig } from "../../../core/config/loader.ts";
 import { registration } from "../registration.ts";
 import { requireCapability } from "@otk/harness";
 import type { Session } from "../types.ts";
-import type { ContentOp } from "@otk/protocol";
 
 async function wait(read: () => boolean) {
   const deadline = Date.now() + 2000;

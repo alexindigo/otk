@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import {
+  type HostedContentOp as ContentOp,
+  hostedRegistration,
+  type HostedSessionMetadata as IndexEntry,
+} from "../../../tests/support/hosted-registration.ts";
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
-import type { ContentOp } from "@otk/protocol";
-import type { SessionMetadata as IndexEntry } from "@otk/protocol";
 import { loadServiceConfig } from "../../../core/config/loader.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { registration } from "../registration.ts";

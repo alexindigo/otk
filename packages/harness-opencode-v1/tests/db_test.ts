@@ -4,7 +4,9 @@ import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import { BootstrapDb } from "../db.ts";
-import { usage } from "../usage.ts";
+import { readUsage } from "../usage.ts";
+import { usageSnapshot } from "../../../core/reports/hosted-reads.ts";
+import type { SessionID } from "@otk/contract";
 import { Client } from "../client.ts";
 import { Messages } from "../messages.ts";
 import { sessionDirectory } from "../directory.ts";
@@ -344,18 +346,23 @@ test("usage reads every bounded metadata page and tool labels without content or
     directory = sessionDirectory(() => "/project", () => {
       throw new Error("cached directory expected");
     });
-  try {
-    const sql = await usage(reader, messages, directory).getUsage(
-      "opcv1-s",
-      "user",
+  const id = "opcv1-s" as SessionID;
+  async function detail(source: BootstrapDb, turn: string) {
+    return usageSnapshot(
+      id,
+      turn,
+      await readUsage(source, messages, directory, id, turn),
+      0,
     );
+  }
+  try {
+    const sql = await detail(reader, "user");
     assertEquals(calls, []);
     assertEquals(sql.summary.tokens.input, 102);
     assertEquals(sql.summary.tokens.cache.write, 510);
     assertEquals(sql.calls.length, 102);
     assertEquals(
-      (await usage(reader, messages, directory).getUsage("opcv1-s", "next"))
-        .summary.tokens.cache.write,
+      (await detail(reader, "next")).summary.tokens.cache.write,
       5,
     );
     assert(!JSON.stringify(sql).includes("secret-content"));
@@ -387,10 +394,7 @@ test("usage reads every bounded metadata page and tool labels without content or
       "Normalized live kinds retain exactly the SQL/API source labels",
     );
     assert(!JSON.stringify(sql).includes('"total":15'));
-    const fallback = await usage(missing, messages, directory).getUsage(
-      "opcv1-s",
-      "user",
-    );
+    const fallback = await detail(missing, "user");
     assertEquals(calls, [100, 100]);
     assertEquals(fallback, sql);
   } finally {

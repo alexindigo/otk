@@ -333,12 +333,25 @@ export class DigestNativeDb {
     cutoff?: string,
   ): TranscriptMetadata {
     this.observe?.("transcript");
+    return DigestNativeDb.readTranscriptMetadata(
+      this.db,
+      sessionID,
+      turns,
+      cutoff,
+    );
+  }
+  static readTranscriptMetadata(
+    db: DatabaseSync,
+    sessionID: string,
+    turns: readonly string[],
+    cutoff?: string,
+  ): TranscriptMetadata {
     const session = ids.decode(sessionID);
     // Prompt identity is content-proven; the next selection follows native's
     // own authority, the latest user-role message (e.g. plan_exit's synthetic
     // build handoff), which is never older than that prompt.
     const latest = (evidence: string) =>
-      this.db.prepare(
+      db.prepare(
         `SELECT m.id,json_extract(m.data,'$.agent') AS agent,json_extract(m.data,'$.model.providerID') AS provider,json_extract(m.data,'$.model.modelID') AS model,json_extract(m.data,'$.model.variant') AS variant FROM message m WHERE m.session_id=? AND (? IS NULL OR m.id<?) AND json_valid(m.data) AND json_extract(m.data,'$.role')='user' AND ${evidence} ORDER BY json_extract(m.data,'$.time.created') DESC,m.id DESC LIMIT 1`,
       ).get(session, cutoff ?? null, cutoff ?? null);
     const anchor = latest(promptEvidenceSQL());
@@ -357,7 +370,7 @@ export class DigestNativeDb {
         id: anchor.id,
         variant: inheritedVariant(record(authority), record(anchor)),
       };
-    const rows = this.db.prepare(
+    const rows = db.prepare(
       "WITH headers AS (SELECT m.id,coalesce(json_extract(m.data,'$.parentID'),m.id) AS turn,json_extract(m.data,'$.time.created') AS created,json_extract(m.data,'$.time.completed') AS completed FROM message m JOIN json_each(?) wanted ON wanted.value=coalesce(json_extract(m.data,'$.parentID'),m.id) WHERE m.session_id=? AND (? IS NULL OR m.id<?) AND json_valid(m.data) AND json_extract(m.data,'$.role')='assistant'), ranked AS (SELECT *,row_number() OVER(PARTITION BY turn ORDER BY created,id) AS first_rank,row_number() OVER(PARTITION BY turn ORDER BY created DESC,id DESC) AS last_rank FROM headers) SELECT turn,max(CASE WHEN first_rank=1 THEN id END) AS first_id,max(CASE WHEN last_rank=1 THEN id END) AS last_id,min(completed IS NOT NULL) AS complete FROM ranked GROUP BY turn",
     ).all(JSON.stringify(turns), session, cutoff ?? null, cutoff ?? null);
     const boundaries = new Map<string, ReplyRangeFact>();
@@ -371,10 +384,15 @@ export class DigestNativeDb {
       });
     }
     const boundary = cutoff &&
-      this.db.prepare(
+      db.prepare(
         "SELECT json_extract(data,'$.time.created') AS created FROM message WHERE session_id=? AND id=? AND json_valid(data)",
       ).get(session, cutoff);
-    const questionSteps = this.#questionSteps(session, turns, cutoff);
+    const questionSteps = DigestNativeDb.#questionSteps(
+      db,
+      session,
+      turns,
+      cutoff,
+    );
     const questionTurns = questionTurnBoundaries(questionSteps);
     return {
       ...(prompt
@@ -402,8 +420,13 @@ export class DigestNativeDb {
         : {}),
     };
   }
-  #questionSteps(session: string, turns: readonly string[], cutoff?: string) {
-    const rows = this.db.prepare(`WITH question_parents AS (
+  static #questionSteps(
+    db: DatabaseSync,
+    session: string,
+    turns: readonly string[],
+    cutoff?: string,
+  ) {
+    const rows = db.prepare(`WITH question_parents AS (
       SELECT DISTINCT coalesce(json_extract(m.data,'$.parentID'),m.id) AS turn
       FROM message m JOIN part p ON p.session_id=m.session_id AND p.message_id=m.id
       WHERE m.session_id=$session AND ($cutoff IS NULL OR m.id<$cutoff) AND json_valid(m.data) AND json_valid(p.data)

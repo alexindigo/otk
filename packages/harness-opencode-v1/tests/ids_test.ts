@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import {
+  hostedRegistration,
+  type HostedSessionMetadata,
+} from "../../../tests/support/hosted-registration.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
@@ -248,18 +251,19 @@ test("public adapter qualifies every capability boundary, including externally c
   );
   const adapter = hostedRegistration(declared, fixtureMessagePolicy);
   const ready = Promise.withResolvers<void>();
-  let entries: import("@otk/protocol").SessionMetadata[] = [];
+  let entries: HostedSessionMetadata[] = [];
   try {
     await adapter.core.start({
       connection() {},
       indexReset(value) {
         entries = value;
-        ready.resolve();
       },
       indexUpsert() {},
       indexRemove() {},
       content() {},
-      bootstrapComplete() {},
+      bootstrapComplete() {
+        ready.resolve();
+      },
       invalidate() {},
     });
     await ready.promise;

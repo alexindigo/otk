@@ -11,7 +11,6 @@ import { mapPromptParts } from "./prompt.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import type { DirectoryCatalogs } from "./catalogs.ts";
 import { type NativeCommand, nativeCommands } from "./command-vocabulary.ts";
-import { submissionID } from "./submission-id.ts";
 import type { NativeSelection, NativeSubmissionReceipt } from "./submission.ts";
 
 interface NativeCommandInput
@@ -19,7 +18,7 @@ interface NativeCommandInput
     Pick<CommandsRunInput, "arguments" | "command" | "skill">,
     NativeSelection {
   sessionID: string;
-  messageID?: string;
+  messageID: string;
   parts?: Extract<HistoryPart, { kind: "file" }>[];
 }
 
@@ -57,7 +56,7 @@ export function commands(
       input: NativeCommandInput,
       operation?: NativeOperation,
     ): Promise<NativeSubmissionReceipt> {
-      const messageID = input.messageID ?? submissionID();
+      const { messageID } = input;
       const dir = await directory.resolve(input.sessionID);
       if (input.skill) {
         const native = await client.json<{ name: string; source?: string }[]>(

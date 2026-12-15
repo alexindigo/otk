@@ -7,6 +7,7 @@ import { FakeLlm } from "../support/fake-llm.ts";
 import { nativeVersion } from "../support/native.ts";
 import { OpencodeTest, waitFor } from "../support/opencode.ts";
 import { v1NativeTests } from "../support/native-contract.ts";
+import { startHarness } from "../support/native-testing.ts";
 const test = v1NativeTests(
   "V1 /file ignored flags and V1 catalog consumer wire calls",
   ["tests/integration/v2-catalogs_test.ts#OC2C1"],
@@ -144,6 +145,7 @@ test("file catalog caps inotify across ignored checkout trees and observes a tra
   const adapter = catalogConsumer(settings);
   const leases: ReturnType<typeof adapter.catalogs.acquire>[] = [];
   try {
+    await startHarness(adapter);
     const roots = [];
     const git = async (cwd: string, ...args: string[]) => {
       const result = await new Deno.Command("git", {

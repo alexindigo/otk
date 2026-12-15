@@ -4,6 +4,7 @@ import { join } from "@std/path";
 import { consumeEvents } from "@otk/harness-opencode-v1";
 import { v1ReadCodecs } from "../../core/digest/v1-read-codecs.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
+import { hostedAdmission } from "../../core/reports/admission.ts";
 import { catalogConsumer } from "../reuse/directory-catalogs-consumer.ts";
 import { cfg } from "../support/config.ts";
 import { tempDir } from "../support/resources.ts";
@@ -274,7 +275,11 @@ test("selected worker catalog contributions publish complete values through boun
     reads: v1ReadCodecs,
     publish() {},
   });
-  const adapter = catalogConsumer(settings, fetch, bridge);
+  const adapter = catalogConsumer(
+    settings,
+    fetch,
+    hostedAdmission(bridge.admission.bind(bridge)),
+  );
   bridge.scope("viewer", { sessions: [] });
   const lease = adapter.catalogs.acquire(oc.directory);
   try {

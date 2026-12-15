@@ -306,7 +306,10 @@ export class Transcript {
       ) return;
       this.#cache!.put(id, key, {
         ...value,
-        metadata: value.metadata ?? { boundaries: [], prompt: baseline.prompt },
+        ...(this.options.metadata ? {} : {
+          metadata: value.metadata ??
+            { boundaries: [], prompt: baseline.prompt },
+        }),
       });
     }).catch(() => {
       // Speculation has no requested result; a miss retains ordinary read errors.

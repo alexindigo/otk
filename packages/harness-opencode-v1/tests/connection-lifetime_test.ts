@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import {
+  type HostedContentOp as ContentOp,
+  hostedRegistration,
+  type HostedSink as HarnessSink,
+} from "../../../tests/support/hosted-registration.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
-import type { HarnessSink } from "@otk/harness";
 import { SessionIndex } from "@otk/harness";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
@@ -12,7 +15,6 @@ import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
 import { Client } from "../client.ts";
 import { registration } from "../registration.ts";
 import type { Session } from "../types.ts";
-import type { ContentOp } from "@otk/protocol";
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 async function wait(predicate: () => boolean) {
@@ -197,7 +199,6 @@ async function recording(
           context,
         },
         fetcher,
-        undefined,
         undefined,
         watchdogClock,
       );

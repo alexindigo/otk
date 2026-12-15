@@ -261,7 +261,7 @@ native instance disposal or stop. Native connection recovery revalidates
 demanded directory catalogs once and rebinds active color subscribers; it never
 reloads native configuration itself.
 
-Selected-digest bootstrap uses the injected publication row budget for catalog
+Hosted bootstrap uses the configured publication row budget for inventory
 preparation as well as final writes. Attention reconciliation yields one step
 per row or ancestor, preserving exact helper counts without an inventory-sized
 pre-publication block. Live index lookups use the shared owner's metadata-only
@@ -460,25 +460,24 @@ session GET. Initial viewers share a cancellable session read without sharing a
 caller's abort. Rollback, reconnect and body retirement invalidate old page
 authority. Pages checkpoint event-owned buffers before sealing their clock and
 carry full replacement catchup independently of their historical collection
-items. User agent/model/variant metadata is read through the digest worker even
-when the latest prompt lies outside the page. Standalone integrations supply
-replay policy explicitly and use bounded API pages when no worker is composed.
+items. Hosted scalar reads use the native database when it covers the page, with
+bounded service reads as the fallback. Standalone integrations supply replay
+policy explicitly and use bounded API pages.
 
 After a demanded page, the same transcript owner queues only its next older
-native page through the existing idle-gated provider-read scheduler. One
-adapter-wide memory-only FIFO cache holds raw bodies plus scalar transcript
-metadata, charged by complete encoded key/payload bytes. `messages.prefetchms`
-expires entries from insertion and `messages.prefetchbytes` bounds their total;
-oversized entries are not retained. Clean hits skip both body and metadata
-source reads and seal fresh replay clocks. Mutation, metadata replacement,
-cutoff, epoch retirement, source reset and stop retire cached/in-flight
-authority.
+native page under background admission through the existing idle-gated
+provider-read scheduler. One adapter-wide memory-only FIFO cache holds raw
+bodies and any available native scalar metadata. It charges complete encoded
+key/payload bytes. `messages.prefetchms` expires entries from insertion and
+`messages.prefetchbytes` bounds their total; oversized entries are not retained.
+Covered hits skip both body and metadata source reads and seal fresh replay
+clocks. Mutation, metadata replacement, cutoff, epoch retirement, source reset
+and stop retire cached/in-flight authority.
 
 Captured user-header changes invalidate borrowed selection metadata, not cached
-bodies. Worker metadata remains authoritative for agent/model/variant after a
-native handoff, including same-ID body refreshes. Atomic body publication keeps
-last-good worker selection until refreshed scalar coverage settles. Standalone
-consumers without that port retain their bounded native-header fallback.
+bodies. Native metadata remains authoritative for agent/model/variant after a
+handoff, including same-ID body refreshes. Atomic body publication keeps the
+last-good selection until refreshed scalar coverage settles.
 
 Pages and turn detail also carry an ordered `{generation, revision}` version.
 When a caller supplies the page-publication port, a complete clocked body page
@@ -695,17 +694,16 @@ event. Scan generation/cursor admission commits with its baseline and summary,
 including rollback on a rejected write. `DigestNativeDb` accepts an optional
 read-observation callback for independently composed counting consumers.
 
-An optional fourth adapter argument injects `DigestPort`. With it, bootstrap
-borrows the complete worker catalog/hints, accepted header events enqueue scalar
-invalidations before content-demand filtering, and usage detail runs through the
-worker. The adapter joins worker shutdown. Without it, standalone consumers keep
-the complete bounded API catalog and honest unready index summaries.
-`index.days` prioritizes recent background work; it never filters catalog
-identity. `deleted(connection,id,revision)` carries accepted native deletion
-authority to the sink independently of a new inventory. Tombstones retain
-metadata; current generation OTK deletion intents classify matching events, and
-native ownership is retired without a synthetic finish. Reappearance reconciles
-the same identity.
+The contract host owns the worker lifetime and dispatches declared A10 reads
+through it. V1 bootstrap reads project inventory from the native source and
+reports session metadata through the contract. Standalone consumers keep the
+complete bounded API catalog and honest unready index summaries. `index.days`
+prioritizes recent background work; it never filters catalog identity.
+`deleted(connection,id,revision)` carries accepted native deletion authority to
+the sink independently of a new inventory. Tombstones retain metadata; current
+generation OTK deletion intents classify matching events, and native ownership
+is retired without a synthetic finish. Reappearance reconciles the same
+identity.
 
 Accepted deletion events and successful OTK deletions carry allowlisted
 last-known session metadata to the worker. It can commit and publish a new

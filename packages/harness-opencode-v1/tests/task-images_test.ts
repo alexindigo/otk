@@ -5,9 +5,11 @@ import { DigestImages } from "../digest-images.ts";
 import { opencodeV1DigestMigrations } from "../digest-migrations.ts";
 import { OpencodeV1DigestSink } from "../digest.ts";
 import { OperationFailure } from "@otk/protocol";
-import { DigestBridge } from "../../../core/digest/bridge.ts";
 import { cfg } from "../../../tests/support/config.ts";
-import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import {
+  hostedRegistration,
+  testAdmission,
+} from "../../../tests/support/hosted-registration.ts";
 import { registration } from "../registration.ts";
 import { v1SqlImageAttachment, v1SqlImageFacts } from "../task-images.ts";
 
@@ -80,17 +82,6 @@ Deno.test("V1 API image reads use the exact message and attachment without SQL",
 Deno.test("V1 hosted image attachment fallback reads only the exact bounded native message", async function testHostedImageFallback() {
   const settings = cfg();
   settings.attachments.maxbytes = 512;
-  const port = new DigestBridge({
-    provider: "opencode-v1",
-    statePath: "unused",
-    policy: settings.digest,
-    publish() {},
-  });
-  // This fixture exercises the foreground fallback without opening a worker.
-  port.admission = function admit(signal) {
-    signal.throwIfAborted();
-    return Promise.resolve(function release() {});
-  };
   const sessionID = "opcv1-ses_one", messageID = "msg_one";
   const ref = { sessionID, messageID, partID: "file:0", maxBytes: 3 };
   const info = { id: messageID, sessionID: "ses_one", role: "user" };
@@ -116,8 +107,12 @@ Deno.test("V1 hosted image attachment fallback reads only the exact bounded nati
     registration(settings, function request(input, init) {
       requests.push(`${init?.method} ${new URL(String(input)).pathname}`);
       return Promise.resolve(response());
-    }, port),
+    }),
     settings.messages,
+    undefined,
+    undefined,
+    undefined,
+    testAdmission,
   );
   const images = host.capabilities.images!;
   const { signal } = new AbortController();

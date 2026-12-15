@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import {
+  type HostedContentOp as ContentOp,
+  hostedRegistration,
+} from "../../../tests/support/hosted-registration.ts";
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { opencodeV1SessionID as ids } from "../ids.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { requireCapability, SessionIndex } from "@otk/harness";
-import type { ContentOp } from "@otk/protocol";
 import { emptyContent, reduce } from "@otk/client";
 import { IndexStore } from "../../../core/index/store.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
@@ -124,12 +126,11 @@ async function recording(
   let native!: Opencode1Adapter;
   const hosted = hostedRegistration(
     {
-      ...registration(settings, fetcher, undefined, diagnostic),
+      ...registration(settings, fetcher, diagnostic),
       create(context) {
         native = new Opencode1Adapter(
           { ...settings, context, report: context.report },
           fetcher,
-          undefined,
           diagnostic,
         );
         return native;

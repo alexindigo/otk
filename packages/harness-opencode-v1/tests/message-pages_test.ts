@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
-import { DigestBridge } from "../../../core/digest/bridge.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { registration } from "../registration.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -696,33 +695,48 @@ function hostedFixture() {
   return { adapter, settings, ...data };
 }
 
-Deno.test("V1 hosted page publishes its bodies while native scalar metadata is held", async function testHostedPageBeforeScalars() {
-  const { settings, fetcher, reads } = fixtureData();
+function hostedWithHeldScalars(
+  settings: ReturnType<typeof cfg>,
+  fetcher: ReturnType<typeof fixtureData>["fetcher"],
+  messageID: string,
+) {
   const entered = Promise.withResolvers<void>();
   const held = Promise.withResolvers<void>();
-  const digest = new DigestBridge({
-    provider: "opencode-v1",
-    statePath: "unused",
-    policy: settings.digest,
-    publish() {},
-  });
-  digest.admission = function admit(signal, lane) {
-    signal.throwIfAborted();
-    if (lane === "background") {
-      return Promise.reject(
-        new Error("Speculative reads are unavailable in this fixture"),
-      );
-    }
-    return Promise.resolve(function release() {});
-  };
-  digest.transcriptMetadata = async function metadata() {
-    entered.resolve();
-    await held.promise;
-    return { prompt: { id: "m19" }, boundaries: [] };
-  };
-  const { core } = hostedRegistration(
-    registration(settings, fetcher, digest),
-    settings.messages,
+  const declared = registration(settings, fetcher);
+  const { core } = hostedRegistration({
+    ...declared,
+    create(context) {
+      const adapter = declared.create({
+        ...context,
+        admission: {
+          acquire({ lane }, { signal }) {
+            signal.throwIfAborted();
+            if (lane === "background") {
+              return Promise.reject(
+                new Error("Speculative reads are unavailable in this fixture"),
+              );
+            }
+            return Promise.resolve({ release() {} });
+          },
+        },
+      });
+      adapter.messages.scalars = async function holdScalars() {
+        entered.resolve();
+        await held.promise;
+        return { page: { activePrompt: { messageID } } };
+      };
+      return adapter;
+    },
+  }, settings.messages);
+  return { core, entered: entered.promise, release: held.resolve };
+}
+
+Deno.test("V1 hosted page publishes its bodies while native scalar metadata is held", async function testHostedPageBeforeScalars() {
+  const { settings, fetcher, reads } = fixtureData();
+  const { core, entered, release } = hostedWithHeldScalars(
+    settings,
+    fetcher,
+    "m19",
   );
   let published: readonly string[] | undefined, settled = false;
   const result = core.listMessages("opcv1-s", {
@@ -736,7 +750,7 @@ Deno.test("V1 hosted page publishes its bodies while native scalar metadata is h
     return page;
   });
   try {
-    await Promise.race([entered.promise, result]);
+    await Promise.race([entered, result]);
     await waitFor(() => published, Boolean);
     assertEquals(published?.at(-1), "m19");
     assertEquals(settled, false);
@@ -744,14 +758,14 @@ Deno.test("V1 hosted page publishes its bodies while native scalar metadata is h
       reads.filter(({ pathname }) => pathname.endsWith("/message")).length,
       1,
     );
-    held.resolve();
+    release();
     assertEquals((await result).prompt?.id, "m19");
     assertEquals(
       reads.filter(({ pathname }) => pathname.endsWith("/message")).length,
       1,
     );
   } finally {
-    held.resolve();
+    release();
     await result;
     await core.stop();
   }
@@ -793,26 +807,10 @@ Deno.test("V1 contract page retains the active prompt outside the older page", a
 Deno.test("V1 reverted pages publish bodies before waiting for page scalars", async function testRevertedPageBeforeScalars() {
   const { settings, fetcher, cutoff, reads } = fixtureData();
   cutoff("m10");
-  const entered = Promise.withResolvers<void>();
-  const held = Promise.withResolvers<void>();
-  const digest = new DigestBridge({
-    provider: "opencode-v1",
-    statePath: "unused",
-    policy: settings.digest,
-    publish() {},
-  });
-  digest.admission = function admit(signal) {
-    signal.throwIfAborted();
-    return Promise.resolve(function release() {});
-  };
-  digest.transcriptMetadata = async function holdScalars() {
-    entered.resolve();
-    await held.promise;
-    return { prompt: { id: "m09" }, boundaries: [] };
-  };
-  const { core } = hostedRegistration(
-    registration(settings, fetcher, digest),
-    settings.messages,
+  const { core, entered, release } = hostedWithHeldScalars(
+    settings,
+    fetcher,
+    "m09",
   );
   let last: string | undefined;
   const result = core.listMessages("opcv1-s", {
@@ -821,17 +819,17 @@ Deno.test("V1 reverted pages publish bodies before waiting for page scalars", as
     },
   });
   try {
-    await Promise.race([entered.promise, result]);
+    await Promise.race([entered, result]);
     assertEquals(last, "m09");
     assertEquals(
       reads.find((url) => url.pathname.endsWith("/message/m10"))?.searchParams
         .get("directory"),
       "/project",
     );
-    held.resolve();
+    release();
     assertEquals((await result).prompt?.id, "m09");
   } finally {
-    held.resolve();
+    release();
     await result;
     await core.stop();
   }

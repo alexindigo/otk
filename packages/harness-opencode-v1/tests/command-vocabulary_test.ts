@@ -117,6 +117,7 @@ Deno.test("V1 rechecks skill shadowing before dispatch, including stale picker c
   });
   const input = {
     sessionID: opencodeV1SessionID.encode("native"),
+    messageID: "msg_123456789abcdef01234567890",
     command: "same",
     skill: { name: "same" },
     arguments: "",

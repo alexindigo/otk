@@ -7,6 +7,24 @@ import type { RawPart } from "./types.ts";
 type NativeDiagnostic = Omit<DiagnosticFact, "severity"> & {
   severity: "error" | "warning" | "info" | "hint";
 };
+type FileToolResult =
+  | {
+    tool: "edit";
+    path: string;
+    files: NativeFileDiff[];
+    diagnostics: NativeDiagnostic[];
+  }
+  | {
+    tool: "write";
+    path: string;
+    content: string;
+    lang?: string;
+    diagnostics: NativeDiagnostic[];
+  }
+  | {
+    tool: "patch";
+    files: (NativeFileDiff & { diagnostics: NativeDiagnostic[] })[];
+  };
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value)
@@ -39,7 +57,7 @@ function mapDiagnostics(value: unknown, path: string): NativeDiagnostic[] {
     }];
   });
 }
-export function mapFileTool(part: RawPart) {
+export function mapFileTool(part: RawPart): FileToolResult | undefined {
   const input = part.state!.input,
     metadata = part.state!.metadata ?? {},
     path = text(input.filePath);

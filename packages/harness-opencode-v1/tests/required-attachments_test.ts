@@ -43,6 +43,7 @@ test("captured native sends classify known attachment preparation rejection afte
       () =>
         prompt(client, directory, () => {}).prompt({
           sessionID: "opcv1-session",
+          messageID: "msg_123456789abcdef01234567890",
           mode: "normal",
           parts,
         }, operation),
@@ -51,6 +52,7 @@ test("captured native sends classify known attachment preparation rejection afte
           writes++;
         }).command({
           sessionID: "opcv1-session",
+          messageID: "msg_123456789abcdef01234567890",
           command: "probe",
           arguments: "",
           parts: parts as Extract<HistoryPart, { kind: "file" }>[],
@@ -120,6 +122,7 @@ for (const mode of ["prompt", "command"] as const) {
         ? () =>
           prompt(client, directory, () => {}).prompt({
             sessionID: "opcv1-session",
+            messageID: "msg_123456789abcdef01234567890",
             mode: "normal",
             parts,
           })
@@ -128,6 +131,7 @@ for (const mode of ["prompt", "command"] as const) {
             writes.push(args);
           }).command({
             sessionID: "opcv1-session",
+            messageID: "msg_123456789abcdef01234567890",
             command: "probe",
             arguments: "keep",
             parts: parts.filter((part) => part.kind === "file"),
@@ -202,6 +206,7 @@ test("required attachment mapping preserves every source, order, directory and r
   try {
     const receipt = await prompt(client, directory, () => {}).prompt({
       sessionID: "opcv1-session",
+      messageID: "msg_123456789abcdef01234567890",
       mode: "normal",
       parts,
     });
@@ -249,6 +254,7 @@ test("required attachment mapping preserves every source, order, directory and r
       },
     ).command({
       sessionID: "opcv1-session",
+      messageID: "msg_123456789abcdef01234567890",
       command: "probe",
       arguments: "args",
       parts: parts.filter((part) => part.kind === "file"),
