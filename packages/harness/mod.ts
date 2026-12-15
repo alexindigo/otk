@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export type { PluginStorage } from "./plugin-storage.ts";
+export { helperResultFailure } from "./helper-failure.ts";
 export {
   CheckoutRepositories,
   type ProjectEvidence,

@@ -4,6 +4,8 @@ import {
   type BoundaryView,
   boundaryView,
   currentCompaction,
+  equalRecordContent,
+  reconcileKeyed,
   type RecordProjection,
   type TranscriptInteraction,
   type TranscriptReply,
@@ -15,6 +17,13 @@ import {
   activityGroupRenderable,
 } from "./activity-group.ts";
 import { renderablePartPresentation } from "./message-layout.ts";
+
+export interface RenderableTranscriptRows {
+  keys: string[];
+  completions: Map<string, ActivityGroup>;
+  boundaries: Map<string, BoundaryView>;
+  showOlder: boolean;
+}
 
 /** Display membership only: canonical records and source acquisition stay intact. */
 export function projectRenderableTranscriptRows(input: {
@@ -34,7 +43,7 @@ export function projectRenderableTranscriptRows(input: {
   paging?: boolean;
   exhausted?: boolean;
   continuity?: "loading" | "ready" | "missing";
-}) {
+}, previous?: RenderableTranscriptRows): RenderableTranscriptRows {
   const { records, read } = input;
   const keys: string[] = [];
   const completions = new Map<string, ActivityGroup>();
@@ -52,7 +61,11 @@ export function projectRenderableTranscriptRows(input: {
         group.silent && footer && records.completions[footer] === key &&
         input.replies[footer]?.message.role === "assistant"
       ) {
-        completions.set(footer, group);
+        const old = previous?.completions.get(footer);
+        completions.set(
+          footer,
+          old && equalRecordContent(old, group) ? old : group,
+        );
       } else if (
         activityGroupRenderable(group, () => {
           const { kind, input: context } = activityGroupDisclosure(
@@ -75,7 +88,11 @@ export function projectRenderableTranscriptRows(input: {
         current: key === current,
       });
       if (boundary) {
-        boundaries.set(key, boundary);
+        const old = previous?.boundaries.get(key);
+        boundaries.set(
+          key,
+          old && equalRecordContent(old, boundary) ? old : boundary,
+        );
         keys.push(key);
         continue;
       }
@@ -97,12 +114,26 @@ export function projectRenderableTranscriptRows(input: {
       )
     ) keys.push(key);
   }
+  // This is an acquired source boundary, not a row or a visual count.
+  const showOlder = input.olderBoundary !== undefined && !input.exhausted &&
+    !input.loading && !input.paging && input.continuity !== "missing";
+  const ordered = reconcileKeyed(previous?.keys, keys, (key) => key);
+  const sameCompletions = previous?.completions.size === completions.size &&
+    [...completions].every(([key, value]) =>
+      previous.completions.get(key) === value
+    );
+  const sameBoundaries = previous?.boundaries.size === boundaries.size &&
+    [...boundaries].every(([key, value]) =>
+      previous.boundaries.get(key) === value
+    );
+  if (
+    previous && ordered === previous.keys && sameCompletions &&
+    sameBoundaries && showOlder === previous.showOlder
+  ) return previous;
   return {
-    keys,
-    completions,
-    boundaries,
-    // This is an acquired source boundary, not a row or a visual count.
-    showOlder: input.olderBoundary !== undefined && !input.exhausted &&
-      !input.loading && !input.paging && input.continuity !== "missing",
+    keys: ordered,
+    completions: sameCompletions ? previous!.completions : completions,
+    boundaries: sameBoundaries ? previous!.boundaries : boundaries,
+    showOlder,
   };
 }

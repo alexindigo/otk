@@ -15,8 +15,23 @@ Deno.test("V1 task_error is a public helper failure, not hidden result prose", (
   assertEquals(part.activity?.summary?.plural, "helpers failed");
   assertEquals(part.failure?.facts?.reason, "Usage limit reached");
   assertEquals(part.failure?.facts?.target?.sessionID, "opcv1-ses_child");
-  assertEquals(
-    part.failure?.facts?.recovery,
-    "Check your provider credits or usage limits, then retry the task.",
-  );
+  assertEquals(part.failure?.facts?.recovery, undefined);
+});
+
+Deno.test("V1 retains an unavailable helper model without claiming successful work", () => {
+  const part = recordPart({
+    id: "part_helper_model",
+    messageID: "msg_helper",
+    sessionID: "ses_parent",
+    type: "text",
+    synthetic: true,
+    text:
+      '<task id="ses_child" state="error">\n<summary>Review the patch</summary>\n<task_error>\nModel not found: openai/gpt-6.2-sol. Did you mean: gpt-6.1-sol?\n</task_error>\n</task>',
+  });
+  assertEquals(part.failure?.facts?.helperStart?.model, {
+    provider: "openai",
+    model: "gpt-6.2-sol",
+  });
+  assertEquals(part.failure?.facts?.target?.sessionID, "opcv1-ses_child");
+  assertEquals(part.failure?.facts?.recovery, undefined);
 });

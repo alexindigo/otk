@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertStrictEquals } from "@std/assert";
 import { createTranscriptInteraction, projectTranscript } from "@otk/client";
 import { type Activity, DEFAULT_PREFS, type Message } from "@otk/protocol";
 import { PartRegistry } from "../registries/renderers.ts";
@@ -73,6 +73,7 @@ function fixture(messages: Message[]) {
   const rows = (
     expandRecords = false,
     input: Partial<Parameters<typeof projectRenderableTranscriptRows>[0]> = {},
+    previous?: ReturnType<typeof projectRenderableTranscriptRows>,
   ) => {
     const prefs = { ...DEFAULT_PREFS, expandRecords };
     return projectRenderableTranscriptRows({
@@ -83,10 +84,21 @@ function fixture(messages: Message[]) {
       prefs,
       present: (part) => parts.presentation(part, prefs),
       ...input,
-    });
+    }, previous);
   };
   return { source, interaction, rows };
 }
+
+Deno.test("renderable transcript rows reuse publication and isolate paging", () => {
+  const { rows, source } = fixture([footer, idle]);
+  const before = rows();
+  assertEquals(before.completions.size, 1);
+  assertStrictEquals(rows(false, {}, before), before);
+  const paging = rows(false, { olderBoundary: source.messageIDs[0] }, before);
+  assertEquals(paging.showOlder, true);
+  assertStrictEquals(paging.keys, before.keys);
+  assertStrictEquals(paging.completions, before.completions);
+});
 
 Deno.test("D113: standalone silent completion follows the existing disclosure and keeps the raw paging boundary", async () => {
   const { rows, source, interaction } = fixture([idle]);

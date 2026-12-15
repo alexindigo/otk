@@ -79,6 +79,8 @@ export interface SessionEvidence {
   permissions: number;
   questions: number;
   descendants: EntityCounts;
+  /** Reserve the dock without retaining an actionable permission. */
+  permissionSlotHeld?: true;
   requests?: {
     permissions: readonly EntityRequestEvidence[];
     questions: readonly EntityRequestEvidence[];

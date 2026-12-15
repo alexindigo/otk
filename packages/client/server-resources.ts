@@ -1228,6 +1228,8 @@ export function createServerResources(o: {
     return accepted;
   };
   function projectIndex(id: string, baseline: boolean) {
+    const changes = o.index.changes(id)!;
+    if (!baseline && !changes.ids.length && !changes.structural) return;
     requests(id).retireSessions((session) =>
       !!o.index.get(id, session)?.deleted
     );

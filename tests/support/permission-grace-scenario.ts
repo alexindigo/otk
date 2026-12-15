@@ -14,10 +14,10 @@ import { resources } from "./resources.ts";
 import { WsClient } from "./ws-client.ts";
 
 // A fixture assertion of the contract, not a configurable product duration.
-const DEADLINE_MS = 500;
+import { PERMISSION_GRACE_MS } from "../../core/index/entity-states.ts";
 
 export async function permissionGraceScenario() {
-  const { oc, fake } = await nativeFixture({ bash: "ask" });
+  const { oc, fake } = await nativeFixture({ bash: "ask", read: "ask" });
   fake.strict();
   if (oc instanceof BrowserV2Native) await useNativeDiscovery(oc.native);
   const config = cfg();
@@ -147,8 +147,8 @@ export async function permissionGraceScenario() {
               10_000,
             );
             requestID = pending!.keys[0];
-            clock.advanceTo(DEADLINE_MS - 1);
-          } else if (requestID && clock.now() === DEADLINE_MS - 1) {
+            clock.advanceTo(PERMISSION_GRACE_MS - 1);
+          } else if (requestID && clock.now() === PERMISSION_GRACE_MS - 1) {
             if (action === "permission-grace-settled") {
               // The spec already witnessed the exact native removal. Join the
               // index update too; V1's empty inventory need not be fresh.
@@ -166,7 +166,34 @@ export async function permissionGraceScenario() {
                 throw new Error("Permission grace request no longer pending");
               }
             } else throw new Error("Unknown permission grace step");
-            clock.advanceTo(DEADLINE_MS);
+            clock.advanceTo(PERMISSION_GRACE_MS);
+          } else if (
+            action === "permission-grace-handoff" && requestID &&
+            clock.now() === PERMISSION_GRACE_MS
+          ) {
+            // Keep the reservation live while native removes the first request
+            // and admits its replacement. Then run the successor's own grace.
+            const successor = await waitFor(
+              inventory,
+              (facts) =>
+                !!facts?.fresh && facts.keys.length === 1 &&
+                facts.keys[0] !== requestID,
+              10_000,
+            );
+            requestID = successor!.keys[0];
+            clock.advanceTo(2 * PERMISSION_GRACE_MS);
+          } else if (
+            action === "permission-grace-release" && requestID &&
+            clock.now() === 2 * PERMISSION_GRACE_MS
+          ) {
+            // No successor is expected after Reject. Wait for native settlement
+            // before driving the empty dock's scheduled release.
+            await waitFor(
+              inventory,
+              (facts) => facts?.keys.length === 0,
+              10_000,
+            );
+            if (clock.pending) clock.runNext();
           } else throw new Error("Out-of-order permission grace step");
           // Inbox publishes its synchronous clock effects in a microtask.
           await Promise.resolve();

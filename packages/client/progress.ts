@@ -2,6 +2,7 @@
 import { nativePermitWait, type ProgressFacts } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { elapsed, remaining } from "./format.ts";
+import { equalRecordContent } from "./reconcile-keyed.ts";
 
 export interface ProgressDisplay {
   busy: boolean;
@@ -137,14 +138,32 @@ export interface ProgressOwner {
 export function createProgress(
   factory: StateFactory = createState,
 ): ProgressOwner {
-  const state = factory({ revision: 0 });
+  const state = factory({ keys: {} as Record<string, number> });
   const estimates = new Map<string, ProgressEstimate>();
+  const published = new Map<string, ProgressDisplay>();
   const active = new Set<string>();
   let timer: ReturnType<typeof setInterval> | undefined;
   const tick = () => {
-    state.update((draft) => {
-      draft.revision++;
-    });
+    const changed: string[] = [];
+    const now = Date.now();
+    for (const [key, estimate] of estimates) {
+      // The caller supplies its own label. Compare the changing presentation
+      // with a fixed label so that clock time alone is never an invalidation.
+      const next = estimate.display("Loading progress", now);
+      if (equalRecordContent(published.get(key), next)) continue;
+      published.set(key, next);
+      changed.push(key);
+    }
+    for (const key of published.keys()) {
+      if (estimates.has(key)) continue;
+      published.delete(key);
+      changed.push(key);
+    }
+    if (changed.length) {
+      state.update((draft) => {
+        for (const key of changed) draft.keys[key] = (draft.keys[key] ?? 0) + 1;
+      });
+    }
     if (!active.size) {
       clearInterval(timer);
       timer = undefined;
@@ -165,7 +184,7 @@ export function createProgress(
       timer ??= setInterval(tick, 1000);
     },
     display(key: string, label: string): ProgressDisplay {
-      state.state.revision;
+      void state.state.keys[key];
       return estimates.get(key)?.display(label, Date.now()) ??
         { busy: false, text: "" };
     },
@@ -173,6 +192,7 @@ export function createProgress(
       clearInterval(timer);
       timer = undefined;
       estimates.clear();
+      published.clear();
       active.clear();
     },
   };

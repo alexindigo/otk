@@ -54,6 +54,7 @@ export interface SessionPorts {
     composer: import("@otk/client").DraftImageComposer,
   ): () => void;
   failureTarget?(): import("@otk/protocol").FailureTarget;
+  failureExecutionName?(): string | undefined;
   directory(): Promise<string>;
   entry(id: string): IndexEntry | undefined;
   entityFacts?(identity: EntityIdentity): EntityFacts;
@@ -74,6 +75,7 @@ export interface SessionPorts {
   permissions(): PermissionRequest[];
   permissionRecovery?(): Feedback | undefined;
   permissionVisible?(request: PermissionRequest): boolean;
+  permissionDock?(): { request?: PermissionRequest; held?: PermissionRequest };
   questions(): QuestionRequest[];
   replyPermission?(input: PermissionReply): Promise<void>;
   replyQuestion?(

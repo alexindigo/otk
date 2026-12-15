@@ -6,18 +6,30 @@ import {
   presentFailure,
 } from "@otk/client";
 import { For, Show } from "solid-js";
-import { useOptionalSessionPorts } from "../../registries/session.tsx";
+import {
+  type SessionPorts,
+  useOptionalSessionPorts,
+} from "../../registries/session.tsx";
 import { scopedEntityFacts } from "../../entity-facts.ts";
 import Clock from "../Clock.tsx";
 import EntityPill from "../EntityPill.tsx";
 import { unknownPartFailure } from "./unknown-part.ts";
 import "./RecordDetails.css" with { type: "text" };
 
-export function recordFailure(part: Part, identity: FailureTarget) {
+export function recordFailure(
+  part: Part,
+  identity: FailureTarget,
+  session?: SessionPorts,
+) {
   const value = unknownPartFailure(part, identity);
   const activity = part.kind === "external" ? part.activity : undefined;
   return value
-    ? presentFailure(value, { surface: "record", view: identity }).failure
+    ? presentFailure(value, {
+      surface: "record",
+      view: identity,
+      modelCatalog: session?.modelCatalog?.state.value,
+      executionName: session?.failureExecutionName?.(),
+    }).failure
     : activity?.tone === "error"
     ? errorFeedback(activity.detail || GENERIC_FAILURE_REASON, {
       actionLabel: activity.title,

@@ -12,6 +12,7 @@ import type {
 import { entityKey, ROLLUP_PRIORITY, rollupStatus } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { type CollectionState, collectionState } from "./collection-state.ts";
+import { equalRecordContent } from "./reconcile-keyed.ts";
 
 export interface EntityTransition {
   key: string;
@@ -57,8 +58,12 @@ export function createEntityStateStore(o: {
   /** The connection's reactive state; a lost link makes every state stale. */
   connected?: () => boolean;
 }): EntityStateStore {
-  const store = (o.factory ?? createState)({ revision: 0 });
-  const known = new Map<string, ProjectStatus>();
+  const store = (o.factory ?? createState)({
+    revision: 0,
+    stale: false,
+    keys: {} as Record<string, number>,
+  });
+  const known = new Map<string, EntityState>();
   const listeners = new Set<(transition: EntityTransition) => void>();
   const observers = new Set<(keys: readonly string[] | "all") => void>();
   const keyed = new Map<
@@ -67,7 +72,6 @@ export function createEntityStateStore(o: {
   >();
   let stale = false, stopped = false;
   const read = (k: string) => o.read()?.[k];
-  const bump = () => store.update((s) => s.revision++);
   const publish = (keys: readonly string[] | "all") => {
     for (const observer of observers) observer(keys);
     const groups = keys === "all"
@@ -81,11 +85,16 @@ export function createEntityStateStore(o: {
     observe(keys, origin) {
       if (stopped) return;
       const transitions: EntityTransition[] = [];
+      const changed: string[] = [];
       const names = keys === "all"
         ? new Set([...known.keys(), ...Object.keys(o.read() ?? {})])
         : keys;
       for (const k of names) {
-        const value = read(k), before = known.get(k);
+        const value = read(k),
+          previous = known.get(k),
+          before = previous?.state;
+        if (equalRecordContent(previous, value)) continue;
+        changed.push(k);
         if (!value) {
           known.delete(k);
           if (before && before !== "none") {
@@ -98,8 +107,11 @@ export function createEntityStateStore(o: {
           }
           continue;
         }
+        // Standalone authorities can update their records in place before
+        // notifying the binding. Retain the last compared content, not its
+        // mutable source reference.
+        known.set(k, structuredClone(value));
         if (before === value.state) continue;
-        known.set(k, value.state);
         if ((before ?? "none") === value.state) continue;
         transitions.push({
           key: k,
@@ -109,8 +121,12 @@ export function createEntityStateStore(o: {
           origin,
         });
       }
-      bump();
-      publish(keys);
+      if (!changed.length) return;
+      store.update((s) => {
+        s.revision++;
+        for (const key of changed) s.keys[key] = (s.keys[key] ?? 0) + 1;
+      });
+      publish(changed);
       for (const transition of transitions) {
         for (const listener of listeners) listener(transition);
       }
@@ -118,19 +134,21 @@ export function createEntityStateStore(o: {
     stale(value) {
       if (stale === value) return;
       stale = value;
-      bump();
+      store.update((s) => {
+        s.stale = value;
+        s.revision++;
+      });
       publish("all");
     },
     get(k) {
-      void store.state.revision;
+      void store.state.keys[k];
       return read(k);
     },
     *values() {
       yield* Object.values(o.read() ?? {});
     },
     get isStale() {
-      void store.state.revision;
-      return stale || o.connected?.() === false;
+      return store.state.stale || o.connected?.() === false;
     },
     get revision() {
       return store.state.revision;

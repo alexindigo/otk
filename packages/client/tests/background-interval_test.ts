@@ -198,6 +198,37 @@ Deno.test("failure counts include every failed record independently of producer 
   assertEquals(p.state.records.groups[key].failureTitle, "3 failed");
   assertEquals(p.state.records.groups[key].title, "");
 });
+
+Deno.test("helpers that could not start never count as finished or as a second failure", () => {
+  const p = createTranscriptProjection();
+  const stopped = record(1, { tone: "error" });
+  const part = stopped.parts[0];
+  if (part.kind !== "external") throw new Error("missing record activity");
+  part.failure = {
+    code: "helper.failure",
+    retry: "none",
+    diagnosticID: "helper/1",
+    facts: {
+      helperStart: { model: { provider: "openai", model: "gpt-6.2-sol" } },
+    },
+  };
+  p.reset([
+    stopped,
+    record(2, {
+      summary: {
+        kind: "subagent",
+        noun: "helper finished",
+        plural: "helpers finished",
+      },
+    }),
+  ]);
+  const first = () => p.state.records.groups[p.state.records.keys[0]];
+  assertEquals(first().title, "1 helper finished");
+  assertEquals(first().failureTitle, "1 helper couldn't start");
+  p.reset([stopped]);
+  assertEquals(first().title, "");
+  assertEquals(first().failureTitle, "1 helper couldn't start");
+});
 Deno.test("success-only interval is silent, retains source and borrows the preceding reply footer", () => {
   const reply: Message = {
     id: "reply",

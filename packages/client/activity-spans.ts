@@ -3,6 +3,7 @@ import type { Activity } from "@otk/protocol";
 import type { TranscriptReply } from "./transcript-projection.ts";
 import { isRunAttemptRecord, workLogBookkeeping } from "./record-folds.ts";
 import { sessionBoundary } from "./boundaries.ts";
+import { equalRecordContent, reconcileKeyed } from "./reconcile-keyed.ts";
 
 export interface ActivityGroup {
   key: string;
@@ -64,13 +65,29 @@ function summary(
   failures = false,
 ): string {
   if (failures) {
-    const count = ids.filter((id) => {
-      return replies[id].message.parts.some((part) =>
-        part.kind === "external" &&
-        (!!part.failure || part.activity?.tone === "error")
-      );
-    }).length;
-    return count ? `${count} failed` : "";
+    let failed = 0, notStarted = 0;
+    for (const id of ids) {
+      const parts = replies[id].message.parts;
+      if (
+        parts.some((part) =>
+          part.kind === "external" && !!part.failure?.facts?.helperStart
+        )
+      ) notStarted++;
+      else if (
+        parts.some((part) =>
+          part.kind === "external" &&
+          (!!part.failure || part.activity?.tone === "error")
+        )
+      ) failed++;
+    }
+    return [
+      notStarted
+        ? `${notStarted} ${
+          notStarted === 1 ? "helper" : "helpers"
+        } couldn't start`
+        : "",
+      failed ? `${failed} failed` : "",
+    ].filter(Boolean).join(", ");
   }
   const counts = new Map<
     string,
@@ -280,6 +297,7 @@ export function createRecordProjection(): {
         );
       }
       for (const group of Object.values(next.groups)) {
+        const previous = value.groups[group.key];
         group.title = summary(group.members, replies);
         group.failureTitle = summary(group.members, replies, true);
         for (const child of group.children!) {
@@ -294,6 +312,11 @@ export function createRecordProjection(): {
             child.members.map((id) => [id, replies[id].revision]),
           );
         }
+        group.children = reconcileKeyed(
+          previous?.children,
+          group.children!,
+          (child) => child.key,
+        );
         group.revision = revision(group.key, [
           group.members,
           group.title,
@@ -304,8 +327,7 @@ export function createRecordProjection(): {
           group.completionOf,
         ]);
         next.revisions[group.key] = group.revision;
-        const previous = value.groups[group.key];
-        if (previous?.revision === group.revision) {
+        if (previous && equalRecordContent(previous, group)) {
           next.groups[group.key] = previous;
         }
       }
@@ -326,7 +348,9 @@ export function createRecordProjection(): {
       for (const key of versions.keys()) {
         if (!retained.has(key)) versions.delete(key);
       }
+      next.keys = reconcileKeyed(value.keys, next.keys, (key) => key);
       next.revision = presentationRevision;
+      if (equalRecordContent(value, next)) return value;
       value = next;
       return value;
     },

@@ -103,3 +103,81 @@ Deno.test("session owner placement upgrade preserves old claims and records prov
     Deno.removeSync(path, { recursive: true });
   }
 });
+
+Deno.test("model display label searches only registered snapshots by exact IDs", () => {
+  const path = Deno.makeTempDirSync();
+  const db = new OtkDb(path, [catalogSnapshotsMigrations], { busyms: 1000 });
+  try {
+    const store = new CatalogSnapshots(db);
+    const lookup = (model = "gpt-6.2-sol") =>
+      store.modelLabel(
+        ["host", "container"],
+        "container",
+        "/work",
+        "openai",
+        model,
+      );
+    const models = (id: string, name: string, provider = "openai") =>
+      JSON.stringify({ providers: [{ id: provider, models: [{ id, name }] }] });
+
+    store.save(
+      "old",
+      "/work",
+      "models",
+      models("gpt-6.2-sol", "Not registered"),
+    );
+    store.save("host", "/bad-json", "models", "not-json");
+    store.save(
+      "host",
+      "/bad-shape",
+      "models",
+      JSON.stringify({
+        providers: ["not-an-object", {
+          id: "openai",
+          models: ["not-an-object"],
+        }],
+      }),
+    );
+    store.save("host", "/work", "agents", models("gpt-6.2-sol", "Not models"));
+    store.save(
+      "host",
+      "/work",
+      "models",
+      models("gpt-6.2-sol", "Wrong provider", "opencode"),
+    );
+    store.save(
+      "container",
+      "/work",
+      "models",
+      models("gpt-6.2-sol", "gpt-6.2-sol"),
+    );
+    assertEquals(lookup(), undefined);
+
+    store.save(
+      "host",
+      "/elsewhere",
+      "models",
+      models("gpt-6.2-sol", "GPT-6.2 Sol"),
+    );
+    assertEquals(lookup(), "GPT-6.2 Sol");
+    assertEquals(lookup("gpt-6.2"), undefined);
+
+    store.save(
+      "container",
+      "/elsewhere",
+      "models",
+      models("gpt-6.2-sol", "Owner label"),
+    );
+    assertEquals(lookup(), "Owner label");
+    store.save(
+      "container",
+      "/work",
+      "models",
+      models("gpt-6.2-sol", "Directory label"),
+    );
+    assertEquals(lookup(), "Directory label");
+  } finally {
+    db.close();
+    Deno.removeSync(path, { recursive: true });
+  }
+});

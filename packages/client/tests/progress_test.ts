@@ -136,3 +136,24 @@ Deno.test("progress coalesces burst publication and retires its clock when work 
     owner.stop();
   }
 });
+
+Deno.test("progress does not publish a tick with the same display", () => {
+  const clock = new ManualClock();
+  using _timers = clock.install();
+  const owner = createProgress();
+  let publications = 0;
+  const release = owner.subscribe(() => publications++);
+  try {
+    owner.receive("scope", facts(0, 0));
+    clock.runNext();
+    assertEquals(publications, 1);
+    clock.runNext();
+    assertEquals(publications, 1);
+    owner.receive("scope", facts(1, 100));
+    clock.runNext();
+    assertEquals(publications, 2);
+  } finally {
+    release();
+    owner.stop();
+  }
+});

@@ -13,6 +13,7 @@ import SearchField from "./SearchField.tsx";
 import ProgressStatus from "./ProgressStatus.tsx";
 import PaneState from "./PaneState.tsx";
 import { createMemo, createUniqueId, onCleanup, Show } from "solid-js";
+import { bindSessionTree } from "../state/session-tree.ts";
 import VirtualList from "./VirtualList.tsx";
 import TitleEditor, { TitleFeedback } from "./TitleEditor.tsx";
 import type {
@@ -22,7 +23,6 @@ import type {
 } from "@otk/protocol";
 import {
   type Disclosures,
-  type DisclosureState,
   type EntityStateStore,
   lamp,
   type MergedEntry,
@@ -34,7 +34,6 @@ import {
   type SessionListRow,
   type SessionRename,
   type SessionTreeItem,
-  sessionTreeView,
   sessionWorkStatus,
   sidebarTimer,
   usageCost,
@@ -153,22 +152,11 @@ export default function ProjectSessions(
   };
   const bind = ({ kind, sidecarId: scope, id }: SessionTreeTarget) =>
     props.disclosure.bind(SESSION_TREE_DISCLOSURES[kind], { scope, id });
-  const tree = createMemo(() => {
-    const bindings = new Map<string, DisclosureState>();
-    const rows = props.project
-      ? sessionTreeView(props.rows, props.project, (item) => {
-        const disclosure = bind(item.target);
-        bindings.set(item.key, disclosure);
-        return disclosure.open();
-      })
-      : [];
-    return { rows, bindings };
+  const { row: byKey, keys } = bindSessionTree({
+    rows: () => props.rows,
+    project: () => props.project,
+    bind,
   });
-  const rows = () => tree().rows;
-  const byKey = createMemo(() =>
-    new Map(rows().map((item) => [item.key, item]))
-  );
-  const keys = createMemo(() => rows().map((row) => row.key));
   const merged = (id: string): MergedEntry => {
     const raw = props.entry?.(id),
       projected = props.metadata?.(id) ??
@@ -242,7 +230,7 @@ export default function ProjectSessions(
       return value.kind === "session" ? value.parentID : undefined;
     };
     const stateKey = entityKey("session", key);
-    const disclosure = () => tree().bindings.get(key);
+    const disclosure = () => bind(item().target);
     const selected = () =>
       props.selected?.sidecarId === props.project!.sidecarId &&
       props.selected.sessionID === key;
@@ -533,10 +521,10 @@ export default function ProjectSessions(
                 role: "heading",
                 class: "otk-sidebar-row-grid",
               }]}
-              role={(key) => byKey().get(key)?.row.kind ?? "session"}
+              role={(key) => byKey(key)?.row.kind ?? "session"}
               position={props.position}
               itemAttributes={(key) => {
-                const row = byKey().get(key)?.row;
+                const row = byKey(key)?.row;
                 return row?.kind === "session"
                   ? { "aria-posinset": row.position, "aria-setsize": row.size }
                   : { role: "presentation" };
@@ -546,12 +534,12 @@ export default function ProjectSessions(
               }}
               pinned={renameKey() === undefined ? [] : [renameKey()!]}
               render={(key) => {
-                const initial = byKey().get(key)!;
-                const item = () => byKey().get(key) ?? initial;
+                const initial = byKey(key)!;
+                const item = () => byKey(key) ?? initial;
                 if (initial.row.kind === "heading") {
                   const group = initial.row.group;
                   const found = group === "discovered";
-                  const disclosure = () => tree().bindings.get(key);
+                  const disclosure = () => item().disclosure;
                   const taskKey = group
                     ? entityKey("task", taskEntityID("task", group))
                     : undefined;

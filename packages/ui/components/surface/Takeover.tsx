@@ -22,6 +22,8 @@ export default function Takeover(props: {
   description?(open: () => boolean): Element;
   peek?: () => Element;
   actions?: () => Element;
+  bodyLabel?: string;
+  fill?: boolean;
   fold?: { binding: DisclosureState; name: "question" | "form" };
   triggerRef?(element: HTMLButtonElement): void;
   focusHome?(): void;
@@ -32,6 +34,7 @@ export default function Takeover(props: {
 }): Element {
   const response = () => (
     <SurfaceResponse
+      bodyLabel={props.bodyLabel}
       actions={props.actions
         ? <ContentSlot content={props.actions} />
         : undefined}
@@ -63,6 +66,7 @@ export default function Takeover(props: {
         class={["otk-takeover", {
           "is-noticed": !!(props.responseFeedback || props.notice),
           "otk-takeover-hidden": !!props.collapsed,
+          "fills-slot": props.fill,
         }]}
         data-collapsed={open() ? "false" : "true"}
       >

@@ -1,6 +1,39 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
+import {
+  assertEquals,
+  assertNotStrictEquals,
+  assertRejects,
+  assertStrictEquals,
+} from "@std/assert";
 import { CommandHub, contextGroups } from "@otk/client";
+
+Deno.test("context action publication preserves equal actions but not a re-registered owner", () => {
+  const commands = new CommandHub();
+  const definition = {
+    id: "fixture.action",
+    title: "Action",
+    category: "Test",
+    context: { kind: "fixture" },
+    run: () => {},
+  };
+  const release = commands.register(definition);
+  const target = () => ({ kind: "fixture", data: { id: "record" } });
+  const first = commands.contextActionPublication(undefined, target(), [
+    definition.id,
+  ]);
+  assertEquals(first.length, 1);
+  assertStrictEquals(
+    commands.contextActionPublication(first, target(), [definition.id]),
+    first,
+  );
+  release();
+  commands.register({ ...definition, run: () => {} });
+  const replacement = commands.contextActionPublication(first, target(), [
+    definition.id,
+  ]);
+  assertEquals(replacement, first);
+  assertNotStrictEquals(replacement[0], first[0]);
+});
 
 Deno.test("context commands: captured targets, hidden contributions, grouping, availability and release", async () => {
   const commands = new CommandHub();

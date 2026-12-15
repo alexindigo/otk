@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { randomID } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
+import { equalRecordContent } from "./reconcile-keyed.ts";
 import type {
   CapabilityName,
   ExecutionProfile,
@@ -210,9 +211,13 @@ export function createSidecars(
           setState((draft) => {
             const item = draft.list.find((item) => item.id === spec.id);
             if (item) {
-              item.roster = value;
+              if (!equalRecordContent(item.roster, value)) item.roster = value;
               const primary = instance(value)!;
-              item.capabilities = primary.capabilities;
+              if (
+                !equalRecordContent(item.capabilities, primary.capabilities)
+              ) {
+                item.capabilities = primary.capabilities;
+              }
               item.harness = primary.status;
             }
           });

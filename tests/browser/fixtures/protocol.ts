@@ -72,7 +72,10 @@ export class Controller {
     }-${randomUUID()}.service`;
     this.root = join(root, identity, randomUUID());
   }
-  async start(profile: Profile = "ordinary"): Promise<this> {
+  async start(
+    profile: Profile = "ordinary",
+    renderProbe?: { binary: string; output: string },
+  ): Promise<this> {
     await mkdir(this.root, { recursive: true });
     const nativeVisual = profile === "project-settings" &&
       this.identity === "visual-cta-save-project@1280";
@@ -98,6 +101,12 @@ export class Controller {
     const { OTK_TEST_BINARY: preparedBinary, ...rest } = process.env;
     const fixtureEnvironment = nativeVisual && !preparedBinary
       ? rest
+      : renderProbe
+      ? {
+        ...process.env,
+        OTK_TEST_BINARY: renderProbe.binary,
+        OTK_TEST_RENDER_ASSETS: renderProbe.output,
+      }
       : process.env;
     const environment = Object.entries(fixtureEnvironment).filter((
       [key, value],

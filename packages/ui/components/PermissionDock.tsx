@@ -52,6 +52,9 @@ export interface PermissionDockInputs {
 export default function PermissionDock(
   props: PermissionDockInputs & {
     request: PermissionRequest;
+    held?: boolean;
+    reserved?: number;
+    measure?(element: HTMLElement): () => void;
     activity?: ReturnType<typeof requestIdle>;
     notice?: () => import("solid-js").Element;
     focusNotice?(): void;
@@ -84,7 +87,7 @@ export default function PermissionDock(
   createEffect(
     () => ({ pending: pending(), feedback: props.feedback }),
     (value) => {
-      if (value.pending) {
+      if (value.pending && !props.held) {
         onSettled(() => {
           if (pendingStatus) pendingStatus.focus();
           else if (props.focusNotice && value.feedback) props.focusNotice();
@@ -102,6 +105,7 @@ export default function PermissionDock(
     active = false;
   });
   onSettled(() => props.opened?.(() => first));
+  onSettled(() => props.measure?.(card));
   const answer = async (reply: PermissionReply["reply"]) => {
     if (pending() || !primary.permitted()) return;
     const input: PermissionReply = {
@@ -127,7 +131,7 @@ export default function PermissionDock(
         ? "Reject request"
         : "Allow once",
     unavailable: () =>
-      !active
+      !active || props.held
         ? "Permission is no longer active"
         : props.connected === false
         ? "Reconnect to respond"
@@ -144,7 +148,7 @@ export default function PermissionDock(
     title: "Allow permission once",
     description: "Permission - grant only this request.",
     category: "Attention",
-    enabled: () => primaryState().available,
+    enabled: () => !props.held && primaryState().available,
     run: () => primary.invoke("once"),
   });
   const always = ownedCommand(ports, {
@@ -153,7 +157,7 @@ export default function PermissionDock(
     description:
       "Future permission - review a rule that allows later matching requests.",
     category: "Attention",
-    enabled: () => !pending(),
+    enabled: () => !props.held && !pending(),
     run: () => setMode("always"),
   });
   const reject = ownedCommand(ports, {
@@ -162,7 +166,7 @@ export default function PermissionDock(
     description:
       "Permission rejection - review denying this request and optionally add a reason.",
     category: "Attention",
-    enabled: () => !pending(),
+    enabled: () => !props.held && !pending(),
     run: () => setMode("reject"),
   });
   // Fixed widget keys, active only on this card's non-text controls in normal mode.
@@ -179,7 +183,7 @@ export default function PermissionDock(
     description: "Permission - confirm the choice shown in review.",
     category: "Attention",
     arguments: { type: "string", enum: ["once", "always", "reject"] },
-    enabled: () => primaryState().available,
+    enabled: () => !props.held && primaryState().available,
     run: (_ctx, reply: PermissionReply["reply"]) => primary.invoke(reply),
   });
   const close = ownedCommand(ports, {
@@ -193,13 +197,23 @@ export default function PermissionDock(
   onSettled(() =>
     ports.keyboard?.layer(
       "permission.close",
-      () => card.contains(document.activeElement),
+      () => !props.held && card.contains(document.activeElement),
       20,
     )
   );
   return (
     <section
-      class="otk-permission-dock"
+      class={["otk-permission-dock", { "is-held": props.held }]}
+      data-reserved={props.reserved === undefined || mode() !== "normal"
+        ? undefined
+        : "true"}
+      style={{
+        "--permission-slot-block": props.reserved === undefined
+          ? undefined
+          : `${props.reserved}px`,
+      }}
+      inert={props.held}
+      aria-hidden={props.held ? "true" : undefined}
       tabindex="-1"
       ref={(element) => {
         card = element;
@@ -228,6 +242,10 @@ export default function PermissionDock(
       <Takeover
         request={props.request}
         notice={props.notice}
+        fill={props.reserved !== undefined && mode() === "normal"}
+        bodyLabel={props.reserved === undefined
+          ? undefined
+          : "Permission details"}
         responseFeedback={pending()
           ? feedbackPending
           : requestRefusal(response())}

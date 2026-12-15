@@ -35,6 +35,7 @@ import type { InstanceRegistry, InstanceRuntime } from "./instances.ts";
 import type { RequestHandles } from "./features/request-handles.ts";
 import type { PageSeed } from "./http/static.ts";
 import type { HeldTranscriptWindow } from "./features/held-transcripts.ts";
+import type { HelperStartLabels } from "./features/helper-start-labels.ts";
 import type { WebSocketPeerTransport } from "./peers/websocket.ts";
 import type { StartupPhase } from "./startup-phases.ts";
 import { heldOperation, rawHeldContent } from "./held-transcript-input.ts";
@@ -52,6 +53,7 @@ export interface CoreOptions {
   sources?: readonly FrameSource[];
   requestHandles?: RequestHandles;
   heldTranscripts?: HeldTranscriptWindow;
+  helperStartLabels?: HelperStartLabels;
   bindRequestEffects?(coordinator: RequestCoordinator, principal: string): void;
   wakeRequestEffects?(harnessID: string, generation: string): void;
   requestStorageRecovered?(): void;
@@ -384,6 +386,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       },
       sources,
       options.diagnostics,
+      options.helperStartLabels,
     );
     const readiness: Pick<RequestCoordinator, "wake"> = {
       wake(harnessID, generation) {

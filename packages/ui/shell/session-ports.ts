@@ -7,6 +7,7 @@ import {
   lamp,
   liveWork as entityLiveWork,
   loadHistory,
+  oldestPermission,
   permissionVisible,
   type Selection,
   type ServerResources,
@@ -19,10 +20,14 @@ import {
   belongsToSession,
   derivedValue,
   entityKey,
+  instanceLabel,
+  type PermissionRequest,
   type Preferences,
 } from "@otk/protocol";
+import { createMemo } from "solid-js";
 import type { SessionPorts } from "../registries/session.tsx";
 import { solidState } from "../state/binding.ts";
+import { bindRequestResponse } from "../components/request-response.ts";
 
 /** Plain binding: capture identity once, delegate every live read and intent. */
 export function sessionPorts(o: {
@@ -42,6 +47,51 @@ export function sessionPorts(o: {
   const sessionKey = entityKey("session", target.sessionID);
   const shells = () => sessionShells(entities(), sessionKey);
   const rpc = actions.rpc(target);
+  const entry = (id: string) => resources.entry(target.sidecarId, id);
+  const permissions = bindRequestResponse(() => {
+    void session.state.content;
+    return connection.attention.permissions(target.sessionID, entry, true);
+  }, (listener) => connection.attention.subscribe(listener));
+  const visiblePermission = (request: PermissionRequest) =>
+    permissionVisible(
+      entities(),
+      request.sessionID,
+      request.id,
+      !resources.linked(target.sidecarId, request.sessionID) &&
+        connection.attention.draft("permission", request.id)
+        ? "cached-draft"
+        : "fresh",
+    );
+  const emptyDock = {};
+  const permissionDock = createMemo((previous?: {
+    request?: PermissionRequest;
+    held?: PermissionRequest;
+  }): { request?: PermissionRequest; held?: PermissionRequest } => {
+    const request = oldestPermission(
+      permissions().filter(visiblePermission),
+      target.sessionID,
+      entry,
+    );
+    if (request) return previous?.request === request ? previous : { request };
+    const held = previous?.request ?? previous?.held;
+    if (
+      !held || !resources.linked(target.sidecarId, held.sessionID) ||
+      connection.attention.get("permission", held.id)?.dismissed
+    ) {
+      return emptyDock;
+    }
+    const evidence = entities().get(entityKey("session", held.sessionID))
+      ?.evidence;
+    // The native tombstone can precede the inbox phase. Never keep controls
+    // actionable during that gap, but do not collapse their layout either.
+    if (
+      evidence?.permissionSlotHeld ||
+      evidence?.requests?.permissions.some(({ id }) => id === held.id)
+    ) {
+      return previous?.held === held ? previous : { held };
+    }
+    return emptyDock;
+  });
   const liveWork = createLiveWork({
     items: () => [
       ...(entityLiveWork(entities(), sessionKey) ?? []).flatMap((item) =>
@@ -122,6 +172,15 @@ export function sessionPorts(o: {
       ...target,
       label: resources.entry(target.sidecarId, target.sessionID)?.title,
     }),
+    failureExecutionName: () => {
+      const entry = resources.entry(target.sidecarId, target.sessionID);
+      if (!entry?.owner) return;
+      return resources.programs(target.sidecarId).profile(entry.owner)
+        ?.templateLabel ??
+        (entry.owner === "host"
+          ? instanceLabel({ id: entry.owner, kind: "host" })
+          : undefined);
+    },
     directory: () => actions.directory(target),
     entry: (id) => resources.entry(target.sidecarId, id),
     entities,
@@ -154,28 +213,13 @@ export function sessionPorts(o: {
     observeQuestionResponse(listener) {
       return connection.attention.subscribe(listener);
     },
-    permissions: () => {
-      void session.state.content;
-      return connection.attention.permissions(
-        target.sessionID,
-        (id) => resources.entry(target.sidecarId, id),
-        true,
-      );
-    },
+    permissions,
     permissionRecovery: () => {
       void session.state.content;
       return connection.attention.permissionRecovery(target.sessionID);
     },
-    permissionVisible: (request) =>
-      permissionVisible(
-        entities(),
-        request.sessionID,
-        request.id,
-        !resources.linked(target.sidecarId, request.sessionID) &&
-          connection.attention.draft("permission", request.id)
-          ? "cached-draft"
-          : "fresh",
-      ),
+    permissionVisible: visiblePermission,
+    permissionDock,
     questions: () => {
       void session.state.content;
       return connection.attention.questions(

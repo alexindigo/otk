@@ -101,6 +101,8 @@ export default function FailureContent(
     };
   };
   const compact = () => props.compact || props.inline;
+  const detailsReason = () =>
+    props.failure.value.facts?.helperStart ? props.failure.reason : undefined;
   const reason = () => (
     <div class="otk-failure-body">
       <p class="otk-failure-reason">{props.failure.reason}</p>
@@ -111,28 +113,38 @@ export default function FailureContent(
   );
   const detailBody = () => (
     <ScrollRegion axis="y" class="otk-failure-detail-body">
-      <div class="otk-failure-disclosed-reason">{reason()}</div>
+      <Show when={!detailsReason()}>
+        <div class="otk-failure-disclosed-reason">{reason()}</div>
+      </Show>
       <Show when={props.placement === "record" && props.time !== undefined}>
         <Clock at={props.time!} class="otk-failure-time" />
       </Show>
-      <FailureDetailsFacts failure={props.failure} />
+      <FailureDetailsFacts
+        failure={props.failure}
+        shownReason={detailsReason()}
+      />
     </ScrollRegion>
   );
   const details = () => (
-    <div class="otk-failure-details">
-      <Disclosure
-        tooltip="Failure details - show or hide the reason, target and available diagnostics."
-        trackAligned={props.placement === "record" && props.subgrid}
-        kind="failureDetails"
-        variant="label"
-        identity={identity()}
-        label="Details"
-        hasContent={() => true}
-        focusHome={props.focusHome}
-      >
-        {detailBody}
-      </Disclosure>
-    </div>
+    <Show
+      when={!detailsReason() ||
+        !!props.failure.details && props.failure.details !== detailsReason()}
+    >
+      <div class="otk-failure-details">
+        <Disclosure
+          tooltip="Failure details - show or hide the reason, target and available diagnostics."
+          trackAligned={props.placement === "record" && props.subgrid}
+          kind="failureDetails"
+          variant="label"
+          identity={identity()}
+          label="Details"
+          hasContent={() => true}
+          focusHome={props.focusHome}
+        >
+          {detailBody}
+        </Disclosure>
+      </div>
+    </Show>
   );
   if (props.placement === "feedback") {
     const reference = () => props.failure.reference;

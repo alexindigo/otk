@@ -6,6 +6,7 @@ import { type Element, Show } from "solid-js";
 /** Body and footer share a region when the surface has a disclosure. */
 export function SurfaceResponse(props: {
   scrollable?: boolean;
+  bodyLabel?: string;
   actions?: Element;
   children: Element;
 }): Element {
@@ -13,6 +14,9 @@ export function SurfaceResponse(props: {
     <>
       <ScrollRegion
         borrowed={props.scrollable === false}
+        tabindex={props.bodyLabel ? 0 : undefined}
+        aria-label={props.bodyLabel}
+        role={props.bodyLabel ? "region" : undefined}
         frameClass="otk-surface-scroll"
         class="otk-surface-body"
       >

@@ -75,8 +75,9 @@ Deno.test("record projection mints multi-record spans and preserves append topol
   extentRevision++;
   assertEquals(window.measured(key), false);
   window.update([key], () => 26);
-  assertEquals(window.size(key), 26);
+  assertEquals(window.size(key), 100);
   window.measure(key, 200);
+  assertEquals(window.size(key), 200);
   assertEquals([...cache.keys()], [`${key}:2`]);
 });
 Deno.test("terminal transitions rejoin the existing interval", () => {

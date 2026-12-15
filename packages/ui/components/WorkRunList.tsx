@@ -285,7 +285,6 @@ export default function WorkRunList(props: {
       class="otk-work-list"
       samples={[{ role: "row", class: "otk-window-content-estimate" }]}
       pinned={props.selected ? [workRunKey(props.selected)] : []}
-      revision={props.work}
       render={(key) => {
         if (key === "run-attempts") {
           return (

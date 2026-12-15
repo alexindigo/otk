@@ -634,10 +634,13 @@ function deriveMessage(
       const body = result ?? raw.text;
       const failure = state === "error"
         ? helperFailure(
-          result ?? meta.error,
+          record(meta.error).type === "provider.no-route"
+            ? meta.error
+            : result ?? meta.error,
           sessionID,
           raw.description,
           raw.id,
+          agent,
         )
         : undefined;
       return {
@@ -687,7 +690,7 @@ function deriveMessage(
                 ...(child ? { child: { ...child, label: childID! } } : {}),
               },
             ],
-            body: markdown(body),
+            body: failure?.facts?.helperStart ? undefined : markdown(body),
           }),
           ...(failure ? { failure } : {}),
         }],

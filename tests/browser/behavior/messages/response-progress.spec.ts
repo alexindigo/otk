@@ -32,8 +32,8 @@ test("messages.response-progress-motion-completion-interruption", {
   const held = await state.controller.call<{ gate: string }>("queueScript", {
     lease: state.lease.lease,
     chunks: [
-      "The response is still arriving.",
-      "\n\nMore content follows here.",
+      "The response is still arriving.\n\n",
+      "More content follows here.\n\nUnpublished progress tail.",
     ],
     delay: 100,
     gate: "held",
@@ -43,6 +43,8 @@ test("messages.response-progress-motion-completion-interruption", {
   await expect(
     page.locator("[data-role=assistant] .otk-message-content").last(),
   ).toContainText("More content follows here.");
+  await expect(page.locator("[data-role=assistant] .otk-text").last())
+    .not.toContainText("Unpublished progress tail.");
   await expect(page.locator(".otk-response-progress")).toHaveCount(1);
   const geometry = await page.evaluate(() => {
     const articles = Array.from(
@@ -110,6 +112,8 @@ test("messages.response-progress-motion-completion-interruption", {
   await expect(page.locator(".otk-messages")).toContainText(
     "The response is still arriving.More content follows here.",
   );
+  await expect(page.locator("[data-role=assistant] .otk-text").last())
+    .toContainText("Unpublished progress tail.");
   await expect(page.locator(`[data-session="${session.id}"]`)).toHaveAttribute(
     "data-status",
     "idle",
@@ -124,7 +128,7 @@ test("messages.response-progress-motion-completion-interruption", {
     },
   });
   const continued = await state.queue(
-    ["The next step is still streaming."],
+    ["The next step is still streaming.\n\nUnpublished interrupted tail."],
     "held",
   );
   await prompt(page, "Read the directory, then explain");
@@ -159,5 +163,7 @@ test("messages.response-progress-motion-completion-interruption", {
   await sessionStatus(page, session.id, "idle");
   await expect(page.locator("[data-role=assistant] footer").last())
     .toContainText("interrupted");
+  await expect(page.locator("[data-role=assistant] .otk-text").last())
+    .toContainText("Unpublished interrupted tail.");
   await state.release(continued.gate);
 });

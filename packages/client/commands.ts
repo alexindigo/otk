@@ -8,6 +8,7 @@ import {
   type OperationReportPort,
 } from "./failure-features.ts";
 import { type Feedback, RequestReleased } from "./failures.ts";
+import { equalRecordContent, reconcileKeyed } from "./reconcile-keyed.ts";
 import {
   commandArgumentProblem,
   type CommandArguments,
@@ -510,6 +511,28 @@ export class CommandHub {
         return [action];
       });
     });
+  }
+  /** Publish a surface's ordered context actions without retaining a retired
+   * contributor or an action bound to different invocation arguments. */
+  contextActionPublication(
+    previous: ContextAction[] | undefined,
+    target: ContextTarget,
+    order: readonly string[],
+    includeUnavailable = false,
+  ): ContextAction[] {
+    const actions = this.contextActions(target, includeUnavailable);
+    return reconcileKeyed(
+      previous,
+      order.flatMap((id) => actions.filter((action) => action.id === id)),
+      (action) => action.key,
+      (before, after) => {
+        const source = this.#actions.get(before);
+        const current = this.#actions.get(after);
+        return !!source && source.command === current?.command &&
+          equalRecordContent(source.target, target) &&
+          equalRecordContent(before, after);
+      },
+    );
   }
   /** Static discovery changes only with the registry, not live availability. */
   discover(): readonly CommandMetadata[] {

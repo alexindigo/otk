@@ -6,7 +6,13 @@ import ScrollRegion from "./ScrollRegion.tsx";
 import ContentSlot from "./ContentSlot.tsx";
 import { isCancellation, type TranscriptPaintWitness } from "@otk/protocol";
 import { intersectsViewport } from "./transcript-paint.ts";
-import { createWindow, type WindowAnchor } from "@otk/client";
+import {
+  createWindow,
+  reconcileKeyed,
+  type WindowAnchor,
+  type WindowLayout,
+  windowLayout,
+} from "@otk/client";
 import {
   acquireViewport,
   type ViewportNavigation,
@@ -19,6 +25,7 @@ import {
   createEffect,
   createMemo,
   createSignal,
+  createStore,
   type Element,
   flush,
   For,
@@ -79,7 +86,9 @@ export function ContentWindow<T>(props: {
   const indexed = createMemo(() =>
     new Map(props.items.map((value) => [props.key(value), value]))
   );
-  const keys = createMemo(() => [...indexed().keys()]);
+  const keys = createMemo((previous?: readonly string[]) =>
+    reconcileKeyed(previous, [...indexed().keys()], (key) => key)
+  );
   return (
     <Show
       when={viewport}
@@ -102,7 +111,6 @@ export function ContentWindow<T>(props: {
         overscan={0}
         retainExcluded={false}
         control={props.control}
-        revision={indexed()}
         measurementKey={props.measurementKey
           ? (key) => {
             const value = indexed().get(key);
@@ -157,7 +165,6 @@ export default function VirtualList(props: {
   anchorable?(key: string): boolean;
   livePrompt?(key: string): boolean;
   openingReady?: boolean;
-  revision?: unknown;
   intrinsic?: boolean;
   overscan?: number;
   viewport?(): HTMLElement | undefined;
@@ -212,6 +219,7 @@ export default function VirtualList(props: {
   const [selected, setSelected] = createSignal<string[]>([]),
     [reveals, setReveals] = createSignal<string[]>([]);
   const [pinRevision, setPinRevision] = createSignal(0);
+  const [insertionPins, setInsertionPins] = createSignal<readonly string[]>([]);
   const [reflow, setReflow] = createSignal<string[]>([]);
   const renewFootprint = (keys: readonly string[]) => {
     const included = new Set(props.keys);
@@ -444,7 +452,7 @@ export default function VirtualList(props: {
         ) setReflow([]);
         if (
           ready() && currentKeys && !measuring.size &&
-          range().visibleKeys.every((key) =>
+          demand().visibleKeys.every((key) =>
             elements.has(key) && model.measured(key)
           )
         ) {
@@ -476,42 +484,48 @@ export default function VirtualList(props: {
       }
     };
   }
-  const changing = (revision = false) => {
+  const changing = (keys: Iterable<string> = elements.keys()) => {
     beginMeasurement();
-    if (revision) {
-      // A zero-height source cannot intersect a future range while unmounted.
-      // Its content revision revokes that old measurement and restores demand
-      // geometry, allowing empty streaming/bookkeeping rows to acquire content.
-      let invalidated = false;
-      for (const key of currentKeys ?? []) {
-        if (model.measured(key) && model.size(key) === 0) {
-          invalidated = model.invalidate(key) || invalidated;
-        }
-      }
-      if (invalidated) {
-        refresh();
-      }
-    }
-    for (const key of elements.keys()) {
-      if (!measuring.has(key)) measuring.set(key, 0);
+    for (const key of keys) {
+      if (elements.has(key) && !measuring.has(key)) measuring.set(key, 0);
     }
     queueMeasurement();
   };
-  createEffect(() => props.revision, () =>
-    transaction(() => {
-      // Presentation changes can revoke a measured extent without changing keys.
-      // Rebuild the index before range demand, including formerly empty rows.
-      if (currentKeys) {
-        if (intrinsic()) {
-          renewFootprint(currentKeys.filter((key) => model.measured(key)));
+  if (props.measurementKey) {
+    type Footprint = { key: string; token: string };
+    const footprints = createMemo((previous?: readonly Footprint[]) =>
+      reconcileKeyed(
+        previous,
+        props.keys.map((key) => ({
+          key,
+          token: props.measurementKey!(key),
+        })),
+        (record) => record.key,
+      )
+    );
+    let previous = new Map<string, Footprint>();
+    createEffect(footprints, (records) => {
+      const changed = records.filter((record) => {
+        const old = previous.get(record.key);
+        return old !== undefined && old !== record;
+      }).map(({ key }) => key);
+      previous = new Map(records.map((record) => [record.key, record]));
+      if (!changed.length || !currentKeys) return;
+      transaction(() => {
+        if (intrinsic()) renewFootprint(changed);
+        // A previously empty row has nothing visible to replace. Let it
+        // materialize at an estimate if its new footprint can contain content.
+        let invalidated = false;
+        for (const key of changed) {
+          if (model.size(key) === 0) {
+            invalidated = model.invalidate(key) || invalidated;
+          }
         }
-        model.clearInline();
-        model.update(currentKeys, (key) =>
-          estimates.get(props.role?.(key) ?? "row") ?? props.estimate ?? 1);
-        refresh();
-      }
-      changing(true);
-    }));
+        if (invalidated) refresh();
+        changing(changed);
+      });
+    });
+  }
   const remember = () => {
     if (!currentKeys || restoring || disposed || !container.isConnected) return;
     props.onPosition?.(readPosition());
@@ -600,7 +614,7 @@ export default function VirtualList(props: {
       ...selected(),
       ...reveals(),
       ...attachmentLeases.keys(),
-      ...positionOwner?.insertionKeys(path) ?? [],
+      ...insertionPins(),
       ...reflow(),
       ...measuring.keys(),
       ...focus() ? [focus()!] : [],
@@ -609,11 +623,9 @@ export default function VirtualList(props: {
   };
   let releasePins: (() => void) | undefined;
   let retainedPins: string[] = [];
-  createEffect(() => [...new Set(pins())], (keys) => {
-    if (
-      keys.length === retainedPins.length &&
-      keys.every((key, i) => key === retainedPins[i])
-    ) return;
+  createEffect(() => [...new Set(pins())], (next) => {
+    const keys = reconcileKeyed(retainedPins, next, (key) => key);
+    if (keys === retainedPins) return;
     const release = props.onPins?.(keys);
     releasePins?.();
     releasePins = release || undefined;
@@ -701,7 +713,7 @@ export default function VirtualList(props: {
       }
     },
   );
-  const range = createMemo(() => {
+  const demand = () => {
     void version();
     return model.range(
       top(),
@@ -709,9 +721,27 @@ export default function VirtualList(props: {
       props.overscan ?? (borrowed ? 0 : LIST_OVERSCAN),
       pins(),
     );
+  };
+  const layout = createMemo((previous?: WindowLayout) =>
+    windowLayout(model, demand(), previous)
+  );
+  const [painted, publishPainted] = createStore(untrack(layout));
+  let priorLayout = untrack(layout);
+  createEffect(layout, (next) => {
+    if (priorLayout === next) return;
+    const previous = priorLayout;
+    priorLayout = next;
+    publishPainted((draft) => {
+      if (next.range !== previous.range) draft.range = next.range;
+      if (next.items !== previous.items) draft.items = next.items;
+      if (next.after !== previous.after) draft.after = next.after;
+      if (next.inlineSize !== previous.inlineSize) {
+        draft.inlineSize = next.inlineSize;
+      }
+    });
   });
   if (props.onPaintChange) {
-    createEffect(() => ({ range: range(), ready: ready() }), () => {
+    createEffect(() => ({ range: painted.range, ready: ready() }), () => {
       props.onPaintChange?.();
     });
   }
@@ -721,27 +751,10 @@ export default function VirtualList(props: {
       if (!reports || !positionOwner) return;
       return positionOwner.subscribeSnapshot(() => {
         remember();
-        props.onRange?.(range().visibleKeys);
+        props.onRange?.(demand().visibleKeys);
       });
     },
   );
-  const items = createMemo(() => {
-    void version();
-    let end = 0;
-    return range().visibleKeys.map((key) => {
-      const start = model.offset(key)!;
-      const item = { key, before: start - end };
-      end = start + model.size(key);
-      return item;
-    });
-  });
-  const after = () => {
-    void version();
-    const last = range().visibleKeys.at(-1);
-    return last
-      ? model.total() - model.offset(last)! - model.size(last)
-      : model.total();
-  };
   const keyFor = (target: EventTarget | null): string | undefined => {
     let element = target instanceof Node
       ? (target instanceof HTMLElement ? target : target.parentElement)
@@ -822,7 +835,7 @@ export default function VirtualList(props: {
       bottom: top + windowGeometry.height(root),
       right: rect.right,
     };
-    const { start, end } = range();
+    const { start, end } = demand();
     return {
       virtualRange: { start, end, mounted: elements.size },
       intersects: [...elements.values()].some((element) =>
@@ -901,6 +914,7 @@ export default function VirtualList(props: {
         return rootOffset(bounds.top, viewport()) + anchor.offset;
       },
       retain: (anchor) => pin(anchor.key),
+      insertionPins: setInsertionPins,
     });
     const releasePosition = positionOwner.subscribe(sync, flush);
     observer = new ResizeObserver((entries) => {
@@ -965,13 +979,13 @@ export default function VirtualList(props: {
       const selection = document.getSelection();
       if (!selection || selection.isCollapsed) {
         if (selectingAll) return;
-        setSelected([]);
+        setSelected((previous) => reconcileKeyed(previous, [], (key) => key));
         setAll(undefined);
         return;
       }
       const range = selection.getRangeAt(0);
       if (!container.isConnected || !range.intersectsNode(container)) {
-        setSelected([]);
+        setSelected((previous) => reconcileKeyed(previous, [], (key) => key));
         return;
       }
       // Native Range is ordered even for reverse/Shift selection. A fully
@@ -980,7 +994,13 @@ export default function VirtualList(props: {
       const keys = currentKeys ?? [];
       const first = a ? keys.indexOf(a) : 0,
         last = b ? keys.indexOf(b) : keys.length - 1;
-      setSelected(keys.slice(Math.min(first, last), Math.max(first, last) + 1));
+      setSelected((previous) =>
+        reconcileKeyed(
+          previous,
+          keys.slice(Math.min(first, last), Math.max(first, last) + 1),
+          (key) => key,
+        )
+      );
     };
     const selectAll = async (event: KeyboardEvent) => {
       if (
@@ -1093,7 +1113,7 @@ export default function VirtualList(props: {
     );
   }
   function Rows() {
-    const rows = mapArray(items, (item) => (
+    const rows = mapArray(() => painted.items, (item) => (
       <>
         <div
           class="otk-virtual-space"
@@ -1193,13 +1213,13 @@ export default function VirtualList(props: {
         <div
           class="otk-virtual-inline"
           aria-hidden="true"
-          style={{ "inline-size": `${(version(), model.inlineSize())}px` }}
+          style={{ "inline-size": `${painted.inlineSize}px` }}
         />
         <Rows />
         <div
           class="otk-virtual-space"
           aria-hidden="true"
-          style={{ height: `${after()}px` }}
+          style={{ height: `${painted.after}px` }}
         />
       </ScrollRegion>
     </Viewport>

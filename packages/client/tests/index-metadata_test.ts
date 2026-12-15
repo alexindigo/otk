@@ -4,8 +4,28 @@ import {
   assertNotStrictEquals,
   assertStrictEquals,
 } from "@std/assert";
-import { createIndex } from "../index.ts";
+import { createIndex, liveSessionInfo } from "../index.ts";
 import { shellEntry } from "./shell-fixture.ts";
+
+Deno.test("selected session presentation ignores unrelated index fields", () => {
+  const entry = shellEntry("selected");
+  const info = {
+    id: entry.id,
+    title: entry.title,
+    directory: entry.directory,
+    projectID: entry.projectID,
+    archived: false,
+    time: { created: 1, updated: 1 },
+  };
+  const before = liveSessionInfo(info, entry);
+  assertStrictEquals(
+    liveSessionInfo(info, { ...entry, status: "busy" }, before),
+    before,
+  );
+  const renamed = liveSessionInfo(info, { ...entry, title: "Renamed" }, before);
+  assertEquals(renamed?.title, "Renamed");
+  assertNotStrictEquals(renamed, before);
+});
 
 Deno.test("metadata and membership projections stay stable through digest-only changes, but follow activity and deletion", () => {
   const index = createIndex();

@@ -3,6 +3,7 @@ import { FailureCause, isCancellation, randomID } from "@otk/protocol";
 import type {
   FailureFacts,
   FailureTarget,
+  ModelCatalog,
   PublicFailure,
   RequestProgress,
 } from "@otk/protocol";
@@ -94,12 +95,39 @@ export interface FeedbackOwner {
 export type FailurePlacement = "record" | {
   surface: "feedback" | "session" | "notification" | "record";
   view?: FailureTarget;
+  modelCatalog?: ModelCatalog;
+  executionName?: string;
   /** The live transcript projection, not a mounted DOM or a retained observation. */
   hasRecord?(messageID: string): boolean;
 };
 /** A retained record's own card, as opposed to a live feedback surface. */
 export function recordPlacement(placement?: FailurePlacement): boolean {
   return placement === "record" || placement?.surface === "record";
+}
+
+/** Describe only facts available for the failure and its execution instance. */
+export function helperFailureText(
+  facts: NonNullable<FailureFacts["helperStart"]>,
+  catalog?: ModelCatalog,
+  executionName?: string,
+): string {
+  const agent = facts.agent
+    ? facts.agent[0].toUpperCase() + facts.agent.slice(1)
+    : "The helper";
+  const provider = catalog?.providers.find((item) =>
+    item.id === facts.model.provider
+  );
+  const model = provider?.models.find((item) => item.id === facts.model.model);
+  const providerLabel = provider?.name.trim();
+  const modelLabel = model?.name.trim();
+  const offeredName = modelLabel && modelLabel !== facts.model.model
+    ? modelLabel
+    : facts.modelLabel?.trim() || facts.model.model;
+  const where = executionName?.trim() ? ` in ${executionName.trim()}` : "";
+  const connection = providerLabel && providerLabel !== facts.model.provider
+    ? `its ${providerLabel} connection`
+    : "its connection";
+  return `${agent} couldn't start${where}: ${connection} doesn't offer ${offeredName}.`;
 }
 export function sameView(a?: FailureTarget, b?: FailureTarget): boolean {
   return !!a?.sessionID && a.sessionID === b?.sessionID &&
@@ -183,9 +211,13 @@ export class FailurePresenter {
         ? { label: "" }
         : this.context.target?.(facts.target ?? {}) ??
           { label: facts.target?.label ?? "OTK" };
-    const known = [facts.reason, enrichment?.text, facts.details].find((text) =>
-      text?.trim()
+    const helperReason = facts.helperStart && helperFailureText(
+      facts.helperStart,
+      placement === "record" ? undefined : placement.modelCatalog,
+      placement === "record" ? undefined : placement.executionName,
     );
+    const known = [helperReason, facts.reason, enrichment?.text, facts.details]
+      .find((text) => text?.trim());
     const reason = known ?? GENERIC_FAILURE_REASON;
     const status = facts.status === undefined ? "" : ` (HTTP ${facts.status})`;
     const pending = facts.outcome === "unknown" ||
@@ -198,7 +230,9 @@ export class FailurePresenter {
       : `${action} failed`;
     // Retry policy classifies execution, not advice. Only an owner that knows
     // this action and cause can supply a useful next step.
-    const recovery = facts.recovery?.trim() || undefined;
+    const recovery = failure.code === "helper.failure"
+      ? undefined
+      : facts.recovery?.trim() || undefined;
     const presentation: FailurePresentation = {
       ...(pending
         ? { kind: "pending", tone: "neutral" } as const

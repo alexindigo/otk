@@ -25,7 +25,7 @@ import {
 import type { SessionInputs, SessionSupervision } from "./supervision.ts";
 import type { TerminalTracking } from "../terminals/tracking.ts";
 
-const PERMISSION_GRACE_MS = 500;
+export const PERMISSION_GRACE_MS = 2000;
 
 export function sessionTerminals(
   inventory: Pick<TerminalTracking, "counts"> | undefined,
@@ -43,6 +43,28 @@ interface EntityClock {
   clear(timer: unknown): void;
 }
 type PermissionWake = { at: number; timer?: unknown };
+type PermissionSlot = { kind: "active" } | { kind: "holding"; until: number };
+
+/** A display reservation is not evidence that a request is actionable. */
+export function permissionSlot(
+  previous: PermissionSlot | undefined,
+  active: boolean,
+  now: number,
+  through: number,
+  next: number,
+): { slot?: PermissionSlot; wake: number } {
+  if (active) return { slot: { kind: "active" }, wake: next };
+  const until = previous?.kind === "active"
+    ? now + PERMISSION_GRACE_MS
+    : previous?.until;
+  if (until === undefined) return { wake: next };
+  const candidate = Number.isFinite(next) && next - PERMISSION_GRACE_MS < until;
+  if (through >= until && !candidate) return { wake: next };
+  return {
+    slot: { kind: "holding", until },
+    wake: candidate ? next : Math.min(next, until),
+  };
+}
 const systemClock: EntityClock = {
   now: () => performance.now(),
   set: (run, delay) => setTimeout(run, delay),
@@ -138,6 +160,7 @@ export class EntityStates {
     {
       due: Map<string, number>;
       through: number;
+      slot?: PermissionSlot;
       wake?: PermissionWake;
       refresh: () => void;
     }
@@ -281,27 +304,26 @@ export class EntityStates {
       return [];
     }
     const input = entry.activity?.permissions;
-    if (!input?.fresh) {
+    if (!input?.fresh && !previous?.slot) {
       // Native source loss is not settlement. A fresh snapshot reconciles IDs.
       this.clock.clear(wake?.timer);
       if (previous) previous.wake = undefined;
       return [];
     }
-    if (!input.keys.length) {
-      this.clock.clear(wake?.timer);
-      this.#permissions.delete(entry.id);
-      return [];
-    }
     const now = this.clock.now();
-    const due = new Map(
-      input.keys.map((
-        id,
-      ) => [id, previous?.due.get(id) ?? now + PERMISSION_GRACE_MS]),
-    );
+    const due = input?.fresh
+      ? new Map(
+        input.keys.map((
+          id,
+        ) => [id, previous?.due.get(id) ?? now + PERMISSION_GRACE_MS]),
+      )
+      : previous?.due ?? new Map<string, number>();
     const active: string[] = [];
     const through = previous?.through ?? -Infinity;
     let next = Infinity;
-    for (const id of new Set(selected)) {
+    // V1 can retire its fresh inventory between requests. That retires all
+    // interactive evidence, but not the separate display reservation.
+    for (const id of new Set(input?.fresh ? selected : [])) {
       const at = due.get(id);
       if (at === undefined) continue;
       if (at <= through) active.push(id);
@@ -310,14 +332,25 @@ export class EntityStates {
     // Only the deadline callback releases the grace. A summary refresh can
     // arrive after the deadline but before its callback; reading the clock
     // there would publish a lamp before Inbox reconciles persisted policy.
+    const disposition = permissionSlot(
+      previous?.slot,
+      !!active.length,
+      now,
+      through,
+      next,
+    );
+    next = disposition.wake;
     const retainWake = wake?.at === next;
     const lifetime = {
       due,
       through,
       wake: retainWake ? wake : undefined,
       refresh,
+      slot: disposition.slot,
     };
-    this.#permissions.set(entry.id, lifetime);
+    if (due.size || lifetime.slot) {
+      this.#permissions.set(entry.id, lifetime);
+    } else this.#permissions.delete(entry.id);
     if (!retainWake) {
       this.clock.clear(wake?.timer);
       if (Number.isFinite(next)) {
@@ -1276,6 +1309,9 @@ export class EntityStates {
       permissions: inputs.permissions.length,
       questions: inputs.questions,
       descendants: this.#descendants(entry.id),
+      ...(this.#permissions.get(entry.id)?.slot?.kind === "holding"
+        ? { permissionSlotHeld: true as const }
+        : {}),
       requests: {
         permissions: inputs.permissions.map((id) => ({
           id: this.family.requestID?.(entry.id, "permission", id) ?? id,
