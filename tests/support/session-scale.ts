@@ -126,7 +126,7 @@ export class SessionScale {
     this.directory = join(root, "project");
     this.db = join(root, "data/opencode/opencode.db");
     this.#env = {
-      ...Deno.env.toObject(),
+      HOME: join(root, "home"),
       OPENCODE_PURE: "1",
       OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
       OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1",

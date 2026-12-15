@@ -116,12 +116,16 @@ export class SidecarTest {
       }).config;
       instance.statePath = config.state.path;
       options.beforeStart?.(instance.statePath);
-      const env: Record<string, string> = {};
-      for (const [key, value] of Object.entries(Deno.env.toObject())) {
-        if (!key.startsWith("OTK_")) env[key] = value;
+      const env: Record<
+        string,
+        string | undefined
+      > = { OTK_CONFIG: file, ...oc.discoveryEnv };
+      if (options.container) {
+        // Podman needs the disposable guest's user bus. Do not pass discovery
+        // or configuration paths from the runner.
+        env.XDG_RUNTIME_DIR = Deno.env.get("XDG_RUNTIME_DIR");
+        env.DBUS_SESSION_BUS_ADDRESS = Deno.env.get("DBUS_SESSION_BUS_ADDRESS");
       }
-      env.OTK_CONFIG = file;
-      Object.assign(env, oc.discoveryEnv ?? {});
       if (options.home !== undefined) {
         await Deno.mkdir(options.home, { recursive: true, mode: 0o700 });
         env.HOME = options.home;

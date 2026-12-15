@@ -6,7 +6,7 @@ import { ownedProcess } from "../support/process.ts";
 import { bounded, resources, tempDir, test } from "../support/resources.ts";
 import { validateProviderCache } from "../support/provider-cache.ts";
 import { packageRegistry } from "../support/package-registry.ts";
-import { nativeKind } from "../support/native.ts";
+import { nativeKind, selectedNativeEnvironment } from "../support/native.ts";
 
 test("test tasks prepare one shared native package cache on concurrent cold starts and reuse it offline", async () => {
   const root = await tempDir("provider-cache-task-");
@@ -23,7 +23,7 @@ test("test tasks prepare one shared native package cache on concurrent cold star
       "tests/integration/fixture-lifetime_test.ts",
     ], {
       env: {
-        ...Deno.env.toObject(),
+        ...selectedNativeEnvironment,
         NO_COLOR: "1",
         OTK_TEST_PROVIDER_CACHE: cache,
         ...env,
@@ -43,8 +43,8 @@ test("test tasks prepare one shared native package cache on concurrent cold star
   // Both task processes start with the same absent cache, not an inherited VM cache.
   const cold = await Promise.all([0, 1].map((id) =>
     run({
-      npm_config_registry: source.url,
-      npm_config_cache: join(root, `npm-${id}`),
+      OTK_TEST_PROVIDER_NPM_REGISTRY: source.url,
+      OTK_TEST_PROVIDER_NPM_CACHE: join(root, `npm-${id}`),
     })
   ));
   for (const result of cold) {
@@ -96,10 +96,10 @@ test("test tasks prepare one shared native package cache on concurrent cold star
   );
   resources().defer("offline task registry", () => registry.shutdown());
   const offline = await run({
-    npm_config_registry: `http://127.0.0.1:${
+    OTK_TEST_PROVIDER_NPM_REGISTRY: `http://127.0.0.1:${
       (registry.addr as Deno.NetAddr).port
     }`,
-    npm_config_offline: "true",
+    OTK_TEST_PROVIDER_NPM_OFFLINE: "true",
   });
   assertEquals(offline.code, 0, offline.output);
   assert(offline.output.includes("1 passed | 0 failed"), offline.output);

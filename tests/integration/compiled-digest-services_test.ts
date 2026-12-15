@@ -4,6 +4,7 @@ import type { DigestPublication } from "@otk/harness";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { preparedBinary } from "../support/prepared-binaries.ts";
+import { nativeCommand } from "../support/native-environment.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { waitFor } from "../support/opencode.ts";
 import { nativePrompt, selectedNative } from "../support/native-testing.ts";
@@ -16,7 +17,7 @@ test("compiled independent worker consumer digests off-source with empty runtime
   const session = await oc.createSession("Compiled digest");
   const state = join(root, "state");
   const run = () => {
-    const process = new Deno.Command(binary, {
+    const process = nativeCommand(binary, {
       cwd: root,
       args: [
         state,

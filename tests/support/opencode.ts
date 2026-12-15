@@ -169,7 +169,6 @@ export class OpencodeTest {
       }
       await options.prepare?.(test);
       const env: Record<string, string> = {
-        ...Deno.env.toObject(),
         OPENCODE_PURE: "1",
         OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
         OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1",
@@ -183,6 +182,7 @@ export class OpencodeTest {
       await Deno.mkdir(env.TMPDIR, { recursive: !!options.snapshot });
       for (
         const [variable, directory] of Object.entries({
+          HOME: "home",
           XDG_CONFIG_HOME: "config",
           XDG_DATA_HOME: "data",
           XDG_STATE_HOME: "state",

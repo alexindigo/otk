@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: LGPL-3.0-only
 """Guest-only: stock V1 initializes DB, seed stopped clone, stock V2 migrates."""
-import base64, json, os, pathlib, re, shutil, signal, sqlite3, subprocess, time, urllib.request
+import base64, json, os, pathlib, re, shutil, signal, sqlite3, subprocess, sys, time, urllib.request
 W=pathlib.Path.cwd(); R=W/'.test-state'/('migrated-history-'+str(time.time_ns()))
 R.mkdir(parents=True,exist_ok=False)
-env=dict(os.environ)
+env=json.loads(sys.argv[1])
 for key,sub in {'HOME':'home','TMPDIR':'tmp','XDG_CONFIG_HOME':'config','XDG_DATA_HOME':'data','XDG_STATE_HOME':'state','XDG_CACHE_HOME':'cache'}.items():
     p=R/sub;p.mkdir();env[key]=str(p)
 env.update(OPENCODE_PURE='1',OPENCODE_CONFIG_PROJECT_DISABLE='1',OPENCODE_DISABLE_CLAUDE_CODE_SKILLS='1',OPENCODE_DISABLE_EXTERNAL_SKILLS='1',OPENCODE_DISABLE_MODELS_FETCH='1',OPENCODE_SERVER_PASSWORD='fixture',OPENCODE_PASSWORD='fixture')

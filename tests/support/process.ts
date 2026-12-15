@@ -5,6 +5,7 @@ import {
   type SpawnOptions,
 } from "node:child_process";
 import process from "node:process";
+import { nativeFixtureEnv } from "./native-environment.ts";
 import { bounded, resources } from "./resources.ts";
 
 const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 25));
@@ -56,7 +57,11 @@ export function ownedProcess(
   options: SpawnOptions,
 ) {
   const scope = resources();
-  const child = spawn(command, args, { ...options, detached: true });
+  const child = spawn(command, args, {
+    ...options,
+    env: nativeFixtureEnv(options.env),
+    detached: true,
+  });
   const group = child.pid;
   let spawnError: Error | undefined;
   child.on("error", (error) => spawnError = error);

@@ -11,6 +11,7 @@ import { embeddedPtyBinary } from "../../core/terminals/binary.ts";
 import { DaemonResponseError } from "../../core/terminals/daemon.ts";
 import { cfg } from "../support/config.ts";
 import { resources, tempDir, test } from "../support/resources.ts";
+import { nativeFixtureEnv } from "../support/native-environment.ts";
 
 for (
   const mode of [
@@ -32,8 +33,7 @@ for (
     const host = await TerminalHost.start({
       statePath: join(root, "state"),
       dataDir: join(root, "data"),
-      environment: {
-        ...Deno.env.toObject(),
+      environment: nativeFixtureEnv({
         INVOCATION_ID: "",
         OTK_PTY_BIN: fromFileUrl(embeddedPtyBinary()),
         SHELL: mode === "spawn"
@@ -43,7 +43,7 @@ for (
           : mode === "ambiguous-spawn-error"
           ? "terminal writer"
           : "/bin/sh",
-      },
+      }),
       signal: new AbortController().signal,
     });
     const daemon = await host.daemon();
