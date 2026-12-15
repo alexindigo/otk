@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { CatalogSnapshotValues } from "@otk/contract";
-import { OperationFailure } from "@otk/protocol";
+import { NativeOperationFailure as OperationFailure } from "./native-failures.ts";
 import { Client } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import type { DirectoryCatalogs } from "./catalogs.ts";

@@ -1,7 +1,29 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { RawPart } from "./types.ts";
+import type { ToolResultFact } from "@otk/contract";
 import { resultFileLanguage } from "./result-file-language.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
+
+type NativeToolResult =
+  | (
+    & Required<Pick<ToolResultFact, "paths" | "truncated">>
+    & Pick<ToolResultFact, "offset" | "total">
+    & { kind: "paths" }
+  )
+  | (Required<Pick<ToolResultFact, "matches" | "truncated">> & {
+    kind: "matches";
+  })
+  | (
+    & Required<
+      Pick<ToolResultFact, "text" | "startLine" | "endLine" | "truncated">
+    >
+    & Pick<ToolResultFact, "lang" | "totalLines">
+    & { kind: "file" }
+  )
+  | (Required<Pick<ToolResultFact, "text" | "directory" | "paths">> & {
+    kind: "skill";
+  })
+  | { kind: "text"; text: string };
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value)
@@ -145,7 +167,7 @@ export function taskEnvelope(
   };
 }
 /** Stock 1.18.34 output formats. Unrecognized output is deliberately not decoded. */
-export function toolResult(part: RawPart) {
+export function toolResult(part: RawPart): NativeToolResult | undefined {
   const output = part.state?.output;
   if (output === undefined) return;
   const metadata = part.state?.metadata ?? {};

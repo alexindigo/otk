@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { nativeModel } from "./selection.ts";
-import { HarnessError } from "@otk/harness";
+import { NativeError as HarnessError } from "./native-failures.ts";
 import type { Client, NativeOperation } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import type { ErrorRequest } from "./errors.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
-import { submissionID } from "./submission-id.ts";
 import type { NativeSelection, NativeSubmissionReceipt } from "./submission.ts";
 export interface NativeLaunch {
   admitted: Promise<void>;
@@ -38,12 +37,12 @@ export function shell(
     async shell(
       input: Pick<NativeSelection, "agent" | "model"> & {
         sessionID: string;
-        messageID?: string;
+        messageID: string;
         command: string;
       },
       operation?: NativeOperation,
     ): Promise<NativeSubmissionReceipt> {
-      const messageID = input.messageID ?? submissionID();
+      const { messageID } = input;
       const dir = await directory.resolve(input.sessionID);
       const agent = input.agent ??
         (await client.json<{ name: string; hidden?: boolean; mode: string }[]>(

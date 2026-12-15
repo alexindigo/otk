@@ -9,6 +9,7 @@ import {
 import { projectFileMatches, readProvenProjectSeeds } from "./project-seeds.ts";
 import type { ProjectSeed } from "./project-facts.ts";
 import { catalogReaders } from "./catalog-reads.ts";
+import type { DigestReaders } from "./native-reads.ts";
 import { HistoryReader } from "./history.ts";
 import { sessionDirectory, type SessionIdentity } from "./directory.ts";
 import { newest, readNativeScalars } from "./native-scalars.ts";
@@ -19,11 +20,8 @@ import {
   type DigestDelta,
   type HelperSummary,
   knownDerived,
-  type TurnUsageSnapshot,
-  UsageLedger,
-  type UsageMessage,
   type UsageSummary,
-} from "@otk/protocol";
+} from "./digest-values.ts";
 import type { NativeSessionMetadata as SessionMetadata } from "./session-metadata.ts";
 import { type DigestPolicy, digestRowFloor } from "./native-policies.ts";
 import { TurnTimingAccumulator } from "./native-turn-timing.ts";
@@ -43,6 +41,9 @@ import type {
   SessionsListInput,
   SessionsLiveInput,
   SessionsLiveOutcomesResult,
+  UsageCallFact,
+  UsageReadInput,
+  UsageReadResult,
 } from "@otk/contract";
 import { readSessionListFacts } from "./sessions.ts";
 import { sessionFact, terminalFact } from "./report-facts.ts";
@@ -92,7 +93,7 @@ interface DigestBudget {
 interface DigestExecution {
   rows?(examined: number): void;
 }
-interface DigestPublication {
+export interface DigestPublication {
   sessionID: string;
   revision: number;
   delta: DigestDelta;
@@ -290,7 +291,7 @@ type DeliveryWork = {
 /** Provider-owned, restartable scalar sink; never parses Markdown or stores bodies. */
 export class OpencodeV1DigestSink {
   readonly #hydratedFacts: ReturnType<typeof hydratedFacts>;
-  readonly readers: import("@otk/harness").ProviderReaders;
+  readonly readers: DigestReaders;
   readonly #images: DigestImages;
   readonly identity = "opencode-v1";
   #client: Client;
@@ -651,6 +652,12 @@ export class OpencodeV1DigestSink {
   ): Promise<unknown> | undefined {
     if (member === "sessions.live.outcomes") {
       return this.readTerminalOutcomes(input as SessionsLiveInput, signal);
+    }
+    if (member === "usage.get") {
+      const { id, turnID } = input as UsageReadInput;
+      return this.usageDetail(id, turnID, signal).then(function result(detail) {
+        return detail.value;
+      });
     }
     if (member !== "sessions.list") return;
     return readSessionListFacts(
@@ -3113,11 +3120,11 @@ export class OpencodeV1DigestSink {
       ? `target-tools:${next}`
       : next;
   }
-  async detail(
+  async usageDetail(
     id: string,
     turnID: string,
     signal: AbortSignal,
-  ): Promise<TurnUsageSnapshot> {
+  ): Promise<{ revision: number; value: UsageReadResult }> {
     ids.decode(id);
     let saved = this.storage.read(id);
     if (!saved) throw new Error("Session usage is unavailable");
@@ -3159,9 +3166,30 @@ export class OpencodeV1DigestSink {
     }
     const metadata = saved.metadata;
     const settled = this.#turnTerminal(id, turnID);
-    const ledger = new UsageLedger(id);
+    const calls = new Map<string, UsageCallFact>();
+    const tools = new Map<
+      string,
+      Map<string, NonNullable<UsageCallFact["tools"]>[number]>
+    >();
+    function recordCall(call: UsageCallFact) {
+      const previous = calls.get(call.id);
+      // A repeated native row cannot reopen a completed observation. Tool
+      // labels belong to the same timed call, not a restarted call with its ID.
+      if (previous?.completed && !call.completed) return;
+      if (previous?.time?.start !== call.time?.start) tools.delete(call.id);
+      calls.set(call.id, call);
+    }
+    function recordTool(
+      message: string,
+      tool: NonNullable<UsageCallFact["tools"]>[number],
+    ) {
+      if (!calls.has(message)) return;
+      let items = tools.get(message);
+      if (!items) tools.set(message, items = new Map());
+      items.set(tool.id, tool);
+    }
     const detailTiming = new TurnTimingAccumulator();
-    const consume = (row: DigestHeader): UsageMessage | undefined => {
+    const consume = (row: DigestHeader): UsageCallFact | undefined => {
       row = header(row);
       if (
         row.role !== "assistant" || (row.turn_id ?? row.message_id) !== turnID
@@ -3184,7 +3212,6 @@ export class OpencodeV1DigestSink {
       detailTiming.add(evidence);
       return {
         id: row.message_id,
-        turnID: row.turn_id ?? row.message_id,
         model: { provider: row.provider_id, model: row.model_id },
         tokens: {
           input: row.input,
@@ -3192,7 +3219,7 @@ export class OpencodeV1DigestSink {
           reasoning: row.reasoning,
           cache: { read: row.cache_read, write: row.cache_write },
         },
-        cost: row.cost,
+        ...(row.cost === null ? {} : { cost: row.cost }),
         completed: row.time_completed !== null || !!row.terminal || settled,
         timing: timing.result(),
         time: {
@@ -3216,7 +3243,7 @@ export class OpencodeV1DigestSink {
         if (!rows.length) break;
         for (const row of rows) {
           const usage = consume(row);
-          if (usage) ledger.upsert(usage);
+          if (usage) recordCall(usage);
         }
         let part = "";
         while (true) {
@@ -3228,7 +3255,7 @@ export class OpencodeV1DigestSink {
           );
           if (!tools.length) break;
           for (const tool of tools) {
-            ledger.tool(tool.message_id, {
+            recordTool(tool.message_id, {
               id: tool.id,
               name: tool.name,
               ...(tool.summary === null ? {} : { summary: tool.summary }),
@@ -3245,11 +3272,11 @@ export class OpencodeV1DigestSink {
         const message of this.#messages.scan(id, metadata.directory, signal)
       ) {
         const usage = consume(fromInfo(message.info, message.parts));
-        if (usage) ledger.upsert(usage);
+        if (usage) recordCall(usage);
         // Only existing tool labels leave the fallback page; bodies are released.
         for (const part of usage ? message.parts : []) {
           if (part.type === "tool" && part.tool) {
-            ledger.tool(message.info.id, {
+            recordTool(message.info.id, {
               id: part.id,
               name: part.tool,
               ...(part.state?.title ? { summary: part.state.title } : {}),
@@ -3257,9 +3284,24 @@ export class OpencodeV1DigestSink {
           }
         }
       }}
-    const detail = ledger.detail(turnID, saved.summary.revision);
-    detail.summary.timing = detailTiming.result();
-    return detail;
+    for (const call of calls.values()) {
+      const items = tools.get(call.id);
+      if (items) {
+        call.tools = Array.from(items.values()).sort((a, b) =>
+          a.id.localeCompare(b.id)
+        );
+      }
+    }
+    return {
+      revision: saved.summary.revision,
+      value: {
+        calls: Array.from(calls.values()).sort((a, b) =>
+          (a.time?.start ?? 0) - (b.time?.start ?? 0) ||
+          a.id.localeCompare(b.id)
+        ),
+        timing: detailTiming.result(),
+      },
+    };
   }
   close(): void {
     if (!this.#closed) {

@@ -8,7 +8,7 @@ import { cfg, fixture } from "../../../tests/support/config.ts";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import { registration } from "../registration.ts";
-import { requireCapability } from "@otk/harness";
+import { requireHostedCapability as requireCapability } from "../../../tests/support/hosted-registration.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
 import type { SessionID } from "@otk/contract";
 

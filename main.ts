@@ -529,7 +529,6 @@ export async function start(
   }
   const upgrades = instance.kind === "opencode-v1"
     ? (() => {
-      let deletionChanged: ((id: string, deleted: boolean) => void) | undefined;
       let background: BackgroundIndexCapability;
       const digest = new InstanceDigest(
         instance,
@@ -548,7 +547,6 @@ export async function start(
           policy: cfg.digest,
           deletionChanged: (id, deleted): void => {
             if (deleted) hosted.observeDurableRemoval(id);
-            deletionChanged?.(id, deleted);
           },
         },
         diagnostic,
@@ -558,15 +556,7 @@ export async function start(
       const registration = v1Registration(
         { ...cfg, harness: instance.native },
         fetch,
-        {
-          transcriptMetadata: digest.bridge.transcriptMetadata.bind(
-            digest.bridge,
-          ),
-        },
         diagnostic,
-        function bindDeletion(observe) {
-          deletionChanged = observe;
-        },
       );
       const hosted = hostContractAdapter({
         registration,

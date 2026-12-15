@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import {
+  type HostedContentOp as ContentOp,
+  hostedRegistration,
+} from "../../../tests/support/hosted-registration.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
-import type { ContentOp } from "@otk/protocol";
 import { registration } from "../registration.ts";
-import { requireCapability } from "@otk/harness";
+import { requireHostedCapability as requireCapability } from "../../../tests/support/hosted-registration.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
 

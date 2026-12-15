@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import {
+  type HostedContentOp as ContentOp,
+  hostedRegistration,
+  type HostedSessionMetadata as SessionMetadata,
+  testAdmission,
+} from "../../../tests/support/hosted-registration.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { SessionIndex } from "@otk/harness";
-import type { ContentOp, SessionMetadata } from "@otk/protocol";
+import { hostedIndex } from "../../../tests/support/hosted-registration.ts";
 import { registration } from "../registration.ts";
 import { sourceRef } from "../records.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -132,7 +136,7 @@ async function routedAdapter(
   unavailable: boolean,
   checkWrite?: (key: string) => void,
 ) {
-  const index = new SessionIndex();
+  const index = hostedIndex();
   const parent: SessionMetadata = {
     id: "opcv1-parent",
     directory: "/project",
@@ -193,11 +197,6 @@ async function routedAdapter(
       }
       return Promise.resolve({});
     },
-  };
-  const digest = {
-    projects: () => Promise.resolve({ projects: [], hints: [] }),
-    catalog: () => Promise.reject(new Error("No population catalog")),
-    transcriptMetadata: () => Promise.reject(new Error("No transcript demand")),
   };
   let stream!: ReadableStreamDefaultController<Uint8Array>, ready = false;
   const config = cfg();
@@ -262,7 +261,6 @@ async function routedAdapter(
         ),
       );
     },
-    digest,
     (_level, message) => diagnostics.push(message),
   );
   const adapter = hostedRegistration(
@@ -270,6 +268,8 @@ async function routedAdapter(
     config.messages,
     undefined,
     factStorage,
+    undefined,
+    testAdmission,
   );
   const emit = (type: string, properties: Record<string, unknown>) =>
     stream.enqueue(

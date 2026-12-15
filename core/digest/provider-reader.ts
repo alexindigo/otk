@@ -72,7 +72,8 @@ export function readerDeliveryPatch(
   return patches;
 }
 
-export interface NativeReader extends Pick<DigestSink, "detail"> {
+export interface NativeReader {
+  detail?: DigestSink["detail"];
   readContract?(
     input: ReaderReadInput,
     signal: AbortSignal,
@@ -447,6 +448,7 @@ export function createProviderReader(
             } satisfies SessionIdentitiesResult;
           }
           case "usage.get": {
+            if (!native.detail) break;
             const { id, turnID } = input as UsageReadInput;
             return usageReadFacts(await native.detail(id, turnID, signal));
           }

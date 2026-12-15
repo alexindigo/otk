@@ -16,7 +16,8 @@ import { providerAreaPath } from "../../core/digest/provider-area.ts";
 import { sessionListReadCodec } from "@otk/harness";
 import { coreBackendFixture } from "../support/core-backend.ts";
 import { startWithManualWorkerClock } from "../fixtures/core/manual-worker-clock.ts";
-import { registration } from "@otk/harness-opencode-v1";
+import { BootstrapDb, registration } from "@otk/harness-opencode-v1";
+import { hostedAdmission } from "../../core/reports/admission.ts";
 import { v1ReadCodecs } from "../../core/digest/v1-read-codecs.ts";
 
 // The native's project directory exists: a missing one has no known repository.
@@ -58,25 +59,28 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
     diagnostic: (error) => errors.push(String(error)),
   });
   let metadataReads = 0, prefetched = false;
-  const observed = new Proxy(bridge, {
-    get(target, key) {
-      const value = Reflect.get(target, key, target);
-      if (key === "transcriptMetadata") {
-        return (...args: Parameters<typeof bridge.transcriptMetadata>) => {
-          metadataReads++;
-          return bridge.transcriptMetadata(...args).then(
-            function observed(value) {
-              if (args[4]?.messageID === "msg_010") prefetched = true;
-              return value;
-            },
-          );
-        };
-      }
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
+  const readMetadata = BootstrapDb.prototype.transcriptMetadata;
+  BootstrapDb.prototype.transcriptMetadata = function observeMetadata(
+    ...args
+  ) {
+    const value = readMetadata.apply(this, args);
+    if (this.file === native.settings.harness.db) {
+      metadataReads++;
+      if (args[3]?.messageID === "msg_010" && value) prefetched = true;
+    }
+    return value;
+  };
+  const declared = registration(native.settings, fetch);
   const adapter = hostedRegistration(
-    registration(native.settings, fetch, observed),
+    {
+      ...declared,
+      create(context) {
+        return declared.create({
+          ...context,
+          admission: hostedAdmission(bridge.admission.bind(bridge)),
+        });
+      },
+    },
     native.settings.messages,
   );
   try {
@@ -122,7 +126,7 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
     assertEquals(
       metadataReads,
       metadataBefore,
-      "cached scalar metadata must skip the worker SQL read",
+      "cached scalar metadata must skip the native SQL read",
     );
     assertEquals(JSON.stringify(samples.at(-1)?.nativeReads), sqlBefore);
     assertEquals(second.prompt, first.prompt);
@@ -141,6 +145,7 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
       "expired entries require a fresh native batch",
     );
   } finally {
+    BootstrapDb.prototype.transcriptMetadata = readMetadata;
     await adapter.core.stop();
     await bridge.stop();
   }

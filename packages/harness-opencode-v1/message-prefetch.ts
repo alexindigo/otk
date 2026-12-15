@@ -17,20 +17,20 @@ export interface PrefetchPage {
   metadata?: TranscriptMetadata;
 }
 
-export type ReadTranscriptMetadata = (
+type ReadPageMetadata = (
   id: string,
   turns: readonly string[],
   signal: AbortSignal,
   cutoff?: string,
   boundary?: DigestBoundary,
-) => Promise<TranscriptMetadata>;
+) => Promise<TranscriptMetadata | undefined>;
 
 /** Native speculation has background admission and the cache owner's signal. */
 export async function readPrefetchedPage(
   messages: Pick<Messages, "page">,
   input: PrefetchInput,
   signal: AbortSignal,
-  metadata?: ReadTranscriptMetadata,
+  readMetadata?: ReadPageMetadata,
 ): Promise<PrefetchPage> {
   const page = await messages.page(
     input.sessionID,
@@ -41,13 +41,13 @@ export async function readPrefetchedPage(
     "background",
   );
   signal.throwIfAborted();
-  if (!metadata) return { page };
+  if (!readMetadata) return { page };
   const turns = new Set<string>();
   for (const { info } of page.items) {
     if (info.role === "assistant") turns.add(info.parentID ?? info.id);
   }
   const oldest = page.items[0]?.info;
-  const facts = await metadata(
+  const metadata = await readMetadata(
     input.sessionID,
     [...turns],
     signal,
@@ -55,7 +55,7 @@ export async function readPrefetchedPage(
     oldest && { messageID: oldest.id, created: oldest.time.created },
   );
   signal.throwIfAborted();
-  return { page, metadata: facts };
+  return metadata ? { page, metadata } : { page };
 }
 
 /** Aggregate FIFO, charged for the complete retained key and encoded value. */

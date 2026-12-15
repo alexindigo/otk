@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError } from "@otk/harness";
+import { NativeError as HarnessError } from "./native-failures.ts";
 import {
   belongsToSession,
   type PermissionRequest,

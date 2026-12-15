@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { derivedValue } from "@otk/protocol";
+import { derivedValue, type DigestDelta } from "../digest-values.ts";
+import { usageDetail } from "../../../tests/support/usage-summary.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { assertAlmostEquals, assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
@@ -10,8 +11,8 @@ import {
   opencodeV1DigestMigrations,
   OpencodeV1DigestSink,
 } from "@otk/harness-opencode-v1";
-import type { DigestDelta, SessionMetadata } from "@otk/protocol";
-import type { DigestPublication } from "@otk/harness";
+import type { NativeSessionMetadata as SessionMetadata } from "../session-metadata.ts";
+import type { DigestPublication } from "../digest.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import type { SessionID, Storage } from "@otk/contract";
 import { hydratedFacts } from "../hydrated-facts.ts";
@@ -1529,7 +1530,12 @@ test("deleted usage detail rejects before native reads while retaining last repo
     const before = f.queries.scans;
     await assertRejects(
       () =>
-        f.sink.detail("opcv1-ses_one", "user", new AbortController().signal),
+        usageDetail(
+          f.sink,
+          "opcv1-ses_one",
+          "user",
+          new AbortController().signal,
+        ),
       Error,
       "deleted",
     );
@@ -1556,7 +1562,8 @@ test("native scalar digest replacement, unknown accounting, sweep removal and ho
     assertEquals(derivedValue(value.summary.total)?.tokens.input, null);
     assertEquals(derivedValue(value.summary.total)?.tokens.output, 4);
     assertEquals(derivedValue(value.summary.total)?.time?.end, undefined);
-    const unknown = await f.sink.detail(
+    const unknown = await usageDetail(
+      f.sink,
       value.metadata.id,
       "user",
       new AbortController().signal,
@@ -1585,7 +1592,8 @@ test("native scalar digest replacement, unknown accounting, sweep removal and ho
     assertEquals(value.summary.messageCount, 1);
     assertAlmostEquals(derivedValue(value.summary.total)!.cost!, 0.2, 1e-12);
     assertEquals(
-      (await f.sink.detail(
+      (await usageDetail(
+        f.sink,
         value.metadata.id,
         "user",
         new AbortController().signal,
@@ -1608,7 +1616,8 @@ test("an explicit unready turn detail digests its scalar baseline and reads no u
     ).run();
     await f.sink.catalog(new AbortController().signal);
     assertEquals(f.values.get("opcv1-ses_one")?.summary.state, "digesting");
-    const detail = await f.sink.detail(
+    const detail = await usageDetail(
+      f.sink,
       "opcv1-ses_one",
       "user",
       new AbortController().signal,
@@ -1635,7 +1644,8 @@ test("detail reconciles a dirty scalar baseline even while its last published di
     f.seed("a", 7, 7);
     f.sink.invalidate("opcv1-ses_one", 2);
     assertEquals(f.values.get("opcv1-ses_one")?.summary.state, "ready");
-    const value = await f.sink.detail(
+    const value = await usageDetail(
+      f.sink,
       "opcv1-ses_one",
       "user",
       new AbortController().signal,

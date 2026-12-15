@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  DigestScheduler,
-  type ProviderReaders,
-  type ProviderReadKinds,
-} from "@otk/harness";
+import { DigestScheduler } from "./digest-scheduler.ts";
+import type { ServingReaders, ServingReads } from "./native-reads.ts";
 import type { Files } from "@otk/contract";
 import type { DigestPolicy } from "./native-policies.ts";
 import type { NativeReadLane, NativeReadPriority } from "./readiness.ts";
@@ -41,7 +38,7 @@ export class CatalogExecutor {
   #pump?: Promise<void>;
   #wake = false;
   constructor(
-    readonly cfg: OpencodeV1Config & Pick<OpencodeV1AdapterConfig, "admission">,
+    readonly cfg: OpencodeV1Config & Pick<OpencodeV1AdapterConfig, "context">,
     readonly policy: DigestPolicy,
     readonly concurrency: number,
     readonly statconcurrency: number,
@@ -164,7 +161,7 @@ export class CatalogExecutor {
     signal: AbortSignal,
     lane: NativeReadLane,
   ): Promise<() => void> {
-    const hosted = this.cfg.admission;
+    const hosted = this.cfg.context?.admission;
     if (!hosted) {
       return await this.#readAdmission().acquire(signal, true, undefined, lane);
     }
@@ -175,11 +172,11 @@ export class CatalogExecutor {
       permit.release();
     };
   }
-  async read<K extends keyof ProviderReadKinds>(
+  async read<K extends keyof ServingReads>(
     kind: K,
-    input: ProviderReadKinds[K]["input"],
+    input: ServingReads[K]["input"],
     options: CatalogReadOptions,
-  ): Promise<ProviderReadKinds[K]["result"]> {
+  ): Promise<ServingReads[K]["result"]> {
     const scheduler = this.#start();
     if (!options.optional) scheduler.requested();
     const controller = new AbortController();
@@ -189,7 +186,9 @@ export class CatalogExecutor {
     let owned = this.#owners.get(options.owner);
     if (!owned) this.#owners.set(options.owner, owned = new Set());
     owned.add(controller);
-    const admission = this.cfg.admission ? undefined : this.#readAdmission();
+    const admission = this.cfg.context?.admission
+      ? undefined
+      : this.#readAdmission();
     try {
       return await scheduler.execute(
         async (signal, execution) => {
@@ -244,7 +243,7 @@ export class CatalogExecutor {
               return history.provenReader(sample, policy, yieldHistory);
             });
           }
-          const readers: ProviderReaders = {
+          const readers: ServingReaders = {
             "sessions.list": (input, signal) => {
               const lists = this.#lists ??= new SessionLists(
                 client,

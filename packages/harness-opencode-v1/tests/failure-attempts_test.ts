@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import { requireCapability } from "@otk/harness";
-import type { ContextMessage, Message, PublicFailure } from "@otk/protocol";
+import {
+  type HostedMessage as Message,
+  requireHostedCapability as requireCapability,
+} from "../../../tests/support/hosted-registration.ts";
+import type { PublicFailureFact as PublicFailure } from "@otk/contract";
 import { observationFixture } from "../../../tests/support/error-observations.ts";
 import { test } from "../../../tests/support/resources.ts";
 
 type Fixture = Awaited<ReturnType<typeof observationFixture>>;
+type ContextMessage = Extract<Message, { role: "context" }>;
 function records(f: Fixture): Message[] {
   const rows = new Map<string, Message>();
   for (const { event } of f.ops) {

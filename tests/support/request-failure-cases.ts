@@ -3,26 +3,37 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
   type ContextMessage,
   type FailureFacts,
+  type Message,
   OperationFailure,
   type PublicFailure,
 } from "@otk/protocol";
 
 /** Test cases accept ports: private plugin code is tested from its own package. */
-export function requestFailureCases(version: string, ports: {
-  submit(fetcher: typeof fetch): Promise<unknown>;
-  credentialFacts(raw: unknown): FailureFacts;
-  facts(
-    raw: unknown,
-    status?: number,
-    credentials?: readonly string[],
-  ): FailureFacts;
-  record(
-    sessionID: string,
-    failure: PublicFailure,
-    created?: number,
-  ): ContextMessage;
-  retain(message: ContextMessage): Promise<readonly ContextMessage[]>;
-}) {
+export function requestFailureCases<
+  Record extends { id: string; role: string },
+>(
+  version: string,
+  ports: {
+    submit(fetcher: typeof fetch): Promise<unknown>;
+    assertRejected?(submit: () => Promise<unknown>): Promise<{
+      outcome: string;
+      facts?: FailureFacts;
+    }>;
+    credentialFacts(raw: unknown): FailureFacts;
+    facts(
+      raw: unknown,
+      status?: number,
+      credentials?: readonly string[],
+    ): FailureFacts;
+    record(
+      sessionID: string,
+      failure: PublicFailure,
+      created?: number,
+    ): Record;
+    retain(message: Record): Promise<readonly Record[]>;
+    project?(message: Record): Message;
+  },
+) {
   Deno.test(`${version} HTTP and asynchronous capture share the configured-credential boundary`, () => {
     for (
       const secret of [
@@ -66,13 +77,14 @@ export function requestFailureCases(version: string, ports: {
     ]
   ) {
     Deno.test(`${version} rejected submit retains selected native facts: ${sample.name}`, async () => {
-      const error = await assertRejects(
-        () =>
-          ports.submit(() =>
-            Promise.resolve(Response.json(sample, { status: sample.status }))
-          ),
-        OperationFailure,
-      );
+      function submit() {
+        return ports.submit(() =>
+          Promise.resolve(Response.json(sample, { status: sample.status }))
+        );
+      }
+      const error = await (ports.assertRejected
+        ? ports.assertRejected(submit)
+        : assertRejects(submit, OperationFailure));
       assertEquals(error.outcome, "rejected");
       assertEquals(error.facts?.status, sample.status);
       for (const text of sample.expected) {
@@ -133,8 +145,11 @@ export function requestFailureCases(version: string, ports: {
     assertEquals(message.role, "context");
     assert(!("revert" in message));
     assert(!("source" in message));
+    const projected = ports.project?.(message) ??
+      message as unknown as ContextMessage;
+    const part = projected.parts[0];
     assertEquals(
-      message.parts[0].kind === "external" && message.parts[0].failure,
+      part.kind === "external" && part.failure,
       {
         ...failure,
         facts: {

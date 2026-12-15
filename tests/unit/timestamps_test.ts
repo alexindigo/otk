@@ -3,6 +3,7 @@ import { assertEquals } from "@std/assert";
 import { mapMessage } from "@otk/harness-opencode-v1";
 import type { Info } from "@otk/harness-opencode-v1";
 import { emptyContent, reduce } from "@otk/client";
+import { hostedMessage } from "../support/hosted-registration.ts";
 const info: Info = {
   id: "reply",
   sessionID: "session",
@@ -13,8 +14,10 @@ const info: Info = {
   time: { created: 1000, completed: 2000 },
 };
 Deno.test("a finished native clock replaces the later live observation and ignores subsequent stale chunks", () => {
-  const live = mapMessage({ ...info, time: { created: 1000 } }, [], 3100);
-  const finished = mapMessage(info, [], 1800);
+  const live = hostedMessage(
+    mapMessage({ ...info, time: { created: 1000 } }, [], 3100),
+  );
+  const finished = hostedMessage(mapMessage(info, [], 1800));
   let state = { ...emptyContent(), messages: [live] };
   state = reduce(state, { op: "message.upsert", message: finished });
   assertEquals(

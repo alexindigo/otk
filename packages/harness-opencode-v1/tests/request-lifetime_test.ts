@@ -255,6 +255,7 @@ Deno.test("mutating native ports forward the context and scoped launches join ac
   };
   await prompt(client, directory, () => {}).prompt({
     sessionID: "opcv1-ses_test",
+    messageID: "msg_123456789abcdef01234567890",
     mode: "normal",
     parts: [{ kind: "text", text: "input" }],
   }, context);
@@ -268,6 +269,7 @@ Deno.test("mutating native ports forward the context and scoped launches join ac
   });
   const work = port.shell({
     sessionID: "opcv1-ses_test",
+    messageID: "msg_123456789abcdef01234567890",
     command: "pwd",
     agent: "build",
   }, context).then(() => {
@@ -306,7 +308,12 @@ for (const mode of ["command", "shell"] as const) {
       cached: () => "/p",
       resolve: () => Promise.resolve("/p"),
     };
-    const input = { sessionID: "opcv1-s", command: "work", agent: "build" };
+    const input = {
+      sessionID: "opcv1-s",
+      messageID: "msg_123456789abcdef01234567890",
+      command: "work",
+      agent: "build",
+    };
     const outcome = mode === "command"
       ? commands(client, directory, launch).command({ ...input, arguments: "" })
       : shell(client, directory, launch).shell(input);

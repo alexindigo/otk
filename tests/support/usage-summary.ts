@@ -3,6 +3,25 @@ import type { SessionUsage, UsageMessage, UsageSummary } from "@otk/protocol";
 import { knownDerived, type TurnUsageDetail, UsageLedger } from "@otk/protocol";
 import type { IndexStore } from "../../core/index/store.ts";
 import { TurnTimingAccumulator } from "@otk/harness";
+import type { SessionID, UsageReadResult } from "@otk/contract";
+import { usageSnapshot } from "../../core/reports/hosted-reads.ts";
+
+/** Inspect a native result through the same projection as an A10 consumer. */
+export async function usageDetail(
+  reader: {
+    usageDetail(
+      id: string,
+      turn: string,
+      signal: AbortSignal,
+    ): Promise<{ revision: number; value: UsageReadResult }>;
+  },
+  id: string,
+  turn: string,
+  signal: AbortSignal,
+) {
+  const { value, revision } = await reader.usageDetail(id, turn, signal);
+  return usageSnapshot(id as SessionID, turn, value, revision);
+}
 /** These scripted external-harness fixtures declare each call interval busy. */
 function fixtureTiming(calls: UsageMessage[]) {
   const owner = new TurnTimingAccumulator();

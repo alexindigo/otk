@@ -33,7 +33,7 @@ export interface HistoryAttachment {
   ref: HistoryAttachmentRef;
   part: UploadedAttachmentFact & { kind: "file"; source: "upload" };
 }
-interface HistoryReads {
+export interface HistoryReads {
   "history.list": { input: { directory?: string }; result: HistoryEntry[] };
   "history.entries": { input: { keys: HistoryKey[] }; result: HistoryEntry[] };
   "history.attachments": {

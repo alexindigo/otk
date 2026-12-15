@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DirectoryCatalogValues, Files } from "@otk/contract";
+import type { NativeCatalogReaders } from "./native-reads.ts";
 import type { Client } from "./client.ts";
 import { type Agent, mapAgents } from "./agents.ts";
 import { mapCommands } from "./commands.ts";
@@ -24,7 +25,7 @@ export function catalogReaders(
   admission: NativeReadAdmission | undefined,
   metadataAdmission = client.admission,
   files?: Pick<Files, "ignored">,
-) {
+): NativeCatalogReaders {
   const metadata = new NativeReadiness(client.wait, metadataAdmission);
   const modelAdmission = admission &&
     ((signal: AbortSignal) => admission(signal, "isolated"));

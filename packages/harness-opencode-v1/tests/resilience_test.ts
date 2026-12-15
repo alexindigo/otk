@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import {
+  type HostedContentOp as ContentOp,
+  hostedRegistration,
+} from "../../../tests/support/hosted-registration.ts";
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { opencodeV1SessionID as ids } from "../ids.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
-import { requireCapability, SessionIndex } from "@otk/harness";
-import type { ContentOp } from "@otk/protocol";
-import { emptyContent, reduce } from "@otk/client";
+import {
+  hostedIndex,
+  renderHostedContent,
+  requireHostedCapability as requireCapability,
+} from "../../../tests/support/hosted-registration.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
@@ -124,12 +129,11 @@ async function recording(
   let native!: Opencode1Adapter;
   const hosted = hostedRegistration(
     {
-      ...registration(settings, fetcher, undefined, diagnostic),
+      ...registration(settings, fetcher, diagnostic),
       create(context) {
         native = new Opencode1Adapter(
           { ...settings, context, report: context.report },
           fetcher,
-          undefined,
           diagnostic,
         );
         return native;
@@ -480,9 +484,8 @@ test("held agent decoration never gates live headers and late colors invalidate 
       op.op === "agent.colors"
     );
     assertEquals(decorations.map(({ id }) => id), ["opcv1-root"]);
-    const content = record.ops.filter(({ id }) => id === "opcv1-root").reduce(
-      (state, { op }) => reduce(state, op),
-      emptyContent(),
+    const content = renderHostedContent(
+      record.ops.filter(({ id }) => id === "opcv1-root").map(({ op }) => op),
     );
     const live = content.messages.find((message) => message.id === "msg_live");
     assert(live && live.role !== "context");
@@ -499,7 +502,7 @@ test("held agent decoration never gates live headers and late colors invalidate 
 });
 
 test("attention changes only the affected ancestor path and handles duplicates, moves and late parents", () => {
-  const index = new SessionIndex();
+  const index = hostedIndex();
   const entries = Array.from(
     { length: 2000 },
     (_, i) => mapIndex(session(`unrelated-${i}`)),
@@ -755,9 +758,8 @@ test("reconnect takes one replacement checkpoint despite more deltas and authori
       "The replacement checkpoint retains all acquired text",
     );
     const rendered = () =>
-      record.ops.filter(({ id }) => id === "opcv1-root").reduce(
-        (state, { op }) => reduce(state, op),
-        emptyContent(),
+      renderHostedContent(
+        record.ops.filter(({ id }) => id === "opcv1-root").map(({ op }) => op),
       ).messages[0].parts[0];
     const recovered = rendered();
     assert(recovered.kind === "text");
@@ -1264,9 +1266,10 @@ test("agent colours are shared per directory across sessions, pages, events and 
       ]] as const
     ) {
       const rendered = () =>
-        record.ops.filter((item) => item.id === ids.encode(id)).reduce(
-          (state, { op }) => reduce(state, op),
-          emptyContent(),
+        renderHostedContent(
+          record.ops.filter((item) => item.id === ids.encode(id)).map((
+            { op },
+          ) => op),
         );
       await wait(() =>
         rendered().messages.filter((message) => message.role === "assistant")

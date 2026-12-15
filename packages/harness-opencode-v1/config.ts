@@ -5,7 +5,7 @@ import type {
   DigestPolicy,
   MessagePolicy,
 } from "./native-policies.ts";
-import type { Admission, Context, ReportPort } from "@otk/contract";
+import type { Context, ReportPort } from "@otk/contract";
 
 /** Native adapter inputs, independent of sidecar configuration/auth/state. */
 export interface OpencodeV1Config {
@@ -29,8 +29,7 @@ export type OpencodeV1AdapterConfig = OpencodeV1Config & {
   digest: DigestPolicy;
   catalogs: { concurrency: number; statconcurrency: number; pending: number };
   report: ReportPort;
-  admission?: Admission;
-  context?: Pick<Context, "storage" | "catalogSnapshots">;
+  context?: Pick<Context, "storage" | "catalogSnapshots" | "admission">;
 };
 export function harnessDb(
   cfg: Pick<OpencodeV1Config, "harness">,

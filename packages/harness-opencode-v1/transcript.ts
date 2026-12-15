@@ -11,30 +11,25 @@ import type {
   SessionGetResult,
 } from "@otk/contract";
 import { NATIVE_SCAN_ROWS } from "./messages.ts";
-import { HarnessError } from "@otk/harness";
+import { NativeError as HarnessError } from "./native-failures.ts";
 import { QuestionTurnWatch } from "./question-turns.ts";
 import type {
   DigestBoundary,
   LatestPrompt,
   TranscriptMetadata,
 } from "./transcript-metadata.ts";
-import {
-  type ContextMessage,
-  isRealPrompt,
-  MAX_MESSAGE_CURSOR_LENGTH,
-  type Message,
-  MESSAGE_PAGE_SIZE,
-} from "@otk/protocol";
 import { sessionErrorMessage } from "./errors.ts";
 import type { NativeSessionRead } from "./session-metadata.ts";
 import type { Messages, NativeMessage } from "./messages.ts";
 import type { Info, RawPart, Session } from "./types.ts";
 import {
   assistantSettled,
+  isRealPrompt,
   mapMessage,
   mapPart,
   mapSession,
   mapStreamingShell,
+  type NativeMessageFact,
 } from "./map.ts";
 import { partClocks, questionStep } from "./turn-timing.ts";
 import { sessionReadFact } from "./report-facts.ts";
@@ -44,13 +39,16 @@ import {
   scalarFacts,
   type ScalarPage,
 } from "./page-scalars.ts";
-import { isPrompt } from "./records.ts";
+import { isPrompt, type NativeContextRecord } from "./records.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import {
   MessagePrefetchCache,
   type PrefetchInput,
   type PrefetchPage,
 } from "./message-prefetch.ts";
+
+export const MESSAGE_PAGE_SIZE = 10;
+const MAX_MESSAGE_CURSOR_LENGTH = 4096;
 
 interface Cursor {
   v: 1;
@@ -156,12 +154,15 @@ function decode(token: string): Cursor {
     );
   }
 }
-function prompt(message: Message | undefined): LatestPrompt | undefined {
+function prompt(message: MessageFact | undefined): LatestPrompt | undefined {
   if (!message || !isRealPrompt(message)) return;
   return {
     id: message.id,
     agent: message.agent,
-    model: message.model,
+    model: message.model && {
+      model: message.model.model,
+      provider: message.model.provider ?? "",
+    },
     variant: message.variant,
   };
 }
@@ -228,16 +229,16 @@ export class Transcript {
         boundary?: DigestBoundary,
       ): Promise<TranscriptMetadata>;
       decorate(
-        message: Message,
+        message: NativeMessageFact,
         raw: NativeMessage,
         directory: string,
         snapshot?: boolean,
-      ): Message | Promise<Message>;
+      ): NativeMessageFact | Promise<NativeMessageFact>;
       retained?(
         id: string,
         before: { created: number; id: string } | undefined,
         limit: number,
-      ): ContextMessage[] | Promise<ContextMessage[]>;
+      ): NativeContextRecord[] | Promise<NativeContextRecord[]>;
     },
   ) {
     if (options.policy) this.#cache = new MessagePrefetchCache(options.policy);
@@ -306,7 +307,10 @@ export class Transcript {
       ) return;
       this.#cache!.put(id, key, {
         ...value,
-        metadata: value.metadata ?? { boundaries: [], prompt: baseline.prompt },
+        ...(this.options.metadata ? {} : {
+          metadata: value.metadata ??
+            { boundaries: [], prompt: baseline.prompt },
+        }),
       });
     }).catch(() => {
       // Speculation has no requested result; a miss retains ordinary read errors.
@@ -662,7 +666,7 @@ export class Transcript {
     );
     signal.throwIfAborted();
     const liveText = new Map<RawPart, string>();
-    let items = await Promise.all(
+    let items: (MessageFact & { sessionID: string })[] = await Promise.all(
       page.items.filter(({ info }) => !cutoff || info.id < cutoff).map(
         (raw) => {
           return this.options.decorate(
@@ -688,7 +692,7 @@ export class Transcript {
     const retention =
       await this.options.retained?.(id, upper, MESSAGE_PAGE_SIZE + 1) ?? [];
     const compareEdge = (
-      message: Message,
+      message: MessageFact,
       edge: { created: number; id: string },
     ) =>
       message.time.created - edge.created ||

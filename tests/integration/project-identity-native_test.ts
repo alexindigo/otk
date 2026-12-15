@@ -15,6 +15,7 @@ import { inboxProjects, projectHierarchy } from "@otk/client";
 import { ProjectEvidenceReconciler } from "../../core/index/project-evidence.ts";
 import { ProjectSummaries } from "../../core/index/project-summaries.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
+import { hostedAdmission } from "../../core/reports/admission.ts";
 import { cfg } from "../support/config.ts";
 import { nativeDigest } from "../support/native-testing.ts";
 import { registration as v1Registration } from "@otk/harness-opencode-v1";
@@ -186,9 +187,12 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
             harness: { ...settings.harness, db: oc.db, url: oc.url },
           },
           fetcher,
-          bridge,
         ),
         settings.messages,
+        undefined,
+        undefined,
+        undefined,
+        hostedAdmission(bridge.admission.bind(bridge)),
       );
     const summaries = new ProjectSummaries(
       () => ({ seen: 0, finish: 0 }),

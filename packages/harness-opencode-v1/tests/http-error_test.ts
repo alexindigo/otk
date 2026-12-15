@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { isSessionNotFound } from "@otk/harness";
+import { isSessionNotFound } from "../client.ts";
 import {
   Client,
   HttpFailure,

@@ -47,8 +47,11 @@ test("the main V1 usage capability reads native facts without a private worker c
   const { contract } = hostedRegistration(
     registration(settings, function unexpectedNativeRequest() {
       return Promise.reject(new Error("Usage did not use native SQL fallback"));
-    }, bridge),
+    }),
     settings.messages,
+    undefined,
+    undefined,
+    bridge,
   );
   const call = { signal: new AbortController().signal };
   try {

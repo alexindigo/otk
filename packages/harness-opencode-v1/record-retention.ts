@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Call, Storage } from "@otk/contract";
-import type { eventRecord } from "./records.ts";
+import { type NativeContextRecord, retainedMessage } from "./records.ts";
 
-type ContextMessage = ReturnType<typeof eventRecord>;
+type ContextMessage = NativeContextRecord;
 interface SavedRecord {
   version: 1;
   id: string;
@@ -84,6 +84,7 @@ export class V1RecordRetention {
     if (row.version !== 1 || row.sessionID !== sessionID || row.id !== id) {
       throw new Error("Invalid V1 retained record");
     }
+    if (row.message) row.message = retainedMessage(row.message);
     return row;
   }
   async read(sessionID: string, id: string): Promise<SavedRecord | undefined> {
@@ -150,7 +151,7 @@ export class V1RecordRetention {
       if (typeof value !== "string") {
         throw new Error("Invalid V1 retained record body");
       }
-      return JSON.parse(value) as ContextMessage;
+      return retainedMessage(JSON.parse(value));
     });
   }
   retire(sessionID: string): Promise<void> {

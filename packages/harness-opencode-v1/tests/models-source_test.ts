@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
-import { OperationFailure } from "@otk/protocol";
+import { NativeOperationFailure as OperationFailure } from "../native-failures.ts";
 import { Client } from "../client.ts";
 import { sessionDirectory } from "../directory.ts";
 import { models } from "../models.ts";

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { QuestionRequest, SessionLookup } from "./pending-facts.ts";
-import { HarnessError } from "@otk/harness";
+import { NativeError as HarnessError } from "./native-failures.ts";
 import type { QuestionsCapability as ContractQuestions } from "@otk/contract";
 import type { Client, NativeRequestOptions } from "./client.ts";
 import type { Directory } from "./directory.ts";

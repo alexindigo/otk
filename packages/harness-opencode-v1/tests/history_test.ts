@@ -4,7 +4,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import { History } from "../history.ts";
-import { mergeHistory } from "@otk/protocol";
+import { composeHistory } from "../../../tests/support/wire-consumers.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 const file = fromFileUrl(
   new URL(
@@ -29,7 +29,7 @@ test("history reads captured 1.18.34 DB, restores shell/file/agent, drops adjace
     "file",
   ]);
   assertEquals(await Deno.readFile(file), before);
-  assertEquals(mergeHistory([entries, entries]).length, 4);
+  assertEquals(composeHistory(entries, entries).length, 4);
 });
 test("history reports unavailable schema without creation and enforces newest fifty user messages", async () => {
   const root = await fixture(),

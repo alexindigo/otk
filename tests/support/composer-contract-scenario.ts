@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { hostedRegistration } from "./hosted-registration.ts";
+import { hostedMessage, hostedRegistration } from "./hosted-registration.ts";
 import { join } from "@std/path";
 import { coreBackendFixture } from "./core-backend.ts";
 import { cfg, fixture } from "./config.ts";
@@ -186,7 +186,7 @@ export async function composerContractScenario(profile: Profile) {
     f.app.backend.core.listMessages = () =>
       Promise.resolve(
         f.page([
-          mapMessage(
+          hostedMessage(mapMessage(
             JSON.parse(
               JSON.stringify({
                 id: "restored",
@@ -197,7 +197,7 @@ export async function composerContractScenario(profile: Profile) {
                 model: null,
               }),
             ),
-          ),
+          )),
         ]),
       );
   }

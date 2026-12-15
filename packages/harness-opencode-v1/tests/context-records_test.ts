@@ -7,8 +7,13 @@ import {
   assertObjectMatch,
   assertThrows,
 } from "@std/assert";
-import { isRealPrompt, sourceAt } from "@otk/protocol";
-import { deriveMessage, derivePart, mapMessage, mapPart } from "../map.ts";
+import {
+  deriveMessage,
+  derivePart,
+  isRealPrompt,
+  mapMessage,
+  mapPart,
+} from "../map.ts";
 import { reachable } from "./source-support.ts";
 import type { Info, RawPart } from "../types.ts";
 import { Transcript } from "../transcript.ts";
@@ -21,6 +26,7 @@ import {
   eventRecord,
   helperResultDescription,
   parseSourceRef,
+  sourceAt,
 } from "../records.ts";
 import { RecordProjection } from "../records.ts";
 const info: Info = {
@@ -391,7 +397,7 @@ Deno.test("V1 malformed optional child metadata preserves task and unknown tool 
         },
       };
       const mapped = mapPart(raw);
-      assert(mapped.kind === "tool");
+      assert(mapped.kind === "tool" && mapped.call);
       assertEquals(
         "childSessionID" in mapped.call
           ? mapped.call.childSessionID
@@ -400,7 +406,7 @@ Deno.test("V1 malformed optional child metadata preserves task and unknown tool 
       );
       assertEquals(mapped.call.output, envelope);
       const derived = derivePart(raw);
-      assert(derived.kind === "tool");
+      assert(derived.kind === "tool" && derived.call);
       const ref = parseSourceRef(mapped.call.source!.ref!);
       assertEquals(ref, {
         origin: "message",
@@ -426,7 +432,7 @@ Deno.test("V1 malformed task output is not accepted as a decoded task envelope",
     callID: "call",
     state: { status: "completed", input: {}, output: envelope },
   });
-  assert(mapped.kind === "tool");
+  assert(mapped.kind === "tool" && mapped.call);
   assertEquals(mapped.call.outputContent, undefined);
   assertEquals(mapped.call.output, envelope);
 });

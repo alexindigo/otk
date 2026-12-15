@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { derivedValue } from "@otk/protocol";
+import { derivedValue } from "../digest-values.ts";
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "@std/path";
@@ -13,7 +13,7 @@ import {
 } from "@otk/harness-opencode-v1";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { cfg } from "../../../tests/support/config.ts";
-import { DigestScheduler } from "@otk/harness";
+import { DigestScheduler } from "../digest-scheduler.ts";
 const policy = {
   batch: 50,
   slicems: 8,
@@ -238,8 +238,6 @@ for (const api of [false, true]) {
       });
       scheduler.register({
         identity: sink.identity,
-        catalog: sink.catalog.bind(sink),
-        detail: sink.detail.bind(sink),
         step: sink.step.bind(sink),
         close() {},
       });

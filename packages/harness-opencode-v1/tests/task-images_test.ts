@@ -4,10 +4,13 @@ import { DatabaseSync } from "node:sqlite";
 import { DigestImages } from "../digest-images.ts";
 import { opencodeV1DigestMigrations } from "../digest-migrations.ts";
 import { OpencodeV1DigestSink } from "../digest.ts";
-import { OperationFailure } from "@otk/protocol";
-import { DigestBridge } from "../../../core/digest/bridge.ts";
+import { NativeOperationFailure } from "../native-failures.ts";
 import { cfg } from "../../../tests/support/config.ts";
-import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import {
+  assertHostedFailure,
+  hostedRegistration,
+  testAdmission,
+} from "../../../tests/support/hosted-registration.ts";
 import { registration } from "../registration.ts";
 import { v1SqlImageAttachment, v1SqlImageFacts } from "../task-images.ts";
 
@@ -66,7 +69,10 @@ Deno.test("V1 API image reads use the exact message and attachment without SQL",
     assertEquals(await read({ ...ref, messageID: "msg_other" }), []);
     assertEquals(await read({ ...ref, partID: "file:1" }), []);
     assertEquals(await read({ ...ref, partID: "file:00" }), []);
-    await assertRejects(() => read({ ...ref, maxBytes: 2 }), OperationFailure);
+    await assertRejects(
+      () => read({ ...ref, maxBytes: 2 }),
+      NativeOperationFailure,
+    );
     file.url = "https://example.test/image.png";
     assertEquals(await read(ref), []);
     file.url = "data:image/png;base64,AAAA";
@@ -80,17 +86,6 @@ Deno.test("V1 API image reads use the exact message and attachment without SQL",
 Deno.test("V1 hosted image attachment fallback reads only the exact bounded native message", async function testHostedImageFallback() {
   const settings = cfg();
   settings.attachments.maxbytes = 512;
-  const port = new DigestBridge({
-    provider: "opencode-v1",
-    statePath: "unused",
-    policy: settings.digest,
-    publish() {},
-  });
-  // This fixture exercises the foreground fallback without opening a worker.
-  port.admission = function admit(signal) {
-    signal.throwIfAborted();
-    return Promise.resolve(function release() {});
-  };
   const sessionID = "opcv1-ses_one", messageID = "msg_one";
   const ref = { sessionID, messageID, partID: "file:0", maxBytes: 3 };
   const info = { id: messageID, sessionID: "ses_one", role: "user" };
@@ -116,8 +111,12 @@ Deno.test("V1 hosted image attachment fallback reads only the exact bounded nati
     registration(settings, function request(input, init) {
       requests.push(`${init?.method} ${new URL(String(input)).pathname}`);
       return Promise.resolve(response());
-    }, port),
+    }),
     settings.messages,
+    undefined,
+    undefined,
+    undefined,
+    testAdmission,
   );
   const images = host.capabilities.images!;
   const { signal } = new AbortController();
@@ -149,24 +148,21 @@ Deno.test("V1 hosted image attachment fallback reads only the exact bounded nati
     "GET /session/ses_one/message/msg_other",
     "GET /session/ses_one/message/msg_one",
   ]);
-  const overBudget = await assertRejects(
+  const overBudget = await assertHostedFailure(
     () => images.attachment({ ...ref, maxBytes: 2 }, signal),
-    OperationFailure,
   );
   assertEquals(overBudget.code, "image-too-large");
   response = () => Response.json({ ...message, padding: "x".repeat(2048) });
-  const oversizedBody = await assertRejects(
+  const oversizedBody = await assertHostedFailure(
     () => images.attachment(ref, signal),
-    OperationFailure,
   );
   assertEquals(oversizedBody.code, "image-too-large");
 
   response = () => new Response("Not found", { status: 404 });
   assertEquals(await images.attachment(ref, signal), null);
   response = () => new Response("Unavailable", { status: 503 });
-  const unavailable = await assertRejects(
+  const unavailable = await assertHostedFailure(
     () => images.attachment(ref, signal),
-    OperationFailure,
   );
   assertEquals(unavailable.code, "native.unavailable");
 

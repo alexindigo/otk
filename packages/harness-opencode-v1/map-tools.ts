@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Todo, ToolBase, ToolCall } from "@otk/protocol";
+import type { QuestionOptionFact, TodoFact, ToolCallFact } from "@otk/contract";
 import { stripVTControlCharacters } from "node:util";
 import type { RawPart } from "./types.ts";
 import { nativeSource } from "./records.ts";
@@ -7,6 +7,68 @@ import { mapFileTool } from "./file-tools.ts";
 import { preview } from "./previews.ts";
 import { taskEnvelope, toolResult } from "./tool-results.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
+
+const todoStates = [
+  "pending",
+  "in_progress",
+  "completed",
+  "cancelled",
+] as const;
+type Todo = Omit<TodoFact, "status"> & { status: typeof todoStates[number] };
+type ToolFields<K extends keyof ToolCallFact> = Required<Pick<ToolCallFact, K>>;
+type NativeQuestion =
+  & Omit<NonNullable<ToolCallFact["questions"]>[number], "options">
+  & { options: Required<Pick<QuestionOptionFact, "label" | "description">>[] };
+type NativeToolBase =
+  & Pick<
+    ToolCallFact,
+    "callID" | "source" | "sourceName" | "title" | "error" | "time" | "output"
+  >
+  & {
+    status: "pending" | "running" | "completed" | "error" | "denied";
+    childSessionID?: string;
+    children?: NativeToolCall[];
+    outputContent?: ReturnType<typeof toolResult>;
+  };
+export type NativeToolCall =
+  & NativeToolBase
+  & (
+    | NonNullable<ReturnType<typeof mapFileTool>>
+    | (
+      & { tool: "bash" }
+      & ToolFields<"command" | "output">
+      & Pick<ToolCallFact, "description" | "cwd" | "exitCode">
+    )
+    | (
+      & { tool: "task" }
+      & ToolFields<"description">
+      & Pick<ToolCallFact, "agent" | "duration">
+    )
+    | (
+      & { tool: "read" }
+      & ToolFields<"path" | "loaded">
+      & Pick<ToolCallFact, "offset" | "limit">
+    )
+    | (
+      & { tool: "search"; mode: "glob" | "grep" | "list" }
+      & Pick<ToolCallFact, "pattern" | "path" | "matches">
+    )
+    | ({ tool: "fetch" } & ToolFields<"url"> & Pick<ToolCallFact, "format">)
+    | (
+      & { tool: "websearch" }
+      & ToolFields<"query">
+      & Pick<ToolCallFact, "provider">
+    )
+    | ({ tool: "skill" } & ToolFields<"name">)
+    | { tool: "todo"; items: Todo[] }
+    | { tool: "question"; questions: NativeQuestion[] }
+    | (
+      & { tool: "external" }
+      & ToolFields<"name" | "summary">
+      & Pick<ToolCallFact, "input" | "metadata" | "outputTruncated">
+    )
+  );
+
 const childSession = (value: unknown): string | undefined => {
   if (typeof value !== "string") return;
   try {
@@ -32,9 +94,7 @@ export function mapTodos(value: unknown): Todo[] {
       const todo = record(item);
       if (
         typeof todo.content !== "string" ||
-        !["pending", "in_progress", "completed", "cancelled"].includes(
-          String(todo.status),
-        )
+        !todoStates.some((status) => status === String(todo.status))
       ) return [];
       return [{
         content: todo.content,
@@ -44,12 +104,12 @@ export function mapTodos(value: unknown): Todo[] {
     })
     : [];
 }
-export function mapTool(part: RawPart): ToolCall {
+export function mapTool(part: RawPart): NativeToolCall {
   const state = part.state!;
   const task = part.tool === "task" && state.output
     ? taskEnvelope(state.output)
     : undefined;
-  const base: ToolBase = {
+  const base: NativeToolBase = {
     callID: part.callID!,
     sourceName: part.tool,
     status: task?.state === "error" ? "error" : state.status === "error" &&
@@ -125,7 +185,9 @@ export function mapTool(part: RawPart): ToolCall {
           ? base.outputContent.matches.length
           : base.outputContent?.kind === "paths" &&
               !base.outputContent.truncated
-          ? base.outputContent.total ?? base.outputContent.paths.length
+          ? ("total" in base.outputContent
+            ? base.outputContent.total
+            : base.outputContent.paths.length)
           : undefined),
     };
   }

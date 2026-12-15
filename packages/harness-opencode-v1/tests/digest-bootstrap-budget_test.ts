@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import {
+  hostedRegistration,
+  testAdmission,
+} from "../../../tests/support/hosted-registration.ts";
+import { V1SessionCache } from "../session-cache.ts";
+import { opencodeV1SessionID as ids } from "../ids.ts";
+import { openReaderStorage } from "../../../core/digest/reader-storage.ts";
+import { hydratedFacts } from "../hydrated-facts.ts";
 import { assertEquals } from "@std/assert";
-import { SessionIndex } from "@otk/harness";
+import { hostedIndex } from "../../../tests/support/hosted-registration.ts";
 import type { NativeSessionMetadata } from "../session-metadata.ts";
 import { registration } from "../registration.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -12,7 +19,7 @@ test("selected digest bootstrap prepares attention and publishes metadata within
   const settings = cfg();
   settings.harness.db = root + "/absent.db";
   settings.digest.publishrows = 2;
-  const index = new SessionIndex();
+  const index = hostedIndex();
   let tick = 0, preparing = false, historyReads = 0;
   const prepared = new Map<number, Set<string>>();
   const clone = globalThis.structuredClone;
@@ -42,7 +49,17 @@ test("selected digest bootstrap prepares attention and publishes metadata within
       },
     }),
   );
-  for (const entry of entries) {
+  const native = new Map(entries.map((entry) => [ids.decode(entry.id), entry]));
+  const records = openReaderStorage(root);
+  await hydratedFacts(records.storage).remember(
+    entries,
+    new AbortController().signal,
+  );
+  for (const entry of entries) index.upsertMetadata(entry);
+  const readRow = V1SessionCache.prototype.row;
+  V1SessionCache.prototype.row = function observePreparation(id) {
+    const entry = readRow.call(this, id);
+    if (!entry) return;
     const attention = entry.attention;
     Object.defineProperty(entry, "attention", {
       enumerable: true,
@@ -55,14 +72,7 @@ test("selected digest bootstrap prepares attention and publishes metadata within
         return attention;
       },
     });
-  }
-  const digest = {
-    catalog: () => {
-      for (const entry of entries) index.upsertMetadata(entry);
-      preparing = true;
-      return Promise.resolve({ entries, authoritative: true, hints: ["/p"] });
-    },
-    transcriptMetadata: () => Promise.reject(new Error("Not requested")),
+    return entry;
   };
   const declared = registration(
     settings,
@@ -71,7 +81,21 @@ test("selected digest bootstrap prepares attention and publishes metadata within
       if (path === "/global/health") {
         return Promise.resolve(Response.json({ version: "1" }));
       }
-      if (path === "/session/status") return Promise.resolve(Response.json({}));
+      if (path === "/session/status") {
+        preparing = true;
+        return Promise.resolve(Response.json({}));
+      }
+      const raw = native.get(path.slice("/session/".length));
+      if (path.startsWith("/session/") && raw) {
+        return Promise.resolve(Response.json({
+          id: ids.decode(raw.id),
+          parentID: raw.parentID && ids.decode(raw.parentID),
+          title: raw.title,
+          directory: raw.directory,
+          projectID: raw.projectID,
+          time: { created: raw.timeCreated, updated: raw.timeUpdated },
+        }));
+      }
       if (path === "/permission") return Promise.resolve(Response.json([]));
       if (path === "/question") {
         return Promise.resolve(
@@ -104,38 +128,45 @@ test("selected digest bootstrap prepares attention and publishes metadata within
         ),
       );
     },
-    digest,
   );
   const rows = new Map<number, number>(), ready = Promise.withResolvers<void>();
   const packets: number[] = [];
-  const adapter = hostedRegistration({
-    ...declared,
-    create(context) {
-      const report = context.report;
-      return declared.create({
-        ...context,
-        get storage() {
-          return context.storage;
-        },
-        get catalogSnapshots() {
-          return context.catalogSnapshots;
-        },
-        report: {
-          ...report,
-          sessions(packet) {
-            if (packet.upsert?.length) packets.push(packet.upsert.length);
-            report.sessions(packet);
+  const adapter = hostedRegistration(
+    {
+      ...declared,
+      create(context) {
+        const report = context.report;
+        return declared.create({
+          ...context,
+          get storage() {
+            return context.storage;
           },
-        },
-      });
+          get catalogSnapshots() {
+            return context.catalogSnapshots;
+          },
+          report: {
+            ...report,
+            sessions(packet) {
+              if (packet.upsert?.length) packets.push(packet.upsert.length);
+              report.sessions(packet);
+            },
+          },
+        });
+      },
     },
-  }, settings.messages);
+    settings.messages,
+    undefined,
+    records.storage,
+    undefined,
+    testAdmission,
+  );
   const pulse = setInterval(() => tick++, 0);
   const record = (count: number) =>
     rows.set(tick, (rows.get(tick) ?? 0) + count);
   try {
     await adapter.core.start({
       index,
+      retainedTerminalSessions: entries.map((entry) => entry.id),
       connection() {},
       indexReset: (entries) => {
         preparing = false;
@@ -179,7 +210,12 @@ test("selected digest bootstrap prepares attention and publishes metadata within
   } finally {
     preparing = false;
     globalThis.structuredClone = clone;
+    V1SessionCache.prototype.row = readRow;
     clearInterval(pulse);
-    await adapter.core.stop();
+    try {
+      await adapter.core.stop();
+    } finally {
+      records.close();
+    }
   }
 });

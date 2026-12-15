@@ -28,6 +28,7 @@ import {
 } from "../support/native-testing.ts";
 import { cfg } from "../support/config.ts";
 import { tempDir, test } from "../support/resources.ts";
+import { usageDetail } from "../support/usage-summary.ts";
 
 function summary(row: DigestUsageRecord): Derived<UsageSummary> {
   const value: UsageSummary = {
@@ -243,7 +244,17 @@ test("independent public-entry consumer composes native sink, scheduler and deri
     freeMemory: () => 1000,
     sleep: () => Promise.resolve(),
   });
-  scheduler.register(sink);
+  scheduler.register(
+    "usageDetail" in sink
+      ? {
+        identity: sink.identity,
+        catalog: sink.catalog.bind(sink),
+        step: sink.step.bind(sink),
+        detail: usageDetail.bind(null, sink),
+        close: sink.close.bind(sink),
+      }
+      : sink,
+  );
   try {
     await sink.catalog(new AbortController().signal);
     scheduler.enqueue({

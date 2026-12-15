@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import {
-  type Message,
-  type NativeSourceView,
-  type Part,
-  sourceAt,
-} from "@otk/protocol";
-import { parseSourceRef } from "../records.ts";
+import type { MessageFact, NativeSourceFact, PartFact } from "@otk/contract";
+import { parseSourceRef, sourceAt } from "../records.ts";
 
 /** A loaded item carries only its reference; the Source read derives it exactly. */
 export function reachable(
-  loaded: Message | Part,
-  derived: Message | Part,
+  loaded: { source?: NativeSourceFact } | object,
+  derived: MessageFact | PartFact,
   expected: { origin: "message" | "record"; id: string },
-): NativeSourceView {
-  const source = "source" in loaded ? loaded.source : undefined;
+) {
+  const source = (loaded as { source?: NativeSourceFact }).source;
   assert(source?.ref, "Loaded item must keep a source reference");
   assertEquals(source.preview, undefined);
   const decoded = parseSourceRef(source.ref);

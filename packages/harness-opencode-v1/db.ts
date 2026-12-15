@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { DiagnosticSink } from "@otk/protocol";
+import type { UsageCallFact } from "@otk/contract";
 import type { AttachmentPolicy } from "./native-policies.ts";
 import type { HistoryEntry } from "./history-types.ts";
 import { DatabaseSync } from "node:sqlite";
 import { cachedStatements } from "./sqlite-statements.ts";
 import type { NativeMessage } from "./messages.ts";
 import type { Info, RawPart, Session } from "./types.ts";
-import type { UsageMessage } from "@otk/protocol";
 import type { NativeSessionMetadata } from "./session-metadata.ts";
 import { reportedNumber, reportedTokens } from "./usage-values.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
@@ -19,13 +18,22 @@ import {
 import { readMessageClock } from "./message-clock.ts";
 import { nativeFileIdentity } from "./native-file-identity.ts";
 import { HistoryReader } from "./history.ts";
+import { DigestNativeDb } from "./digest-db.ts";
+import type {
+  DigestBoundary,
+  TranscriptMetadata,
+} from "./transcript-metadata.ts";
 /** Never creates or writes the harness database; schema checks name query columns. */
 export class BootstrapDb {
   #connection?: DatabaseSync | null;
   #identity?: string;
   constructor(
     readonly file: string,
-    readonly diagnostic: DiagnosticSink = () => {},
+    readonly diagnostic: (
+      level: "warn",
+      message: string,
+      cause?: unknown,
+    ) => void = () => {},
     options?: { deferOpen: true },
   ) {
     if (!options?.deferOpen) this.open();
@@ -67,6 +75,43 @@ export class BootstrapDb {
       return nativeFileIdentity(this.file) === this.#identity;
     } catch {
       return false;
+    }
+  }
+
+  /** Use the current native file only when it contains the acquired page. */
+  transcriptMetadata(
+    id: string,
+    turns: readonly string[],
+    cutoff: string | undefined,
+    boundary: DigestBoundary | undefined,
+  ): TranscriptMetadata | undefined {
+    const db = this.#db;
+    if (!db || !this.routingReadable) return;
+    try {
+      db.exec("BEGIN");
+      try {
+        const session = ids.decode(id);
+        if (!db.prepare("SELECT 1 FROM session WHERE id=?").get(session)) {
+          return;
+        }
+        if (boundary) {
+          const row = db.prepare(
+            "SELECT json_extract(data, '$.time.created') AS created FROM message WHERE session_id=? AND id=? AND json_valid(data)",
+          ).get(session, boundary.messageID);
+          if (row?.created !== boundary.created) return;
+        }
+        const metadata = DigestNativeDb.readTranscriptMetadata(
+          db,
+          id,
+          turns,
+          cutoff,
+        );
+        if (this.routingReadable) return metadata;
+      } finally {
+        db.exec("ROLLBACK");
+      }
+    } catch {
+      // The native service remains the fallback for an unavailable file.
     }
   }
 
@@ -358,12 +403,11 @@ export class BootstrapDb {
     id: string,
     turnID: string,
     signal?: AbortSignal,
-  ): Iterable<UsageMessage> | undefined {
+  ): Iterable<UsageCallFact> | undefined {
     id = ids.decode(id);
     if (!this.#db) return;
     try {
       const query = this.#db.prepare(`SELECT id,
-        json_extract(data, '$.parentID') AS parent,
         json_extract(data, '$.providerID') AS provider,
         json_extract(data, '$.modelID') AS model,
         json_extract(data, '$.tokens') AS tokens,
@@ -385,7 +429,7 @@ export class BootstrapDb {
           signal?.throwIfAborted();
           const rows = query.all(id, after, turnID);
           if (!rows.length) break;
-          const labels = new Map<string, NonNullable<UsageMessage["tools"]>>();
+          const labels = new Map<string, NonNullable<UsageCallFact["tools"]>>();
           let partAfter = "";
           for (;;) {
             signal?.throwIfAborted();
@@ -412,7 +456,6 @@ export class BootstrapDb {
           for (const row of rows) {
             yield {
               id: String(row.id),
-              turnID: row.parent == null ? String(row.id) : String(row.parent),
               model: {
                 provider: String(row.provider),
                 model: String(row.model),
@@ -420,7 +463,7 @@ export class BootstrapDb {
               tokens: reportedTokens(
                 row.tokens == null ? undefined : JSON.parse(String(row.tokens)),
               ),
-              cost: reportedNumber(row.cost, false),
+              cost: reportedNumber(row.cost, false) ?? undefined,
               completed: row.completed != null,
               time: {
                 start: Number(row.created),

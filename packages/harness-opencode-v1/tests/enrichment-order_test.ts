@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import {
+  type HostedContentOp as ContentOp,
+  hostedRegistration,
+} from "../../../tests/support/hosted-registration.ts";
 import { assert, assertEquals } from "@std/assert";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { registration } from "../registration.ts";
 import type { Envelope } from "../types.ts";
-import type { ContentOp } from "@otk/protocol";
 import { History, type ScheduledHistory } from "../history.ts";
-import { mapIndex } from "../map.ts";
 import type { Session } from "../types.ts";
 
 Deno.test("optional boundary recall retains its non-urgent provider-read priority", async () => {
@@ -45,15 +46,6 @@ test("accepted deletion retires optional reads before its digest acknowledgement
     title: "Deleted",
     time: { created: 1, updated: 1 },
   };
-  const digest = {
-    catalog: () =>
-      Promise.resolve({
-        entries: [mapIndex(session)],
-        authoritative: true,
-        hints: [],
-      }),
-    transcriptMetadata: () => Promise.reject(new Error("Unexpected metadata")),
-  };
   let feed!: ReadableStreamDefaultController<Uint8Array>;
   const config = cfg();
   config.harness.db = `${await fixture()}/missing.db`;
@@ -65,6 +57,16 @@ test("accepted deletion retires optional reads before its digest acknowledgement
         return Promise.resolve(Response.json({ version: "1.18.34" }));
       }
       if (path === "/agent") return Promise.resolve(Response.json([]));
+      if (path === "/experimental/session") {
+        return Promise.resolve(Response.json([session]));
+      }
+      if (path === "/session/ses_deleted") {
+        return Promise.resolve(Response.json(session));
+      }
+      if (path === "/session/status") return Promise.resolve(Response.json({}));
+      if (path === "/permission" || path === "/question") {
+        return Promise.resolve(Response.json([]));
+      }
       if (path === "/session/ses_deleted/message/msg_deleted") {
         clockSignal = init?.signal ?? undefined;
         return clock.promise;
@@ -87,7 +89,6 @@ test("accepted deletion retires optional reads before its digest acknowledgement
         ),
       );
     },
-    digest,
   );
   const adapter = hostedRegistration(
     declared,

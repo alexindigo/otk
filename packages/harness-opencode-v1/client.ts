@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OpencodeV1Config } from "./config.ts";
-import type { Call, ContractFailure, Operation } from "@otk/contract";
-import {
-  HarnessError,
-  isSessionNotFound,
-  markSessionNotFound,
-} from "@otk/harness";
+import type {
+  Call,
+  ContractFailure,
+  Operation,
+  PublicFailureFact,
+} from "@otk/contract";
 import {
   errorMessage,
-  type FailureCause,
+  type FailureFacts,
+  NativeError,
+  NativeOperationFailure,
   publicFailureReason,
-} from "@otk/protocol";
+} from "./native-failures.ts";
 import { finiteResponse } from "./finite-response.ts";
 import {
   NativeReadiness,
@@ -18,7 +20,6 @@ import {
   type WaitForNativeRead,
 } from "./readiness.ts";
 import { requestFailureFacts } from "./request-failure.ts";
-import { OperationFailure, type PublicFailure } from "@otk/protocol";
 
 /** Native writes borrow the host's cancellation, progress, and checkpoints. */
 export interface NativeOperation {
@@ -38,15 +39,15 @@ export interface NativeOperation {
 }
 
 export function refuseAction(code: string, reason: string): never {
-  throw new OperationFailure("rejected", code, undefined, { reason });
+  throw new NativeOperationFailure("rejected", code, undefined, { reason });
 }
 
 export function unknownAction(code: string): never {
-  throw new OperationFailure("unknown", code, undefined);
+  throw new NativeOperationFailure("unknown", code, undefined);
 }
 
 export function imageTooLarge(): never {
-  throw new OperationFailure("rejected", "image-too-large", undefined);
+  throw new NativeOperationFailure("rejected", "image-too-large", undefined);
 }
 
 /** Stop an oversized native image response before collecting its JSON. */
@@ -82,10 +83,10 @@ export function promptEffect(
 }
 
 function effectFailure(error: unknown, dispatched: boolean): ContractFailure {
-  const known = error instanceof OperationFailure ||
-    error instanceof HarnessError;
+  const known = error instanceof NativeOperationFailure ||
+    error instanceof NativeError;
   const absent = isSessionNotFound(error);
-  const outcome = error instanceof OperationFailure
+  const outcome = error instanceof NativeOperationFailure
     ? error.outcome === "unavailable" && dispatched ? "unknown" : error.outcome
     : dispatched
     ? "unknown"
@@ -95,7 +96,7 @@ function effectFailure(error: unknown, dispatched: boolean): ContractFailure {
   return {
     code: known ? error.code : `native.${outcome}`,
     outcome,
-    ...(error instanceof OperationFailure &&
+    ...(error instanceof NativeOperationFailure &&
       { diagnosticID: error.diagnosticID }),
     text: known
       ? error.facts?.reason ?? error.message
@@ -153,18 +154,21 @@ export interface NativeRequestOptions {
   operation?: Pick<NativeOperation, "signal" | "beforeEffect" | "wait">;
   maxResponseBytes?: number;
 }
-export class NativeRequestFailure extends OperationFailure {
-  readonly failure: PublicFailure;
+export class NativeRequestFailure extends NativeOperationFailure {
+  readonly failure: PublicFailureFact;
   constructor(
     outcome: "unknown" | "unavailable" | "rejected",
     readonly original: unknown,
     code: string,
   ) {
+    const facts = original instanceof HttpFailure ? original.facts : undefined;
+    const absent = outcome === "rejected" && original instanceof HttpFailure &&
+      original.status === 404 && original.detail.missing === "session";
     super(
       outcome,
       code,
       original,
-      original instanceof HttpFailure ? original.facts : undefined,
+      absent ? { ...facts, sessionAbsent: true } : facts,
     );
     this.failure = {
       code,
@@ -174,15 +178,22 @@ export class NativeRequestFailure extends OperationFailure {
         ? "same-intent"
         : "new-intent",
       diagnosticID: this.diagnosticID,
-      facts: this.facts,
+      facts,
     };
   }
 }
+
+/** A missing message or an unavailable connection proves no session absence. */
+export function isSessionNotFound(error: unknown): boolean {
+  return error instanceof NativeOperationFailure &&
+    error.outcome === "rejected" && error.facts?.sessionAbsent === true;
+}
+
 function classifyNative(
   cause: unknown,
   classification: NativeRequestOptions["classification"],
-): OperationFailure {
-  if (cause instanceof OperationFailure) return cause;
+): NativeOperationFailure {
+  if (cause instanceof NativeOperationFailure) return cause;
   if (
     cause instanceof HttpFailure &&
     (cause.status >= 400 && cause.status < 500 ||
@@ -198,11 +209,7 @@ function classifyNative(
       : cause.status === 404
       ? "resource.missing"
       : "native.rejected";
-    const failure = new NativeRequestFailure("rejected", cause, code);
-    // Native's own verdict that the session does not exist (not a message).
-    return cause.status === 404 && cause.detail.missing === "session"
-      ? markSessionNotFound(failure)
-      : failure;
+    return new NativeRequestFailure("rejected", cause, code);
   }
   return classification === "effect"
     ? new NativeRequestFailure("unknown", cause, "native.unknown")
@@ -273,8 +280,7 @@ function displayMessage(
   void identities;
   return fallback;
 }
-export class HttpFailure extends HarnessError {
-  override readonly facts: FailureCause["facts"];
+export class HttpFailure extends NativeError {
   constructor(
     readonly status: number,
     readonly detail: {
@@ -286,13 +292,16 @@ export class HttpFailure extends HarnessError {
     },
     original?: unknown,
     publicReason?: string,
-    facts?: FailureCause["facts"],
+    facts?: FailureFacts,
   ) {
-    super(`harness_${status}`, detail.message.slice(0, 1024));
-    this.facts = facts ?? {
-      reason: publicFailureReason(publicReason ?? detail.message),
-      status,
-    };
+    super(
+      `harness_${status}`,
+      detail.message.slice(0, 1024),
+      facts ?? {
+        reason: publicFailureReason(publicReason ?? detail.message),
+        status,
+      },
+    );
     this.cause = original;
   }
 }
@@ -315,7 +324,7 @@ export class Client {
   failureFacts(
     raw: unknown,
     status?: number,
-  ): import("@otk/protocol").FailureFacts {
+  ): FailureFacts {
     const authorization = this.cfg.password
       ? `Basic ${btoa(`${this.cfg.username}:${this.cfg.password}`)}`
       : "";

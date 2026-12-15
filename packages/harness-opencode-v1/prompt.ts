@@ -2,11 +2,13 @@
 import type { Operation, PromptDeliveryFact } from "@otk/contract";
 import { nativeModel, nativeVariant } from "./selection.ts";
 import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
-import { OperationFailure } from "@otk/protocol";
 import type { AttachmentPolicy } from "./native-policies.ts";
 import type { HistoryPart } from "./history-types.ts";
 import { MAX_UPLOAD_BYTES, uploadSize } from "./native-upload.ts";
-import { HarnessError } from "@otk/harness";
+import {
+  NativeError as HarnessError,
+  NativeOperationFailure as OperationFailure,
+} from "./native-failures.ts";
 import {
   type Client,
   HttpFailure,
@@ -19,12 +21,11 @@ import type { Directory } from "./directory.ts";
 import type { RawPromptPart } from "./types.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { attachmentMime } from "./attachment-mime.ts";
-import { submissionID } from "./submission-id.ts";
 import type { NativePromptReceipt, NativeSelection } from "./submission.ts";
 
 interface NativePromptInput extends NativeSelection {
   sessionID: string;
-  messageID?: string;
+  messageID: string;
   parts: HistoryPart[];
   mode: "normal" | "shell";
   delivery?: "queue" | "steer" | "idle";
@@ -162,11 +163,11 @@ export function prompt(
         // A reply runs: nothing is posted. Returned, never thrown, so no
         // wrapper records it as a failure (addendum 4).
         if (status[native] && status[native].type !== "idle") {
-          return nativeBusy(input.messageID ?? submissionID());
+          return nativeBusy(input.messageID);
         }
       }
       const origin = operation?.key?.origin;
-      const messageID = input.messageID ?? submissionID();
+      const messageID = input.messageID;
       await submitted?.(input.sessionID, messageID, origin);
       const key = `${input.sessionID}/${messageID}`;
       const request = client.request(
