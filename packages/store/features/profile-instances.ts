@@ -28,4 +28,13 @@ export class ProfileInstancesStore {
       return id;
     });
   }
+
+  slotsFor(profile: string): ReadonlyMap<string, string> {
+    const rows = this.db.connection.prepare(
+      "SELECT slot, instance FROM profile_instances WHERE profile=? ORDER BY slot ASC",
+    ).all(profile);
+    return new Map(
+      rows.map((row) => [String(row.slot), String(row.instance)] as const),
+    );
+  }
 }

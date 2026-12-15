@@ -260,6 +260,7 @@ export async function start(
       statePath: cfg.state.path,
       attachOnly: true,
       async initialConfig() {
+        templates = await loadContainerTemplates(env);
         const choice = findTemplate(profile.templateSnapshot.name);
         const overrides = programContainers.pathOverrides({
           instance: profile.key,
@@ -391,6 +392,7 @@ export async function start(
       templates.map(programTemplate),
       undefined,
       async ({ scope, template }, generation, signal, paths, options) => {
+        templates = await loadContainerTemplates(env);
         const choice = findTemplate(template);
         let recipe = choice.template;
         try {

@@ -276,6 +276,66 @@ export class ContainerDrainsStore {
     );
   }
 
+  activeForScope(
+    scopeKind: ContainerDrainScopeKind,
+    scopeID: string,
+  ): ContainerDrainRecord | undefined {
+    if (!scopeKinds.has(scopeKind)) {
+      throw new TypeError("Invalid container drain scope kind");
+    }
+    return decodeDrain(
+      this.db.connection.prepare(
+        `SELECT ${drainColumns} FROM container_drains
+         WHERE state IN ('starting', 'active')
+           AND scope_kind = ? AND scope_id = ?
+         ORDER BY created DESC, id DESC LIMIT 1`,
+      ).get(scopeKind, key(scopeID)),
+    );
+  }
+
+  latestForInstance(instanceID: string): ContainerDrainRecord | undefined {
+    const instance = key(instanceID);
+    return decodeDrain(
+      this.db.connection.prepare(
+        `SELECT ${drainColumns} FROM container_drains
+         WHERE source_instance = ? OR target_instance = ?
+         ORDER BY updated DESC, created DESC, id DESC LIMIT 1`,
+      ).get(instance, instance),
+    );
+  }
+
+  listTransferredSessions(): Array<
+    { sourceInstance: string; sessionID: string }
+  > {
+    return this.db.connection.prepare(
+      `SELECT d.source_instance, s.session_id
+       FROM container_drain_sessions s
+       JOIN container_drains d ON d.id = s.drain_id
+       WHERE s.state = 'transferred'
+       ORDER BY d.created ASC, s.session_id ASC`,
+    ).all().map((row) => ({
+      sourceInstance: String(row.source_instance),
+      sessionID: String(row.session_id),
+    }));
+  }
+
+  listPendingImportSessions(): Array<
+    { targetInstance: string; sessionID: string }
+  > {
+    return this.db.connection.prepare(
+      `SELECT d.target_instance, s.session_id
+       FROM container_drain_sessions s
+       JOIN container_drains d ON d.id = s.drain_id
+       WHERE s.state = 'imported'
+         AND d.state = 'active'
+         AND d.target_instance IS NOT NULL
+       ORDER BY d.created ASC, s.session_id ASC`,
+    ).all().map((row) => ({
+      targetInstance: String(row.target_instance),
+      sessionID: String(row.session_id),
+    }));
+  }
+
   listIncomplete(): ContainerDrainRecord[] {
     return this.db.connection.prepare(
       `SELECT ${drainColumns} FROM container_drains

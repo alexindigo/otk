@@ -231,6 +231,12 @@ export class Requests {
       "SELECT id,expires_at FROM request_windows WHERE id=?",
     ).get(key(id)) as { id: string; expires_at: number } | undefined;
   }
+  /** Whether any durable request receipt for this session is still unsettled. */
+  hasUnsettledForSession(sessionID: string): boolean {
+    return !!this.db.connection.prepare(
+      `SELECT 1 FROM request_receipts WHERE scope_session=? AND ${active} LIMIT 1`,
+    ).get(key(sessionID));
+  }
   activeCount(principal: string, durableOnly = false): number {
     const row = this.db.connection.prepare(
       `SELECT COUNT(*) AS count FROM request_receipts WHERE principal=? AND ${active}${

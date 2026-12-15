@@ -152,6 +152,7 @@ export class ProgramContainerRuntime {
   #paths?: ContainerPathsStore;
   #templates: readonly ProgramTemplate[];
   #pathWrites: Promise<unknown> = Promise.resolve();
+  #drainGuard?: { hasLiveDrain(id: string): boolean };
 
   constructor(
     readonly defaultTemplate: string,
@@ -732,6 +733,9 @@ export class ProgramContainerRuntime {
           new Error(`Cannot upgrade staged container instance: ${sourceID}`),
         );
       }
+      if (this.pathPort) {
+        this.#templates = await this.pathPort.reload();
+      }
       const desired: ContainerTarget = {
         mode: "container",
         scope: source.scope,
@@ -792,6 +796,33 @@ export class ProgramContainerRuntime {
     return profile ? this.#instances(profile) : [];
   }
 
+  profileScope(id: string): ExecutionScope | undefined {
+    return this.#profileForInstance(id)?.scope;
+  }
+
+  currentForScope(scope: ExecutionScope): string | undefined {
+    return this.#current(scope)?.instance.descriptor.id;
+  }
+
+  stagedProfiles(): readonly { id: string; scope: ExecutionScope }[] {
+    const out: { id: string; scope: ExecutionScope }[] = [];
+    for (const profile of this.#profiles.values()) {
+      if (profile.staged) {
+        out.push({ id: profile.instance.descriptor.id, scope: profile.scope });
+      }
+    }
+    return out;
+  }
+
+  refreshPlacement(): void {
+    this.#publishPlacement();
+    for (const listener of this.#listeners) listener();
+  }
+
+  bindDrainGuard(guard: { hasLiveDrain(id: string): boolean }): void {
+    this.#drainGuard = guard;
+  }
+
   directoryInTargetMounts(
     targetID: string,
     directory: string,
@@ -820,7 +851,16 @@ export class ProgramContainerRuntime {
     );
   }
 
-  async stopInstance(id: string): Promise<void> {
+  async stopInstance(
+    id: string,
+    options?: { allowDraining?: boolean },
+  ): Promise<void> {
+    if (!options?.allowDraining && this.#drainGuard?.hasLiveDrain(id)) {
+      throw new OperationFailure("rejected", "container-draining", undefined, {
+        reason:
+          "Cannot stop a container participating in an active upgrade or drain. Cancel the drain first.",
+      });
+    }
     await this.#launches.get(id);
     const profile = this.#profiles.get(id);
     if (!profile) {
@@ -859,6 +899,12 @@ export class ProgramContainerRuntime {
 
   async applyInstanceTemplate(id: string): Promise<void> {
     this.#abort.signal.throwIfAborted();
+    if (this.#drainGuard?.hasLiveDrain(id)) {
+      throw new OperationFailure("rejected", "container-draining", undefined, {
+        reason:
+          "Cannot apply template changes while this container is participating in an active upgrade or drain.",
+      });
+    }
     const profile = this.#profiles.get(id);
     if (!profile?.lifecycle.applyContainerTemplate) {
       throw unavailableContainer(

@@ -571,6 +571,9 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "programs.container.start",
     "programs.container.stop",
     "programs.container.applyTemplate",
+    "programs.container.upgrade",
+    "programs.container.drain",
+    "programs.container.cancelDrain",
     "execution.paths.edit",
     "templates.paths.edit",
     "sessions.seen",
@@ -616,8 +619,8 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     }
     assertEquals(counts, {
       read: 54,
-      native: 33,
-      local: 39,
+      native: 34,
+      local: 41,
       "prepared-local": 13,
       lease: 3,
     });

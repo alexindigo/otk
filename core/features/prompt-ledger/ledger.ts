@@ -373,6 +373,7 @@ export class PromptLedger implements FrameSource {
   readonly #listeners = new Set<
     (sessionID: string, changes?: LedgerChanges) => void
   >();
+  readonly #settlementListeners = new Set<(sessionID: string) => void>();
   readonly #runs = new Map<string, boolean>();
   /** Sessions with a handoff started and not yet answered. */
   readonly #handing = new Set<string>();
@@ -477,10 +478,23 @@ export class PromptLedger implements FrameSource {
   storageRecovered(): void {
     for (const id of this.#sessions) this.#pulse(id);
   }
+  /** Whether this session has any queued, waiting, or in-flight prompt handoff. */
+  hasPending(sessionID: string): boolean {
+    return this.#handing.has(sessionID) ||
+      this.#store.live(sessionID).length > 0;
+  }
+
+  /** Observe when a session's queued/in-flight prompt ledger activity settles. */
+  observeSettlement(listener: (sessionID: string) => void): () => void {
+    this.#settlementListeners.add(listener);
+    return () => this.#settlementListeners.delete(listener);
+  }
+
   close(): void {
     this.#stop.abort();
     for (const stop of this.#unlisten) stop();
     this.#listeners.clear();
+    this.#settlementListeners.clear();
   }
   listen(_listener: (frame: ServerFrame) => void): () => void {
     return () => {};
@@ -917,6 +931,9 @@ export class PromptLedger implements FrameSource {
       this.#hydrated.delete(id);
     }
     for (const listener of this.#listeners) listener(id, changes);
+    if (!this.hasPending(id)) {
+      for (const listener of this.#settlementListeners) listener(id);
+    }
   }
 
   /** Apply one fact to the stored record inside a caller's write. */
@@ -1271,6 +1288,9 @@ export class PromptLedger implements FrameSource {
           },
         ).finally(() => {
           this.#handing.delete(id);
+          if (!this.hasPending(id)) {
+            for (const listener of this.#settlementListeners) listener(id);
+          }
           this.#pulse(id);
         });
         return;
