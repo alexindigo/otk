@@ -5,6 +5,8 @@ import type {
   Activity,
   ActivityParameter,
   ActivityState,
+  Block,
+  Inline,
   Message,
   Part,
   ReportedTokens,
@@ -27,10 +29,113 @@ function nativeActivityBody(text: string): NonNullable<Activity["body"]> {
   return blocks;
 }
 
+function inlinesToMarkdown(inlines: readonly Inline[]): string {
+  let result = "";
+  for (const node of inlines) {
+    switch (node.i) {
+      case "text":
+        result += node.text;
+        break;
+      case "strong":
+        result += `**${inlinesToMarkdown(node.inline)}**`;
+        break;
+      case "em":
+        result += `*${inlinesToMarkdown(node.inline)}*`;
+        break;
+      case "del":
+        result += `~~${inlinesToMarkdown(node.inline)}~~`;
+        break;
+      case "code":
+        result += `\`${node.text}\``;
+        break;
+      case "link":
+        result += `[${inlinesToMarkdown(node.inline)}](${node.href})`;
+        break;
+      case "image":
+        result += `![${node.alt}](${node.src})`;
+        break;
+      case "break":
+        result += "\n";
+        break;
+    }
+  }
+  return result;
+}
+
+function blocksToMarkdown(blocks: readonly Block[]): string {
+  const parts: string[] = [];
+  for (const block of blocks) {
+    switch (block.b) {
+      case "paragraph":
+        parts.push(inlinesToMarkdown(block.inline));
+        break;
+      case "heading":
+        parts.push(
+          `${"#".repeat(block.level)} ${inlinesToMarkdown(block.inline)}`,
+        );
+        break;
+      case "code":
+        parts.push(`\`\`\`${block.lang ?? ""}\n${block.text}\n\`\`\``);
+        break;
+      case "list": {
+        const start = block.start ?? 1;
+        const lines = block.items.map(function formatItem(item, index) {
+          const marker = block.ordered ? `${start + index}. ` : "- ";
+          const task = item.task ? (item.checked ? "[x] " : "[ ] ") : "";
+          const content = blocksToMarkdown(item.blocks).replaceAll(
+            "\n",
+            "\n  ",
+          );
+          return `${marker}${task}${content}`;
+        });
+        parts.push(lines.join("\n"));
+        break;
+      }
+      case "quote":
+        parts.push(
+          blocksToMarkdown(block.blocks)
+            .split("\n")
+            .map(function quoteLine(line) {
+              return `> ${line}`;
+            })
+            .join("\n"),
+        );
+        break;
+      case "table": {
+        const header = `| ${block.header.map(inlinesToMarkdown).join(" | ")} |`;
+        const divider = `| ${
+          block.header.map(function alignCell(_cell, index) {
+            const align = block.align[index];
+            return align === "center"
+              ? ":---:"
+              : align === "right"
+              ? "---:"
+              : align === "left"
+              ? ":---"
+              : "---";
+          }).join(" | ")
+        } |`;
+        const rows = block.rows.map(function formatRow(row) {
+          return `| ${row.map(inlinesToMarkdown).join(" | ")} |`;
+        });
+        parts.push([header, divider, ...rows].join("\n"));
+        break;
+      }
+      case "rule":
+        parts.push("---");
+        break;
+    }
+  }
+  return parts.join("\n\n");
+}
+
 export function activityBodySource(body: Activity["body"]): string | undefined {
-  if (!body) return;
-  return rawActivityBodies.get(body) ??
-    (body[0]?.b === "code" ? body[0].text : undefined);
+  if (!body?.length) return;
+  const raw = rawActivityBodies.get(body);
+  if (raw !== undefined) return raw;
+  if (body.length === 1 && body[0].b === "code") return body[0].text;
+  const text = blocksToMarkdown(body);
+  return text || undefined;
 }
 export {
   mapFileDiffs,

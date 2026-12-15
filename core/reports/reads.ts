@@ -26,6 +26,17 @@ export function reportedPermissions(
   });
 }
 
+export function currentReportedPermissions(
+  core: HarnessCore,
+  id: string,
+): PermissionRequest[] | undefined {
+  const reads = reportedReads(core);
+  if (!reads?.permissionsCurrent(id)) return undefined;
+  return reads.requestViews(id).flatMap(function permission(op) {
+    return op.op === "permission.upsert" ? [op.request] : [];
+  });
+}
+
 /** A hosted adapter can answer retained reads even without legacy write ports. */
 export function hostsReportedReads(core: HarnessCore): boolean {
   return reporting.has(core);

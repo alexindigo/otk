@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertObjectMatch } from "@std/assert";
 import type { SessionID } from "@otk/contract";
+import { activityBodySource } from "../classify.ts";
 import { reportedSession, reportedSessionRead } from "../metadata.ts";
 import { reportedProject, reportedProjects } from "../project-presentation.ts";
+import { nativePartFact } from "../transcript-reports.ts";
 
 Deno.test("V2 reports native session fields and supervision evidence without OTK owners or counts", function testSessionReport() {
   const pending = { pending: ["queued"], continuation: ["work"] };
@@ -187,5 +189,72 @@ Deno.test("V2 reports exact directory counts, multiple native owners and unknown
       return row.repoID;
     }),
     ["repo", "other"],
+  );
+});
+
+Deno.test("activityBodySource and nativePartFact preserve text on JSON-restored retained activity bodies", function testRestoredActivityBody() {
+  const restoredBlocks = JSON.parse(JSON.stringify([
+    {
+      b: "paragraph",
+      inline: [
+        { i: "text", text: "Retrying after " },
+        { i: "strong", inline: [{ i: "text", text: "rate limit" }] },
+        { i: "text", text: ": " },
+        { i: "code", text: "429" },
+      ],
+    },
+    {
+      b: "list",
+      ordered: false,
+      items: [
+        {
+          blocks: [{
+            b: "paragraph",
+            inline: [{ i: "text", text: "step one" }],
+          }],
+        },
+        {
+          blocks: [{
+            b: "paragraph",
+            inline: [{ i: "text", text: "step two" }],
+          }],
+        },
+      ],
+    },
+  ]));
+  const restoredText = activityBodySource(restoredBlocks);
+  assertEquals(
+    restoredText,
+    "Retrying after **rate limit**: `429`\n\n- step one\n- step two",
+  );
+  const restoredPart = {
+    kind: "external" as const,
+    id: "ext-retry",
+    name: "retry",
+    activity: {
+      kindLabel: "Retry",
+      layout: "row" as const,
+      category: "record" as const,
+      tone: "error" as const,
+      title: "Retrying",
+      state: {
+        key: "retrying",
+        label: "Retrying",
+        facts: { active: true, terminal: false },
+      },
+      body: restoredBlocks,
+    },
+  };
+  const fact = nativePartFact(restoredPart, "m1");
+  assertEquals(
+    fact.activity?.body,
+    "Retrying after **rate limit**: `429`\n\n- step one\n- step two",
+  );
+  // Single code block continues returning raw code text directly.
+  assertEquals(
+    activityBodySource(
+      JSON.parse(JSON.stringify([{ b: "code", text: "ls -la" }])),
+    ),
+    "ls -la",
   );
 });

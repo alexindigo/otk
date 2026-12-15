@@ -146,6 +146,7 @@ export interface ReportBridge extends ReportPort {
     input: { session: SessionID; correlation: string },
   ): Delivery | undefined;
   requestViews(session: string): RequestUpsert[];
+  permissionsCurrent(session: string): boolean;
   formCut(): number;
   mergeLocationForms(
     items: FormRequest[],
@@ -1138,19 +1139,7 @@ export function createReportBridge(
       requestRoutes.remove(id);
       sink.indexRemove(id);
     }
-    if (input.complete?.authority === "current") {
-      const rows: SessionMetadata[] = [];
-      for (const id of input.complete.ids) {
-        const row = metadata.get(id)?.value;
-        if (row) rows.push(row);
-        stream.sessions.add(id);
-        upserts.delete(id);
-      }
-      sink.indexReset(rows);
-    }
-    for (const value of upserts.values()) {
-      const previous = sink.index?.getMetadata(value.id);
-      sink.indexUpsert(value);
+    function refreshSessionRequestProjection(value: SessionMetadata): void {
       requestRoutes.refresh(value.id, value.activityAuthority);
       if (!pending.has(value.id as SessionID)) {
         projectRequestAttention(
@@ -1159,6 +1148,27 @@ export function createReportBridge(
           false,
         );
       }
+    }
+    if (input.complete?.authority === "current") {
+      const rows: SessionMetadata[] = [];
+      const resetRows: SessionMetadata[] = [];
+      for (const id of input.complete.ids) {
+        const row = metadata.get(id)?.value;
+        if (row) rows.push(row);
+        stream.sessions.add(id);
+        const upserted = upserts.get(id);
+        if (upserted) resetRows.push(upserted);
+        upserts.delete(id);
+      }
+      sink.indexReset(rows);
+      for (const value of resetRows) {
+        refreshSessionRequestProjection(value);
+      }
+    }
+    for (const value of upserts.values()) {
+      const previous = sink.index?.getMetadata(value.id);
+      sink.indexUpsert(value);
+      refreshSessionRequestProjection(value);
       if (previous && !previous.directory && value.directory) {
         replayRequestRoutes(value.id);
       }
@@ -2748,6 +2758,26 @@ export function createReportBridge(
       log({ report: "projects", stream: input.stream, error });
     }
   }
+  function permissionsCurrent(session: string): boolean {
+    synchronizeStart();
+    const index = sink.index;
+    const ids = index ? index.descendants(session) : [session];
+    let matched = false;
+    for (const id of ids) {
+      if (
+        index && (!index.getMetadata(id) || index.snapshotEntry(id)?.deleted)
+      ) continue;
+      matched = true;
+      const state = pending.get(id as SessionID);
+      const current = state
+        ? requestIsCurrent(state, "permission")
+        : initialRequestCoverage(declaredRequestKinds.has("permission")) ===
+          "current";
+      if (!current) return false;
+    }
+    return matched;
+  }
+
   return {
     capabilities,
     open,
@@ -2764,6 +2794,7 @@ export function createReportBridge(
     applyPulledRequests,
     deliveryFor,
     requestViews: listRequestViews,
+    permissionsCurrent,
     mergeListed,
     hasTranscriptSnapshot,
     projectHeldPageMessage,

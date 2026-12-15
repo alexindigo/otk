@@ -33,7 +33,7 @@ import {
 } from "../requests/policies.ts";
 import { object } from "../ws/params.ts";
 import { projectPath } from "./project-scan.ts";
-import { reportedPermissions } from "../reports/reads.ts";
+import { currentReportedPermissions } from "../reports/reads.ts";
 
 const policyReceipt = metadataReceipt("approval-policy", (value) => {
   const snapshot = object(value);
@@ -408,7 +408,9 @@ export class PermissionFeature implements FrameSource {
   #reportedPermissions(id: string): PermissionRequest[] | undefined {
     const instance = this.#instance(id);
     const runtime = instance && this.instances?.get(instance);
-    return runtime ? reportedPermissions(runtime.harness.core, id) : undefined;
+    return runtime
+      ? currentReportedPermissions(runtime.harness.core, id)
+      : undefined;
   }
   #scanPolicies(instance?: string): void {
     for (const id of this.#asking) {

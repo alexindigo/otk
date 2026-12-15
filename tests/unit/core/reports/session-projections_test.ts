@@ -504,3 +504,45 @@ Deno.test("reported work, request, terminal, delivery and completion evidence la
   assertEquals(next?.terminalFailure, undefined);
   assertEquals(next?.outcome, undefined);
 });
+
+Deno.test("complete session reports with current authority still refresh request attention projections for reset upserts", function testCompleteResetRefreshesRequestProjection() {
+  const { bridge, index, stream } = sessionProjections(["permissions.list"]);
+  bridge.status({ capabilities: ["permissions.list"] });
+  bridge.sessions({
+    stream,
+    upsert: [{
+      id: session,
+      workspace: { kind: "directory", path: "/work" },
+      activityAuthority: "current",
+    }],
+    complete: {
+      scope: {},
+      authority: "current",
+      ids: [session],
+    },
+  });
+  assertEquals(index.getMetadata(session)?.activityAuthority, "unknown");
+  bridge.requests({
+    stream,
+    session,
+    upsert: [{ id: "per_1", kind: "permission" }],
+  });
+  bridge.sessions({
+    stream,
+    upsert: [{
+      id: session,
+      workspace: { kind: "directory", path: "/work" },
+      updated: 99,
+      activityAuthority: "current",
+    }],
+    complete: {
+      scope: {},
+      authority: "current",
+      ids: [session],
+    },
+  });
+  const row = index.getMetadata(session);
+  assertEquals(row?.activityAuthority, "unknown");
+  assertEquals(row?.attention.permissions, 1);
+  assertEquals(row?.activity?.permissions, { keys: [], fresh: false });
+});
