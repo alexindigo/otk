@@ -23,8 +23,9 @@ export async function applyStartupChunks<T>(
   waitDuty: (idleMs: number, signal: AbortSignal) => Promise<void> =
     waitServingDuty,
   now: () => number = () => performance.now(),
+  state?: { limit: number },
 ): Promise<void> {
-  let limit = 1;
+  let limit = Math.max(1, Math.min(budget.maxRows, state?.limit ?? 1));
   const input = rows[Symbol.iterator]();
   let done = false;
   try {
@@ -66,6 +67,7 @@ export async function applyStartupChunks<T>(
         : budget.maxRows;
       // Grow gradually, but shrink immediately when work gets more costly.
       limit = Math.max(1, Math.min(limit * 2, budget.maxRows, measured));
+      if (state) state.limit = limit;
       // Preserve the duty budget. The owner, not this wait, admits each slice.
       await waitDuty(work * (1 / budget.cpu - 1), signal);
       signal.throwIfAborted();
