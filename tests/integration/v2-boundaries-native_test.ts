@@ -6,7 +6,7 @@ import { createTranscriptProjection } from "@otk/client";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 import type { PluginStorage } from "@otk/harness";
 import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
-import type { Message, MessagePage } from "@otk/protocol";
+import { ascendingID, type Message, type MessagePage } from "@otk/protocol";
 import { cfg } from "../support/config.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
@@ -16,15 +16,18 @@ import { resources, withResources } from "../support/resources.ts";
 import { SidecarTest } from "../support/sidecar.ts";
 import { WsClient } from "../support/ws-client.ts";
 
+const liveV2 = nativeKind === "opencode-v2-server";
+const startLive = (fake: FakeLlm) => OpencodeV2Test.start(fake);
+
 Deno.test({
   name:
     "NT3 current composer selection is not restored from a stale provider switch",
-  ignore: nativeKind !== "opencode-v2-server",
+  ignore: !liveV2,
   fn: () =>
     withResources("current model pair", async () => {
       const fake = new FakeLlm();
       fake.queue({ chunks: ["A completed reply"] });
-      const native = await OpencodeV2Test.start(fake);
+      const native = await startLive(fake);
       const target = await native.createSession();
       const current = { providerID: "fake", id: "scripted" };
       await native.api.session.switchModel({
@@ -371,6 +374,89 @@ Deno.test({
       }
     }),
 });
+Deno.test({
+  name:
+    "Steer reaches the next model step while the foreground subagent continues",
+  ignore: !liveV2,
+  fn: () =>
+    withResources("steer during blocking work", async () => {
+      const fake = new FakeLlm();
+      const childPrompt = "Work on the delegated fixture";
+      const steer = "Use the revised instructions now";
+      const childResult = "Delegated fixture completed";
+      fake.queue({
+        tool: {
+          name: "subagent",
+          input: {
+            description: "Held foreground helper",
+            prompt: childPrompt,
+            agent: "explore",
+            background: false,
+          },
+        },
+      });
+      const held = fake.queueHeldStart({
+        forPrompt: childPrompt,
+        chunks: [childResult],
+      });
+      const native = await startLive(fake);
+      const parent = await native.createSession("Steer parent");
+      const { ws } = await application(native, parent.id);
+      try {
+        await native.prompt(parent.id, "Start the foreground helper");
+        const active = () => native.api.session.active();
+        const child = await waitFor(
+          async () =>
+            Object.keys(await active()).find((id) => id !== parent.nativeID),
+          (id) => id !== undefined && fake.pending === 0,
+        );
+        assert(child);
+        const messageID = ascendingID("msg");
+        fake.queue({ chunks: ["Revised instructions received"] });
+        assertEquals(
+          await ws.rpc("session.outbox.enqueue", {
+            sessionID: parent.id,
+            messageID,
+            mode: "normal",
+            delivery: "steer",
+            parts: [{ kind: "text", text: steer }],
+          }),
+          { messageID, state: { phase: "admitted" } },
+        );
+        await waitFor(
+          () => fake.requests,
+          (requests) =>
+            requests.some((request) =>
+              request.stream && JSON.stringify(request.messages).includes(steer)
+            ),
+        );
+        const delivered = await native.api.session.message.get({
+          sessionID: parent.nativeID,
+          messageID,
+        });
+        assertEquals(delivered.type, "user");
+        assert(Object.hasOwn(await active(), child));
+        const jobs = await native.api.experimental.job.list({
+          sessionID: parent.nativeID,
+          kind: "subagent",
+          status: "running",
+        });
+        assert(jobs.some((job) => job.id === child));
+        held.release();
+        await waitFor(
+          () => native.api.message.list({ sessionID: parent.nativeID }),
+          ({ data }) =>
+            data.some((row) =>
+              row.type === "synthetic" &&
+              JSON.stringify(row).includes(childResult)
+            ),
+        );
+      } finally {
+        held.release();
+      }
+    }),
+});
+
 Deno.test({
   name:
     "NT3-3 stock failed child and parent keep separate provider-limit outcomes without parent prose",

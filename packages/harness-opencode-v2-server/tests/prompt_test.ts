@@ -334,6 +334,197 @@ function fixture(variant = "default", staleBusy = false) {
     },
   };
 }
+for (
+  const [sample, delivery, backgroundStatus] of [
+    ["an admitted steer backgrounds blocking work", "steer", 204],
+    ["a queued send leaves blocking work alone", "queue", 204],
+    ["a background failure leaves the steer admitted", "steer", 503],
+  ] as const
+) {
+  Deno.test(`V2 ${sample}`, async () => {
+    const entered = Promise.withResolvers<void>();
+    const admit = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    const diagnostics: unknown[] = [];
+    let blocking = true;
+    const client = new V2Client(
+      { endpoint: { url: "http://localhost:4000" }, pid: 1, version: "2.2.6" },
+      1000,
+      new AbortController().signal,
+      async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/api/session/ses_root" && init?.method === "GET") {
+          return Response.json({
+            data: { id: "ses_root", location: { directory: "/repo" } },
+          });
+        }
+        calls.push(`${init?.method} ${path}`);
+        if (path === "/api/session/ses_root/prompt") {
+          const body = JSON.parse(String(init?.body));
+          entered.resolve();
+          await admit.promise;
+          calls.push("admitted");
+          return Response.json({
+            data: { id: body.id, delivery: body.delivery },
+          });
+        }
+        if (path === "/api/session/ses_root/background" && blocking) {
+          if (backgroundStatus === 204) blocking = false;
+          return new Response(null, { status: backgroundStatus });
+        }
+        throw new Error(`Unexpected fixture request ${path}`);
+      },
+    );
+    const result = new V2Prompt(
+      () => client,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      (error) => diagnostics.push(error),
+    ).prompt({
+      sessionID,
+      messageID,
+      mode: "normal",
+      delivery,
+      parts: [{ kind: "text", text: "New instructions" }],
+    });
+    try {
+      await Promise.race([entered.promise, result]);
+      assertEquals(calls, ["POST /api/session/ses_root/prompt"]);
+    } finally {
+      admit.resolve();
+      await result;
+    }
+    assertEquals(await result, { messageID, state: "queued", delivery });
+    assertEquals(calls, [
+      "POST /api/session/ses_root/prompt",
+      "admitted",
+      ...(delivery === "steer"
+        ? ["POST /api/session/ses_root/background"]
+        : []),
+    ]);
+    assertEquals(blocking, delivery === "queue" || backgroundStatus !== 204);
+    assertEquals(diagnostics.length, backgroundStatus === 503 ? 1 : 0);
+  });
+}
+
+for (
+  const [label, withOperation] of [
+    ["without operation", false],
+    ["with active operation", true],
+  ] as const
+) {
+  Deno.test(`V2 unresponsive /background after steer admission bounds wait and unlocks session sequence (${label})`, async () => {
+    const calls: string[] = [];
+    const diagnostics: unknown[] = [];
+    const releaseBackground = Promise.withResolvers<void>();
+    let backgroundAborted = false;
+    const clientSignal = new AbortController().signal;
+    const opSignal = new AbortController().signal;
+    const operation: OperationContext | undefined = withOperation
+      ? {
+        signal: opSignal,
+        key: {
+          clientID: "fixture",
+          key: "prompt",
+          window: "test",
+          origin: "composer",
+        },
+        progress() {},
+        beforeEffect: () => Promise.resolve(),
+        checkpoint: () => Promise.resolve(),
+      }
+      : undefined;
+    const client = new V2Client(
+      { endpoint: { url: "http://localhost:4000" }, pid: 1, version: "2.2.6" },
+      50,
+      clientSignal,
+      (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/api/session/ses_root" && init?.method === "GET") {
+          return Promise.resolve(Response.json({
+            data: { id: "ses_root", location: { directory: "/repo" } },
+          }));
+        }
+        calls.push(`${init?.method} ${path}`);
+        if (path === "/api/session/ses_root/prompt") {
+          const body = JSON.parse(String(init?.body));
+          return Promise.resolve(Response.json({
+            data: { id: body.id, delivery: body.delivery },
+          }));
+        }
+        if (path === "/api/session/ses_root/background") {
+          return new Promise<Response>((resolve, reject) => {
+            const onAbort = () => {
+              backgroundAborted = true;
+              reject(init?.signal?.reason);
+            };
+            if (init?.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            init?.signal?.addEventListener("abort", onAbort, { once: true });
+            void releaseBackground.promise.then(() => {
+              init?.signal?.removeEventListener("abort", onAbort);
+              resolve(new Response(null, { status: 204 }));
+            });
+          });
+        }
+        throw new Error(`Unexpected fixture request ${path}`);
+      },
+    );
+    const prompt = new V2Prompt(
+      () => client,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      (error) => diagnostics.push(error),
+    );
+    const work = prompt.prompt({
+      sessionID,
+      messageID,
+      mode: "normal",
+      delivery: "steer",
+      parts: [{ kind: "text", text: "New instructions" }],
+    }, operation);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const guard = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new Error("steer prompt hung waiting for unresponsive /background"),
+          ),
+        1500,
+      );
+    });
+    try {
+      const receipt = await Promise.race([work, guard]);
+      assertEquals(receipt, { messageID, state: "queued", delivery: "steer" });
+      assertEquals(backgroundAborted, true);
+      assertEquals(calls, [
+        "POST /api/session/ses_root/prompt",
+        "POST /api/session/ses_root/background",
+      ]);
+      assertEquals(diagnostics.length, 1);
+      assertEquals(opSignal.aborted, false);
+      assertEquals(clientSignal.aborted, false);
+      let followUpRan = false;
+      await client.sequence("ses_root", () => {
+        followUpRan = true;
+        return Promise.resolve();
+      });
+      assertEquals(followUpRan, true);
+    } finally {
+      clearTimeout(timer);
+      releaseBackground.resolve();
+      await work.catch(() => {});
+      await client.join();
+    }
+  });
+}
+
 Deno.test("V2 idle handoff reports native queue admission when another client starts first", async () => {
   const f = fixture();
   f.race();
