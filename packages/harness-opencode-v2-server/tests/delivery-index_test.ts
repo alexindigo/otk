@@ -4,12 +4,13 @@ import { deliveryReceipt, scanDeliveries } from "../delivery.ts";
 import { opencodeV2DigestMigrations } from "../digest-migrations.ts";
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import { DeliveryIndex } from "@otk/harness";
+import { DeliveryIndex } from "../delivery-index.ts";
 deliveryContract(
   2,
   scanDeliveries,
   opencodeV2DigestMigrations,
   deliveryReceipt,
+  DeliveryIndex,
 );
 
 Deno.test("a delayed synthetic promotion cannot cover a successor execution", () => {

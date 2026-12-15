@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type {
-  AppliedSelection,
-  SelectionField,
-  SelectionPlan,
-  SelectionRequest,
-} from "@otk/protocol";
-import { OperationFailure, planSelection } from "@otk/protocol";
+import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
+import {
+  type AppliedSelection,
+  planSelection,
+  type SelectionField,
+  type SelectionPlan,
+  type SelectionRequest,
+} from "./selection-plan.ts";
 import type { ActionOperation, V2Client } from "./client.ts";
 import type { NativeSession } from "./messages.ts";
 

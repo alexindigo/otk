@@ -3,7 +3,7 @@ import { testPublication } from "../../../tests/support/transcript-publication.t
 import { bounded, test } from "../../../tests/support/resources.ts";
 import { hostedTranscript } from "./hosted-transcript-fixture.ts";
 import { assert, assertEquals } from "@std/assert";
-import { createTranscriptProjection } from "@otk/client";
+import { projectTranscriptPage } from "../../../tests/support/transcript-observation.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";
 import type { NativeMessage } from "../messages.ts";
 import type { V2Event } from "../stream.ts";
@@ -189,9 +189,7 @@ test("V2 causal context: native parent survives scalar fallback in page, live an
     ),
   );
   const next = await f.core.listMessages(sessionID, {});
-  const projection = createTranscriptProjection();
-  projection.reset(next.items);
-  for (const { event } of next.catchup) projection.apply(event);
+  const projection = projectTranscriptPage(next);
   const mapped = projection.messages().find((m) => m.id === finalID);
   assert(mapped?.role === "assistant");
   assertEquals(mapped.replyTo, "msg_native_parent");
@@ -244,9 +242,7 @@ test("V2 causal context: captured 102-call final headers cannot split first-page
     );
     gate.resolve();
     const page = await reading;
-    const projection = createTranscriptProjection();
-    projection.reset(page.items);
-    for (const { event } of page.catchup) projection.apply(event);
+    const projection = projectTranscriptPage(page);
     assertEquals(projection.state.replyIDs, [`reply:${promptID}`]);
     assertEquals(
       projection.messages().map((message) =>

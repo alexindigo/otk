@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { TurnTimingAccumulator } from "../native-turn-timing.ts";
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import { TurnTimingAccumulator } from "@otk/harness";
 import { TranscriptReads } from "../transcript-reads.ts";
 import { Messages } from "../messages.ts";
 

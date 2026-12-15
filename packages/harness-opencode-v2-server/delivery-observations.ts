@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { SessionID, Storage } from "@otk/contract";
+import type { DeliveryWitness } from "./delivery.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 
 const prefix = "native.delivery.";
 export interface DeliveryObservation {
   parentID: SessionID;
-  witness?: { id: string; call?: string };
+  witness?: DeliveryWitness;
   refresh?: true;
 }
 

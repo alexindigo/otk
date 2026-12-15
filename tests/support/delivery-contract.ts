@@ -7,6 +7,10 @@ import {
   type DeliveryWitness,
 } from "@otk/harness";
 
+type ReceiptIndex = new (
+  ...args: ConstructorParameters<typeof DeliveryIndex>
+) => Pick<DeliveryIndex, "step" | "record" | "facts">;
+
 const envelope = (state = "completed", child = "child") =>
   `<task id="${child}" state="${state}">\n<${
     state === "error" ? "task_error" : "task_result"
@@ -49,6 +53,7 @@ export function deliveryContract(
     receipt: string,
     received: number,
   ) => { childID: string } | undefined,
+  Index: ReceiptIndex = DeliveryIndex,
 ) {
   Deno.test(`V${version} delivery codecs distinguish launch, received result, failure report and malformed identity`, () => {
     const tool = version === 1 ? tool1 : tool2;
@@ -144,7 +149,7 @@ export function deliveryContract(
       for (const { sql } of migrations.migrations) {
         db.exec(Deno.readTextFileSync(sql));
       }
-      const index = new DeliveryIndex(
+      const index = new Index(
         db,
         `${prefix}_delivery`,
         (run) => run(),
@@ -265,7 +270,7 @@ export function deliveryContract(
       }
     };
     const index = () =>
-      new DeliveryIndex(derived, `${prefix}_delivery`, (run) => {
+      new Index(derived, `${prefix}_delivery`, (run) => {
         derived.exec("BEGIN");
         try {
           const value = run();

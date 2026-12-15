@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import type { OperationContext } from "@otk/protocol";
+import type { ActionOperation } from "../native-operation.ts";
 import { V2Client } from "../client.ts";
 import { sessionActions } from "../session-actions.ts";
 
@@ -24,9 +24,9 @@ Deno.test("V2 shell completion belongs to the shell exchange, not a nonexistent 
       );
     },
   );
-  const operation: OperationContext = {
+  const operation: ActionOperation = {
     signal: new AbortController().signal,
-    key: { key: "shell", clientID: "client", window: "window" },
+    key: { key: "shell" },
     progress() {},
     beforeEffect: () => Promise.resolve(),
     checkpoint: () => Promise.resolve(),

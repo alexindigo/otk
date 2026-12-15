@@ -1,27 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type {
+  NativeTurnTiming,
+  TurnTimingEvidence,
+} from "./native-turn-timing.ts";
+import { TurnTimingAccumulator } from "./native-turn-timing.ts";
+import { type QuestionStep, questionTurnBoundaries } from "./question-turns.ts";
+import type { DigestImageFact } from "./digest-images.ts";
 import type { DatabaseSync } from "node:sqlite";
-import type { DigestImageFact } from "@otk/harness";
 import { nativeImageFacts, sqlImageFacts } from "./task-images.ts";
 import type {
-  ProviderReadCodec,
-  ProviderReadCodecs,
-  TranscriptMetadata,
-} from "@otk/harness";
-import {
-  type QuestionStep,
-  questionTurnBoundaries,
-  TurnTimingAccumulator,
-} from "@otk/harness";
-import "./read-kinds.ts";
+  ReplyRangeFact,
+  SelectionFact,
+  UsageCallFact,
+} from "@otk/contract";
 import {
   type HelperProgress,
   type HelperSummary,
   knownDerived,
-  type LatestPrompt,
-  type Message,
-  type UsageMessage,
-  type UsageTool,
-} from "@otk/protocol";
+} from "./native-derived.ts";
 import {
   type MessageContext,
   millis,
@@ -41,6 +37,26 @@ import { opencodeV2SessionID as ids } from "./ids.ts";
 import { timingEvidence } from "./turn-timing.ts";
 import { mapMessage } from "./classify.ts";
 
+type NativeModel = NonNullable<SelectionFact["model"]> & { provider: string };
+type LatestPrompt = Pick<SelectionFact, "agent" | "variant"> & {
+  id: string;
+  model?: NativeModel;
+};
+type UsageTool = NonNullable<UsageCallFact["tools"]>[number];
+type UsageMessage = Omit<UsageCallFact, "cost" | "timing" | "model"> & {
+  turnID: string;
+  cost: number | null;
+  timing?: NativeTurnTiming;
+  model: NativeModel;
+};
+
+export interface NativeTranscriptMetadata {
+  prompt?: LatestPrompt;
+  boundaries: ReplyRangeFact[];
+  questionTurns?: readonly ReturnType<typeof questionTurnBoundaries>[number][];
+  cutoffCreated?: number;
+}
+
 export interface ScalarMessage {
   images?: DigestImageFact[];
   id: string;
@@ -51,12 +67,12 @@ export interface ScalarMessage {
   agent?: string;
   model?: MessageContext["model"];
   usage?: UsageMessage;
-  timing?: import("@otk/harness").TurnTimingEvidence;
+  timing?: TurnTimingEvidence;
   questions?: QuestionStep["questions"];
 }
 export interface TranscriptFacts {
   source: string;
-  metadata: TranscriptMetadata;
+  metadata: NativeTranscriptMetadata;
   questionSteps?: QuestionStep[];
   contexts: Record<string, MessageContext>;
   cutoffOrder?: number;
@@ -84,42 +100,6 @@ export interface HelperAggregate {
 export type TranscriptSQL = <T>(
   read: (sql: Pick<DatabaseSync, "prepare">) => T,
 ) => T | undefined | Promise<T | undefined>;
-/** Transient JSON fragments use the existing credited worker channel. */
-function jsonCodec<
-  K extends "messages.get" | "opcv2.helper.progress",
->(): ProviderReadCodec<K> {
-  return {
-    *chunks(value) {
-      const bytes = new TextEncoder().encode(JSON.stringify(value));
-      for (let i = 0; i < bytes.length; i += 32768) {
-        yield btoa(String.fromCharCode(...bytes.subarray(i, i + 32768)));
-      }
-    },
-    create() {
-      const chunks: Uint8Array[] = [];
-      return {
-        append(value) {
-          chunks.push(Uint8Array.from(atob(value), (c) => c.charCodeAt(0)));
-        },
-        finish() {
-          const bytes = new Uint8Array(
-            chunks.reduce((n, v) => n + v.length, 0),
-          );
-          let at = 0;
-          for (const c of chunks) {
-            bytes.set(c, at);
-            at += c.length;
-          }
-          return JSON.parse(new TextDecoder().decode(bytes));
-        },
-      };
-    },
-  };
-}
-export const transcriptReadCodecs: ProviderReadCodecs = {
-  "messages.get": jsonCodec<"messages.get">(),
-  "opcv2.helper.progress": jsonCodec<"opcv2.helper.progress">(),
-};
 function questionCalls(
   content: readonly unknown[],
 ): QuestionStep["questions"] {
@@ -188,7 +168,7 @@ export function factsFrom(
     model: MessageContext["model"],
     prompt: LatestPrompt | undefined,
     latestContext: MessageContext | undefined;
-  const boundaries = new Map<string, import("@otk/protocol").ReplyBoundary>();
+  const boundaries = new Map<string, ReplyRangeFact>();
   const selected = new Set(wanted);
   const steps: QuestionStep[] = [];
   for (const row of rows) {
@@ -324,7 +304,7 @@ export class TranscriptReads {
     messageID: string,
     signal: AbortSignal,
     readCutoff: () => Promise<string | undefined>,
-  ): Promise<Message | undefined> {
+  ): Promise<ReturnType<typeof mapMessage> | undefined> {
     const point = await this.messages.exact(id, messageID, signal);
     signal.throwIfAborted();
     if (point.state === "absent") return;
@@ -615,7 +595,7 @@ export class TranscriptReads {
   }
   async #sqlQuestionSteps(
     sessionID: string,
-    boundaries: readonly import("@otk/protocol").ReplyBoundary[],
+    boundaries: readonly ReplyRangeFact[],
     signal: AbortSignal,
     readSql: TranscriptSQL,
   ) {
@@ -742,7 +722,7 @@ export class TranscriptReads {
             : undefined,
       };
     }
-    const boundaries: import("@otk/protocol").ReplyBoundary[] = [];
+    const boundaries: ReplyRangeFact[] = [];
     const turns = [
       ...new Set(
         [

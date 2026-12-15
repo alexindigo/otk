@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { DatabaseSync } from "node:sqlite";
-import type { SessionIndexView } from "@otk/harness";
+import {
+  type DigestPolicy,
+  DigestScheduler,
+  type SessionIndexView,
+} from "@otk/harness";
 import { v2DigestBinding } from "../../core/digest/providers.ts";
 import { InstanceDigest } from "../../core/digest/runtime.ts";
 import { providerAreaPath } from "../../core/digest/provider-area.ts";
@@ -57,4 +61,19 @@ export function v2TerminalReader(
       return starts;
     },
   };
+}
+
+/** Use the real worker scheduler around an isolated scripted digest source. */
+export function fixtureDigestScheduler(policy: DigestPolicy): DigestScheduler {
+  return new DigestScheduler(policy, {
+    freeMemory: () => Number.MAX_SAFE_INTEGER,
+    sleep: (ms, signal) =>
+      new Promise<void>((resolve, reject) => {
+        const t = setTimeout(resolve, ms);
+        signal.addEventListener("abort", () => {
+          clearTimeout(t);
+          reject(signal.reason);
+        }, { once: true });
+      }),
+  });
 }

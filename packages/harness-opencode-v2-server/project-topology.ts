@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ProjectTopology } from "@otk/protocol";
-import type { ProjectIdentityFact } from "@otk/harness";
+import type { ProjectIdentityFact, ProjectTopology } from "./project-facts.ts";
 
 /** Native NULL is unrecorded; empty path is positive exact-checkout evidence. */
 export function recordedCheckout(

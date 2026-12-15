@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { derivedValue } from "@otk/protocol";
+import { nativeToolFact } from "../transcript-reports.ts";
+import { observedToolResult } from "../../../tests/support/transcript-observation.ts";
+import { derivedValue } from "../native-derived.ts";
 import { assert, assertEquals } from "@std/assert";
-import { markdown } from "@otk/content";
 import { DatabaseSync } from "node:sqlite";
 import {
   interpretTool,
@@ -11,7 +12,7 @@ import {
 } from "../tool-interpretation.ts";
 import { Messages, type NativeMessage } from "../messages.ts";
 import { TranscriptReads } from "../transcript-reads.ts";
-import { mapTool as v1Tool, type RawPart } from "@otk/harness-opencode-v1";
+import { legacyToolTarget } from "../../../tests/support/segment-timing-fixture.ts";
 
 type Tool = Extract<NativeMessage, { type: "assistant" }>["content"][number] & {
   type: "tool";
@@ -68,24 +69,7 @@ for (
       sourceName: "same",
     });
     assertEquals(a.sourceName, legacy);
-    const old = v1Tool(
-      {
-        type: "tool",
-        id: "part",
-        sessionID: "ses_fixture",
-        messageID: "msg",
-        callID: "call",
-        tool: legacy,
-        state: {
-          status: "completed",
-          input: oldInput,
-          metadata: {},
-          output: "ok",
-          time: { start: 1, end: 2 },
-          title: "",
-        },
-      } as RawPart,
-    );
+    const old = legacyToolTarget(legacy, oldInput);
     assertEquals(old.tool, a.tool);
     if ("path" in a && "path" in old) assertEquals(a.path, old.path);
     if (a.tool === "task" && old.tool === "task") {
@@ -240,10 +224,18 @@ Deno.test("historical search, skill and task envelopes use the same result decod
   );
   const task =
     '<task id="ses_child" state="completed">\n<summary>Inspect</summary>\n<task_result>\n**Done**\n</task_result>\n</task>';
-  assertEquals(mapTool(tool("task", {}, {}, task)).outputContent, {
-    kind: "blocks",
-    blocks: markdown("**Done**"),
-  });
+  assertEquals(
+    observedToolResult(
+      nativeToolFact(mapTool(tool("task", {}, {}, task))).outputContent,
+    ),
+    {
+      kind: "blocks",
+      blocks: [{
+        b: "paragraph",
+        inline: [{ i: "strong", inline: [{ i: "text", text: "Done" }] }],
+      }],
+    },
+  );
   const skill =
     '<skill_content name="review">\n# Skill: review\n\nInspect changes\n\nBase directory for this skill: /skills/review\nRelative paths in this skill are relative to this base directory.\nNote: file list is sampled.\n\n<skill_files>\n<file>/skills/review/info.md</file>\n</skill_files>\n</skill_content>';
   assertEquals(

@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { fileImagePartID, outcomeTime, promptTextBlocks } from "@otk/protocol";
+import { outcomeTime } from "./native-outcome-time.ts";
+import type { NativeSessionView } from "./session-view.ts";
+import { nativeSource, referenceSources, sourceRef } from "./native-source.ts";
+import { fileImagePartID } from "./image-reads.ts";
+import { promptTextBlocks } from "@otk/protocol";
 import { markdown } from "@otk/content";
+import type { PartFact, TokenFact } from "@otk/contract";
 import type {
   Activity,
   ActivityParameter,
   ActivityState,
   Message,
   Part,
-  ReportedTokens,
   RunStatus,
 } from "@otk/protocol";
 import type { NativeMessage, NativeSession } from "./messages.ts";
 import { session } from "./metadata.ts";
 import { mapTool, shellFailure } from "./tool-interpretation.ts";
-import { nativeSource, sourceRef } from "./native-source.ts";
-import { referenceSources } from "@otk/protocol";
 import { subagentBody } from "./tool-results.ts";
 import { helperFailure } from "./request-failure.ts";
 import { opencodeV2SessionID as ids, optionalSessionID } from "./ids.ts";
@@ -56,7 +58,7 @@ export const reported = (value: unknown): number | null =>
     value <= Number.MAX_SAFE_INTEGER
     ? value
     : null;
-export function tokens(value: unknown): ReportedTokens {
+export function tokens(value: unknown): TokenFact {
   const t = record(value), c = record(t.cache);
   const count = (v: unknown): number | null =>
     Number.isSafeInteger(v) && Number(v) >= 0 ? Number(v) : null;
@@ -69,7 +71,7 @@ export function tokens(value: unknown): ReportedTokens {
 }
 export function completeTokens(
   value: unknown,
-): import("@otk/protocol").Tokens | undefined {
+): TokenFact<number> | undefined {
   const t = tokens(value);
   return t.input !== null && t.output !== null && t.reasoning !== null &&
       t.cache.read !== null && t.cache.write !== null
@@ -83,7 +85,7 @@ export function completeTokens(
 }
 export function mapSession(
   raw: NativeSession,
-): import("@otk/protocol").ContentSession {
+): NativeSessionView {
   return {
     ...session(raw),
     selection: {
@@ -199,12 +201,19 @@ function nativeOutcomeTime(raw: NativeMessage) {
 /** Total native-record classifier. Snapshot, live, inbox and recovery use it. */
 export const interruptionRecord = "opencode-v2/interrupted";
 
+type NativeTextPart =
+  & Pick<PartFact, "id" | "source">
+  & (
+    | { kind: "text"; synthetic: boolean }
+    | { kind: "reasoning"; title?: string; time: NonNullable<PartFact["time"]> }
+  );
+
 export function mapMessage(
   raw: NativeMessage,
   sessionID: string,
   context: MessageContext,
   textPart?: (
-    shell: import("@otk/harness").TextPartIdentity,
+    shell: NativeTextPart,
     text: string,
     ended: boolean,
   ) => Part,

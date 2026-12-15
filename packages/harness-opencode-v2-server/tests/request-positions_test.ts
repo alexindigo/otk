@@ -4,7 +4,7 @@ import {
 } from "../../../tests/support/transcript-publication.ts";
 import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
 import { assertEquals } from "@std/assert";
-import type { MessagePolicy } from "@otk/protocol";
+import type { MessagePolicy } from "../native-policies.ts";
 import { V2RequestRetention } from "../request-retention.ts";
 import type { V2Event } from "../stream.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";

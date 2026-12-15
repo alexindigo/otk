@@ -201,13 +201,6 @@ export async function readProviderMember<K extends keyof ProviderReadKinds>(
   read: ReaderGateway,
   legacy: () => Promise<ProviderReadKinds[K]["result"]>,
 ): Promise<ProviderReadKinds[K]["result"]> {
-  if (kind === "messages.get") {
-    // This codec carries the contract result unchanged, with no legacy reader.
-    return await read({
-      member: kind,
-      input,
-    }) as ProviderReadKinds[K]["result"];
-  }
   if (
     kind !== "identity.batch" && !providerReadKinds.includes(kind as ReadKind)
   ) {

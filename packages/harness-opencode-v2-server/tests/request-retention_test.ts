@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
-import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
-import { legacyRecordStorage } from "../../../tests/support/record-storage.ts";
+import {
+  legacyRecordStorage,
+  testPluginRecords,
+} from "../../../tests/support/record-storage.ts";
 import { resources, tempDir, test } from "../../../tests/support/resources.ts";
 import { HelperEdges } from "../helper-edges.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";
@@ -13,9 +15,8 @@ import {
 
 test("V2 contract storage opens existing instance records without rewriting them and retires only the selected records", async () => {
   const root = await tempDir("v2-contract-storage-");
-  const db = new OtkDb(root, [pluginStorageMigrations], { busyms: 1000 });
-  resources().defer("retained storage", () => db.close());
-  const store = new PluginStore(db);
+  const { store, close } = testPluginRecords(root);
+  resources().defer("retained storage", close);
   const instance = { id: "old", pluginNamespace: "frozen" };
   const legacy = store.scopeInstance(instance);
   const isolated = store.scopeInstance({ id: "new" });
@@ -63,10 +64,10 @@ test("V2 contract storage opens existing instance records without rewriting them
 
 test("V2 placement revision is durable and changes only when an existing index position changes", async () => {
   const root = await tempDir("v2-request-revision-"), sid = "revision/session";
-  let db = new OtkDb(root, [pluginStorageMigrations], { busyms: 1000 });
+  let db = testPluginRecords(root);
   const revision = (owner: V2RequestRetention) => owner.revision(sid);
   try {
-    const own = new PluginStore(db).scope("opencode-v2-server"),
+    const own = db.store.scope("opencode-v2-server"),
       port = legacyRecordStorage(own),
       owner = new V2RequestRetention(() => port);
     await owner.initialize();
@@ -115,9 +116,9 @@ test("V2 placement revision is durable and changes only when an existing index p
     );
     await owner.close();
     db.close();
-    db = new OtkDb(root, [pluginStorageMigrations], { busyms: 1000 });
+    db = testPluginRecords(root);
     const reopenedPort = legacyRecordStorage(
-      new PluginStore(db).scope("opencode-v2-server"),
+      db.store.scope("opencode-v2-server"),
     );
     const reopened = new V2RequestRetention(() => reopenedPort);
     await reopened.initialize();
@@ -132,9 +133,9 @@ test("V2 placement revision is durable and changes only when an existing index p
 
 test("V2 request schema survives SQLite reopen and identical hostile-plugin names remain isolated", async () => {
   const root = await tempDir("v2-request-retention-");
-  let db = new OtkDb(root, [pluginStorageMigrations], { busyms: 1000 });
+  let db = testPluginRecords(root);
   try {
-    const storage = new PluginStore(db),
+    const storage = db.store,
       own = storage.scope("opencode-v2-server"),
       other = storage.scope("fake-plugin"),
       port = legacyRecordStorage(own),
@@ -165,8 +166,8 @@ test("V2 request schema survives SQLite reopen and identical hostile-plugin name
     }
     await retention.close();
     db.close();
-    db = new OtkDb(root, [pluginStorageMigrations], { busyms: 1000 });
-    const scopes = new PluginStore(db),
+    db = testPluginRecords(root);
+    const scopes = db.store,
       scope = legacyRecordStorage(scopes.scope("opencode-v2-server"));
     const limits: number[] = [];
     const reopened = new V2RequestRetention(() => ({

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { TurnTimingAccumulator } from "../native-turn-timing.ts";
 import { assert, assertEquals, assertNotEquals } from "@std/assert";
 import fixture from "./migrated-history-fixture.json" with { type: "json" };
 import { mapMessage, mapTool } from "../map.ts";
 import type { NativeMessage } from "../messages.ts";
-import { TurnTimingAccumulator } from "@otk/harness";
 import { timingEvidence } from "../turn-timing.ts";
 import { scalarMessage } from "../transcript-reads.ts";
 const tools = (fixture.v2 as unknown as NativeMessage[]).flatMap((m) =>

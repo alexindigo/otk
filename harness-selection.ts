@@ -23,7 +23,8 @@ import {
   NeedsRecovery,
   recordedDockerConfig,
 } from "@otk/containers";
-import { OTHER_CONTAINER_PROGRAM } from "@otk/protocol";
+import { OperationFailure, OTHER_CONTAINER_PROGRAM } from "@otk/protocol";
+import { hostedFailure } from "./core/reports/contract-failure.ts";
 
 type StockHarnessSelection =
   | { kind: "opencode-v1"; version: string }
@@ -243,12 +244,14 @@ export async function selectHarness(
     );
   } catch (error) {
     signal?.throwIfAborted();
+    const failure = hostedFailure(error);
     // An explicit backend selection is not a readiness gate. Keep V1's cached
     // metadata and reconnect lifetime available while native health is unknown.
     // A positively detected V2 mismatch still rejects below; 401 stays plain.
     if (
       type === "opencode-v1" &&
-      !(error instanceof HarnessError && error.code === "authentication")
+      !(failure instanceof OperationFailure &&
+        failure.code === "authentication")
     ) {
       return { kind: "opencode-v1", version: "unknown" };
     }

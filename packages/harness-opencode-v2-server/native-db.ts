@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { NativeMetadata } from "./native-metadata.ts";
+import type { TerminalEvidence } from "./terminal-evidence.ts";
+import type { SessionListInput } from "./session-lists.ts";
 import { DatabaseSync } from "node:sqlite";
 import type { SessionID, SessionIdentityFact } from "@otk/contract";
 import { cachedStatements } from "./sqlite-statements.ts";
-import type { ProjectSeed } from "@otk/harness";
-import type {
-  SessionListInput,
-  SessionMetadata,
-  TerminalEvidence,
-} from "@otk/protocol";
+import type { ProjectSeed } from "./project-facts.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { type SessionFacts, terminalFacts } from "./metadata.ts";
 import { sessionRecencySql } from "./recency.ts";
@@ -165,7 +163,7 @@ export class V2NativeDb {
       ...(typeof row.strategy === "string" ? { strategy: row.strategy } : {}),
     }));
   }
-  #metadata(row: Record<string, unknown>): SessionMetadata {
+  #metadata(row: Record<string, unknown>): NativeMetadata {
     const terminal = terminalFacts(
       row.time_idle,
       row.idle_outcome,
@@ -219,7 +217,7 @@ export class V2NativeDb {
       },
     };
   }
-  lookup(keys: readonly string[]): SessionMetadata[] {
+  lookup(keys: readonly string[]): NativeMetadata[] {
     this.observe?.("identity");
     return this.db.prepare(
       `SELECT ${this.#projection()} FROM session_v2 s JOIN json_each(?) wanted ON s.id=wanted.value ORDER BY s.id`,
@@ -229,7 +227,7 @@ export class V2NativeDb {
       );
   }
   /** Only proven finishes are startup supervision demand, never an idle catalog. */
-  terminals(after: string, limit: number): SessionMetadata[] {
+  terminals(after: string, limit: number): NativeMetadata[] {
     this.observe?.("supervision-terminals");
     return this.db.prepare(
       `SELECT * FROM (SELECT ${this.#projection()} FROM session_v2 s WHERE s.id>?) WHERE (time_idle>0 AND idle_outcome IN ('succeeded','failed','interrupted')) OR (parent_id IS NULL AND terminal>0) ORDER BY id LIMIT ?`,
@@ -334,7 +332,7 @@ export class V2NativeDb {
     input: SessionListInput,
     before: { updated: number; id: string } | undefined,
     limit: number,
-  ): SessionMetadata[] {
+  ): NativeMetadata[] {
     // A parent identity is global, even when a child moved to another checkout.
     const filters = typeof input.parentID === "string" ? [] : ["s.directory=?"],
       values: (string | number | null)[] = typeof input.parentID === "string"
@@ -375,7 +373,7 @@ export class V2NativeDb {
     directories: readonly string[],
     before: { updated: number; id: string } | undefined,
     limit: number,
-  ): SessionMetadata[] {
+  ): NativeMetadata[] {
     const rows = this.db.prepare(
       `SELECT ${this.#projection()} FROM session_v2 s WHERE s.directory IN (SELECT value FROM json_each(?)) AND (? IS NULL OR (${
         sessionRecencySql(this.columns, this.messageClocks)

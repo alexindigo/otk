@@ -10,8 +10,8 @@ import {
   assertStrictEquals,
 } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import { createTranscriptProjection } from "@otk/client";
-import type { MessagePolicy } from "@otk/protocol";
+import { observeTranscript } from "../../../tests/support/transcript-observation.ts";
+import type { MessagePolicy } from "../native-policies.ts";
 import type { V2Client } from "../client.ts";
 import { mapMessage } from "../map.ts";
 import {
@@ -58,7 +58,7 @@ function fakeHistory(retryms = 1000) {
   const failure: { next?: Error } = {};
   const diagnostics: unknown[] = [];
   const gets: string[] = [];
-  const projection = createTranscriptProjection();
+  const { projection, content } = observeTranscript();
   const reads: { limit: number; cursor?: string }[] = [];
   const session = {
     id: "ses_history",
@@ -128,9 +128,7 @@ function fakeHistory(retryms = 1000) {
           input.cutoff,
         ),
       ),
-    content: (_id, op) => {
-      projection.apply(op);
-    },
+    content,
     diagnostic: (error) => {
       diagnostics.push(error);
     },

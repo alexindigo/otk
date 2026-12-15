@@ -8,6 +8,7 @@ import {
   assertRejects,
 } from "@std/assert";
 import { OperationFailure } from "@otk/protocol";
+import { hostedFailure } from "../../core/reports/contract-failure.ts";
 import { assertIdentityFields } from "../support/identity-assertions.ts";
 import {
   discoverV2,
@@ -912,7 +913,7 @@ Deno.test({
         testPublication(settings.messages),
         undefined,
         (error) => {
-          if (error instanceof OperationFailure) unavailable++;
+          if (hostedFailure(error) instanceof OperationFailure) unavailable++;
         },
         (input, init) => {
           const url = new URL(

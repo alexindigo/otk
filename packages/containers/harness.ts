@@ -425,26 +425,7 @@ export function createDockerHarness(
           try {
             return await prompt.prompt(...args);
           } catch (error) {
-            const commands = instance.loginCommands;
-            if (
-              commands.length && error instanceof OperationFailure &&
-              error.outcome === "rejected" && providerAuth(error.cause)
-            ) {
-              const reason = `${
-                error.facts?.reason ?? "Provider authentication failed"
-              }\nLog in: ${commands.join("; ")}`;
-              throw new OperationFailure(
-                error.outcome,
-                error.code,
-                error.cause,
-                {
-                  ...error.facts,
-                  reason,
-                },
-                error.diagnosticID,
-              );
-            }
-            throw error;
+            throw providerLoginFailure(error, instance.loginCommands);
           }
         },
       },
@@ -488,9 +469,32 @@ export function createDockerHarness(
   };
 }
 
-// V2's public rejection carries structured provider metadata on its cause.
-// Do not infer authentication from prose or an arbitrary 401.
-function providerAuth(cause: unknown): boolean {
+/** A configured login hint belongs only to an explicitly classified provider failure. */
+function providerLoginFailure(
+  error: unknown,
+  commands: readonly string[],
+): unknown {
+  if (
+    !commands.length || !(error instanceof OperationFailure) ||
+    error.outcome !== "rejected" ||
+    !(error.providerLoginRequired || hasProviderAuthCause(error.cause))
+  ) return error;
+  return new OperationFailure(
+    error.outcome,
+    error.code,
+    error.cause,
+    {
+      ...error.facts,
+      reason: `${
+        error.facts?.reason ?? "Provider authentication failed"
+      }\nLog in: ${commands.join("; ")}`,
+    },
+    error.diagnosticID,
+  );
+}
+
+/** Older harnesses may still attach their structured provider failure directly. */
+function hasProviderAuthCause(cause: unknown): boolean {
   if (!cause || typeof cause !== "object") return false;
   const value = cause as { _tag?: string; detail?: { kind?: string } };
   return value.detail?.kind === "ProviderAuthError" ||

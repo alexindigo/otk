@@ -29,7 +29,6 @@ import type {
   ImagesAttachmentInput,
   ImagesAttachmentResult,
   ImagesListInput,
-  MessagesGetInput,
   ReaderReadInput,
   SessionID,
   SessionIdentitiesInput,
@@ -883,15 +882,6 @@ export class DigestBridge implements DigestPort {
       const { id, turnID } = input as UsageReadInput;
       const detail = await this.detail(id, turnID, signal);
       return { served: true, value: usageReadFacts(detail) };
-    }
-
-    if (member === "messages.get") {
-      const value = await this.read(member, input as MessagesGetInput, {
-        owner: `message:${crypto.randomUUID()}`,
-        priority: "user",
-        signal,
-      });
-      return { served: true, value };
     }
 
     if (member === "images.attachment") {

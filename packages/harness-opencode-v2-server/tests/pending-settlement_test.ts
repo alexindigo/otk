@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
 import { assertEquals, assertRejects } from "@std/assert";
-import type { ContentOp } from "@otk/protocol";
-import { OperationFailure } from "@otk/protocol";
+import type { SessionID } from "@otk/contract";
+import type { PendingObservation } from "../pending-facts.ts";
 import type { V2Client } from "../client.ts";
-import { V2Pending } from "../pending.ts";
-import { emptyContent, reduce } from "@otk/client";
+import { pendingReport, V2Pending } from "../pending.ts";
+import { opencodeV2SessionID as ids } from "../ids.ts";
+import { observeRequestProjection } from "../../../tests/support/request-observation.ts";
 
 for (const kind of ["permission", "form", "question"] as const) {
   Deno.test(`a retired ${kind} route does not confirm settlement while a reply is in flight`, async () => {
@@ -89,31 +91,39 @@ Deno.test("a permission retirement cannot expire behind newer request settlement
 });
 
 Deno.test("request projection replacement cannot orphan a question", () => {
-  let content = emptyContent();
-  const owner = new V2Pending(() => undefined!, () => undefined, (_id, op) => {
-    content = reduce(content, op);
-  });
   const location = { directory: "/repo" };
-  owner.acceptForm(location, {
-    id: "q",
-    sessionID: "child",
-    metadata: { kind: "question" },
-    fields: [{ key: "q0", type: "string" }],
+  const observation = observeRequestProjection(
+    ids.encode("child") as SessionID,
+    location.directory,
+  );
+  const owner = new V2Pending(() => undefined!, () => undefined, (id, op) => {
+    const report = pendingReport(observation.stream, id, op);
+    if (report) observation.accept(report);
   });
-  assertEquals(content.questions.length, 1);
-  owner.acceptForm(location, {
-    id: "q",
-    sessionID: "child",
-    fields: [{ key: "ok", type: "boolean" }],
-  });
-  assertEquals(content.questions, []);
-  owner.settle("form", "q", "child");
-  assertEquals(content.forms, []);
+  try {
+    owner.acceptForm(location, {
+      id: "q",
+      sessionID: "child",
+      metadata: { kind: "question" },
+      fields: [{ key: "q0", type: "string" }],
+    });
+    assertEquals(observation.content.questions.length, 1);
+    owner.acceptForm(location, {
+      id: "q",
+      sessionID: "child",
+      fields: [{ key: "ok", type: "boolean" }],
+    });
+    assertEquals(observation.content.questions, []);
+    owner.settle("form", "q", "child");
+    assertEquals(observation.content.forms, []);
+  } finally {
+    observation.close();
+  }
 });
 
 for (const local of [false, true]) {
   Deno.test(`V2 settled permissions cannot return through stale inventories or events: local=${local}`, async () => {
-    const events: ContentOp[] = [];
+    const events: PendingObservation[] = [];
     const client = {
       effect: (run: (api: unknown) => Promise<void>) =>
         run({
@@ -155,7 +165,7 @@ for (const local of [false, true]) {
   });
   for (const sessionID of ["ses_one", "global"]) {
     Deno.test(`V2 settled forms cannot return through stale inventories or events: local=${local}, owner=${sessionID}`, async () => {
-      const events: ContentOp[] = [];
+      const events: PendingObservation[] = [];
       const client = {
         effect: (run: (api: unknown) => Promise<void>) =>
           run({

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { OperationFailure } from "@otk/protocol";
+import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
 import type { ActionOperation } from "./client.ts";
 import type { OpenCodeClient, V2Client } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";

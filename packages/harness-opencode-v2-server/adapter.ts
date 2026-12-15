@@ -1,4 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { NativeMetadata } from "./native-metadata.ts";
+import type { PublicFailureFact as PublicFailure } from "@otk/contract";
+import type { NativeSessionView } from "./session-view.ts";
+import { latestTerminal, type TerminalEvidence } from "./terminal-evidence.ts";
+import {
+  sessionListFacts,
+  type SessionListInput,
+  sessionListScope,
+  V2SessionLists,
+} from "./session-lists.ts";
+import {
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
 import { projectEditor } from "./project-edit.ts";
 import { readLocalProjects } from "./local-projects.ts";
 import { V2ProjectSeeds } from "./project-seeds.ts";
@@ -27,28 +41,19 @@ import type {
   Storage,
   StreamID,
 } from "@otk/contract";
-import { reviewActivity } from "@otk/harness";
-import {
-  type DigestPolicy,
-  type DigestPort,
-  HarnessError,
-  type ProviderReadPort,
-  SessionErrors,
-} from "@otk/harness";
-import type {
-  ContentSession,
-  SessionListInput,
-  SessionMetadata,
-} from "@otk/protocol";
+import { reviewActivity } from "./activity-review.ts";
+import type { DigestPort, ProviderReadPort } from "@otk/harness";
 import {
   type ErrorObservation,
-  latestTerminal,
-  OperationFailure,
-  type PublicFailure,
   sessionErrorMessage,
-  StoppedError,
-  type TerminalEvidence,
-} from "@otk/protocol";
+  SessionErrors,
+} from "./session-errors.ts";
+import type {
+  AttachmentPolicy,
+  DigestPolicy,
+  EventDispatchPressure,
+  MessagePolicy,
+} from "./native-policies.ts";
 import { type DiscoveredService, discoverV2 } from "./discovery.ts";
 import {
   type DeliveryObservation,
@@ -72,11 +77,6 @@ import {
   session,
   type SessionFacts,
 } from "./metadata.ts";
-import {
-  sessionListFacts,
-  sessionListScope,
-  V2SessionLists,
-} from "./session-lists.ts";
 import { applyStartupChunks } from "./startup-chunks.ts";
 import { V2Catalogs } from "./catalogs.ts";
 import { Transcript } from "./transcript.ts";
@@ -114,10 +114,10 @@ export interface OpencodeV2ServerConfig {
     reconnectmax: number;
     heartbeattimeout: number;
   };
-  messages: import("@otk/protocol").MessagePolicy;
+  messages: MessagePolicy;
   digest?: DigestPolicy;
   catalogs?: { pending: number; concurrency: number };
-  attachments?: import("@otk/protocol").AttachmentPolicy;
+  attachments?: AttachmentPolicy;
   claude?: ClaudeExternalRuntime;
   toolSignIns?: V2Providers["tools"];
   report: ReportPort;
@@ -148,6 +148,10 @@ function transcriptRead<T>(
   read: () => Promise<T>,
 ): Promise<T> {
   return sessionRead(signal, read, "The message read could not be completed.");
+}
+
+function startupCancelled(): DOMException {
+  return new DOMException("Opencode V2 bootstrap stopped", "AbortError");
 }
 
 /** Managed-service connection, native identity and capability composition. */
@@ -297,7 +301,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     readonly diagnostic: (error: unknown) => void = () => {},
     fetcher: typeof fetch = fetch,
     reads?: ProviderReadPort,
-    dispatch?: (pressure: import("@otk/harness").EventDispatchPressure) => void,
+    dispatch?: (pressure: EventDispatchPressure) => void,
     readonly phase?: (phase: string) => void,
   ) {
     const digest = this.digest = reads && "start" in reads
@@ -738,7 +742,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     });
     const cancelled = Promise.withResolvers<never>();
     const cancel = () => {
-      cancelled.reject(new StoppedError("Opencode V2 bootstrap stopped"));
+      cancelled.reject(startupCancelled());
       void this.#stop().catch(this.diagnostic);
     };
     signal.addEventListener("abort", cancel, { once: true });
@@ -750,11 +754,11 @@ export class OpencodeV2ServerAdapter implements Adapter {
       ]);
       signal.throwIfAborted();
       if (this.#run !== run) {
-        throw new StoppedError("Opencode V2 bootstrap stopped");
+        throw startupCancelled();
       }
       if (digest) await Promise.race([digest.start(), cancelled.promise]);
       if (this.#run !== run) {
-        throw new StoppedError("Opencode V2 bootstrap stopped");
+        throw startupCancelled();
       }
       if (digest) this.phase?.("digest-worker-online");
       await Promise.race([this.stream.start(), cancelled.promise]);
@@ -928,8 +932,8 @@ export class OpencodeV2ServerAdapter implements Adapter {
     id: string,
     signal: AbortSignal | undefined,
     project: (
-      value: Omit<ContentSession, "revert">,
-      evidence: SessionMetadata,
+      value: Omit<NativeSessionView, "revert">,
+      evidence: NativeMetadata,
     ) => T,
   ): Promise<T[]> {
     const native = ids.decode(id), result: T[] = [], seen = new Set<string>();
@@ -1027,7 +1031,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     });
   }
   #upsert(
-    entry: SessionMetadata,
+    entry: NativeMetadata,
     errors = this.#errors.snapshot(entry.id),
   ): void {
     if (!this.#run) return;
@@ -1088,7 +1092,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       this.#observeDelivery(entry.parentID, terminal.terminal);
     }
   }
-  #publishMetadata(entry: SessionMetadata): void {
+  #publishMetadata(entry: NativeMetadata): void {
     if (!this.#run) return;
     const fact = reportedSession(entry);
     this.#cache.remember(fact, entry);
@@ -1140,7 +1144,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     }).finally(() => this.#deliveryWrites.delete(write));
     this.#deliveryWrites.add(write);
   }
-  #sessionErrors<T extends ContentSession>(value: T): T {
+  #sessionErrors<T extends NativeSessionView>(value: T): T {
     const errorState = this.#errors.snapshot(value.id);
     return { ...value, errorState, error: sessionErrorMessage(errorState) };
   }
@@ -1240,7 +1244,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       this.#errors.settled(token);
     }
   }
-  #merge(row: SessionMetadata): void {
+  #merge(row: NativeMetadata): void {
     const current = this.#cache.row(row.id);
     if (current && current.timeUpdated > row.timeUpdated) {
       row = {
@@ -1269,7 +1273,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     });
   }
   #execution(
-    entry: SessionMetadata,
+    entry: NativeMetadata,
     ended?: number,
     _alreadyObserved = false,
   ): void {
@@ -1304,7 +1308,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
 
   #completion = new Map<
     string,
-    NonNullable<NonNullable<SessionMetadata["activity"]>["completion"]>
+    NonNullable<NonNullable<NativeMetadata["activity"]>["completion"]>
   >();
   #completionReads = new Map<string, { terminal: number }>();
   #completionCandidates = new Map<string, number>();
@@ -1434,7 +1438,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
   }
   async #deleted(
     id: string,
-    metadata: SessionMetadata | undefined,
+    metadata: NativeMetadata | undefined,
     generation: number,
   ): Promise<void> {
     if (generation !== this.#generation) return;
@@ -1464,7 +1468,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       });
     }
   }
-  #metadata(raw: SessionFacts, busy: boolean): SessionMetadata {
+  #metadata(raw: SessionFacts, busy: boolean): NativeMetadata {
     busy ||= this.#shells.busy(raw.id);
     const mapped = metadata(raw);
     return {

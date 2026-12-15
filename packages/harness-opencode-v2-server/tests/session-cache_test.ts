@@ -11,7 +11,7 @@ Deno.test("V2 remembers its own report and evidence, not admitted index projecti
     permissions: { keys: ["approval"], fresh: true },
   };
   const retry = { attempt: 2, message: "Retrying", next: 4 };
-  const row: ReturnType<typeof metadata> = {
+  const row = {
     id: "opcv2-child",
     parentID: "opcv2-parent",
     title: "Native title",
@@ -34,6 +34,10 @@ Deno.test("V2 remembers its own report and evidence, not admitted index projecti
       error: "Failed",
       errorState: { revision: 7, observations: [] },
     },
+  } satisfies ReturnType<typeof metadata> & {
+    owner: string;
+    hierarchyRevision: number;
+    activity: { permissions: typeof activity.permissions };
   };
   const native = new V2SessionCache();
   const fact = reportedSession(row);
@@ -55,7 +59,11 @@ Deno.test("V2 remembers its own report and evidence, not admitted index projecti
     [row.id],
   );
   const own = native.row(row.id)!;
-  assertEquals([own.owner, own.hierarchyRevision, own.activity?.permissions], [
+  assertEquals([
+    Reflect.get(own, "owner"),
+    Reflect.get(own, "hierarchyRevision"),
+    own.activity && Reflect.get(own.activity, "permissions"),
+  ], [
     undefined,
     undefined,
     undefined,

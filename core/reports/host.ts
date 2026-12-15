@@ -29,9 +29,9 @@ import {
   HarnessError,
   type HarnessSink,
   isSessionNotFound,
-  markSessionNotFound,
   type TranscriptIngress,
 } from "@otk/harness";
+import { hostedFailure, operationResult } from "./contract-failure.ts";
 import {
   ascendingID,
   compareTranscriptVersion,
@@ -46,6 +46,7 @@ import {
   type PromptInput,
   type PromptReceipt,
   type SessionMetadata,
+  StoppedError,
 } from "@otk/protocol";
 import {
   ReaderGenerations,
@@ -155,7 +156,7 @@ function hostedCall(
     operation: {
       intent: operation.key.key,
       beforeEffect: function beforeEffect() {
-        return operation.beforeEffect();
+        return operationResult(operation.beforeEffect());
       },
       async checkpoint(input) {
         const receipt = encodeContractCheckpoint(
@@ -164,7 +165,7 @@ function hostedCall(
             diagnostic({ report: "checkpoint", error });
           },
         );
-        await operation.checkpoint(receipt.kind, receipt);
+        await operationResult(operation.checkpoint(receipt.kind, receipt));
       },
       progress({ text }) {
         operation.progress({
@@ -173,49 +174,17 @@ function hostedCall(
         });
       },
       wait({ until }) {
-        return operation.wait?.(until) ?? until;
+        return operationResult(operation.wait?.(until) ?? until);
       },
     },
   };
-}
-
-function wireFailure(error: unknown): unknown {
-  if (
-    typeof error !== "object" || error === null || !("outcome" in error) ||
-    !("code" in error) || typeof error.code !== "string" ||
-    !("text" in error) || typeof error.text !== "string"
-  ) return error;
-  const { outcome, code, text } = error;
-  const facts = "facts" in error && typeof error.facts === "object" &&
-      error.facts !== null
-    ? error.facts
-    : undefined;
-  const publicFacts = {
-    reason: text,
-    ...(facts && "recovery" in facts && typeof facts.recovery === "string" &&
-      { recovery: facts.recovery }),
-    ...(facts && "status" in facts && typeof facts.status === "number" &&
-      { status: facts.status }),
-  };
-  if (
-    outcome === "rejected" && code === "session" && facts &&
-    "sessionAbsent" in facts && facts.sessionAbsent === true
-  ) {
-    return markSessionNotFound(new HarnessError("session", text, publicFacts));
-  }
-  return new OperationFailure(
-    outcome === "unavailable" || outcome === "rejected" ? outcome : "unknown",
-    code,
-    undefined,
-    publicFacts,
-  );
 }
 
 async function contractResult<T>(result: Promise<T>): Promise<T> {
   try {
     return await result;
   } catch (error) {
-    throw wireFailure(error);
+    throw hostedFailure(error);
   }
 }
 
@@ -881,6 +850,7 @@ export function hostContractAdapter(
         });
         return;
       }
+      const startupSignal = life.signal;
       try {
         if (storage && options.adapterStorage) {
           await importInstanceRecords(
@@ -901,8 +871,10 @@ export function hostContractAdapter(
         }, call()));
         started = true;
       } catch (error) {
+        const stopped = startupSignal.aborted &&
+          error instanceof DOMException && error.name === "AbortError";
         await detach();
-        throw error;
+        throw stopped ? new StoppedError(error.message) : error;
       }
       const capability = adapter.capabilities?.["index.background"];
       if (registration.reader && capability && options.reader) {
@@ -1367,7 +1339,7 @@ export function hostContractAdapter(
               );
               return commit && { boundaryID: commit.boundaryID, at: commit.at };
             } catch (error) {
-              throw wireFailure(error);
+              throw hostedFailure(error);
             }
           },
         },

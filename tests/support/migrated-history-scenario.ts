@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { fixtureResultMessage } from "./transcript-observation.ts";
 import {
   mapMessage,
   type NativeMessage,
@@ -26,7 +27,7 @@ export async function migratedHistoryScenario() {
   const messages = (fixtureData.v2 as unknown as NativeMessage[]).flatMap(
     (m, order) => {
       const value = mapMessage(m, sessionID, { order, replyTo: "prompt" });
-      return value?.role === "assistant" ? [value] : [];
+      return value?.role === "assistant" ? [fixtureResultMessage(value)] : [];
     },
   );
   const timing = new TurnTimingAccumulator();

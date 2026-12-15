@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { PromptInput } from "../submission-facts.ts";
+import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
+import { ascendingID } from "../native-identity.ts";
 import { assert, assertEquals, assertMatch, assertRejects } from "@std/assert";
-import {
-  ascendingID,
-  type OperationContext,
-  OperationFailure,
-  type PromptInput,
-  type ReceiptData,
-} from "@otk/protocol";
+import type { ActionOperation } from "../native-operation.ts";
 import { V2Client } from "../client.ts";
 import { preparePrompt, V2Prompt } from "../prompt.ts";
 import { selectAction, sessionActions } from "../session-actions.ts";
@@ -17,6 +14,8 @@ import {
   selectionChanges,
 } from "../selection.ts";
 import type { NativeSession } from "../messages.ts";
+
+type ReceiptData = Parameters<ActionOperation["checkpoint"]>[1];
 
 const sessionID = "opcv2-ses_root", messageID = "msg_target";
 function missingMessage(id = messageID) {
@@ -227,7 +226,7 @@ function fixture(variant = "default", staleBusy = false) {
     queued = false,
     race = false;
   const submissions: { sessionID: string; messageID: string }[] = [];
-  const operation: OperationContext = {
+  const operation: ActionOperation = {
     signal: new AbortController().signal,
     beforeEffect() {
       fence++;
@@ -239,9 +238,7 @@ function fixture(variant = "default", staleBusy = false) {
     },
     progress() {},
     key: {
-      clientID: "fixture",
       key: "prompt",
-      window: "test",
       origin: "composer",
     },
   };
@@ -324,7 +321,7 @@ function fixture(variant = "default", staleBusy = false) {
   );
   return {
     prompt: {
-      prompt(input: PromptInput, operation?: OperationContext) {
+      prompt(input: PromptInput, operation?: ActionOperation) {
         return prompt.prompt({
           ...input,
           messageID: input.messageID ?? ascendingID("msg"),

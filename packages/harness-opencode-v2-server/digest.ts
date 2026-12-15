@@ -1,4 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { NativeMetadata } from "./native-metadata.ts";
+import type { SessionListInput, SessionListResult } from "./session-lists.ts";
+import type { NativeCatalogReaders } from "./catalog-facts.ts";
+import type { ImageAttachmentInput } from "./image-reads.ts";
+
+import { TurnTimingAccumulator } from "./native-turn-timing.ts";
+import { DigestImages } from "./digest-images.ts";
+import {
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
 import type { DatabaseSync } from "node:sqlite";
 import type {
   MessagesGetInput,
@@ -13,31 +24,19 @@ import type {
 import {
   type Derived,
   derivedValue,
-  type DigestDelta,
   type HelperProgress,
   type HelperSummary,
   knownDerived,
-  OperationFailure,
-  type SessionMetadata,
-  type TurnUsageSnapshot,
-  UsageLedger,
-  type UsageSummary,
-} from "@otk/protocol";
+} from "./native-derived.ts";
 import {
-  type DigestBudget,
-  type DigestExecution,
-  DigestImages,
-  type DigestJob,
-  type DigestPolicy,
-  type DigestPublication,
-  type DigestSink,
-  type DirtySession,
-  HarnessError,
-  type ProjectSeed,
-  type ProviderReaders,
-  type TranscriptMetadata,
-  TurnTimingAccumulator,
-} from "@otk/harness";
+  attachNativeUsageTools,
+  collectNativeUsageCalls,
+  type DigestDelta,
+  type TurnUsageSnapshot,
+  type UsageSummary,
+} from "./native-usage.ts";
+import type { AttachmentPolicy, DigestPolicy } from "./native-policies.ts";
+import type { ProjectSeed } from "./project-facts.ts";
 import {
   type NativeReadAdmission,
   NativeReadiness,
@@ -66,17 +65,14 @@ import { apiImageAttachment, sqlImageAttachment } from "./task-images.ts";
 import { Messages, type NativeSession, SCAN_ROWS } from "./messages.ts";
 import { millis, record, reported, text, tokens } from "./map.ts";
 import { toolProgress } from "./tool-interpretation.ts";
-import {
-  DeliveryIndex,
-  type DeliveryPage,
-  type DeliveryWitness,
-} from "@otk/harness";
-import { scanDeliveries } from "./delivery.ts";
+import { DeliveryIndex, type DeliveryPage } from "./delivery-index.ts";
+import { type DeliveryWitness, scanDeliveries } from "./delivery.ts";
 import {
   type DeliveryObservation,
   DeliveryObservations,
 } from "./delivery-observations.ts";
 import {
+  type NativeTranscriptMetadata,
   type ScalarMessage,
   scalarMessage,
   TranscriptReads,
@@ -92,15 +88,74 @@ export interface V2NativeConfig {
   serviceFile: string;
   db: string;
   requestms: number;
-  attachments: import("@otk/protocol").AttachmentPolicy;
+  attachments: AttachmentPolicy;
 }
+/** The native scan only consumes work identity, a row allowance and row accounting. */
+interface DigestBoundary {
+  messageID: string;
+  created: number;
+}
+interface DigestJob {
+  provider: string;
+  sessionID: string;
+  updated: number;
+  revision: number;
+  directory?: string;
+  backfill?: "high";
+  projection?: "helper";
+  interruptible?: boolean;
+  boundary?: DigestBoundary;
+  cursor?: string;
+  messages?: string[];
+}
+interface DigestBudget {
+  rows: number;
+  until: number;
+}
+interface DigestExecution {
+  rows?(examined: number): void;
+}
+interface DigestPublication {
+  sessionID: string;
+  revision: number;
+  delta: DigestDelta;
+  metadata?: NativeMetadata;
+  replay?: boolean;
+}
+interface DeliveryRequest {
+  sessionID: string;
+  revision?: number;
+  reason?: string;
+  metadata?: NativeMetadata;
+  messages?: string[];
+  delivery?: { witnesses?: DeliveryWitness[]; refresh?: boolean };
+}
+type NativeReaders = Partial<
+  & NativeCatalogReaders
+  & ReturnType<HistoryReader["readers"]>
+  & {
+    "images.attachment"(
+      input: ImageAttachmentInput,
+      signal: AbortSignal,
+    ): ReturnType<typeof apiImageAttachment>;
+    "images.list"(
+      input: Parameters<DigestImages["page"]>[0],
+      signal: AbortSignal,
+    ): Promise<ReturnType<DigestImages["page"]>>;
+    "sessions.list"(
+      input: SessionListInput,
+      signal: AbortSignal,
+    ): Promise<SessionListResult>;
+  }
+>;
+
 export interface V2DigestStorage {
   sql: Pick<DatabaseSync, "prepare">;
   transaction<T>(run: () => T): T;
   read(
     id: string,
   ): {
-    metadata: SessionMetadata;
+    metadata: NativeMetadata;
     summary: DigestDelta["summary"];
     deleted: DigestDelta["deleted"];
     helper?: HelperSummary;
@@ -108,12 +163,12 @@ export interface V2DigestStorage {
   turn(id: string, turn: string): Derived<UsageSummary> | undefined;
   known(): Iterable<
     {
-      metadata: SessionMetadata;
+      metadata: NativeMetadata;
       summary: DigestDelta["summary"];
       deleted: DigestDelta["deleted"];
     }
   >;
-  write(metadata: SessionMetadata, delta: DigestDelta): void;
+  write(metadata: NativeMetadata, delta: DigestDelta): void;
   publish(value: DigestPublication): void | Promise<void>;
   /** One credited publication for a bounded set committed together. */
   publishAll?(values: readonly DigestPublication[]): Promise<void>;
@@ -122,14 +177,14 @@ export interface V2DigestStorage {
 export interface V2DigestReadiness {
   records?: import("@otk/contract").Storage;
   requestTranscript?(id: string): void;
-  demanded?(metadata: SessionMetadata): void;
+  demanded?(metadata: NativeMetadata): void;
   work?(ms: number): void;
   wait?<T>(value: Promise<T>, join?: boolean): Promise<T>;
   ioWait?: WaitForNativeRead;
   admission?: NativeReadAdmission;
-  listed?(rows: readonly SessionMetadata[], signal: AbortSignal): Promise<void>;
+  listed?(rows: readonly NativeMetadata[], signal: AbortSignal): Promise<void>;
   prefetchList?(
-    input: import("@otk/protocol").SessionListInput,
+    input: SessionListInput,
     read: (signal: AbortSignal) => Promise<void>,
   ): void;
 }
@@ -175,7 +230,7 @@ type TerminalScan = ReaderSource & {
   ids: Set<SessionID>;
   seen: Set<string>;
   ancestors: Set<string>;
-  terminals?: SessionMetadata[];
+  terminals?: NativeMetadata[];
   parents: Set<string>;
   deliveryAfter?: string;
   terminalsDone: boolean;
@@ -193,9 +248,9 @@ type DeliveryWork = {
 };
 type ReaderDeliveryPage = DeliveryPage & { retiredParent?: string };
 /** The same worker/scheduler/native permission as V1; no second SQL owner. */
-export class OpencodeV2DigestSink implements DigestSink {
+export class OpencodeV2DigestSink {
   readonly identity = "opencode-v2-server";
-  readonly readers: ProviderReaders;
+  readonly readers: NativeReaders;
   readonly #transcripts: OpencodeV2TranscriptDigestSink;
   readonly #lists = new V2SessionLists();
   #native?: V2NativeDb;
@@ -364,7 +419,7 @@ export class OpencodeV2DigestSink implements DigestSink {
     );
   }
 
-  observeDelivery(dirty: DirtySession): void {
+  observeDelivery(dirty: DeliveryRequest): void {
     const { sessionID, delivery } = dirty;
     const work = this.#observeDelivery(
       sessionID,
@@ -555,7 +610,7 @@ export class OpencodeV2DigestSink implements DigestSink {
       throw error;
     }
 
-    let rows: SessionMetadata[];
+    let rows: NativeMetadata[];
     if (cut.preferDelivery && !cut.ancestors.size) {
       await this.#loadDeliveryObservations(limit, signal);
       this.#check(signal, cut.connection);
@@ -694,7 +749,7 @@ export class OpencodeV2DigestSink implements DigestSink {
 
   #terminalFacts(
     native: V2NativeDb,
-    rows: readonly SessionMetadata[],
+    rows: readonly NativeMetadata[],
     revoked = new Set<string>(),
     retired?: string,
   ): SessionFact[] {
@@ -773,7 +828,7 @@ export class OpencodeV2DigestSink implements DigestSink {
     this.#native?.close();
     this.#native = undefined;
   }
-  #preparedReaders(readers: ProviderReaders): ProviderReaders {
+  #preparedReaders(readers: NativeReaders): NativeReaders {
     return Object.fromEntries(
       Object.entries(readers).map((
         [kind, read],
@@ -800,7 +855,7 @@ export class OpencodeV2DigestSink implements DigestSink {
           );
         }
       }]),
-    ) as ProviderReaders;
+    ) as NativeReaders;
   }
   #check(signal: AbortSignal, connection = this.#connection): void {
     signal.throwIfAborted();
@@ -909,7 +964,7 @@ export class OpencodeV2DigestSink implements DigestSink {
     this.#check(signal);
   }
   #list(
-    input: import("@otk/protocol").SessionListInput,
+    input: SessionListInput,
     signal: AbortSignal,
   ) {
     return this.#lists.readFrom(input, signal, async () => {
@@ -1003,7 +1058,7 @@ export class OpencodeV2DigestSink implements DigestSink {
   }
   /** Commit one bounded metadata page, then publish its new identities once. */
   async #remember(
-    rows: readonly SessionMetadata[],
+    rows: readonly NativeMetadata[],
     signal: AbortSignal,
     apiFacts: readonly SessionFacts[] = [],
   ): Promise<void> {
@@ -1046,12 +1101,12 @@ export class OpencodeV2DigestSink implements DigestSink {
   async hydrate(
     wanted: readonly string[],
     signal: AbortSignal,
-  ): Promise<SessionMetadata[]> {
+  ): Promise<NativeMetadata[]> {
     const connection = this.#connection,
       { client } = await this.#prepare(signal);
     const pending = [...new Set(wanted)],
       seen = new Set<string>(),
-      result: SessionMetadata[] = [];
+      result: NativeMetadata[] = [];
     pending.forEach(ids.decode);
     while (pending.length) {
       this.#check(signal, connection);
@@ -1122,7 +1177,7 @@ export class OpencodeV2DigestSink implements DigestSink {
   }
   catalog(
     signal: AbortSignal,
-  ): Promise<{ entries: SessionMetadata[]; authoritative: boolean }> {
+  ): Promise<{ entries: NativeMetadata[]; authoritative: boolean }> {
     this.#check(signal);
     return Promise.resolve({ entries: [], authoritative: false });
   }
@@ -1130,7 +1185,7 @@ export class OpencodeV2DigestSink implements DigestSink {
     signal: AbortSignal,
     items = this.policy.batch,
     sourceChanged?: () => void,
-  ): Promise<{ entries: SessionMetadata[]; complete: boolean }> {
+  ): Promise<{ entries: NativeMetadata[]; complete: boolean }> {
     this.#check(signal);
     if (!this.#activeDirectories.size) return { entries: [], complete: true };
     const connection = this.#connection,
@@ -1139,7 +1194,7 @@ export class OpencodeV2DigestSink implements DigestSink {
     if (this.#discoveryComplete) return { entries: [], complete: true };
     const directories = [...this.#activeDirectories],
       limit = Math.min(200, items);
-    let rows: SessionMetadata[],
+    let rows: NativeMetadata[],
       apiFacts: readonly SessionFacts[] = [],
       complete: boolean,
       nextCursor: string | undefined;
@@ -1241,8 +1296,8 @@ export class OpencodeV2DigestSink implements DigestSink {
     turns: readonly string[],
     signal: AbortSignal,
     cutoff?: string,
-    boundary?: import("@otk/harness").DigestBoundary,
-  ): Promise<TranscriptMetadata> {
+    boundary?: DigestBoundary,
+  ): Promise<NativeTranscriptMetadata> {
     return this.#transcripts.transcriptMetadata(
       id,
       turns,
@@ -1255,7 +1310,7 @@ export class OpencodeV2DigestSink implements DigestSink {
     connection: number,
     id: string,
     revision: number,
-    metadata?: SessionMetadata,
+    metadata?: NativeMetadata,
   ): Promise<void> {
     if (connection === this.#connection) {
       if (this.#client) {
@@ -1314,10 +1369,10 @@ interface Scan {
   target_offset: number;
 }
 /** Selected by the application's one worker: no serving-isolate SQLite owner. */
-export class OpencodeV2TranscriptDigestSink implements DigestSink {
+export class OpencodeV2TranscriptDigestSink {
   readonly #images: DigestImages;
   readonly identity = "opencode-v2-server";
-  readonly readers: ProviderReaders;
+  readonly readers: NativeReaders;
   readonly messages: Messages;
   readonly transcript: TranscriptReads;
   #provenNative?: V2NativeDb;
@@ -1375,38 +1430,6 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
         if (!complete) this.readiness.requestTranscript?.(input.id);
         return Promise.resolve(this.#images.page(input, complete));
       },
-      "opcv2.helper.progress": async (input, signal) => {
-        const raw = await this.#ensure(input.sessionID, signal);
-        const source = this.#source, connection = this.#connection;
-        const result = await this.transcript.helperProgress(
-          input.sessionID,
-          signal,
-        );
-        this.source.check(signal);
-        if (source !== this.#source || connection !== this.#connection) {
-          throw new Error("V2 helper source changed");
-        }
-        return {
-          ...result,
-          progress: result.progress.state !== "known"
-            ? result.progress
-            : knownDerived(
-              {
-                ...result.progress.value,
-                time: {
-                  start: millis(raw.time.created),
-                  ...(raw.time.idle &&
-                      millis(raw.time.idle) >= millis(raw.time.busy)
-                    ? { end: millis(raw.time.idle) }
-                    : {}),
-                },
-              },
-              `${input.sessionID}@${source}`,
-              0,
-              !!raw.time.idle && millis(raw.time.idle) >= millis(raw.time.busy),
-            ),
-        };
-      },
     };
   }
   async getMessage(
@@ -1440,7 +1463,7 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
       if (error instanceof V2MissingSession) {
         const facts = {
           ...error.facts,
-          sessionAbsent: true,
+          sessionAbsent: true as const,
         };
         throw new OperationFailure("rejected", error.code, error, facts);
       }
@@ -1549,8 +1572,8 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
   async hydrate(
     keys: readonly string[],
     signal: AbortSignal,
-  ): Promise<SessionMetadata[]> {
-    const rows: SessionMetadata[] = [];
+  ): Promise<NativeMetadata[]> {
+    const rows: NativeMetadata[] = [];
     for (const id of new Set(keys)) {
       const raw = await this.#ensure(id, signal), entry = metadata(raw);
       this.#seed(entry);
@@ -1559,7 +1582,7 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
     }
     return rows;
   }
-  #seed(entry: SessionMetadata): void {
+  #seed(entry: NativeMetadata): void {
     if (this.storage.read(entry.id)) return;
     this.storage.transaction(() =>
       this.storage.write(entry, {
@@ -1573,21 +1596,21 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
   // keyed index/list provider; these compatibility ports leave it unacquired.
   catalog(
     _signal: AbortSignal,
-  ): Promise<{ entries: SessionMetadata[]; authoritative: boolean }> {
+  ): Promise<{ entries: NativeMetadata[]; authoritative: boolean }> {
     return Promise.resolve({ entries: [], authoritative: false });
   }
   projects(
     _signal: AbortSignal,
     _publish?: (
-      rows: import("@otk/harness").ProjectSeed[],
+      rows: ProjectSeed[],
     ) => Promise<void>,
     _directory?: string,
-  ): Promise<{ projects: import("@otk/harness").ProjectSeed[] }> {
+  ): Promise<{ projects: ProjectSeed[] }> {
     return Promise.resolve({ projects: [] });
   }
   discover(
     _signal: AbortSignal,
-  ): Promise<{ entries: SessionMetadata[]; complete: boolean }> {
+  ): Promise<{ entries: NativeMetadata[]; complete: boolean }> {
     return Promise.resolve({ entries: [], complete: true });
   }
   discoveryProject(_directory: string, _active: boolean): void {}
@@ -1624,7 +1647,7 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
       !this.#helperValidated.has(id) ||
       this.storage.read(id)?.helper?.state !== "ready";
   }
-  async #commit(entry: SessionMetadata, delta: DigestDelta): Promise<void> {
+  async #commit(entry: NativeMetadata, delta: DigestDelta): Promise<void> {
     this.storage.transaction(() => this.storage.write(entry, delta));
     await this.storage.publish({
       sessionID: entry.id,
@@ -1634,7 +1657,7 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
     });
   }
   async #commitHelper(
-    entry: SessionMetadata,
+    entry: NativeMetadata,
     helper: HelperProgress & { state: HelperSummary["state"] },
   ): Promise<void> {
     const saved = this.storage.read(entry.id), previous = saved?.helper;
@@ -1815,7 +1838,7 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
     job: DigestJob,
     budget: DigestBudget,
     raw: NativeSession,
-    entry: SessionMetadata,
+    entry: NativeMetadata,
     source: string,
     scan: Scan,
     rows: ScalarMessage[],
@@ -2129,50 +2152,21 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
   async #stored(
     id: string,
     signal: AbortSignal,
-    turn?: string,
+    turn: string,
   ): Promise<ScalarMessage[]> {
     const values: ScalarMessage[] = [];
     let after = -Number.MAX_SAFE_INTEGER;
     for (;;) {
       signal.throwIfAborted();
       const rows = this.storage.sql.prepare(
-        `SELECT seq,scalar FROM opcv2_transcript_header WHERE session_id=? AND seq>? ${
-          turn === undefined ? "" : "AND turn_id=?"
-        } ORDER BY seq LIMIT ?`,
-      ).all(
-        ...(turn === undefined
-          ? [id, after, this.policy.batch]
-          : [id, after, turn, this.policy.batch]),
-      );
+        "SELECT seq,scalar FROM opcv2_transcript_header WHERE session_id=? AND seq>? AND turn_id=? ORDER BY seq LIMIT ?",
+      ).all(id, after, turn, this.policy.batch);
       for (const r of rows) values.push(JSON.parse(String(r.scalar)));
       if (rows.length < this.policy.batch) break;
       after = Number(rows.at(-1)!.seq);
       await this.#yield(signal);
     }
     return values;
-  }
-  async #ledger(
-    id: string,
-    signal: AbortSignal,
-    turn?: string,
-  ): Promise<UsageLedger> {
-    const ledger = new UsageLedger(id, [], "reported");
-    const settled = turn !== undefined && this.#turnTerminal(id, turn);
-    for (const row of await this.#stored(id, signal, turn)) {
-      if (row.usage) {
-        if (settled && row.timing) {
-          const timing = new TurnTimingAccumulator();
-          timing.add({ ...row.timing, terminal: true });
-          row.usage = {
-            ...row.usage,
-            completed: true,
-            timing: timing.result(),
-          };
-        }
-        ledger.upsert(row.usage);
-      }
-    }
-    return ledger;
   }
   async detail(
     id: string,
@@ -2191,28 +2185,27 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
       );
       await this.#yield(signal);
     }
-    const ledger = await this.#ledger(id, signal, turnID),
-      calls = ledger.detail(turnID);
-    const labels = this.transcript.tools(id, calls.calls.map((c) => c.id));
-    if (labels) {
-      for (const row of labels) {
-        ledger.tool(row.messageID, row.tool);
-      }
-    }
-    const detail = ledger.detail(
+    const settled = this.#turnTerminal(id, turnID);
+    const rows = await this.#stored(id, signal, turnID);
+    const calls = collectNativeUsageCalls(rows, turnID, settled);
+    const labels = this.transcript.tools(id, calls.map((call) => call.id));
+    attachNativeUsageTools(calls, labels ?? []);
+    return {
+      sessionID: id,
       turnID,
-      this.storage.read(id)?.summary.revision ?? 0,
-    );
-    detail.summary = this.#coveredTurn(id, turnID).value;
-    return detail;
+      revision: this.storage.read(id)?.summary.revision ?? 0,
+      aggregation: "reported",
+      summary: this.#coveredTurn(id, turnID).value,
+      calls,
+    };
   }
   async transcriptMetadata(
     id: string,
     turns: readonly string[],
     signal: AbortSignal,
     cutoff?: string,
-    boundary?: import("@otk/harness").DigestBoundary,
-  ): Promise<TranscriptMetadata> {
+    boundary?: DigestBoundary,
+  ): Promise<NativeTranscriptMetadata> {
     const raw = await this.#ensure(id, signal, false);
     // Native facts certify the requested page. The rebuildable usage scan's
     // publication credits and lifetime belong to the digest scheduler, not
@@ -2353,7 +2346,7 @@ export class OpencodeV2TranscriptDigestSink implements DigestSink {
     connection: number,
     id: string,
     revision: number,
-    entry?: SessionMetadata,
+    entry?: NativeMetadata,
   ): Promise<void> {
     ids.decode(id);
     if (connection !== this.#connection) return;

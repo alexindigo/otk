@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
 import type {
   AdapterCapabilities,
   LocationRequestsReport,
@@ -8,24 +9,23 @@ import type {
   StreamID,
 } from "@otk/contract";
 import { directoryPath } from "./contract-workspace.ts";
-import {
-  belongsToSession,
-  type FormAnswer,
-  type FormRequest,
-  type FormsCapability,
-  OperationFailure,
-  type PermissionReply,
-  type PermissionRequest,
-  type PermissionsCapability,
-  type QuestionRequest,
-  type SessionLookup,
-} from "@otk/protocol";
+import { belongsToSession, type SessionLookup } from "./session-ancestry.ts";
+import type {
+  FormAnswer,
+  FormField,
+  FormRequest,
+  FormsCapability,
+  PendingObservation,
+  PermissionRequest,
+  PermissionsCapability,
+  QuestionRequest,
+  QuestionsCapability,
+} from "./pending-facts.ts";
 import {
   type ActionOperation,
   callAction,
   callRead,
   errorTag,
-  type NativeActions,
   type OpenCodeClient,
   permissionDecision,
   permissionOptions,
@@ -170,20 +170,13 @@ export class V2Pending {
       request: FormRequest;
       native: string;
       location: Location;
-      question?: import("@otk/protocol").QuestionRequest;
+      question?: QuestionRequest;
     }
   >();
   #listeners = new Set<() => void>();
-  readonly permissions: Omit<PermissionsCapability, "replyPermission"> & {
-    replyPermission(
-      input: Omit<PermissionReply, "sessionID"> & { sessionID?: string },
-      operation?: ActionOperation,
-    ): Promise<void>;
-  };
-  readonly forms: NativeActions<FormsCapability>;
-  readonly questions: NativeActions<
-    import("@otk/protocol").QuestionsCapability
-  >;
+  readonly permissions: PermissionsCapability;
+  readonly forms: FormsCapability;
+  readonly questions: QuestionsCapability;
   readonly contract: PendingPorts = {
     permissions: {
       list: ({ id }, call) =>
@@ -250,7 +243,7 @@ export class V2Pending {
     readonly entry: SessionLookup,
     readonly changed: (
       sessionID: string,
-      op: import("@otk/protocol").ContentOp,
+      op: PendingObservation,
     ) => void,
     readonly observed: (
       sessionID: string,
@@ -956,7 +949,7 @@ export class V2Pending {
           ...(field.default === undefined
             ? {}
             : { default: Number(field.default) }),
-        } as import("@otk/protocol").FormField
+        } as FormField
         : structuredClone(field)
     );
     const request: FormRequest = {
@@ -975,30 +968,29 @@ export class V2Pending {
         (field.type === "string" || field.type === "multiselect") &&
         !field.hidden && !field.when?.length
       );
-    const question: import("@otk/protocol").QuestionRequest | undefined =
-      compatible
-        ? {
-          id: raw.id,
-          sessionID: ids.encode(raw.sessionID),
-          questions: fields.map((field) => {
-            if (
-              field.type !== "string" && field.type !== "multiselect"
-            ) {
-              throw new Error("Invalid question projection");
-            }
-            return {
-              header: field.title,
-              text: field.description ?? field.title ?? field.key,
-              options: (field.options ?? []).map((o) => ({
-                label: o.label,
-                description: o.description,
-              })),
-              multiple: field.type === "multiselect",
-              custom: !!field.custom,
-            };
-          }),
-        }
-        : undefined;
+    const question: QuestionRequest | undefined = compatible
+      ? {
+        id: raw.id,
+        sessionID: ids.encode(raw.sessionID),
+        questions: fields.map((field) => {
+          if (
+            field.type !== "string" && field.type !== "multiselect"
+          ) {
+            throw new Error("Invalid question projection");
+          }
+          return {
+            header: field.title,
+            text: field.description ?? field.title ?? field.key,
+            options: (field.options ?? []).map((o) => ({
+              label: o.label,
+              description: o.description,
+            })),
+            multiple: field.type === "multiselect",
+            custom: !!field.custom,
+          };
+        }),
+      }
+      : undefined;
     if (question) request.presentation = "question";
     return { request, question };
   }

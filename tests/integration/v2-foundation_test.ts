@@ -224,7 +224,12 @@ Deno.test({
         "No opencode service is running",
       );
       const app = await SidecarTest.start(native);
-      const health = await (await fetch(app.url + "/api/health")).json();
+      // HTTP health is available before the managed adapter reports its version.
+      const health = await waitFor(
+        async () => (await fetch(app.url + "/api/health")).json(),
+        ({ harness }) =>
+          typeof harness?.version === "string" && harness.version !== "unknown",
+      );
       assertEquals(health.harness, {
         kind: "opencode-v2-server",
         version: "2.2.6",

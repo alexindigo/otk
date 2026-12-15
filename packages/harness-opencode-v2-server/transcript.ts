@@ -1,44 +1,55 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { isAssistantTerminal, isRealPrompt } from "./native-message-state.ts";
+import type { PublicFailureFact as PublicFailure } from "@otk/contract";
+import { outcomeTime } from "./native-outcome-time.ts";
+import type { NativeSessionView } from "./session-view.ts";
+import type { NativeSourceViewFact, SessionFailureFact } from "@otk/contract";
+import type { RequestOrigin } from "./native-operation.ts";
+import type { AppliedSelection } from "./selection-plan.ts";
+import { sessionErrorMessage } from "./session-errors.ts";
+import {
+  nativeSource,
+  parseSourceRef,
+  referenced,
+  sourceAt,
+  sourceFailure,
+} from "./native-source.ts";
+import { QuestionTurnWatch } from "./question-turns.ts";
+import {
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
 import type {
   MessagesListResult,
   MessagesSnapshotResult,
   ReplyRangeFact,
 } from "@otk/contract";
 import {
-  HarnessError,
-  QuestionTurnWatch,
-  readTranscriptPage,
-} from "@otk/harness";
-import type {
-  HarnessCore,
-  TranscriptIngress,
-  TranscriptObservation,
-} from "@otk/harness";
-import {
   compareMessages,
-  isAssistantTerminal,
-  isRealPrompt,
-  knownDerived,
   MAX_MESSAGE_CURSOR_LENGTH,
-  mergePromptSelection,
   MESSAGE_PAGE_SIZE,
-  OperationFailure,
-  outcomeTime,
-  randomID,
-  sessionErrorMessage,
-  sourceAt,
-} from "@otk/protocol";
+} from "./native-page-order.ts";
 import type {
+  ClockedContent,
+  ContentClock,
   ContentOp,
   LatestPrompt,
   Message,
   MessagePage,
-  MessagePolicy,
   Part,
   RevertCommit,
   RevertCommitCapability,
   TranscriptInvalidation,
+  TranscriptVersion,
 } from "@otk/protocol";
+import type { MessagePolicy } from "./native-policies.ts";
+import {
+  type Derived,
+  type HelperSummary,
+  knownDerived,
+} from "./native-derived.ts";
+import type { UsageSummary } from "./native-usage.ts";
+import type { CatalogAgent } from "./catalog-facts.ts";
 import { errorTag, type V2Client, V2MissingSession } from "./client.ts";
 import {
   eventMessage,
@@ -69,12 +80,6 @@ import {
 import { mapTool } from "./tool-interpretation.ts";
 import { HelperEdges } from "./helper-edges.ts";
 import { requestFailureRecord } from "./request-failure.ts";
-import {
-  nativeSource,
-  parseSourceRef,
-  referenced,
-  sourceFailure,
-} from "./native-source.ts";
 import {
   positionOrder,
   requestKey,
@@ -120,8 +125,8 @@ interface Baseline {
   /** Monotone API presentation frontier; events never scan acquired history. */
   order?: number;
   source?: string;
-  presentation?: import("@otk/protocol").ContentSession;
-  notices?: import("@otk/protocol").PublicFailure[];
+  presentation?: NativeSessionView;
+  notices?: PublicFailure[];
 }
 
 /** A current composer sends against the actual native session, not a historical
@@ -131,10 +136,11 @@ function currentPrompt(
   prompt?: LatestPrompt,
 ): LatestPrompt | undefined {
   if (!prompt || raw.revert?.messageID || !raw.model) return prompt;
-  return mergePromptSelection(prompt, {
+  return {
+    ...prompt,
     model: { provider: raw.model.providerID, model: raw.model.id },
     variant: raw.model.variant,
-  });
+  };
 }
 interface Cursor {
   v: 3;
@@ -272,9 +278,106 @@ function decode(token: string): Cursor {
     );
   }
 }
+type FixtureTextPart = Extract<Part, { kind: "text" | "reasoning" }>;
+type FixtureTextIdentity =
+  | Omit<Extract<FixtureTextPart, { kind: "text" }>, "blocks" | "stream">
+  | Omit<Extract<FixtureTextPart, { kind: "reasoning" }>, "blocks" | "stream">;
+type FixtureObservation = Exclude<ContentOp, { op: "part.blocks" }>;
+
+/** Direct fixtures borrow the host's real publication and replay owner. */
+interface FixturePublication {
+  readonly replay: {
+    clock(id: string): ContentClock;
+    version(id: string): TranscriptVersion;
+    revisions(
+      id: string,
+      messageIDs: readonly string[],
+    ): Record<string, number>;
+    observeWitness(id: string, messageID: string): void;
+    retireView(id: string): boolean;
+    capture(id: string): {
+      readonly from: ContentClock;
+      seal(): { clock: ContentClock; events: ClockedContent[] };
+      release(): void;
+    };
+    delivery: {
+      record(input: {
+        sessionID: string;
+        operation: ContentOp["op"];
+        state: "unsubscribed";
+        messageID?: string;
+      }): void;
+    };
+  };
+  bind(
+    emit: (id: string, op: ContentOp, clock?: ContentClock) => void,
+    decoratePart: (part: Part, messageID: string) => Part,
+  ): void;
+  publish(id: string, event: FixtureObservation): void;
+  retain(id: string, event: FixtureObservation): void;
+  source(
+    partID: string,
+    id: string,
+    messageID: string,
+    checkpoint?: string,
+  ): string | undefined;
+  subscriptions(id: string, count: number): void;
+  sessionEnded(
+    id: string,
+    state: "idle" | "error" | "aborted" | "deleted",
+  ): void;
+  resetClock(id?: string): void;
+  release(id?: string): void;
+  invalidate(id?: string): TranscriptInvalidation;
+  rebind(retained: (id: string, message: string, part: string) => void): void;
+  disconnect(): void;
+  replyRemoved(id: string, messageID: string): void;
+  replyEnded(id: string, messageID: string): void;
+  replyOpened(id: string, messageID: string): void;
+  observePart(
+    id: string,
+    messageID: string,
+    part: FixtureTextIdentity,
+    checkpoint: () => { text: string },
+    ended?: boolean,
+  ): FixtureTextPart;
+  overlay(message: Message): Message;
+  checkpoint(id: string): void;
+  pageCatchup(
+    events: readonly ClockedContent[],
+    recovering: MessagePage["recovering"],
+  ): ClockedContent[];
+  part(
+    id: string,
+    messageID: string,
+    partID: string,
+  ): FixtureTextPart | undefined;
+  append(id: string, messageID: string, partID: string, delta: string): boolean;
+  open(
+    id: string,
+    messageID: string,
+    part: FixtureTextIdentity,
+    text: string,
+  ): FixtureTextPart;
+  partEnded(
+    id: string,
+    messageID: string,
+    part: FixtureTextIdentity,
+    text: string,
+  ): FixtureTextPart;
+  ownerLost(): void;
+  stop(): void;
+}
+
 /** Direct legacy fixtures still exercise the pre-host wire projection. */
 interface LegacyTranscriptFixtureOptions {
-  publication: TranscriptIngress;
+  publication: FixturePublication;
+  projectPart(part: Part): Part;
+  readPage(
+    id: string,
+    signal: AbortSignal | undefined,
+    read: () => Promise<MessagePage>,
+  ): Promise<MessagePage>;
   coverage?(
     sessionID: string,
     turns: readonly string[],
@@ -289,35 +392,43 @@ interface LegacyTranscriptFixtureOptions {
   content(
     session: string,
     event: ContentOp,
-    clock?: import("@otk/protocol").ContentClock,
+    clock?: ContentClock,
   ): void;
   invalidated(value: TranscriptInvalidation): void;
-  heldRepair?(id: string, target: import("@otk/harness").HeldRepair): void;
+  heldRepair?(
+    id: string,
+    target:
+      | { kind: "message"; messageID: string }
+      | { kind: "revert"; boundaryID?: string }
+      | { kind: "compaction" },
+  ): void;
   summaries?(
     id: string,
     turns: readonly string[],
-  ): Record<
-    string,
-    import("@otk/protocol").Derived<import("@otk/protocol").UsageSummary>
-  >;
-  helper?(id: string): import("@otk/protocol").HelperSummary | undefined;
+  ): Record<string, Derived<UsageSummary>>;
+  helper?(id: string): HelperSummary | undefined;
   requestHelper?(id: string): void;
   agents?(
     directory: string,
     signal: AbortSignal,
-  ): Promise<readonly import("@otk/protocol").CatalogAgent[]>;
+  ): Promise<readonly CatalogAgent[]>;
 }
+
+type NativeSnapshotScope = NonNullable<
+  import("@otk/contract").MessagesSnapshotInput["scope"]
+>;
+type FixtureSnapshotScope = NativeSnapshotScope & { validate?: boolean };
 
 /** One demand-owned native transcript lifetime for pages, source and prefetch. */
 export class Transcript {
   readonly #reports?: V2TranscriptReports;
   readonly #legacy?: LegacyTranscriptFixtureOptions;
   readonly colors?: AgentColors;
-  get replay(): TranscriptIngress["replay"] {
+  get replay(): FixturePublication["replay"] {
     return this.publication.replay;
   }
   /** Only direct legacy fixtures have a publication owner. */
-  get publication(): TranscriptIngress {
+  get publication(): FixturePublication {
     const value = this.#legacy?.publication;
     if (!value) throw new Error("No legacy transcript fixture");
     return value;
@@ -360,7 +471,7 @@ export class Transcript {
     { session: string; controller: AbortController; task: Promise<void> }
   >();
   #lifetime = new AbortController();
-  #archiveGeneration = randomID();
+  #archiveGeneration = crypto.randomUUID();
   #archiveBoundaries = new Map<string, string>();
   #archiveEpoch(id: string): string {
     const { generation, revision } = this.replay.version(id);
@@ -369,7 +480,7 @@ export class Transcript {
   #nativeArchiveKey(id: string): string {
     let key = this.#archiveBoundaries.get(id);
     if (!key) {
-      key = `${this.#archiveGeneration}:${randomID()}`;
+      key = `${this.#archiveGeneration}:${crypto.randomUUID()}`;
       this.#archiveBoundaries.set(id, key);
     }
     return key;
@@ -440,7 +551,7 @@ export class Transcript {
     string,
     { controller: AbortController; dirty: boolean }
   >();
-  #helperProgress = new Map<string, import("@otk/protocol").HelperSummary>();
+  #helperProgress = new Map<string, HelperSummary>();
   #own<T>(task: Promise<T>): Promise<T> {
     this.#tasks.add(task);
     void task.then(
@@ -452,7 +563,7 @@ export class Transcript {
   start(): void {
     if (this.#lifetime.signal.aborted) {
       this.#lifetime = new AbortController();
-      this.#archiveGeneration = randomID();
+      this.#archiveGeneration = crypto.randomUUID();
     }
     this.#checking = true;
     for (const [id, work] of this.#history) this.#armHistory(id, work);
@@ -780,7 +891,7 @@ export class Transcript {
         /** Live context recovery enriches an existing observation, never an archive read. */
         recoveredFailure?(
           id: string,
-          failure: import("@otk/protocol").PublicFailure,
+          failure: PublicFailure,
         ): void;
       }
       & ({
@@ -935,7 +1046,7 @@ export class Transcript {
     id: string,
     ref: string,
     signal: AbortSignal,
-  ): Promise<import("@otk/protocol").NativeSourceView> {
+  ): Promise<NativeSourceViewFact> {
     let value: ReturnType<typeof parseSourceRef>;
     try {
       value = parseSourceRef(ref);
@@ -1060,7 +1171,7 @@ export class Transcript {
       },
     };
   }
-  #publish(id: string, event: TranscriptObservation): void {
+  #publish(id: string, event: FixtureObservation): void {
     if (!this.#lifetime.signal.aborted) {
       event = this.#causalEvent(id, event);
       if (this.#reports) {
@@ -1089,6 +1200,11 @@ export class Transcript {
       }
     }
     if (!this.#legacy) return;
+    if (event.op === "message.upsert") {
+      event = { ...event, message: this.#fixtureResultMessage(event.message) };
+    } else if (event.op === "part.upsert") {
+      event = { ...event, part: this.#legacy.projectPart(event.part) };
+    }
     if (!this.#subscriptions.has(id) || this.#lifetime.signal.aborted) {
       if (!this.#lifetime.signal.aborted) {
         const messageID = event.op === "message.upsert"
@@ -1112,7 +1228,7 @@ export class Transcript {
     this.publication.publish(id, event);
   }
   /** Diagnostics share the transcript clock and page catchup with body events. */
-  error(id: string, state: import("@otk/protocol").SessionErrorState): void {
+  error(id: string, state: SessionFailureFact): void {
     if (this.#reports) {
       this.#reports.transcript(id, { state: { failure: state } });
       return;
@@ -1299,23 +1415,6 @@ export class Transcript {
     }
   }
 
-  retainArchiveWitness(
-    id: string,
-    messageIDs: readonly string[],
-  ): ReturnType<NonNullable<HarnessCore["retainArchiveWitness"]>> {
-    ids.decode(id);
-    const witness = this.replay.retainWitness(id, messageIDs);
-    return {
-      ...witness,
-      release: () => {
-        if (!witness.release() || this.#subscriptions.has(id)) return;
-        const boundary = this.#boundaryUses.get(id);
-        if (boundary) boundary.retire = true;
-        else this.#releaseBoundary(id);
-      },
-    };
-  }
-
   /** A page or admitted delivery borrows the baseline, not the live subscription. */
   async #withBoundary<T>(
     id: string,
@@ -1455,7 +1554,7 @@ export class Transcript {
   disconnect(): void {
     if (this.#reports) this.#reports.releaseText();
     else this.#legacy?.publication.disconnect();
-    this.#archiveGeneration = randomID();
+    this.#archiveGeneration = crypto.randomUUID();
     this.#archiveBoundaries.clear();
     this.#retireBaseline();
     this.#releaseShellLookups();
@@ -1488,7 +1587,7 @@ export class Transcript {
     if (changed && baseline) {
       this.#baselines.set(id, {
         raw,
-        cursorKey: randomID(),
+        cursorKey: crypto.randomUUID(),
         controller: new AbortController(),
         contexts: new Map(),
       });
@@ -1592,7 +1691,7 @@ export class Transcript {
           }
           const value = {
             raw,
-            cursorKey: randomID(),
+            cursorKey: crypto.randomUUID(),
             controller,
             contexts: new Map<string, MessageContext>(),
           };
@@ -1819,14 +1918,22 @@ export class Transcript {
     }
     return this.#reports ? mapped : this.publication.overlay(mapped);
   }
+  #fixtureResultMessage(message: Message): Message {
+    const legacy = this.#legacy;
+    return legacy
+      ? { ...message, parts: message.parts.map(legacy.projectPart) }
+      : message;
+  }
   page(
     id: string,
     before?: string,
     signal?: AbortSignal,
     publish?: (page: MessagePage) => void,
   ): Promise<MessagePage> {
+    const legacy = this.#legacy;
+    if (!legacy) throw new Error("No legacy transcript fixture");
     return this.#own(
-      readTranscriptPage(this.replay, id, signal, () =>
+      legacy.readPage(id, signal, () =>
         this.#withBoundary(
           id,
           signal,
@@ -1851,7 +1958,7 @@ export class Transcript {
     id: string,
     before?: string,
     signal?: AbortSignal,
-    scope?: import("@otk/protocol").MessageSnapshotScope,
+    scope?: FixtureSnapshotScope,
   ): Promise<MessagePage> {
     return this.#own(
       this.#withBoundary(
@@ -1911,7 +2018,7 @@ export class Transcript {
   }
   async #snapshotIDs(
     id: string,
-    scope: import("@otk/protocol").MessageSnapshotScope,
+    scope: FixtureSnapshotScope,
     signal: AbortSignal,
   ): Promise<MessagePage> {
     ids.decode(id);
@@ -1954,7 +2061,7 @@ export class Transcript {
     return {
       sessionID: id,
       session: { ...session, revertCommitted: this.revertCommit.latest(id) },
-      items,
+      items: items.map((message) => this.#fixtureResultMessage(message)),
       from,
       clock,
       revisions: scope.validate
@@ -1971,7 +2078,7 @@ export class Transcript {
   async #snapshotItems(
     id: string,
     owner: Baseline,
-    scope: NonNullable<import("@otk/contract").MessagesSnapshotInput["scope"]>,
+    scope: NativeSnapshotScope,
     signal: AbortSignal,
   ): Promise<Message[]> {
     const items: Message[] = [];
@@ -2441,7 +2548,7 @@ export class Transcript {
             ...session,
             revertCommitted: this.revertCommit.latest(id),
           },
-          items,
+          items: items.map((message) => this.#fixtureResultMessage(message)),
           older,
           helpers: {},
           recovering: [],
@@ -2455,7 +2562,7 @@ export class Transcript {
         items = items.map((m) => this.publication.overlay(m));
       }
       const covered = new Set(items.map((m) => m.id));
-      let notices: import("@otk/protocol").PublicFailure[] | undefined;
+      let notices: PublicFailure[] | undefined;
       if (!token) {
         const inbox = await this.reader.inbox(id, signal);
         signal.throwIfAborted();
@@ -2630,7 +2737,7 @@ export class Transcript {
         from: capture!.from,
         clock: sealed.clock,
         session: presentation,
-        items,
+        items: items.map((message) => this.#fixtureResultMessage(message)),
         older,
         prompt: currentPrompt(owner.raw, facts.metadata.prompt),
         catchup,
@@ -2871,7 +2978,7 @@ export class Transcript {
   async submission(
     sessionID: string,
     messageID: string,
-    origin: import("@otk/protocol").RequestOrigin = "composer",
+    origin: RequestOrigin = "composer",
   ): Promise<void> {
     await this.requests.observe({
       sessionID,
@@ -2885,7 +2992,7 @@ export class Transcript {
     event: V2Event,
     label?: string,
     parent: AbortSignal = this.#lifetime.signal,
-  ): Promise<import("@otk/protocol").PublicFailure | undefined> {
+  ): Promise<PublicFailure | undefined> {
     if (
       event.type !== "session.execution.failed" ||
       typeof event.data.sessionID !== "string"
@@ -3037,7 +3144,7 @@ export class Transcript {
       : undefined;
     signal.throwIfAborted();
     const origin = submission?.request?.origin as
-      | import("@otk/protocol").RequestOrigin
+      | RequestOrigin
       | undefined;
     if (previous?.outcome) {
       const known = previous.outcome;
@@ -3827,7 +3934,7 @@ export class Transcript {
           }
         }
       }
-      const selection: import("@otk/protocol").PromptSelection = {};
+      const selection: AppliedSelection = {};
       if (
         event.type === "session.agent.selected" && typeof d.agent === "string"
       ) selection.agent = d.agent;
@@ -4569,7 +4676,7 @@ export class Transcript {
       } as typeof tool.state;
       tool.time.completed = event.created ?? Date.now();
     }
-    const value = mapTool(tool);
+    const value = mapTool(tool, live.raw.id);
     const lookup = value.tool === "task" && value.status === "running" &&
         !value.childSessionID
       ? this.helperEdges.child(live.session, live.raw.id, value.callID)
@@ -4713,14 +4820,14 @@ export class Transcript {
       ? { ...part, call: { ...part.call, childSessionID } }
       : part;
   }
-  #helperSummary(child: string): import("@otk/protocol").HelperSummary {
+  #helperSummary(child: string): HelperSummary {
     return this.#helperProgress.get(child) ?? this.#legacy?.helper?.(child) ?? {
       state: "digesting",
       revision: 0,
       progress: { state: "pending" },
     };
   }
-  helper(child: string, summary: import("@otk/protocol").HelperSummary): void {
+  helper(child: string, summary: HelperSummary): void {
     // Scalar index changes invalidate only an existing viewer-owned read.
     // They never acquire helper bodies for idle/background aggregation.
     if (summary) this.#requestHelper(child, true);
@@ -4813,7 +4920,7 @@ export class Transcript {
   }
   #publishHelper(
     child: string,
-    summary: import("@otk/protocol").HelperSummary,
+    summary: HelperSummary,
   ): void {
     for (const link of this.#helperLinks.values()) {
       if (

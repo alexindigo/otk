@@ -461,7 +461,8 @@ path. Helper refresh and source outage retain the coherent count/current/time
 result independently of refresh state. Helper summaries use SQL count/current
 aggregates, at most one scalar row per admitted message, never the on-intent
 tool-detail reader or body API pages. Viewer-acquired parent/helper links
-separately borrow the transient `opcv2.helper.progress` read channel. Its
+separately read transient progress directly through
+`TranscriptReads.helperProgress` on the adapter's transcript reader. Its
 cancellable, bounded pages may use the API when SQL is unavailable; only scalar
 progress survives each page. Tool events refresh existing demand, never acquire
 an unviewed helper. The last parent viewer releases that read and fences late

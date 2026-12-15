@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { AgentColor, CatalogAgent } from "@otk/protocol";
+import type { AgentColor, CatalogAgent } from "./catalog-facts.ts";
 /** Optional transcript decoration borrows demanded catalogs; it never blocks a body page. */
 export class AgentColors {
   #resources = new Map<

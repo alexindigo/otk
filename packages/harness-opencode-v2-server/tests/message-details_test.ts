@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { mapFileDiffs, mapTool } from "../map.ts";
+import { nativeToolFact } from "../transcript-reports.ts";
+import { partFactToPart } from "../../../core/reports/bridge.ts";
 import { Messages } from "../messages.ts";
 import type { NativeMessage } from "../messages.ts";
 import type { V2Client } from "../client.ts";
@@ -44,9 +46,15 @@ const tool = (
   },
 });
 Deno.test("V2 typed source tools carry language and native working directory", () => {
-  const write = mapTool(
-    tool("write", { path: "/repo/source.py", content: "print(1)" }),
-  );
+  const part = partFactToPart({
+    id: "write",
+    kind: "tool",
+    call: nativeToolFact(mapTool(
+      tool("write", { path: "/repo/source.py", content: "print(1)" }),
+    )),
+  });
+  if (part.kind !== "tool") throw new Error("Expected a tool part");
+  const write = part.call;
   assertEquals(write.tool === "write" && write.lang, "python");
   const read = mapTool(
     tool(

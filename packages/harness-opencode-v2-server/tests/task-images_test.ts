@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { observedToolResult } from "../../../tests/support/transcript-observation.ts";
+import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
+import { assertHostedOperationRejects } from "../../../tests/support/hosted-failures.ts";
+import { DigestImages } from "../digest-images.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { opencodeV2DigestMigrations } from "../digest-migrations.ts";
@@ -7,7 +11,6 @@ import {
   sqlImageAttachment,
   sqlImageFacts,
 } from "../task-images.ts";
-import { DigestImages } from "@otk/harness";
 import { decodeBase64 } from "@std/encoding/base64";
 import {
   OpencodeV2DigestSink,
@@ -21,13 +24,56 @@ import { cfg } from "../../../tests/support/config.ts";
 import { hostedFixture } from "../../../tests/support/hosted-registration.ts";
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { v2TerminalReader } from "../../../tests/support/v2-terminal-reader.ts";
-import { OperationFailure } from "@otk/protocol";
 import { join } from "@std/path";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { mapMessage } from "../classify.ts";
 import { toolContent } from "../tool-results.ts";
+import { nativeMessageFact } from "../transcript-reports.ts";
 import type { NativeMessage } from "../messages.ts";
 import { registration } from "../registration.ts";
+
+Deno.test("V2 reports mixed native tool results as ordered facts with exact image identity", function testNativeToolItems() {
+  const uri = `media:${"b".repeat(64)}`;
+  const raw = {
+    id: "msg_mixed",
+    type: "assistant",
+    agent: "build",
+    model: { providerID: "fake", id: "model" },
+    time: { created: 1, completed: 2 },
+    content: [{
+      type: "tool",
+      id: "tool_mixed",
+      name: "subagent",
+      time: { created: 1, completed: 2 },
+      state: {
+        status: "completed",
+        input: {},
+        content: [
+          { type: "text", text: "**before**" },
+          { type: "file", name: "image.png", mime: "image/png", uri },
+          { type: "text", text: "**after**" },
+        ],
+      },
+    }],
+  } satisfies NativeMessage;
+  const fact = nativeMessageFact(mapMessage(raw, "opcv2-image", { order: 1 }));
+  const tool = fact.parts.find((part) => part.kind === "tool");
+  assertEquals(tool?.call?.outputContent, {
+    kind: "blocks",
+    text: "**before**\n**after**",
+    items: [
+      { kind: "text", format: "markdown", text: "**before**" },
+      {
+        kind: "file",
+        name: "image.png",
+        mime: "image/png",
+        uri,
+        picture: { messageID: raw.id, partID: nativeImageFacts(raw)[0].partID },
+      },
+      { kind: "text", format: "markdown", text: "**after**" },
+    ],
+  });
+});
 
 Deno.test("V2 upload and inline tool projections share exact native image references", () => {
   const upload = {
@@ -65,10 +111,10 @@ Deno.test("V2 upload and inline tool projections share exact native image refere
       state: { content },
     }],
   } as NativeMessage;
-  const result = toolContent("read", content, {}, {}, {
+  const result = observedToolResult(toolContent("read", content, {}, {}, {
     messageID: "msg_tool",
     toolID: "tool_img",
-  });
+  }));
   assert(result?.kind === "blocks");
   const paragraph = result.blocks.at(-1);
   assert(paragraph?.b === "paragraph");
@@ -204,9 +250,8 @@ test("V2 image attachment uses the exact managed worker read or the main HTTP ca
       source: "upload",
       ...native,
     });
-    await assertRejects(
+    await assertHostedOperationRejects(
       () => readWorker({ ...legacy, maxBytes: 2 }, signal),
-      OperationFailure,
     );
     assertEquals(requests, [], "a served worker failure must not call HTTP");
 
@@ -227,12 +272,11 @@ test("V2 image attachment uses the exact managed worker read or the main HTTP ca
       "unqualified versions must prove ownership",
     );
     owner = "ses_one";
-    await assertRejects(
+    await assertHostedOperationRejects(
       () => readMain({ ...legacy, maxBytes: 2 }, signal),
-      OperationFailure,
     );
     text = "x".repeat(2048);
-    await assertRejects(() => readMain(legacy, signal), OperationFailure);
+    await assertHostedOperationRejects(() => readMain(legacy, signal));
     assertEquals(requests, Array(6).fill(path));
   } finally {
     abort.abort();

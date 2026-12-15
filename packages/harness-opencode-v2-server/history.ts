@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DatabaseSync } from "node:sqlite";
 import { encodeBase64 } from "@std/encoding/base64";
-import type { HistoryAttachment, ProviderReaders } from "@otk/harness";
-import {
-  type AttachmentPolicy,
-  type HistoryAttachmentRef,
-  type HistoryEntry,
-  MAX_UPLOAD_BYTES,
-  OperationFailure,
-  PROMPT_HISTORY_LIMIT,
-  sameHistory,
-  uploadSize,
-} from "@otk/protocol";
+import type {
+  AttachmentReference,
+  PromptHistoryFact,
+  PromptPartFact,
+  UploadedAttachmentFact,
+} from "@otk/contract";
+import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
+import type { AttachmentPolicy } from "./native-policies.ts";
+import { MAX_UPLOAD_BYTES, uploadSize } from "./native-upload.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import {
   nativeFileIdentity,
@@ -23,6 +21,38 @@ type Row = Record<string, unknown>;
 type HistoryDB = Pick<DatabaseSync, "prepare">;
 type ReadHistorySQL = <T>(select: (db: HistoryDB) => T) => T | Promise<T>;
 type HistoryInput = { source: NativeTranscriptSource; signal: AbortSignal };
+type HistoryAttachmentRef = {
+  messageID: AttachmentReference["message"];
+  partID: AttachmentReference["part"];
+};
+type HistoryFile =
+  & Required<
+    Pick<PromptPartFact, "name" | "mime" | "size" | "messageID" | "partID">
+  >
+  & { kind: "file"; source: "history" };
+type HistoryAgent = Required<Pick<PromptPartFact, "name">> & { kind: "agent" };
+type HistoryEntry = Pick<PromptHistoryFact, "input" | "time"> & {
+  mode: "normal" | "shell";
+  parts: (HistoryFile | HistoryAgent)[];
+};
+export type HistoryAttachment = {
+  ref: HistoryAttachmentRef;
+  part: UploadedAttachmentFact & { kind: "file"; source: "upload" };
+};
+interface HistoryReaderMembers {
+  "history.list"(
+    input: { directory?: string },
+    signal: AbortSignal,
+  ): Promise<HistoryEntry[]>;
+  "history.entries"(
+    input: { keys: { sessionID: string; messageID: string }[] },
+    signal: AbortSignal,
+  ): Promise<HistoryEntry[]>;
+  "history.attachments"(
+    input: { refs: HistoryAttachmentRef[] },
+    signal: AbortSignal,
+  ): Promise<HistoryAttachment[]>;
+}
 export interface HistoryReads {
   entry(
     id: string,
@@ -40,12 +70,31 @@ export interface HistoryReads {
   ): Promise<HistoryAttachment[]>;
 }
 const SCAN_ROWS = 100;
+const PROMPT_HISTORY_LIMIT = 50;
 const fileJson = "CASE WHEN f.type='object' THEN f.value END";
 const encoded = `json_extract(${fileJson},'$.data')`;
 const inlineBytes =
   `(length(${encoded})/4*3 - CASE WHEN substr(${encoded},-2)='==' THEN 2 WHEN substr(${encoded},-1)='=' THEN 1 ELSE 0 END)`;
 function rejected(message: string, code = "attachment.invalid"): never {
   throw new OperationFailure("rejected", code, new Error(message));
+}
+
+/** Native recall carries only file identities and agent mentions. */
+export function sameHistory(
+  previous: HistoryEntry | undefined,
+  current: HistoryEntry,
+): boolean {
+  return previous !== undefined && previous.input === current.input &&
+    previous.mode === current.mode &&
+    previous.parts.length === current.parts.length &&
+    previous.parts.every(function samePart(part, index) {
+      const next = current.parts[index];
+      if (part.kind === "agent") {
+        return next.kind === "agent" && next.name === part.name;
+      }
+      return next.kind === "file" && next.messageID === part.messageID &&
+        next.partID === part.partID;
+    });
 }
 /** On-intent reads borrow the selected worker's proven, read-only native owner. */
 export class HistoryReader {
@@ -312,7 +361,7 @@ export class HistoryReader {
       };
     });
   }
-  readers(): ProviderReaders {
+  readers(): HistoryReaderMembers {
     return {
       "history.list": (input, signal) => this.list(signal, input.directory),
       "history.entries": (input, signal) =>

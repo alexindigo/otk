@@ -1,27 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isAbsolute, relative, resolve } from "@std/path";
 import type { CatalogSnapshots } from "@otk/contract";
-import {
-  type DigestPolicy,
-  DigestScheduler,
-  DirectoryCatalogs,
-  ProviderHistory,
-  type ProviderReadKinds,
-  type ProviderReadOptions,
-  type ProviderReadPort,
-  ReadAdmission,
-} from "@otk/harness";
+import { ProviderHistory, type ProviderReadPort } from "@otk/harness";
+import { ReadAdmission } from "./read-admission.ts";
+import { DigestScheduler } from "./digest-scheduler.ts";
+import type { DigestPolicy } from "./native-policies.ts";
 import type {
   AgentOption,
-  AgentsCapability,
   CatalogDemand,
+  CatalogReadOptions,
+  CatalogReadPort,
   CommandOption,
   DirectoryCatalog,
   DirectoryCatalogKinds,
-  FilesCapability,
   ModelCatalog,
-  ModelsCapability,
-} from "@otk/protocol";
+  NativeCatalogReads,
+} from "./catalog-facts.ts";
+import { catalogKinds } from "./catalog-facts.ts";
+import { DirectoryCatalogs } from "./directory-catalogs.ts";
 import type { V2Client } from "./client.ts";
 import type { V2Event } from "./stream.ts";
 import {
@@ -31,7 +27,7 @@ import {
 } from "./catalog-readers.ts";
 
 /** Admit native catalog reads in the adapter that owns the watch lifetime. */
-export class CatalogExecutor implements ProviderReadPort {
+export class CatalogExecutor implements CatalogReadPort {
   readonly scheduler: DigestScheduler;
   readonly admission: ReadAdmission;
   #owners = new Map<string, Set<AbortController>>();
@@ -74,11 +70,11 @@ export class CatalogExecutor implements ProviderReadPort {
       if (this.#wake) this.#kick();
     });
   }
-  async read<K extends keyof ProviderReadKinds>(
+  async read<K extends keyof NativeCatalogReads>(
     kind: K,
-    input: ProviderReadKinds[K]["input"],
-    options: ProviderReadOptions,
-  ): Promise<ProviderReadKinds[K]["result"]> {
+    input: NativeCatalogReads[K]["input"],
+    options: CatalogReadOptions,
+  ): Promise<NativeCatalogReads[K]["result"]> {
     const controller = new AbortController(),
       signal = options.signal
         ? AbortSignal.any([controller.signal, options.signal])
@@ -98,11 +94,11 @@ export class CatalogExecutor implements ProviderReadPort {
               kind === "catalog.models" ? modelCatalogLane : "interactive",
             ),
             "io",
+            (release) => release(),
           );
-          let work: Promise<ProviderReadKinds[K]["result"]> | undefined;
+          let work: Promise<NativeCatalogReads[K]["result"]> | undefined;
           try {
             const reader = catalogReaders(this.client)[kind];
-            if (!reader) throw new Error("Provider read not selected");
             work = reader(input, signal);
             return await turn.wait(work, "io");
           } finally {
@@ -154,9 +150,23 @@ const invalidations: Record<string, readonly (keyof DirectoryCatalogKinds)[]> =
 export class V2Catalogs {
   readonly catalogs: DirectoryCatalogs;
   readonly history?: ProviderHistory;
-  readonly agents: AgentsCapability;
-  readonly models: ModelsCapability;
-  readonly files: FilesCapability;
+  readonly agents: {
+    listAgents(
+      id: string,
+      primary?: boolean,
+      signal?: AbortSignal,
+    ): Promise<AgentOption[]>;
+  };
+  readonly models: {
+    listModels(id: string, signal?: AbortSignal): Promise<ModelCatalog>;
+  };
+  readonly files: {
+    findFiles(
+      id: string,
+      query: string,
+      signal?: AbortSignal,
+    ): Promise<{ path: string; directory: boolean }[]>;
+  };
   readonly standalone?: CatalogExecutor;
   constructor(
     client: () => V2Client,
@@ -167,14 +177,13 @@ export class V2Catalogs {
     reads?: ProviderReadPort,
     snapshots?: () => CatalogSnapshots | undefined,
   ) {
-    if (!reads) {
-      reads = this.standalone = new CatalogExecutor(
+    const source: CatalogReadPort = reads ??
+      (this.standalone = new CatalogExecutor(
         client,
         policy,
         options.concurrency,
-      );
-    } else this.history = new ProviderHistory(reads);
-    const source = reads;
+      ));
+    if (reads) this.history = new ProviderHistory(reads);
     this.catalogs = new DirectoryCatalogs(source, {
       pending: options.pending,
       requestms: options.requestms,
@@ -297,20 +306,25 @@ export class V2Catalogs {
   }
   demand(
     directory: string,
-    demand: CatalogDemand,
+    demand: Omit<CatalogDemand, "kinds"> & { kinds: readonly string[] },
     signal?: AbortSignal,
   ): Promise<void> {
-    return this.catalogs.demand(directory, demand, signal);
+    const kinds = catalogKinds(demand.kinds);
+    return kinds.length
+      ? this.catalogs.demand(directory, { ...demand, kinds }, signal)
+      : Promise.resolve();
   }
   async refresh(
     directory: string,
     signal?: AbortSignal,
-    kinds?: readonly (keyof DirectoryCatalogKinds)[],
+    kinds?: readonly string[],
   ): Promise<void> {
     signal?.throwIfAborted();
+    const known = kinds && catalogKinds(kinds);
+    if (known && !known.length) return;
     const lease = this.catalogs.acquire(directory, false, "read");
     try {
-      await lease.refresh(signal, kinds);
+      await lease.refresh(signal, known);
       signal?.throwIfAborted();
     } finally {
       lease.release();

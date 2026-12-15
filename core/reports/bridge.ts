@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { markdown } from "@otk/content";
+import { fileLanguage, markdown } from "@otk/content";
 import { omitUndefined } from "./capability-data.ts";
 import type {
   ActivityFact,
@@ -23,6 +23,7 @@ import type {
   StreamID,
   ToolCallFact,
   ToolResultFact,
+  ToolResultItemFact,
   TranscriptAppend,
   TranscriptPartKey,
   TranscriptReport,
@@ -62,6 +63,7 @@ import {
 } from "@otk/protocol";
 import { formRequest } from "./hosted-forms.ts";
 import type {
+  Block,
   ContentOp,
   EvidenceInventory,
   FormRequest,
@@ -462,7 +464,37 @@ function runStatusFor(
   }
 }
 
-function toolResultFor(fact?: ToolResultFact): ToolResult | undefined {
+/** The adapter supplies raw items; OTK owns their presentation. */
+function toolResultItemBlocks(
+  { kind, text, format, uri, name = "File", mime = "unknown", picture }:
+    ToolResultItemFact,
+): Block[] {
+  if (kind === "text" && text !== undefined) {
+    return format === "markdown" ? markdown(text) : [{ b: "code", text }];
+  }
+  if (kind !== "file" || uri === undefined) return [];
+  const blocks: Block[] = [{
+    b: "paragraph",
+    inline: [{ i: "text", text: `${name} (${mime}) ` }, {
+      i: "code",
+      text: uri,
+    }],
+  }];
+  if (mime.startsWith("image/")) {
+    blocks.push({
+      b: "paragraph",
+      inline: [{
+        i: "image",
+        src: uri,
+        alt: name,
+        ...(picture && { picture }),
+      }],
+    });
+  }
+  return blocks;
+}
+
+export function toolResultFor(fact?: ToolResultFact): ToolResult | undefined {
   if (!fact) return;
   const {
     kind,
@@ -478,8 +510,14 @@ function toolResultFor(fact?: ToolResultFact): ToolResult | undefined {
     matches,
     directory,
   } = fact;
-  if (kind === "blocks" && text !== undefined) {
-    return { kind: "blocks", blocks: markdown(text) };
+  if (kind === "blocks") {
+    if (fact.items) {
+      return {
+        kind: "blocks",
+        blocks: fact.items.flatMap(toolResultItemBlocks),
+      };
+    }
+    if (text !== undefined) return { kind: "blocks", blocks: markdown(text) };
   }
   if (kind === "text" && text !== undefined) return { kind: "text", text };
   if (
@@ -514,6 +552,8 @@ function toolCallFor(fact: ToolCallFact): ToolCall {
     ...fields,
     children: children?.map(toolCallFor),
     outputContent: toolResultFor(outputContent),
+    ...(kind === "write" && fields.lang === undefined && fields.path &&
+      { lang: fileLanguage(fields.path) }),
   };
   const knownStatus: ToolCall["status"] = status === "running"
     ? "running"

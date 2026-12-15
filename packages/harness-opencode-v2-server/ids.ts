@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { V2NativeError as HarnessError } from "./native-failures.ts";
 import { sessionIDQualifier } from "@otk/contract";
-import { HarnessError } from "@otk/harness";
 
 const qualified = new RegExp(`^${sessionIDQualifier}[A-Za-z0-9_-]+$`);
 const prefix = "opcv2-";

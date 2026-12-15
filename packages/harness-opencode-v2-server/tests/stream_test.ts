@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
-import { OperationFailure } from "@otk/protocol";
-import type { EventDispatchPressure } from "@otk/harness";
+import type { EventDispatchPressure } from "../native-policies.ts";
 import {
   decodeEvent,
   sessionEventSequence,

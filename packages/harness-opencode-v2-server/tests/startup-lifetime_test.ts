@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
-import type { DigestPort, HarnessSink } from "@otk/harness";
+import { assertEquals } from "@std/assert";
 import { registration } from "../registration.ts";
-import { StoppedError } from "@otk/protocol";
+import { assertHostedStartupStopped } from "../../../tests/support/hosted-failures.ts";
 import { reportedReads } from "../../../core/reports/reads.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { bounded } from "../../../tests/support/resources.ts";
@@ -16,7 +15,7 @@ Deno.test("V2 stop fences stream startup after a held digest bootstrap", async (
   function unexpected(): never {
     throw new Error("Native data is not needed for this startup test");
   }
-  const digest: DigestPort = {
+  const digest: NonNullable<Parameters<typeof hostedFixture>[2]["digest"]> = {
     start() {
       events.push("digest.start");
       entered.resolve();
@@ -57,7 +56,7 @@ Deno.test("V2 stop fences stream startup after a held digest bootstrap", async (
     events.push("stream.stop");
     return Promise.resolve();
   };
-  const sink: HarnessSink = {
+  const sink: NonNullable<Parameters<typeof adapter.core.start>[0]> = {
     connection() {},
     indexReset: unexpected,
     indexUpsert: unexpected,
@@ -84,7 +83,7 @@ Deno.test("V2 stop fences stream startup after a held digest bootstrap", async (
     // stale stream acquisition, without real worker I/O or elapsed assertions.
     await starting.catch(() => {});
     assertEquals(events, ["digest.start", "stream.stop", "digest.stop"]);
-    await assertRejects(() => starting, StoppedError);
+    await assertHostedStartupStopped(() => starting);
   } finally {
     workerReady.resolve();
     await starting.catch(() => {});

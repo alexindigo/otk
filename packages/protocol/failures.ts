@@ -48,6 +48,8 @@ export class OperationFailure extends Error {
         ? cause.facts
         : undefined,
     diagnosticID?: string,
+    /** Safe host-side evidence for offering an instance's provider login command. */
+    readonly providerLoginRequired?: true,
   ) {
     super("The operation has not completed", { cause });
     this.diagnosticID = diagnosticID ??

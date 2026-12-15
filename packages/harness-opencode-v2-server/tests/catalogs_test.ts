@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertFalse } from "@std/assert";
-import { type NativeReadLane, ReadAdmission } from "@otk/harness";
-import { modelCatalogCodec } from "@otk/protocol";
+import { type NativeReadLane, ReadAdmission } from "../read-admission.ts";
+import { roundTripModelCatalog } from "../../../tests/support/catalog-round-trip.ts";
 import {
   catalogReaders,
   mapAgents,
@@ -222,11 +222,7 @@ Deno.test("V2 model prices keep all tiers, known zero, unknown and applied/confi
   }]);
   assertFalse(JSON.stringify(catalog).includes("do-not-expose"));
   assertFalse(JSON.stringify(catalog).includes("secret-package"));
-  const decoder = modelCatalogCodec.create();
-  for (const chunk of modelCatalogCodec.chunks(catalog, 1)) {
-    decoder.append(chunk);
-  }
-  assertEquals(decoder.finish(), catalog);
+  assertEquals(roundTripModelCatalog(catalog), catalog);
   assertEquals(mapModels([base], [provider], base, []).defaultState, "applied");
   assertEquals(
     mapModels([base], [provider], undefined, config).defaultState,
@@ -284,11 +280,7 @@ Deno.test("V2 partial integration rows cannot poison other provider/model pairs"
     opus,
     [],
   );
-  const decoder = modelCatalogCodec.create();
-  for (const chunk of modelCatalogCodec.chunks(catalog, 1)) {
-    decoder.append(chunk);
-  }
-  assertEquals(decoder.finish(), catalog);
+  assertEquals(roundTripModelCatalog(catalog), catalog);
   assertEquals(catalog.default, { provider: "claude-agent", model: "opus" });
   assertEquals(catalog.providers.map((p) => [p.id, p.name, p.availability]), [
     ["claude-agent", "claude-agent", undefined],

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
 import type { OpenCodeClient } from "@opencode/client";
 import type {
   ProviderAccountInput,
@@ -11,20 +12,19 @@ import {
   type ActionOperation,
   callAction,
   callRead,
-  type NativeActions,
   refuse,
 } from "./client.ts";
 import { directoryPath } from "./contract-workspace.ts";
 import { agentFact, modelFacts } from "./contract-reads.ts";
-import {
-  type FormField,
-  OperationFailure,
-  type ProviderAttemptHandle,
-  type ProviderAttemptInfo,
-  type ProviderMethod,
-  type ProvidersCapability,
-  type ProviderStart,
-} from "@otk/protocol";
+import type { FormFieldFact } from "@otk/contract";
+import type {
+  NativeAttempt,
+  ProviderAccount,
+  ProviderAttemptInfo,
+  ProviderMethod,
+  ProviderStart,
+  ReadAgentModels,
+} from "./provider-facts.ts";
 import type { V2Client } from "./client.ts";
 import {
   type ClaudeExternalRuntime,
@@ -93,7 +93,7 @@ function method(
         command: [...value.command],
       };
     default: {
-      const fields = value.form?.map((field): FormField =>
+      const fields = value.form?.map((field): FormFieldFact =>
         field.type === "number" || field.type === "integer"
           ? {
             ...field,
@@ -182,8 +182,6 @@ function safe<T>(run: () => Promise<T>): Promise<T> {
   });
 }
 
-type NativeAttempt = NativeActions<ProviderAttemptHandle>;
-
 function providerStart(
   { workspace, integrationID, key, kind, methodID, answer }: ProviderStartInput,
 ): ProviderStart {
@@ -203,7 +201,7 @@ function providerStart(
 
 function providerAccount(
   { workspace, kind, label, ...identity }: ProviderAccountInput,
-): Parameters<ProvidersCapability["account"]>[0] {
+): ProviderAccount {
   const target = { ...identity, directory: directoryPath(workspace) };
   if (kind === "rename" && label !== undefined) {
     return { ...target, kind: "rename", label };
@@ -223,7 +221,7 @@ export class V2Providers {
   constructor(
     readonly client: () => V2Client,
     readonly claude: ClaudeExternalRuntime = { status: noClaudeStatus },
-    readonly readAgentModels?: ProvidersCapability["readAgentModels"],
+    readonly readAgentModels?: ReadAgentModels,
     readonly tools?: ClaudeSignInEvidence,
   ) {}
   contract(): ContractProviders {
@@ -265,7 +263,7 @@ export class V2Providers {
       attempt: ({ attemptID }, call) =>
         callRead(call, async (signal) => {
           const attempt = this.#attempts.get(attemptID);
-          if (!attempt || attempt.info.kind === "terminal") {
+          if (!attempt) {
             return { state: "expired" };
           }
           return { state: await attempt.status(signal), info: attempt.info };
@@ -305,7 +303,7 @@ export class V2Providers {
   #retainAttempt(id: string, attempt: NativeAttempt): void {
     const { signal } = attempt;
     this.#attempts.set(id, attempt);
-    const expiry = attempt.info.kind === "terminal" ? 0 : attempt.info.expires;
+    const expiry = attempt.info.expires;
     const retire = () => {
       this.#attempts.delete(id);
       clearTimeout(timer);
@@ -508,7 +506,10 @@ export class V2Providers {
       }), operation);
     this.changed();
   }
-  account: NativeActions<ProvidersCapability>["account"] = (input, operation) =>
+  account = (
+    input: ProviderAccount,
+    operation?: ActionOperation,
+  ): Promise<void> =>
     safe(async () => {
       const client = this.client();
       const location = input.directory

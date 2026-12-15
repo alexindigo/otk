@@ -24,7 +24,6 @@ export { decodeEvent, V2_SILENCE_MS, V2Stream } from "./stream.ts";
 export type { StreamPorts, V2Event } from "./stream.ts";
 export { CatalogExecutor, V2Catalogs } from "./catalogs.ts";
 export {
-  catalogReadCodecs,
   catalogReaders,
   mapAgents,
   mapCommands,

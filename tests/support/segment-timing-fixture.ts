@@ -122,3 +122,26 @@ export function segmentTimingFixture(
     },
   };
 }
+
+/** Interpret a legacy fixture with its real adapter before comparing targets. */
+export function legacyToolTarget(
+  name: string,
+  input: Record<string, unknown>,
+): ReturnType<typeof v1Tool> {
+  return v1Tool({
+    type: "tool",
+    id: "part",
+    sessionID: "ses_fixture",
+    messageID: "msg",
+    callID: "call",
+    tool: name,
+    state: {
+      status: "completed",
+      input,
+      metadata: {},
+      output: "ok",
+      time: { start: 1, end: 2 },
+      title: "",
+    },
+  } as RawPart);
+}

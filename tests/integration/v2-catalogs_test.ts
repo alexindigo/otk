@@ -14,10 +14,12 @@ import {
   arrayReadCodec,
   historyAttachmentCodec,
   ProviderHistory,
+  type ProviderReaders,
   type ProviderReadKinds,
   type ProviderReadOptions,
   type ProviderReadPort,
 } from "@otk/harness";
+import { hostedFailure } from "../../core/reports/contract-failure.ts";
 import { OperationFailure } from "@otk/protocol";
 import { cfg } from "../support/config.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
@@ -370,7 +372,7 @@ Deno.test({
         reads++;
         return db;
       }, cfg().attachments);
-      const readers = reader.readers();
+      const readers: ProviderReaders = reader.readers();
       const port: ProviderReadPort = {
         async read<K extends keyof ProviderReadKinds>(
           kind: K,
@@ -379,10 +381,14 @@ Deno.test({
         ): Promise<ProviderReadKinds[K]["result"]> {
           const run = readers[kind];
           if (!run) throw new Error("Test read not selected");
-          return await run(
-            input,
-            options.signal ?? new AbortController().signal,
-          );
+          try {
+            return await run(
+              input,
+              options.signal ?? new AbortController().signal,
+            );
+          } catch (error) {
+            throw hostedFailure(error);
+          }
         },
         release: () => {},
       };
