@@ -117,6 +117,10 @@ type Acceptance = {
   index: { scopes: IdentityIndex; leaves: IdentityIndex };
   change: IdentityChange;
   save: Parameters<NonNullable<ProjectIdentity["history"]>["save"]>;
+  repoInventories?: Map<
+    string,
+    { canonicalRoot: string; inventory: InventoryRows | undefined }
+  >;
 };
 type LearnCandidate = {
   generation: number;
@@ -262,6 +266,10 @@ export class ProjectIdentity {
   #listeners = new Set<(directories: ReadonlySet<string>) => void>();
   #pendingChanges?: Set<string>;
   #preparedLearn = new WeakMap<PreparedProjectIdentityLearn, LearnCandidate>();
+  #repoInventories = new Map<
+    string,
+    { canonicalRoot: string; inventory: InventoryRows | undefined }
+  >();
   constructor(
     readonly history?: {
       list(): CheckoutRecord[];
@@ -584,10 +592,86 @@ export class ProjectIdentity {
     return facts;
   }
 
+  *#isUnchangedLearn(
+    seeds: readonly ProjectSeed[],
+    instance: string,
+  ): Preparation<boolean> {
+    if (!seeds.length || !this.#records.size) return false;
+    const reported = new Map<string, Set<string>>();
+    const sources = new Set<string>();
+    const verifiedInventories = new Map<
+      string,
+      Set<InventoryRows | undefined>
+    >();
+    for (const seed of seeds) {
+      yield "snapshot";
+      if (seed.topology === null && !seed.identities) return false;
+      if (!seed.identities && seed.topology) return false;
+      for (const fact of seed.identities ?? []) {
+        if (fact.repository || fact.historicalRoots?.length) return false;
+        const source = this.#source(instance, fact.source);
+        sources.add(source);
+        const scopeKey = nativeProjectKey(source, seed.directory);
+        let owners = reported.get(scopeKey);
+        if (!owners) reported.set(scopeKey, owners = new Set());
+        owners.add(fact.repoID);
+        const existing = this.#records.get(
+          key({ source, repoID: fact.repoID, scope: seed.directory }),
+        );
+        if (!existing) return false;
+        const repoKey = nativeProjectKey(source, fact.repoID);
+        const repoMeta = this.#repoInventories.get(repoKey);
+        if (!repoMeta) return false;
+        const canonicalRoot = fact.canonicalRoot ?? repoMeta.canonicalRoot;
+        if (
+          canonicalRoot !== repoMeta.canonicalRoot ||
+          existing.canonicalRoot !== canonicalRoot
+        ) return false;
+        if (
+          fact.recordedRoot !== undefined && fact.recordedRoot !== null &&
+          existing.leafDirectory !== fact.recordedRoot
+        ) return false;
+        if (fact.recordedRoot === null && existing.proven) return false;
+        const expectInv = fact.inventory === undefined ? "unknown" : "current";
+        if (existing.inventory !== expectInv) return false;
+        let seenInv = verifiedInventories.get(repoKey);
+        if (!seenInv?.has(fact.inventory)) {
+          const sameInv = fact.inventory === repoMeta.inventory ||
+            (fact.inventory !== undefined && repoMeta.inventory !== undefined &&
+              sameInventoryRows(fact.inventory, repoMeta.inventory));
+          if (!sameInv) return false;
+          if (!seenInv) verifiedInventories.set(repoKey, seenInv = new Set());
+          seenInv.add(fact.inventory);
+        }
+      }
+    }
+    if (reported.size > 0 && !this.#authoritative) return false;
+    for (const source of sources) {
+      if (!this.#sources.has(source)) return false;
+    }
+    if (sources.size > 0) {
+      for (const source of this.#sources) {
+        if (
+          source !== gitSource && this.#contributor(source)[0] === instance &&
+          !sources.has(source)
+        ) return false;
+      }
+    }
+    for (const [scopeKey, owners] of reported) {
+      const existing = this.#current.get(scopeKey);
+      if (!existing || existing.size !== owners.size) return false;
+      for (const owner of owners) {
+        if (!existing.has(owner)) return false;
+      }
+    }
+    return true;
+  }
+
   *#prepareLearn(
     seeds: readonly ProjectSeed[],
     instance: string,
   ): Preparation<Acceptance | undefined> {
+    if (yield* this.#isUnchangedLearn(seeds, instance)) return undefined;
     const records = new Map<string, IdentityRecord>();
     const current = new Map<string, ReadonlySet<string>>();
     const repositories = new Map<string, string[]>();
@@ -938,6 +1022,16 @@ export class ProjectIdentity {
     for (const state of repoStates.values()) {
       yield* flushRepo(state);
     }
+    const repoInventories = new Map<
+      string,
+      { canonicalRoot: string; inventory: InventoryRows | undefined }
+    >();
+    for (const [repoKey, state] of repoStates) {
+      repoInventories.set(repoKey, {
+        canonicalRoot: state.canonicalRoot,
+        inventory: state.lastRawInventory,
+      });
+    }
     const owner = (r: IdentityRecord) =>
       r.source !== gitSource && contributor(r.source) === instance;
     const remotes = yield* this.#prepareEvidence(records, evidence, owner);
@@ -947,6 +1041,7 @@ export class ProjectIdentity {
       current,
       this.#authoritative || reported.size > 0,
       remotes,
+      repoInventories,
     );
   }
   evidenceRequest(
@@ -1157,6 +1252,10 @@ export class ProjectIdentity {
     current: Map<string, ReadonlySet<string>>,
     authoritative: boolean,
     remotes: Map<string, CheckoutRemote>,
+    repoInventories?: Map<
+      string,
+      { canonicalRoot: string; inventory: InventoryRows | undefined }
+    >,
   ): Preparation<Acceptance | undefined> {
     const generation = this.#generation;
     const repos = new Set<string>(), directories = new Set<string>();
@@ -1342,6 +1441,7 @@ export class ProjectIdentity {
         anchorUpdates,
         departuresChanged ? departureRows : undefined,
       ],
+      ...(repoInventories ? { repoInventories } : {}),
     };
   }
 
@@ -1390,6 +1490,13 @@ export class ProjectIdentity {
     this.#successors = candidate.successors;
     this.#scopes = candidate.index.scopes;
     this.#leaves = candidate.index.leaves;
+    if (candidate.repoInventories) {
+      for (const [repoKey, value] of candidate.repoInventories) {
+        this.#repoInventories.set(repoKey, value);
+      }
+    } else {
+      this.#repoInventories.clear();
+    }
   }
   *#prepareIndex(
     records: ReadonlyMap<string, IdentityRecord>,
