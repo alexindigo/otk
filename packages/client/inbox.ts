@@ -200,6 +200,20 @@ const hierarchyRows = new WeakMap<
   InboxProject,
   { key: string; row: InboxProject }
 >();
+/** Shorten a worktree label only when nested beneath its parent row. */
+export function nestedWorktreeTitle(
+  displayName: string,
+  directory: string,
+  main: string | undefined,
+  depth: number,
+  siblingNames: readonly string[],
+): { text: string; tooltip: string } | undefined {
+  if (depth <= 0 || !main || main === directory) return undefined;
+  return {
+    text: worktreeLabel(displayName, folderName(main), siblingNames),
+    tooltip: `${displayName}\n${directory}`,
+  };
+}
 /** Hierarchy is presentation only: directory/task identities are never rewritten. */
 export function projectHierarchy<
   T extends InboxProject & {
@@ -229,12 +243,13 @@ export function projectHierarchy<
       level: worktree ? "worktree" as const : "project" as const,
       artwork: worktree ? "none" as const : "avatar" as const,
       displayName,
-      worktreeTitle: worktree
-        ? {
-          text: worktreeLabel(displayName, folderName(main), siblingNames),
-          tooltip: `${displayName}\n${row.directory}`,
-        }
-        : undefined,
+      worktreeTitle: nestedWorktreeTitle(
+        displayName,
+        row.directory,
+        main,
+        depth,
+        siblingNames,
+      ),
     };
     const placement = projectBranchPlacement(
       row,
