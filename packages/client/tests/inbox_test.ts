@@ -8,10 +8,15 @@ import {
   rollup,
 } from "./supervision-fixture.ts";
 import { age } from "../format.ts";
-import { unread } from "../inbox.ts";
+import { unread, unseenSessionFinish } from "../inbox.ts";
 import { DEFAULT_PREFS, entityKey, isPreference } from "@otk/protocol";
 import { presentedEntity } from "../entity-state.ts";
-import type { InboxSnapshot, IndexEntry, TaskRecord } from "@otk/protocol";
+import type {
+  EntityState,
+  InboxSnapshot,
+  IndexEntry,
+  TaskRecord,
+} from "@otk/protocol";
 function entry(id: string, status: IndexEntry["status"] = "idle"): IndexEntry {
   return {
     id,
@@ -560,4 +565,89 @@ Deno.test("selected helpers reconcile task ownership and remembered identity whe
     assertEquals(tabs.state.sessionID, "nested");
     tabs.stop();
   }
+});
+
+Deno.test("2.314 openSession delivers sessions.seen even when projects.visit rejects", async () => {
+  const calls: Array<[string, unknown]> = [];
+  const reported: unknown[] = [];
+  const model = createInbox(
+    {
+      call(method, params) {
+        calls.push([method, params]);
+        if (method === "projects.visit") {
+          return Promise.reject(new Error("visit failed")) as never;
+        }
+        return Promise.resolve(42) as never;
+      },
+    },
+    undefined,
+    (error) => reported.push(error),
+  );
+  await model.openSession("s", "/p", 42);
+  assertEquals(calls, [
+    ["projects.visit", { directory: "/p" }],
+    ["sessions.seen", { sessionID: "s", terminal: 42 }],
+  ]);
+  assertEquals(reported.length, 1);
+  model.stop();
+});
+
+Deno.test("2.314 unseenSessionFinish selects only sessions with authoritative counts.unseen > 0 and positive terminal", () => {
+  const map = new Map<string, EntityState>([
+    ["session:seen", {
+      id: "seen",
+      kind: "session",
+      state: "none",
+      previous: "finished",
+      terminal: 100,
+      counts: { working: 0, blocked: 0, finished: 0, unseen: 0 },
+      evidence: {
+        work: false,
+        permissions: 0,
+        questions: 0,
+        descendants: { working: 0, blocked: 0, finished: 0, unseen: 0 },
+      },
+    }],
+    ["session:unseen-root", {
+      id: "unseen-root",
+      kind: "session",
+      state: "finished",
+      previous: "working",
+      terminal: 200,
+      counts: { working: 0, blocked: 0, finished: 1, unseen: 1 },
+      evidence: {
+        work: false,
+        permissions: 0,
+        questions: 0,
+        descendants: { working: 0, blocked: 0, finished: 0, unseen: 0 },
+      },
+    }],
+    ["session:unseen-child", {
+      id: "unseen-child",
+      kind: "session",
+      state: "finished",
+      previous: "working",
+      terminal: 300,
+      runID: "run-300",
+      counts: { working: 0, blocked: 0, finished: 1, unseen: 1 },
+      evidence: {
+        work: false,
+        permissions: 0,
+        questions: 0,
+        descendants: { working: 0, blocked: 0, finished: 0, unseen: 0 },
+      },
+    }],
+  ]);
+  const store = { get: (key: string) => map.get(key) };
+  assertEquals(unseenSessionFinish(store, "missing"), undefined);
+  assertEquals(unseenSessionFinish(store, "seen"), undefined);
+  assertEquals(unseenSessionFinish(store, "unseen-root"), {
+    sessionID: "unseen-root",
+    terminal: 200,
+  });
+  assertEquals(unseenSessionFinish(store, "unseen-child"), {
+    sessionID: "unseen-child",
+    terminal: 300,
+    runID: "run-300",
+  });
 });

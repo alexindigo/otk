@@ -3607,3 +3607,156 @@ Deno.test("clicking a project with cached LocalCache preview paints immediately 
     f.stop();
   }
 });
+
+Deno.test("2.314 needsSeenAcknowledgement enforces authoritative unseen, in-flight deduplication, and legacy fallback", () => {
+  const token = { key: "local/s", finish: 200, runID: "r1" };
+  assertEquals(
+    client.needsSeenAcknowledgement({
+      key: "local/s",
+      finish: 200,
+      runID: "r1",
+      unseen: true,
+      viewedFinish: 200,
+      viewedRun: "r1",
+    }),
+    true,
+  );
+  assertEquals(
+    client.needsSeenAcknowledgement({
+      key: "local/s",
+      finish: 200,
+      runID: "r1",
+      unseen: true,
+      viewedFinish: 0,
+      acknowledging: token,
+    }),
+    false,
+  );
+  assertEquals(
+    client.needsSeenAcknowledgement({
+      key: "local/s",
+      finish: 200,
+      unseen: false,
+      viewedFinish: 0,
+    }),
+    false,
+  );
+  assertEquals(
+    client.needsSeenAcknowledgement({
+      key: "local/s",
+      finish: 0,
+      unseen: true,
+      viewedFinish: 0,
+    }),
+    false,
+  );
+  // Legacy fixtures omitting unseen fall back to viewedFinish/viewedRun.
+  assertEquals(
+    client.needsSeenAcknowledgement({
+      key: "local/s",
+      finish: 200,
+      viewedFinish: 200,
+    }),
+    false,
+  );
+  assertEquals(
+    client.needsSeenAcknowledgement({
+      key: "local/s",
+      finish: 201,
+      viewedFinish: 200,
+    }),
+    true,
+  );
+});
+
+Deno.test("2.314 seen acknowledgement retries after failed or unsettled sessions.seen while authoritative unseen persists", async () => {
+  const f = fixture();
+  const selected = { sidecarId: "local", sessionID: "tstv1-selected" };
+  const baseView = {
+    selected,
+    directory: "/p",
+    loading: false,
+    settings: false,
+    connected: true,
+    finish: 100,
+  };
+  let seenAttempts = 0;
+  f.reply((_sidecar, method, params) => {
+    if (
+      method === "sessions.seen" &&
+      (params as { terminal: number }).terminal === 200
+    ) {
+      seenAttempts++;
+      if (seenAttempts === 1) {
+        return Promise.reject(new Error("transient reconnect drop"));
+      }
+    }
+    return Promise.resolve(null);
+  });
+  try {
+    f.navigation.observeView({ ...baseView, unseen: false });
+    await settled();
+    f.calls.length = 0;
+
+    // First attempt for terminal 200 fails while authoritative unseen is true;
+    // an immediate duplicate while in flight is deduplicated.
+    f.navigation.observeView({ ...baseView, finish: 200, unseen: true });
+    f.navigation.observeView({ ...baseView, finish: 200, unseen: true });
+    await settled();
+    assertEquals(seenAttempts, 1);
+
+    // While authoritative unseen stays true, a subsequent observation retries.
+    f.navigation.observeView({ ...baseView, finish: 200, unseen: true });
+    await settled();
+    assertEquals(seenAttempts, 2);
+    assertEquals(
+      f.calls.filter((call) => call[1] === "sessions.seen"),
+      [
+        ["local", "sessions.seen", {
+          sessionID: "tstv1-selected",
+          terminal: 200,
+        }],
+        ["local", "sessions.seen", {
+          sessionID: "tstv1-selected",
+          terminal: 200,
+        }],
+      ],
+    );
+
+    // Once the server clears unseen, no further acknowledgement fires.
+    f.calls.length = 0;
+    f.navigation.observeView({ ...baseView, finish: 200, unseen: false });
+    await settled();
+    assertEquals(f.calls.filter((call) => call[1] === "sessions.seen"), []);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("2.314 seen acknowledgement falls back to indexed directory during cached transcript paint", async () => {
+  const f = fixture();
+  const selected = { sidecarId: "local", sessionID: "tstv1-selected" };
+  try {
+    await settled();
+    f.calls.length = 0;
+    f.navigation.observeView({
+      selected,
+      directory: undefined,
+      loading: false,
+      settings: false,
+      connected: true,
+      finish: 50,
+      unseen: true,
+    });
+    await settled();
+    assertEquals(
+      f.calls.filter((call) => call[1] === "sessions.seen"),
+      [["local", "sessions.seen", {
+        sessionID: "tstv1-selected",
+        terminal: 50,
+      }]],
+    );
+  } finally {
+    f.stop();
+  }
+});

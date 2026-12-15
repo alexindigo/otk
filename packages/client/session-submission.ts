@@ -51,7 +51,9 @@ export function createSessionSubmission({
 }: {
   sessionID: string;
   directory(): Promise<string>;
-  inbox: Pick<InboxModel, "visit">;
+  inbox:
+    & Pick<InboxModel, "visit">
+    & Partial<Pick<InboxModel, "acknowledgeIfUnseen">>;
   beforeDispatch?(): void;
   report?(error: unknown): void;
   /** Session-owned completion lifetime around the same real admission port. */
@@ -68,6 +70,7 @@ export function createSessionSubmission({
         presentation: "delivery-result" as const,
       };
       const visit = intent?.options("visit", sessionID);
+      const seen = intent?.options("seen", sessionID);
       const trace = {
         activation: capture?.activation,
         messageID,
@@ -86,6 +89,10 @@ export function createSessionSubmission({
       void Promise.resolve().then(directory).then(
         (path) => inbox.visit(path, visit),
       ).catch((error) => reportDiagnostic(report, error));
+      if (inbox.acknowledgeIfUnseen) {
+        void inbox.acknowledgeIfUnseen(sessionID, seen)
+          .catch((error) => reportDiagnostic(report, error));
+      }
       return result;
     };
     // A refusal before or during admission is a closed outcome, never an
