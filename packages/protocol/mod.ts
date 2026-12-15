@@ -82,6 +82,7 @@ export type {
   ProjectOrderFrame,
 } from "./project-order.ts";
 export {
+  type ContainerDrainSummary,
   type ContainerTemplateStatus,
   type DesiredExecution,
   type ExecutionConflict,
