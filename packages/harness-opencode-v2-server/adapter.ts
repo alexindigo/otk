@@ -100,6 +100,7 @@ import { commands } from "./commands.ts";
 import { pendingReport, type PendingRoute, V2Pending } from "./pending.ts";
 import { V2Prompt } from "./prompt.ts";
 import { parkedShellResult, V2Shells } from "./shells.ts";
+import { createSessionTransfer } from "./transfer.ts";
 import { requestFailureRecord } from "./request-failure.ts";
 import { V2SessionCache } from "./session-cache.ts";
 import { sessionCreation } from "./session-create.ts";
@@ -728,6 +729,12 @@ export class OpencodeV2ServerAdapter implements Adapter {
           hold: ({ ids }, { signal }) => liveDemand(ids, signal, true),
           release: ({ ids }, { signal }) => liveDemand(ids, signal, false),
         },
+        "sessions.transfer": createSessionTransfer({
+          client: () => this.stream.client,
+          catalogs: () => this.catalogs,
+          messages: () => this.transcript.reader,
+          shells: () => this.#shells,
+        }),
         "projects.native": {
           ...projectEdit,
           list: (_, call) =>
