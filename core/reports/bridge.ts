@@ -3149,9 +3149,49 @@ export function createReportBridge(
     };
   }
 
+  function normalizeDirectoryInventory(
+    inventory: NonNullable<
+      NonNullable<NativeDirectoryFact["identity"]>[number]["inventory"]
+    >,
+    cache: Map<
+      NonNullable<
+        NonNullable<NativeDirectoryFact["identity"]>[number]["inventory"]
+      >,
+      readonly {
+        directory: string;
+        kind: "worktree" | "checkout" | "unknown";
+      }[]
+    >,
+  ) {
+    let normalized = cache.get(inventory);
+    if (!normalized) {
+      normalized = inventory.map(function member(item) {
+        return {
+          directory: item.directory,
+          kind: item.kind === "worktree"
+            ? "worktree" as const
+            : item.kind === "checkout"
+            ? "checkout" as const
+            : "unknown" as const,
+        };
+      });
+      cache.set(inventory, normalized);
+    }
+    return normalized;
+  }
+
   function directorySeed(
     fact: NativeDirectoryFact,
     authority: ReportAuthority | undefined,
+    inventoryCache = new Map<
+      NonNullable<
+        NonNullable<NativeDirectoryFact["identity"]>[number]["inventory"]
+      >,
+      readonly {
+        directory: string;
+        kind: "worktree" | "checkout" | "unknown";
+      }[]
+    >(),
   ): ProjectSeed {
     const project = fact.owners.length === 1
       ? projectsByID.get(fact.owners[0])
@@ -3176,16 +3216,10 @@ export function createReportBridge(
               ...identity,
               ...(inventory
                 ? {
-                  inventory: inventory.map(function member(item) {
-                    return {
-                      directory: item.directory,
-                      kind: item.kind === "worktree"
-                        ? "worktree" as const
-                        : item.kind === "checkout"
-                        ? "checkout" as const
-                        : "unknown" as const,
-                    };
-                  }),
+                  inventory: normalizeDirectoryInventory(
+                    inventory,
+                    inventoryCache,
+                  ),
                 }
                 : {}),
             };
@@ -3290,12 +3324,22 @@ export function createReportBridge(
         }
         if (nativeProject) metas.push({ presentation, ...nativeProject });
       }
+      const inventoryCache = new Map<
+        NonNullable<
+          NonNullable<NativeDirectoryFact["identity"]>[number]["inventory"]
+        >,
+        readonly {
+          directory: string;
+          kind: "worktree" | "checkout" | "unknown";
+        }[]
+      >();
       for (const fact of input.directories?.items ?? []) {
         const seed = directorySeed(
           fact,
           scope === undefined || scope.includes(fact.directory)
             ? authority
             : undefined,
+          inventoryCache,
         );
         directories.set(fact.directory, fact);
         seeds.push(seed);
