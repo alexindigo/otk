@@ -4,6 +4,17 @@ import type { SessionMetadata } from "@otk/protocol";
 import type { SessionOwners, StoreWrite } from "@otk/store";
 import { ExecutionFailure } from "../requests/failures.ts";
 
+export type OwnershipTransferListener = (
+  ids: readonly string[],
+  fromInstance: string,
+  toInstance: string,
+) => void;
+
+export type LateSourceActivityListener = (
+  fromInstance: string,
+  sessionID: string,
+) => void;
+
 export function foreignSession(): never {
   throw new ExecutionFailure({
     code: "session.owner",
@@ -39,6 +50,10 @@ export class OwnershipMap {
   #placement = new Map<string, ExecutionOwner>();
   #placed = new Set<(id: string) => void>();
   #admitted = new Set<(id: string) => void>();
+  #transferred = new Set<OwnershipTransferListener>();
+  #lateSourceActivity = new Set<LateSourceActivityListener>();
+  #quietTransferred = new Map<string, Set<string>>();
+  #quietPendingImport = new Map<string, Set<string>>();
 
   constructor(
     readonly store: SessionOwners,
@@ -54,6 +69,92 @@ export class OwnershipMap {
   observeAdmission(listener: (id: string) => void): () => void {
     this.#admitted.add(listener);
     return () => this.#admitted.delete(listener);
+  }
+
+  observeTransfer(listener: OwnershipTransferListener): () => void {
+    this.#transferred.add(listener);
+    return () => this.#transferred.delete(listener);
+  }
+
+  observeLateSourceActivity(listener: LateSourceActivityListener): () => void {
+    this.#lateSourceActivity.add(listener);
+    return () => this.#lateSourceActivity.delete(listener);
+  }
+
+  /** Seed or record sessions explicitly transferred off `fromInstance` so
+   * late source events drop silently instead of spamming conflict warnings. */
+  markQuietTransferred(fromInstance: string, ids: readonly string[]): void {
+    if (!fromInstance || !ids.length) return;
+    let set = this.#quietTransferred.get(fromInstance);
+    if (!set) this.#quietTransferred.set(fromInstance, set = new Set());
+    for (const id of ids) {
+      if (id) set.add(id);
+    }
+  }
+
+  isQuietTransferred(instanceID: string, id: string): boolean {
+    return this.#quietTransferred.get(instanceID)?.has(id) ?? false;
+  }
+
+  /** Record target-side `'imported'` sessions before ownership commits so
+   * early target publications drop quietly without stealing ownership. */
+  markQuietPendingImport(targetInstance: string, ids: readonly string[]): void {
+    if (!targetInstance || !ids.length) return;
+    let set = this.#quietPendingImport.get(targetInstance);
+    if (!set) this.#quietPendingImport.set(targetInstance, set = new Set());
+    for (const id of ids) {
+      if (id) set.add(id);
+    }
+  }
+
+  clearQuietPendingImport(
+    targetInstance: string,
+    ids: readonly string[],
+  ): void {
+    const set = this.#quietPendingImport.get(targetInstance);
+    if (!set) return;
+    for (const id of ids) set.delete(id);
+    if (!set.size) this.#quietPendingImport.delete(targetInstance);
+  }
+
+  isQuietPendingImport(instanceID: string, id: string): boolean {
+    return this.#quietPendingImport.get(instanceID)?.has(id) ?? false;
+  }
+
+  /** Atomically transfer durable ownership (plus optional caller writes) in one
+   * SQLite transaction, then update caches, quiet sets, and transfer observers. */
+  transfer(
+    ids: readonly string[],
+    fromInstance: string,
+    toInstance: string,
+    onWrite?: (tx: StoreWrite) => void,
+  ): string[] {
+    if (!fromInstance || !toInstance) {
+      throw new TypeError("Transfer instances must be non-empty");
+    }
+    if (fromInstance === toInstance) {
+      throw new TypeError("Transfer source and target instances must differ");
+    }
+    const unique = [...new Set(ids)].filter(Boolean);
+    if (!unique.length) return [];
+    this.store.db.write((tx) => {
+      this.store.transfer(unique, fromInstance, toInstance, tx);
+      onWrite?.(tx);
+    });
+    const quietTarget = this.#quietTransferred.get(toInstance);
+    for (const id of unique) {
+      this.#known.set(id, toInstance);
+      quietTarget?.delete(id);
+    }
+    if (quietTarget && !quietTarget.size) {
+      this.#quietTransferred.delete(toInstance);
+    }
+    this.clearQuietPendingImport(toInstance, unique);
+    this.markQuietTransferred(fromInstance, unique);
+    for (const listener of this.#transferred) {
+      listener(unique, fromInstance, toInstance);
+    }
+    return unique;
   }
 
   placement(id: string): ExecutionOwner | undefined {
@@ -125,6 +226,15 @@ export class OwnershipMap {
   scope(source: InstancePublication): SessionAdmission {
     const { instanceID } = source;
     const rejected = (id: string, owner: string): false => {
+      if (this.isQuietTransferred(instanceID, id)) {
+        for (const listener of this.#lateSourceActivity) {
+          listener(instanceID, id);
+        }
+        return false;
+      }
+      if (this.isQuietPendingImport(instanceID, id)) {
+        return false;
+      }
       this.diagnostic(
         "warn",
         `Session ${id} belongs to ${owner}; rejected publication from ${instanceID}`,

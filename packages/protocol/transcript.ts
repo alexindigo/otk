@@ -25,6 +25,10 @@ export interface TranscriptInvalidation {
   sessionID?: string;
   /** Core stamps the admitted producer on the wire. */
   instanceID?: string;
+  /** Prior owner when an explicit ownership handoff invalidates a session. */
+  fromInstanceID?: string;
+  /** Explicit ownership handoff resets producer version/clock authority. */
+  reason?: "owner-changed";
 }
 export function compareTranscriptVersion(
   a: TranscriptVersion,
@@ -82,6 +86,23 @@ export function transcriptInvalidationOwner(
 ): TranscriptOwnerKey | undefined {
   if (frame.sessionID !== undefined && frame.sessionID !== target.sessionID) {
     return;
+  }
+  if (frame.reason === "owner-changed") {
+    if (
+      frame.sessionID === undefined ||
+      frame.instanceID === undefined ||
+      frame.fromInstanceID === undefined ||
+      frame.fromInstanceID === frame.instanceID
+    ) return;
+    if (
+      target.instanceID !== undefined &&
+      target.instanceID !== frame.fromInstanceID &&
+      target.instanceID !== frame.instanceID
+    ) return;
+    return {
+      sessionID: target.sessionID,
+      instanceID: frame.instanceID,
+    };
   }
   if (
     frame.instanceID !== undefined &&

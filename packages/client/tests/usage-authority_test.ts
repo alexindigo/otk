@@ -161,6 +161,64 @@ Deno.test("persistent stale usage authority retries once immediately then backs 
   }
 });
 
+Deno.test("owner-changed invalidation resets usage version floor and reloads cleanly from target instance", async () => {
+  let ownerID = "gen1";
+  const baseEntry = shellEntry("s");
+  const f = fixture({
+    ...baseEntry,
+    get owner() {
+      return ownerID;
+    },
+  } as IndexEntry);
+  try {
+    const initial = f.owner.load(target);
+    await flush();
+    f.reads[0].result.resolve(detail({ generation: 5, revision: 3 }, 11));
+    await initial;
+    assertEquals(f.owner.get(target)?.summary.tokens.input, 11);
+
+    // Index patch updates owner to gen2 before transcript.invalidated arrives.
+    ownerID = "gen2";
+    f.owner.receive("server", {
+      t: "transcript.invalidated",
+      sessionID: "s",
+      instanceID: "gen2",
+      fromInstanceID: "gen1",
+      reason: "owner-changed",
+      version: { generation: 0, revision: 1 },
+    });
+    await flush();
+    assertEquals(f.reads.length, 2);
+    f.reads[1].result.resolve(detail({ generation: 0, revision: 1 }, 29));
+    await flush();
+    assertEquals(f.owner.get(target)?.summary.tokens.input, 29);
+    assertEquals(f.owner.get(target)?.version, { generation: 0, revision: 1 });
+
+    // An in-flight read on gen2 is aborted and replaced if ownership moves again.
+    const inflight = f.owner.load(target, true);
+    await flush();
+    assertEquals(f.reads.length, 3);
+    ownerID = "gen3";
+    f.owner.receive("server", {
+      t: "transcript.invalidated",
+      sessionID: "s",
+      instanceID: "gen3",
+      fromInstanceID: "gen2",
+      reason: "owner-changed",
+      version: { generation: 0, revision: 1 },
+    });
+    await inflight;
+    await flush();
+    assertEquals(f.reads[2].signal.aborted, true);
+    assertEquals(f.reads.length, 4);
+    f.reads[3].result.resolve(detail({ generation: 0, revision: 1 }, 42));
+    await flush();
+    assertEquals(f.owner.get(target)?.summary.tokens.input, 42);
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("covered refresh demands join one held usage request", async () => {
   const f = fixture(), version = { generation: 2, revision: 3 };
   try {

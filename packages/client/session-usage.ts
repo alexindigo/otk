@@ -118,6 +118,7 @@ export function createSessionUsage(
     pending?: Promise<void>;
     controller?: AbortController;
     clock?: ContentClock;
+    owner?: string;
     minimum?: TranscriptVersion;
     retriedVersion?: TranscriptVersion;
     events: { event: DetailOp; seq?: number; epoch?: string }[];
@@ -157,6 +158,7 @@ export function createSessionUsage(
         bytes: 0,
         overflow: false,
         again: false,
+        owner: indexed(target)?.owner,
         summary: demand(target).summary,
       };
       resources.set(key, resource);
@@ -347,6 +349,7 @@ export function createSessionUsage(
         resource.value = candidate.value;
         resource.positions = candidate.positions;
         resource.clock = candidate.clock;
+        resource.owner = resource.owner ?? indexed(target)?.owner;
         resource.minimum = value.version;
         resource.retireFailure?.();
         resource.retireFailure = undefined;
@@ -464,12 +467,28 @@ export function createSessionUsage(
             void load(resource.target, true);
           }
         } else if (frame.t === "transcript.invalidated") {
-          if (
-            !transcriptInvalidationOwner(frame, {
-              sessionID: resource.target.sessionID,
-              instanceID: indexed(resource.target)?.owner,
-            })
-          ) continue;
+          const owner = transcriptInvalidationOwner(frame, {
+            sessionID: resource.target.sessionID,
+            instanceID: resource.owner ?? indexed(resource.target)?.owner,
+          });
+          if (!owner) continue;
+          if (frame.reason === "owner-changed") {
+            const sameOwner = owner.instanceID !== undefined &&
+              resource.owner === owner.instanceID;
+            if (
+              sameOwner && resource.minimum &&
+              compareTranscriptVersion(frame.version, resource.minimum) <= 0
+            ) continue;
+            resource.owner = owner.instanceID;
+            resource.minimum = frame.version;
+            resource.retriedVersion = undefined;
+            resource.controller?.abort();
+            resource.pending = undefined;
+            resource.clock = undefined;
+            resource.again = false;
+            void load(resource.target, true);
+            continue;
+          }
           if (
             resource.minimum &&
             compareTranscriptVersion(frame.version, resource.minimum) <= 0
