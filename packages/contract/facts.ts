@@ -174,6 +174,15 @@ export interface RunStatusFact {
   ext?: FactExtension;
 }
 
+/** A native outcome instant, independent of measured execution time. @implementedBy adapter */
+export type OutcomeTimeFact =
+  | {
+    state: "known";
+    at: number;
+    source: "completed" | "error" | "part" | "event";
+  }
+  | { state: "unknown"; reason: string };
+
 /** Design section 3: roles and full native message values. @implementedBy adapter */
 export interface MessageFact {
   id: string;
@@ -182,6 +191,7 @@ export interface MessageFact {
   sourceOrder?: number;
   origin?: MessageOrigin;
   time: MessageTimeFact;
+  outcomeTime?: OutcomeTimeFact;
   agent?: string;
   model?: ModelFact;
   variant?: string;

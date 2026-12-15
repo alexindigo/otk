@@ -27,13 +27,14 @@ Deno.test("rename resolves the target directory, encodes its ID and maps the nat
     heartbeattimeout: 25,
     reconnectmax: 30,
     requestms: 60000,
-  }, (input, options) => {
+  }, async (input, options) => {
     const url = new URL(String(input));
+    const body = options?.body ? await new Response(options.body).text() : "";
     calls.push([
       options?.method,
       url.pathname,
       url.searchParams.get("directory"),
-      options?.body ? JSON.parse(String(options.body)) : undefined,
+      body ? JSON.parse(body) : undefined,
     ]);
     return Promise.resolve(Response.json(native));
   });

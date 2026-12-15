@@ -208,15 +208,15 @@ worker/scheduler's transient `history.list`, `history.entries` and
 durable receipts. Missing/incompatible provider databases reject as unavailable;
 they are neither created nor represented as a successful empty history.
 
-`History(providerReadPort, attachmentPolicy)` is independently composable.
-`History(existingFile, attachmentPolicy)` supplies a standalone read-only owner;
-the policy is explicit in either form. `listHistory(signal?)` selects the newest
-`PROMPT_HISTORY_LIMIT` global user candidates with bounded descending header
-chunks, then deduplicates adjacent equivalent prompts. Parts and synthetic shell
-commands use two set queries for the whole batch.
-`entry(sessionID, messageID, signal?)` is asynchronous and uses that same batch
-mapper. Malformed individual entries are diagnosed and omitted; an unavailable
-reader does not erase the failure as an empty result.
+`History(scheduledHistory, attachmentPolicy)` accepts the adapter's three
+scheduled history reads. `History(existingFile, attachmentPolicy)` supplies a
+standalone read-only owner; the policy is explicit in either form.
+`listHistory(signal?)` selects the newest `PROMPT_HISTORY_LIMIT` global user
+candidates with bounded descending header chunks, then deduplicates adjacent
+equivalent prompts. Parts and synthetic shell commands use two set queries for
+the whole batch. `entry(sessionID, messageID, signal?)` is asynchronous and uses
+that same batch mapper. Malformed individual entries are diagnosed and omitted;
+an unavailable reader does not erase the failure as an empty result.
 
 `attachments(refs,signal?)` validates the entire unique, ordered batch using one
 scalar admission query before a second selected-body query. Results correlate
@@ -560,7 +560,7 @@ Shipped acquisition uses the existing digest worker's transient provider-read
 contributions and bounded publication credits. These values never enter digest
 commits or request receipts. Standalone adapters use `CatalogExecutor` with the
 same `DigestScheduler`, explicit `digest`/`catalogs` policy and no OTK database.
-An independent consumer can inject a `ProviderReadPort` into
+An independent consumer can inject scheduled native reads into
 `DirectoryCatalogs`, plus feature-owned `contributions`; external kinds need no
 machinery edit. Application policy comes from the complete defaults. Catalog
 wire leases are exposed by

@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ModelRef } from "@otk/protocol";
 import type { ModelFact } from "@otk/contract";
+
+type NativeModelSelection = Required<ModelFact>;
 
 /** The only V1 builders of native model payloads. Explicit Default (null) and
  * an unknown applied variant both omit the native field; V1 has no inherit. */
 export function nativeModel(
-  model: ModelRef,
+  model: NativeModelSelection,
 ): { providerID: string; modelID: string } {
   return { providerID: model.provider, modelID: model.model };
 }
 /** Native command routes name their model as `provider/model`. */
-export function nativeCommandModel(model: ModelRef): string {
+export function nativeCommandModel(model: NativeModelSelection): string {
   return `${model.provider}/${model.model}`;
 }
 /** Session creation uses the native session model, not a prompt model. */

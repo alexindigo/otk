@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
+import type { SessionID, SessionsListResult } from "@otk/contract";
 import { assertIdentityFields } from "../support/identity-assertions.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
-import { test } from "../support/resources.ts";
+import { test, withResources } from "../support/resources.ts";
 import { nativeKind, nativeVersion } from "../support/native.ts";
-import { nativeDigest } from "../support/native-testing.ts";
+import { nativeDigest, selectedNative } from "../support/native-testing.ts";
 import { cfg } from "../support/config.ts";
 import { OpencodeTest, waitFor } from "../support/opencode.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
+import { InstanceDigest } from "../../core/digest/runtime.ts";
 import { SessionHierarchy } from "../../core/index/session-hierarchy.ts";
+import { IndexStore } from "../../core/index/store.ts";
+import { digestWorkerFault } from "../support/digest-worker-fault.ts";
 
 test(`native ${nativeVersion}: moved children retain their family and local anchor`, async () => {
   const fake = new FakeLlm();
@@ -45,9 +49,10 @@ test(`native ${nativeVersion}: moved children retain their family and local anch
     childID = child.id;
   }
   // Exercise the public worker read port, not a package-private SQL reader.
+  const nativeReader = nativeDigest(oc, true);
   const bridge = new DigestBridge({
     statePath: oc.root + "/hierarchy",
-    ...nativeDigest(oc),
+    ...nativeReader,
     policy: cfg().digest,
     publish() {},
   });
@@ -82,6 +87,34 @@ test(`native ${nativeVersion}: moved children retain their family and local anch
       limit: 20,
     }, options);
     assertEquals(children.items.map((row) => row.id), [childID]);
+    if (nativeReader.background) {
+      const { signal } = new AbortController();
+      const result = await bridge.readMember({
+        member: "sessions.list",
+        input: {
+          workspace: { kind: "directory", path: oc.directory },
+          parentID: parent.id as SessionID,
+          limit: 20,
+        },
+      }, signal);
+      assert(result.served);
+      const { items, sourceGeneration } = result.value as SessionsListResult;
+      assertEquals(
+        items.map(function child(row) {
+          return {
+            id: row.id,
+            workspace: row.workspace,
+            parentID: row.parentID,
+          };
+        }),
+        [{
+          id: childID as SessionID,
+          workspace: { kind: "directory", path: directory },
+          parentID: parent.id as SessionID,
+        }],
+      );
+      assertEquals(sourceGeneration, children.generation);
+    }
     const hierarchy = new SessionHierarchy();
     await hierarchy.prepare(
       local.items,
@@ -108,3 +141,98 @@ test(`native ${nativeVersion}: moved children retain their family and local anch
     await bridge.stop();
   }
 });
+
+Deno.test({
+  name:
+    "A10 installs a cold terminal child and its nonterminal ancestor without list demand",
+  ignore: !nativeVersion.startsWith("1."),
+  fn: function testColdTerminalAncestry() {
+    return coldTerminalAncestry(false);
+  },
+});
+
+Deno.test({
+  name: "The reader drops an in-flight terminal packet after disconnect",
+  ignore: !nativeVersion.startsWith("1."),
+  fn: function testTerminalGenerationFence() {
+    return coldTerminalAncestry(true);
+  },
+});
+
+function coldTerminalAncestry(disconnect: boolean): Promise<void> {
+  return withResources("cold terminal ancestry", async () => {
+    const fake = new FakeLlm();
+    const native = await selectedNative(fake);
+    assert("session" in native);
+    const parent = await native.createSession("Untouched ancestor");
+    const child = await native.session<{ id: string }>("/session", {
+      method: "POST",
+      body: { title: "Completed child", parentID: parent.id },
+    });
+    fake.queue({ chunks: ["Child finished before reader startup"] });
+    await native.prompt(child.id, "Finish with a short reply.");
+    await waitFor(
+      () =>
+        native.request<{
+          info: { role: string; time: { completed?: number } };
+        }[]>(`/session/${child.id}/message?limit=5`),
+      (rows) =>
+        rows.some(({ info }) =>
+          info.role === "assistant" && !!info.time.completed
+        ),
+    );
+    const index = new IndexStore();
+    const digest = new InstanceDigest(
+      {
+        id: "terminal-ancestry",
+        digestStatePath: native.root + "/terminal-ancestry",
+      },
+      {
+        ...nativeDigest(native, true),
+        managedReader: true,
+        policy: cfg().digest,
+      },
+      function diagnostic() {},
+    );
+    digest.bindIndex(index);
+    let dropped = false;
+    if (disconnect) {
+      let handled = false;
+      digestWorkerFault({
+        received(packet) {
+          if (
+            handled || packet.t !== "catalog" || !packet.terminalInventory ||
+            !packet.entries.some(({ id }) => id === child.id)
+          ) return;
+          handled = true;
+          digest.bridge.readerStatus(false);
+          // The bridge processes this same packet before the next task.
+          setTimeout(function afterDelivery() {
+            dropped = true;
+          }, 0);
+        },
+      });
+    }
+    try {
+      await digest.bridge.start();
+      assertEquals(index.getMetadata(parent.id), undefined);
+      assertEquals(index.getMetadata(child.id), undefined);
+      digest.bridge.readerStatus(true);
+      if (disconnect) {
+        await waitFor(() => dropped, Boolean);
+        assertEquals(index.getMetadata(child.id), undefined);
+        digest.bridge.readerStatus(true, true);
+      }
+      const terminal = await waitFor(
+        () => index.getMetadata(child.id),
+        (row) => row?.activity?.outcome === "succeeded",
+      );
+      assertEquals(terminal?.parentID, parent.id);
+      const ancestor = index.getMetadata(parent.id);
+      assertEquals(ancestor?.title, "Untouched ancestor");
+      assertEquals(ancestor?.activity?.terminal, undefined);
+    } finally {
+      await digest.stop();
+    }
+  });
+}

@@ -36,7 +36,7 @@ for (const method of ["shell", "command"] as const) {
     };
     let ready = false, started = false, settled = false;
     let release!: (response: Response) => void;
-    const fetcher: typeof fetch = (input, options) => {
+    const fetcher: typeof fetch = async (input, options) => {
       const url = new URL(String(input));
       if (url.pathname === "/global/health") {
         return Promise.resolve(Response.json({ version: "1.18.34" }));
@@ -76,7 +76,10 @@ for (const method of ["shell", "command"] as const) {
         );
       }
       assertEquals(url.pathname, `/session/pending-command/${method}`);
-      assertEquals(JSON.parse(String(options?.body)).command, "held command");
+      assertEquals(
+        (await new Response(options?.body).json()).command,
+        "held command",
+      );
       started = true;
       return new Promise<Response>((resolve) => {
         release = resolve;

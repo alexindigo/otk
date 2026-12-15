@@ -2,7 +2,7 @@
 import type { ToolResult } from "@otk/protocol";
 import type { RawPart } from "./types.ts";
 import { markdown } from "@otk/content";
-import { fileLanguage } from "@otk/content";
+import { resultFileLanguage } from "./result-file-language.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -77,7 +77,7 @@ function readResult(
   return {
     kind: "file",
     text,
-    lang: fileLanguage(match[1]),
+    lang: resultFileLanguage(match[1]),
     startLine,
     endLine,
     totalLines,

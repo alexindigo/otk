@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { fromFileUrl } from "@std/path";
 import type { PromptHistoryFact, PromptPartFact } from "@otk/contract";
-import type { HistoryEntry, PromptPart } from "@otk/protocol";
+import type { HistoryEntry, HistoryPart } from "./history-types.ts";
+import { uploadSize } from "./native-upload.ts";
 export interface StoredPart {
   id?: string;
   type: string;
@@ -21,7 +22,7 @@ export interface StoredPart {
   state?: { input?: { command?: string } };
 }
 
-function historyPartFact(part: PromptPart): PromptPartFact {
+function historyPartFact(part: HistoryPart): PromptPartFact {
   if (part.kind !== "file" || part.source !== "path") return part;
   const { range, ...file } = part;
   if (!range) return file;
@@ -50,7 +51,7 @@ export function historyEntry(
       time,
     };
   }
-  const mapped: PromptPart[] = [];
+  const mapped: HistoryPart[] = [];
   for (const part of parts) {
     if (part.type === "text" && !part.synthetic) {
       mapped.push({ kind: "text", text: part.text || "" });
@@ -58,11 +59,7 @@ export function historyEntry(
       mapped.push({ kind: "agent", name: part.name });
     } else if (part.type === "file") {
       const data = part.url?.match(/^data:([^;]*);base64,([\s\S]*)$/);
-      const size = part.size ??
-        (data
-          ? data[2].length / 4 * 3 -
-            (data[2].endsWith("==") ? 2 : data[2].endsWith("=") ? 1 : 0)
-          : undefined);
+      const size = part.size ?? (data ? uploadSize(data[2]) : undefined);
       if (size !== undefined) {
         mapped.push({
           kind: "file",

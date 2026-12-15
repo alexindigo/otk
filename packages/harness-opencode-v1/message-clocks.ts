@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ProviderReadPort } from "@otk/harness";
 /** Optional scalar demand; execution/admission remain in the injected scheduler. */
 export class MessageClocks {
   #pending = new Map<
@@ -8,7 +7,11 @@ export class MessageClocks {
   >();
   #dirty = new Set<string>();
   constructor(
-    readonly reads: ProviderReadPort,
+    readonly readClock: (
+      session: string,
+      message: string,
+      signal: AbortSignal,
+    ) => Promise<{ lastOutput: number | null }>,
     readonly limit: number,
     readonly reconcile: (session: string) => void,
     readonly failed: (error: unknown) => void,
@@ -29,19 +32,7 @@ export class MessageClocks {
     const owner = { session, message, controller };
     this.#pending.set(key, owner);
     const combined = AbortSignal.any([signal, controller.signal]);
-    void this.reads.read("message.clock", {
-      sessionID: session,
-      messageID: message,
-    }, {
-      owner: JSON.stringify([
-        "message.clock",
-        session,
-        message,
-        crypto.randomUUID(),
-      ]),
-      priority: "visible",
-      signal: combined,
-    }).then(({ lastOutput }) => {
+    void this.readClock(session, message, combined).then(({ lastOutput }) => {
       if (
         !combined.aborted && this.#pending.get(key) === owner &&
         lastOutput !== null

@@ -12,6 +12,7 @@ import { deriveMessage, derivePart, mapMessage, mapPart } from "../map.ts";
 import { reachable } from "./source-support.ts";
 import type { Info, RawPart } from "../types.ts";
 import { Transcript } from "../transcript.ts";
+import { transcriptMessageFact } from "../transcript-facts.ts";
 import { Client } from "../client.ts";
 import { Messages, type NativeMessage } from "../messages.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -190,6 +191,34 @@ Deno.test("V1 summary and interruption remain source-linked context boundaries",
     aborted.parts.some((part) =>
       part.kind === "external" && part.activity?.title === "Interrupted"
     ),
+  );
+});
+
+Deno.test("V1 summary and interruption bodies cross the transcript report boundary", function testBoundaryBodies() {
+  const assistant: Info = {
+    ...info,
+    role: "assistant",
+    agent: "compaction",
+    parentID: "marker",
+    time: { created: 2, completed: 3 },
+  };
+  const raw = { ...text(false), text: "# Native summary\n\n**Exact body**" };
+  const summary = transcriptMessageFact(
+    mapMessage({ ...assistant, summary: true }, [raw]),
+    [raw],
+  );
+  assertEquals(summary.parts[0]?.activity?.body, raw.text);
+  const interrupted = transcriptMessageFact(mapMessage({
+    ...assistant,
+    error: {
+      name: "MessageAbortedError",
+      data: { message: "Stopped by user" },
+    },
+  }));
+  assertEquals(
+    interrupted.parts.find((part) => part.activity?.title === "Interrupted")
+      ?.activity?.body,
+    "Stopped by user",
   );
 });
 
@@ -406,7 +435,7 @@ Deno.test("V1 retained outcomes compose with native history in ten-row pages wit
   const settings = cfg(), retained = new V1RecordRetention();
   for (let i = 13; i <= 32; i++) {
     const id = `question:${i % 2 ? "A" : "a"}${i}`;
-    retained.put({
+    await retained.retain({
       id,
       sessionID: "opcv1-s",
       created: 13,
@@ -459,7 +488,7 @@ Deno.test("V1 retained outcomes compose with native history in ten-row pages wit
       }),
     decorate: (message) => message,
     metadata: () => Promise.resolve({ boundaries: [], prompt: { id: "m12" } }),
-    retained: (id, before, limit) => retained.page(id, before, limit),
+    retained: (id, before, limit) => retained.readPage(id, before, limit),
   });
   const { core } = hostedNativePages(
     transcript,

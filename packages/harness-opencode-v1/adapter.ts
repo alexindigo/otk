@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { contractProjectEditor, projectEditor } from "./project-edit.ts";
 import { nativeProjectMetadata } from "./project-presentation.ts";
-import { DeliveryBackfill, DeliveryJoin, reviewActivity } from "@otk/harness";
+import { reviewActivity } from "@otk/harness";
+import {
+  type DeliveryObservation,
+  DeliveryObservations,
+} from "./delivery-observations.ts";
 import {
   type DiagnosticSink,
   errorMessage,
@@ -60,6 +64,7 @@ import { sessionErrorMessage, type SessionErrorState } from "@otk/protocol";
 import { BootstrapDb } from "./db.ts";
 import { terminalFacts, terminalToken } from "./db-hints.ts";
 import { History } from "./history.ts";
+import type { NativeReadPriority } from "./readiness.ts";
 import { readV1ImageAttachment } from "./task-images.ts";
 import { consumeEvents } from "./events.ts";
 import {
@@ -97,6 +102,7 @@ import type {
 } from "./types.ts";
 import { Backoff, Watchdog, type WatchdogTimers } from "./watchdog.ts";
 import { prompt, v1PromptDelivery } from "./prompt.ts";
+import { readPrefetchedPage } from "./message-prefetch.ts";
 import { submissionID } from "./submission-id.ts";
 import { files } from "./files.ts";
 import { mapQuestion, questions } from "./questions.ts";
@@ -114,6 +120,7 @@ import { sessionActions } from "./session-actions.ts";
 import { sessionCreation } from "./session-creation.ts";
 import { sessionDirectory } from "./directory.ts";
 import { Messages } from "./messages.ts";
+import { readLocalProjects } from "./local-projects.ts";
 import { connectionPublication } from "./publication.ts";
 import { historyEntryFact } from "./history-mapping.ts";
 import { NativeTextReports } from "./transcript-reports.ts";
@@ -341,8 +348,7 @@ export class OpencodeV1Adapter implements Adapter {
   #permissions = new Map<string, PendingPermission>();
   #questions: PendingQuestions;
   readonly catalogs: DirectoryCatalogs;
-  #catalogExecutor?: CatalogExecutor;
-  #catalogReads: import("@otk/harness").ProviderReadPort;
+  readonly #catalogExecutor: CatalogExecutor;
   #clocks: MessageClocks;
   #selectionIntents = new SelectionIntents();
   #revertReads = new Map<string, AbortController>();
@@ -377,9 +383,10 @@ export class OpencodeV1Adapter implements Adapter {
   #records: RecordProjection;
   #reverts = new Map<string, string>();
   #connection = 0;
-  #digestRevision = 0;
+  #readerConnection = 0;
   #retired = new Set<string>();
   #hydrated = new Set<string>();
+  #routingSample?: Pick<Session, "id" | "directory">;
   #ignoredEvents = new Map<string, number>();
   get ignoredEvents(): ReadonlyMap<string, number> {
     return new Map(this.#ignoredEvents);
@@ -392,7 +399,14 @@ export class OpencodeV1Adapter implements Adapter {
   constructor(
     readonly cfg: OpencodeV1AdapterConfig,
     fetcher = fetch,
-    readonly digest?: DigestPort,
+    readonly digest?:
+      & Pick<
+        DigestPort,
+        | "admission"
+        | "projects"
+        | "transcriptMetadata"
+      >
+      & Partial<Pick<DigestPort, "catalog">>,
     readonly diagnostic: DiagnosticSink = () => {},
     watchdogTimers?: WatchdogTimers,
   ) {
@@ -402,18 +416,9 @@ export class OpencodeV1Adapter implements Adapter {
       cfg.harness,
       fetcher,
       undefined,
-      cfg.admission
-        ? async function acquire(signal, lane) {
-          const lease = await cfg.admission!.acquire({
-            lane: lane === "interactive" ? "foreground" : lane,
-          }, { signal });
-          return lease.release;
-        }
-        : digest?.admission
-        ? (signal, lane) => digest.admission!(signal, lane)
-        : !digest
-        ? (signal, lane) => this.#catalogExecutor!.admission(signal, lane)
-        : undefined,
+      cfg.admission || !digest
+        ? (signal, lane) => this.#catalogExecutor.admission(signal, lane)
+        : digest.admission?.bind(digest),
     );
     this.#questions = new PendingQuestions(
       cfg.catalogs.pending,
@@ -463,18 +468,17 @@ export class OpencodeV1Adapter implements Adapter {
           this.diagnostic("warn", "pending question history", error)
         ),
     );
-    const catalogReads = digest ??
-      (this.#catalogExecutor = new CatalogExecutor(
-        cfg,
-        cfg.digest,
-        cfg.catalogs.concurrency,
-        cfg.catalogs.statconcurrency,
-        fetcher,
-        (id) => this.#directory(id),
-      ));
-    this.#catalogReads = catalogReads;
+    const executor = this.#catalogExecutor = new CatalogExecutor(
+      cfg,
+      cfg.digest,
+      cfg.catalogs.concurrency,
+      cfg.catalogs.statconcurrency,
+      fetcher,
+      (id) => this.#directory(id),
+      (id, message, directory) => this.#db.messageClock(id, message, directory),
+    );
     this.#clocks = new MessageClocks(
-      catalogReads,
+      executor.clock.bind(executor),
       cfg.messages.recoverypending,
       (id) => {
         if (!this.#stopped && this.#viewers.has(id)) {
@@ -483,7 +487,7 @@ export class OpencodeV1Adapter implements Adapter {
       },
       (error) => this.diagnostic("warn", "message clock", error),
     );
-    this.catalogs = new DirectoryCatalogs(catalogReads, {
+    this.catalogs = new DirectoryCatalogs(executor, {
       pending: cfg.catalogs.pending,
       requestms: cfg.harness.requestms,
       questions: this.#questions,
@@ -513,8 +517,10 @@ export class OpencodeV1Adapter implements Adapter {
         return this.catalogs.warmModels(directory);
       }.bind(this);
     }
-    this.#db = new BootstrapDb(harnessDb(cfg), this.diagnostic);
-    this.#history = new History(catalogReads, cfg.attachments, this.diagnostic);
+    this.#db = new BootstrapDb(harnessDb(cfg), this.diagnostic, {
+      deferOpen: true,
+    });
+    this.#history = new History(executor, cfg.attachments, this.diagnostic);
     this.#messages = new Messages(this.client, (id) => this.#directory(id));
     const directory = sessionDirectory(
       (id) => this.#directory(id),
@@ -524,6 +530,7 @@ export class OpencodeV1Adapter implements Adapter {
           { lane: "interactive", signal },
         ),
     );
+    const metadata = digest?.transcriptMetadata.bind(digest);
     this.#transcript = new Transcript({
       retire: (id) => {
         this.#clocks.release(id);
@@ -536,14 +543,12 @@ export class OpencodeV1Adapter implements Adapter {
       openText: (session, message, part) =>
         this.#textReports.openSource(session, message, part),
       policy: cfg.messages,
-      requested: () => this.#catalogExecutor?.requested(),
+      requested: () => executor.requested(),
       prefetch: (input, signal) =>
-        this.#catalogReads.read("opcv1.message.prefetch", input, {
-          owner: `message-prefetch:${crypto.randomUUID()}`,
-          priority: "background",
-          optional: true,
+        executor.prefetch(
           signal,
-        }),
+          (owned) => readPrefetchedPage(this.#messages, input, owned, metadata),
+        ),
       raw: (id, signal) =>
         this.client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
@@ -561,10 +566,13 @@ export class OpencodeV1Adapter implements Adapter {
         };
       },
       errorState: (id) => this.#errors.snapshot(id),
-      metadata: digest
-        ? (id, turns, signal, cutoff, boundary) =>
-          digest.transcriptMetadata(id, turns, signal, cutoff, boundary)
-        : undefined,
+      metadata,
+      cutoffCreated: (raw, boundary, signal) =>
+        this.client.readiness.run(
+          signal,
+          () => Promise.resolve(this.#db.revertBoundaryCreated(raw, boundary)),
+          "interactive",
+        ),
       decorate: (message, raw, _directory, snapshot) => {
         if (!snapshot && this.#viewers.has(message.sessionID)) {
           this.#records.seed(raw);
@@ -577,7 +585,7 @@ export class OpencodeV1Adapter implements Adapter {
         ),
     });
     const listSessions: SessionListReader = async (input, signal) => {
-      const value = await this.#catalogReads.read("sessions.list", input, {
+      const value = await executor.read("sessions.list", input, {
         owner: `session-list:${crypto.randomUUID()}`,
         priority: "user",
         signal,
@@ -775,9 +783,7 @@ export class OpencodeV1Adapter implements Adapter {
         },
       };
     }
-    const readUsage = digest
-      ? digest.detail.bind(digest)
-      : usage(this.#db, this.#messages, directory).getUsage;
+    const readUsage = usage(this.#db, this.#messages, directory).getUsage;
     this.usage = {
       async get({ id, turnID }, { signal }) {
         signal.throwIfAborted();
@@ -859,13 +865,13 @@ export class OpencodeV1Adapter implements Adapter {
       ...nativeActions,
       remove: async (id, operation?: NativeOperation) => {
         ids.decode(id);
-        if (!digest) return await nativeActions.remove(id, operation);
+        const connection = this.#connection;
         let metadata = this.#metadata(id);
-        if (!metadata) {
+        if (!metadata && digest) {
           metadata = mapIndex(
             await this.client.json<Session>(
               `/session/${encodeURIComponent(ids.decode(id))}`,
-              { lane: "interactive" },
+              { lane: "interactive", signal: operation?.signal },
             ),
           );
           if (metadata.id !== id) {
@@ -874,25 +880,16 @@ export class OpencodeV1Adapter implements Adapter {
               "Session metadata does not match the requested session.",
             );
           }
-          this.#errors.register(id);
-          this.#errorEntry(metadata);
-          this.#sink.session(metadata);
+          operation?.signal.throwIfAborted();
+          if (connection !== this.#connection) {
+            throw new HarnessError("unavailable", "Session connection changed");
+          }
+          // Native action routing can reuse this read. The host only sees it
+          // as routing evidence on the removal report.
+          this.#cache.remember(metadata, sessionFact(metadata));
         }
-        const intent = crypto.randomUUID(), connection = this.#connection;
-        await digest.deleteIntent(id, intent, "begin", connection);
-        try {
-          await nativeActions.remove(id, operation);
-          await digest.deleteIntent(id, intent, "confirmed", connection);
-          await digest.deleted(
-            connection,
-            id,
-            ++this.#digestRevision,
-            metadata,
-          );
-        } catch (error) {
-          await digest.deleteIntent(id, intent, "failed", connection);
-          throw error;
-        }
+        await nativeActions.remove(id, operation);
+        await this.#reportNativeRemoval(id, connection, metadata);
       },
     };
     const permission = permissions(
@@ -948,10 +945,13 @@ export class OpencodeV1Adapter implements Adapter {
   }
   async #hydrate(
     wanted: readonly string[],
-    signal = new AbortController().signal,
+    signal: AbortSignal,
+    publish = false,
   ): Promise<void> {
+    const connection = this.#connection;
     const remaining = new Set(wanted);
     const done = new Set<string>();
+    const facts = hydratedFacts(this.cfg.context?.storage);
     while (remaining.size) {
       signal.throwIfAborted();
       const keys = [...remaining].filter(function unvisited(id) {
@@ -959,27 +959,40 @@ export class OpencodeV1Adapter implements Adapter {
       });
       remaining.clear();
       if (!keys.length) break;
-      const missing = keys.filter((id) => !this.#hydrated.has(id));
-      if (missing.length && this.digest?.hydrate) {
-        await this.digest.hydrate(missing, signal);
-        signal.throwIfAborted();
-        await this.#rememberHydrated(missing, signal);
-      } else if (missing.length) {
-        for (const id of missing) {
-          const raw = await this.client.json<Session>(
-            `/session/${encodeURIComponent(ids.decode(id))}`,
-            { lane: "interactive", signal },
-          );
-          const metadata = mapIndex(raw), current = this.#cache.row(id);
-          this.#sink.session(
-            current
-              ? {
-                ...metadata,
-                status: current.status,
-                attention: current.attention,
-              }
-              : metadata,
-          );
+      const missing = keys.filter((id) =>
+        !this.#hydrated.has(id) && !this.#retired.has(id)
+      );
+      for (
+        let offset = 0;
+        offset < missing.length;
+        offset += this.cfg.digest.batch
+      ) {
+        const requested = missing.slice(offset, offset + this.cfg.digest.batch);
+        const entries = await this.#readRoutingMetadata(requested, signal);
+        const rows = new Map(entries.map(function indexed(row) {
+          return [row.id, row] as const;
+        }));
+        for (const id of requested) {
+          if (this.#retired.has(id)) continue;
+          const row = rows.get(id);
+          const current = this.#cache.row(id);
+          // A status-only placeholder cannot establish a prior native identity.
+          const previous = row || current?.timeCreated
+            ? current
+            : await facts.read(id, signal);
+          signal.throwIfAborted();
+          if (connection !== this.#connection) {
+            throw new HarnessError("unavailable", "Session connection changed");
+          }
+          if (this.#retired.has(id)) continue;
+          if (row) {
+            const value = this.#mergeRoutingMetadata(row, current);
+            if (publish) this.#sink.session(value);
+            else this.#remember(value);
+          } else if (previous) {
+            this.retireSession(id);
+            this.#sink.remove(id, previous);
+          }
         }
       }
       for (const id of keys) {
@@ -989,6 +1002,99 @@ export class OpencodeV1Adapter implements Adapter {
         if (parent && !done.has(parent)) remaining.add(parent);
       }
     }
+  }
+
+  async #readRoutingMetadata(
+    wanted: readonly string[],
+    signal: AbortSignal,
+  ): Promise<IndexEntry[]> {
+    const connection = this.#connection;
+    const assertCurrent = () => {
+      signal.throwIfAborted();
+      if (connection !== this.#connection) {
+        throw new HarnessError("unavailable", "Session connection changed");
+      }
+    };
+    try {
+      const sample = this.#routingSample;
+      if (sample && this.#db.routingReadable) {
+        const readRouting = () =>
+          Promise.resolve(this.#db.routingMetadata(wanted, [sample]));
+        const entries = await this.client.readiness.run(
+          signal,
+          readRouting,
+          "background",
+        );
+        assertCurrent();
+        if (entries) return entries;
+      }
+      this.#routingSample = undefined;
+      // A routing acquisition proves only demanded IDs, even after restart.
+      // The first positive native result authorizes later bounded file reads.
+      let witness: Pick<Session, "id" | "directory"> | undefined;
+      const entries: IndexEntry[] = [];
+      for (const id of wanted) {
+        try {
+          const raw = await this.client.json<Session>(
+            `/session/${encodeURIComponent(ids.decode(id))}`,
+            { lane: "background", signal },
+          );
+          assertCurrent();
+          if (ids.encode(raw.id) !== id) {
+            throw new HarnessError(
+              "session",
+              "Native routing ID did not match the requested session",
+            );
+          }
+          witness ??= { id: raw.id, directory: raw.directory };
+          entries.push(mapIndex(raw));
+        } catch (error) {
+          signal.throwIfAborted();
+          if (
+            !(error instanceof NativeRequestFailure) ||
+            !(error.original instanceof HttpFailure) ||
+            error.original.status !== 404
+          ) throw error;
+        }
+      }
+      assertCurrent();
+      this.#routingSample = witness;
+      return entries;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (
+        !(error instanceof NativeRequestFailure) ||
+        error.outcome !== "unavailable"
+      ) {
+        throw error;
+      }
+      const facts = hydratedFacts(this.cfg.context?.storage);
+      const rows = await Promise.all(wanted.map(function retained(id) {
+        return facts.read(id, signal);
+      }));
+      assertCurrent();
+      if (
+        rows.every(function recorded(row): row is IndexEntry {
+          return row !== undefined;
+        })
+      ) {
+        return rows;
+      }
+      throw error;
+    }
+  }
+
+  #mergeRoutingMetadata(row: IndexEntry, current?: IndexEntry): IndexEntry {
+    return current
+      ? {
+        ...row,
+        status: current.status,
+        retry: current.retry,
+        activity: current.activity,
+        activityAuthority: current.activityAuthority,
+        attention: current.attention,
+      }
+      : row;
   }
 
   #start(retainedSessions: readonly SessionID[] = []): Promise<void> {
@@ -1004,25 +1110,10 @@ export class OpencodeV1Adapter implements Adapter {
       task: Promise.resolve(),
     };
     this.#sink = this.#publication(run.controller.signal);
-    if (this.digest) {
-      this.#deliveryJoin = new DeliveryJoin(
-        this.digest,
-        (id, fact) => this.#applyDelivered(id, fact),
-        (error) =>
-          this.diagnostic("warn", "delivery evidence unavailable", error),
-        this.digest.publishrows ?? this.cfg.digest.publishrows,
-        (id) => {
-          const entry = this.#cache.row(id);
-          const runID = entry?.activity?.runID;
-          return entry?.parentID && runID
-            ? { parentID: entry.parentID, runID }
-            : undefined;
-        },
-      );
-    }
-    const opening = this.#retention.open().then(() => this.digest?.start());
+    const opening = this.#retention.open();
     run.task = opening.then(async () => {
       if (!run.controller.signal.aborted) {
+        this.#db.open();
         await this.#loop(run.controller.signal);
       }
     });
@@ -1052,20 +1143,8 @@ export class OpencodeV1Adapter implements Adapter {
     for (const id of ids) {
       const row = await facts.read(id, signal);
       signal.throwIfAborted();
-      if (!row) continue;
-      const current = this.#cache.row(id);
-      this.#remember(
-        current
-          ? {
-            ...row,
-            status: current.status,
-            retry: current.retry,
-            activity: current.activity,
-            activityAuthority: current.activityAuthority,
-            attention: current.attention,
-          }
-          : row,
-      );
+      if (!row || this.#retired.has(id)) continue;
+      this.#remember(this.#mergeRoutingMetadata(row, this.#cache.row(id)));
     }
   }
   #reportSessions(entries: IndexEntry[], complete = false): void {
@@ -1134,11 +1213,65 @@ export class OpencodeV1Adapter implements Adapter {
     );
   }
   async readProjects(signal: AbortSignal): Promise<NativeProjectListResult> {
-    const inventory = await this.digest?.projects?.(this.#connection, signal);
-    if (!inventory) {
+    const result = await this.#readProjectScope(signal);
+    if (!result) {
+      if (this.#managedProjectInventory) return projectFacts([]);
       throw new HarnessError("unavailable", "Native projects unavailable");
     }
-    return projectFacts(inventory.projects);
+    return projectFacts(result.projects);
+  }
+
+  async #readProjectScope(
+    signal: AbortSignal,
+    directory?: string,
+    publish?: Parameters<typeof readLocalProjects>[3]["publish"],
+  ): ReturnType<typeof readLocalProjects> {
+    const connection = this.#connection;
+    const assertCurrent = () => {
+      signal.throwIfAborted();
+      if (connection !== this.#connection) {
+        throw new Error("Native project connection was replaced");
+      }
+    };
+    const inventory = await readLocalProjects(
+      this.client,
+      harnessDb(this.cfg),
+      signal,
+      {
+        directory,
+        batch: this.cfg.digest.batch,
+        assertCurrent,
+        publish,
+        yieldTurn: () => new Promise((resolve) => setTimeout(resolve, 0)),
+      },
+      (error) => this.diagnostic("warn", "native projects unavailable", error),
+      this.cfg.admission,
+    );
+    const result = inventory ??
+      await this.digest?.projects?.(connection, signal, undefined, directory);
+    assertCurrent();
+    return result;
+  }
+
+  get #managedProjectInventory(): boolean {
+    return !!this.digest && this.digest.catalog === undefined;
+  }
+
+  get #hasProjectInventory(): boolean {
+    return this.#managedProjectInventory || this.digest?.projects !== undefined;
+  }
+
+  async #refreshProjectScope(
+    controller: AbortController,
+    directory?: string,
+  ): Promise<void> {
+    const inventory = await this.#readProjectScope(
+      controller.signal,
+      directory,
+    );
+    if (inventory && this.#current(controller)) {
+      this.#sink.projectSeeds(inventory.projects);
+    }
   }
   liveOutcomes(
     input: SessionsLiveInput,
@@ -1157,7 +1290,7 @@ export class OpencodeV1Adapter implements Adapter {
         terminal: fact.activity?.terminal,
       });
     }
-    for (const parent of parents) this.#deliveries?.request(parent);
+    for (const parentID of parents) this.#observeDelivery({ parentID });
     return Promise.resolve({ items });
   }
   #publication(signal: AbortSignal): Publication {
@@ -1178,21 +1311,8 @@ export class OpencodeV1Adapter implements Adapter {
       const permissions = [...this.#permissions.values()].filter((p) =>
         p.request.sessionID === entry.id && p.generation === this.#connection
       ).map((p) => p.request.id);
-      // Delivery is the digest store's durable fact. A published entry
-      // carries the last fact joined from that store; rows never replace it.
-      const published = this.#cache.row(entry.id);
-      const delivered = published
-        ? published.activity?.delivered
-        : entry.activity?.delivered;
       const terminal = this.#terminals.get(entry.id);
       const execution = this.#liveWork.get(entry.id);
-      if (
-        entry.parentID && terminal?.terminal &&
-        (!delivered || delivered.parentID !== entry.parentID ||
-          (terminal.runID
-            ? terminal.runID !== delivered.runID
-            : terminal.terminal !== delivered.terminal))
-      ) this.#deliveryJoin?.request([entry.id]);
       return ({
         ...entry,
         activity: {
@@ -1206,7 +1326,6 @@ export class OpencodeV1Adapter implements Adapter {
               entry.activity.terminalOrigin === "historical"
             ? { terminalOrigin: "historical" as const }
             : {}),
-          delivered,
           work: {
             keys: execution ? [execution.key] : [],
             fresh: !signal.aborted &&
@@ -1270,7 +1389,7 @@ export class OpencodeV1Adapter implements Adapter {
     for (const [directory, owners] of byDirectory) {
       if (!this.#current(controller) || connection !== this.#connection) return;
       try {
-        const rows = await this.#catalogReads.read("activity.status", {
+        const rows = await this.#catalogExecutor.read("activity.status", {
           directory,
         }, {
           owner: JSON.stringify(["activity", directory, connection]),
@@ -1405,25 +1524,21 @@ export class OpencodeV1Adapter implements Adapter {
       );
     }
   }
-  #deliveries?: DeliveryBackfill;
-  #deliveryJoin?: DeliveryJoin;
-  #applyDelivered(
-    id: string,
-    fact: import("@otk/protocol").DeliveredEvidence | undefined,
-  ): void {
-    const entry = this.#cache.row(id);
-    if (
-      !this.#run || !entry ||
-      JSON.stringify(entry.activity?.delivered) === JSON.stringify(fact)
-    ) return;
-    this.#reportSessions([{
-      ...entry,
-      activity: {
-        ...entry.activity,
-        delivered: fact,
-        terminalOrigin: "historical",
-      },
-    }]);
+  readonly #deliveryObservations = new DeliveryObservations(
+    () => this.cfg.context?.storage,
+  );
+  readonly #deliveryWrites = new Set<Promise<void>>();
+  #observeDelivery(observation: DeliveryObservation): void {
+    const signal = this.#controller?.signal;
+    if (!signal || signal.aborted) return;
+    const write = this.#deliveryObservations.remember(observation, signal)
+      .catch((error) => {
+        if (!signal.aborted) {
+          this.diagnostic("warn", "delivery evidence unavailable", error);
+        }
+      })
+      .finally(() => this.#deliveryWrites.delete(write));
+    this.#deliveryWrites.add(write);
   }
   #terminalCandidates = new Map<string, TerminalEvidence>();
   #idle = new Map<string, number>();
@@ -1438,16 +1553,13 @@ export class OpencodeV1Adapter implements Adapter {
     this.#held.clear();
     this.#cutLive = undefined;
     this.#viewers.clear();
-    await this.#deliveries?.stop();
-    this.#deliveries = undefined;
-    await this.#deliveryJoin?.stop();
-    this.#deliveryJoin = undefined;
     this.#failureTurns.clear();
     this.#failureAttempts.clear();
     this.#abortCommands();
     this.#errors.reset();
+    this.#transcript.release();
     await this.catalogs.stop();
-    await this.#catalogExecutor?.stop();
+    await this.#catalogExecutor.stop();
     this.#permissions.clear();
     this.#questions.clear();
     this.#questionFresh.clear();
@@ -1462,18 +1574,14 @@ export class OpencodeV1Adapter implements Adapter {
     this.#selectionIntents.clear();
     this.#reverts.clear();
     this.#revertRecords.clear();
-    this.#transcript.release();
     this.#retired.clear();
     this.#closeReport();
     this.#cache.clear();
-    // Stop the digest before joining opening: its retired startup gate wakes
-    // the adapter's run task, including when a signal arrived during startup.
-    const digestStop = this.digest?.stop();
     const completed = await Promise.allSettled([
       this.#run?.task,
-      digestStop,
       ...[...this.#commands.values()].map((request) => request.task),
     ]);
+    await Promise.all(this.#deliveryWrites);
     await this.#retention.drain();
     this.#db.close();
     this.#history.close();
@@ -1511,7 +1619,7 @@ export class OpencodeV1Adapter implements Adapter {
   async #revertInfo(
     session: Session,
     signal = this.#controller?.signal,
-    priority: import("@otk/harness").ProviderReadOptions["priority"] = "user",
+    priority: NativeReadPriority = "user",
   ): Promise<RevertInfo | undefined> {
     const id = ids.encode(session.id);
     if (!session.revert) {
@@ -1553,24 +1661,31 @@ export class OpencodeV1Adapter implements Adapter {
   async #resolveRevert(
     session: Session,
     signal: AbortSignal | undefined,
-    priority: import("@otk/harness").ProviderReadOptions["priority"],
+    priority: NativeReadPriority,
   ): Promise<RevertInfo> {
     const id = ids.encode(session.id), boundaryID = session.revert!.messageID;
-    let messageIDs = this.#db.revertedMessageIDs(id, boundaryID);
-    if (!messageIDs?.includes(boundaryID)) messageIDs = undefined;
-    let prompt: import("@otk/protocol").HistoryEntry | undefined;
-    try {
-      prompt = await this.#history.entry(
-        id,
-        boundaryID,
-        signal,
-        priority,
+    const connection = this.#connection;
+    const owned = signal ?? new AbortController().signal;
+    const readNativeRevert = () => {
+      if (connection !== this.#connection) {
+        throw new HarnessError("unavailable", "Session connection changed");
+      }
+      return Promise.resolve(
+        this.#db.revertEvidence(
+          session,
+          boundaryID,
+          this.cfg.attachments,
+          owned,
+        ),
       );
-    } catch (error) {
-      signal?.throwIfAborted();
-      // An unavailable native DB retains the existing API fallback boundary.
-      if (messageIDs !== undefined) throw error;
-    }
+    };
+    const evidence = await this.client.readiness.run(
+      owned,
+      readNativeRevert,
+      priority === "background" ? "background" : "interactive",
+    );
+    let messageIDs = evidence?.messageIDs;
+    let prompt = evidence?.prompt;
     if (messageIDs === undefined) {
       messageIDs = [];
       let boundary: import("./messages.ts").NativeMessage | undefined;
@@ -1828,6 +1943,13 @@ export class OpencodeV1Adapter implements Adapter {
       ...(restarted && { instanceRestarted: true }),
     }).stream;
   }
+  #readyReader(controller: AbortController): void {
+    if (
+      !this.#current(controller) || this.#readerConnection === this.#connection
+    ) return;
+    this.#readerConnection = this.#connection;
+    this.cfg.report.status({ readerSetupChanged: true });
+  }
   async #loop(signal: AbortSignal): Promise<void> {
     const backoff = new Backoff(this.cfg.harness.reconnectmax);
     let first = true;
@@ -1901,6 +2023,7 @@ export class OpencodeV1Adapter implements Adapter {
                   if (!this.#current(controller)) break;
                   await this.#handle(pending, controller);
                 }
+                this.#readyReader(controller);
                 review = reviewActivity(
                   controller.signal,
                   () => this.#reviewActivity(controller),
@@ -2083,6 +2206,7 @@ export class OpencodeV1Adapter implements Adapter {
     if (!this.#current(controller)) return;
     const sink = this.#sink;
     this.#hydrated.clear();
+    this.#routingSample = undefined;
     this.#unknownAppendBase.clear();
     this.#records.release();
     this.#reverts.clear();
@@ -2094,7 +2218,7 @@ export class OpencodeV1Adapter implements Adapter {
     // Catalog preparation and live publication share one cooperative budget.
     // Bounding only the final writes leaves error/attention reconciliation as
     // an inventory-sized synchronous section on reconnect.
-    const budget = this.digest?.publishrows ?? this.cfg.digest.publishrows;
+    const budget = this.cfg.digest.publishrows;
     let quota = budget;
     let until = performance.now() + this.cfg.digest.slicems;
     const each = async <T>(values: Iterable<T>, apply: (value: T) => void) => {
@@ -2112,13 +2236,21 @@ export class OpencodeV1Adapter implements Adapter {
     this.#completionReads.clear();
     this.#confirmedIdle.clear();
     this.#pendingPrompts.clear();
-    await this.#deliveries?.stop();
-    this.#deliveries = undefined;
-    const seeds = await this.digest?.projects?.(
-      connection,
-      controller.signal,
-      (values) => sink.projectSeeds?.(values),
-    );
+    function publishProjects(values: Parameters<typeof sink.projectSeeds>[0]) {
+      sink.projectSeeds(values);
+    }
+    const seeds = this.#managedProjectInventory
+      ? await this.#readProjectScope(
+        controller.signal,
+        undefined,
+        publishProjects,
+      ) ??
+        { projects: [], hints: undefined }
+      : await this.digest?.projects?.(
+        connection,
+        controller.signal,
+        publishProjects,
+      );
     if (seeds) sink.projectSeeds?.(seeds.projects);
     // A connected generation must refresh both the pending server queue and
     // open transcripts, which can submit a held draft as soon as it connects.
@@ -2128,13 +2260,8 @@ export class OpencodeV1Adapter implements Adapter {
     }
     const retained = new Set([...demanded, ...this.#inventoryReferences]);
     if (seeds && retained.size) {
-      await this.digest?.hydrate?.(
-        [...retained],
-        controller.signal,
-        true,
-      );
-      if (!this.#current(controller)) return;
       await this.#rememberHydrated(retained, controller.signal);
+      if (!this.#current(controller)) return;
       for (const id of retained) {
         const entry = this.#cache.row(id);
         if (entry) entries.set(id, entry);
@@ -2142,7 +2269,7 @@ export class OpencodeV1Adapter implements Adapter {
     }
     const catalog = seeds
       ? { entries: [], authoritative: true, hints: seeds.hints }
-      : await this.digest?.catalog(
+      : await this.digest?.catalog?.(
         connection,
         controller.signal,
       );
@@ -2199,21 +2326,15 @@ export class OpencodeV1Adapter implements Adapter {
       } while (cursor);
     }
     const previousPermissions = new Map(this.#permissions);
-    // Only positive terminal history is startup demand. It borrows the existing
-    // source-proven worker connection and credited, bounded read channel.
+    // A hosted instance gets historical terminal evidence through its A10 scan.
+    // Standalone reads have only their local candidate and native API catalog.
     let after = "";
     const terminalParents = new Set<string>();
-    for (;;) {
+    while (!this.digest) {
       if (!this.#current(controller)) return;
       let rows: IndexEntry[];
       try {
-        rows = this.digest
-          ? await this.digest.read("supervision.terminals", { after }, {
-            owner: `supervision:${connection}`,
-            priority: "attention",
-            signal: controller.signal,
-          })
-          : this.#db.terminals(after, budget);
+        rows = this.#db.terminals(after, budget);
       } catch (error) {
         if (!this.#current(controller)) return;
         this.diagnostic("warn", "terminal evidence unavailable", error);
@@ -2222,12 +2343,9 @@ export class OpencodeV1Adapter implements Adapter {
       if (!rows.length) break;
       await each(rows, (row) => {
         const previous = entries.get(row.id);
-        // The standalone DB is only a candidate source until its identity agrees
-        // with this connection's API catalog. The worker already proves its file.
         if (
-          !this.digest &&
-          (!previous || previous.directory !== row.directory ||
-            previous.timeCreated !== row.timeCreated)
+          !previous || previous.directory !== row.directory ||
+          previous.timeCreated !== row.timeCreated
         ) return;
         if (row.parentID) terminalParents.add(row.parentID);
         // Source-proven durable completions are terminal evidence themselves.
@@ -2316,7 +2434,7 @@ export class OpencodeV1Adapter implements Adapter {
           | "catalog.questions",
       >(kind: K) => {
         try {
-          return await this.#catalogReads.read(kind, { directory }, options);
+          return await this.#catalogExecutor.read(kind, { directory }, options);
         } catch (error) {
           if (!this.#current(controller)) return;
           this.diagnostic(
@@ -2573,28 +2691,6 @@ export class OpencodeV1Adapter implements Adapter {
       activityInventoryCurrent,
       controller,
     );
-    if (this.digest) {
-      this.#deliveries = new DeliveryBackfill(
-        this.digest,
-        (parent, updates, reset) => {
-          if (
-            !this.#current(controller) || connection !== this.#connection
-          ) return;
-          const dirty = new Set(updates.map((row) => row.id));
-          if (reset) {
-            for (const entry of this.#cache.entries()) {
-              if (entry.parentID === parent) dirty.add(entry.id);
-            }
-          }
-          this.#deliveryJoin?.request(dirty);
-        },
-        (error) =>
-          this.diagnostic("warn", "delivery evidence unavailable", error),
-      );
-      for (const parent of terminalParents) {
-        this.#deliveries.request(parent);
-      }
-    }
     sink.projectAuthority?.(hints ? "current" : "unknown");
   }
   #reportActivityInventory(
@@ -2677,11 +2773,6 @@ export class OpencodeV1Adapter implements Adapter {
       this.#question(key);
       sink.requests(id, { remove: [key], view: "question" });
     }
-    if (!this.digest) {
-      this.#retired.add(id);
-      this.#cache.remove(id);
-      sink.remove(id);
-    }
     this.#reverts.delete(id);
     this.#revertRecords.delete(id);
     this.#clocks.release(id);
@@ -2694,25 +2785,27 @@ export class OpencodeV1Adapter implements Adapter {
   #metadata(id: string): IndexEntry | undefined {
     return this.#cache.row(id);
   }
-  /** End native ownership while retaining the authoritative metadata identity. */
-  retireSession(id: string): void {
+  async #reportNativeRemoval(
+    id: string,
+    connection: number,
+    metadata?: IndexEntry,
+  ): Promise<void> {
+    if (this.#connection !== connection || this.#retired.has(id)) return;
     this.#retired.add(id);
-    void this.#disposeSession(id);
-    const entry = this.#cache.row(id);
-    if (entry) {
-      entry.status = "idle";
-      delete entry.retry;
-      entry.attention = {
-        permissions: 0,
-        questions: 0,
-        childPermissions: 0,
-        childQuestions: 0,
-      };
-      this.#sink.session(entry);
-    }
+    this.#cache.remove(id);
+    this.#failureTurns.delete(id);
+    this.#failureAttempts.remove(id);
+    const disposal = this.#disposeSession(id);
+    this.#sink?.remove(id, metadata);
+    await Promise.all([disposal, this.#retention.retire(id)]);
   }
-  restoreSession(id: string): void {
-    this.#retired.delete(id);
+
+  /** The host's durable inventory may independently confirm a vanished ID. */
+  retireSession(id: string): void {
+    if (this.#retired.has(id)) return;
+    this.#retired.add(id);
+    this.#cache.remove(id);
+    void this.#disposeSession(id);
   }
   async #handle(event: Envelope, controller: AbortController): Promise<void> {
     try {
@@ -2738,7 +2831,7 @@ export class OpencodeV1Adapter implements Adapter {
       if (catalogKinds.includes("agents")) {
         this.cfg.report.status({ changed: ["catalogs.session.agents"] });
       }
-      if (catalogKinds.includes("project") && this.digest?.projects) {
+      if (catalogKinds.includes("project") && this.#hasProjectInventory) {
         if (type === "project.updated" && p) {
           const update = nativeProjectMetadata(p);
           if (update) {
@@ -2746,11 +2839,7 @@ export class OpencodeV1Adapter implements Adapter {
             return;
           }
         }
-        const seeds = await this.digest.projects(
-          this.#connection,
-          controller.signal,
-        );
-        if (this.#current(controller)) sink.projectSeeds?.(seeds.projects);
+        await this.#refreshProjectScope(controller);
       }
       return;
     }
@@ -2763,91 +2852,6 @@ export class OpencodeV1Adapter implements Adapter {
       : p.sessionID ?? (p.info as Info)?.sessionID ??
         (p.part as RawPart)?.sessionID;
     const sessionID = typeof nativeID === "string" ? ids.encode(nativeID) : "";
-    if (this.digest && typeof nativeID === "string") {
-      const id = sessionID, revision = ++this.#digestRevision;
-      if (type === "session.deleted") {
-        this.#retired.add(id);
-        this.#selectionIntents.release(nativeID);
-        this.#clocks.release(id);
-        this.#releaseRevert(id);
-        const metadata = this.#metadata(id) ?? mapIndex(p.info as Session);
-        void this.digest.deleted(this.#connection, id, revision, metadata)
-          .catch((
-            error,
-          ) => this.diagnostic("warn", "digest deletion", error));
-      } else if (
-        [
-          "session.created",
-          "session.updated",
-          "message.updated",
-          "message.removed",
-          "message.part.updated",
-          "message.part.removed",
-          "session.status",
-          "session.idle",
-          "session.error",
-          "permission.asked",
-          "question.asked",
-        ].includes(type)
-      ) {
-        this.digest.observe(this.#connection, [{
-          sessionID: id,
-          ...(event.directory
-            ? {
-              metadata: {
-                ...(type === "session.created" || type === "session.updated"
-                  ? mapIndex(p.info as Session)
-                  : this.#activityEntry(id, event.directory)),
-                status: "idle" as const,
-                retry: undefined,
-                attention: {
-                  permissions: 0,
-                  questions: 0,
-                  childPermissions: 0,
-                  childQuestions: 0,
-                },
-              },
-            }
-            : {}),
-          revision,
-          reason: type === "session.created" || type === "session.updated"
-            ? "metadata"
-            : type.startsWith("message.")
-            ? "messages"
-            : "attention",
-          ...(type === "message.updated"
-            ? { messages: [(p.info as Info).id] }
-            : type === "message.removed"
-            ? { messages: [String(p.messageID)] }
-            : type.startsWith("message.part.")
-            ? {
-              messages: [String((p.part as RawPart)?.messageID ?? p.messageID)],
-            }
-            : {}),
-        }]);
-      }
-      if (
-        [
-          "message.updated",
-          "message.removed",
-          "message.part.updated",
-          "message.part.removed",
-        ].includes(type) &&
-        this.#cache.row(id)?.parentID
-      ) {
-        this.digest.observe(this.#connection, [{
-          sessionID: id,
-          revision,
-          reason: "helper",
-          messages: [
-            String(
-              p.messageID ?? (p.info as Info)?.id ??
-                (p.part as RawPart)?.messageID ?? "",
-            ),
-          ],
-        }]);
-      }
-    }
     if (type === "server.instance.disposed") {
       this.#textReports.release();
       this.#replyOutput.release();
@@ -2867,13 +2871,15 @@ export class OpencodeV1Adapter implements Adapter {
         this.#disconnect(controller);
         throw error;
       }
-      if (this.#current(controller)) sink.bootstrapComplete();
+      if (this.#current(controller)) {
+        sink.bootstrapComplete();
+        this.#readyReader(controller);
+      }
       return;
     }
     const info = p.info as Info | undefined;
     const raw = p.part as RawPart | undefined;
-    // Digest observation above owns durable generations. Fence only the live
-    // projections here, before they can create state for this retired session.
+    // A retired session cannot reopen through a message or an activity report.
     if (
       this.#retired.has(sessionID) &&
       type !== "session.created" && type !== "session.updated" &&
@@ -2892,12 +2898,20 @@ export class OpencodeV1Adapter implements Adapter {
       sessionID && type === "message.part.updated" && raw &&
       (raw.tool === "task" && raw.state?.status === "completed" ||
         raw.type === "text" && raw.synthetic)
-    ) this.#deliveries?.record(sessionID, { id: raw.id });
+    ) {
+      this.#observeDelivery({
+        parentID: sessionID as SessionID,
+        witness: { id: raw.id },
+      });
+    }
     if (
       sessionID &&
       (type === "message.part.removed" || type === "message.removed")
     ) {
-      this.#deliveries?.request(sessionID, true);
+      this.#observeDelivery({
+        parentID: sessionID as SessionID,
+        refresh: true,
+      });
     }
     if (sessionID) {
       const turn = this.#failureTurns.get(sessionID) ?? {};
@@ -2924,19 +2938,15 @@ export class OpencodeV1Adapter implements Adapter {
       if (turn.candidate || turn.prompt) {
         this.#failureTurns.set(sessionID, turn);
       }
-      if (type === "session.deleted") {
-        this.#failureTurns.delete(sessionID);
-        this.#failureAttempts.remove(sessionID);
-      }
     }
     if (
-      sessionID && this.digest?.projects &&
+      sessionID && this.#hasProjectInventory &&
       (type === "permission.asked" || type === "question.asked")
     ) {
       // Pending input is mandatory demand even when no view has acquired the
       // asking session. Use the same keyed routing owner as cold inventory.
       try {
-        await this.#hydrate([sessionID], controller.signal);
+        await this.#hydrate([sessionID], controller.signal, true);
       } catch (error) {
         if (!this.#current(controller)) return;
         // Unavailable routing cannot discard an authoritative received request.
@@ -2960,14 +2970,14 @@ export class OpencodeV1Adapter implements Adapter {
       sink.session(entry);
     }
     if (type === "session.created" || type === "session.updated") {
-      this.#catalogExecutor?.invalidateSessionLists();
+      this.#catalogExecutor.invalidateSessionLists();
       if (typeof info?.id !== "string" || !info.id) {
         throw new Error(`Malformed ${type}: session id missing`);
       }
       const session = p.info as Session,
         mapped = mapIndex(session),
         old = this.#cache.row(mapped.id);
-      if (!this.digest) this.#retired.delete(mapped.id);
+      this.#retired.delete(mapped.id);
       const previousCutoff = this.#reverts.get(mapped.id);
       if (session.revert && previousCutoff !== session.revert.messageID) {
         sink.transcript(mapped.id, {
@@ -2983,14 +2993,8 @@ export class OpencodeV1Adapter implements Adapter {
       }
       this.#errorEntry(mapped);
       this.#sink.session(mapped);
-      if (type === "session.created" && this.digest?.projects) {
-        const seeds = await this.digest.projects(
-          this.#connection,
-          controller.signal,
-          undefined,
-          mapped.directory,
-        );
-        if (this.#current(controller)) sink.projectSeeds?.(seeds.projects);
+      if (type === "session.created" && this.#hasProjectInventory) {
+        await this.#refreshProjectScope(controller, mapped.directory);
       }
       if (
         this.#viewers.has(mapped.id) &&
@@ -3043,16 +3047,17 @@ export class OpencodeV1Adapter implements Adapter {
       if (typeof id !== "string" || !id) {
         throw new Error("Malformed session.deleted: session id missing");
       }
-      await this.#disposeSession(ids.encode(id));
-      await this.#retention.retire(ids.encode(id));
-      if (this.digest?.projects) {
-        const seeds = await this.digest.projects(
-          this.#connection,
-          controller.signal,
-          undefined,
+      const session = ids.encode(id);
+      await this.#reportNativeRemoval(
+        session,
+        this.#connection,
+        this.#metadata(session) ?? mapIndex(p.info as Session),
+      );
+      if (this.#hasProjectInventory) {
+        await this.#refreshProjectScope(
+          controller,
           (p.info as Session).directory,
         );
-        if (this.#current(controller)) sink.projectSeeds?.(seeds.projects);
       }
       return;
     }
@@ -3401,7 +3406,9 @@ export class OpencodeV1Adapter implements Adapter {
         ),
       );
       const parent = this.#cache.row(sessionID)?.parentID;
-      if (parent) this.#deliveries?.request(parent, true);
+      if (parent) {
+        this.#observeDelivery({ parentID: parent as SessionID, refresh: true });
+      }
       const current = this.#cache.row(sessionID) ??
         (event.directory
           ? this.#activityEntry(sessionID, event.directory)

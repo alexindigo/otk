@@ -1,36 +1,121 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { DatabaseSync } from "node:sqlite";
-import { cachedStatements, exactHistoryAttachments } from "@otk/harness";
-import {
-  type AttachmentPolicy,
-  type DiagnosticSink,
-  type HistoryAttachmentRef,
-  type HistoryEntry,
-  MAX_UPLOAD_BYTES,
-  PROMPT_HISTORY_LIMIT,
-  sameHistory,
-  uploadSize,
-} from "@otk/protocol";
-import type {
-  HistoryAttachment,
-  HistoryCapability,
-  ProviderReaders,
-  ProviderReadOptions,
-  ProviderReadPort,
-} from "@otk/harness";
+import { cachedStatements } from "./sqlite-statements.ts";
+import type { UploadedAttachmentFact } from "@otk/contract";
+import type { AttachmentPolicy } from "./native-policies.ts";
+import type { HistoryEntry, HistoryPart } from "./history-types.ts";
+import { MAX_UPLOAD_BYTES, uploadSize } from "./native-upload.ts";
+import type { NativeReadPriority } from "./readiness.ts";
 import { historyEntry, type StoredPart } from "./history-mapping.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { NativeRequestFailure } from "./client.ts";
+import { nativeFileIdentity } from "./native-file-identity.ts";
+import type { Session } from "./types.ts";
 export { historyEntry } from "./history-mapping.ts";
 export type { StoredPart } from "./history-mapping.ts";
 
 const SCAN_ROWS = 100;
+const PROMPT_HISTORY_LIMIT = 50;
 type Row = Record<string, unknown>;
+type ReadHistory = <T>(work: () => T) => Promise<T>;
+type HistoryKey = { sessionID: string; messageID: string };
+type HistoryPolicy = Pick<AttachmentPolicy, "maxrefs" | "maxbytes">;
+type HistoryDiagnostic = (
+  level: "warn",
+  message: string,
+  cause?: unknown,
+) => void;
+interface HistoryAttachmentRef {
+  messageID: string;
+  partID: string;
+}
+export interface HistoryAttachment {
+  ref: HistoryAttachmentRef;
+  part: UploadedAttachmentFact & { kind: "file"; source: "upload" };
+}
+interface HistoryReads {
+  "history.list": { input: { directory?: string }; result: HistoryEntry[] };
+  "history.entries": { input: { keys: HistoryKey[] }; result: HistoryEntry[] };
+  "history.attachments": {
+    input: { refs: HistoryAttachmentRef[] };
+    result: HistoryAttachment[];
+  };
+}
+type HistoryReaders = {
+  [K in keyof HistoryReads]: (
+    input: HistoryReads[K]["input"],
+    signal: AbortSignal,
+  ) => Promise<HistoryReads[K]["result"]>;
+};
+export interface ScheduledHistory {
+  read<K extends keyof HistoryReads>(
+    kind: K,
+    input: HistoryReads[K]["input"],
+    options: {
+      owner: string;
+      priority: NativeReadPriority;
+      signal: AbortSignal;
+    },
+  ): Promise<HistoryReads[K]["result"]>;
+  release(owner: string): void;
+}
 const validRole =
   "CASE WHEN json_valid(data) THEN json_extract(data,'$.role') END";
 const upload = "json_extract(p.data,'$.url')";
 const bytes =
   `(length(${upload})-instr(${upload},','))/4*3 - CASE WHEN substr(${upload},-2)='==' THEN 2 WHEN substr(${upload},-1)='=' THEN 1 ELSE 0 END`;
+
+function sameHistoryPart(part: HistoryPart, other: HistoryPart): boolean {
+  if (part.kind === "text") {
+    return other.kind === "text" && part.text === other.text;
+  }
+  if (part.kind === "agent") {
+    return other.kind === "agent" && part.name === other.name;
+  }
+  if (other.kind !== "file") return false;
+  if (part.source === "upload") {
+    return other.source === "upload" && part.name === other.name &&
+      part.mime === other.mime && part.dataBase64 === other.dataBase64;
+  }
+  if (part.source === "resource") {
+    return other.source === "resource" && part.name === other.name &&
+      part.mime === other.mime && part.uri === other.uri &&
+      part.server === other.server;
+  }
+  if (part.source === "history") {
+    return other.source === "history" && part.sidecarID === other.sidecarID &&
+      part.messageID === other.messageID && part.partID === other.partID;
+  }
+  return other.source === "path" && part.path === other.path &&
+    part.range?.start === other.range?.start &&
+    part.range?.end === other.range?.end;
+}
+
+/** Adjacent entries collapse only when they recall the same native input. */
+export function sameHistory(
+  a: HistoryEntry | undefined,
+  b: HistoryEntry,
+): boolean {
+  return !!a && a.input === b.input && a.mode === b.mode &&
+    a.parts.length === b.parts.length &&
+    a.parts.every((part, index) => sameHistoryPart(part, b.parts[index]));
+}
+
+/** A batch may only be used when all returned attachment keys match in order. */
+export function exactHistoryAttachments(
+  refs: readonly HistoryAttachmentRef[],
+  items: HistoryAttachment[],
+): HistoryAttachment[] {
+  if (
+    items.length !== refs.length ||
+    items.some((item, index) =>
+      item.ref.messageID !== refs[index].messageID ||
+      item.ref.partID !== refs[index].partID
+    )
+  ) throw new Error("Recalled attachment identities changed");
+  return items;
+}
+
 function attachmentFailure(
   message: string,
   code = "attachment.invalid",
@@ -42,34 +127,23 @@ export class HistoryReader {
   #malformed = new Set<string>();
   constructor(
     readonly database: () => Pick<DatabaseSync, "prepare">,
-    readonly policy: Pick<AttachmentPolicy, "maxrefs" | "maxbytes">,
+    readonly policy: HistoryPolicy,
     readonly yieldTurn: () => Promise<void> = () =>
       new Promise((resolve) => setTimeout(resolve, 0)),
-    readonly diagnostic: DiagnosticSink = () => {},
+    readonly diagnostic: HistoryDiagnostic = () => {},
   ) {}
   async list(
     signal?: AbortSignal,
     directory?: string,
+    admit?: ReadHistory,
   ): Promise<HistoryEntry[]> {
     const selected: Row[] = [];
     let cursor: Row | undefined;
+    const page = () => this.#listPage(directory, cursor);
+    const entries = () => this.#entries(selected);
     while (selected.length < PROMPT_HISTORY_LIMIT) {
       signal?.throwIfAborted();
-      const rows = this.database().prepare(
-        `SELECT id,session_id,time_created,${validRole} AS role FROM message WHERE
-          ${
-          directory === undefined
-            ? "1"
-            : "session_id IN (SELECT id FROM session WHERE directory=?)"
-        }
-          ${cursor ? "AND (time_created,id)<(?,?)" : ""}
-          ORDER BY time_created DESC,id DESC LIMIT ?`,
-      ).all(
-        ...(directory === undefined ? [] : [directory]),
-        ...(cursor
-          ? [Number(cursor.time_created), String(cursor.id), SCAN_ROWS]
-          : [SCAN_ROWS]),
-      );
+      const rows = admit ? await admit(page) : page();
       for (const row of rows) {
         if (row.role === "user") selected.push(row);
         if (selected.length === PROMPT_HISTORY_LIMIT) break;
@@ -81,11 +155,28 @@ export class HistoryReader {
       await this.yieldTurn();
     }
     signal?.throwIfAborted();
-    const entries = this.#entries(selected), result: HistoryEntry[] = [];
-    for (const entry of entries) {
+    const result: HistoryEntry[] = [];
+    for (const entry of admit ? await admit(entries) : entries()) {
       if (!sameHistory(result.at(-1), entry)) result.push(entry);
     }
     return result;
+  }
+  #listPage(directory: string | undefined, cursor: Row | undefined): Row[] {
+    return this.database().prepare(
+      `SELECT id,session_id,time_created,${validRole} AS role FROM message WHERE
+        ${
+        directory === undefined
+          ? "1"
+          : "session_id IN (SELECT id FROM session WHERE directory=?)"
+      }
+        ${cursor ? "AND (time_created,id)<(?,?)" : ""}
+        ORDER BY time_created DESC,id DESC LIMIT ?`,
+    ).all(
+      ...(directory === undefined ? [] : [directory]),
+      ...(cursor
+        ? [Number(cursor.time_created), String(cursor.id), SCAN_ROWS]
+        : [SCAN_ROWS]),
+    );
   }
   entries(
     keys: { sessionID: string; messageID: string }[],
@@ -233,13 +324,17 @@ export class HistoryReader {
       };
     });
   }
-  readers(): ProviderReaders {
+  readers(admit?: ReadHistory): HistoryReaders {
+    function admitted<T>(work: () => T): Promise<T> {
+      return admit ? admit(work) : Promise.resolve(work());
+    }
     return {
-      "history.list": (input, signal) => this.list(signal, input.directory),
+      "history.list": (input, signal) =>
+        this.list(signal, input.directory, admit),
       "history.entries": (input, signal) =>
-        Promise.resolve(this.entries(input.keys, signal)),
+        admitted(() => this.entries(input.keys, signal)),
       "history.attachments": (input, signal) =>
-        Promise.resolve(this.attachments(input.refs, signal)),
+        admitted(() => this.attachments(input.refs, signal)),
     };
   }
 }
@@ -250,27 +345,55 @@ export class HistoryDatabase {
   #identity?: string;
   constructor(readonly file: string) {}
   reader(
-    policy: Pick<AttachmentPolicy, "maxrefs" | "maxbytes">,
+    policy: HistoryPolicy,
     yieldTurn?: () => Promise<void>,
-    diagnostic?: DiagnosticSink,
+    diagnostic?: HistoryDiagnostic,
   ): HistoryReader {
     return new HistoryReader(
-      () => {
-        const stat = Deno.statSync(this.file);
-        const identity = `${stat.dev}:${stat.ino}:${stat.birthtime?.getTime()}`;
-        if (this.#db && identity !== this.#identity) this.close();
-        if (!this.#db) {
-          this.#db = cachedStatements(
-            new DatabaseSync(this.file, { readOnly: true }),
-          );
-          this.#identity = identity;
-        }
-        return this.#db;
-      },
+      this.#current.bind(this),
       policy,
       yieldTurn,
       diagnostic,
     );
+  }
+  /** A worker fallback needs its own API witness, pinned across every page. */
+  provenReader(
+    sample: readonly Pick<Session, "id" | "directory">[],
+    policy: HistoryPolicy,
+    yieldTurn: () => Promise<void>,
+  ): HistoryReader {
+    let db: DatabaseSync;
+    try {
+      db = this.#current();
+    } catch (cause) {
+      throw new Error("Provider history database is unavailable", { cause });
+    }
+    const identity = this.#identity;
+    const matches = sample.length
+      ? sample.every(function matchesSession(session) {
+        return db.prepare("SELECT 1 FROM session WHERE id=? AND directory=?")
+          .get(session.id, session.directory);
+      })
+      : !db.prepare("SELECT 1 FROM session LIMIT 1").get();
+    if (!matches) throw new Error("Provider history database is unavailable");
+    const current = () => {
+      if (nativeFileIdentity(this.file) !== identity || this.#db !== db) {
+        throw new Error("Provider history authority changed");
+      }
+      return db;
+    };
+    return new HistoryReader(current, policy, yieldTurn);
+  }
+  #current(): DatabaseSync {
+    const identity = nativeFileIdentity(this.file);
+    if (this.#db && identity !== this.#identity) this.close();
+    if (!this.#db) {
+      this.#db = cachedStatements(
+        new DatabaseSync(this.file, { readOnly: true }),
+      );
+      this.#identity = identity;
+    }
+    return this.#db;
   }
   close(): void {
     this.#db?.close();
@@ -279,15 +402,15 @@ export class HistoryDatabase {
   }
 }
 
-/** Public facade: shipped reads use the injected worker; standalone file readers stay read-only. */
-export class History implements HistoryCapability {
+/** Standalone file reads and adapter-scheduled reads share the native history API. */
+export class History {
   #database?: HistoryDatabase;
   #reader?: HistoryReader;
   #owners = new Map<string, AbortController>();
   constructor(
-    readonly source: string | ProviderReadPort,
-    readonly policy: Pick<AttachmentPolicy, "maxrefs" | "maxbytes">,
-    readonly diagnostic: DiagnosticSink = () => {},
+    readonly source: string | ScheduledHistory,
+    readonly policy: HistoryPolicy,
+    readonly diagnostic: HistoryDiagnostic = () => {},
   ) {}
   #local(): HistoryReader {
     if (typeof this.source !== "string") {
@@ -300,14 +423,12 @@ export class History implements HistoryCapability {
       this.diagnostic,
     );
   }
-  async #read<
-    K extends "history.list" | "history.entries" | "history.attachments",
-  >(
+  async #read<K extends keyof HistoryReads>(
     kind: K,
-    input: import("@otk/harness").ProviderReadKinds[K]["input"],
+    input: HistoryReads[K]["input"],
     signal?: AbortSignal,
-    priority: ProviderReadOptions["priority"] = "user",
-  ): Promise<import("@otk/harness").ProviderReadKinds[K]["result"]> {
+    priority: NativeReadPriority = "user",
+  ): Promise<HistoryReads[K]["result"]> {
     signal?.throwIfAborted();
     const owner = JSON.stringify(["history", crypto.randomUUID()]);
     const controller = new AbortController();
@@ -317,7 +438,7 @@ export class History implements HistoryCapability {
     this.#owners.set(owner, controller);
     try {
       if (typeof this.source === "string") {
-        const reader = this.#local().readers()[kind]!;
+        const reader = this.#local().readers()[kind];
         return await reader(input, owned);
       }
       return await this.source.read(kind, input, {
@@ -345,7 +466,7 @@ export class History implements HistoryCapability {
     sessionID: string,
     messageID: string,
     signal?: AbortSignal,
-    priority: ProviderReadOptions["priority"] = "user",
+    priority: NativeReadPriority = "user",
   ): Promise<HistoryEntry | undefined> {
     return (await this.#read(
       "history.entries",

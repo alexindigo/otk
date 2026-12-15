@@ -119,6 +119,11 @@ export interface ReportBridgeOptions {
   readSession?(id: SessionID, signal: AbortSignal): Promise<SessionFact>;
   refreshRequests?(ids: readonly SessionID[]): void;
   formsChanged?(): void;
+  retainRemoval?(id: SessionID, metadata?: SessionMetadata): void;
+  observeMetadata?(row: SessionMetadata, previous?: SessionMetadata): void;
+  observeTranscript?(input: TranscriptReport, row?: SessionMetadata): void;
+  observeAttention?(id: SessionID): void;
+  observeProjectPopulation?(directory: string): void;
   readQuestions?(id: SessionID, signal?: AbortSignal): Promise<void>;
   readProjects?(signal: AbortSignal): Promise<NativeProjectListResult>;
   agentColor?(
@@ -178,6 +183,7 @@ export interface ReportBridge extends ReportPort {
     signal?: AbortSignal,
   ): Promise<void> | undefined;
   mergeListed(items: readonly SessionMetadata[]): SessionMetadata[];
+  observeDurableRemoval(session: SessionID): void;
   hasTranscriptSnapshot(id: SessionID): boolean;
   projectHeldPageMessage(id: SessionID, fact: MessageFact): Message;
   recovery(id: SessionID, retry?: boolean): MessagePage["recovering"];
@@ -400,10 +406,14 @@ export function messageFactToMessage(
   };
   const model = fact.model &&
     { model: fact.model.model, provider: fact.model.provider ?? "" };
+  const outcome = fact.outcomeTime === undefined
+    ? {}
+    : { outcomeTime: fact.outcomeTime };
   if (fact.role === "assistant") {
     // Legacy V2 classify.ts:359-360 uses unknown (null) cost and token counts.
     return {
       ...base,
+      ...outcome,
       role: "assistant",
       agent: fact.agent ?? "",
       model: model ?? { provider: "", model: "" },
@@ -446,6 +456,7 @@ export function messageFactToMessage(
   }
   return {
     ...base,
+    ...outcome,
     role: "context",
     replyTo: fact.replyTo,
     revert: fact.revert,
@@ -925,6 +936,11 @@ export function createReportBridge(
     readSession,
     refreshRequests,
     formsChanged,
+    retainRemoval,
+    observeMetadata,
+    observeTranscript,
+    observeAttention,
+    observeProjectPopulation,
     readQuestions,
     readProjects,
     readRepair,
@@ -1256,13 +1272,12 @@ export function createReportBridge(
     }
     for (const id of input.remove ?? []) {
       if (deleted.has(id)) continue;
+      const previous = upserts.get(id) ?? sink.index?.getMetadata(id) ??
+        metadata.get(id)?.value;
       upserts.delete(id);
-      stream.sessions.delete(id);
-      metadata.delete(id);
-      retireDeletedTranscript(id);
-      pending.delete(id);
-      requestRoutes.remove(id);
-      sink.indexRemove(id);
+      retireSessionRoutes(id);
+      if (retainRemoval) retainRemoval(id, previous);
+      else sink.indexRemove(id);
     }
     if (input.complete?.authority === "current") {
       const rows: SessionMetadata[] = [];
@@ -1287,6 +1302,7 @@ export function createReportBridge(
     if (batch) sink.indexReset(rows);
     for (const [position, value] of rows.entries()) {
       if (!batch) sink.indexUpsert(value);
+      observeMetadata?.(value, previous[position]);
       requestRoutes.refresh(value.id, value.activityAuthority);
       if (!pending.has(value.id as SessionID)) {
         projectRequestAttention(
@@ -1300,6 +1316,22 @@ export function createReportBridge(
       ) {
         replayRequestRoutes(value.id);
       }
+    }
+  }
+  function retireSessionRoutes(id: SessionID): void {
+    for (const stream of streams.values()) stream.sessions.delete(id);
+    metadata.delete(id);
+    retireDeletedTranscript(id);
+    pending.delete(id);
+    requestRoutes.remove(id);
+  }
+  function observeDurableRemoval(id: SessionID): void {
+    try {
+      synchronizeStart();
+      // The worker has already committed the tombstone in the index.
+      if (!deleted.has(id)) retireSessionRoutes(id);
+    } catch (error) {
+      log({ report: "durable removal", error });
     }
   }
   function retireDeletedTranscript(id: SessionID): void {
@@ -1361,6 +1393,7 @@ export function createReportBridge(
       helperActivityStreams.set(session, streamID);
       helpers.activity(fact);
       projectActivity(fact);
+      observeAttention?.(session);
       if (state === "busy" && reply) publication.replyOpened(session, reply);
       if (state === "idle" || state === "ended") {
         if (reply) publication.replyEnded(session, reply);
@@ -1414,8 +1447,9 @@ export function createReportBridge(
     { at, attempt, cause }: ActivityFact,
   ) {
     const { completed: _completed, ...time } = body.time;
+    const { outcomeTime: _outcomeTime, ...message } = body;
     return {
-      ...body,
+      ...message,
       parts: [],
       terminal: false,
       interrupted: false,
@@ -1577,7 +1611,11 @@ export function createReportBridge(
       if (!stream) return;
       const publishSessions = function publishSessions() {
         // Only native streamed upserts may lift a deletion fence.
-        for (const { id } of input.upsert ?? []) deleted.delete(id);
+        const removals = input.remove && new Set(input.remove);
+        for (const { id } of input.upsert ?? []) {
+          // An upsert in a removal packet only supplies the tombstone's route.
+          if (!removals?.has(id)) deleted.delete(id);
+        }
         sessionIndex(input, stream);
         sessionActivity(input.activity ?? [], stream, input.stream);
         reconcileCompleteActivity(input);
@@ -2308,6 +2346,10 @@ export function createReportBridge(
       let view = transcripts.get(session);
       const replace = view !== undefined && view.stream !== input.stream;
       if (replace && !input.snapshot && !suspended.has(session)) return;
+      observeTranscript?.(
+        input,
+        sink.index?.getMetadata(session) ?? metadata.get(session)?.value,
+      );
       for (const message of input.changed ?? []) {
         publication.replay.observeWitness(session, message);
       }
@@ -2786,6 +2828,7 @@ export function createReportBridge(
       }
       if (state.present.size) acquireRequestRoute(session, input.stream);
       projectRequestAttention(session, state);
+      if (input.upsert?.length) observeAttention?.(session);
       if (formChanged) formsChanged?.();
     } catch (error) {
       log({
@@ -3117,6 +3160,9 @@ export function createReportBridge(
       if (authority === "current") {
         for (const fact of input.directories?.items ?? []) {
           if (scope === undefined || scope.includes(fact.directory)) {
+            if (!fact.populationUnknown && fact.sessions > 0) {
+              observeProjectPopulation?.(fact.directory);
+            }
             sink.projectDirectoryAuthority?.(
               fact.directory,
               fact.populationUnknown ? "unknown" : "current",
@@ -3161,6 +3207,7 @@ export function createReportBridge(
     listQuestions,
     refreshQuestions,
     mergeListed,
+    observeDurableRemoval,
     hasTranscriptSnapshot,
     projectHeldPageMessage,
     recovery,

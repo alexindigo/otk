@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { mapMessage } from "../map.ts";
+import { transcriptMessageFact } from "../transcript-facts.ts";
 import type { Info } from "../types.ts";
 
 const raw: Info = {
@@ -35,4 +36,11 @@ Deno.test("V1 aborted calls use the native completion or last part, never observ
   const unknown = mapMessage(raw, [], 9999);
   assert(unknown.role === "assistant");
   assertEquals(unknown.outcomeTime?.state, "unknown");
+  for (const message of [completed, part, unknown]) {
+    const fact = transcriptMessageFact(message);
+    assertEquals(
+      "outcomeTime" in fact ? fact.outcomeTime : undefined,
+      message.outcomeTime,
+    );
+  }
 });

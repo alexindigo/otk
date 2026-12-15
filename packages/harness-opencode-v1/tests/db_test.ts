@@ -58,6 +58,87 @@ test("bootstrap DB selects only recent incomplete/pending directories and leaves
   assertEquals(await Deno.readFile(file), before);
 });
 
+test("closing a bootstrap reader before its first read never opens SQLite", async function testUnusedBootstrapReader() {
+  const file = await fixture();
+  let diagnostics = 0;
+  const retired = new BootstrapDb(file, function diagnosed() {
+    diagnostics++;
+  }, { deferOpen: true });
+  retired.close();
+  assertEquals(retired.possiblyRunningDirectories(0), undefined);
+  assertEquals(diagnostics, 0);
+});
+
+test("a held message clock uses only the matching native file and directory", async function testHeldMessageClock() {
+  const file = await fixture(), db = new DatabaseSync(file);
+  try {
+    db.exec(`
+      CREATE TABLE session (id TEXT, directory TEXT, time_updated INTEGER);
+      CREATE TABLE message (id TEXT, session_id TEXT, data TEXT);
+      CREATE TABLE part (id TEXT, session_id TEXT, message_id TEXT, data TEXT);
+      INSERT INTO session VALUES ('s', '/workspace', 1);
+      INSERT INTO part VALUES
+        ('visible', 's', 'm', '{"type":"text","time":{"end":42}}'),
+        ('foreign', 'other', 'm', '{"type":"text","time":{"end":100}}');
+    `);
+  } finally {
+    db.close();
+  }
+  const reader = new BootstrapDb(file);
+  try {
+    assertEquals(reader.messageClock("opcv1-s", "m", "/other"), undefined);
+    assertEquals(reader.messageClock("opcv1-s", "empty", "/workspace"), {
+      lastOutput: null,
+    });
+    assertEquals(reader.messageClock("opcv1-s", "m", "/workspace"), {
+      lastOutput: 42,
+    });
+    await Deno.rename(file, file + ".retired");
+    const replacement = new DatabaseSync(file);
+    replacement.close();
+    assertEquals(reader.messageClock("opcv1-s", "m", "/workspace"), undefined);
+  } finally {
+    reader.close();
+  }
+});
+
+test("keyed routing reads only identities from the proven native file", async function testKeyedRoutingProof() {
+  const file = await fixture(), native = new DatabaseSync(file);
+  try {
+    native.exec(`
+      CREATE TABLE session (id TEXT, parent_id TEXT, project_id TEXT, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER);
+      CREATE TABLE message (id TEXT, session_id TEXT, data TEXT);
+      INSERT INTO session VALUES
+        ('parent', NULL, 'project', 'Parent', '/workspace', 1, 1, NULL),
+        ('child', 'parent', 'project', 'Child', '/workspace', 2, 3, NULL);
+    `);
+  } finally {
+    native.close();
+  }
+  const reader = new BootstrapDb(file);
+  const witness = [{ id: "parent", directory: "/workspace" }];
+  try {
+    assertEquals(
+      reader.routingMetadata(["opcv1-child"], [{
+        id: "parent",
+        directory: "/foreign",
+      }]),
+      undefined,
+    );
+    assertEquals(reader.routingMetadata(["opcv1-absent"], witness), []);
+    assertEquals(
+      reader.routingMetadata(["opcv1-child"], witness)?.map(function link(row) {
+        return [row.id, row.parentID];
+      }),
+      [["opcv1-child", "opcv1-parent"]],
+    );
+    await Deno.rename(file, `${file}.retired`);
+    assertEquals(reader.routingMetadata(["opcv1-child"], witness), undefined);
+  } finally {
+    reader.close();
+  }
+});
+
 test("bootstrap DB degrades on missing schema without creating a missing database", async () => {
   const missing = await fixture(), reader = new BootstrapDb(missing);
   assertEquals(reader.possiblyRunningDirectories(0), undefined);
@@ -90,6 +171,77 @@ test("revert identities need no optional body columns and never write native dat
     reader.close();
   }
   assertEquals(await Deno.readFile(file), before);
+});
+
+test("revert evidence joins a proven session's staged IDs and prompt without exposing upload bytes", async function testRevertEvidence() {
+  const file = await fixture();
+  const native = new DatabaseSync(file);
+  try {
+    native.exec(`
+      CREATE TABLE session (id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+      CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+      CREATE TABLE part (id TEXT, message_id TEXT, data TEXT);
+      INSERT INTO session VALUES ('session', '/project', 1, 4);
+      INSERT INTO message VALUES
+        ('a', 'session', 2, '{"role":"user","time":{"created":2}}'),
+        ('b', 'session', 3, '{"role":"user"}'),
+        ('c', 'other', 4, '{"role":"user"}');
+      INSERT INTO part VALUES
+        ('upload', 'a', '{"type":"file","filename":"one.png","url":"data:image/png;base64,YQ=="}');
+    `);
+  } finally {
+    native.close();
+  }
+  const session = {
+    id: "session",
+    directory: "/project",
+    time: { created: 1, updated: 4 },
+  };
+  const signal = new AbortController().signal;
+  const reader = new BootstrapDb(file);
+  function evidence(value: typeof session) {
+    return reader.revertEvidence(
+      value,
+      "a",
+      { maxrefs: 1, maxbytes: 1024 },
+      signal,
+    );
+  }
+  try {
+    assertEquals(evidence(session), {
+      messageIDs: ["a", "b"],
+      prompt: {
+        input: "",
+        mode: "normal",
+        parts: [{
+          kind: "file",
+          source: "history",
+          name: "one.png",
+          mime: "image/png",
+          size: 1,
+          messageID: "a",
+          partID: "upload",
+        }],
+        time: 2,
+      },
+    });
+    assertEquals(
+      evidence({ ...session, time: { created: 2, updated: 4 } }),
+      undefined,
+    );
+    assertEquals(evidence({ ...session, directory: "/foreign" }), undefined);
+    assertEquals(reader.revertBoundaryCreated(session, "a"), 2);
+    assertEquals(reader.revertBoundaryCreated(session, "c"), undefined);
+    assertEquals(
+      reader.revertBoundaryCreated({ ...session, directory: "/foreign" }, "a"),
+      undefined,
+    );
+    await Deno.rename(file, `${file}.retired`);
+    assertEquals(evidence(session), undefined);
+    assertEquals(reader.revertBoundaryCreated(session, "a"), undefined);
+  } finally {
+    reader.close();
+  }
 });
 
 test("bootstrap DB distinguishes an authoritative empty hint set from a failed query", async () => {

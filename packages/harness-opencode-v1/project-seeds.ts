@@ -2,6 +2,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { ProjectIdentityFact, ProjectSeed } from "@otk/harness";
 import type { ProjectTopology } from "@otk/protocol";
+import { runningDirectories } from "./db-hints.ts";
 import {
   nativeProjectMetadata,
   projectPresentation,
@@ -184,4 +185,58 @@ export function projectSeeds(
         : null,
     };
   });
+}
+
+/** Page a proven native directory inventory without acquiring transcript bodies. */
+export async function readProvenProjectSeeds(
+  read: <T>(select: (db: DatabaseSync) => T) => T | Promise<T>,
+  source: string,
+  registered: readonly NativeProjectRoot[],
+  options: {
+    directory?: string;
+    batch: number;
+    assertCurrent(): void;
+    yieldTurn(): Promise<void>;
+    publish?(batch: ProjectSeed[]): void | Promise<void>;
+  },
+): Promise<{ projects: ProjectSeed[]; hints?: string[] }> {
+  const { directory, batch, assertCurrent, yieldTurn, publish } = options;
+  const projects: ProjectSeed[] = [];
+  let after = "";
+  for (;;) {
+    assertCurrent();
+    const page = await read(function readPage(db) {
+      return projectSeeds(db, after, batch, directory, registered, source);
+    });
+    if (!page.length) break;
+    projects.push(...page);
+    await publish?.(page);
+    after = page.at(-1)!.directory;
+    await yieldTurn();
+  }
+  const missing = directory === undefined
+    ? registered.flatMap(function registeredDirectories(project) {
+      return project.id === "global" || project.worktree === "/"
+        ? []
+        : [project.worktree, ...project.sandboxes ?? []];
+    })
+    : [directory];
+  const known = new Set(projects.map(({ directory }) => directory));
+  for (const root of missing) {
+    if (known.has(root)) continue;
+    assertCurrent();
+    known.add(root);
+    const empty = emptyProjectSeed(root, registered, source);
+    projects.push(empty);
+    await publish?.([empty]);
+  }
+  assertCurrent();
+  return {
+    projects,
+    hints: directory === undefined
+      ? await read(function readHints(db) {
+        return runningDirectories(db, 0);
+      })
+      : undefined,
+  };
 }

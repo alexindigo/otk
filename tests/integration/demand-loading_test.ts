@@ -25,6 +25,7 @@ globalThis.addEventListener("unload", () => Deno.removeSync(idle));
 test("@load @messages @transport idle prefetch serves the next older batch with zero native HTTP or SQL reads", async () => {
   const native = await nativeFixture(1, true, 30);
   native.settings.messages.prefetchms = 1000;
+  native.settings.digest.idlems = 100;
   native.release();
   const insert = native.db!.prepare(
     "INSERT INTO message(id,session_id,data) VALUES(?,?,?)",
@@ -48,7 +49,6 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
     },
     policy: {
       ...native.settings.digest,
-      idlems: 100,
       batch: 100,
       slicems: 1000,
     },
@@ -56,14 +56,19 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
     pressure: (value) => samples.push(value),
     diagnostic: (error) => errors.push(String(error)),
   });
-  let metadataReads = 0;
+  let metadataReads = 0, prefetched = false;
   const observed = new Proxy(bridge, {
     get(target, key) {
       const value = Reflect.get(target, key, target);
       if (key === "transcriptMetadata") {
         return (...args: Parameters<typeof bridge.transcriptMetadata>) => {
           metadataReads++;
-          return bridge.transcriptMetadata(...args);
+          return bridge.transcriptMetadata(...args).then(
+            function observed(value) {
+              if (args[4]?.messageID === "msg_010") prefetched = true;
+              return value;
+            },
+          );
         };
       }
       return typeof value === "function" ? value.bind(target) : value;
@@ -88,6 +93,7 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
       ),
     );
     await waitFor(() => native.reads(), (n) => n === 2);
+    await waitFor(() => prefetched, Boolean);
     // A following essential read joins all prior bounded native/metadata work.
     await bridge.transcriptMetadata(
       "opcv1-ses_idle0",

@@ -95,10 +95,12 @@ Deno.test("report projection preserves structured execution and record failures"
     field: undefined,
     facts: { ...failure.facts, status: undefined },
   };
+  const outcomeTime = { state: "unknown", reason: "No native clock" } as const;
   const message = messageFactToMessage(session, {
     id: "failure",
     role: "context",
     time: { created: 10 },
+    outcomeTime,
     runStatus: {
       turnID: "prompt",
       at: 10,
@@ -113,6 +115,7 @@ Deno.test("report projection preserves structured execution and record failures"
     }],
   });
   assert(message.role === "context" && message.runStatus?.state === "failed");
+  assertEquals(message.outcomeTime, outcomeTime);
   assertEquals(message.runStatus.failure, failure);
   assert(!Object.hasOwn(message.runStatus.failure!, "field"));
   assert(!Object.hasOwn(message.runStatus.failure!.facts!, "status"));
@@ -468,6 +471,35 @@ Deno.test("deleted request routes cannot publish a late read across same-stream 
   await oldRoute;
   assertEquals(index.getMetadata(session)?.title, "Fresh");
   assertEquals(index.getMetadata(session)?.directory, "");
+});
+
+Deno.test("an accepted durable tombstone fences every active report stream until a new native upsert", function testDurableRemovalFencesReports() {
+  const { bridge, stream, calls, retirements } = fixture(["questions.list"]);
+  bridge.sessions({ stream, upsert: [{ id: session }] });
+  const other = bridge.open({}).stream;
+  bridge.sessions({ stream: other, upsert: [{ id: session }] });
+  const { token } = bridge.markRequests({ session });
+  bridge.observeDurableRemoval(session);
+  bridge.observeDurableRemoval(session);
+  assertEquals(retirements, [
+    ["session-ended", session, "deleted"],
+    ["release", session],
+    ["reset-clock", session],
+  ]);
+  const before = calls.length;
+  bridge.sessions({ stream, activity: [{ session, state: "busy" }] });
+  const items = [{ id: "stale", kind: "question" }];
+  bridge.requests({ stream: other, session, upsert: items });
+  assertEquals(
+    bridge.mergeListed([sessionFactToMetadata({ id: session })]),
+    [],
+  );
+  assertEquals(calls.length, before);
+
+  bridge.sessions({ stream: other, upsert: [{ id: session }] });
+  assertEquals(calls.slice(before), [["upsert", session, "unknown"]]);
+  bridge.applyPulledRequests({ session, token, items });
+  assertEquals(bridge.requestViews(session), []);
 });
 
 Deno.test("retained outcomes cannot cross deletion but still apply to uninterrupted sessions", async function testDeletedRetainedOutcome() {
@@ -1593,10 +1625,11 @@ Deno.test("V2 stale completed page cannot retire a newer retry or restore its fi
   const { bridge, publication, ops, stream } = liveFixture();
   const scope = { session, stream };
   const reply = "msg_retry_snapshot";
-  const current = {
+  const current: MessageFact = {
     id: reply,
     role: "assistant",
     time: { created: 1 },
+    outcomeTime: { state: "known", at: 2, source: "completed" },
     terminal: true,
     parts: [],
   };
@@ -1625,6 +1658,7 @@ Deno.test("V2 stale completed page cannot retire a newer retry or restore its fi
         restart.message.role === "assistant",
     );
     assertEquals(restart.message.terminal, false);
+    assert(!Object.hasOwn(restart.message, "outcomeTime"));
     bridge.transcript({ ...scope, upsert: { messages: [current] } });
     bridge.sessions({
       stream,

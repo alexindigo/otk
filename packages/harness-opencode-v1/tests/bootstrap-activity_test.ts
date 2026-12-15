@@ -9,7 +9,6 @@ import type { SessionMetadata as IndexEntry } from "@otk/protocol";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
 import { registration } from "../registration.ts";
-import type { DigestPort } from "@otk/harness";
 
 test("seed-only reconciliation clears previously observed busy activity using detached metadata on restart", async () => {
   const index = new SessionIndex();
@@ -32,8 +31,7 @@ test("seed-only reconciliation clears previously observed busy activity using de
   index.upsertMetadata(entry);
   const errors: unknown[] = [];
   let stream!: ReadableStreamDefaultController<Uint8Array>, complete = 0;
-  const digest: DigestPort = {
-    start: () => Promise.resolve(),
+  const digest: NonNullable<Parameters<typeof registration>[2]> = {
     projects: () =>
       Promise.resolve({
         projects: [{
@@ -46,23 +44,17 @@ test("seed-only reconciliation clears previously observed busy activity using de
         hints: [],
       }),
     catalog: () => Promise.reject(new Error("No startup session catalog")),
-    read: () => Promise.reject(new Error("No native activity candidate")),
-    detail: () => Promise.reject(new Error("Not requested")),
     transcriptMetadata: () => Promise.reject(new Error("Not requested")),
-    observe() {},
-    scope() {},
-    release() {},
-    deleted: () => Promise.resolve(),
-    deleteIntent: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
   };
   const declared = registration(
     cfg(),
     (input, init) => {
-      if (new URL(String(input)).pathname === "/global/health") {
+      const path = new URL(String(input)).pathname;
+      if (path === "/global/health") {
         return Promise
           .resolve(Response.json({ healthy: true, version: "1.18.34" }));
       }
+      assertEquals(path, "/global/event");
       return Promise.resolve(
         new Response(
           new ReadableStream<Uint8Array>({

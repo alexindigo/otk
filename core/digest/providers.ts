@@ -33,7 +33,13 @@ export type DigestNativeConfig =
   DigestProviderConfigs[keyof DigestProviderConfigs];
 export type WorkerDigestSink =
   & DigestSink
-  & Pick<NativeReader, "readerInventory">
+  & Pick<
+    NativeReader,
+    | "readerInventory"
+    | "readerInitialScan"
+    | "readerDeliveryScan"
+    | "readContract"
+  >
   & Pick<
     OpencodeV1DigestSink,
     | "readers"
@@ -59,6 +65,7 @@ export function selectDigestProvider(
     {
       migrations: typeof opencodeV1DigestMigrations;
       reads: ProviderReadCodecs;
+      helperOnMessages?: boolean;
       isolatedReads?: ReadonlySet<keyof ProviderReadKinds>;
       create: (
         policy: DigestPolicy,
@@ -71,6 +78,7 @@ export function selectDigestProvider(
     migrations: opencodeV1DigestMigrations,
     reads: opencodeV1ReadCodecs as ProviderReadCodecs,
     isolatedReads: opencodeV1IsolatedReads,
+    helperOnMessages: true,
     create: (
       policy: DigestPolicy,
       storage: OpencodeV1DigestStorage,

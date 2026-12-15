@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { fileLanguage } from "@otk/content";
+import { resultFileLanguage } from "./result-file-language.ts";
 import type {
   Diagnostic,
   FileDiff,
@@ -66,7 +66,7 @@ export function mapFileTool(
       tool: "write",
       path,
       content: text(input.content),
-      lang: fileLanguage(path),
+      lang: resultFileLanguage(path),
       diagnostics: mapDiagnostics(metadata.diagnostics, path),
     };
   }

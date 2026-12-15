@@ -2,7 +2,7 @@
 import type { RawPart } from "./types.ts";
 import type { DatabaseSync } from "node:sqlite";
 import { opencodeV1SessionID as ids } from "./ids.ts";
-/** Explicit transient scalar read, borrowing the worker's native connection. */
+/** Explicit transient scalar read from the proven native connection. */
 export function readMessageClock(
   database: Pick<DatabaseSync, "prepare">,
   sessionID: string,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { nativeMetadata, terminalFacts, terminalToken } from "../db-hints.ts";
-import { terminalSessions } from "../db-hints.ts";
+import { terminalSessions, terminalSessionsFor } from "../db-hints.ts";
 import { DatabaseSync } from "node:sqlite";
 import { mapIndex } from "../map.ts";
 
@@ -126,6 +126,15 @@ Deno.test("V1 later intermediate or unfinished calls cannot erase an earlier pro
       outcome: "failed",
       terminalOrigin: "historical",
     });
+    assertEquals(terminalSessionsFor(db, ["opcv1-missing"]), []);
+    assertEquals(
+      terminalSessionsFor(db, [
+        "opcv1-fixture",
+        "opcv1-missing",
+        "opcv1-fixture",
+      ]),
+      terminalSessions(db, "", 1),
+    );
   } finally {
     db.close();
   }

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
+import { join } from "@std/path";
 import { entityKey, type InboxBaseline } from "@otk/protocol";
+import { start } from "../../main.ts";
+import { cfg } from "../support/config.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { startNative } from "../support/native-fixture.ts";
-import { nativeKind } from "../support/native.ts";
+import { nativeKind, nativeVersion } from "../support/native.ts";
 import { waitFor } from "../support/opencode.ts";
 import { resources, withResources } from "../support/resources.ts";
 import { SidecarTest } from "../support/sidecar.ts";
@@ -67,3 +70,67 @@ Deno.test("parent-received foreground helper outcome retires unseen without open
     );
     await app.stop();
   }));
+
+Deno.test({
+  name:
+    "A committed helper receipt reaches supervision after bootstrap without a viewer",
+  ignore: !nativeVersion.startsWith("1."),
+  fn: function testLiveNativeDelivery() {
+    return withResources("live helper delivery", async () => {
+      const fake = new FakeLlm();
+      const native = await startNative(fake);
+      const marker = await native.createSession("Reader bootstrap marker");
+      const parent = await native.createSession("Live delivery parent");
+      fake.queue({ chunks: ["Finished before bootstrap"] });
+      await native.prompt(marker.id, "Finish the marker");
+
+      const settings = cfg();
+      settings.auth.type = "none";
+      settings.server.port = 0;
+      settings.state.path = join(native.root, "live-delivery-state");
+      settings.harness.type = native.kind;
+      settings.harness.url = native.url;
+      settings.harness.db = native.db;
+      settings.digest.idlems = 60_000;
+      const app = await start(settings);
+      try {
+        await waitFor(
+          () => app.index.getMetadata(marker.id)?.activity?.terminal,
+          Boolean,
+        );
+        fake.queue({
+          tool: {
+            name: "task",
+            input: {
+              description: "Live delivery proof",
+              prompt: "Return the proof",
+              subagent_type: "general",
+            },
+          },
+        });
+        fake.queue({ chunks: ["Helper returned a result."] });
+        fake.queue({ chunks: ["Parent received the result."] });
+        await native.prompt(parent.id, "Delegate and summarize the result");
+        const child = await waitFor(
+          async () =>
+            (await native.listSessions(20)).find(({ id }) =>
+              id !== marker.id && id !== parent.id
+            ),
+          Boolean,
+        );
+        assert(child);
+        const activity = await waitFor(
+          () => app.index.getMetadata(child.id)?.activity,
+          (row) => !!row?.delivered,
+        );
+        assert(activity?.delivered?.receipt);
+        assertEquals(activity.outcome, "succeeded");
+        assertEquals(activity.delivered.parentID, parent.id);
+        assertEquals(activity.delivered.runID, activity.runID);
+        assertEquals(activity.delivered.terminal, activity.terminal);
+      } finally {
+        await app.stop();
+      }
+    });
+  },
+});

@@ -1,10 +1,120 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { cfg } from "../../support/config.ts";
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { DigestBridge } from "../../../core/digest/bridge.ts";
+import { sessionFactToMetadata } from "../../../core/reports/bridge.ts";
+import type { SessionID } from "@otk/contract";
 import { digestWorkerFault } from "../../support/digest-worker-fault.ts";
 import { resources, tempDir, test } from "../../support/resources.ts";
 import { waitFor } from "../../support/opencode.ts";
+
+Deno.test("hosted removal retains the same intent across a native report or a failed effect", async function hostedDeletionIntent() {
+  const bridge = new DigestBridge({
+    statePath: "/unused",
+    provider: "test",
+    policy: cfg().digest,
+    publish() {},
+  });
+  const phases: unknown[][] = [];
+  const id = "tstv1-owned";
+  let intent: string | undefined;
+  bridge.deleteIntent = async (session, observedIntent, phase, connection) => {
+    await Promise.resolve();
+    if (phase === "begin") intent = observedIntent;
+    assertEquals(observedIntent, intent);
+    phases.push([session, phase, connection]);
+  };
+  bridge.deleted = (connection, session) => {
+    phases.push([session, "observed", connection]);
+    return Promise.resolve();
+  };
+  await bridge.withRemovalIntent(id, function remove() {
+    bridge.observeRemoval(id);
+    return Promise.resolve();
+  });
+  assertEquals(phases, [[id, "begin", 0], [id, "observed", 0], [
+    id,
+    "confirmed",
+    0,
+  ]]);
+  phases.length = 0;
+  await assertRejects(
+    () =>
+      bridge.withRemovalIntent(id, function remove() {
+        return Promise.reject(new Error("Native removal failed"));
+      }),
+    Error,
+    "Native removal failed",
+  );
+  assertEquals(phases, [[id, "begin", 0], [id, "failed", 0]]);
+});
+
+Deno.test("accepted native metadata and transcript facts share the host's digest revision", function reportDigestMetadata() {
+  const owner = new DigestBridge({
+    statePath: "/unused",
+    provider: "test",
+    managedReader: true,
+    policy: cfg().digest,
+    publish() {},
+  });
+  const id = "tstv1-observed" as SessionID;
+  const row = sessionFactToMetadata({
+    id,
+    parentID: "tstv1-parent" as SessionID,
+    title: "Initial",
+    workspace: { kind: "directory", path: "/work" },
+    activityAuthority: "current",
+  });
+  const observed: unknown[] = [];
+  owner.observe = (_connection, dirty) => {
+    for (const item of dirty) {
+      const { metadata, ...facts } = item;
+      assertEquals(metadata?.status, "idle");
+      assertEquals(metadata?.attention.questions, 0);
+      observed.push(facts);
+    }
+  };
+  owner.observeMetadata(row);
+  owner.observeMetadata({ ...row }, row);
+  owner.observeMetadata(
+    { ...row, activityAuthority: "stale", title: "Old" },
+    row,
+  );
+  owner.observeMetadata({ ...row, title: "Renamed" }, row);
+  owner.observeTranscript(
+    { stream: "live", session: id, changed: ["reply"] },
+    row,
+  );
+  owner.observeTranscript({
+    stream: "live",
+    session: id,
+    invalid: { kind: "tail" },
+  }, row);
+  assertEquals(observed, [
+    { sessionID: id, revision: 1, reason: "metadata" },
+    { sessionID: id, revision: 2, reason: "metadata" },
+    { sessionID: id, revision: 3, reason: "messages", messages: ["reply"] },
+    { sessionID: id, revision: 4, reason: "messages", messages: undefined },
+  ]);
+});
+
+Deno.test("native population preserves the instance's explicit discovery exclusion", function testProjectDiscoveryPolicy() {
+  const owner = new DigestBridge({
+    statePath: "/unused",
+    provider: "test",
+    managedReader: true,
+    policy: cfg().digest,
+    publish() {},
+  });
+  owner.discoveryProject("/excluded", false);
+  const activated: string[] = [];
+  owner.discoveryProject = function discover(directory, active) {
+    if (active) activated.push(directory);
+  };
+  owner.observeProjectPopulation("/excluded");
+  owner.observeProjectPopulation("/new");
+  assertEquals(activated, ["/new"]);
+});
 
 test("accepted deletions survive a worker restart, coalesce in bounded batches and keep current OTK intent authority without provider health", async () => {
   const root = await tempDir("deletion-channel-");

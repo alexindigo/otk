@@ -3,6 +3,7 @@
 import { testPublication, withTestReports } from "./transcript-publication.ts";
 import type { Harness } from "@otk/harness";
 import {
+  indexBackground,
   opencodeV1ReadCodecs,
   registration as v1Registration,
 } from "@otk/harness-opencode-v1";
@@ -89,8 +90,13 @@ export function nativeBehavior(options?: Parameters<typeof selectedNative>[1]) {
 }
 export function nativeDigest(
   native: TestNative,
-): Pick<DigestBridgeOptions, "provider" | "native" | "reads"> {
+  withReader = false,
+): Pick<DigestBridgeOptions, "provider" | "native" | "reads" | "background"> {
   const settings = cfg();
+  const config = {
+    ...settings,
+    harness: { ...settings.harness, url: native.url, db: native.db },
+  };
   return native.kind === "opencode-v2-server"
     ? {
       provider: native.kind,
@@ -105,10 +111,8 @@ export function nativeDigest(
     : {
       provider: native.kind,
       reads: opencodeV1ReadCodecs,
-      native: {
-        ...settings,
-        harness: { ...settings.harness, url: native.url, db: native.db },
-      },
+      native: config,
+      ...(withReader && { background: indexBackground(config) }),
     };
 }
 export function nativeHarness(native: TestNative): Harness {

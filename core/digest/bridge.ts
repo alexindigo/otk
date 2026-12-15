@@ -5,6 +5,7 @@ import type {
   DigestPublication,
   DigestScope,
   DirtySession,
+  ProviderReadCodec,
   ProviderReadCodecs,
   ProviderReadKinds,
   ProviderReadOptions,
@@ -53,6 +54,7 @@ import {
   historyEntryFact,
 } from "./provider-reader.ts";
 import type { ReaderReadResult } from "./reader-generations.ts";
+import { readerReadCodec } from "./reader-read-codec.ts";
 
 export interface DigestBridgeOptions {
   /** Runtime identity for tracing, never a provider or cache key. */
@@ -61,11 +63,16 @@ export interface DigestBridgeOptions {
   provider: string;
   native?: DigestNativeConfig;
   background?: BackgroundIndexCapability;
+  managedReader?: true;
   policy: DigestPolicy;
   publish(value: DigestPublication): void;
   diagnostic?(error: Error): void;
   unready?(sessionIDs: readonly string[]): void;
-  metadata?(entries: readonly SessionMetadata[]): void;
+  metadata?(
+    entries: readonly SessionMetadata[],
+    terminalInventory?: true,
+    deliveries?: import("./protocol.ts").ReaderDeliveries,
+  ): void;
   section?: SectionObserver;
   pressure?(value: DigestPressure): void;
   admission?(): void;
@@ -114,6 +121,8 @@ export class DigestBridge implements DigestPort {
   #worker?: Worker;
   #run = "";
   #readerGeneration = 0;
+  #readerReady = false;
+  #readerWakeScheduled = false;
   #opening?: AbortController;
   #replacement?: Promise<void>;
   #id = 0;
@@ -126,6 +135,7 @@ export class DigestBridge implements DigestPort {
   #start?: Promise<void>;
   #stop?: Promise<void>;
   #dirty = new Map<string, QueuedDirty>();
+  #reportRevision = 0;
   #dirtyScheduled = false;
   #dirtyInFlight = false;
   #fineKeys = 0;
@@ -136,6 +146,13 @@ export class DigestBridge implements DigestPort {
   #interactive = new Set<string>();
   #requestedAt = -Infinity;
   #discoveryProjects = new Map<string, boolean>();
+  /** Population can admit a directory; current discovery policy can exclude it. */
+  observeProjectPopulation(directory: string): void {
+    if (!this.#discoveryProjects.has(directory)) {
+      this.discoveryProject(directory, true);
+    }
+  }
+
   discoveryProject(directory: string, active: boolean): void {
     if (this.#discoveryProjects.get(directory) === active) return;
     this.#discoveryProjects.set(directory, active);
@@ -147,6 +164,7 @@ export class DigestBridge implements DigestPort {
   #readOwners = new Map<string, Set<AbortController>>();
   #deletions = new Map<string, QueuedDeletion>();
   #deleting = new Map<string, QueuedDeletion>();
+  #removalRevision = 0;
   #deletionScheduled = false;
   #intents = new Map<
     string,
@@ -259,6 +277,42 @@ export class DigestBridge implements DigestPort {
     });
     void this.#start.catch(this.options.diagnostic);
   }
+  /** The host starts native authority with the matching report stream. */
+  readerConnecting(): void {
+    if (!this.options.managedReader || this.#stop) return;
+    this.#readerReady = false;
+    const connection = this.#connection + 1;
+    this.#connect(connection);
+    if (this.#worker && this.#running && !this.#replacement) {
+      this.#post({ t: "reader.connecting", connection });
+    }
+  }
+
+  /** The native adapter publishes its live inventory before the reader scans. */
+  readerStatus(ready: boolean, replace = false): void {
+    if (!this.options.managedReader) return;
+    const changed = this.#readerReady !== ready;
+    this.#readerReady = ready;
+    const worker = this.#worker;
+    if (!worker || this.#stop || this.#replacement) return;
+    if (ready && replace) this.#replaceReader(worker);
+    else if (changed && this.#running) {
+      this.#post({ t: ready ? "reader.ready" : "reader.disconnected" });
+    }
+  }
+  readerStorageChanged(): void {
+    if (!this.options.managedReader || !this.#running || !this.#readerReady) {
+      return;
+    }
+    if (this.#readerWakeScheduled) return;
+    this.#readerWakeScheduled = true;
+    queueMicrotask(() => {
+      this.#readerWakeScheduled = false;
+      if (this.#running && this.#readerReady) {
+        this.#post({ t: "reader.storage.changed" });
+      }
+    });
+  }
   async #open(): Promise<void> {
     const opening = this.#opening = new AbortController();
     const native = await prepareReaderSetup(
@@ -354,7 +408,16 @@ export class DigestBridge implements DigestPort {
             pending.reject(error);
           } else this.options.diagnostic?.(error);
         } else if (data.t === "catalog" && data.id === 0) {
-          this.options.metadata?.(data.entries);
+          if (
+            !data.terminalInventory ||
+            this.#readerReady && data.connection === this.#connection
+          ) {
+            this.options.metadata?.(
+              data.entries,
+              data.terminalInventory,
+              data.readerDeliveries,
+            );
+          }
         } else this.#pending.get(data.id)?.receive(data);
       }
       if (
@@ -382,6 +445,7 @@ export class DigestBridge implements DigestPort {
       generation: ++this.#readerGeneration,
       readerMembers: this.options.background &&
         (this.options.background.reads ?? []),
+      managedReader: this.options.managedReader,
       statePath: this.options.statePath,
       native,
       policy: this.options.policy,
@@ -436,6 +500,7 @@ export class DigestBridge implements DigestPort {
               }
             }
             this.#running = true;
+            if (this.#readerReady) this.#post({ t: "reader.ready" });
             this.#scheduleDirty();
             for (const [directory, active] of this.#discoveryProjects) {
               this.#post({ t: "discovery.project", directory, active });
@@ -860,7 +925,13 @@ export class DigestBridge implements DigestPort {
       return { served: true, value };
     }
 
-    if (member !== "sessions.identities") return { served: false };
+    if (member !== "sessions.identities") {
+      return await this.read("reader.foreground", { member, input }, {
+        owner: `reader:${crypto.randomUUID()}`,
+        priority: "user",
+        signal,
+      });
+    }
 
     const { ids } = input as SessionIdentitiesInput;
     const rows = await this.read("identity.batch", { ids: [...ids] }, {
@@ -911,8 +982,12 @@ export class DigestBridge implements DigestPort {
       signal.throwIfAborted();
       await this.start();
       signal.throwIfAborted();
-      const codec = this.options.reads?.[kind];
-      if (!codec) throw new Error("Provider read not selected");
+      const codec = (kind === "reader.foreground"
+        ? readerReadCodec
+        : this.options.reads?.[kind]) as ProviderReadCodec<K> | undefined;
+      if (!codec) {
+        throw new Error("Provider read not selected");
+      }
       const builder = codec.create();
       let part = 0;
       const promotion = options.warm?.aborted ? undefined : options.warm;
@@ -937,12 +1012,18 @@ export class DigestBridge implements DigestPort {
               message.failure.diagnosticID,
             );
           }
-          if (message.t !== "read.result") return;
+          if (message.t !== "read.result") {
+            return;
+          }
           if (
             message.kind !== kind || message.part !== part++
-          ) throw new Error("Out-of-order provider read");
+          ) {
+            throw new Error("Out-of-order provider read");
+          }
           builder.append(message.value);
-          if (message.last) return { value: builder.finish() };
+          if (message.last) {
+            return { value: builder.finish() };
+          }
         },
         promotion,
       );
@@ -1136,6 +1217,41 @@ export class DigestBridge implements DigestPort {
     }
     this.#scheduleDirty();
   }
+  observeMetadata(row: SessionMetadata, previous?: SessionMetadata): void {
+    if (
+      row.activityAuthority === "stale" || !row.directory ||
+      !digestMetadataChanged(row, previous)
+    ) return;
+    this.observe(this.#connection, [{
+      sessionID: row.id,
+      revision: ++this.#reportRevision,
+      reason: "metadata",
+      metadata: nativeScalarMetadata(row),
+    }]);
+  }
+
+  observeTranscript(
+    report: import("@otk/contract").TranscriptReport,
+    row?: SessionMetadata,
+  ): void {
+    if (!this.options.managedReader) return;
+    const messages = new Set(report.changed ?? []);
+    for (const id of report.remove?.messages ?? []) messages.add(id);
+    for (const { message } of report.remove?.parts ?? []) messages.add(message);
+    if (!messages.size && !report.invalid) return;
+    const sessionID = report.session;
+    const revision = ++this.#reportRevision;
+    const keys = [...messages];
+    const metadata = row?.directory ? nativeScalarMetadata(row) : undefined;
+    this.observe(this.#connection, [{
+      sessionID,
+      revision,
+      reason: "messages",
+      messages: report.invalid ? undefined : keys,
+      metadata,
+    }]);
+  }
+
   attention(sessionID: string): void {
     this.observe(this.#connection, [{
       sessionID,
@@ -1214,6 +1330,35 @@ export class DigestBridge implements DigestPort {
       (message) => message.t === "accepted" ? { value: undefined } : undefined,
     );
   }
+  /** The host correlates an effect with the adapter's native removal report. */
+  async withRemovalIntent(
+    id: string,
+    remove: () => Promise<void>,
+  ): Promise<void> {
+    const connection = this.#connection, intent = crypto.randomUUID();
+    await this.deleteIntent(id, intent, "begin", connection);
+    try {
+      await remove();
+      await this.deleteIntent(id, intent, "confirmed", connection);
+      const observed = this.#deletions.get(id) ?? this.#deleting.get(id);
+      if (observed?.connection === connection) await observed.done.promise;
+    } catch (error) {
+      await this.deleteIntent(id, intent, "failed", connection);
+      throw error;
+    }
+  }
+
+  observeRemoval(id: string, metadata?: SessionMetadata): void {
+    void this.deleted(this.#connection, id, ++this.#removalRevision, metadata)
+      .catch(
+        (error) => {
+          this.options.diagnostic?.(
+            error instanceof Error ? error : new Error(String(error)),
+          );
+        },
+      );
+  }
+
   scope(owner: string, value: DigestScope): void {
     if (this.#stop) return;
     this.#scopes.set(owner, structuredClone(value));
@@ -1308,4 +1453,36 @@ export class DigestBridge implements DigestPort {
       this.#interactive.clear();
     }
   }
+}
+
+function digestMetadataChanged(
+  next: SessionMetadata,
+  previous?: SessionMetadata,
+): boolean {
+  if (!previous) return true;
+  return next.parentID !== previous.parentID ||
+    next.directory !== previous.directory ||
+    next.projectID !== previous.projectID ||
+    next.title !== previous.title ||
+    next.timeCreated !== previous.timeCreated ||
+    next.timeUpdated !== previous.timeUpdated ||
+    next.archived !== previous.archived ||
+    next.checkoutRoot !== previous.checkoutRoot ||
+    next.agent !== previous.agent;
+}
+
+function nativeScalarMetadata(row: SessionMetadata): SessionMetadata {
+  return {
+    ...row,
+    status: "idle",
+    retry: undefined,
+    activity: undefined,
+    activityAuthority: undefined,
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
 }

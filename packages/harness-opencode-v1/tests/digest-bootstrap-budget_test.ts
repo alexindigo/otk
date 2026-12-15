@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assertEquals } from "@std/assert";
-import { type DigestPort, SessionIndex } from "@otk/harness";
+import { SessionIndex } from "@otk/harness";
 import type { SessionMetadata } from "@otk/protocol";
 import { registration } from "../registration.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -11,6 +11,7 @@ test("selected digest bootstrap prepares attention and publishes metadata within
   const root = await tempDir("metadata-budget-");
   const settings = cfg();
   settings.harness.db = root + "/absent.db";
+  settings.digest.publishrows = 2;
   const index = new SessionIndex();
   let tick = 0, preparing = false, historyReads = 0;
   const prepared = new Map<number, Set<string>>();
@@ -53,32 +54,12 @@ test("selected digest bootstrap prepares attention and publishes metadata within
     });
   }
   const digest = {
-    publishrows: 2,
-    start: () => Promise.resolve(),
     catalog: () => {
       for (const entry of entries) index.upsertMetadata(entry);
       preparing = true;
       return Promise.resolve({ entries, authoritative: true, hints: ["/p"] });
     },
-    observe() {},
-    deleted: () => Promise.resolve(),
-    detail: () => Promise.reject(new Error("Not requested")),
     transcriptMetadata: () => Promise.reject(new Error("Not requested")),
-    read: ((kind: string) => {
-      if (kind === "activity.status" || kind === "activity.permissions") {
-        return Promise.resolve([]);
-      }
-      assertEquals(kind, "catalog.questions");
-      return Promise.resolve([{
-        id: "q",
-        sessionID: "opcv1-ses_7",
-        questions: [],
-      }]);
-    }) as DigestPort["read"],
-    deleteIntent: () => Promise.resolve(),
-    scope() {},
-    release() {},
-    stop: () => Promise.resolve(),
   };
   const declared = registration(
     settings,

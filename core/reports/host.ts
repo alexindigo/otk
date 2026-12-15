@@ -18,8 +18,11 @@ import type {
   SessionIdentitiesInput,
   SessionIdentitiesResult,
   SessionModelsResult,
+  SessionsListInput,
+  SessionsLiveOutcomesResult,
   Settings,
   Storage,
+  TranscriptReport,
   UsageReadInput,
 } from "@otk/contract";
 import {
@@ -36,6 +39,7 @@ import {
   compareTranscriptVersion,
   type ContentSession,
   isProgressCode,
+  isSessionID,
   type MessagePage,
   type ModelCatalog,
   type OperationContext,
@@ -102,11 +106,15 @@ type HostedContextPorts = Pick<Context, "storage" | "catalogSnapshots">;
 export interface ContractHostOptions {
   adapterStorage?(): Storage;
   adapter(report: ReportPort, ports: HostedContextPorts): Adapter;
-  registration: Pick<Registration, "kind" | "check" | "reader">;
+  registration:
+    & Pick<Registration, "kind" | "check" | "reader">
+    & Partial<Pick<Registration, "sessionCodes">>;
   environment: EnvironmentView | (() => EnvironmentView | undefined);
   settings: Settings;
   sink?: HarnessSink;
   publication: TranscriptIngress;
+  /** The instance owns the worker lifetime across adapter placement. */
+  startDigest?(): Promise<void>;
   /** OTK-only scheduler and projection leases, never passed to the adapter. */
   digest?:
     & Pick<DigestPort, "scope" | "release" | "hydrate">
@@ -115,6 +123,26 @@ export interface ContractHostOptions {
         input: ReaderReadInput,
         signal: AbortSignal,
       ): Promise<ReaderReadResult>;
+      readerConnecting?(): void;
+      readerStatus?(ready: boolean, replace?: boolean): void;
+      observeRemoval?(
+        id: string,
+        metadata?: import("@otk/protocol").SessionMetadata,
+      ): void;
+      observeMetadata?(
+        row: import("@otk/protocol").SessionMetadata,
+        previous?: import("@otk/protocol").SessionMetadata,
+      ): void;
+      observeTranscript?(
+        input: TranscriptReport,
+        row?: import("@otk/protocol").SessionMetadata,
+      ): void;
+      attention?(id: string): void;
+      observeProjectPopulation?(directory: string): void;
+      withRemovalIntent?(
+        id: string,
+        remove: () => Promise<void>,
+      ): Promise<void>;
     };
   bridgeDeps: Pick<
     ReportBridgeOptions,
@@ -377,15 +405,22 @@ export function hostContractAdapter(
   options: ContractHostOptions,
 ): Harness & {
   placeChanged(): Promise<void>;
+  observeDurableRemoval(id: string): void;
   activeSessions?(signal: AbortSignal): Promise<number>;
 } {
   const { environment, settings, registration, publication, bridgeDeps } =
     options;
+  const acceptedSessionCodes = new Set(registration.sessionCodes?.accept);
+  function acceptsSession(id: string): boolean {
+    return isSessionID(id) &&
+      acceptedSessionCodes.has(id.slice(0, id.indexOf("-")));
+  }
   let generation = crypto.randomUUID(), epoch = 0, runtimeVersion = "unknown";
   let life = new AbortController();
   let bridge: ReportBridge | undefined;
   let started = false;
   let reader: ReaderGenerations | undefined;
+  let installedReaderReady = false;
   let sink = options.sink;
   let placed: EnvironmentView | undefined;
   let synchronizing = Promise.resolve();
@@ -451,7 +486,15 @@ export function hostContractAdapter(
           } catch { /* A report must never throw. */ }
         }
       }
-      return current.open(value);
+      const opened = current.open(value);
+      try {
+        if (options.startDigest) options.digest?.readerConnecting?.();
+      } catch (error) {
+        try {
+          bridgeDeps.diagnostic({ report: "reader connection", error });
+        } catch { /* A report must never throw. */ }
+      }
+      return opened;
     },
     close(value) {
       activeReportBridge()?.close(value);
@@ -471,6 +514,14 @@ export function hostContractAdapter(
       }
       current.status(value);
       if (value.readerSetupChanged) replaceReader();
+      if (!reader && options.digest?.readerStatus) {
+        if (value.readerSetupChanged) {
+          options.digest.readerStatus(true, installedReaderReady);
+          installedReaderReady = true;
+        } else if (value.state === "reconnecting") {
+          options.digest.readerStatus(false);
+        }
+      }
       if (value.state === "reconnecting") refreshAgentColors(false);
       if (value.state === "connected") resumeAgentColors();
       if (value.changed?.includes("catalogs.session.agents")) {
@@ -577,6 +628,36 @@ export function hostContractAdapter(
     bridgeDeps.diagnostic({ report: "reader", error });
   }
 
+  async function startDigest(
+    signal: AbortSignal,
+    retainedSessions: readonly SessionID[],
+  ): Promise<void> {
+    const start = options.startDigest;
+    if (!start) return;
+    signal.throwIfAborted();
+    const cancelled = Promise.withResolvers<never>();
+    function abort(): void {
+      cancelled.reject(signal.reason);
+    }
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      await Promise.race([start(), cancelled.promise]);
+      signal.throwIfAborted();
+      const retained = retainedSessions.filter(acceptsSession);
+      const digest = options.digest;
+      if (retained.length && digest?.hydrate) {
+        // Replay last-good metadata without acquiring new native inventory.
+        await Promise.race([
+          digest.hydrate(retained, signal, true),
+          cancelled.promise,
+        ]);
+        signal.throwIfAborted();
+      }
+    } finally {
+      signal.removeEventListener("abort", abort);
+    }
+  }
+
   async function read<T>(
     member: string,
     input: unknown,
@@ -598,6 +679,7 @@ export function hostContractAdapter(
   async function detach() {
     publication.ownerLost();
     life.abort();
+    options.digest?.readerStatus?.(false);
     requestPulls.clear();
     agentColors.clear();
     try {
@@ -875,17 +957,49 @@ export function hostContractAdapter(
         formsChanged: function formsChanged() {
           if (!life.signal.aborted) notify(formListeners, "forms");
         },
+        retainRemoval: options.digest?.observeRemoval?.bind(options.digest),
+        observeMetadata: options.startDigest
+          ? options.digest?.observeMetadata?.bind(options.digest)
+          : undefined,
+        observeTranscript: options.startDigest
+          ? options.digest?.observeTranscript?.bind(options.digest)
+          : undefined,
+        observeAttention: options.startDigest
+          ? options.digest?.attention?.bind(options.digest)
+          : undefined,
+        observeProjectPopulation: options.startDigest
+          ? options.digest?.observeProjectPopulation?.bind(options.digest)
+          : undefined,
         readOutcomes: adapter.capabilities?.["sessions.live"]?.outcomes &&
-          function readOutcomes(input, { signal }) {
+          async function readOutcomes(input, { signal }) {
             if (!isDeclared("sessions.live.outcomes")) {
-              return Promise.resolve({ items: [] });
+              return { items: [] };
             }
-            return contractResult(
+            const context = call(signal);
+            const local = await contractResult(
               adapter.capabilities!["sessions.live"]!.outcomes!(
                 input,
-                call(signal),
+                context,
               ),
             );
+            const known = new Map(local.items.map((item) => [item.id, item]));
+            const ids = input.ids.filter((id) => !known.get(id)?.terminal);
+            if (!ids.length) return local;
+            const history = await read<SessionsLiveOutcomesResult>(
+              "sessions.live.outcomes",
+              { ids },
+              context,
+              function unsupported() {
+                return Promise.resolve({ items: [] });
+              },
+            );
+            const requested = new Set(ids);
+            for (const item of history.items) {
+              if (item.terminal && requested.has(item.id)) {
+                known.set(item.id, item);
+              }
+            }
+            return { items: [...known.values()] };
           },
         readProjects: adapter.capabilities?.["projects.native"]?.list &&
           function readProjects(signal) {
@@ -930,6 +1044,9 @@ export function hostContractAdapter(
         // A start owns a new transcript epoch. Publish it before the adapter
         // can synchronously report its first snapshot or bootstrap completion.
         startTranscriptEpoch(bound);
+        if (options.startDigest) {
+          await startDigest(life.signal, retainedSessions);
+        }
         await contractResult(adapter.start(
           retainedSessions.length ? { ...input, retainedSessions } : input,
           call(),
@@ -1053,17 +1170,20 @@ export function hostContractAdapter(
     },
     async listSessions({ directory, parentID, query, before, limit }, signal) {
       const admitted = generation;
-      const result = await contractResult(adapter.sessions.list(
-        omitUndefined({
-          workspace: { kind: "directory", path: directory },
-          parentID: parentID == null ? undefined : parentID as SessionID,
-          rootsOnly: parentID === null ? true : undefined,
-          query,
-          cursor: before,
-          limit,
+      const context = call(signal);
+      const input: SessionsListInput = omitUndefined({
+        workspace: { kind: "directory", path: directory },
+        parentID: parentID == null ? undefined : parentID as SessionID,
+        rootsOnly: parentID === null ? true : undefined,
+        query,
+        cursor: before,
+        limit,
+      });
+      const result = await contractResult(
+        read("sessions.list", input, context, function listInAdapter() {
+          return adapter.sessions.list(input, context);
         }),
-        call(signal),
-      ));
+      );
       if (admitted !== generation) {
         throw new HarnessError("unavailable", "Session list authority changed");
       }
@@ -1427,6 +1547,11 @@ export function hostContractAdapter(
         },
       }),
       ...additionalCapabilities(ports, declared, {
+        withRemovalIntent(id, remove) {
+          return acceptsSession(id) && options.digest?.withRemovalIntent
+            ? options.digest.withRemovalIntent(id, remove)
+            : remove();
+        },
         call,
         read,
         result: contractResult,
@@ -1593,6 +1718,11 @@ export function hostContractAdapter(
   return {
     core,
     placeChanged,
+    observeDurableRemoval(id) {
+      if (acceptsSession(id)) {
+        activeReportBridge()?.observeDurableRemoval(id as SessionID);
+      }
+    },
     storage(records) {
       storage = legacyRecordStorage(records);
     },

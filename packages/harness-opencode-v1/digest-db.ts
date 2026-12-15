@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { DatabaseSync } from "node:sqlite";
-import {
-  cachedStatements,
-  type QuestionStep,
-  questionTurnBoundaries,
-} from "@otk/harness";
+import { type QuestionStep, questionTurnBoundaries } from "@otk/harness";
+import { cachedStatements } from "./sqlite-statements.ts";
 import type { SessionMetadata } from "@otk/protocol";
 import type { SessionIdentity } from "@otk/harness";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import {
+  lookupNativeMetadata,
   nativeMetadata as metadata,
   runningDirectories,
   sessionProjection,
   terminalSessions,
+  terminalSessionsFor,
 } from "./db-hints.ts";
+import { nativeFileIdentity } from "./native-file-identity.ts";
 import { promptEvidenceSQL } from "./records.ts";
 import { inheritedVariant } from "./selection.ts";
 import { questionStep } from "./turn-timing.ts";
@@ -109,8 +109,7 @@ export class DigestNativeDb {
     }
   }
   fileIdentity(): string {
-    const stat = Deno.statSync(this.file);
-    return `${stat.dev}:${stat.ino}:${stat.birthtime?.getTime() ?? ""}`;
+    return nativeFileIdentity(this.file);
   }
   hints(sessions: readonly string[]): string[] {
     this.observe?.("hints");
@@ -119,6 +118,10 @@ export class DigestNativeDb {
   terminals(after: string, limit: number): SessionMetadata[] {
     this.observe?.("supervision-terminals");
     return terminalSessions(this.db, after, limit);
+  }
+  terminalsFor(wanted: readonly string[]): SessionMetadata[] {
+    this.observe?.("supervision-terminal-keys");
+    return terminalSessionsFor(this.db, wanted);
   }
   catalog(after: string, limit: number): SessionMetadata[] {
     this.observe?.("catalog");
@@ -195,11 +198,7 @@ export class DigestNativeDb {
   }
   lookup(sessions: readonly string[]): SessionMetadata[] {
     this.observe?.("identity");
-    return this.db.prepare(
-      `SELECT ${
-        sessionProjection(this.db)
-      } FROM session s JOIN json_each(?) wanted ON wanted.value=s.id ORDER BY s.id`,
-    ).all(JSON.stringify(sessions.map(ids.decode))).map(metadata);
+    return lookupNativeMetadata(this.db, sessions);
   }
   /** Bounded identity proof; malformed or unreported headers are never empty. */
   emptySessions(sessions: readonly string[]): string[] {

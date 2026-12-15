@@ -39,6 +39,11 @@ import {
 import { partClocks, questionStep } from "./turn-timing.ts";
 import { sessionReadFact } from "./report-facts.ts";
 import { transcriptMessageFact } from "./transcript-facts.ts";
+import {
+  decodeScalarPage,
+  scalarFacts,
+  type ScalarPage,
+} from "./page-scalars.ts";
 import { isPrompt } from "./records.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import {
@@ -67,35 +72,6 @@ interface Baseline {
   questionWatch?: QuestionTurnWatch;
 }
 
-interface ScalarPage {
-  session: string;
-  epoch: string;
-  turns: readonly string[];
-  oldest?: DigestBoundary;
-  next?: string;
-  cachedBefore?: string;
-}
-
-function decodeScalarPage(witness: string): ScalarPage {
-  try {
-    const value = JSON.parse(witness);
-    if (
-      !value || typeof value.session !== "string" ||
-      typeof value.epoch !== "string" || !Array.isArray(value.turns) ||
-      value.turns.some((id: unknown) => typeof id !== "string") ||
-      (value.oldest !== undefined &&
-        (!value.oldest || typeof value.oldest.messageID !== "string" ||
-          !Number.isFinite(value.oldest.created))) ||
-      (value.next !== undefined && typeof value.next !== "string") ||
-      (value.cachedBefore !== undefined &&
-        typeof value.cachedBefore !== "string")
-    ) throw new Error("Invalid scalar page");
-    return value;
-  } catch {
-    throw new HarnessError("params", "This scalar page witness is not valid.");
-  }
-}
-
 function oldestBoundary(
   rows: readonly NativeMessage[],
 ): DigestBoundary | undefined {
@@ -110,20 +86,6 @@ function oldestBoundary(
   );
   return oldest &&
     { messageID: oldest.info.id, created: oldest.info.time.created };
-}
-
-function scalarFacts(metadata?: TranscriptMetadata): MessagePageFacts {
-  const prompt = metadata?.prompt;
-  return {
-    activePrompt: prompt && {
-      messageID: prompt.id,
-      agent: prompt.agent,
-      model: prompt.model,
-      variant: prompt.variant,
-    },
-    replyRanges: metadata?.boundaries.length ? metadata.boundaries : undefined,
-    questionSteps: metadata?.questionSteps,
-  };
 }
 
 function scopedReplyRanges(
@@ -222,7 +184,7 @@ export class Transcript {
   #cache?: MessagePrefetchCache;
   #prefetch = new Map<
     string,
-    { session: string; controller: AbortController }
+    { session: string; controller: AbortController; settled: Promise<void> }
   >();
   #baselines = new Map<string, Baseline>();
   #generations = new Map<string, number>();
@@ -253,6 +215,11 @@ export class Transcript {
       info(raw: Session, signal?: AbortSignal): Promise<ContentSession>;
       /** Current observations are not cached with the native/revert baseline. */
       errorState?(id: string): SessionErrorState;
+      cutoffCreated?(
+        raw: Session,
+        boundary: string,
+        signal: AbortSignal,
+      ): Promise<number | undefined>;
       metadata?(
         id: string,
         turns: readonly string[],
@@ -300,9 +267,8 @@ export class Transcript {
   /** Mutations retire cached payloads without replacing the body epoch. */
   changed(id?: string): void {
     this.#cache?.clear(id);
-    for (const [key, work] of this.#prefetch) {
+    for (const work of this.#prefetch.values()) {
       if (id !== undefined && work.session !== id) continue;
-      this.#prefetch.delete(key);
       work.controller.abort();
     }
   }
@@ -319,9 +285,13 @@ export class Transcript {
     if (!before || !this.#cache || !this.options.prefetch) return;
     const key = this.#key(id, baseline, before);
     if (this.#cache.get(key) || this.#prefetch.has(key)) return;
-    const work = { session: id, controller: new AbortController() };
+    const work = {
+      session: id,
+      controller: new AbortController(),
+      settled: Promise.resolve(),
+    };
     this.#prefetch.set(key, work);
-    void this.options.prefetch({
+    work.settled = this.options.prefetch({
       sessionID: id,
       directory: baseline.raw.directory,
       before,
@@ -329,6 +299,7 @@ export class Transcript {
       cutoff: baseline.raw.revert?.messageID,
     }, work.controller.signal).then((value) => {
       if (
+        work.controller.signal.aborted ||
         this.#prefetch.get(key) !== work ||
         baseline !== this.#baselines.get(id) ||
         key !== this.#key(id, baseline, before)
@@ -522,9 +493,16 @@ export class Transcript {
   ): Promise<MessagesScalarsResult> {
     signal.throwIfAborted();
     const page = decodeScalarPage(witness);
+    if (!page) {
+      throw new HarnessError(
+        "params",
+        "This scalar page witness is not valid.",
+      );
+    }
     const owner = this.#baselines.get(id);
     if (
-      page.session !== id || !owner || page.epoch !== owner.nativeGeneration
+      page.session !== id || !owner || page.epoch !== owner.nativeGeneration ||
+      page.cutoff !== owner.raw.revert?.messageID
     ) {
       throw new HarnessError("cursor-stale", "Message baseline was replaced");
     }
@@ -538,7 +516,7 @@ export class Transcript {
       id,
       page.turns,
       owned,
-      owner.raw.revert?.messageID,
+      page.cutoff,
       page.oldest,
     );
     owned.throwIfAborted();
@@ -649,23 +627,29 @@ export class Transcript {
     let upper = token?.retained;
     let metadata: TranscriptMetadata | undefined;
     if (!token && cutoff) {
-      metadata = await this.options.metadata?.(id, [], signal, cutoff);
-      const created = metadata?.cutoffCreated ??
+      const created = await this.options.cutoffCreated?.(
+        owner.raw,
+        cutoff,
+        signal,
+      ) ??
         (await reader.get(id, cutoff, signal, owner.raw.directory)).info.time
           .created;
+      signal.throwIfAborted();
       native = reader.cursor(cutoff, created);
       upper = { created, id: cutoff };
     }
     const cached = !snapshot && native
       ? this.#cache?.get(this.#key(id, owner, native))
       : undefined;
-    // A requested miss cancels only speculative ownership, never another caller.
+    // Different I/O lanes can coexist. This exact page's replacement must join
+    // a canceled speculative exchange before starting, without holding a permit.
     if (!snapshot && !cached && native) {
       const key = this.#key(id, owner, native),
         work = this.#prefetch.get(key);
       if (work) {
-        this.#prefetch.delete(key);
         work.controller.abort();
+        await work.settled;
+        signal.throwIfAborted();
       }
     }
     metadata = cached?.metadata ?? metadata;
@@ -841,6 +825,7 @@ export class Transcript {
           {
             session: id,
             epoch: owner.nativeGeneration,
+            cutoff,
             turns,
             oldest,
             next: page.next,

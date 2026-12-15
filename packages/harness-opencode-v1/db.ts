@@ -1,31 +1,54 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DiagnosticSink } from "@otk/protocol";
+import type { AttachmentPolicy } from "./native-policies.ts";
+import type { HistoryEntry } from "./history-types.ts";
 import { DatabaseSync } from "node:sqlite";
-import { cachedStatements } from "@otk/harness";
+import { cachedStatements } from "./sqlite-statements.ts";
 import type { NativeMessage } from "./messages.ts";
-import type { Info, RawPart } from "./types.ts";
+import type { Info, RawPart, Session } from "./types.ts";
 import type { UsageMessage } from "@otk/protocol";
 import { reportedNumber, reportedTokens } from "./usage-values.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
-import { runningDirectories, terminalSessions } from "./db-hints.ts";
+import {
+  lookupNativeMetadata,
+  runningDirectories,
+  sessionSampleMatches,
+  terminalSessions,
+} from "./db-hints.ts";
+import { readMessageClock } from "./message-clock.ts";
+import { nativeFileIdentity } from "./native-file-identity.ts";
+import { HistoryReader } from "./history.ts";
 /** Never creates or writes the harness database; schema checks name query columns. */
 export class BootstrapDb {
-  #db: DatabaseSync | null = null;
+  #connection?: DatabaseSync | null;
+  #identity?: string;
   constructor(
     readonly file: string,
     readonly diagnostic: DiagnosticSink = () => {},
+    options?: { deferOpen: true },
   ) {
+    if (!options?.deferOpen) this.open();
+  }
+
+  get #db(): DatabaseSync | null {
+    this.open();
+    return this.#connection ?? null;
+  }
+  /** The adapter opens only after startup is admitted; direct readers open eagerly. */
+  open(): void {
+    if (this.#connection !== undefined) return;
     try {
-      this.#db = cachedStatements(new DatabaseSync(file, { readOnly: true }));
+      this.#identity = nativeFileIdentity(this.file);
+      const db = this.#connection = cachedStatements(
+        new DatabaseSync(this.file, { readOnly: true }),
+      );
       const required = {
         session: ["id", "directory", "time_updated"],
         message: ["id", "session_id", "data"],
       };
       for (const [table, names] of Object.entries(required)) {
         const columns = new Set(
-          this.#db.prepare(`PRAGMA table_info(${table})`).all().map((r) =>
-            r.name
-          ),
+          db.prepare(`PRAGMA table_info(${table})`).all().map((r) => r.name),
         );
         const missing = names.filter((name) => !columns.has(name));
         if (missing.length) {
@@ -35,6 +58,56 @@ export class BootstrapDb {
     } catch (e) {
       this.close();
       this.diagnostic("warn", "harness db: using API fallback", e);
+    }
+  }
+  get routingReadable(): boolean {
+    if (!this.#db) return false;
+    try {
+      return nativeFileIdentity(this.file) === this.#identity;
+    } catch {
+      return false;
+    }
+  }
+
+  routingMetadata(
+    ids: readonly string[],
+    sample: readonly Pick<Session, "id" | "directory">[],
+  ): ReturnType<typeof lookupNativeMetadata> | undefined {
+    const db = this.#db;
+    if (!db || !this.routingReadable) return;
+    try {
+      db.exec("BEGIN");
+      try {
+        if (!sessionSampleMatches(db, sample)) return;
+        const entries = lookupNativeMetadata(db, ids);
+        if (this.routingReadable) return entries;
+      } finally {
+        db.exec("ROLLBACK");
+      }
+    } catch {
+      // The keyed API can still prove routing when the native file is unusable.
+    }
+  }
+  /** A held native session is a point witness for the existing read-only file. */
+  messageClock(
+    id: string,
+    message: string,
+    directory: string,
+  ): ReturnType<typeof readMessageClock> | undefined {
+    const db = this.#db;
+    if (!db) return;
+    try {
+      if (nativeFileIdentity(this.file) !== this.#identity) return;
+      if (
+        !db.prepare("SELECT 1 FROM session WHERE id=? AND directory=?").get(
+          ids.decode(id),
+          directory,
+        )
+      ) return;
+      const clock = readMessageClock(db, id, message);
+      if (nativeFileIdentity(this.file) === this.#identity) return clock;
+    } catch {
+      // The stock point read remains available if the file or scalar query is unavailable.
     }
   }
   /** Candidate endpoints, qualified by the adapter's current native status. */
@@ -125,6 +198,75 @@ export class BootstrapDb {
       }
     } catch {
       return;
+    }
+  }
+  /** Read the staged identities and usable prompt from the same proven source. */
+  revertEvidence(
+    session: Pick<Session, "id" | "directory" | "time">,
+    boundary: string,
+    policy: Pick<AttachmentPolicy, "maxrefs" | "maxbytes">,
+    signal: AbortSignal,
+  ): { messageIDs: string[]; prompt?: HistoryEntry } | undefined {
+    signal.throwIfAborted();
+    const db = this.#db;
+    if (!db) return;
+    const nativeDb = db;
+    function currentDatabase() {
+      return nativeDb;
+    }
+    db.exec("BEGIN");
+    try {
+      if (!this.#revertFileMatches(db, session)) return;
+      const id = ids.encode(session.id);
+      const messageIDs = this.revertedMessageIDs(id, boundary);
+      if (!messageIDs?.includes(boundary)) return;
+      const reader = new HistoryReader(
+        currentDatabase,
+        policy,
+        undefined,
+        this.diagnostic,
+      );
+      const [prompt] = reader.entries(
+        [{ sessionID: id, messageID: boundary }],
+        signal,
+      );
+      if (this.#revertFileMatches(db, session)) return { messageIDs, prompt };
+    } finally {
+      // Release the read snapshot without writing native data.
+      db.exec("ROLLBACK");
+    }
+  }
+  /** A stage's native creation clock positions its first bounded body page. */
+  revertBoundaryCreated(
+    session: Pick<Session, "id" | "directory" | "time">,
+    boundary: string,
+  ): number | undefined {
+    const db = this.#db;
+    if (!db || !this.#revertFileMatches(db, session)) return;
+    try {
+      const row = db.prepare(
+        "SELECT json_extract(data,'$.time.created') AS created FROM message WHERE session_id=? AND id=? AND json_valid(data)",
+      ).get(session.id, boundary);
+      const created = row?.created;
+      if (
+        typeof created === "number" && Number.isFinite(created) &&
+        this.#revertFileMatches(db, session)
+      ) return created;
+    } catch {
+      // The exact native message remains available for the cursor fallback.
+    }
+  }
+  #revertFileMatches(
+    db: DatabaseSync,
+    session: Pick<Session, "id" | "directory" | "time">,
+  ): boolean {
+    try {
+      return nativeFileIdentity(this.file) === this.#identity &&
+        !!db.prepare(
+          "SELECT 1 FROM session WHERE id=? AND directory=? AND time_created=?",
+        ).get(session.id, session.directory, session.time.created);
+    } catch {
+      return false;
     }
   }
   /** Bounded, metadata-only projections; never hydrate child text/tool output. */
@@ -296,7 +438,7 @@ export class BootstrapDb {
     }
   }
   close(): void {
-    this.#db?.close();
-    this.#db = null;
+    this.#connection?.close();
+    this.#connection = null;
   }
 }

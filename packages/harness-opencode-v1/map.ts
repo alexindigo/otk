@@ -11,6 +11,7 @@ import type { SessionMetadata } from "@otk/protocol";
 import { markdown, parseDiff } from "@otk/content";
 import { mapTool } from "./map-tools.ts";
 import {
+  activityBody,
   isPrompt,
   nativeError,
   nativeSource,
@@ -19,10 +20,10 @@ import {
 } from "./records.ts";
 import {
   fileImagePartID,
-  outcomeTime,
   promptTextBlocks,
   referenceSources,
 } from "@otk/protocol";
+import { outcomeTime } from "./native-outcome-time.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { permissionOptions } from "./permissions.ts";
 import type {
@@ -244,7 +245,7 @@ export function deriveMessage(
         tokenRange: state === "completed" && input + output > 0
           ? { from: input, to: output }
           : undefined,
-        body: markdown(part.text ?? ""),
+        body: activityBody(part.text ?? ""),
         parameters: [
           { key: "state", label: "State", value: state },
           { key: "summary", label: "Summary message", value: info.id },
@@ -276,7 +277,7 @@ export function deriveMessage(
         category: "record",
         title: "Interrupted",
         tone: "error",
-        body: markdown(info.error.data.message ?? info.error.name),
+        body: activityBody(info.error.data.message ?? info.error.name),
       },
     });
   }

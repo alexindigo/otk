@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { type DigestPort, SessionIndex } from "@otk/harness";
+import { SessionIndex } from "@otk/harness";
 import type { ContentOp, SessionMetadata } from "@otk/protocol";
 import { registration } from "../registration.ts";
 import { sourceRef } from "../records.ts";
@@ -9,7 +9,7 @@ import { cfg } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
 import type { Storage } from "@otk/contract";
-import { hydratedFacts } from "../hydrated-facts.ts";
+import { opencodeV1SessionID as ids } from "../ids.ts";
 
 /** One adapter whose routing metadata is current or unavailable. */
 test("V1 storage failure cannot veto permission or question retirement", async () => {
@@ -194,48 +194,10 @@ async function routedAdapter(
       return Promise.resolve({});
     },
   };
-  const nativeFacts = hydratedFacts(factStorage);
-  const digest: DigestPort = {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
+  const digest = {
     projects: () => Promise.resolve({ projects: [], hints: [] }),
     catalog: () => Promise.reject(new Error("No population catalog")),
-    async hydrate(ids, signal) {
-      if (unavailable) {
-        return Promise.reject(new Error("Metadata unavailable"));
-      }
-      const rows = ids.map(function nativeSession(id) {
-        return id === child.id ? child : parent;
-      });
-      await nativeFacts.remember(rows, signal ?? new AbortController().signal);
-      for (const [i, id] of ids.entries()) {
-        hydrated.push(id);
-        index.upsertMetadata(rows[i]);
-      }
-    },
-    read: ((kind) => {
-      if (kind === "supervision.terminals") return Promise.resolve([]);
-      // The first question list establishes its directory inventory authority.
-      assertEquals(kind, "catalog.questions");
-      return Promise.resolve([{
-        id: "question",
-        sessionID: child.id,
-        questions: [{
-          header: "Choice",
-          text: "Continue?",
-          options: [{ label: "Yes", description: "Continue" }],
-          multiple: false,
-          custom: true,
-        }],
-      }]);
-    }) as DigestPort["read"],
-    detail: () => Promise.reject(new Error("No usage demand")),
     transcriptMetadata: () => Promise.reject(new Error("No transcript demand")),
-    observe() {},
-    scope() {},
-    release() {},
-    deleted: () => Promise.resolve(),
-    deleteIntent: () => Promise.resolve(),
   };
   let stream!: ReadableStreamDefaultController<Uint8Array>, ready = false;
   const config = cfg();
@@ -245,6 +207,37 @@ async function routedAdapter(
       const path = new URL(String(input)).pathname;
       if (path === "/global/health") {
         return Promise.resolve(Response.json({ version: "1.18.34" }));
+      }
+      if (path === "/question") {
+        // The first question list establishes its directory inventory authority.
+        return Promise.resolve(Response.json([{
+          id: "question",
+          sessionID: ids.decode(child.id),
+          questions: [{
+            header: "Choice",
+            question: "Continue?",
+            options: [{ label: "Yes", description: "Continue" }],
+            multiple: false,
+            custom: true,
+          }],
+        }]));
+      }
+      if (path === "/session/parent" || path === "/session/child") {
+        if (unavailable) {
+          return Promise.resolve(new Response(null, { status: 503 }));
+        }
+        const row = path.endsWith("/child") ? child : parent;
+        hydrated.push(row.id);
+        return Promise.resolve(Response.json({
+          id: ids.decode(row.id),
+          parentID: "parentID" in row && row.parentID
+            ? ids.decode(row.parentID)
+            : undefined,
+          directory: row.directory,
+          projectID: row.projectID,
+          title: row.title,
+          time: { created: row.timeCreated, updated: row.timeUpdated },
+        }));
       }
       assertEquals(path, "/global/event");
       return Promise.resolve(

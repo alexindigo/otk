@@ -163,11 +163,12 @@ test("public adapter qualifies every capability boundary, including externally c
       index: { days: 30 },
       messages: fixtureMessagePolicy,
     },
-    (input, options) => {
+    async (input, options) => {
       const path = new URL(String(input)).pathname;
+      const body = options?.body ? await new Response(options.body).text() : "";
       calls.push({
         path,
-        body: options?.body ? JSON.parse(String(options.body)) : undefined,
+        body: body ? JSON.parse(body) : undefined,
       });
       if (path === "/global/event") {
         return Promise.resolve(

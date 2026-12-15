@@ -10,8 +10,40 @@ import { files } from "../files.ts";
 import { resources } from "../resources.ts";
 import { questions } from "../questions.ts";
 import { sessionDirectory } from "../directory.ts";
-import { ReadAdmission } from "@otk/harness";
+import { ReadAdmission } from "../read-admission.ts";
 import { bounded } from "../../../tests/support/resources.ts";
+
+Deno.test("V1 effects give the HTTP runtime a single-use body", async function testSingleUseEffectBody() {
+  const bodies: unknown[] = [];
+  const client = new Client({
+    url: "http://fixture",
+    username: "",
+    password: "",
+    db: "",
+    heartbeattimeout: 25,
+    reconnectmax: 30,
+    requestms: 1000,
+  }, async function observeEffect(_input, options) {
+    const body = options?.body;
+    bodies.push({
+      stream: body instanceof ReadableStream,
+      text: await new Response(body).text(),
+    });
+    return new Response(null, { status: 204 });
+  });
+  const body = { instruction: "re\u00e7u" };
+  const text = JSON.stringify(body);
+  await client.request("/submit", {
+    lane: "interactive",
+    method: "POST",
+    body,
+  });
+  await client.request("/remove", { lane: "interactive", method: "DELETE" });
+  assertEquals(bodies, [
+    { stream: true, text },
+    { stream: true, text: "" },
+  ]);
+});
 
 Deno.test("native effects do not capture read admission while their response is held", async () => {
   const held = Promise.withResolvers<Response>(),

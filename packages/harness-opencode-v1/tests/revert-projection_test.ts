@@ -7,10 +7,11 @@ import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import { tempDir, test } from "../../../tests/support/resources.ts";
-for (const mode of ["SQL", "API", "incompatible SQL"]) {
+for (const mode of ["SQL", "API", "incompatible SQL", "foreign SQL"]) {
   const sql = mode === "SQL";
-  test(`revert projection fixes native message identities at stage (${mode})`, async () => {
+  test(`revert projection fixes native message identities at stage (${mode})`, async function testRevertProjection() {
     const db = join(await tempDir("revert-projection-"), "native.db");
+    const boundaryText = "Boundary\n  prompt " + "x".repeat(250);
     const messages = Array.from({ length: 55 }, (_, i) => {
       const id = `msg_${String(i).padStart(4, "0")}`;
       return {
@@ -27,9 +28,7 @@ for (const mode of ["SQL", "API", "incompatible SQL"]) {
             messageID: id,
             sessionID: "source",
             type: "text",
-            text: i === 0
-              ? "Boundary\n  prompt " + "x".repeat(250)
-              : `Prompt ${i}`,
+            text: i === 0 ? boundaryText : `Prompt ${i}`,
           },
           ...(i === 0
             ? [{
@@ -45,7 +44,7 @@ for (const mode of ["SQL", "API", "incompatible SQL"]) {
         ],
       };
     });
-    if (sql) {
+    if (sql || mode === "foreign SQL") {
       await Deno.copyFile(
         new URL(
           "../../../tests/fixtures/opencode1/history-1.18.34-v4.db",
@@ -56,8 +55,8 @@ for (const mode of ["SQL", "API", "incompatible SQL"]) {
       const writer = new DatabaseSync(db);
       writer.exec("BEGIN");
       writer.prepare(
-        "INSERT INTO session (id,project_id,slug,directory,title,version,time_created,time_updated) SELECT 'source',project_id,'source',directory,'Source',version,time_created,time_updated FROM session LIMIT 1",
-      ).run();
+        "INSERT INTO session (id,project_id,slug,directory,title,version,time_created,time_updated) SELECT 'source',project_id,'source',?,'Source',version,1,99 FROM session LIMIT 1",
+      ).run(sql ? "/project" : "/foreign");
       for (const m of messages) {
         writer.prepare(
           "INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES (?,?,?,?,?)",
@@ -69,9 +68,12 @@ for (const mode of ["SQL", "API", "incompatible SQL"]) {
           JSON.stringify(m.info),
         );
         for (const p of m.parts) {
+          const data = mode === "foreign SQL" && p.type === "text"
+            ? { ...p, text: "Foreign cached prompt" }
+            : p;
           writer.prepare(
             "INSERT INTO part (id,message_id,session_id,time_created,time_updated,data) VALUES (?,?,?,?,?,?)",
-          ).run(p.id, m.info.id, "source", 1, 1, JSON.stringify(p));
+          ).run(p.id, m.info.id, "source", 1, 1, JSON.stringify(data));
         }
       }
       writer.exec("COMMIT");
@@ -147,6 +149,10 @@ for (const mode of ["SQL", "API", "incompatible SQL"]) {
       );
       assertEquals(JSON.stringify(revert).includes("YWJj"), false);
       if (sql) assertEquals(pages, 0);
+      if (mode === "foreign SQL") {
+        assertEquals(revert.prompt?.input, boundaryText);
+        assertEquals(pages, 1);
+      }
     } finally {
       await adapter.core.stop();
     }

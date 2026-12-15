@@ -13,8 +13,10 @@ import {
 import type { DigestDelta, SessionMetadata } from "@otk/protocol";
 import type { DigestPublication } from "@otk/harness";
 import { tempDir, test } from "../../../tests/support/resources.ts";
-import type { Storage } from "@otk/contract";
+import type { SessionID, Storage } from "@otk/contract";
 import { hydratedFacts } from "../hydrated-facts.ts";
+import { DeliveryObservations } from "../delivery-observations.ts";
+import { openReaderStorage } from "../../../core/digest/reader-storage.ts";
 
 const policy = {
   batch: 2,
@@ -70,6 +72,30 @@ test("V1 reader persists native hydration and removes a deleted witness", async 
     ]);
     await f.sink.deleted(0, id, 1);
     assertEquals(await adapter.read(id, signal), undefined);
+  } finally {
+    f.close();
+  }
+});
+
+test("V1 A10 bootstrap proves project discovery without a serving-process project read", async function testReaderProjectProof() {
+  const f = await fixture();
+  const signal = new AbortController().signal;
+  function unexpectedRotation() {
+    throw new Error("Native reader rotated without a source change");
+  }
+  try {
+    f.reportProjects([{ id: "other", worktree: "/p" }]);
+    await f.sink.readerInitialScan(2, signal, unexpectedRotation);
+    assertEquals(await f.sink.discover(signal), {
+      entries: [],
+      complete: false,
+    });
+
+    f.sink.connection(1);
+    f.reportProjects([{ id: "p", worktree: "/p" }]);
+    await f.sink.readerInitialScan(2, signal, unexpectedRotation);
+    const result = await f.sink.discover(signal);
+    assertEquals(result.entries.map(({ id }) => id), ["opcv1-ses_one"]);
   } finally {
     f.close();
   }
@@ -190,20 +216,185 @@ test("terminal inventory accepts native session identity verification without pr
       id: "opcv1-ses_one",
       directory: "/p",
     }]);
-    const rows = await f.sink.readers["supervision.terminals"]!(
-      { after: "" },
+    const page = await f.sink.readerInitialScan(
+      2,
       signal,
+      function unexpectedReplacement() {
+        throw new Error("The fixture file was never replaced");
+      },
     );
+    const rows = page.report!.sessions!;
     assertEquals(
       rows.map((row) => ({
         id: row.id,
-        terminal: row.activity?.terminal,
+        terminal: row.activity?.terminal?.terminal,
       })),
-      [{ id: "opcv1-ses_one", terminal: 20 }],
+      [{ id: "opcv1-ses_one" as SessionID, terminal: 20 }],
     );
     assertEquals(f.queries.scans, 0);
   } finally {
     f.close();
+  }
+});
+test("V1 A10 scan and keyed outcomes preserve source-proven terminal evidence", async function testA10TerminalEvidence() {
+  const f = await fixture();
+  const signal = new AbortController().signal;
+  try {
+    f.seed("answer", .25, 10);
+    const changed = function unexpectedReplacement() {
+      throw new Error("The fixture file was never replaced");
+    };
+    const scan = await f.sink.readerInitialScan(2, signal, changed);
+    const [fact] = scan.report!.sessions!;
+    assertEquals(fact.id, "opcv1-ses_one");
+    assertEquals(fact.activity?.terminal?.terminal, 20);
+    assertEquals((await f.sink.readerInitialScan(2, signal, changed)).report, {
+      complete: {
+        scope: { kind: "terminals" },
+        ids: ["opcv1-ses_one" as SessionID],
+        authority: "current",
+      },
+    });
+    const { items } = await f.sink.readTerminalOutcomes({
+      ids: ["opcv1-ses_one", "opcv1-missing"] as SessionID[],
+    }, signal);
+    assertEquals(items.map(({ id, terminal }) => ({ id, terminal })), [{
+      id: "opcv1-ses_one" as SessionID,
+      terminal: fact.activity?.terminal,
+    }]);
+    assertEquals(f.queries.scans, 0);
+  } finally {
+    f.close();
+  }
+});
+test("V1 keyed outcomes prove a cold reader by the requested identity", async function testKeyedOutcomeSource() {
+  const f = await fixture();
+  const signal = new AbortController().signal;
+  const id = "opcv1-ses_one" as SessionID;
+  function noPopulation() {
+    throw new Error("Keyed outcomes must not request the native catalog");
+  }
+  try {
+    f.seed("answer", .25, 10);
+    f.duringCatalog(noPopulation);
+    const { items } = await f.sink.readTerminalOutcomes({ ids: [id] }, signal);
+    assertEquals(items.map(({ id, terminal }) => [id, terminal?.terminal]), [
+      [id, 20],
+    ]);
+    f.restart();
+    f.native.exec("UPDATE session SET directory='/foreign'");
+    f.duringCatalog(noPopulation);
+    assertEquals(
+      await f.sink.readTerminalOutcomes({ ids: [id] }, signal),
+      { items: [] },
+    );
+    assertEquals(f.queries.scans, 0);
+  } finally {
+    f.close();
+  }
+});
+test("V1 A10 terminal inventory rejects a replaced native file before certifying the cut", async function testTerminalSourceReplacement() {
+  const f = await fixture();
+  const signal = new AbortController().signal;
+  let replaced = 0;
+  function sourceChanged() {
+    replaced++;
+  }
+  try {
+    f.seed("answer", .25, 10);
+    const first = await f.sink.readerInitialScan(1, signal, sourceChanged);
+    assertEquals(first.done, false);
+    assertEquals(first.report?.sessions?.length, 1);
+    await Deno.rename(f.nativePath, f.nativePath + ".retired");
+    await assertRejects(() =>
+      f.sink.readerInitialScan(1, signal, sourceChanged)
+    );
+    assertEquals(replaced, 1);
+  } finally {
+    f.close();
+  }
+});
+test("V1 A10 reader joins a durable native delivery hint to the exact terminal run", async function testNativeDeliveryObservation() {
+  const area = openReaderStorage(await tempDir("native-delivery-"));
+  const f = await fixture(undefined, undefined, area.storage);
+  const signal = new AbortController().signal;
+  const parentID = "opcv1-ses_one" as SessionID;
+  const childID = "opcv1-ses_child" as SessionID;
+  const hints = new DeliveryObservations(() => area.storage);
+  try {
+    f.native.exec(
+      "INSERT INTO session VALUES('ses_child','ses_one','/p','p','Child',1,20,NULL)",
+    );
+    const addMessage = f.native.prepare(
+      "INSERT INTO message(id,session_id,data) VALUES(?,?,?)",
+    );
+    addMessage.run(
+      "child-msg",
+      "ses_child",
+      JSON.stringify({
+        role: "assistant",
+        finish: "stop",
+        time: { created: 10, completed: 20 },
+      }),
+    );
+    addMessage.run(
+      "parent-msg",
+      "ses_one",
+      JSON.stringify({
+        role: "user",
+        time: { created: 30 },
+      }),
+    );
+    f.native.prepare("INSERT INTO part VALUES(?,?,?,?)").run(
+      "receipt",
+      "parent-msg",
+      "ses_one",
+      JSON.stringify({
+        type: "text",
+        synthetic: true,
+        text:
+          '<task id="ses_child" state="completed">\n<task_result>\nresult\n</task_result>\n</task>',
+      }),
+    );
+    await hints.remember({ parentID, witness: { id: "receipt" } }, signal);
+    await hints.remember({ parentID, witness: { id: "receipt" } }, signal);
+    const outcome = await f.sink.readerDeliveryScan(
+      2,
+      signal,
+      function unexpectedReplacement() {
+        throw new Error("The fixture file was never replaced");
+      },
+    );
+    const items = outcome.report?.sessions ?? [];
+    assertEquals(items.map(({ id }) => id), [childID]);
+    assertEquals(items[0].activity?.delivered, {
+      parentID,
+      receipt: "receipt",
+      terminal: 20,
+      runID: "child-msg",
+    });
+    assertEquals(await hints.pending(1, signal), []);
+    assertEquals(f.queries.scans, 0);
+
+    await f.sink.deleted(0, parentID, 1);
+    const retired = await f.sink.readerDeliveryScan(
+      2,
+      signal,
+      function unexpectedReplacement() {
+        throw new Error("The fixture file was never replaced");
+      },
+    );
+    assertEquals(
+      retired.report?.sessions?.map(({ id, activity }) => ({
+        id,
+        delivered: activity?.delivered,
+        withdrawn: activity?.withdrawn,
+      })),
+      [{ id: childID, delivered: undefined, withdrawn: ["delivered"] }],
+    );
+  } finally {
+    f.close();
+    area.close();
   }
 });
 test("requested metadata coverage is descending, inclusive and extensible without sweeping old baselines", async () => {
@@ -764,6 +955,9 @@ async function fixture(
     scan,
     queries,
     apiPages,
+    reportProjects(value: typeof projectInventory) {
+      projectInventory = value;
+    },
     projects(value: typeof projectInventory) {
       projectInventory = value;
       native.exec(

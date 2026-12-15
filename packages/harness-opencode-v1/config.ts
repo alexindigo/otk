@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { join } from "@std/path";
-import type { AttachmentPolicy, MessagePolicy } from "@otk/protocol";
-import type { DigestPolicy } from "@otk/harness";
+import type {
+  AttachmentPolicy,
+  DigestPolicy,
+  MessagePolicy,
+} from "./native-policies.ts";
 import type { Admission, Context, ReportPort } from "@otk/contract";
 
 /** Native adapter inputs, independent of sidecar configuration/auth/state. */

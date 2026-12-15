@@ -535,6 +535,7 @@ export async function start(
         {
           reads: opencodeV1ReadCodecs,
           provider: "opencode-v1",
+          managedReader: true,
           background: {
             setup(input, call) {
               return background.setup(input, call);
@@ -544,7 +545,8 @@ export async function start(
             },
           },
           policy: cfg.digest,
-          deletionChanged: (id, deleted) => {
+          deletionChanged: (id, deleted): void => {
+            if (deleted) hosted.observeDurableRemoval(id);
             deletionChanged?.(id, deleted);
           },
         },
@@ -555,7 +557,11 @@ export async function start(
       const registration = v1Registration(
         { ...cfg, harness: instance.native },
         fetch,
-        digest.bridge,
+        {
+          transcriptMetadata: digest.bridge.transcriptMetadata.bind(
+            digest.bridge,
+          ),
+        },
         diagnostic,
         function bindDeletion(observe) {
           deletionChanged = observe;
@@ -571,6 +577,9 @@ export async function start(
         settings: {},
         publication: transcript,
         digest: digest.bridge,
+        startDigest() {
+          return digest.bridge.start();
+        },
         adapterStorage: function adapterStorage() {
           return digest.adapterStorage;
         },

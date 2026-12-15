@@ -707,15 +707,14 @@ Deno.test("V1 hosted page publishes its bodies while native scalar metadata is h
     policy: settings.digest,
     publish() {},
   });
-  digest.admission = function admit(signal) {
+  digest.admission = function admit(signal, lane) {
     signal.throwIfAborted();
+    if (lane === "background") {
+      return Promise.reject(
+        new Error("Speculative reads are unavailable in this fixture"),
+      );
+    }
     return Promise.resolve(function release() {});
-  };
-  digest.read = function prefetchUnavailable(kind) {
-    assertEquals(kind, "opcv1.message.prefetch");
-    return Promise.reject(
-      new Error("Speculative reads are unavailable in this fixture"),
-    );
   };
   digest.transcriptMetadata = async function metadata() {
     entered.resolve();
@@ -790,6 +789,53 @@ Deno.test("V1 contract page retains the active prompt outside the older page", a
   );
   assertEquals(tail.older, undefined);
   assertEquals(tail.page?.activePrompt?.messageID, "m19");
+});
+
+Deno.test("V1 reverted pages publish bodies before waiting for page scalars", async function testRevertedPageBeforeScalars() {
+  const { settings, fetcher, cutoff, reads } = fixtureData();
+  cutoff("m10");
+  const entered = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const digest = new DigestBridge({
+    provider: "opencode-v1",
+    statePath: "unused",
+    policy: settings.digest,
+    publish() {},
+  });
+  digest.admission = function admit(signal) {
+    signal.throwIfAborted();
+    return Promise.resolve(function release() {});
+  };
+  digest.transcriptMetadata = async function holdScalars() {
+    entered.resolve();
+    await held.promise;
+    return { prompt: { id: "m09" }, boundaries: [] };
+  };
+  const { core } = hostedRegistration(
+    registration(settings, fetcher, digest),
+    settings.messages,
+  );
+  let last: string | undefined;
+  const result = core.listMessages("opcv1-s", {
+    publish(page) {
+      last = page.items.at(-1)?.id;
+    },
+  });
+  try {
+    await Promise.race([entered.promise, result]);
+    assertEquals(last, "m09");
+    assertEquals(
+      reads.find((url) => url.pathname.endsWith("/message/m10"))?.searchParams
+        .get("directory"),
+      "/project",
+    );
+    held.resolve();
+    assertEquals((await result).prompt?.id, "m09");
+  } finally {
+    held.resolve();
+    await result;
+    await core.stop();
+  }
 });
 
 Deno.test("V1 scalar witnesses reuse prefetched selection until its evidence changes", async function testPrefetchedPageScalars() {

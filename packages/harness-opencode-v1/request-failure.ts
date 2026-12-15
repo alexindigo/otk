@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { outcomeTime } from "@otk/protocol";
+import { outcomeTime } from "./native-outcome-time.ts";
 import {
   type ContextMessage,
   type FailureFacts,

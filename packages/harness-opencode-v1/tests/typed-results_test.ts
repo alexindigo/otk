@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
+import { partFactToPart } from "../../../core/reports/bridge.ts";
 import { mapTool } from "../map-tools.ts";
+import { transcriptPartFact } from "../transcript-facts.ts";
 import type { RawPart } from "../types.ts";
 import { markdown } from "@otk/content";
 
@@ -74,6 +76,15 @@ Deno.test("recorded native tool envelopes become user results, with complete raw
     kind: "blocks",
     blocks: markdown("First child completed."),
   });
+  const mapped = mapTool(task);
+  const hosted = partFactToPart(transcriptPartFact({
+    id: task.id,
+    kind: "tool",
+    call: mapped,
+  }));
+  assert(hosted.kind === "tool");
+  assertEquals(hosted.call.outputContent, result(task));
+  assertEquals(hosted.call.output, task.state!.output);
 });
 Deno.test("read preserves literal markup and blank lines, native numbering, empty files and capped ranges", () => {
   const read = (body: string, note: string) =>

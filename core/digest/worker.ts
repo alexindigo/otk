@@ -15,7 +15,12 @@ import {
 } from "@otk/store";
 import { selectDigestProvider, type WorkerDigestSink } from "./providers.ts";
 import { reconcileProjectEvidence } from "@otk/harness";
-import type { NativeReadLane, ProviderReadCodecs } from "@otk/harness";
+import type {
+  NativeReadLane,
+  ProviderReadCodec,
+  ProviderReadCodecs,
+} from "@otk/harness";
+import type { ReaderReadInput } from "@otk/contract";
 import {
   type DigestDelta,
   errorMessage,
@@ -25,7 +30,7 @@ import {
   preserveFailure,
   type SessionMetadata,
 } from "@otk/protocol";
-import type { FromWorker, ToWorker } from "./protocol.ts";
+import type { FromWorker, ReaderDeliveries, ToWorker } from "./protocol.ts";
 import { helper, snapshot, usage, write } from "./storage.ts";
 import { digestRequestPriority, DigestRequests } from "./requests.ts";
 import { sqliteBusy, sqliteRetry } from "./sqlite-lock.ts";
@@ -40,13 +45,16 @@ import {
 } from "./publication-order.ts";
 import { DigestBatch } from "./batch.ts";
 import { DigestProgress } from "./progress.ts";
+import { helperObservation } from "./helper-observation.ts";
 import { diagnosticsLog } from "../diagnostics-log.ts";
 import { openProviderArea, providerAreaPath } from "./provider-area.ts";
 import { ReaderExecution, resolveReader } from "./reader-execution.ts";
 import { openInstanceStorage } from "./reader-storage.ts";
+import { readerReadCodec } from "./reader-read-codec.ts";
 import { sessionFactToMetadata } from "../reports/bridge.ts";
 import {
   providerReaderMembers,
+  readerDeliveryPatch,
   readProviderMember,
   readProviderUsage,
 } from "./provider-reader.ts";
@@ -64,6 +72,7 @@ let stopStorage: (() => void) | undefined;
 let nativeWaiting = 0;
 let nativePermitsWaiting = 0;
 let nativeUnavailable = false;
+let helperOnMessages = false;
 const nativeReads: Record<string, number> = {};
 
 let run: string | undefined,
@@ -75,6 +84,9 @@ let scheduler: DigestScheduler | undefined,
   sink: WorkerDigestSink | undefined;
 let policy: Extract<ToWorker, { t: "start" }>["policy"];
 let contractReader: ReaderExecution | undefined;
+let startReaderInventory: (() => void) | undefined;
+let readerInventoryLifetime: AbortController | undefined;
+let readerReady = false;
 let readerMembers: ReadonlySet<string>;
 let readerStorage: ReturnType<typeof openInstanceStorage> | undefined;
 let readCodecs: ProviderReadCodecs = {};
@@ -211,7 +223,10 @@ async function sendRaw(
   }
   signal.throwIfAborted();
   credits--;
-  if (value.t === "catalog" && sink?.delivered) {
+  if (
+    value.t === "catalog" && !value.terminalInventory &&
+    sink?.delivered && !sink.readerDeliveryScan
+  ) {
     const facts = new Map(
       sink.delivered(value.entries.map((entry) => entry.id))
         .map((fact) => [fact.id, fact.delivered]),
@@ -233,23 +248,38 @@ async function publishRead<K extends keyof ProviderReadKinds>(
   message: { kind: K; input: ProviderReadKinds[K]["input"]; id: number },
   signal: AbortSignal,
 ): Promise<void> {
-  const reader = sink!.readers[message.kind], codec = readCodecs[message.kind];
-  if (!reader || !codec) throw new Error("Provider read not selected");
+  const reader = sink!.readers[message.kind];
+  const codec =
+    (message.kind === "reader.foreground"
+      ? readerReadCodec
+      : readCodecs[message.kind]) as ProviderReadCodec<K> | undefined;
+  if (!codec || (message.kind !== "reader.foreground" && !reader)) {
+    throw new Error("Provider read not selected");
+  }
   const turn = execution.getStore()!.turn;
-  const value = await readProviderMember(
-    message.kind,
-    message.input,
-    readerMembers,
-    function read(input) {
-      return contractReader!.read(input, signal, turn);
-    },
-    function legacy() {
-      return reader(message.input, signal);
-    },
-  );
+  async function readMember(input: ReaderReadInput) {
+    if (!contractReader || !readerMembers.has(input.member)) {
+      return { served: false as const };
+    }
+    return await contractReader.read(input, signal, turn);
+  }
+  const value = message.kind === "reader.foreground"
+    ? await readMember(message.input as ReaderReadInput)
+    : await readProviderMember(
+      message.kind,
+      message.input,
+      readerMembers,
+      readMember,
+      function legacy() {
+        return reader!(message.input, signal);
+      },
+    );
   signal.throwIfAborted();
   execution.getStore()?.publishing?.();
-  const chunks = codec.chunks(value, policy.publishrows)[Symbol.iterator]();
+  const chunks = codec.chunks(
+    value as ProviderReadKinds[K]["result"],
+    policy.publishrows,
+  )[Symbol.iterator]();
   let current = chunks.next(), part = 0;
   while (!current.done) {
     const next = chunks.next();
@@ -620,6 +650,7 @@ async function start(
   }, 1000);
   try {
     const selected = selectDigestProvider(message.provider, message.native);
+    helperOnMessages = selected.helperOnMessages ?? false;
     readCodecs = selected.reads;
     isolatedReads = selected.isolatedReads;
     const create = () =>
@@ -775,22 +806,41 @@ async function start(
       post({ t: "storage", run: run!, id: 0, state })
     );
     post({ t: "storage", run: run!, id: 0, state: processStorage.status() });
-    readerStorage = openInstanceStorage(message.statePath, selected.key);
+    readerStorage = await sqliteRetry(
+      () =>
+        openInstanceStorage(message.statePath, selected.key, {
+          busy: policy,
+          wait,
+        }),
+      lifetime.signal,
+      policy,
+      wait,
+    );
     sink = create();
     connection = message.connection ?? 0;
     sink.connection(connection);
     const selectedSink = sink;
     const dataDir = providerAreaPath(message.statePath, selected.key);
     let discovered: SessionMetadata[] = [];
+    let deliveries: ReaderDeliveries = {};
     let completeInventory: ReadonlySet<string> | undefined;
     let inventoryCut: Map<string, number> | undefined;
     const reconcileRetained = !!selectedSink.readerInventory &&
       store.catalog(selected.key, "", 1).length > 0;
     let scanCursor: string | undefined;
+    let initialScan = !!message.managedReader &&
+      !!selectedSink.readerInitialScan;
+    let discoveryScan = false, inventoryStarted = false;
+    let readerWake = 0, readerDrained = 0;
     contractReader = new ReaderExecution(
       resolveReader([{
         name: selected.key,
-        createReader: selected.createReader(selectedSink, reconcileRetained),
+        createReader: selected.createReader(
+          selectedSink,
+          reconcileRetained,
+          initialScan,
+          () => readerInventoryLifetime !== undefined,
+        ),
       }], message.provider),
       message.native,
       {
@@ -799,7 +849,14 @@ async function start(
         storage: readerStorage.storage,
         log: ({ text }) => diagnosticsLog("info")("info", text),
         report(input) {
-          discovered = input.sessions?.map(sessionFactToMetadata) ?? [];
+          const facts = input.sessions ?? [];
+          discovered = facts.map(sessionFactToMetadata);
+          if (readerInventoryLifetime) {
+            deliveries = readerDeliveryPatch(facts);
+            for (const row of discovered) {
+              if (row.activity) delete row.activity.delivered;
+            }
+          }
           completeInventory = currentInstanceInventory(input.complete);
         },
         sourceChanged() {
@@ -850,42 +907,142 @@ async function start(
       wake: kick,
       discover: (signal, turn) =>
         execution.run({ signal, turn }, async () => {
-          progress?.enumerate();
-          discovered = [];
-          completeInventory = undefined;
-          if (reconcileRetained && scanCursor === undefined) {
-            inventoryCut = await captureInventoryCut(signal);
-          }
-          const { cursor, done: complete } = await contractReader!.scan(
-            {
-              cursor: scanCursor,
-              budget: { items: policy.batch },
-            },
-            signal,
-            turn,
-          );
-          scanCursor = cursor;
-          if (completeInventory && inventoryCut) {
-            await commitCompleteInventory(
-              completeInventory,
-              inventoryCut,
+          if (initialScan || readerInventoryLifetime) return false;
+          discoveryScan = true;
+          try {
+            progress?.enumerate();
+            discovered = [];
+            completeInventory = undefined;
+            if (reconcileRetained && !inventoryStarted) {
+              inventoryCut = await captureInventoryCut(signal);
+              inventoryStarted = true;
+            }
+            const { cursor, done: complete } = await contractReader!.scan(
+              { cursor: scanCursor, budget: { items: policy.batch } },
               signal,
+              turn,
             );
-            inventoryCut = undefined;
+            scanCursor = cursor;
+            if (completeInventory && inventoryCut) {
+              await commitCompleteInventory(
+                completeInventory,
+                inventoryCut,
+                signal,
+              );
+              inventoryCut = undefined;
+            }
+            const entries = discovered;
+            await admitCatalog(entries, signal, {
+              invalidate: false,
+              helpers: true,
+            });
+            if (complete) progress?.complete();
+            if (!entries.length && !complete) {
+              await wait(sleep(policy.retryms, signal));
+            }
+            return !complete;
+          } finally {
+            discoveryScan = false;
+            drainReaderInventory();
           }
-          const entries = discovered;
-          await admitCatalog(entries, signal, {
-            invalidate: false,
-            helpers: true,
-          });
-          if (complete) progress?.complete();
-          if (!entries.length && !complete) {
-            await wait(sleep(policy.retryms, signal));
-          }
-          return !complete;
         }),
     });
     scheduler.viewers(false);
+    const drainReaderInventory = function drainReaderInventory(): void {
+      if (
+        !message.managedReader || !readerReady || discoveryScan ||
+        readerInventoryLifetime ||
+        (!initialScan && readerWake === readerDrained)
+      ) return;
+      const owner = readerInventoryLifetime = new AbortController();
+      const signal = AbortSignal.any([lifetime.signal, owner.signal]);
+      const admitted = connection;
+      const wake = readerWake;
+      const startup = initialScan;
+      void scheduler!.execute(
+        (signal, turn) =>
+          execution.run({ signal, turn }, async () => {
+            for (;;) {
+              signal.throwIfAborted();
+              if (connection !== admitted) return;
+              discovered = [];
+              deliveries = {};
+              const page = await contractReader!.scan(
+                {
+                  cursor: scanCursor,
+                  budget: { items: Math.min(policy.batch, policy.publishrows) },
+                },
+                signal,
+                turn,
+              );
+              scanCursor = page.cursor;
+              signal.throwIfAborted();
+              if (connection !== admitted) return;
+              const deleted = new Set(
+                store!.summary(discovered.map(({ id }) => id))
+                  .filter(({ deleted_at }) => deleted_at !== null)
+                  .map(({ id }) => id),
+              );
+              const entries = discovered.filter(({ id }) => !deleted.has(id));
+              for (
+                let offset = 0;
+                offset < entries.length;
+                offset += policy.publishrows
+              ) {
+                if (connection !== admitted) return;
+                const chunk = entries.slice(
+                  offset,
+                  offset + policy.publishrows,
+                );
+                await send({
+                  t: "catalog",
+                  run: run!,
+                  id: 0,
+                  connection: admitted,
+                  entries: chunk,
+                  part: 0,
+                  last: true,
+                  authoritative: false,
+                  terminalInventory: true,
+                  readerDeliveries: Object.fromEntries(
+                    chunk.flatMap(({ id }) =>
+                      deliveries[id] ? [[id, deliveries[id]]] : []
+                    ),
+                  ),
+                }, signal);
+              }
+              if (!entries.length && !page.done) await yieldChunk(signal);
+              if (page.done) return;
+            }
+          }),
+        signal,
+        "attention",
+      ).catch(function initialScanFailed(error) {
+        if (!signal.aborted) {
+          post({
+            t: "error",
+            run: run!,
+            id: 0,
+            scope: "worker",
+            message: errorMessage(error),
+          });
+        }
+      }).finally(function initialScanSettled() {
+        if (readerInventoryLifetime === owner) {
+          readerInventoryLifetime = undefined;
+        }
+        if (!signal.aborted) {
+          if (startup) initialScan = false;
+          else readerDrained = wake;
+          drainReaderInventory();
+          scheduler?.discoveryChanged();
+        }
+      });
+    };
+    startReaderInventory = function wakeReaderInventory() {
+      if (selectedSink.readerDeliveryScan) readerWake++;
+      drainReaderInventory();
+    };
     storageTimer = setInterval(() => {
       if (
         !processStorage.status().degraded || lifetime.signal.aborted ||
@@ -1120,6 +1277,26 @@ function handle(message: ToWorker): void {
     return;
   }
   if (!requests || !scheduler || !sink) return;
+  if (message.t === "reader.ready") {
+    readerReady = true;
+    startReaderInventory?.();
+    return;
+  }
+  if (
+    message.t === "reader.disconnected" || message.t === "reader.connecting"
+  ) {
+    readerReady = false;
+    readerInventoryLifetime?.abort();
+    if (message.t === "reader.connecting" && message.connection > connection) {
+      connection = message.connection;
+      sink.connection(connection);
+    }
+    return;
+  }
+  if (message.t === "reader.storage.changed") {
+    startReaderInventory?.();
+    return;
+  }
   if (message.t === "projects.evidence") {
     const task = requests.run(run!, message.id, async (signal, turn) => {
       const evidence = await turn.join(
@@ -1223,13 +1400,16 @@ function handle(message: ToWorker): void {
                     });
                     row = store!.summary([dirty.sessionID])[0];
                   }
-                  if (
-                    dirty.reason === "helper" || dirty.reason === "helper-hint"
-                  ) {
+                  const helper = helperObservation(
+                    helperOnMessages,
+                    dirty.reason,
+                    row,
+                  );
+                  if (helper) {
                     if (
                       sink!.requestHelper(
                         dirty.sessionID,
-                        dirty.reason === "helper",
+                        helper === "changed",
                       )
                     ) {
                       const identity = {
@@ -1241,16 +1421,20 @@ function handle(message: ToWorker): void {
                         interruptible: true,
                       };
                       if (
-                        dirty.reason !== "helper-hint" ||
+                        helper === "changed" ||
                         !scheduler!.promote(identity, "visible")
                       ) {
                         scheduler!.enqueue(
                           identity,
                           "visible",
-                          dirty.reason === "helper" ? dirty : undefined,
+                          helper === "changed" ? dirty : undefined,
                         );
                       }
                     }
+                  }
+                  if (
+                    dirty.reason === "helper" || dirty.reason === "helper-hint"
+                  ) {
                     if (!row) inventoryRevision++;
                     continue;
                   }
@@ -1574,6 +1758,7 @@ function handle(message: ToWorker): void {
                       item.metadata,
                     );
                   }
+                  if (sink!.readerDeliveryScan) startReaderInventory?.();
                   await batches!.settle(signal);
                 }
                 post({ t: "accepted", run: run!, id: message.id });

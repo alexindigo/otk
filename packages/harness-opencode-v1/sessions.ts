@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { SessionListResult } from "@otk/harness";
 import type { ContentSession, SessionListInput } from "@otk/protocol";
-import type { ContractFailure, SessionID, SessionReads } from "@otk/contract";
+import type {
+  ContractFailure,
+  SessionID,
+  SessionReads,
+  SessionsListInput,
+  SessionsListResult,
+} from "@otk/contract";
 import type { Client } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import type { Session } from "./types.ts";
@@ -12,8 +18,37 @@ import { sessionFact, sessionReadFact } from "./report-facts.ts";
 
 export type SessionListReader = (
   input: SessionListInput,
-  signal?: AbortSignal,
+  signal: AbortSignal,
 ) => Promise<SessionListResult>;
+
+export async function readSessionListFacts(
+  { workspace, parentID, rootsOnly, query, cursor, limit }: SessionsListInput,
+  signal: AbortSignal,
+  read: SessionListReader,
+): Promise<SessionsListResult> {
+  if (
+    workspace?.kind !== "directory" || workspace.path === undefined ||
+    (rootsOnly && parentID !== undefined)
+  ) {
+    throw {
+      outcome: "rejected",
+      code: "params",
+      text: "A directory and a single session-list scope are required.",
+    } satisfies ContractFailure;
+  }
+  const { items, older, generation } = await read({
+    directory: workspace.path,
+    parentID: rootsOnly ? null : parentID,
+    query,
+    before: cursor,
+    limit,
+  }, signal);
+  return {
+    items: items.map(sessionFact),
+    cursor: older ?? undefined,
+    sourceGeneration: generation,
+  };
+}
 
 async function nativeChildren(
   client: Client,
@@ -60,32 +95,8 @@ export function sessionReads(
         ),
       };
     },
-    async list(
-      { workspace, parentID, rootsOnly, query, cursor, limit },
-      { signal },
-    ) {
-      if (
-        workspace?.kind !== "directory" || workspace.path === undefined ||
-        (rootsOnly && parentID !== undefined)
-      ) {
-        throw {
-          outcome: "rejected",
-          code: "params",
-          text: "A directory and a single session-list scope are required.",
-        } satisfies ContractFailure;
-      }
-      const { items, older, generation } = await lists({
-        directory: workspace.path,
-        parentID: rootsOnly ? null : parentID,
-        query,
-        before: cursor,
-        limit,
-      }, signal);
-      return {
-        items: items.map(sessionFact),
-        cursor: older ?? undefined,
-        sourceGeneration: generation,
-      };
+    list(input, { signal }) {
+      return readSessionListFacts(input, signal, lists);
     },
   };
 }

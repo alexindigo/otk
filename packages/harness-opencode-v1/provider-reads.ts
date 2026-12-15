@@ -3,8 +3,6 @@ import {
   arrayReadCodec,
   catalogFileCodec,
   catalogModelCodec,
-  clockReadCodec,
-  deliveryReadCodec,
   historyAttachmentCodec,
   identityReadCodec,
   imageAttachmentCodec,
@@ -13,7 +11,6 @@ import {
   type ProviderReadKinds,
   sessionListReadCodec,
 } from "@otk/harness";
-import { messagePrefetchCodec } from "./message-prefetch.ts";
 
 /** These reads have separate native capacity and never borrow digest idle slots. */
 export const opencodeV1IsolatedReads: ReadonlySet<keyof ProviderReadKinds> =
@@ -21,15 +18,10 @@ export const opencodeV1IsolatedReads: ReadonlySet<keyof ProviderReadKinds> =
 
 /** Codecs matching this native sink's selected transient readers. */
 export const opencodeV1ReadCodecs: ProviderReadCodecs = {
-  "supervision.deliveries": deliveryReadCodec,
-  "supervision.delivered": arrayReadCodec(),
   "catalog.project": arrayReadCodec(),
   "catalog.repository": arrayReadCodec(),
-  "supervision.terminals": arrayReadCodec(),
-  "opcv1.message.prefetch": messagePrefetchCodec,
   "identity.batch": identityReadCodec,
   "sessions.list": sessionListReadCodec,
-  "message.clock": clockReadCodec,
   "history.list": arrayReadCodec(),
   "history.entries": arrayReadCodec(),
   "history.attachments": historyAttachmentCodec,

@@ -6,6 +6,7 @@ import type {
   Call,
   CheckResult,
   MessageFact,
+  ReaderReadInput,
   ReportPort,
   SessionFact,
   SessionID,
@@ -169,6 +170,7 @@ function fixture(
   },
   reader?: Parameters<typeof hostContractAdapter>[0]["reader"],
   digest?: Parameters<typeof hostContractAdapter>[0]["digest"],
+  startDigest?: Parameters<typeof hostContractAdapter>[0]["startDigest"],
 ) {
   const calls: unknown[][] = [];
   const publication = new TranscriptPublication({
@@ -405,6 +407,7 @@ function fixture(
     adapter,
     registration: {
       kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
       reader: reader && "test-reader",
       check: check && function checkDependencies(input) {
         calls.push(["check", input]);
@@ -417,6 +420,7 @@ function fixture(
     publication,
     reader,
     digest,
+    startDigest,
     bridgeDeps: {
       recoveryPolicy: reads?.message
         ? { recoveryconcurrency: 1, recoverypending: 4 }
@@ -1660,6 +1664,82 @@ Deno.test("contract hosting: retained history validation uses replay witnesses w
   await core.stop();
 });
 
+Deno.test("the host brackets native removal and retains one tombstone report", async function testHostedRemoval() {
+  const events: unknown[][] = [];
+  const f = fixture(
+    undefined,
+    true,
+    undefined,
+    {
+      "sessions.actions": {
+        rename: () => Promise.resolve({ session }),
+        fork: () => Promise.resolve({ session }),
+        compact: () => Promise.resolve({}),
+        remove({ id: removed }) {
+          if (removed !== id) return Promise.reject(new Error("Foreign ID"));
+          events.push(["effect", removed]);
+          f.reporter.sessions({
+            stream: f.liveStream(),
+            upsert: [session],
+            remove: [removed],
+          });
+          return Promise.resolve({});
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      async withRemovalIntent(removed, remove) {
+        events.push(["begin", removed]);
+        await remove();
+        events.push(["confirmed", removed]);
+      },
+      observeRemoval(removed, metadata) {
+        events.push(["observed", removed, metadata?.title]);
+      },
+      scope() {},
+      release() {},
+      hydrate() {
+        return Promise.resolve();
+      },
+    },
+  );
+  await f.harness.core.start(f.sink);
+  try {
+    await assertRejects(
+      () => f.harness.capabilities.sessionActions!.remove("clcv1-foreign"),
+      Error,
+      "Foreign ID",
+    );
+    assertEquals(events, []);
+    await f.harness.capabilities.sessionActions!.remove(id);
+    assertEquals(events, [
+      ["begin", id],
+      ["effect", id],
+      ["observed", id, "Example"],
+      ["confirmed", id],
+    ]);
+    f.reporter.sessions({ stream: f.liveStream(), remove: [id] });
+    f.reporter.sessions({
+      stream: f.liveStream(),
+      upsert: [session],
+      remove: [id],
+    });
+    assertEquals(events.length, 4);
+    assertEquals(
+      f.calls.filter(([kind]) => kind === "remove" || kind === "upsert"),
+      [],
+    );
+    f.reporter.sessions({ stream: f.liveStream(), upsert: [session] });
+    assertEquals(f.calls.filter(([kind]) => kind === "upsert").length, 1);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
 Deno.test("contract hosting: deferred usage shares replay clocks and revert evidence is synchronous", async function testUsageAndRevertWitnesses() {
   const inputs: unknown[] = [];
   let output = 2;
@@ -2122,6 +2202,69 @@ Deno.test("host starts and replaces the reader, falls back on its missing reads 
     "fallback",
     "close:2",
   ]);
+});
+
+Deno.test("hosted session lists preserve their native cursor and fall back only on unsupported worker reads", async function testHostedListReader() {
+  const requests: unknown[] = [];
+  let answer: "served" | "unsupported" | "failed" = "served";
+  const { harness, sink, calls } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      scope() {},
+      release() {},
+      readMember(input) {
+        requests.push(input);
+        if (answer === "failed") {
+          return Promise.reject(new Error("Worker stopped"));
+        }
+        if (answer === "unsupported") return Promise.resolve({ served: false });
+        return Promise.resolve({
+          served: true,
+          value: {
+            items: [{ ...session, title: "Worker title" }],
+            cursor: "native-older",
+            sourceGeneration: "native-cut",
+          },
+        });
+      },
+    },
+  );
+  const { core } = harness;
+  const input = { directory: workspace.path, parentID: null, limit: 8 };
+  try {
+    await core.start(sink);
+    const page = await core.listSessions(input);
+    assertEquals(page.items.map((row) => row.title), ["Worker title"]);
+    assertEquals(page.older, "native-older");
+    assertEquals(JSON.parse(String(page.generation))[1], "native-cut");
+    assertEquals(requests, [{
+      member: "sessions.list",
+      input: { workspace, rootsOnly: true, limit: 8 },
+    }]);
+    assertEquals(calls.filter(([kind]) => kind === "list"), []);
+
+    answer = "failed";
+    await assertRejects(
+      () => core.listSessions(input),
+      Error,
+      "Worker stopped",
+    );
+    assertEquals(calls.filter(([kind]) => kind === "list"), []);
+
+    answer = "unsupported";
+    const fallback = await core.listSessions(input);
+    assertEquals(fallback.items.map((row) => row.id), [id]);
+    assertEquals(calls.filter(([kind]) => kind === "list").length, 1);
+  } finally {
+    await core.stop();
+  }
 });
 
 Deno.test("host advertises complete declared groups and retains their identity", async function testGroupDeclarations() {
@@ -3108,6 +3251,199 @@ Deno.test("a hosted start cannot replace a live sink or overlap teardown", async
   }
 });
 
+Deno.test("host stop cancels adapter startup while the instance worker is opening", async function testWorkerBootstrapCancellation() {
+  const entered = Promise.withResolvers<void>();
+  const worker = Promise.withResolvers<void>();
+  const { harness, sink, calls } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    function startDigest() {
+      entered.resolve();
+      return worker.promise;
+    },
+  );
+  const opening = assertRejects(() => harness.core.start(sink));
+  try {
+    await Promise.race([entered.promise, opening]);
+    await harness.core.stop();
+    await opening;
+    assertEquals(calls.some(([kind]) => kind === "start"), false);
+  } finally {
+    worker.resolve();
+    await harness.core.stop();
+  }
+});
+
+Deno.test("the worker observes only accepted native activity and transcript reports", async function testWorkerReportAuthority() {
+  const observed: unknown[] = [];
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      scope() {},
+      release() {},
+      hydrate: () => Promise.resolve(),
+      attention(sessionID) {
+        observed.push(sessionID);
+      },
+      observeTranscript({ session, changed }, row) {
+        observed.push([session, changed, row?.directory]);
+      },
+    },
+    () => Promise.resolve(),
+  );
+  await f.harness.core.start(f.sink);
+  try {
+    const stream = f.liveStream();
+    f.reporter.sessions({
+      stream,
+      upsert: [session],
+      activity: [{ session: id, state: "busy" }],
+    });
+    f.reporter.transcript({ stream, session: id, changed: ["live-edit"] });
+    f.reporter.close({ stream });
+    f.reporter.sessions({ stream, activity: [{ session: id, state: "idle" }] });
+    f.reporter.transcript({ stream, session: id, changed: ["stale-edit"] });
+    assertEquals(observed, [id, [id, ["live-edit"], workspace.path]]);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("the host preserves the index tombstone against native activity from the same start", async function testHostDurableRemoval() {
+  const f = fixture();
+  await f.harness.core.start(f.sink);
+  try {
+    const stream = f.liveStream();
+    f.reporter.sessions({ stream, upsert: [session] });
+    f.harness.observeDurableRemoval(id);
+    const before = f.calls.length;
+    f.reporter.sessions({ stream, activity: [{ session: id, state: "busy" }] });
+    assertEquals(f.calls.length, before);
+    f.reporter.sessions({ stream, upsert: [session] });
+    assert(
+      f.calls.slice(before).some(([kind, row]) =>
+        kind === "upsert" && (row as { id: string }).id === id
+      ),
+    );
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("the hosting worker observes only proven population in the reported scope", async function testWorkerProjectPopulation() {
+  const observed: string[] = [];
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      scope() {},
+      release() {},
+      hydrate: () => Promise.resolve(),
+      observeProjectPopulation(directory) {
+        observed.push(directory);
+      },
+    },
+    () => Promise.resolve(),
+  );
+  await f.harness.core.start(f.sink);
+  try {
+    const stream = f.liveStream();
+    f.reporter.projects({
+      stream,
+      directoryScope: ["/populated", "/unknown", "/empty"],
+      directories: {
+        complete: { authority: "current" },
+        items: [
+          { directory: "/populated", sessions: 1, owners: [] },
+          {
+            directory: "/unknown",
+            sessions: 1,
+            owners: [],
+            populationUnknown: true,
+          },
+          { directory: "/empty", sessions: 0, owners: [] },
+          { directory: "/other", sessions: 1, owners: [] },
+        ],
+      },
+    });
+    f.reporter.close({ stream });
+    f.reporter.projects({
+      stream,
+      directories: {
+        complete: { authority: "current" },
+        items: [{ directory: "/retired", sessions: 1, owners: [] }],
+      },
+    });
+    assertEquals(observed, ["/populated"]);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("the hosting worker advances native authority only when its report stream opens", async function testWorkerReportConnection() {
+  const lifecycle: string[] = [];
+  const worker = {
+    scope() {},
+    release() {},
+    readerConnecting() {
+      lifecycle.push("open");
+    },
+    readerStatus(ready: boolean, replace = false) {
+      if (!ready) lifecycle.push("disconnected");
+      else lifecycle.push(replace ? "replace" : "ready");
+    },
+  };
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    worker,
+    () => Promise.resolve(),
+  );
+  await f.harness.core.start(f.sink);
+  try {
+    f.reporter.status({ readerSetupChanged: true });
+    f.reporter.close({ stream: f.liveStream() });
+    f.reporter.status({ state: "reconnecting" });
+    f.reporter.open({ instanceRestarted: true });
+    f.reporter.status({ readerSetupChanged: true });
+    assertEquals(lifecycle, [
+      "open",
+      "ready",
+      "disconnected",
+      "open",
+      "replace",
+    ]);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
 Deno.test("retained terminal inventory does not hold the body transcript", async function testRetainedTerminalOnly() {
   const { harness, sink, calls } = fixture();
   await harness.core.start({
@@ -3130,6 +3466,49 @@ Deno.test("retained terminal inventory does not hold the body transcript", async
     );
   } finally {
     await harness.core.stop();
+  }
+});
+
+Deno.test("the host replays only retained IDs from its own worker before native startup", async function testWorkerRetainedReplay() {
+  const entered = Promise.withResolvers<void>();
+  const replay = Promise.withResolvers<void>();
+  const requests: unknown[] = [];
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      scope() {},
+      release() {},
+      hydrate(ids, signal, retained) {
+        signal.throwIfAborted();
+        requests.push([ids, retained]);
+        entered.resolve();
+        return replay.promise;
+      },
+    },
+    () => Promise.resolve(),
+  );
+  const opening = f.harness.core.start({
+    ...f.sink,
+    retainedTerminalSessions: [child, "tstv2-foreign"],
+  });
+  try {
+    await Promise.race([entered.promise, opening]);
+    assertEquals(requests, [[[child], true]]);
+    assertEquals(f.calls.some(([name]) => name === "start"), false);
+    replay.resolve();
+    await opening;
+    assertEquals(f.calls.some(([name]) => name === "start"), true);
+  } finally {
+    replay.resolve();
+    await opening.catch(function settled() {});
+    await f.harness.core.stop();
   }
 });
 
@@ -4165,4 +4544,78 @@ Deno.test("host maps prompt, permissions, model and agent lists, creation and su
     idempotencyKey: '["client","intent-key"]',
   }]);
   await core.stop();
+});
+
+Deno.test("terminal-only demand asks the A10 reader only for missing live outcomes", async function testKeyedTerminalOutcomes() {
+  const reads: ReaderReadInput[] = [];
+  const f = fixture(
+    undefined,
+    true,
+    undefined,
+    {
+      "sessions.live": {
+        outcomes: () =>
+          Promise.resolve({
+            items: [{ id, terminal: { terminal: 10, runID: "live" } }],
+          }),
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      readMember(input) {
+        reads.push(input);
+        return Promise.resolve({
+          served: true,
+          value: {
+            items: [
+              {
+                id: child,
+                parentID: id,
+                terminal: { terminal: 4, runID: "cold" },
+              },
+              { id, terminal: { terminal: 8, runID: "older" } },
+            ],
+          },
+        });
+      },
+      scope() {},
+      release() {},
+      hydrate: () => Promise.resolve(),
+    },
+  );
+  await f.harness.core.start({
+    ...f.sink,
+    retainedSessions: [],
+    retainedTerminalSessions: [id, child],
+  });
+  try {
+    f.reporter.sessions({
+      stream: f.liveStream(),
+      upsert: [session, { ...session, id: child, parentID: id }],
+      bootstrapped: true,
+    });
+    await new Promise<void>(function nextTurn(resolve) {
+      setTimeout(resolve, 0);
+    });
+    assertEquals(reads, [{
+      member: "sessions.live.outcomes",
+      input: { ids: [child] },
+    }]);
+    const published = f.calls.filter(([kind]) => kind === "upsert")
+      .map(([, row]) => row as { id: string; activity?: { runID?: string } });
+    assertEquals(
+      published.filter((row) => row.id === id).at(-1)?.activity?.runID,
+      "live",
+    );
+    assertEquals(
+      published.filter((row) => row.id === child).at(-1)?.activity?.runID,
+      "cold",
+    );
+    assertEquals(f.calls.some(([kind]) => kind === "hold"), false);
+  } finally {
+    await f.harness.core.stop();
+  }
 });
