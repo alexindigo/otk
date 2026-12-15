@@ -566,6 +566,12 @@ export class OpencodeV1Adapter implements Adapter {
       },
       errorState: (id) => this.#errors.snapshot(id),
       metadata,
+      cutoffCreated: (raw, boundary, signal) =>
+        this.client.readiness.run(
+          signal,
+          () => Promise.resolve(this.#db.revertBoundaryCreated(raw, boundary)),
+          "interactive",
+        ),
       decorate: (message, raw, _directory, snapshot) => {
         if (!snapshot && this.#viewers.has(message.sessionID)) {
           this.#records.seed(raw);

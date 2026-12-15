@@ -215,6 +215,11 @@ export class Transcript {
       info(raw: Session, signal?: AbortSignal): Promise<ContentSession>;
       /** Current observations are not cached with the native/revert baseline. */
       errorState?(id: string): SessionErrorState;
+      cutoffCreated?(
+        raw: Session,
+        boundary: string,
+        signal: AbortSignal,
+      ): Promise<number | undefined>;
       metadata?(
         id: string,
         turns: readonly string[],
@@ -622,10 +627,14 @@ export class Transcript {
     let upper = token?.retained;
     let metadata: TranscriptMetadata | undefined;
     if (!token && cutoff) {
-      metadata = await this.options.metadata?.(id, [], signal, cutoff);
-      const created = metadata?.cutoffCreated ??
+      const created = await this.options.cutoffCreated?.(
+        owner.raw,
+        cutoff,
+        signal,
+      ) ??
         (await reader.get(id, cutoff, signal, owner.raw.directory)).info.time
           .created;
+      signal.throwIfAborted();
       native = reader.cursor(cutoff, created);
       upper = { created, id: cutoff };
     }

@@ -238,6 +238,26 @@ export class BootstrapDb {
       db.exec("ROLLBACK");
     }
   }
+  /** A stage's native creation clock positions its first bounded body page. */
+  revertBoundaryCreated(
+    session: Pick<Session, "id" | "directory" | "time">,
+    boundary: string,
+  ): number | undefined {
+    const db = this.#db;
+    if (!db || !this.#revertFileMatches(db, session)) return;
+    try {
+      const row = db.prepare(
+        "SELECT json_extract(data,'$.time.created') AS created FROM message WHERE session_id=? AND id=? AND json_valid(data)",
+      ).get(session.id, boundary);
+      const created = row?.created;
+      if (
+        typeof created === "number" && Number.isFinite(created) &&
+        this.#revertFileMatches(db, session)
+      ) return created;
+    } catch {
+      // The exact native message remains available for the cursor fallback.
+    }
+  }
   #revertFileMatches(
     db: DatabaseSync,
     session: Pick<Session, "id" | "directory" | "time">,

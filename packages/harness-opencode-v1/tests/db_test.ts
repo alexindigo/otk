@@ -183,7 +183,7 @@ test("revert evidence joins a proven session's staged IDs and prompt without exp
       CREATE TABLE part (id TEXT, message_id TEXT, data TEXT);
       INSERT INTO session VALUES ('session', '/project', 1, 4);
       INSERT INTO message VALUES
-        ('a', 'session', 2, '{"role":"user"}'),
+        ('a', 'session', 2, '{"role":"user","time":{"created":2}}'),
         ('b', 'session', 3, '{"role":"user"}'),
         ('c', 'other', 4, '{"role":"user"}');
       INSERT INTO part VALUES
@@ -230,8 +230,15 @@ test("revert evidence joins a proven session's staged IDs and prompt without exp
       undefined,
     );
     assertEquals(evidence({ ...session, directory: "/foreign" }), undefined);
+    assertEquals(reader.revertBoundaryCreated(session, "a"), 2);
+    assertEquals(reader.revertBoundaryCreated(session, "c"), undefined);
+    assertEquals(
+      reader.revertBoundaryCreated({ ...session, directory: "/foreign" }, "a"),
+      undefined,
+    );
     await Deno.rename(file, `${file}.retired`);
     assertEquals(evidence(session), undefined);
+    assertEquals(reader.revertBoundaryCreated(session, "a"), undefined);
   } finally {
     reader.close();
   }
