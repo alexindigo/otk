@@ -880,6 +880,7 @@ export function createTranscript(
   let nativeConnected = true;
   let requestedWitness: TranscriptReadWitness | undefined;
   let scheduledWitness: TranscriptReadWitness | undefined;
+  let ownerMismatchRetried = false;
 
   function witnessAdvanced(
     value: TranscriptReadWitness,
@@ -907,7 +908,7 @@ export function createTranscript(
     const key = transcriptInvalidationOwner({
       ...result.owner,
       version: result.version,
-    }, readOwner(state.info?.owner));
+    }, readOwner(minimumOwner?.instanceID ?? state.info?.owner));
     if (!key) return;
     const pending = scheduledWitness;
     const value = minimum && minimumOwner && (compareOwnedTranscriptVersion(
@@ -1175,6 +1176,7 @@ export function createTranscript(
     for (const frame of [...page.catchup, ...replay]) noteMutation(frame);
     authority = minimum = page.version;
     minimumOwner = readOwner(page.session.owner);
+    ownerMismatchRetried = false;
     baseline(items);
     buffer = [];
     bufferBytes = 0;
@@ -1320,15 +1322,24 @@ export function createTranscript(
       if (page.load && !coverage(page.load)) {
         throw new Error("Invalid message coverage");
       }
+      const pageOwner = readOwner(page.session.owner);
+      const ownerMismatch = minimumOwner?.instanceID !== undefined &&
+        pageOwner.instanceID !== undefined &&
+        pageOwner.instanceID !== minimumOwner.instanceID;
       if (
-        minimum && minimumOwner && (compareOwnedTranscriptVersion(
-            readOwner(page.session.owner),
-            page.version,
-            minimumOwner,
-            minimum,
-          ) ?? 0) < 0
+        minimum && minimumOwner && (ownerMismatch ||
+          (compareOwnedTranscriptVersion(
+              pageOwner,
+              page.version,
+              minimumOwner,
+              minimum,
+            ) ?? 0) < 0)
       ) {
         fetching = false;
+        if (ownerMismatch && !ownerMismatchRetried) {
+          ownerMismatchRetried = true;
+          requestedWitness = undefined;
+        }
         reconcileSuperseded(
           supersededTranscript({ owner: minimumOwner, version: minimum }),
         );
@@ -2119,6 +2130,26 @@ export function createTranscript(
           readOwner(state.info?.owner),
         );
         if (!key) return;
+        const ownerChanged = frame.reason === "owner-changed" &&
+          (minimumOwner?.instanceID !== key.instanceID ||
+            state.info?.owner !== key.instanceID);
+        if (ownerChanged) {
+          authority = undefined;
+          minimum = frame.version;
+          minimumOwner = key;
+          ownerMismatchRetried = false;
+          requestedWitness = scheduledWitness = undefined;
+          clock = lastClock = undefined;
+          resetMutations();
+          uninterruptedLive = false;
+          sources.invalidate();
+          missing = true;
+          void reacquireNewest("invalidated", false, {
+            owner: key,
+            version: minimum,
+          });
+          return;
+        }
         if (
           minimum && minimumOwner && (compareOwnedTranscriptVersion(
               key,

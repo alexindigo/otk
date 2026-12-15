@@ -499,6 +499,52 @@ Deno.test("initial invalidation fences old authority and later invalidation reta
   }
 });
 
+Deno.test("owner-changed invalidation resets producer version/clock and reloads baseline from new instance", async () => {
+  const f = fixture();
+  try {
+    const a = f.transcript;
+    await f.reply(5, (page) => {
+      page.version = { generation: 5, revision: 3 };
+      page.clock = { epoch: "old-owner", seq: 4 };
+      page.from = { epoch: "old-owner", seq: 4 };
+      page.session = { ...page.session, owner: "gen1" };
+    });
+    assertEquals(a.state.info?.owner, "gen1");
+    assertEquals(a.state.version, { generation: 5, revision: 3 });
+
+    // Hand off ownership from gen1 -> gen2 with a LOWER version on gen2.
+    f.owner.receive("server", {
+      t: "transcript.invalidated",
+      sessionID: "a",
+      instanceID: "gen2",
+      fromInstanceID: "gen1",
+      reason: "owner-changed",
+      version: { generation: 0, revision: 1 },
+    }, true);
+
+    // A stale racing reply from gen1 is rejected as superseded.
+    await f.reply(5, (page) => {
+      page.version = { generation: 5, revision: 4 };
+      page.session = { ...page.session, owner: "gen1" };
+    });
+    assertEquals(a.state.info?.owner, "gen1");
+
+    // Reload from gen2 at lower version {0, 1} succeeds and updates owner cleanly.
+    await f.reply(6, (page) => {
+      page.version = { generation: 0, revision: 1 };
+      page.clock = { epoch: "new-owner", seq: 1 };
+      page.from = { epoch: "new-owner", seq: 1 };
+      page.session = { ...page.session, owner: "gen2" };
+    });
+    assertEquals(a.state.info?.owner, "gen2");
+    assertEquals(a.state.version, { generation: 0, revision: 1 });
+    assertEquals(a.state.continuity, "ready");
+    assert(a.state.messagesByID["5"]);
+  } finally {
+    f.stop();
+  }
+});
+
 Deno.test("continuity recovery replaces an invalidated in-flight recovery", async () => {
   const f = fixture();
   const waitForRetry = async () => {

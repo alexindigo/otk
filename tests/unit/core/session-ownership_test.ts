@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type { Harness, HarnessSink, ProjectSeed } from "@otk/harness";
 import {
   archiveEntityID,
@@ -7,9 +7,15 @@ import {
   entityKey,
   type SessionMetadata,
 } from "@otk/protocol";
-import { HeldTranscripts, OtkDb, prefsMigrations } from "@otk/store";
+import {
+  HeldTranscripts,
+  OtkDb,
+  PermissionStore,
+  prefsMigrations,
+} from "@otk/store";
 import { startApplication } from "../../../application.ts";
 import { InboxFeature } from "../../../core/features/inbox.ts";
+import { PermissionFeature } from "../../../core/features/approvals.ts";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
@@ -722,5 +728,194 @@ test("create and fork RPCs cannot publish a duplicate result or use a foreign pa
     assertEquals(next.index.snapshotEntries(), []);
   } finally {
     await next.stop();
+  }
+});
+
+test("SessionIndex.transferOwner swaps owner in place, resets digest revision and preserves auto-accept without removal", async () => {
+  const config = await settings(), index = new IndexStore();
+  const host = publisher("host"), other = publisher("other");
+  const app = await startApplication(
+    config,
+    host.instances,
+    config.state.path,
+    {
+      index,
+    },
+  );
+  try {
+    await startInstance(
+      other.instances.default,
+      index,
+      app.ownership,
+      transport(),
+    );
+    host.sink.indexUpsert(row(hostID));
+    assertEquals(
+      host.sink.index!.applyDigest({
+        id: hostID,
+        revision: 7,
+        summary: { state: "ready", revision: 7 },
+        turns: { upsert: {}, remove: [] },
+        helper: {
+          state: "ready",
+          revision: 7,
+          progress: { state: "unavailable" },
+        },
+        deleted: null,
+      }),
+      true,
+    );
+    const permissions = new PermissionStore(app.connections.rpc.context.store);
+    permissions.setAuto(hostID, true);
+    const removals: string[] = [];
+    const patches: unknown[] = [];
+    index.observeRemoval((id) => removals.push(id));
+    index.listen((frame) => patches.push(frame));
+
+    // Rollback on onWrite error leaves durable store, cache and index untouched.
+    assertThrows(
+      () =>
+        app.ownership.transfer([hostID], "host", "other", () => {
+          throw new Error("abort tx");
+        }),
+      Error,
+      "abort tx",
+    );
+    assertEquals(app.ownership.get(hostID), "host");
+    assertEquals(index.get(hostID)?.owner, "host");
+    assertEquals(index.get(hostID)?.digest.revision, 7);
+
+    // Successful atomic transfer swaps owner in place and resets digest revision to 0.
+    let txRan = false;
+    const transferred = app.ownership.transfer(
+      [hostID],
+      "host",
+      "other",
+      (tx) => {
+        assert(tx);
+        txRan = true;
+      },
+    );
+    assertEquals(txRan, true);
+    assertEquals(transferred, [hostID]);
+    assertEquals(app.ownership.get(hostID), "other");
+    assertEquals(removals, []);
+    const after = index.get(hostID)!;
+    assertEquals(after.owner, "other");
+    assertEquals(after.digest.revision, 0);
+    assertEquals(after.digest.helper?.revision, 0);
+    assertEquals(permissions.policies().session.get(hostID), true);
+    const approvals = app.connections.sources.find(
+      (s): s is PermissionFeature => s instanceof PermissionFeature,
+    );
+    if (approvals) assertEquals(approvals.automatic(hostID), true);
+
+    index.flush();
+    assert(
+      patches.some((frame) =>
+        typeof frame === "object" && frame !== null &&
+        "t" in frame && frame.t === "index.patch" &&
+        "ops" in frame && Array.isArray(frame.ops) &&
+        frame.ops.some((
+          op: { op: string; entry?: { id: string; owner?: string } },
+        ) =>
+          op.op === "upsert" && op.entry?.id === hostID &&
+          op.entry.owner === "other"
+        )
+      ),
+    );
+    assert(
+      !patches.some((frame) =>
+        typeof frame === "object" && frame !== null &&
+        "ops" in frame && Array.isArray(frame.ops) &&
+        frame.ops.some((op: { op: string }) => op.op === "remove")
+      ),
+    );
+
+    // Target digest starting at revision 1 is now accepted cleanly.
+    assertEquals(
+      other.sink.index!.applyDigest({
+        id: hostID,
+        revision: 1,
+        summary: { state: "ready", revision: 1 },
+        turns: { upsert: {}, remove: [] },
+        deleted: null,
+      }),
+      true,
+    );
+    assertEquals(index.get(hostID)?.digest.revision, 1);
+  } finally {
+    await other.instances.default.stop();
+    await app.stop();
+  }
+});
+
+test("OwnershipMap quiet-transferred and quiet-pending-import sets drop late events without warning spam", async () => {
+  const config = await settings(), index = new IndexStore();
+  const host = publisher("host"), other = publisher("other");
+  const warnings: string[] = [];
+  const app = await startApplication(
+    config,
+    host.instances,
+    config.state.path,
+    {
+      index,
+      diagnostic: (level, message) => {
+        if (level === "warn") warnings.push(message);
+      },
+    },
+  );
+  try {
+    await startInstance(
+      other.instances.default,
+      index,
+      app.ownership,
+      transport(),
+    );
+    host.sink.indexUpsert(row(hostID));
+    host.sink.indexUpsert(row(otherID));
+
+    // Pending import on target drops quietly without warning spam or late-source callback.
+    const lateSource: [string, string][] = [];
+    const stopLate = app.ownership.observeLateSourceActivity((inst, id) => {
+      lateSource.push([inst, id]);
+    });
+    app.ownership.markQuietPendingImport("other", [hostID]);
+    assertEquals(app.ownership.isQuietPendingImport("other", hostID), true);
+    other.sink.indexUpsert({ ...row(hostID), title: "pre-commit target" });
+    assertEquals(index.get(hostID)?.title, hostID);
+    assertEquals(warnings, []);
+    assertEquals(lateSource, []);
+
+    // Transfer clears pending import on target and marks source quiet-transferred.
+    app.ownership.transfer([hostID], "host", "other");
+    assertEquals(app.ownership.isQuietPendingImport("other", hostID), false);
+    assertEquals(app.ownership.isQuietTransferred("host", hostID), true);
+
+    // Late reports from old source drop silently and fire late-source-activity callback.
+    host.sink.indexUpsert({ ...row(hostID), title: "late source" });
+    host.sink.content(hostID, content);
+    assertEquals(index.get(hostID)?.title, hostID);
+    assertEquals(warnings, []);
+    assertEquals(lateSource, [["host", hostID], ["host", hostID]]);
+
+    // Boot-seeded markQuietTransferred also drops without warning spam.
+    app.ownership.markQuietTransferred("other", [otherID]);
+    other.sink.indexUpsert({ ...row(otherID), title: "seeded quiet" });
+    assertEquals(warnings, []);
+    assertEquals(lateSource.at(-1), ["other", otherID]);
+
+    // Clearing pending import restores ordinary conflict warnings.
+    app.ownership.markQuietPendingImport("other", [childID]);
+    host.sink.indexUpsert(row(childID));
+    other.sink.indexUpsert({ ...row(childID), title: "quiet" });
+    assertEquals(warnings, []);
+    app.ownership.clearQuietPendingImport("other", [childID]);
+    other.sink.indexUpsert({ ...row(childID), title: "loud" });
+    assertEquals(warnings.length, 1);
+    stopLate();
+  } finally {
+    await other.instances.default.stop();
+    await app.stop();
   }
 });

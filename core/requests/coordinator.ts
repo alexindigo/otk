@@ -35,6 +35,7 @@ import {
   contractCheckpointKind,
   decodeContractCheckpoint,
 } from "../reports/checkpoint.ts";
+export { MigratingSessions } from "./migrating.ts";
 
 export type RequestRepository = Pick<
   Requests,
@@ -1027,6 +1028,25 @@ export class RequestCoordinator {
           }
         }, this.options.policy.livenessms);
         try {
+          const migratingSession = this.options.registry.shouldParkForMigration(
+              entry.policy.kind,
+            )
+            ? this.options.registry.resolveSessionID({
+              sessionID: entry.record.scope_session ?? undefined,
+              resource: entry.record.scope_resource ?? undefined,
+            })
+            : undefined;
+          while (
+            migratingSession &&
+            this.options.registry.migrating.isMigrating(migratingSession)
+          ) {
+            await execution.wait!(
+              this.options.registry.migrating.wait(
+                migratingSession,
+                entry.controller.signal,
+              ),
+            );
+          }
           if (recover) {
             const recovered = await execution.wait!(entry.policy.recover(
               this.options.registry.context,

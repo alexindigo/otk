@@ -18,22 +18,47 @@ type Witness = Pick<InstancePublication, "instanceID" | "generation">;
  * The existing singleton IDs remain byte-for-byte unchanged. */
 export class RequestHandles {
   #key = randomBytes(32);
+  #sessions = new Map<string, string>();
   constructor(readonly instances: InstanceRegistry) {}
+
+  #rememberSession(handle: string, native: string, sessionID?: string): void {
+    if (!sessionID) return;
+    for (const id of new Set([handle, native])) {
+      if (!id) continue;
+      this.#sessions.delete(id);
+      this.#sessions.set(id, sessionID);
+    }
+    while (this.#sessions.size > 2048) {
+      const oldest = this.#sessions.keys().next().value;
+      if (oldest === undefined) break;
+      this.#sessions.delete(oldest);
+    }
+  }
+
+  /** Resolve a qualified or raw request handle back to its owning session ID. */
+  sessionFor(requestID: string): string | undefined {
+    return this.#sessions.get(requestID);
+  }
 
   get qualified(): boolean {
     return this.instances.size > 1;
   }
-  id(owner: Witness, kind: Kind, native: string): string {
-    if (!this.qualified || this.#legacy(owner.instanceID)) return native;
+  id(owner: Witness, kind: Kind, native: string, sessionID?: string): string {
+    if (!this.qualified || this.#legacy(owner.instanceID)) {
+      this.#rememberSession(native, native, sessionID);
+      return native;
+    }
     const key = JSON.stringify([
       owner.instanceID,
       owner.generation,
       kind,
       native,
     ]);
-    return prefix +
+    const wrapped = prefix +
       createHmac("sha256", this.#key).update(key).digest("base64url") + ":" +
       key;
+    this.#rememberSession(wrapped, native, sessionID);
+    return wrapped;
   }
   #legacy(id: string): boolean {
     // An expandable server has already issued raw handles for the host. Keep
@@ -48,18 +73,45 @@ export class RequestHandles {
     return witness ? this.id(witness, kind, native) : native;
   }
   form(owner: Witness, request: FormRequest): FormRequest {
-    if (!this.qualified || this.#legacy(owner.instanceID)) return request;
+    const sessionID = request.owner.kind === "session"
+      ? request.owner.sessionID
+      : undefined;
+    if (!this.qualified || this.#legacy(owner.instanceID)) {
+      this.#rememberSession(request.id, request.id, sessionID);
+      return request;
+    }
     return {
       ...request,
       instance: owner.instanceID,
-      id: this.id(owner, "form", request.id),
+      id: this.id(owner, "form", request.id, sessionID),
       ...(request.presentation === "question" &&
           request.owner.kind === "session"
-        ? { questionID: this.id(owner, "question", request.id) }
+        ? { questionID: this.id(owner, "question", request.id, sessionID) }
         : {}),
     };
   }
   content(owner: Witness, event: ContentOp): ContentOp {
+    if (event.op === "permission.upsert") {
+      this.#rememberSession(
+        event.request.id,
+        event.request.id,
+        event.request.sessionID,
+      );
+    } else if (event.op === "question.upsert") {
+      this.#rememberSession(
+        event.request.id,
+        event.request.id,
+        event.request.sessionID,
+      );
+    } else if (
+      event.op === "form.upsert" && event.request.owner.kind === "session"
+    ) {
+      this.#rememberSession(
+        event.request.id,
+        event.request.id,
+        event.request.owner.sessionID,
+      );
+    }
     if (!this.qualified) return event;
     switch (event.op) {
       case "permission.upsert":
@@ -67,7 +119,12 @@ export class RequestHandles {
           ...event,
           request: {
             ...event.request,
-            id: this.id(owner, "permission", event.request.id),
+            id: this.id(
+              owner,
+              "permission",
+              event.request.id,
+              event.request.sessionID,
+            ),
           },
         };
       case "question.upsert":
@@ -75,7 +132,12 @@ export class RequestHandles {
           ...event,
           request: {
             ...event.request,
-            id: this.id(owner, "question", event.request.id),
+            id: this.id(
+              owner,
+              "question",
+              event.request.id,
+              event.request.sessionID,
+            ),
           },
         };
       case "form.upsert":

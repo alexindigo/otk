@@ -24,7 +24,10 @@ import { servedBuild } from "./http/served-build.ts";
 import { diagnosticsLog } from "./diagnostics-log.ts";
 import { operationDiagnostic, publicFailure } from "./requests/failures.ts";
 import type { SectionObserver } from "./diagnostics.ts";
-import { RequestCoordinator } from "./requests/coordinator.ts";
+import {
+  type MigratingSessions,
+  RequestCoordinator,
+} from "./requests/coordinator.ts";
 import { BootstrapRequests } from "./http/bootstrap.ts";
 import { clientRequestPolicy } from "./config/schema.ts";
 import { StorageFeature } from "./features/storage.ts";
@@ -80,6 +83,7 @@ export interface CoreServer {
   backend: Harness;
   index: IndexStore;
   ownership: OwnershipMap;
+  migrating: MigratingSessions;
   connections: Connections;
   requests: RequestCoordinator;
   stop(): Promise<void>;
@@ -328,6 +332,13 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     );
     sources.push({ listen: () => () => {}, close: stopTranscriptObservation });
     rpc.bindSessions(instances, ownership);
+    if (options.requestHandles) {
+      const handles = options.requestHandles;
+      const stopHandles = rpc.bindResourceSessionResolver((resource) =>
+        handles.sessionFor(resource)
+      );
+      sources.push({ listen: () => () => {}, close: stopHandles });
+    }
     if (options.heldTranscripts) {
       rpc.bindDirectory(options.heldTranscripts.directory);
     }
@@ -391,6 +402,13 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       options.diagnostics,
       options.helperStartLabels,
     );
+    const stopTransfer = ownership.observeTransfer(
+      (ids, fromInstance, toInstance) => {
+        index.transferOwner(ids, fromInstance, toInstance);
+        transport.transferSessionOwner(ids, fromInstance, toInstance);
+      },
+    );
+    sources.push({ listen: () => () => {}, close: stopTransfer });
     const readiness: Pick<RequestCoordinator, "wake"> = {
       wake(harnessID, generation) {
         coordinator.wake(harnessID, generation);
@@ -528,6 +546,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       backend,
       index,
       ownership,
+      migrating: rpc.migrating,
       connections: transport,
       requests: coordinator,
       stop,
