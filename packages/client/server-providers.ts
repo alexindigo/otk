@@ -62,8 +62,9 @@ export function createServerProviders(o: {
     },
     providerControls: (id, scope, unavailable) => {
       const sidecar = server(id);
-      const selected = scope?.instance &&
-        instance(sidecar?.roster, scope.instance);
+      const selected = scope?.instance
+        ? instance(sidecar?.roster, scope.instance)
+        : undefined;
       return createProviderControls(
         o.connection(id).rpc,
         factory,
@@ -77,6 +78,8 @@ export function createServerProviders(o: {
               : sidecar?.label,
           },
           unavailable,
+          externalTools: (selected ?? instance(sidecar?.roster))?.capabilities
+            .includes("externalTools"),
         },
       );
     },

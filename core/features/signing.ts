@@ -5,6 +5,7 @@ import type {
   SigningFrame,
   SigningKeyRef,
   SigningScope,
+  SigningSelection,
   SigningSet,
   SigningVolunteer,
 } from "@otk/protocol";
@@ -38,14 +39,49 @@ function signingScope(value: unknown): SigningScope {
 function setParams(p: Record<string, unknown>): SigningSet {
   const scope = signingScope(p.scope);
   if (p.key === "inherit") return { scope, key: "inherit" };
-  const key = object(p.key);
+  const input = object(p.key);
+  const key = keyReference(input);
+  if (input.allowed === undefined) return { scope, key };
+  if (!Array.isArray(input.allowed)) {
+    throw new HarnessError("params", "Expected an allowed signing key set");
+  }
+  return { scope, key: signingSelection(key, input.allowed.map(keyReference)) };
+}
+
+function keyReference(value: unknown): SigningKeyRef {
+  const ref = object(value);
   return {
-    scope,
-    key: {
-      holderID: text(key, "holderID")!,
-      fingerprint: text(key, "fingerprint")!,
-    },
+    holderID: text(ref, "holderID")!,
+    fingerprint: text(ref, "fingerprint")!,
   };
+}
+
+export function signingSelection(
+  key: SigningKeyRef,
+  allowed: readonly SigningKeyRef[],
+): SigningSelection {
+  const ordered = allowed.toSorted(function order(a, b) {
+    return a.fingerprint.localeCompare(b.fingerprint) ||
+      a.holderID.localeCompare(b.holderID);
+  });
+  if (
+    !ordered.some((ref) =>
+      ref.holderID === key.holderID && ref.fingerprint === key.fingerprint
+    )
+  ) {
+    throw new HarnessError(
+      "params",
+      "Default signing key must be in the allowed set",
+    );
+  }
+  if (
+    new Set(
+      ordered.map((ref) => JSON.stringify([ref.holderID, ref.fingerprint])),
+    ).size !== ordered.length
+  ) {
+    throw new HarnessError("params", "Duplicate key in signing set");
+  }
+  return ordered.length === 1 ? key : { ...key, allowed: ordered };
 }
 
 function volunteerParams(p: Record<string, unknown>): SigningVolunteer {
@@ -183,7 +219,7 @@ export class SigningFeature implements FrameSource {
   #set(input: SigningSet, tx: StoreWrite): void {
     this.policy.requireScope(this.user(), input.scope);
     const key = input.key === "inherit" ? undefined : input.key;
-    if (key && !this.#hasKey(key)) {
+    if (key && (key.allowed ?? [key]).some((ref) => !this.#hasKey(ref))) {
       throw new HarnessError("params", "Signing key is not in the pool");
     }
     this.policy.store.setPolicy(input.scope, key, tx);

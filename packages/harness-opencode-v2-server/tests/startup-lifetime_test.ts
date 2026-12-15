@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assertEquals, assertRejects } from "@std/assert";
+import type { DigestPort, HarnessSink } from "@otk/harness";
+import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
+import { StoppedError } from "@otk/protocol";
+import { cfg } from "../../../tests/support/config.ts";
+import { bounded } from "../../../tests/support/resources.ts";
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
+
+Deno.test("V2 stop fences stream startup after a held digest bootstrap", async () => {
+  const entered = Promise.withResolvers<void>();
+  const workerReady = Promise.withResolvers<void>();
+  const events: string[] = [];
+  function unexpected(): never {
+    throw new Error("Native data is not needed for this startup test");
+  }
+  const digest: DigestPort = {
+    start() {
+      events.push("digest.start");
+      entered.resolve();
+      return workerReady.promise;
+    },
+    stop() {
+      events.push("digest.stop");
+      return Promise.resolve();
+    },
+    release() {},
+    catalog: unexpected,
+    observe: unexpected,
+    deleted: unexpected,
+    detail: unexpected,
+    transcriptMetadata: unexpected,
+    deleteIntent: unexpected,
+    scope: unexpected,
+    read: unexpected,
+  };
+  const { harness, messages } = cfg();
+  const adapter = new OpencodeV2ServerAdapter(
+    { serviceFile: "unused", harness, messages },
+    testPublication(messages),
+    undefined,
+    undefined,
+    undefined,
+    digest,
+    undefined,
+    (phase) => events.push(phase),
+  );
+  adapter.stream.start = () => {
+    events.push("stream.start");
+    return Promise.resolve();
+  };
+  adapter.stream.stop = () => {
+    events.push("stream.stop");
+    return Promise.resolve();
+  };
+  const sink: HarnessSink = {
+    connection() {},
+    indexReset: unexpected,
+    indexUpsert: unexpected,
+    indexRemove: unexpected,
+    content: unexpected,
+    bootstrapComplete: unexpected,
+    invalidate: unexpected,
+  };
+  const starting = adapter.core.start(sink);
+  void starting.catch(() => {});
+  let stopping: Promise<void> | undefined;
+  try {
+    await bounded("digest bootstrap entered", entered.promise);
+    stopping = adapter.core.stop();
+    await bounded("V2 stop while digest readiness is held", stopping);
+    assertEquals(events, ["digest.start", "stream.stop", "digest.stop"]);
+    workerReady.resolve();
+    // Waiting for startup settlement gives a deterministic observation of any
+    // stale stream acquisition, without real worker I/O or elapsed assertions.
+    await starting.catch(() => {});
+    assertEquals(events, ["digest.start", "stream.stop", "digest.stop"]);
+    await assertRejects(() => starting, StoppedError);
+  } finally {
+    workerReady.resolve();
+    await starting.catch(() => {});
+    await (stopping ?? adapter.core.stop());
+  }
+});

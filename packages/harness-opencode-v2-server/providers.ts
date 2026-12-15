@@ -16,6 +16,7 @@ import {
   claudeExternalSource,
   isClaudeExternal,
 } from "./claude-external.ts";
+import type { ExternalToolSignIns } from "@otk/harness";
 
 type NativeIntegration = Awaited<
   ReturnType<OpenCodeClient["integration"]["get"]>
@@ -87,18 +88,17 @@ function method(
   }
 }
 
-async function summary(
+function summary(
   value: NativeIntegration,
   mcp: boolean,
   mcpNeedsAuth: boolean,
-  claude: ClaudeExternalRuntime,
-  signal?: AbortSignal,
-): Promise<ProviderIntegration> {
-  const methods = await Promise.all(value.methods.flatMap((row) => {
+  tools?: ExternalToolSignIns,
+): ProviderIntegration {
+  const methods = value.methods.flatMap((row) => {
     const mapped = method(row);
     if (!mapped) return [];
-    return [externalMethod(value.id, mapped, claude, signal)];
-  }));
+    return [externalMethod(value.id, mapped, tools)];
+  });
   const external = methods.filter((row) => row.kind === "external");
   return {
     id: value.id,
@@ -128,20 +128,20 @@ async function summary(
   };
 }
 
-async function externalMethod(
+function externalMethod(
   integrationID: string,
   value: ProviderMethod,
-  claude: ClaudeExternalRuntime,
-  signal?: AbortSignal,
-): Promise<ProviderMethod> {
+  tools?: ExternalToolSignIns,
+): ProviderMethod {
   if (value.kind !== "external") return value;
-  const source = isClaudeExternal(integrationID, value.id)
-    ? await claudeExternalSource(claude, signal)
-    : {
-      description: `Uses ${value.label} outside OTK`,
-      state: "unavailable" as const,
-      reason: "This instance cannot check sign-in for this method.",
-    };
+  const known = isClaudeExternal(integrationID, value.id)
+    ? tools?.snapshot("claude")
+    : undefined;
+  const source = known ?? {
+    description: `Uses ${value.label} outside OTK`,
+    state: "unavailable" as const,
+    reason: "This instance cannot check sign-in for this method.",
+  };
   return { ...value, source };
 }
 
@@ -165,10 +165,11 @@ export class V2Providers implements ProvidersCapability {
     readonly client: () => V2Client,
     readonly claude: ClaudeExternalRuntime = { status: noClaudeStatus },
     readonly readAgentModels?: ProvidersCapability["readAgentModels"],
+    readonly tools?: ExternalToolSignIns,
   ) {}
   signIn: NonNullable<ProvidersCapability["signIn"]> = (input) =>
     isClaudeExternal(input.integrationID, input.methodID)
-      ? this.claude.signIn?.()
+      ? this.tools ? this.tools.launch("claude") : this.claude.signIn?.()
       : undefined;
   observe(listener: () => void): () => void {
     this.#listeners.add(listener);
@@ -207,16 +208,13 @@ export class V2Providers implements ProvidersCapability {
           values.set(id, result.data);
         }
       }
-      return await Promise.all(
-        [...values.values()].map((value) =>
-          summary(
-            value,
-            mcpIDs.has(value.id),
-            mcpAuth.has(value.id),
-            this.claude,
-            signal,
-          )
-        ),
+      return [...values.values()].map((value) =>
+        summary(
+          value,
+          mcpIDs.has(value.id),
+          mcpAuth.has(value.id),
+          this.tools,
+        )
       );
     });
   start: ProvidersCapability["start"] = (input, operation) =>
@@ -342,8 +340,10 @@ export class V2Providers implements ProvidersCapability {
     if (isClaudeExternal(input.integrationID, input.methodID)) {
       // Opening the login terminal must not tell OpenCode to check the login.
       if (input.signIn) return;
-      const status = claudeExternalSource(this.claude, operation?.signal);
-      const source = await (operation?.wait?.(status) ?? status);
+      const refresh = this.tools?.refresh("claude");
+      if (refresh) await (operation?.wait?.(refresh) ?? refresh);
+      const source = this.tools?.snapshot("claude") ??
+        await claudeExternalSource(this.claude, operation?.signal);
       if (source.state !== "signed-in") {
         throw new OperationFailure("rejected", "providers.external", undefined);
       }

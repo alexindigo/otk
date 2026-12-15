@@ -143,6 +143,18 @@ async function composition(withContainerLifecycle = false) {
     withContainerLifecycle
       ? () => Promise.reject(new Error("Inventory does not launch containers"))
       : undefined,
+    undefined,
+    withContainerLifecycle
+      ? {
+        reload: () => Promise.resolve([]),
+        edit: () =>
+          Promise.reject(new Error("Inventory does not edit templates")),
+        prepare: () => Promise.resolve([]),
+        merge: () => [],
+        project: () => [],
+        fingerprint: () => undefined,
+      }
+      : undefined,
   );
   if (withContainerLifecycle) {
     container.bindLifecycle({
@@ -367,6 +379,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       "catalogs",
       "projectEdit",
       "providers",
+      "externalTools",
     ].map((
       name,
     ) => [name, name === "history" ? { entry: () => undefined } : {}])),
@@ -539,6 +552,8 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "project.settings",
     "project.update",
     "providers.list",
+    "providers.tools",
+    "providers.tool.refresh",
     "providers.watch",
     "providers.start",
     "providers.status",
@@ -556,6 +571,8 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "programs.container.start",
     "programs.container.stop",
     "programs.container.applyTemplate",
+    "execution.paths.edit",
+    "templates.paths.edit",
     "sessions.seen",
     "sessions.opened",
     "sessions.acknowledge",
@@ -598,9 +615,9 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       );
     }
     assertEquals(counts, {
-      read: 52,
-      native: 32,
-      local: 38,
+      read: 54,
+      native: 33,
+      local: 39,
       "prepared-local": 13,
       lease: 3,
     });

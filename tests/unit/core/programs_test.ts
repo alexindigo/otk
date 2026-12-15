@@ -293,6 +293,105 @@ test("execution profile publications follow lifecycle and retain old containers 
   }
 });
 
+test("path edits publish one programs revision and recompute just the affected container", async () => {
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, stub());
+  const templates = [{
+    name: "debian",
+    label: "Debian",
+    network: "host",
+    opencode: "2.2.6",
+    mounts: ["/work"],
+  }] as const;
+  let template = "/work";
+  const revision = "a".repeat(64);
+  const runtime = new ProgramContainerRuntime(
+    "debian",
+    templates,
+    undefined,
+    () => Promise.reject(),
+    undefined,
+    {
+      reload: () => Promise.resolve(templates),
+      edit: () => {
+        template = "/next";
+        return Promise.resolve({ revision });
+      },
+      prepare: (_name, _, edit) =>
+        Promise.resolve(
+          (edit.add ?? []).map((path) => ({
+            field: edit.field,
+            path,
+            op: "add",
+          })),
+        ),
+      merge: (previous, next) => [...previous, ...next],
+      fingerprint: (name, rows) =>
+        JSON.stringify([name === "debian" ? template : name, rows]),
+      project: (_name, rows) =>
+        rows.map(({ field, path }) => ({
+          field,
+          path,
+          source: "instance-add",
+        })),
+    },
+  );
+  const { programs, a, b, db, close } = await setup(runtime);
+  try {
+    const rpc = new RpcRegistry(stub(), db);
+    programs.register(rpc, () => "u", () => 0);
+    const updates: string[] = [];
+    for (
+      const [id, scopeID, template, generation] of [
+        ["A", a, "debian", 1],
+        ["B", a, "debian", 2],
+        ["C", b, "other", 1],
+      ] as const
+    ) {
+      runtime.add({
+        instance: instances.add({ id, kind: "stub" }, stub()),
+        scope: { kind: "project", id: scopeID },
+        template,
+        generation,
+        lifecycle: {
+          startContainer: () => Promise.resolve(),
+          stopContainer: () => Promise.resolve(),
+          currentTemplateChanges: () => {
+            updates.push(id);
+            return Promise.resolve({ templateChanged: [`Pending ${id}`] });
+          },
+        },
+      });
+    }
+    const before = programs.frame("u").revision;
+    await runtime.editExecutionPaths({
+      instance: "A",
+      field: "mounts",
+      add: ["/one"],
+    }, (target, rows) => programs.store.paths.replace(target, rows));
+    const after = programs.frame("u");
+    assertEquals(after.revision, before + 1);
+    assertEquals(updates, ["A"]);
+    assertEquals(
+      after.profiles?.find((row) => row.key === "A")?.effectivePaths,
+      [{ field: "mounts", path: "/one", source: "instance-add" }],
+    );
+    assertEquals(
+      after.profiles?.find((row) => row.key === "B")?.effectivePaths,
+      [],
+    );
+    await runtime.editTemplatePaths({
+      template: "debian",
+      field: "mounts",
+      add: ["/next"],
+      revision,
+    });
+    assertEquals(updates, ["A", "A", "B"]);
+    assertEquals(programs.frame("u").revision, after.revision + 1);
+  } finally {
+    close();
+  }
+});
+
 test("execution publishes the full project, program and Other precedence matrix", async () => {
   const { programs, order, db, a, b, close } = await setup();
   try {

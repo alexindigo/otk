@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { ContainerPaths, TemplatePathEditor } from "@otk/protocol";
 import { join } from "@std/path";
 import { parse } from "@std/toml";
+import { createHash } from "node:crypto";
 import type { DockerEnvironment } from "./config.ts";
+import { type GitConfig, validateGitConfig } from "./git-config.ts";
 import { OPENCODE_VERSION, SHIPPED_TEMPLATE } from "./templates.ts";
 
 export interface ReleaseArtifact {
@@ -22,11 +25,34 @@ export interface ContainerTemplate {
   readonly readonly: readonly string[];
   readonly opencode_config?: string;
   readonly env: readonly string[];
+  readonly git_config?: GitConfig;
 }
 
 export type LoadedContainerTemplate =
-  | { readonly name: string; readonly template: ContainerTemplate }
-  | { readonly name: string; readonly error: string };
+  & TemplatePathEditor
+  & (
+    | { readonly name: string; readonly template: ContainerTemplate }
+    | { readonly name: string; readonly error: string }
+  );
+
+export function templateRevision(bytes: Uint8Array | string): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+export function templateFileContent(bytes: Uint8Array) {
+  return {
+    source: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      bytes,
+    ),
+    revision: templateRevision(bytes),
+  };
+}
+
+export function containerTemplatePaths(
+  { mounts, shared, readonly }: ContainerPaths,
+): ContainerPaths {
+  return { mounts, shared, readonly };
+}
 
 const reserved = new Set([
   "HOME",
@@ -52,6 +78,7 @@ const fields = [
   "readonly",
   "opencode_config",
   "env",
+  "git_config",
 ];
 const namePattern = /^[a-z][a-z0-9-]*$/;
 
@@ -109,6 +136,8 @@ function artifact(
 export function validateContainerTemplate(
   value: unknown,
   filename: string,
+  // Private snapshots created before git_config can contain raw Git env.
+  allowLegacyGitEnv = false,
 ): ContainerTemplate {
   const input = table(value, fields, "template");
   const name = text(input.name, "name", namePattern);
@@ -124,6 +153,9 @@ export function validateContainerTemplate(
   for (const entry of env) {
     const key = /^([a-zA-Z_][a-zA-Z0-9_]*)=/.exec(entry)?.[1];
     if (!key) throw new Error("env: expected single-line KEY=VALUE pairs");
+    if (key.startsWith("GIT_CONFIG_") && !allowLegacyGitEnv) {
+      throw new Error(`env: ${key} is reserved; use git_config`);
+    }
     if (reserved.has(key) || keys.has(key)) {
       throw new Error(`env: reserved or duplicate key ${key}`);
     }
@@ -150,10 +182,13 @@ export function validateContainerTemplate(
         ? undefined
         : text(input.opencode_config, "opencode_config"),
     env,
+    ...(input.git_config === undefined
+      ? {}
+      : { git_config: validateGitConfig(input.git_config) }),
   };
 }
 
-function parseTemplate(source: string): unknown {
+export function parseTemplate(source: string): unknown {
   try {
     return parse(source);
   } catch {
@@ -162,36 +197,53 @@ function parseTemplate(source: string): unknown {
   }
 }
 
+export function containerTemplateDirectory(env: DockerEnvironment): string {
+  return join(
+    env.XDG_CONFIG_HOME || join(env.HOME ?? "", ".config"),
+    "otk/templates",
+  );
+}
+
 export async function readContainerTemplates(
   env: DockerEnvironment,
   prepare: (template: ContainerTemplate) => Promise<ContainerTemplate>,
 ): Promise<LoadedContainerTemplate[]> {
   const read = async (
     name: string,
-    source: () => Promise<unknown>,
+    source: () => Promise<
+      { value: unknown; revision?: string; link?: boolean }
+    >,
   ): Promise<LoadedContainerTemplate> => {
+    let editor: TemplatePathEditor = {};
     try {
+      const { value, revision, link } = await source();
+      const template = validateContainerTemplate(value, name);
+      editor = {
+        paths: containerTemplatePaths(template),
+        revision,
+        editable: !!revision && !link,
+        ...(link
+          ? { editError: "Template is a link; edit the target file directly" }
+          : {}),
+      };
       return {
         name,
-        template: await prepare(
-          validateContainerTemplate(await source(), name),
-        ),
+        ...editor,
+        template: await prepare(template),
       };
     } catch (error) {
       return {
         name,
+        ...editor,
         error: error instanceof Error ? error.message : String(error),
       };
     }
   };
   const shipped = await read(
     SHIPPED_TEMPLATE.name,
-    () => Promise.resolve(SHIPPED_TEMPLATE),
+    () => Promise.resolve({ value: SHIPPED_TEMPLATE }),
   );
-  const directory = join(
-    env.XDG_CONFIG_HOME || join(env.HOME ?? "", ".config"),
-    "otk/templates",
-  );
+  const directory = containerTemplateDirectory(env);
   const names: string[] = [];
   try {
     for await (const file of Deno.readDir(directory)) {
@@ -215,10 +267,14 @@ export async function readContainerTemplates(
             name: `${name}.toml`,
             error: "Name is reserved for the shipped template",
           }
-          : read(name, async () =>
-            parseTemplate(
-              await Deno.readTextFile(join(directory, `${name}.toml`)),
-            ))
+          : read(name, async () => {
+            const path = join(directory, `${name}.toml`);
+            const link = (await Deno.lstat(path)).isSymlink;
+            const { source, revision } = templateFileContent(
+              await Deno.readFile(path),
+            );
+            return { value: parseTemplate(source), revision, link };
+          })
       ),
     ),
   ];

@@ -5,6 +5,33 @@ import { createCatalogCodecs } from "@otk/protocol";
 import { catalogPending, catalogReadFeedback } from "../catalog-resource.ts";
 import type { CatalogChunk, CatalogPublication } from "@otk/protocol";
 
+Deno.test("an inline catalog lease shares readiness without starting or keeping a global notice", async () => {
+  const notices: (string | undefined)[] = [];
+  const owner = createDirectoryCatalogs({
+    watch: () => ({
+      result: Promise.reject(new Error("Native unavailable")),
+      release() {},
+    }),
+    demand: () => Promise.resolve(),
+    refresh: () => Promise.resolve(),
+    codecs: createCatalogCodecs(),
+    supportsChoice: (kind) => kind === "project",
+    noticed: (_directory, scope, failure) => {
+      notices.push(failure ? scope : undefined);
+    },
+  });
+  const inline = owner.acquire("/p", { inline: true });
+  assertEquals((await inline.view("project").settle()).tag, "failed");
+  assertEquals(notices, []);
+  const regular = owner.acquire("/p");
+  assertEquals(notices, ["watch"]);
+  regular.release();
+  assertEquals(notices, ["watch", undefined]);
+  assertEquals(inline.view("project").state.tag, "failed");
+  inline.release();
+  owner.stop();
+});
+
 Deno.test("a completed catalog kind survives replayed metadata and chunks at its revision", async () => {
   const header: CatalogPublication = {
     directory: "/p",

@@ -101,22 +101,101 @@ async function verify(page, name) {
   });
 }
 
+async function verifyAntigravity(page, name, loginText) {
+  const row = page.getByRole("article", {
+    name: "Antigravity CLI (agy)",
+    exact: true,
+  });
+  await expect(row.getByText("Sign-in needed", { exact: true })).toBeVisible();
+  await capture(page, name, "providers-tools");
+  const previous = loginText.count();
+  await button(row, "Sign in").click();
+  const dialog = page.getByRole("dialog", {
+    name: "Sign in to Antigravity CLI (agy)",
+    exact: true,
+  });
+  const terminal = dialog.getByRole("region", { name: "Sign-in terminal" });
+  await expect(terminal.locator("textarea")).toBeFocused();
+  await expect.poll(loginText.count).toBeGreaterThan(previous);
+  await page.evaluate(() =>
+    new Promise((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))
+    )
+  );
+  await capture(page, name, "antigravity-dialog");
+  await page.keyboard.press("Enter");
+  await expect(dialog.getByText("Signed in", { exact: true })).toBeVisible();
+  await button(dialog, "Done").click();
+  await expect(row.getByText("Signed in", { exact: true })).toBeVisible();
+  expect(await (await fetch(`${witness}/other-tool`)).text()).toBe(
+    "signed-out",
+  );
+}
+
+function observeTerminalOutput(page, text) {
+  let matches = 0;
+  const sockets = new Set();
+  const receive = ({ payload }) => {
+    if (Buffer.isBuffer(payload) && payload.subarray(4).includes(text)) {
+      matches++;
+    }
+  };
+  const connected = (socket) => {
+    sockets.add(socket);
+    socket.on("framereceived", receive);
+  };
+  page.on("websocket", connected);
+  return {
+    count: () => matches,
+    dispose() {
+      page.off("websocket", connected);
+      for (const socket of sockets) socket.off("framereceived", receive);
+    },
+  };
+}
+
+async function verifyStalledProbe(page) {
+  expect((await fetch(`${witness}/stall`, { method: "POST" })).ok).toBe(true);
+  try {
+    const dialog = await open(page);
+    await expect(
+      dialog.getByText("Checking... (last: Signed in)", { exact: true }),
+    ).toBeVisible();
+    await button(dialog, "Cancel").click();
+    await expect(
+      page.getByRole("article", { name: "Antigravity CLI (agy)", exact: true }),
+    ).toBeVisible();
+  } finally {
+    expect((await fetch(`${witness}/unstall`, { method: "POST" })).ok).toBe(
+      true,
+    );
+  }
+}
+
 try {
   const page = await browser.newPage({
     viewport: { width: 1440, height: 1000 },
     reducedMotion: "reduce",
   });
+  const loginText = observeTerminalOutput(
+    page,
+    "Antigravity sign-in (fixture)",
+  );
   await page.goto(base);
   await theme(page, "otk-dark");
   await button(page, "Settings").click();
   await verify(page, "dark");
+  await verifyAntigravity(page, "dark", loginText);
+  await verifyStalledProbe(page);
   if (shots) {
     expect((await fetch(`${witness}/reset`, { method: "POST" })).ok).toBe(true);
     await page.reload();
     await theme(page, "otk-light");
     await button(page, "Settings").click();
     await verify(page, "linen");
+    await verifyAntigravity(page, "linen", loginText);
   }
+  loginText.dispose();
 } finally {
   await browser.close();
 }

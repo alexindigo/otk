@@ -1,13 +1,43 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
 import type { SigningFrame } from "@otk/protocol";
-import { bindProjectSigning, createSigning } from "../signing.ts";
+import {
+  bindProjectSigning,
+  createSigning,
+  signingPickerSelection,
+} from "../signing.ts";
 
 const program = { kind: "program", id: "p" } as const;
 const project = { kind: "project", id: "j" } as const;
 const fallback = { kind: "default", id: "" } as const;
 const local = { holderID: "local", fingerprint: "SHA256:key" };
 const remote = { holderID: "remote", fingerprint: "SHA256:key" };
+
+Deno.test("signing membership and default edits always yield a complete policy", () => {
+  const value = JSON.stringify([remote.holderID, remote.fingerprint]);
+  const pool = [local, remote];
+  const allowed = [local, remote];
+  assertEquals(signingPickerSelection(local, pool, value), undefined);
+  assertEquals(
+    signingPickerSelection(local, pool, { key: value, checked: true }),
+    { ...local, allowed },
+  );
+  assertEquals(signingPickerSelection({ ...local, allowed }, pool, value), {
+    ...remote,
+    allowed,
+  });
+  assertEquals(
+    signingPickerSelection({ ...remote, allowed }, pool, {
+      key: value,
+      checked: false,
+    }),
+    local,
+  );
+  assertEquals(
+    signingPickerSelection(remote, pool, { key: value, checked: false }),
+    "inherit",
+  );
+});
 
 function frame(revision = 1): SigningFrame {
   return {

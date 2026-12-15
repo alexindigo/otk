@@ -63,6 +63,14 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   },
   "signing.peers.accept": { kind: "mutation", pending: "Saving peer access" },
   "execution.set": { kind: "mutation", pending: "Saving execution setting" },
+  "execution.paths.edit": {
+    kind: "mutation",
+    pending: "Saving container paths",
+  },
+  "templates.paths.edit": {
+    kind: "mutation",
+    pending: "Saving template paths",
+  },
   "programs.container": {
     kind: "mutation",
     pending: "Saving container setting",
@@ -464,6 +472,14 @@ export interface InboxRpcMethods {
     params: { instance: string };
     result: true;
   };
+  "execution.paths.edit": {
+    params: import("./programs.ts").ExecutionPathEdit;
+    result: { revision: number };
+  };
+  "templates.paths.edit": {
+    params: import("./programs.ts").TemplatePathEdit;
+    result: { revision: string };
+  };
   "projects.visit": {
     params: { directory: string; active?: boolean };
     result: ProjectRecord | null;
@@ -568,6 +584,7 @@ export interface InboxRequestReceipts {
   "project-order-move": true;
   "program-created": string;
   "program-changed": true;
+  "template-paths-edited": { revision: string };
   "signing-changed": true;
   "project-templates": string[];
   "session-seen": number;

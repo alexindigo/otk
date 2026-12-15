@@ -236,6 +236,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
   let connections: Connections | undefined,
     server: Deno.HttpServer<Deno.NetAddr> | undefined;
   let stopping: Promise<void> | undefined;
+  const starts = new Map<InstanceRuntime, Promise<void>>();
   const stop = (): Promise<void> => {
     for (const owner of instances.values()) owner.retirePublications();
     return stopping ??= Promise.resolve().then(async () => {
@@ -260,6 +261,8 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       await attempt(() => requests?.stop());
       if (bootstrap) await attempt(() => bootstrap!.stop());
       for (const owner of instances.values()) await attempt(() => owner.stop());
+      // Retire the adapters first so a bootstrap waiting on native I/O can return.
+      await Promise.allSettled(starts.values());
       if (server) await attempt(() => server!.shutdown());
       await attempt(() => store.close());
       if (errors.length) {
@@ -394,7 +397,6 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         options.wakeRequestEffects?.(harnessID, generation);
       },
     };
-    const starts = new Map<InstanceRuntime, Promise<void>>();
     const attach = (owner: InstanceRuntime): Promise<void> => {
       const existing = starts.get(owner);
       if (existing) return existing;
@@ -496,6 +498,17 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     });
     options.phase?.("routes-listening");
     check();
+    // Recorded profiles are attach-only and have their own readiness. Neither
+    // they nor the default adapter make the other wait for native bootstrap.
+    if (options.bindInstanceLifecycle) {
+      void Promise.allSettled(
+        [...instances.values()].filter((owner) => owner !== instance).map(
+          attach,
+        ),
+      ).then(() => {
+        if (!stopping) options.phase?.("secondary-initial-attach-settled");
+      }).catch((error) => diagnostic("warn", "Secondary attachment", error));
+    }
     await startInstance(
       instance,
       index,
@@ -509,17 +522,6 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     );
     check();
     options.phase?.("default-adapter-started");
-    // These attach-only probes cannot start a stopped container. Their errors
-    // stay on the affected roster entry and never abort the default service.
-    if (options.bindInstanceLifecycle) {
-      await Promise.all(
-        [...instances.values()].filter((owner) => owner !== instance).map(
-          attach,
-        ),
-      );
-    }
-    check();
-    options.phase?.("secondary-attach-complete");
     return {
       server,
       instances,

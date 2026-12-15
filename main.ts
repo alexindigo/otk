@@ -22,35 +22,48 @@ import { InstanceDigest } from "./core/digest/runtime.ts";
 import type { ServingDiagnostics } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import {
-  type ClaudeExternalRuntime,
   opencodeV2ReadCodecs,
   OpencodeV2ServerAdapter,
   opencodeV2SessionID,
 } from "@otk/harness-opencode-v2-server";
-import { hostClaudeStatus } from "./core/features/host-claude-status.ts";
+import { hostExternalTools } from "./core/features/host-claude-status.ts";
 import {
+  applyPathOverrides,
   bindLegacyOther,
+  containerPathKey,
+  containerTemplatePaths,
   createDockerHarness,
   createDockerProfile,
+  dockerConfigForProfile,
   type DockerProfile,
+  editPathOverrides,
+  effectiveContainerPaths,
   legacyDockerProfile,
   legacyOtherCustody,
   loadContainerTemplates,
+  type LoadedContainerTemplate,
+  mergePathOverrides,
+  protectedContainerPaths,
   recordedDockerConfig,
   recordedDockerProfiles,
   resolveDockerConfig,
   SHIPPED_TEMPLATE,
+  TemplatePathEditError,
+  validateContainerPaths,
+  writeTemplatePaths,
 } from "@otk/harness-opencode-docker";
 import {
   type ExecutionScope,
+  OperationFailure,
   OTHER_CONTAINER_PROGRAM,
-  type SigningScope,
+  type ProgramTemplate,
 } from "@otk/protocol";
 import type { SigningBroker } from "./core/features/signing-broker.ts";
 import {
   installSigning,
   renderGitSigningWrapper,
   signingProcessOwner,
+  signingWrapperVersion,
 } from "@otk/signing";
 import {
   describeContainer,
@@ -58,21 +71,16 @@ import {
   type InstanceDescriptor,
   selectHarness,
 } from "./harness-selection.ts";
-import { ProgramContainerRuntime } from "./core/features/program-container-runtime.ts";
+import {
+  type ContainerPathsPort,
+  ProgramContainerRuntime,
+} from "./core/features/program-container-runtime.ts";
 import { operationDiagnostic } from "./core/requests/failures.ts";
 import {
   startupDigestIdle,
   type StartupPhase,
   startupPhases,
 } from "./core/startup-phases.ts";
-
-export function profileSigningScope(
-  owner: DockerProfile["owner"],
-): SigningScope {
-  return owner.kind === "other"
-    ? { kind: "program", id: OTHER_CONTAINER_PROGRAM }
-    : owner;
-}
 
 async function startHostSigning(
   broker: SigningBroker,
@@ -84,7 +92,6 @@ async function startHostSigning(
   try {
     await broker.open({
       directory: await installSigning(home, "host", uid),
-      required: true,
     });
   } catch (cause) {
     operationDiagnostic(diagnostic, "signing.host", crypto.randomUUID(), cause);
@@ -98,6 +105,36 @@ export function config(): ServiceConfig {
     env: Deno.env.toObject(),
   });
 }
+
+function programTemplate(entry: LoadedContainerTemplate): ProgramTemplate {
+  if ("error" in entry) return entry;
+  const {
+    template: { name, label, opencode, claude, network, mounts },
+    ...editor
+  } = entry;
+  return {
+    ...editor,
+    name,
+    label,
+    opencode: opencode.version,
+    claude: claude?.version,
+    network,
+    mounts,
+  };
+}
+
+function pathEditFailure(error: unknown) {
+  return new OperationFailure(
+    "rejected",
+    error instanceof TemplatePathEditError ? error.code : "invalid-path",
+    error,
+    {
+      reason: error instanceof Error
+        ? error.message
+        : "Cannot save container paths",
+    },
+  );
+}
 export async function start(
   cfg: ServiceConfig,
   diagnostics?: ServingDiagnostics,
@@ -106,7 +143,84 @@ export async function start(
   phase?: StartupPhase,
 ): Promise<CoreServer> {
   const env = Deno.env.toObject();
-  const templates = await loadContainerTemplates(env);
+  let templates = await loadContainerTemplates(env);
+  const home = env.HOME ?? "";
+  const normalizePath = containerPathKey(home);
+  function findTemplate(name: string) {
+    const entry = templates.find((item) => item.name === name);
+    if (!entry || "error" in entry) {
+      throw new Error(entry?.error ?? `Container template ${name} not found`);
+    }
+    return entry;
+  }
+  const pathPort: ContainerPathsPort = {
+    async reload() {
+      templates = await loadContainerTemplates(env);
+      return templates.map(programTemplate);
+    },
+    async edit({ template, field, revision, ...edit }, targets) {
+      try {
+        return await writeTemplatePaths(
+          template,
+          field,
+          edit,
+          revision,
+          env,
+          cfg.state.path,
+          async (candidate) => {
+            for (const overrides of targets) {
+              await validateContainerPaths(
+                applyPathOverrides(candidate, overrides, normalizePath),
+                home,
+                protectedContainerPaths(home, env, cfg.state.path),
+              );
+            }
+          },
+        );
+      } catch (error) {
+        throw pathEditFailure(error);
+      }
+    },
+    async prepare(template, previous, edit) {
+      try {
+        const choice = findTemplate(template);
+        const next = editPathOverrides(previous, edit, normalizePath);
+        await validateContainerPaths(
+          applyPathOverrides(choice.template, next, normalizePath),
+          home,
+          protectedContainerPaths(home, env, cfg.state.path),
+        );
+        return next;
+      } catch (error) {
+        throw pathEditFailure(error);
+      }
+    },
+    merge: (previous, defaults) =>
+      mergePathOverrides(previous, defaults, normalizePath),
+    project(name, overrides) {
+      const paths = templates.find((entry) => entry.name === name)?.paths;
+      return paths && effectiveContainerPaths(paths, overrides, normalizePath);
+    },
+    fingerprint(name, overrides) {
+      const entry = templates.find((entry) => entry.name === name);
+      if (!entry || "error" in entry) return entry?.error;
+      try {
+        const effective = applyPathOverrides(
+          entry.template,
+          overrides,
+          normalizePath,
+        );
+        return JSON.stringify({
+          ...effective,
+          ...containerTemplatePaths(effective),
+        });
+      } catch (error) {
+        return error instanceof Error
+          ? error.message
+          : "Cannot resolve container paths";
+      }
+    },
+  };
   phase?.("templates-loaded");
   const selected = await selectHarness(cfg.harness, env, signal);
   phase?.("harness-selected");
@@ -115,15 +229,34 @@ export async function start(
   let instances: InstanceRegistry<InstanceDescriptor>;
   let signing: SigningBroker;
   let signingUid: number;
-  function bindProfile(profile: DockerProfile) {
+  function bindProfile(profile: DockerProfile, recorded = false) {
     const descriptor = describeContainer(cfg.state.path, profile, env);
     const { digest, makeInner, transcript } = v2(descriptor);
     const lifecycle = createDockerHarness({
       config: descriptor.docker,
       statePath: cfg.state.path,
       attachOnly: true,
+      async initialConfig() {
+        const choice = findTemplate(profile.templateSnapshot.name);
+        const overrides = programContainers.pathOverrides({
+          instance: profile.key,
+        });
+        const effective = applyPathOverrides(
+          choice.template,
+          overrides,
+          normalizePath,
+        );
+        await validateContainerPaths(
+          effective,
+          home,
+          protectedContainerPaths(home, env, cfg.state.path),
+        );
+        return dockerConfigForProfile(profile, env, effective);
+      },
       makeInner,
       loadTemplates: () => loadContainerTemplates(env),
+      pathOverrides: () =>
+        programContainers.pathOverrides({ instance: descriptor.id }),
       templateStatus(update) {
         programContainers.publishTemplateStatus(
           descriptor.id,
@@ -136,9 +269,7 @@ export async function start(
       },
       signing: {
         wrapper: renderGitSigningWrapper("container"),
-        hasKey() {
-          return signing.hasKey(profileSigningScope(profile.owner));
-        },
+        wrapperVersion: signingWrapperVersion,
         async open({ home, ...placement }) {
           return signing.open({
             ...placement,
@@ -160,45 +291,46 @@ export async function start(
       generation: profile.generation,
       template: profile.templateSnapshot.name,
       templateLabel: profile.templateSnapshot.label,
-    });
+    }, recorded);
   }
   const programContainers: ProgramContainerRuntime =
     new ProgramContainerRuntime(
       SHIPPED_TEMPLATE.name,
-      templates.map((entry) => {
-        if ("error" in entry) return entry;
-        const { name, label, opencode, claude, network, mounts } =
-          entry.template;
-        return {
-          name,
-          label,
-          opencode: opencode.version,
-          claude: claude?.version,
-          network,
-          mounts,
-        };
-      }),
+      templates.map(programTemplate),
       undefined,
-      async ({ scope, template }, generation, signal) => {
-        const choice = templates.find((entry) => entry.name === template);
-        if (!choice || "error" in choice) {
-          throw new Error(
-            choice
-              ? `Container template ${template}: ${choice.error}`
-              : `Container template ${template} not found`,
+      async ({ scope, template }, generation, signal, paths) => {
+        const choice = findTemplate(template);
+        let recipe = choice.template;
+        try {
+          const candidate = applyPathOverrides(
+            recipe,
+            paths?.overrides ?? [],
+            normalizePath,
           );
+          await validateContainerPaths(
+            candidate,
+            home,
+            protectedContainerPaths(home, env, cfg.state.path),
+          );
+          recipe = candidate;
+        } catch {
+          // Keep the new profile and its inherited intents even if the file
+          // disappeared or the new template conflicts. Explicit Start reports
+          // the current validation error before launch or Podman mutation.
         }
         const profile = await createDockerProfile(
-          choice.template,
+          recipe,
           scope,
           generation,
           cfg.state.path,
           env,
         );
         signal.throwIfAborted();
+        paths?.materialize(profile.key);
         return bindProfile(profile);
       },
       diagnostic,
+      pathPort,
     );
   function v2(instance: Exclude<InstanceDescriptor, { kind: "opencode-v1" }>) {
     const { native } = instance;
@@ -230,7 +362,12 @@ export async function start(
     }
     let dispatchReportAt = 0;
     const transcript = new TranscriptPublication(cfg.messages);
-    const makeInner = (_paths?: unknown, claude?: ClaudeExternalRuntime) =>
+    const makeInner = (
+      _paths?: unknown,
+      externalTools?: Parameters<
+        Parameters<typeof createDockerHarness>[0]["makeInner"]
+      >[1],
+    ) =>
       new OpencodeV2ServerAdapter(
         {
           serviceFile: native.serviceFile,
@@ -239,7 +376,7 @@ export async function start(
           digest: cfg.digest,
           catalogs: cfg.catalogs,
           attachments: cfg.attachments,
-          claude: claude ?? { status: hostClaudeStatus },
+          externalTools: externalTools ?? hostExternalTools(),
         },
         transcript,
         "initialService" in native ? native.initialService : undefined,
@@ -375,7 +512,7 @@ export async function start(
   }
   for (const profile of recorded) {
     try {
-      bindProfile(profile);
+      bindProfile(profile, true);
     } catch (error) {
       invalid(profile.key, error);
     }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export const signingWrapperMarker = "# OTK-managed Git SSH signing wrapper";
+export const signingWrapperVersion = 2;
 
 /** Generate the same POSIX shell client for host, live homes and launch binds. */
 export function renderGitSigningWrapper(target: "host" | "container"): string {
@@ -32,13 +33,46 @@ checkout_request() {
   root=$(git rev-parse --path-format=absolute --show-toplevel) || fail 'cannot find Git checkout'
   common=$(git rev-parse --path-format=absolute --git-common-dir) || fail 'cannot find Git common directory'
   find_broker
+  requested=$(requested_fingerprint) || exit 1
   result=$(curl -q --silent --show-error --noproxy '*' --max-time 10 -G \
     --unix-socket "$broker" --data-urlencode "root=$root" \
-    --data-urlencode "common=$common" "http://otk-signing/$1") || fail 'broker unavailable'
+    --data-urlencode "common=$common" --data-urlencode "fingerprint=$requested" \
+    "http://otk-signing/$1") || fail 'broker unavailable'
   { IFS= read -r decision; IFS= read -r detail; IFS= read -r key || :; } <<OTK_SIGNING_REPLY
 $result
 OTK_SIGNING_REPLY
   [ "$decision" != error ] || fail "$detail"
+}
+
+requested_fingerprint() {
+  reference=$(git config --includes --get user.signingKey) || {
+    status=$?
+    [ "$status" -eq 1 ] || fail 'cannot read Git user.signingKey'
+    printf '%s\\n' default
+    return
+  }
+  [ -n "$reference" ] || fail 'user.signingKey is set but empty'
+  case "$reference" in
+    key::*) info=$(printf '%s\\n' "\${reference#key::}" | ssh-keygen -E sha256 -lf - 2>/dev/null) ;;
+    'ssh-'*' '*|'ecdsa-'*' '*|'sk-'*' '*)
+      info=$(printf '%s\\n' "$reference" | ssh-keygen -E sha256 -lf - 2>/dev/null) ;;
+    *)
+      path=$(git config --includes --type=path --get user.signingKey) ||
+        fail "cannot resolve user.signingKey: $reference"
+      [ -f "$path" ] || fail "cannot resolve user.signingKey: $reference"
+      info=$(ssh-keygen -E sha256 -lf "$path" 2>/dev/null) ;;
+  esac || fail "cannot resolve user.signingKey: $reference"
+  case "$info" in
+    *'
+'*) fail "user.signingKey points to more than one key: $reference" ;;
+  esac
+  IFS=' ' read -r bits fingerprint rest <<OTK_FINGERPRINT
+$info
+OTK_FINGERPRINT
+  case "$fingerprint" in
+    SHA256:*) printf '%s\\n' "$fingerprint" ;;
+    *) fail "cannot resolve user.signingKey: $reference" ;;
+  esac
 }
 
 sign() {
@@ -55,7 +89,6 @@ sign() {
   done
   [ "$namespace" = git ] && [ "$seen_key" -eq 1 ] || fail 'expected Git SSHSIG signing'
   checkout_request sign
-  [ "$decision" != pass ] || return 2
   [ "$decision" = sign ] || fail 'invalid signing broker response'
   case "$detail" in a-??????????) ;; *) fail 'invalid restricted socket' ;; esac
   case "$detail" in */*|*..*) fail 'invalid restricted socket' ;; esac
@@ -80,10 +113,7 @@ dispatch() {
     -Y:verify|-Y:find-principals|-Y:check-novalidate) unset SSH_AUTH_SOCK; exec ssh-keygen "$@" ;;
     -Y:sign)
       shift 2
-      if sign "$@"; then return; else status=$?; fi
-      [ "$status" -eq 2 ] || exit "$status"
-      unset SSH_AUTH_SOCK
-      exec ssh-keygen -Y sign "$@" ;;
+      sign "$@" ;;
     *) fail 'unsupported ssh-keygen operation' ;;
   esac
 }

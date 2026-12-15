@@ -8,6 +8,10 @@ import {
 } from "@std/assert";
 import { join } from "@std/path";
 import {
+  renderGitSigningWrapper,
+  signingWrapperMarker,
+} from "../git-wrapper.ts";
+import {
   captureOwnedSocket,
   checkDirectoryOwner,
   installSigning,
@@ -97,5 +101,30 @@ Deno.test("socket cleanup retires only the recorded filesystem identity", async 
     assertEquals(await Deno.readTextFile(path), "not a socket");
   } finally {
     await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("managed wrappers upgrade atomically without replacing an already current file", async () => {
+  const home = await Deno.makeTempDir({ dir: Deno.env.get("TMPDIR") });
+  try {
+    const uid = await signingProcessOwner(home);
+    await installSigning(home, "container", uid);
+    const path = join(home, ".local/bin/git-ssh-sign");
+    const legacy = `#!/bin/sh\n${signingWrapperMarker}\nexit 0\n`;
+    await Deno.writeTextFile(path, legacy);
+    using opened = await Deno.open(path, { read: true });
+    const before = await opened.stat();
+    await installSigning(home, "container", uid);
+    const after = await Deno.lstat(path);
+    assertNotEquals(after.ino, before.ino);
+    assertEquals((await opened.stat()).size, legacy.length);
+    assertEquals(
+      await Deno.readTextFile(path),
+      renderGitSigningWrapper("container"),
+    );
+    await installSigning(home, "container", uid);
+    assertEquals((await Deno.lstat(path)).ino, after.ino);
+  } finally {
+    await Deno.remove(home, { recursive: true });
   }
 });

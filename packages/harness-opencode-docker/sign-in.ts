@@ -32,7 +32,7 @@ def launch(marker):
             if handle.read():
                 return 1
             # The signaler cannot observe the PID before the command has spawned.
-            child = subprocess.Popen(['claude', 'auth', 'login', '--claudeai'])
+            child = subprocess.Popen(sys.argv[1:-2])
             handle.write(str(leader))
     except FileNotFoundError:
         return 1
@@ -77,7 +77,7 @@ def retire(marker, token, action):
         return 3
 
 def main():
-    action, token = sys.argv[1:]
+    action, token = sys.argv[-2:]
     if not re.fullmatch(r'[a-f0-9-]{36}', token):
         return 2
     directory = pathlib.Path.home() / '.otk-sign-in'
@@ -119,6 +119,7 @@ export function containerSignIn(
   home: string,
   active: Set<SignInTerminalLaunch>,
   current: () => boolean,
+  argv: readonly string[] = ["claude", "auth", "login", "--claudeai"],
 ): SignInTerminalLaunch {
   const token = crypto.randomUUID();
   const command = ["python3", "-c", signInProgram];
@@ -167,6 +168,7 @@ export function containerSignIn(
       "TERM=xterm-256color",
       id,
       ...command,
+      ...argv,
       "launch",
       token,
     ],

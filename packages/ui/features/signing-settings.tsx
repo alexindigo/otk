@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { For, Show } from "solid-js";
-import type { ActionControl, Signing, SigningPickerView } from "@otk/client";
+import type {
+  ActionControl,
+  Signing,
+  SigningPickerIntent,
+  SigningPickerView,
+} from "@otk/client";
 import ActionButton from "../components/ActionButton.tsx";
 import { SettingsToggle } from "../components/PreferenceControls.tsx";
 import SigningPicker from "../components/SigningPicker.tsx";
@@ -19,7 +24,7 @@ export default function SigningSettings(props: {
   removeAction(id: string): ActionControl;
   onAccept(value: boolean): void;
   onVolunteer(sourceID: string, fingerprint: string, value: boolean): void;
-  onPick(value: string): void;
+  onPick(value: SigningPickerIntent): void;
   retryAction: ActionControl;
 }) {
   return (

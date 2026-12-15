@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { basename, dirname, isAbsolute, join, relative } from "@std/path";
 import { encodeBase64 } from "@std/encoding/base64";
-import type { SigningKeyRef, SigningScope } from "@otk/protocol";
+import type { DesiredSigning, SigningKeyRef } from "@otk/protocol";
 import {
   captureOwnedSocket,
   openRestrictedAgent,
@@ -14,7 +14,6 @@ import type { SigningFeature } from "./signing.ts";
 export interface SigningProfile {
   directory: SigningDirectory;
   mounts?: readonly string[];
-  required: boolean;
 }
 
 export interface SigningBrokerLease {
@@ -134,7 +133,7 @@ export function signingProject(
 
 interface BrokerPolicy {
   project(checkout: SigningCheckout): string | undefined;
-  desired(project: string): SigningKeyRef | undefined;
+  desired(project: string): DesiredSigning | undefined;
   pin(ref: SigningKeyRef): Uint8Array | undefined;
   sign(
     ref: SigningKeyRef,
@@ -147,6 +146,31 @@ function reply(...lines: string[]): Response {
   return new Response(
     lines.map((line) => line.replaceAll(/[\r\n\0]/g, " ")).join("\n") + "\n",
   );
+}
+
+export function chooseSigningKey(
+  policy: DesiredSigning,
+  requested: string,
+): SigningKeyRef {
+  const { key, source } = policy;
+  const matches = requested === "default"
+    ? [key]
+    : (key.allowed ?? [key]).filter((candidate) =>
+      candidate.fingerprint === requested
+    );
+  const [ref] = matches;
+  if (matches.length === 1) {
+    return { holderID: ref.holderID, fingerprint: ref.fingerprint };
+  }
+  const scope = source.kind === "default"
+    ? "the server default"
+    : `${source.kind} ${source.id}`;
+  if (matches.length > 1) {
+    throw new Error(
+      `Signing key ${requested} has multiple holders in ${scope}`,
+    );
+  }
+  throw new Error(`Signing key ${requested} is not allowed by ${scope}`);
 }
 
 export async function answerSigningRequest(
@@ -172,6 +196,18 @@ export async function answerSigningRequest(
   ) {
     return reply("error", "Unknown signing broker operation");
   }
+  const requested = url.searchParams.get("fingerprint");
+  if (requested === null) {
+    return reply(
+      "error",
+      'Outdated Git signing wrapper. Use "Apply template changes" on the program row in Settings.',
+    );
+  }
+  if (
+    requested !== "default" && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(requested)
+  ) {
+    return reply("error", "Invalid Git signing fingerprint");
+  }
   try {
     const checkout = await admitSigningCheckout(
       {
@@ -183,12 +219,11 @@ export async function answerSigningRequest(
     );
     const project = policy.project(checkout);
     if (!project) return reply("error", "Unknown signing checkout");
-    const ref = policy.desired(project);
-    if (!ref) {
-      return profile.required || url.pathname === "/key"
-        ? reply("error", `no OTK signing key selected for ${checkout.root}`)
-        : reply("pass");
+    const desired = policy.desired(project);
+    if (!desired) {
+      return reply("error", `no OTK signing key selected for ${checkout.root}`);
     }
+    const ref = chooseSigningKey(desired, requested);
     const key = policy.pin(ref);
     if (!key) {
       return reply(
@@ -273,10 +308,6 @@ export class SigningBroker {
   #closed = false;
   constructor(readonly feature: SigningFeature) {}
 
-  hasKey(scope: SigningScope): boolean {
-    return !!this.feature.policy.forScope(this.feature.user(), scope);
-  }
-
   async open(profile: SigningProfile): Promise<SigningBrokerLease> {
     if (this.#closed) throw new Error("Signing broker is stopping");
     const { user, policy } = this.feature;
@@ -289,7 +320,7 @@ export class SigningBroker {
         );
       },
       desired(project) {
-        return policy.forScope(user(), { kind: "project", id: project })?.key;
+        return policy.forScope(user(), { kind: "project", id: project });
       },
       pin(ref) {
         return feature.pin(ref);

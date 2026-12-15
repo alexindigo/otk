@@ -6,19 +6,34 @@ import type {
 } from "@otk/protocol";
 import { OperationFailure } from "@otk/protocol";
 import { setTimeout as delay } from "node:timers/promises";
-import { type DockerConfig, validateMounts } from "./config.ts";
+import { type DockerConfig, templateOf, validateMounts } from "./config.ts";
 import { type PodmanRunner, runPodman } from "./podman.ts";
 import { containerSignIn } from "./sign-in.ts";
-import { register, removeFile, writePrivate } from "./registration.ts";
+import {
+  register,
+  RegistrationMismatch,
+  removeFile,
+  writePrivate,
+} from "./registration.ts";
 import { ensureReleases, type ReleaseFiles } from "./releases.ts";
 import { type TemplateUpdate, templateUpdate } from "./template-changes.ts";
-import type { LoadedContainerTemplate } from "./template.ts";
+import type { PathOverride } from "./path-overrides.ts";
 import {
-  compatibilitySigningProgram,
+  openCodePublishArgs,
+  openCodeRouteURL,
+  planOpenCodeRoute,
+  readOpenCodePublication,
+} from "./tcp-routes.ts";
+import {
+  type LoadedContainerTemplate,
+  validateContainerTemplate,
+} from "./template.ts";
+import {
   type DockerSigning,
   launchSigningProgram,
-  signingLaunchEnvironment,
+  legacySigningEnvironment,
 } from "./signing.ts";
+import { mergeGitConfig, renderGitConfigEnv } from "./git-config.ts";
 import {
   launchFingerprint,
   type LaunchSnapshot,
@@ -27,11 +42,11 @@ import {
   saveSnapshot,
   validContainerID,
 } from "./snapshot.ts";
+import { VerificationUnavailable, verifyPodmanRead } from "./verification.ts";
 
 const nativeDb = ".local/share/opencode/opencode.db";
 const nativeTmp = ".cache/opencode/tmp";
 const nativeBinary = "/usr/local/lib/otk/opencode";
-const pastaPort = 4096;
 type Bind = readonly [string, "ro" | "rw"];
 type PreparedLaunch = { binds: readonly Bind[]; releases: ReleaseFiles };
 const cliWrapper = `#!/bin/sh
@@ -69,6 +84,7 @@ async function preparePrivateHome(
   home: string,
   privateHome: string,
   destinations: readonly string[],
+  fileDestinations: readonly string[],
 ): Promise<void> {
   const dirs = new Set([
     ".config",
@@ -109,11 +125,46 @@ async function preparePrivateHome(
       await mkdir(path);
     }
   }
+  for (const dest of fileDestinations) {
+    const rel = relative(home, dest);
+    if (!rel || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) {
+      continue;
+    }
+    const target = join(privateHome, rel);
+    try {
+      const file = await Deno.open(target, {
+        write: true,
+        createNew: true,
+        mode: 0o600,
+      });
+      file.close();
+    } catch (error) {
+      if (!(error instanceof Deno.errors.AlreadyExists)) throw error;
+      if (!(await Deno.lstat(target)).isFile) {
+        throw new Error(
+          `Docker private home path is not a real file: ${target}`,
+        );
+      }
+    }
+  }
+}
+
+async function prepareBindDestinations(binds: readonly Bind[]) {
+  const dirs: string[] = [];
+  const files: string[] = [];
+  for (const [path, mode] of binds) {
+    if (mode === "ro" && (await Deno.stat(path)).isFile) {
+      dirs.push(dirname(path));
+      files.push(path);
+    } else dirs.push(path);
+  }
+  return { dirs, files };
 }
 
 export type DockerStatus = ProgramContainerStatus;
 
 export interface InstancePorts {
+  initialConfig?: () => Promise<DockerConfig>;
   runner?: PodmanRunner;
   fetcher?: typeof fetch;
   releases?: typeof ensureReleases;
@@ -123,15 +174,6 @@ export interface InstancePorts {
   log?: (level: "info" | "warn", message: string) => void;
   status?: (status: DockerStatus, cause?: unknown) => void;
   signing?: DockerSigning;
-}
-
-function freePort(): number {
-  const listener = Deno.listen({ hostname: "127.0.0.1", port: 0 });
-  try {
-    return listener.addr.port;
-  } finally {
-    listener.close();
-  }
 }
 
 async function exists(path: string): Promise<boolean> {
@@ -151,9 +193,6 @@ interface ContainerInspection {
   Mounts: { Type: string; Source: string; Destination: string; RW: boolean }[];
 }
 
-const endpoint = ({ port }: LaunchSnapshot) => `http://127.0.0.1:${port}`;
-const cliEndpoint = ({ port, containerPort }: LaunchSnapshot) =>
-  `http://127.0.0.1:${containerPort ?? port}`;
 const exited = ({ State }: ContainerInspection) =>
   State.Running === false && ["exited", "stopped"].includes(State.Status);
 
@@ -192,14 +231,24 @@ export class DockerInstance {
     return this.#port !== undefined;
   }
 
+  get runningContainerID(): string | undefined {
+    return this.running ? this.#snapshot?.id : undefined;
+  }
+
   get network(): DockerConfig["network"] {
     return (this.#snapshot?.config ?? this.#config).network;
   }
 
   async templateUpdate(
     templates: readonly LoadedContainerTemplate[],
+    overrides?: readonly PathOverride[],
   ): Promise<TemplateUpdate | undefined> {
-    return await templateUpdate(await loadSnapshot(this.#config), templates);
+    return await templateUpdate(
+      await loadSnapshot(this.#config),
+      templates,
+      this.#ports.signing?.wrapperVersion,
+      overrides,
+    );
   }
 
   /** Reuse the exact ownership, registration and signing checks used by Start/Stop. */
@@ -210,12 +259,12 @@ export class DockerInstance {
   ): Promise<void> {
     const snapshot = await loadSnapshot(this.#config);
     if (!snapshot) throw new NeedsRecovery("No recorded container launch");
-    const container = await this.#findContainer(snapshot);
+    const container = await this.#findContainer(snapshot, signal);
     if (container) await this.#identity(container, snapshot);
     const running = container?.State.Status === "running" &&
       container.State.Running;
     if (running) {
-      await this.#verifyRunningLaunch(snapshot, container);
+      await this.#verifyRunningLaunch(snapshot, container, signal);
       await this.#verifyRegistration(snapshot, signal);
       await requireIdle(activeSessions, signal);
     } else if (container && !exited(container)) {
@@ -286,28 +335,31 @@ export class DockerInstance {
     ];
   }
 
-  claudeStatus(signal: AbortSignal): Promise<{ code: number; stdout: string }> {
-    if (!this.running) return Promise.resolve({ code: 125, stdout: "" });
+  externalStatus(
+    argv: readonly string[],
+    signal: AbortSignal,
+  ): ReturnType<PodmanRunner> {
+    const id = this.runningContainerID;
+    if (!id) return Promise.resolve({ code: 125, stdout: "", stderr: "" });
     return this.#run([
       "exec",
       "-w",
       this.#config.home,
-      this.#name,
-      "claude",
-      "auth",
-      "status",
+      id,
+      ...argv,
     ], { signal });
   }
 
-  claudeSignIn(): SignInTerminalLaunch | undefined {
-    const id = this.#snapshot?.id;
-    if (!this.running || !id) return;
+  externalSignIn(argv: readonly string[]): SignInTerminalLaunch | undefined {
+    const id = this.runningContainerID;
+    if (!id) return;
     return containerSignIn(
       this.#run,
       id,
       this.#config.home,
       this.#signIns,
-      () => this.running && this.#snapshot?.id === id,
+      () => this.runningContainerID === id,
+      argv,
     );
   }
 
@@ -373,7 +425,6 @@ export class DockerInstance {
       this.#signing = await signing.open({
         home: this.#paths.home,
         mounts: [...mounts, ...shared, ...readonly],
-        required: snapshot.signing?.compatibility === true,
       });
     } catch (error) {
       this.#warn(error);
@@ -392,12 +443,12 @@ export class DockerInstance {
     try {
       await this.stop();
       const snapshot = await loadSnapshot(this.#config);
-      const container = await this.#findContainer(snapshot);
+      const container = await this.#findContainer(snapshot, signal);
       if (!snapshot) throw new NeedsRecovery("No recorded container launch");
       if (container) await this.#identity(container, snapshot);
       signal.throwIfAborted();
       if (container?.State.Status === "running" && container.State.Running) {
-        await this.#verifyRunningLaunch(snapshot, container);
+        await this.#verifyRunningLaunch(snapshot, container, signal);
         await this.#verifyRegistration(snapshot, signal);
         signal.throwIfAborted();
         await this.#command(["stop", "-t", "10", container.Id]);
@@ -421,7 +472,7 @@ export class DockerInstance {
       try {
         const result = await this.#run(["wait", id], { signal });
         signal.throwIfAborted();
-        const container = await this.#inspect(id);
+        const container = await this.#inspect(id, signal);
         signal.throwIfAborted();
         if (container && container.Id !== id) {
           throw new NeedsRecovery("Watcher could not verify its container ID");
@@ -477,7 +528,7 @@ export class DockerInstance {
   }
 
   #statusFailure(error: unknown, signal: AbortSignal): void {
-    if (!signal.aborted) {
+    if (!signal.aborted && !(error instanceof VerificationUnavailable)) {
       this.#ports.status?.(
         error instanceof NeedsRecovery ? "needs-recovery" : "error",
         error,
@@ -493,11 +544,11 @@ export class DockerInstance {
     signal.throwIfAborted();
     const snapshot = this.#snapshot = await loadSnapshot(this.#config);
     const cfg = snapshot?.config ?? this.#config;
-    const container = await this.#findContainer(snapshot);
+    const container = await this.#findContainer(snapshot, signal, attachOnly);
     if (container) {
       await this.#identity(container, snapshot);
       if (container.State.Status === "running" && container.State.Running) {
-        await this.#verifyRunningLaunch(snapshot!, container);
+        await this.#verifyRunningLaunch(snapshot!, container, signal);
         await this.#admit(snapshot!, signal, "reattach");
         return;
       }
@@ -516,7 +567,11 @@ export class DockerInstance {
         signal.throwIfAborted();
         await this.#save({ ...snapshot!, stopped: false });
         await this.#command(["start", container.Id]);
-        const started = await this.#readPublishedPort(snapshot!, container.Id);
+        const started = await readOpenCodePublication(
+          this.#run,
+          snapshot!,
+          container.Id,
+        );
         await this.#save(started);
         await this.#admit(started, signal, "reuse");
         return;
@@ -525,28 +580,59 @@ export class DockerInstance {
       // Podman refuses removal. The same-name run never replaces a live ID.
       await this.#command(["rm", container.Id]);
     }
-    const started = await this.#launch(cfg, signal);
+    // A legacy container can keep its old recipe through Podman Start. If
+    // there is no reusable ID, materialize a current recipe, not old mounts.
+    const launch = snapshot?.legacy
+      ? {
+        ...cfg,
+        gitConfig: mergeGitConfig(
+          cfg.home,
+          cfg.git_config,
+        ),
+      }
+      : snapshot
+      ? cfg
+      : await (this.#ports.initialConfig?.() ?? cfg);
+    const started = await this.#launch(launch, signal);
     await this.#admit(started, signal, "launch");
   }
 
-  async #inspect(id: string): Promise<ContainerInspection | undefined> {
-    if (!await this.#exists("container", id)) return undefined;
-    const output = await this.#command(["container", "inspect", id]);
+  async #inspect(
+    id: string,
+    signal: AbortSignal,
+    attachOnly = false,
+  ): Promise<ContainerInspection | undefined> {
+    if (!await this.#exists("container", id, signal, attachOnly)) {
+      return undefined;
+    }
+    const args = ["container", "inspect", id] as const;
+    const output = attachOnly
+      ? (await this.#verifyContainerRead(args, signal)).stdout
+      : await this.#command(args, { signal });
+    signal.throwIfAborted();
     try {
       const [container] = JSON.parse(output) as ContainerInspection[];
       if (!validContainerID(container?.Id)) throw new Error();
       return container;
     } catch {
+      if (attachOnly) {
+        throw new VerificationUnavailable(
+          "Podman container inspect returned no valid container ID",
+        );
+      }
       throw new NeedsRecovery("Cannot verify the inspected container ID");
     }
   }
 
   async #findContainer(
-    snapshot?: LaunchSnapshot,
+    snapshot: LaunchSnapshot | undefined,
+    signal: AbortSignal,
+    attachOnly = false,
   ): Promise<ContainerInspection | undefined> {
-    const container = await this.#inspect(this.#name);
+    const container = await this.#inspect(this.#name, signal, attachOnly);
     if (
-      !container && snapshot?.id && await this.#exists("container", snapshot.id)
+      !container && snapshot?.id &&
+      await this.#exists("container", snapshot.id, signal, attachOnly)
     ) {
       throw new NeedsRecovery(
         "Recorded container exists under a different name",
@@ -599,12 +685,15 @@ export class DockerInstance {
     return container.Config?.Labels?.["otk.launch"] ===
         await launchFingerprint(snapshot) &&
       env?.includes(`OPENCODE_PASSWORD=${snapshot.password}`) &&
-      env.includes(`OTK_OPENCODE_SERVER=${cliEndpoint(snapshot)}`);
+      env.includes(
+        `OTK_OPENCODE_SERVER=${openCodeRouteURL(snapshot, "instance")}`,
+      );
   }
 
   async #verifyRunningLaunch(
     snapshot: LaunchSnapshot,
     container: ContainerInspection,
+    signal: AbortSignal,
   ): Promise<void> {
     if (!await this.#matches(snapshot, container)) {
       throw new NeedsRecovery(
@@ -612,7 +701,13 @@ export class DockerInstance {
       );
     }
     if (
-      (await this.#readPublishedPort(snapshot, container.Id)).port !==
+      (await readOpenCodePublication(
+        this.#run,
+        snapshot,
+        container.Id,
+        { signal, redact: (text) => this.#redact(text) },
+      ))
+        .port !==
         snapshot.port
     ) {
       throw new NeedsRecovery(
@@ -624,11 +719,12 @@ export class DockerInstance {
   async #verifyRegistration(snapshot: LaunchSnapshot, signal: AbortSignal) {
     try {
       return await this.#register(snapshot, signal, true);
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
-      throw new NeedsRecovery(
-        "Cannot verify the running container registration",
-      );
+      if (error instanceof RegistrationMismatch) {
+        throw new NeedsRecovery(error.message, { cause: error });
+      }
+      throw error;
     }
   }
 
@@ -644,13 +740,15 @@ export class DockerInstance {
     await writePrivate(
       this.#paths.env,
       [
-        ...signingLaunchEnvironment(
-          cfg.env,
-          snapshot.signing?.compatibility === true,
-        ),
+        ...(snapshot.legacy
+          ? legacySigningEnvironment(
+            cfg.env,
+            snapshot.legacy.schema === 2 && snapshot.legacy.compatibility,
+          )
+          : [...cfg.env, ...renderGitConfigEnv(cfg.gitConfig)]),
         `HOME=${home}`,
         `OPENCODE_PASSWORD=${snapshot.password}`,
-        `OTK_OPENCODE_SERVER=${cliEndpoint(snapshot)}`,
+        `OTK_OPENCODE_SERVER=${openCodeRouteURL(snapshot, "instance")}`,
         `OPENCODE_DB=${join(home, nativeDb)}`,
         ...(cfg.env.some((entry) => entry.startsWith("TMPDIR="))
           ? []
@@ -665,12 +763,13 @@ export class DockerInstance {
   #register(snapshot: LaunchSnapshot, signal: AbortSignal, verify = false) {
     return register(
       this.#paths.serviceFile,
-      endpoint(snapshot),
+      openCodeRouteURL(snapshot, "host"),
       snapshot.password,
       signal,
       this.#ports.readyTimeout ?? (verify ? 5_000 : 60_000),
       this.#ports.fetcher ?? fetch,
       verify,
+      (text) => this.#redact(text),
     );
   }
 
@@ -750,6 +849,8 @@ export class DockerInstance {
     signal: AbortSignal,
   ): Promise<PreparedLaunch> {
     const paths = this.#paths;
+    // A recorded template can still have legacy raw Git env, but no new launch can.
+    validateContainerTemplate(templateOf(cfg), cfg.name);
     await validateMounts(cfg);
     const releases = await (this.#ports.releases ?? ensureReleases)(
       cfg,
@@ -762,10 +863,11 @@ export class DockerInstance {
     ];
     // Podman otherwise creates missing mount points as container root on
     // the private home bind. Prepare them on every launch as the OTK user.
+    const { dirs, files } = await prepareBindDestinations(binds);
     await preparePrivateHome(cfg.home, paths.home, [
-      ...binds.map(([path]) => path),
+      ...dirs,
       ...(cfg.opencode_config ? [dirname(cfg.opencode_config)] : []),
-    ]);
+    ], files);
     return { binds, releases };
   }
 
@@ -778,11 +880,8 @@ export class DockerInstance {
     const { binds, releases } = prepared ??
       await this.#prepareLaunch(cfg, signal);
     signal.throwIfAborted();
-    // Host networking has no port publishing. Preserve its direct loopback bind.
-    const containerPort = cfg.network === "pasta" ? pastaPort : undefined;
-    const port = containerPort === undefined
-      ? (this.#ports.choosePort ?? freePort)()
-      : 0;
+    const route = planOpenCodeRoute(cfg.network, this.#ports.choosePort);
+    const { port, containerPort } = route;
     const password = crypto.getRandomValues(new Uint8Array(32)).toHex();
     const snapshot: LaunchSnapshot = {
       config: cfg,
@@ -790,9 +889,7 @@ export class DockerInstance {
       containerPort,
       password,
       stopped: false,
-      ...(this.#ports.signing
-        ? { signing: { compatibility: this.#ports.signing.hasKey() } }
-        : {}),
+      wrapperVersion: this.#ports.signing?.wrapperVersion,
     };
     const cidDir = await Deno.makeTempDir({
       dir: paths.control,
@@ -831,9 +928,7 @@ export class DockerInstance {
         cid,
         "--workdir",
         cfg.mounts[0],
-        ...(containerPort === undefined
-          ? []
-          : ["-p", `127.0.0.1::${containerPort}`]),
+        ...openCodePublishArgs(snapshot),
       ];
       const mount = (source: string, dest: string, mode: "ro" | "rw") =>
         args.push("-v", `${source}:${dest}:${mode}`);
@@ -841,18 +936,14 @@ export class DockerInstance {
       for (const [path, mode] of binds) mount(path, path, mode);
       mount(releases.opencode, nativeBinary, "ro");
       mount(paths.cli, "/usr/local/bin/opencode", "ro");
-      if (snapshot.signing) {
+      if (this.#ports.signing) {
         const wrapper = join(paths.control, "otk-git-sign");
         await writePrivate(
           wrapper,
-          this.#ports.signing!.wrapper,
+          this.#ports.signing.wrapper,
           0o700,
         );
         mount(wrapper, launchSigningProgram, "ro");
-        // Only opted-in launches may shadow the image's own compatibility signer.
-        if (snapshot.signing.compatibility) {
-          mount(wrapper, compatibilitySigningProgram, "ro");
-        }
       }
       if (releases.claude) {
         mount(releases.claude, "/usr/local/bin/claude", "ro");
@@ -864,17 +955,17 @@ export class DockerInstance {
         "--entrypoint",
         nativeBinary,
         cfg.image,
-        "serve",
-        "--hostname",
-        cfg.network === "host" ? "127.0.0.1" : "0.0.0.0",
-        "--port",
-        String(containerPort ?? port),
+        ...route.args,
       ]);
       if (!validContainerID(result)) {
         throw new Error("Podman run returned no container ID");
       }
       await this.#save({ ...snapshot, id: result });
-      const started = await this.#readPublishedPort(this.#snapshot!, result);
+      const started = await readOpenCodePublication(
+        this.#run,
+        this.#snapshot!,
+        result,
+      );
       if (started !== this.#snapshot) await this.#save(started);
       return started;
     } catch (error) {
@@ -890,32 +981,31 @@ export class DockerInstance {
     }
   }
 
-  async #readPublishedPort(
-    snapshot: LaunchSnapshot,
+  async #exists(
+    type: "container",
     id: string,
-  ): Promise<LaunchSnapshot> {
-    if (snapshot.containerPort === undefined) return snapshot;
-    const mapping = await this.#run([
-      "port",
-      id,
-      `${snapshot.containerPort}/tcp`,
-    ]);
-    const match = /^127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(
-      mapping.stdout.trim(),
-    );
-    const port = Number(match?.[1]);
-    if (mapping.code !== 0 || !match || port > 65535) {
-      throw new NeedsRecovery(
-        "Cannot verify the container's published loopback port",
-      );
-    }
-    return { ...snapshot, port };
-  }
-
-  async #exists(type: "container", id: string): Promise<boolean> {
-    const result = await this.#run([type, "exists", id]);
+    signal: AbortSignal,
+    attachOnly = false,
+  ): Promise<boolean> {
+    const args = [type, "exists", id] as const;
+    const result = attachOnly
+      ? await this.#verifyContainerRead(args, signal)
+      : await this.#run(args, { signal });
+    signal.throwIfAborted();
     if (result.code === 0 || result.code === 1) return result.code === 0;
     throw this.#failed(`${type} exists`, result);
+  }
+
+  #verifyContainerRead(
+    args: readonly ["container", "exists" | "inspect", string],
+    signal: AbortSignal,
+  ) {
+    return verifyPodmanRead(
+      `container ${args[1]}`,
+      () => this.#run(args, { signal }),
+      { signal, redact: (text) => this.#redact(text) },
+      args[1] === "exists",
+    );
   }
 
   async #command(

@@ -2,7 +2,7 @@
 import { type Element, For, Show } from "solid-js";
 import { instanceLabel, type ProgramTemplate } from "@otk/protocol";
 import { otherExecutionScope, type ProgramsReplica } from "@otk/client";
-import type { ExecutionSetting } from "@otk/protocol";
+import { containerPathFields, type ExecutionSetting } from "@otk/protocol";
 import type {
   ExecutionProfile,
   ExecutionScope,
@@ -20,9 +20,18 @@ import {
   ProfileStatus,
   ProfileTemplateChanges,
 } from "./execution-cells.tsx";
+import {
+  ContainerPathLists,
+  ProfilePaths,
+  profilePathsEditor,
+} from "./container-paths.tsx";
 
 export function ContainerTemplates(
-  props: { templates: readonly ProgramTemplate[] },
+  props: {
+    templates: readonly ProgramTemplate[];
+    programs: Pick<ProgramsReplica, "pathsEditor">;
+    connected: boolean;
+  },
 ) {
   return (
     <section class="otk-project-settings" aria-label="Templates">
@@ -45,7 +54,9 @@ export function ContainerTemplates(
                   {value.claude ? `, Claude Code ${value.claude}` : ""}
                 </p>
                 <p>Network: {value.network}</p>
-                <p>Mounts: {value.mounts.join(", ")}</p>
+                <Show when={!value.paths}>
+                  <p>Mounts: {value.mounts.join(", ")}</p>
+                </Show>
               </>
             );
           };
@@ -55,6 +66,33 @@ export function ContainerTemplates(
                 <h3 class="otk-control-label" title={label()}>{label()}</h3>
               </header>
               {details()}
+              <Show when={template().paths}>
+                {(paths) => (
+                  <>
+                    <p>Mounts:</p>
+                    <ContainerPathLists
+                      paths={containerPathFields.flatMap((field) => {
+                        const lists = paths();
+                        return lists[field].map((path) => ({
+                          field,
+                          path,
+                          source: "template" as const,
+                        }));
+                      })}
+                      editor={template().editable
+                        ? props.programs.pathsEditor?.({
+                          template: template().name,
+                        })
+                        : undefined}
+                      readonly={!props.connected}
+                      note={template().editError ??
+                        (template().editable === false
+                          ? "Shipped template; add paths per container instead"
+                          : undefined)}
+                    />
+                  </>
+                )}
+              </Show>
             </article>
           );
         }}
@@ -70,6 +108,7 @@ export function ProgramExecutionSettings(props: {
     | "execution"
     | "effective"
     | "profiles"
+    | "pathsEditor"
     | "profile"
     | "overrides"
   >;
@@ -122,6 +161,20 @@ export function ProgramExecutionSettings(props: {
       <ProfileStatus profile={profile} name={name} />
     </Show>
   );
+  function followup(profile?: ExecutionProfile) {
+    if (profile?.effectivePaths === undefined) return templateChanges(profile);
+    return (
+      <>
+        {templateChanges(profile)}
+        <ProfilePaths
+          profile={profile}
+          connected={props.connected}
+          editor={profilePathsEditor(props.programs, profile)}
+          placement="programs"
+        />
+      </>
+    );
+  }
   const retained = (
     scope: ExecutionScope,
     projects: readonly ExecutionState[],
@@ -187,7 +240,7 @@ export function ProgramExecutionSettings(props: {
                   }
                   status={status(profile())}
                   actions={actions(profile())}
-                  followup={templateChanges(profile())}
+                  followup={followup(profile())}
                 />
                 <For
                   each={retained(scope(), projects())}
@@ -204,7 +257,7 @@ export function ProgramExecutionSettings(props: {
                       }
                       status={status(profile(), false)}
                       actions={actions(profile())}
-                      followup={templateChanges(profile())}
+                      followup={followup(profile())}
                     />
                   )}
                 </For>
@@ -231,7 +284,7 @@ export function ProgramExecutionSettings(props: {
                           </>
                         }
                         status={status(profile())}
-                        followup={templateChanges(profile())}
+                        followup={followup(profile())}
                         actions={
                           <>
                             {actions(profile())}

@@ -12,6 +12,7 @@ export {
 export {
   renderGitSigningWrapper,
   signingWrapperMarker,
+  signingWrapperVersion,
 } from "./git-wrapper.ts";
 export {
   checkSignFlags,

@@ -33,7 +33,10 @@ export interface DirectoryCatalogLease {
   release(): void;
 }
 export interface ClientDirectoryCatalogs {
-  acquire(directory: string): DirectoryCatalogLease;
+  acquire(
+    directory: string,
+    options?: { inline?: boolean },
+  ): DirectoryCatalogLease;
   receive(frame: ServerFrame): void;
   stop(): void;
 }
@@ -58,6 +61,7 @@ interface CatalogReadFailure {
 interface Resource {
   directory: string;
   refs: number;
+  noticeRefs: number;
   alive: boolean;
   version: number;
   current: DirectoryCatalogState;
@@ -370,7 +374,7 @@ export function createDirectoryCatalogs(o: {
   const syncNotices = (r: Resource) => {
     if (!o.noticed) return;
     const next = new Map<string, PublicFailure>();
-    if (r.alive) {
+    if (r.alive && r.noticeRefs) {
       if (r.current.watchFailure) next.set("watch", r.current.watchFailure);
       const kinds = new Set<keyof DirectoryCatalogKinds>([
         ...Object.keys(r.current.catalog?.values ?? {}) as Kind[],
@@ -469,7 +473,7 @@ export function createDirectoryCatalogs(o: {
     }
   };
   return {
-    acquire(directory) {
+    acquire(directory, options) {
       if (stopped) throw new Error("Directory catalogs are stopped");
       let r = resources.get(directory);
       if (!r) {
@@ -488,6 +492,7 @@ export function createDirectoryCatalogs(o: {
         r = {
           directory,
           refs: 0,
+          noticeRefs: 0,
           alive: true,
           version: 0,
           current,
@@ -512,6 +517,10 @@ export function createDirectoryCatalogs(o: {
       }
       const resource = r;
       resource.refs++;
+      if (!options?.inline) {
+        resource.noticeRefs++;
+        syncNotices(resource);
+      }
       let alive = true;
       const releases = new Set<() => void>();
       const fileReleases = new Set<() => void>();
@@ -717,6 +726,7 @@ export function createDirectoryCatalogs(o: {
         release() {
           if (!alive) return;
           alive = false;
+          if (!options?.inline) resource.noticeRefs--;
           for (const release of fileReleases) release();
           released.resolve();
           // Wake kind readiness before releasing this borrower's callbacks.

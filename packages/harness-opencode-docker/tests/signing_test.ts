@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { signingLaunchEnvironment } from "../signing.ts";
+import { legacySigningEnvironment } from "../signing.ts";
 
-Deno.test("launch signing extends existing Git configuration without setting the key", () => {
+Deno.test("legacy launch signing restores the original Git environment on Start", () => {
   const env = [
     "GIT_CONFIG_COUNT=1",
     "GIT_CONFIG_KEY_0=user.name",
     "GIT_CONFIG_VALUE_0=Fixture",
   ];
-  assertEquals(signingLaunchEnvironment(env, false), env);
-  assertEquals(signingLaunchEnvironment(env, true), [
+  assertEquals(legacySigningEnvironment(env, false), env);
+  assertEquals(legacySigningEnvironment(env, true), [
     ...env.slice(1),
     "GIT_CONFIG_COUNT=6",
     "GIT_CONFIG_KEY_1=gpg.format",

@@ -8,6 +8,7 @@ import {
 import { join, relative } from "@std/path";
 import type { Harness, HarnessSink } from "@otk/harness";
 import { OperationFailure } from "@otk/protocol";
+import { bounded } from "../../../tests/support/resources.ts";
 import { dockerConfig } from "../config.ts";
 import {
   type ContainerTemplate,
@@ -23,7 +24,7 @@ const newID = "a".repeat(64);
 const oldID = "b".repeat(64);
 const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
 const failed = (stderr = "", code = 125) => ({ code, stdout: "", stderr });
-const info = (version = "2.2.6") => Response.json({ version, pid: 1 });
+const info = (version = "2.2.6", pid = 1) => Response.json({ version, pid });
 const sink = {} as HarnessSink;
 const binaries = { opencode: "/verified/opencode", claude: "/verified/claude" };
 const releases = () => Promise.resolve(binaries);
@@ -103,10 +104,15 @@ Deno.test("docker restores signing before registering a live named container", (
       choosePort: () => 41414,
       signing: {
         wrapper,
-        hasKey: () => true,
-        async open({ home, required }: { home: string; required: boolean }) {
+        async open(
+          { home, mounts }: { home: string; mounts: readonly string[] },
+        ) {
           assertEquals(home, paths.home);
-          assert(required);
+          assertEquals(mounts, [
+            ...config.mounts,
+            ...config.shared,
+            ...config.readonly,
+          ]);
           await Deno.mkdir(directory, { recursive: true });
           await Deno.mkdir(join(home, ".local/bin"), { recursive: true });
           await Deno.writeTextFile(wrapperPath, wrapper, { mode: 0o700 });
@@ -478,6 +484,38 @@ Deno.test("docker prepares the complete private home directory set before Podman
     }
   }));
 
+Deno.test("docker prepares a file destination and mounts it read-only", () =>
+  withFixture(async ({ root, resolve, paths }) => {
+    const input = join(root, "assets", "notes.txt");
+    await Deno.writeTextFile(input, "original notes");
+    const config = await resolve({ readonly: [input] });
+    let observed = false;
+    const harness = createDockerHarness({
+      config,
+      releases,
+      statePath: root,
+      fetcher: () => Promise.resolve(info()),
+      makeInner: () => inner(),
+      runner: async (args, opts) => {
+        if (args[0] === "container") return failed("", 1);
+        if (args[0] === "port") return published();
+        if (args[0] === "wait") return await whenAborted(opts?.signal);
+        if (args[0] !== "run") return ok();
+        assert(args.includes(`${input}:${input}:ro`));
+        assert((await Deno.lstat(join(paths.home, "assets/notes.txt"))).isFile);
+        assertEquals(await Deno.readTextFile(input), "original notes");
+        observed = true;
+        return ok(newID);
+      },
+    });
+    try {
+      await harness.core.start(sink);
+      assert(observed);
+    } finally {
+      await harness.core.stop();
+    }
+  }));
+
 Deno.test("docker refuses private home symlinks before launching a container", () =>
   withFixture(async ({ root, config, paths }) => {
     const outside = join(root, "outside");
@@ -773,6 +811,326 @@ function fakeContainer(config: Awaited<ReturnType<typeof dockerConfig>>) {
   return { container, runner, calls };
 }
 
+async function recordedContainer(
+  config: Awaited<ReturnType<typeof dockerConfig>>,
+) {
+  const fake = fakeContainer(config);
+  const first = new DockerInstance(config, {
+    releases,
+    runner: fake.runner,
+    fetcher: () => Promise.resolve(info()),
+  });
+  try {
+    await first.start(new AbortController().signal);
+  } finally {
+    await first.stop();
+  }
+  assert(fake.container.State.Running);
+  fake.calls.length = 0;
+  return fake;
+}
+
+function assertAttachDidNotMutatePodman(calls: Array<readonly string[]>) {
+  assertEquals(
+    calls.filter(([command]) =>
+      ["run", "start", "stop", "rm", "kill"].includes(command)
+    ),
+    [],
+  );
+}
+
+for (
+  const fault of ["transport", 429, 503, "exists", "inspect", "port"] as const
+) {
+  Deno.test(`docker recorded attach stays starting and re-proves custody after ${fault}`, () =>
+    withFixture(async ({ root, config, paths }) => {
+      const { runner, calls } = await recordedContainer(config);
+      const before = await Deno.readTextFile(paths.serviceFile);
+      const { password } = JSON.parse(before);
+      const statuses: string[] = [];
+      const logs: string[] = [];
+      const waiting = Promise.withResolvers<string>();
+      const release = Promise.withResolvers<void>();
+      const watched = Promise.withResolvers<string>();
+      const podmanFault = fault === "exists" || fault === "inspect" ||
+        fault === "port";
+      const podmanMessage = `fixture Podman ${fault} failure`;
+      const detail = `${podmanMessage}: ${password} dont-log-this`;
+      let available = false;
+      let probes = 0, innerStarts = 0;
+      const harness = createDockerHarness({
+        config,
+        statePath: root,
+        attachOnly: true,
+        readyTimeout: 50,
+        releases,
+        runner: (args, opts) => {
+          if (
+            !available && podmanFault &&
+            (args[0] === fault || args[1] === fault)
+          ) {
+            calls.push(args);
+            return fault === "inspect"
+              ? Promise.reject(new Error(detail))
+              : Promise.resolve(failed(detail));
+          }
+          if (args[0] === "wait") watched.resolve(args[1]);
+          return runner(args, opts);
+        },
+        makeInner: () =>
+          inner({
+            start() {
+              ++innerStarts;
+              return Promise.resolve();
+            },
+          }),
+        fetcher: () => {
+          ++probes;
+          if (available) return Promise.resolve(info());
+          if (fault === "transport") {
+            return Promise.reject(
+              new TypeError(
+                `fixture transport failure: ${password} Basic ${
+                  btoa(`opencode:${password}`)
+                } dont-log-this`,
+              ),
+            );
+          }
+          return Promise.resolve(
+            typeof fault === "number"
+              ? new Response(null, { status: fault })
+              : info(),
+          );
+        },
+        sleep: async (_ms, signal) => {
+          waiting.resolve("backoff");
+          await release.promise;
+          signal.throwIfAborted();
+        },
+        status(status) {
+          statuses.push(status);
+          if (status !== "starting") waiting.resolve(status);
+        },
+        log: (_level, message) => logs.push(message),
+      });
+      const starting = harness.core.start(sink);
+      void starting.catch(() => {});
+      try {
+        assertEquals(
+          await bounded("transient reattach disposition", waiting.promise),
+          "backoff",
+        );
+        assertEquals(statuses.at(-1), "starting");
+        assertEquals(innerStarts, 0);
+        assertEquals(probes === 0, podmanFault);
+        const diagnostic = logs.find((line) => line.includes("reattach retry"));
+        assert(diagnostic);
+        assertStringIncludes(
+          diagnostic,
+          podmanFault
+            ? podmanMessage
+            : fault === "transport"
+            ? "fixture transport failure"
+            : `HTTP ${fault}`,
+        );
+        assert(!diagnostic.includes(password));
+        assert(!diagnostic.includes(btoa(`opencode:${password}`)));
+        assert(!diagnostic.includes("dont-log-this"));
+        const attempt = calls.length;
+        const failedProbes = probes;
+        if (fault !== "exists") {
+          assert(calls.some((args) => args[1] === "inspect"));
+        }
+        await assertRejects(
+          () => Deno.stat(paths.activeServiceFile),
+          Deno.errors.NotFound,
+        );
+        available = true;
+        release.resolve();
+        assertEquals(
+          await bounded("watching reattached container", watched.promise),
+          newID,
+        );
+        assert(probes > failedProbes);
+        assertEquals(innerStarts, 1);
+        assertEquals(new Set(statuses), new Set(["starting", "running"]));
+        assertEquals(statuses.at(-1), "running");
+        assert(calls.slice(attempt).some((args) => args[1] === "inspect"));
+        assert(
+          calls.slice(attempt).some(([verb, id]) =>
+            verb === "port" && id === newID
+          ),
+        );
+        assertEquals(await Deno.readTextFile(paths.serviceFile), before);
+        assertEquals(
+          JSON.parse(await Deno.readTextFile(paths.activeServiceFile)),
+          JSON.parse(before),
+        );
+        assertAttachDidNotMutatePodman(calls);
+      } finally {
+        const stopping = harness.core.stop();
+        release.resolve();
+        await Promise.all([stopping, starting.catch(() => {})]);
+      }
+    }));
+}
+
+for (const held of ["sleep", "fetch"] as const) {
+  Deno.test(`docker shutdown cancels and joins recorded reattach during held ${held}`, () =>
+    withFixture(async ({ root, config, paths }) => {
+      const { runner, calls, container } = await recordedContainer(config);
+      const before = await Deno.readTextFile(paths.serviceFile);
+      const entered = Promise.withResolvers<string>();
+      const aborted = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const trace: string[] = [];
+      const statuses: string[] = [];
+      let probes = 0, innerStarts = 0;
+      async function hold(signal: AbortSignal) {
+        const onAbort = () => {
+          trace.push("abort");
+          aborted.resolve();
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+        entered.resolve(held);
+        try {
+          await release.promise;
+          signal.throwIfAborted();
+        } finally {
+          signal.removeEventListener("abort", onAbort);
+          trace.push("cleanup");
+        }
+      }
+      const harness = createDockerHarness({
+        config,
+        statePath: root,
+        attachOnly: true,
+        readyTimeout: held === "sleep" ? 50 : 5_000,
+        releases,
+        runner,
+        makeInner: () =>
+          inner({
+            start() {
+              ++innerStarts;
+              return Promise.resolve();
+            },
+          }),
+        fetcher: async (_input, init) => {
+          ++probes;
+          if (held === "sleep") return new Response(null, { status: 503 });
+          assert(init?.signal);
+          await hold(init.signal);
+          return info();
+        },
+        sleep: (_ms, signal) => hold(signal),
+        status(status) {
+          statuses.push(status);
+          if (status !== "starting") entered.resolve(status);
+        },
+      });
+      const starting = harness.core.start(sink);
+      void starting.catch(() => {});
+      try {
+        assertEquals(
+          await bounded("reattach held operation", entered.promise),
+          held,
+        );
+        const probesAtShutdown = probes;
+        assertEquals(trace, []);
+        const stopping = harness.core.stop().then(() => trace.push("stopped"));
+        await bounded("shutdown aborts held reattach", aborted.promise);
+        assertEquals(trace, ["abort"]);
+        release.resolve();
+        await bounded("shutdown joins held reattach cleanup", stopping);
+        assertEquals(trace, ["abort", "cleanup", "stopped"]);
+        assertEquals(probes, probesAtShutdown);
+        assertEquals(innerStarts, 0);
+        assertEquals(new Set(statuses), new Set(["starting"]));
+        assert(container.State.Running);
+        assertAttachDidNotMutatePodman(calls);
+        assertEquals(await Deno.readTextFile(paths.serviceFile), before);
+        await assertRejects(
+          () => Deno.stat(paths.activeServiceFile),
+          Deno.errors.NotFound,
+        );
+      } finally {
+        const stopping = harness.core.stop();
+        release.resolve();
+        await Promise.all([stopping, starting.catch(() => {})]);
+      }
+    }));
+}
+
+Deno.test("docker explicit Stop at registration commit joins the admitted inner startup", () =>
+  withFixture(async ({ root, config }) => {
+    const { runner, calls } = await recordedContainer(config);
+    const innerEntered = Promise.withResolvers<void>();
+    const releaseInner = Promise.withResolvers<void>();
+    const statuses: string[] = [];
+    let explicitStop: Promise<void> | undefined;
+    let available = false;
+    let innerStarts = 0;
+    const harness = createDockerHarness({
+      config,
+      statePath: root,
+      attachOnly: true,
+      readyTimeout: 50,
+      releases,
+      runner,
+      makeInner: () =>
+        inner({
+          start() {
+            ++innerStarts;
+            innerEntered.resolve();
+            return releaseInner.promise;
+          },
+        }),
+      fetcher: () =>
+        Promise.resolve(
+          available ? info() : new Response(null, { status: 503 }),
+        ),
+      sleep: () => {
+        available = true;
+        return Promise.resolve();
+      },
+      status(status) {
+        statuses.push(status);
+        if (status === "running" && !explicitStop) {
+          explicitStop = harness.stopContainer();
+          void explicitStop.catch(() => {});
+        }
+      },
+    });
+    const starting = harness.core.start(sink);
+    void starting.catch(() => {});
+    try {
+      await bounded(
+        "committed registration starts the inner adapter",
+        innerEntered.promise,
+      );
+      assert(explicitStop);
+      assertEquals(calls.filter(([command]) => command === "stop"), []);
+      releaseInner.resolve();
+      await bounded(
+        "explicit Stop joins the admitted inner adapter",
+        explicitStop,
+      );
+      assertEquals(innerStarts, 1);
+      assertEquals(calls.filter(([command]) => command === "stop"), [[
+        "stop",
+        "-t",
+        "10",
+        newID,
+      ]]);
+      assertEquals(statuses.at(-1), "stopped");
+      assert(!statuses.includes("error"));
+    } finally {
+      releaseInner.resolve();
+      await Promise.all([harness.core.stop(), starting.catch(() => {})]);
+    }
+  }));
+
 for (
   const mismatch of [
     "instance",
@@ -784,6 +1142,7 @@ for (
     "port",
     "auth",
     "version",
+    "PID",
   ] as const
 ) {
   Deno.test(`docker needs recovery on wrong ${mismatch} without touching live work`, () =>
@@ -834,25 +1193,42 @@ for (
       }
       const before = await Deno.readTextFile(paths.serviceFile);
       const offset = calls.length;
+      const needsRecovery = Promise.withResolvers<void>();
       const second = createDockerHarness({
         ...opts,
+        attachOnly: mismatch === "PID",
+        status(status) {
+          opts.status(status);
+          if (status === "needs-recovery") needsRecovery.resolve();
+        },
         fetcher: () => {
           ++probes;
           return Promise.resolve(
             mismatch === "auth"
               ? new Response(null, { status: 401 })
+              : mismatch === "PID"
+              ? info(undefined, 2)
               : info("2.3.0"),
           );
         },
       });
-      await second.core.start(sink);
-      assertEquals(statuses.at(-1), "needs-recovery");
-      assertEquals(innerStarts, 1);
-      assertEquals(
-        probes,
-        mismatch === "auth" || mismatch === "version" ? 1 : 0,
-      );
-      await second.core.stop();
+      try {
+        await second.core.start(sink);
+        await bounded(
+          "definitive mismatch needs recovery",
+          needsRecovery.promise,
+        );
+        assertEquals(statuses.at(-1), "needs-recovery");
+        assertEquals(innerStarts, 1);
+        assertEquals(
+          probes,
+          mismatch === "auth" || mismatch === "version" || mismatch === "PID"
+            ? 1
+            : 0,
+        );
+      } finally {
+        await second.core.stop();
+      }
       assertEquals(
         calls.slice(offset).filter((args) => args[0] !== "port").map((args) =>
           args[1]

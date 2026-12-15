@@ -35,6 +35,7 @@ import {
   FeedbackFailure,
   historyTarget,
   LOCAL_SIDECAR,
+  operationFailure,
   type ProjectSelection,
   sameView,
   type Selection,
@@ -210,7 +211,7 @@ export default function Shell(
     confirm: confirmCommand,
     forkReplyTime: clockText,
     reportOperation,
-    openExecutionSettings: (target) => openExecutionSettings(target),
+    openExecutionSettings: (target) => openProjectSettings(target),
     promptCommitted: (message) => recentModel(message),
     sendNotice: (target, id, feedback) =>
       sendPort.publish?.(target, id, feedback),
@@ -334,37 +335,47 @@ export default function Shell(
     (report) => notifications.report(report),
   );
   const keyboard = createKeyboard(commands, fail, isMacKeyboard());
-  async function openExecutionSettings(
-    target: ProjectSelection & { projectID: string },
+  async function openProjectSettings(
+    target: ProjectSelection & { projectID?: string; nativeProjectID?: string },
+    ready?: () => void,
   ) {
     const label = resources.projectLabel(target.sidecarId, target.directory);
-    const execution = resources.projectExecution({ ...target, label });
-    if (!execution) return;
-    const signing = resources.projectSigning(target);
-    void signing?.refresh();
-    const editor =
-      resources.server(target.sidecarId)?.capabilities.includes("projectEdit")
-        ? await resources.openProjectEditor(target, { reportOperation }).catch(
-          () => undefined,
-        )
-        : undefined;
-    await commands.run("dialog.open", {
-      id: "project-settings",
-      input: {
-        name: label,
-        editor,
-        execution,
-        signing: signing && {
-          get picker() {
-            return signing.picker;
+    const settings = resources.openProjectSettings(
+      { ...target, label },
+      reportOperation,
+    );
+    const { signing } = settings;
+    try {
+      ready?.();
+      await commands.run("dialog.open", {
+        id: "project-settings",
+        input: {
+          sidecarId: target.sidecarId,
+          name: label,
+          settings,
+          signing: signing && {
+            get picker() {
+              return signing.picker;
+            },
+            pick(value: import("@otk/client").SigningPickerIntent) {
+              void signing.pick(value)?.catch((cause) => {
+                reportOperation(operationFailure(cause, {
+                  facts: {
+                    actionLabel: "Saving signing key",
+                    target: { ...target, label },
+                  },
+                }));
+              });
+            },
           },
-          pick(value: string) {
-            void signing.pick(value)?.catch(fail);
-          },
+          openPrograms: () => void commands.run("settings.open"),
         },
-        openPrograms: () => void commands.run("settings.open"),
-      },
-    });
+      });
+      void signing?.refresh();
+    } catch (cause) {
+      settings.dispose();
+      throw cause;
+    }
   }
   const leaveSheet = async () => {
     if (sheet()) await commands.run("layout.panel.toggle");
@@ -1033,9 +1044,8 @@ export default function Shell(
             projectEntries: resources.projectEntries,
             projectLabel: resources.projectLabel,
             projectMetadata: resources.projectMetadata,
-            openProjectEditor: resources.openProjectEditor,
-            projectExecution: resources.projectExecution,
-            projectSigning: resources.projectSigning,
+            canOpenProjectSettings: resources.canOpenProjectSettings,
+            openProjectSettings,
             executionOwner: resources.executionOwner,
             metadataEntry: resources.metadataEntry,
             sessionCollection: resources.sessionCollection,
@@ -1794,7 +1804,7 @@ export default function Shell(
                                     if (!project.directory) {
                                       return;
                                     }
-                                    void openExecutionSettings({
+                                    void openProjectSettings({
                                       sidecarId: LOCAL_SIDECAR,
                                       directory: project.directory,
                                       projectID: project.scope.id,
@@ -1803,6 +1813,8 @@ export default function Shell(
                                 />
                                 <ContainerTemplates
                                   templates={settings().templates}
+                                  programs={resources.programs(LOCAL_SIDECAR)}
+                                  connected={resources.connected(LOCAL_SIDECAR)}
                                 />
                               </>
                             )}

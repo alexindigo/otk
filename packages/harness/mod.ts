@@ -43,3 +43,5 @@ export { type ErrorRequest, SessionErrors } from "./session-errors.ts";
 export { isSessionNotFound, markSessionNotFound } from "./session-not-found.ts";
 export * from "./turn-timing.ts";
 export * from "./question-turns.ts";
+export * from "./external-tool-signins.ts";
+export * from "./external-tool-commands.ts";

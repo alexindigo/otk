@@ -3,6 +3,8 @@ import {
   type ContainerTemplateStatus,
   type DesiredExecution,
   type DiagnosticSink,
+  type EffectiveContainerPath,
+  type ExecutionPathEdit,
   type ExecutionProfile,
   type ExecutionScope,
   instanceLabel,
@@ -11,7 +13,13 @@ import {
   OTHER_CONTAINER_PROGRAM,
   type ProgramContainerStatus,
   type ProgramTemplate,
+  type TemplatePathEdit,
 } from "@otk/protocol";
+import type {
+  ContainerPathOverride,
+  ContainerPathsStore,
+  ContainerPathTarget,
+} from "@otk/store";
 import type { InstanceRegistry, InstanceRuntime } from "../instances.ts";
 import { operationDiagnostic, publicFailure } from "../requests/failures.ts";
 
@@ -19,6 +27,32 @@ interface ContainerLifecycle {
   startContainer(): Promise<void>;
   stopContainer(): Promise<void>;
   applyContainerTemplate?(): Promise<void>;
+  currentTemplateChanges?(): Promise<ContainerTemplateStatus>;
+}
+
+export interface ContainerPathsPort {
+  reload(): Promise<readonly ProgramTemplate[]>;
+  edit(
+    edit: TemplatePathEdit,
+    targets: readonly (readonly ContainerPathOverride[])[],
+  ): Promise<{ revision: string }>;
+  prepare(
+    template: string,
+    before: readonly ContainerPathOverride[],
+    edit: ExecutionPathEdit,
+  ): Promise<ContainerPathOverride[]>;
+  merge(
+    previous: readonly ContainerPathOverride[],
+    defaults: readonly ContainerPathOverride[],
+  ): ContainerPathOverride[];
+  project(
+    template: string,
+    overrides: readonly ContainerPathOverride[],
+  ): readonly EffectiveContainerPath[] | undefined;
+  fingerprint(
+    template: string,
+    overrides: readonly ContainerPathOverride[],
+  ): string | undefined;
 }
 
 type ContainerTarget = Extract<DesiredExecution, { mode: "container" }>;
@@ -57,19 +91,168 @@ export class ProgramContainerRuntime {
   lifecycle?: ContainerLifecycle;
   #status?: ProgramContainerStatus;
   #listeners = new Set<() => void>();
+  #paths?: ContainerPathsStore;
+  #templates: readonly ProgramTemplate[];
+  #pathWrites: Promise<unknown> = Promise.resolve();
 
   constructor(
     readonly defaultTemplate: string,
-    readonly templates: readonly ProgramTemplate[],
+    templates: readonly ProgramTemplate[],
     readonly activeTemplate?: string,
     readonly create?: (
       desired: ContainerTarget,
       generation: number,
       signal: AbortSignal,
+      paths?: {
+        overrides: readonly ContainerPathOverride[];
+        materialize(instance: string): void;
+      },
     ) => Promise<Managed>,
     readonly diagnostic?: DiagnosticSink,
+    readonly pathPort?: ContainerPathsPort,
   ) {
+    this.#templates = templates;
     if (activeTemplate) this.#status = "starting";
+  }
+
+  get templates(): readonly ProgramTemplate[] {
+    return this.#templates;
+  }
+
+  bindPaths(paths: ContainerPathsStore): void {
+    this.#paths = paths;
+  }
+
+  pathOverrides(target: ContainerPathTarget): readonly ContainerPathOverride[] {
+    return this.#paths?.list(target) ?? [];
+  }
+
+  #newProfilePaths(scope: ExecutionScope, prior?: Managed) {
+    if (!this.pathPort || !this.#paths) return;
+    const paths = this.#paths;
+    const overrides = this.pathPort.merge(
+      prior
+        ? this.pathOverrides({ instance: prior.instance.descriptor.id })
+        : [],
+      this.pathOverrides({ scope }),
+    );
+    return {
+      overrides,
+      materialize: (instance: string) =>
+        paths.materialize(scope, instance, overrides),
+    };
+  }
+
+  serializePathWrite<T>(run: () => Promise<T>): Promise<T> {
+    const next = this.#pathWrites.then(() => {
+      this.#abort.signal.throwIfAborted();
+      return run();
+    });
+    this.#pathWrites = next.catch(() => undefined);
+    return next;
+  }
+
+  #pathFacts(
+    template: string,
+    target: ContainerPathTarget,
+  ): readonly EffectiveContainerPath[] | undefined {
+    return this.pathPort?.project(template, this.pathOverrides(target));
+  }
+
+  pathTemplate(target: ContainerPathTarget): string | undefined {
+    if ("instance" in target) {
+      return this.#profiles.get(target.instance)?.template;
+    }
+    const scope: ExecutionScope = target.scope.kind === "other"
+      ? { kind: "other", id: OTHER_CONTAINER_PROGRAM }
+      : { kind: target.scope.kind, id: target.scope.id };
+    const desired = this.#selected?.(scope);
+    if (desired?.mode === "container" && !this.instanceFor(desired)) {
+      return desired.template;
+    }
+  }
+
+  #pathFingerprints() {
+    return new Map(
+      [...this.#profiles].map((
+        [id, profile],
+      ) => [
+        id,
+        this.pathPort!.fingerprint(
+          profile.template,
+          this.pathOverrides({ instance: id }),
+        ),
+      ]),
+    );
+  }
+
+  async #reloadPathFacts(
+    before: Map<string, string | undefined>,
+  ): Promise<void> {
+    this.#templates = await this.pathPort!.reload();
+    const after = this.#pathFingerprints();
+    const affected = [...after].filter(([id, fingerprint]) =>
+      before.get(id) !== fingerprint
+    );
+    const updates = await Promise.all(
+      affected.map(async ([id]) =>
+        [
+          id,
+          await this.#profiles.get(id)?.lifecycle.currentTemplateChanges?.(),
+        ] as const
+      ),
+    );
+    for (const [id, status] of updates) {
+      if (status) this.publishTemplateStatus(id, status, false);
+    }
+    for (const listener of this.#listeners) listener();
+  }
+
+  async editTemplatePaths(
+    edit: TemplatePathEdit,
+  ): Promise<{ revision: string }> {
+    const before = this.#pathFingerprints();
+    try {
+      const targets = [...this.#profiles].filter(([, profile]) =>
+        profile.template === edit.template
+      )
+        .map(([id]) => this.pathOverrides({ instance: id }));
+      return await this.pathPort!.edit(edit, targets);
+    } finally {
+      await this.#reloadPathFacts(before);
+    }
+  }
+
+  async editExecutionPaths(
+    edit: ExecutionPathEdit,
+    commit: (
+      target: ContainerPathTarget,
+      values: readonly ContainerPathOverride[],
+    ) => void,
+  ): Promise<void> {
+    const before = this.#pathFingerprints();
+    const port = this.pathPort!;
+    const target = "instance" in edit
+      ? { instance: edit.instance }
+      : { scope: edit.scope };
+    const template = this.pathTemplate(target);
+    if (!template) {
+      throw new OperationFailure("rejected", "invalid-path", undefined, {
+        reason: "Container changed; select its current row and try again",
+      });
+    }
+    const values = await port.prepare(
+      template,
+      this.pathOverrides(target),
+      edit,
+    );
+    if (template !== this.pathTemplate(target)) {
+      throw new OperationFailure("rejected", "invalid-path", undefined, {
+        reason: "Container changed; select its current row and try again",
+      });
+    }
+    commit(target, values);
+    await this.#reloadPathFacts(before);
   }
 
   get status(): ProgramContainerStatus | undefined {
@@ -103,9 +286,9 @@ export class ProgramContainerRuntime {
     return latest;
   }
 
-  add(profile: Managed): Managed {
+  add(profile: Managed, recorded = false): Managed {
     this.#profiles.set(profile.instance.descriptor.id, profile);
-    profile.instance.container = { status: "stopped" };
+    profile.instance.container = { status: recorded ? "starting" : "stopped" };
     this.#publishPlacement();
     for (const listener of this.#listeners) listener();
     return profile;
@@ -213,6 +396,7 @@ export class ProgramContainerRuntime {
         templateChanged: state.templateChanged,
         templateError: state.templateError,
         controls: state.status !== "needs-recovery",
+        effectivePaths: this.#pathFacts(template, { instance: id }),
       });
     }
     for (const { scope, template } of targets) {
@@ -243,6 +427,7 @@ export class ProgramContainerRuntime {
         ...(legacy ? { failure: legacy } : {}),
         fact: issue,
         controls: !legacy && !issue,
+        effectivePaths: this.#pathFacts(template, { scope }),
       });
     }
     return rows;
@@ -330,11 +515,7 @@ export class ProgramContainerRuntime {
         ? prior ?? this.#profiles.get(id)
         : typeof desired === "string"
         ? undefined
-        : await this.create?.(
-          desired,
-          1 + (this.#current(desired.scope)?.generation ?? 0),
-          this.#abort.signal,
-        );
+        : await this.createProfile(desired);
       if (!profile) {
         throw unavailableContainer(
           new Error(`Unknown container instance: ${id}`),
@@ -367,6 +548,21 @@ export class ProgramContainerRuntime {
     return launch;
   }
 
+  private createProfile(desired: ContainerTarget) {
+    const create = () => {
+      const prior = this.#current(desired.scope);
+      return this.create?.(
+        desired,
+        1 + (prior?.generation ?? 0),
+        this.#abort.signal,
+        this.#newProfilePaths(desired.scope, prior),
+      );
+    };
+    return this.pathPort
+      ? this.serializePathWrite(async () => await create())
+      : create();
+  }
+
   async stopInstance(id: string): Promise<void> {
     await this.#launches.get(id);
     const profile = this.#profiles.get(id);
@@ -382,7 +578,11 @@ export class ProgramContainerRuntime {
     return this.#profiles.has(id);
   }
 
-  publishTemplateStatus(id: string, next: ContainerTemplateStatus): void {
+  publishTemplateStatus(
+    id: string,
+    next: ContainerTemplateStatus,
+    notify = true,
+  ): void {
     if (this.#abort.signal.aborted) return;
     const profile = this.#profiles.get(id);
     const state = profile?.instance.container;
@@ -397,7 +597,7 @@ export class ProgramContainerRuntime {
       templateError: next.templateError,
     };
     this.#life?.publish(profile.instance);
-    for (const listener of this.#listeners) listener();
+    if (notify) { for (const listener of this.#listeners) listener(); }
   }
 
   async applyInstanceTemplate(id: string): Promise<void> {

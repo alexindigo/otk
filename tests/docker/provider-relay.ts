@@ -54,7 +54,8 @@ export async function verifyProviderRelay() {
       const redirect = url.searchParams.get("redirect_uri");
       if (
         url.pathname === "/authorize" &&
-        redirect === `http://127.0.0.1:${callbackPort}/callback`
+        (redirect === `http://127.0.0.1:${callbackPort}/callback` ||
+          redirect === `http://localhost:${callbackPort}/callback`)
       ) {
         return Response.redirect(`${redirect}?code=fixture`);
       }
@@ -66,8 +67,7 @@ export async function verifyProviderRelay() {
   const callbackPort = free.addr.port;
   free.close();
   const origin = `http://${hostname}:${fixture.addr.port}`;
-  const plugin = join(directory, "oauth-provider"),
-    overlay = join(directory, "opencode.json");
+  const plugin = join(directory, "oauth-provider");
   await Deno.mkdir(plugin);
   await Deno.copyFile(
     fromFileUrl(new URL("./oauth-provider.mjs", import.meta.url)),
@@ -79,12 +79,6 @@ export async function verifyProviderRelay() {
       name: "otk-fixture-auth",
       type: "module",
       exports: "./index.js",
-    }),
-  );
-  await Deno.writeTextFile(
-    overlay,
-    JSON.stringify({
-      plugins: [{ package: plugin, options: { origin, port: callbackPort } }],
     }),
   );
   const web = fromFileUrl(new URL("../../web/dist/", import.meta.url));
@@ -139,7 +133,22 @@ export async function verifyProviderRelay() {
     });
     return Response.json(body);
   };
-  const build = async (key: string, network: "host" | "pasta") => {
+  const build = async (
+    key: string,
+    network: "host" | "pasta",
+    listenHost: "localhost" | "127.0.0.1",
+  ) => {
+    const redirectHost = network === "pasta" ? "localhost" : "127.0.0.1";
+    const overlay = join(directory, `${key}.json`);
+    await Deno.writeTextFile(
+      overlay,
+      JSON.stringify({
+        plugins: [{
+          package: plugin,
+          options: { origin, port: callbackPort, listenHost, redirectHost },
+        }],
+      }),
+    );
     const settings = join(root, `${key}.toml`);
     await Deno.writeTextFile(
       settings,
@@ -201,8 +210,8 @@ export async function verifyProviderRelay() {
     );
     return { base, app, backend, key };
   };
-  const first = await build("oauth-first", "pasta");
-  const second = await build("oauth-second", "pasta");
+  const first = await build("oauth-first", "pasta", "localhost");
+  const second = await build("oauth-second", "pasta", "127.0.0.1");
   for (const { key } of [first, second]) {
     assertEquals(
       await dockerPodman(
@@ -215,7 +224,7 @@ export async function verifyProviderRelay() {
       "fixture on guest LAN",
     );
   }
-  const host = await build("oauth-host", "host");
+  const host = await build("oauth-host", "host", "127.0.0.1");
   const check = Deno.serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
     (request) => {

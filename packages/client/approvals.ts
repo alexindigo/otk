@@ -432,7 +432,10 @@ export function createApprovals(
       }
     },
     project: ({ directory, projectID }, signal) =>
-      rpc.call("permission.project.get", { directory, projectID }, signal),
+      rpc.call("permission.project.get", { directory, projectID }, {
+        signal,
+        presentation: "background",
+      }),
     async setProject(target, enabled, expected) {
       await rpc.call("permission.project.set", {
         ...target,

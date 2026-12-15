@@ -8,6 +8,9 @@ import {
   resolve,
 } from "@std/path";
 import { createHash } from "node:crypto";
+import { type ContainerPathField, containerPathFields } from "@otk/protocol";
+import { type GitConfig, mergeGitConfig } from "./git-config.ts";
+import { applyPathOverrides, type PathOverride } from "./path-overrides.ts";
 import { type PodmanRunner, runPodman } from "./podman.ts";
 import { writePrivate } from "./registration.ts";
 import {
@@ -25,6 +28,7 @@ export interface DockerConfig extends ContainerTemplate {
   readonly data: string;
   readonly releases: string;
   readonly install?: string;
+  readonly gitConfig: GitConfig;
 }
 
 type ProfileOwner =
@@ -66,6 +70,7 @@ export function templateOf(
     data: _data,
     releases: _releases,
     install: _install,
+    gitConfig: _gitConfig,
     ...template
   }: DockerConfig,
 ): ContainerTemplate {
@@ -176,6 +181,7 @@ export async function loadDockerProfile(
       templateSnapshot: validateContainerTemplate(
         saved.templateSnapshot,
         saved.templateSnapshot.name,
+        true,
       ),
     };
   } catch {
@@ -216,8 +222,10 @@ export async function recordedDockerProfiles(
 export function dockerConfigForProfile(
   profile: DockerProfile,
   env: DockerEnvironment,
+  template = profile.templateSnapshot,
+  overrides?: readonly PathOverride[],
 ): DockerConfig {
-  const cfg = resolveDockerConfig(profile.templateSnapshot, profile.key, env);
+  const cfg = resolveDockerConfig(template, profile.key, env, overrides);
   if (cfg.data !== profile.dataDir) {
     throw new Error("Container profile data directory changed");
   }
@@ -229,7 +237,7 @@ function absolute(setting: string, value: string, home?: string): string {
     ? join(home, value.slice(2))
     : value;
   // Podman's -v syntax delimits paths with colons.
-  if (!isAbsolute(expanded) || /[:\r\n\0]/.test(expanded)) {
+  if (!isAbsolute(expanded) || /[:\p{Cc}]/u.test(value)) {
     throw new Error(
       `${setting}: expected an absolute or ~/ path without colons or control characters`,
     );
@@ -242,6 +250,10 @@ function absolute(setting: string, value: string, home?: string): string {
     throw new Error(`${setting}: ${value} escapes HOME`);
   }
   return path;
+}
+
+export function containerPathKey(home: string): (path: string) => string {
+  return (path) => absolute("Path", path, home);
 }
 
 function includesPath(directory: string, path: string): boolean {
@@ -284,9 +296,17 @@ export function resolveDockerConfig(
   template: ContainerTemplate,
   instance: string,
   env: DockerEnvironment,
+  overrides?: readonly PathOverride[],
 ): DockerConfig {
   const locations = dockerLocations(instance, env);
-  return { ...resolveTemplatePaths(template, locations.home), ...locations };
+  const effective = overrides?.length
+    ? applyPathOverrides(template, overrides, containerPathKey(locations.home))
+    : template;
+  return {
+    ...resolveTemplatePaths(effective, locations.home),
+    ...locations,
+    gitConfig: mergeGitConfig(locations.home, template.git_config),
+  };
 }
 
 function resolveTemplatePaths(
@@ -330,44 +350,109 @@ export function validateMounts(config: DockerConfig): Promise<void> {
   );
 }
 
-async function checkMounts(
+type ProtectedPaths = Readonly<{
+  instances?: string;
+  statePath?: string;
+  control?: string;
+}>;
+
+export function protectedContainerPaths(
+  home: string,
+  env: DockerEnvironment,
+  statePath: string,
+): ProtectedPaths {
+  return { instances: join(storageRoot(home, env), "instances"), statePath };
+}
+
+async function canonicalIfPresent(path: string): Promise<string> {
+  try {
+    return await Deno.realPath(path);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) return path;
+    throw error;
+  }
+}
+
+/** Validate both the bind's destination and the host object Podman would open. */
+export async function validateContainerPath(
+  field: ContainerPathField,
+  value: string,
+  home: string,
+  protectedPaths: ProtectedPaths = {},
+): Promise<string> {
+  const path = absolute(field, value, home);
+  const real = await canonicalIfPresent(path);
+  const realHome = await canonicalIfPresent(home);
+  const protectedRoots = [
+    [
+      join(home, ".local/share/opencode"),
+      "would replace part of the private home or database",
+    ],
+    [join(home, ".otk-antigravity"), "would replace the private tool profile"],
+    [protectedPaths.control, "would expose the instance control directory"],
+    [protectedPaths.instances, "would expose OTK instance data"],
+    [protectedPaths.statePath, "would expose OTK state"],
+  ] as const;
+  if (includesPath(path, home) || includesPath(real, realHome)) {
+    throw new Error(
+      `${field}: ${value} would replace part of the private home or database`,
+    );
+  }
+  for (const [root, reason] of protectedRoots) {
+    if (
+      root && (
+        includesPath(root, path) || includesPath(path, root) ||
+        await canonicalOverlap(root, real)
+      )
+    ) throw new Error(`${field}: ${value} ${reason}`);
+  }
+  const stat = await Deno.stat(path).catch((error: unknown) => {
+    if (error instanceof Deno.errors.NotFound) {
+      throw new Error(
+        `${field}: ${
+          field === "readonly" ? "path" : "directory"
+        } does not exist: ${path}`,
+      );
+    }
+    throw error;
+  });
+  if (!stat.isDirectory && !(field === "readonly" && stat.isFile)) {
+    throw new Error(
+      `${field}: not a ${
+        field === "readonly" ? "file or directory" : "directory"
+      }: ${path}`,
+    );
+  }
+  return path;
+}
+
+async function canonicalOverlap(root: string, real: string): Promise<boolean> {
+  const resolved = await canonicalIfPresent(root);
+  return includesPath(resolved, real) || includesPath(real, resolved);
+}
+
+export async function validateContainerPaths(
   config: ContainerTemplate,
   home: string,
-  control: string,
+  protectedPaths: ProtectedPaths,
 ): Promise<void> {
   const paths = new Set<string>();
-  const db = join(home, ".local/share/opencode");
-  for (const field of ["mounts", "shared", "readonly"] as const) {
-    for (const path of config[field]) {
+  for (const field of containerPathFields) {
+    for (const value of config[field]) {
+      const path = await validateContainerPath(
+        field,
+        value,
+        home,
+        protectedPaths,
+      );
       if (paths.has(path)) {
         throw new Error(`${field}: duplicate bind path ${path}`);
       }
       paths.add(path);
-      if (
-        includesPath(path, home) || includesPath(path, db) ||
-        includesPath(db, path)
-      ) {
-        throw new Error(
-          `${field}: ${path} would replace part of the private home or database`,
-        );
-      }
-      if (includesPath(path, control) || includesPath(control, path)) {
-        throw new Error(
-          `${field}: ${path} would expose the instance control directory`,
-        );
-      }
-      const stat = await Deno.stat(path).catch((error: unknown) => {
-        if (error instanceof Deno.errors.NotFound) {
-          throw new Error(`${field}: directory does not exist: ${path}`);
-        }
-        throw error;
-      });
-      if (!stat.isDirectory) {
-        throw new Error(`${field}: not a directory: ${path}`);
-      }
     }
   }
-  const extraConfig = config.opencode_config;
+  const extraConfig = config.opencode_config &&
+    absolute("opencode_config", config.opencode_config, home);
   if (extraConfig) {
     if (!paths.values().some((path) => includesPath(path, extraConfig))) {
       throw new Error(
@@ -384,4 +469,12 @@ async function checkMounts(
       throw new Error("opencode_config: not a file");
     }
   }
+}
+
+function checkMounts(
+  config: ContainerTemplate,
+  home: string,
+  control: string,
+): Promise<void> {
+  return validateContainerPaths(config, home, { control });
 }

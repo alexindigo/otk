@@ -13,6 +13,7 @@ import {
   peerVersion,
   type ProgramContainerStatus,
   type ProgramsFrame,
+  type ServerFrame,
   type SigningFrame,
   type SigningKeyRef,
   type TaskRecord,
@@ -46,8 +47,10 @@ import { WsClient } from "../support/ws-client.ts";
 import type { TerminalInfo } from "@otk/protocol";
 import { verifyProviderRelay } from "./provider-relay.ts";
 import { verifyExternalProvider } from "./external-provider.ts";
-import { SidecarTest } from "../support/sidecar.ts";
+import { SidecarTest, sourceSidecarArgs } from "../support/sidecar.ts";
+import { otkEndpoint } from "../support/bound-endpoint.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
+import { ownedProcess } from "../support/process.ts";
 import { encodeBase64 } from "@std/encoding/base64";
 import { WebSocketPeerTransport } from "../../core/peers/websocket.ts";
 
@@ -81,7 +84,7 @@ async function fixtureSigningAgent(root: string) {
     Boolean,
     5_000,
   );
-  for (const label of ["program-key", "project-key"]) {
+  for (const label of ["program-key", "project-key", "outside-key"]) {
     const key = join(root, label);
     assert(
       (await new Deno.Command("ssh-keygen", {
@@ -113,7 +116,11 @@ async function fixtureSigningKeys(
     });
     out[label] = { fingerprint, holderID: frame.installation.id };
   }
-  assertEquals(Object.keys(out).sort(), ["program-key", "project-key"]);
+  assertEquals(Object.keys(out).sort(), [
+    "outside-key",
+    "program-key",
+    "project-key",
+  ]);
   return out;
 }
 
@@ -125,6 +132,7 @@ async function verifyPoolSigning(
   projectID: string,
   program: string,
   keys: Record<string, SigningKeyRef>,
+  keyDirectory: string,
 ) {
   const git = (...args: string[]) =>
     dockerPodman("exec", container, "git", ...args);
@@ -142,6 +150,26 @@ async function verifyPoolSigning(
     "-c",
     "user.email=sign@example.test",
   ];
+  const containerID = await dockerPodman(
+    "inspect",
+    "--format",
+    "{{.Id}}",
+    container,
+  );
+  const commit = (path: string, subject: string) =>
+    git("-C", path, ...who, "commit", "--allow-empty", "-m", subject);
+  // Repo-local opt-in, with a signer path from a different machine. OTK must
+  // use the live wrapper, and select a key even with no user.signingKey set.
+  await signingGit(project, "config", "commit.gpgsign", "true");
+  await signingGit(
+    project,
+    "config",
+    "gpg.ssh.program",
+    "/opt/1Password/op-ssh-sign",
+  );
+  await assertRejects(() =>
+    signingGit(project, "config", "--local", "--get", "user.signingKey")
+  );
   await git(
     "-C",
     project,
@@ -152,6 +180,30 @@ async function verifyPoolSigning(
     "program signing key",
   );
   await check(project, keys["program-key"]);
+  const choice = (label: string) =>
+    Deno.readTextFile(join(keyDirectory, `${label}.pub`));
+  await signingGit(
+    project,
+    "config",
+    "user.signingKey",
+    `key::${(await choice("project-key")).trim()}`,
+  );
+  await commit(project, "repo chooses the second allowed key");
+  await check(project, keys["project-key"]);
+  await signingGit(
+    project,
+    "config",
+    "user.signingKey",
+    (await choice("outside-key")).trim(),
+  );
+  await assertRejects(
+    () => commit(project, "outside the allowed set"),
+    Error,
+    `Signing key ${
+      keys["outside-key"].fingerprint
+    } is not allowed by program ${program}`,
+  );
+  await signingGit(project, "config", "--unset", "user.signingKey");
   await ws.rpc("signing.set", { scope, key: keys["project-key"] });
   const worktree = join(extra, "linked");
   await git("-C", project, "worktree", "add", "--detach", worktree);
@@ -172,7 +224,16 @@ async function verifyPoolSigning(
   await git("-C", unknown, "init", "-q");
   await assertRejects(
     () =>
-      git("-C", unknown, ...who, "commit", "--allow-empty", "-m", "unknown"),
+      git(
+        "-C",
+        unknown,
+        ...who,
+        "commit",
+        "-S",
+        "--allow-empty",
+        "-m",
+        "unknown",
+      ),
     Error,
     "Unknown signing checkout",
   );
@@ -210,6 +271,12 @@ async function verifyPoolSigning(
     scope: { kind: "program", id: program },
     key: keys["program-key"],
   });
+  await commit(project, "sign after key is reselected");
+  await check(project, keys["program-key"]);
+  assertEquals(
+    await dockerPodman("inspect", "--format", "{{.Id}}", container),
+    containerID,
+  );
 }
 
 function filePreimage(): string {
@@ -449,7 +516,10 @@ function mixedCheckout(
         mounts: [project, shared],
         shared: [],
         opencode_config: overlay,
-      }),
+      }).replace(
+        /^mounts = .*$/m,
+        `mounts = [${JSON.stringify(project)}, ${JSON.stringify(shared)}]`,
+      ),
       { createNew: true },
     );
     resources().defer(
@@ -619,10 +689,6 @@ function mixedCheckout(
     }
     await assign(left);
     const keys = await fixtureSigningKeys(ws);
-    await ws.rpc("signing.set", {
-      scope: { kind: "program", id: left },
-      key: keys["program-key"],
-    });
     assertEquals(await containerIDs(), []);
     const [one, parallel] = await Promise.all([
       create("Left root"),
@@ -634,11 +700,32 @@ function mixedCheckout(
     assertEquals(parallel.ownerKind, "container-default");
     assertEquals((await containerIDs()).length, 1);
     const oneName = `otk-oc-${one.owner}`;
-    assertStringIncludes(
+    assertEquals(
       await podman("exec", oneName, "git", "config", "gpg.ssh.program"),
-      "/usr/local/bin/otk-git-sign",
+      join(home, ".local/bin/git-ssh-sign"),
     );
-    await podman("exec", oneName, "test", "-x", "/opt/1Password/op-ssh-sign");
+    await podman(
+      "exec",
+      oneName,
+      "test",
+      "-x",
+      join(home, ".local/bin/git-ssh-sign"),
+    );
+    await assertRejects(() =>
+      podman("exec", oneName, "test", "-e", "/opt/1Password/op-ssh-sign")
+    );
+    for (const key of ["commit.gpgsign", "tag.gpgsign"]) {
+      await assertRejects(() =>
+        podman("exec", oneName, "git", "config", "--get", key)
+      );
+    }
+    await ws.rpc("signing.set", {
+      scope: { kind: "program", id: left },
+      key: {
+        ...keys["program-key"],
+        allowed: [keys["program-key"], keys["project-key"]],
+      },
+    });
     // Keep signing independently observable if the unrelated browser check fails.
     assert(
       await test.step("Git signing uses live project policy and fails closed", async () => {
@@ -657,6 +744,7 @@ function mixedCheckout(
           projectID,
           left,
           keys,
+          signing,
         );
       }),
     );
@@ -704,6 +792,10 @@ function mixedCheckout(
       podman("exec", twoName, "test", "-e", "/opt/1Password/op-ssh-sign")
     );
     await podman("exec", twoName, "test", "-x", "/usr/local/bin/otk-git-sign");
+    assertEquals(
+      await podman("exec", twoName, "git", "config", "gpg.ssh.program"),
+      join(home, ".local/bin/git-ssh-sign"),
+    );
     await transcript(one.id, "left-finished");
     model.queue({ forPrompt: "right prompt", chunks: ["right-finished"] });
     hostModel.queue({ forPrompt: "host prompt", chunks: ["host-finished"] });
@@ -788,8 +880,9 @@ function mixedCheckout(
     }
     assert(
       await test.step("Right signs with a key selected after container launch", async () => {
-        await assertRejects(() =>
-          rightGit("config", "--get", "gpg.ssh.program")
+        assertEquals(
+          await rightGit("config", "--get", "gpg.ssh.program"),
+          join(home, wrapperPath),
         );
         await ws.rpc("signing.set", { scope: rightScope, key: programKey });
         await signWithLiveWrapper("live wrapper before sidecar restart");
@@ -900,6 +993,186 @@ function mixedCheckout(
     assertEquals(after.sessions[0], host.id);
     assertEquals(after.sessions.length, 2);
     assertEquals((await containerIDs()).length, 3);
+    assert(
+      await test.step("Template and instance path edits keep their own pending launch recipes", async () => {
+        const source = await Deno.readTextFile(templateFile);
+        const builds = join(home, "Builds");
+        await Deno.mkdir(builds);
+        resources().defer("remove isolated Builds witness", () =>
+          Deno.remove(builds, { recursive: true }));
+        const marker = join(builds, "container-paths-test");
+        await Deno.writeTextFile(marker, "Builds mounted");
+        const fixtureLogin = join(home, ".container-paths-test-login");
+        await podman(
+          "exec",
+          oneName,
+          "sh",
+          "-c",
+          'printf "private login" > "$1"',
+          "_",
+          fixtureLogin,
+        );
+        const oldRevision = createHash("sha256").update(source).digest("hex");
+        const edited = await ws.rpc<{ revision: string }>(
+          "templates.paths.edit",
+          {
+            template: templateName,
+            field: "mounts",
+            add: ["~/Builds"],
+            revision: oldRevision,
+          },
+        );
+        assert(edited.revision !== oldRevision);
+        assertEquals(
+          await Deno.readTextFile(templateFile),
+          source.replace(/^mounts = \[(.*)\]$/m, 'mounts = [$1, "~/Builds"]'),
+        );
+        const pending = (ids: readonly string[], delta: string) =>
+          ws.wait((f) =>
+            f.t === "programs" && ids.every((id) =>
+              f.profiles?.find((row) =>
+                row.key === id
+              )?.templateChanged?.includes(delta)
+            )
+          );
+        await pending([one.owner!, two.owner!], "+ mount ~/Builds");
+        await assertRejects(
+          () =>
+            ws.rpc("templates.paths.edit", {
+              template: templateName,
+              field: "mounts",
+              remove: ["~/Builds"],
+              revision: oldRevision,
+            }),
+          Error,
+          "changed on disk",
+        );
+        const apply = (id: string) =>
+          ws.rpc("programs.container.applyTemplate", { instance: id });
+        await apply(one.owner!);
+        assertEquals(
+          await podman("exec", oneName, "cat", marker),
+          "Builds mounted",
+        );
+        assertEquals(
+          await podman("exec", oneName, "cat", fixtureLogin),
+          "private login",
+        );
+        await transcript(one.id, "left-finished");
+        await assertRejects(() =>
+          podman("exec", twoName, "test", "-f", marker)
+        );
+        await apply(two.owner!);
+        const add = (instance: string, path: string) =>
+          ws.rpc("execution.paths.edit", {
+            instance,
+            field: "shared",
+            add: [path],
+          });
+        const extra = join(native.root, "only-left");
+        await Deno.mkdir(extra);
+        const pathLabel = (path: string) =>
+          path.startsWith(`${home}/`) ? `~${path.slice(home.length)}` : path;
+        await add(one.owner!, extra);
+        await pending([one.owner!], `+ shared mount ${pathLabel(extra)}`);
+        await ws.rpc("execution.paths.edit", {
+          instance: two.owner,
+          field: "mounts",
+          remove: ["~/Builds"],
+        });
+        const removed = await ws.wait((f) =>
+          f.t === "programs" && f.profiles?.find((row) =>
+              row.key === two.owner
+            )?.effectivePaths?.some((entry) =>
+              entry.path === "~/Builds" && entry.removedFromTemplate
+            ) === true
+        );
+        assert(removed.t === "programs");
+        assertEquals(
+          removed.profiles?.find((row) =>
+            row.key === two.owner
+          )
+            ?.templateChanged,
+          ["- mount ~/Builds"],
+        );
+        assert(
+          removed.profiles?.find((row) => row.key === one.owner)
+            ?.templateChanged?.includes(`+ shared mount ${pathLabel(extra)}`),
+        );
+
+        const nextTemplate = `${templateName}-next`;
+        const nextFile = join(config, `${nextTemplate}.toml`);
+        await Deno.writeTextFile(
+          nextFile,
+          (await Deno.readTextFile(templateFile)).replaceAll(
+            templateName,
+            nextTemplate,
+          ),
+          { createNew: true },
+        );
+        resources().defer(
+          "remove the switch template",
+          () => Deno.remove(nextFile),
+        );
+        const nextRevision = createHash("sha256").update(
+          await Deno.readFile(nextFile),
+        ).digest("hex");
+        const defaultDir = join(native.root, "pending-default");
+        const late = join(native.root, "retained-only");
+        await Deno.mkdir(defaultDir);
+        await Deno.mkdir(late);
+        await ws.rpc("templates.paths.edit", {
+          template: nextTemplate,
+          field: "shared",
+          add: [],
+          remove: [late],
+          revision: nextRevision,
+        });
+        const scope = { kind: "program", id: left };
+        await ws.rpc("execution.set", {
+          scope,
+          mode: "container",
+          template: nextTemplate,
+        });
+        await ws.rpc("execution.paths.edit", {
+          scope,
+          field: "shared",
+          add: [defaultDir],
+        });
+        await ws.rpc("programs.container.start", { scope });
+        const next = await ws.wait((f) =>
+          f.t === "programs" && f.profiles?.some((row) =>
+              row.template === nextTemplate && row.status === "running" &&
+              row.effectivePaths?.some((entry) => entry.path === defaultDir)
+            ) === true
+        );
+        assert(next.t === "programs");
+        const active = next.profiles!.find((row) =>
+          row.template === nextTemplate
+        )!;
+        const activeName = `otk-oc-${active.key}`;
+        for (const path of [extra, defaultDir]) {
+          await podman(
+            "exec",
+            activeName,
+            "test",
+            "-d",
+            path,
+          );
+        }
+        await add(one.owner!, late);
+        const retained = await pending(
+          [one.owner!],
+          `+ shared mount ${pathLabel(late)}`,
+        );
+        assert(retained.t === "programs");
+        assertEquals(
+          retained.profiles!.find((row) => row.key === active.key)
+            ?.templateChanged,
+          undefined,
+        );
+      }),
+    );
     await ws.close();
   });
 }
@@ -1096,6 +1369,214 @@ async function assertOwner(path: string, uid: number) {
   }
 }
 
+function otherStatus(frame: ServerFrame): ProgramContainerStatus | undefined {
+  if (frame.t === "programs") return frame.containerSettings?.status;
+  if (frame.t === "welcome") {
+    return frame.roster?.instances.find(({ id }) => id === "other")
+      ?.container?.status;
+  }
+  if (frame.t === "harness" && frame.target?.id === "other") {
+    return frame.target.container?.status;
+  }
+}
+
+Deno.test("Docker V2 reattach retries temporary registration failure after OTK restart", () =>
+  withResources("Docker V2 registration across OTK restart", async () => {
+    assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
+    const workspaces = join(Deno.env.get("HOME")!, "Projects");
+    await Deno.mkdir(workspaces, { recursive: true });
+    const project = await Deno.makeTempDir({
+      dir: workspaces,
+      prefix: "otk-registration-",
+    });
+    resources().defer(
+      "remove reattach checkout",
+      () => Deno.remove(project, { recursive: true }),
+    );
+    const { app, db, list, name, privateHome } = await dockerSidecar(
+      new FakeLlm(),
+      project,
+    );
+    const first = new WsClient(app.url);
+    await first.connect(project);
+    await first.wait((frame) => otherStatus(frame) === "running");
+    const session = await first.rpc<ContentSession>("session.create", {
+      directory: project,
+      title: "Before OTK restart",
+    });
+    assertEquals(session.owner, "other");
+    await first.close();
+
+    async function inspect() {
+      const [entry] = JSON.parse(await dockerPodman("inspect", name));
+      return {
+        id: entry.Id as string,
+        startedAt: entry.State.StartedAt as string,
+        running: entry.State.Running as boolean,
+      };
+    }
+    const container = await inspect();
+    const { id, startedAt, running } = container;
+    assert(
+      /^[0-9a-f]{64}$/.test(id) && startedAt && running,
+      JSON.stringify(container),
+    );
+    const control = join(dirname(privateHome), "otk");
+    const recordPath = join(control, "service.json");
+    const activePath = join(control, "active-service.json");
+    const recordText = await Deno.readTextFile(recordPath);
+    const record: { id: string; url: string; pid: number; version: string } =
+      JSON.parse(recordText);
+    assert(Number.isSafeInteger(record.pid) && record.pid > 0);
+    const { containerPort } = JSON.parse(
+      await Deno.readTextFile(join(control, "launch.json")),
+    );
+    assert(Number.isInteger(containerPort) && containerPort > 0);
+    const inactive = () =>
+      assertRejects(() => Deno.stat(activePath), Deno.errors.NotFound);
+    const unchanged = async () => {
+      assertEquals(await list(), id);
+      assertEquals(await inspect(), container);
+    };
+
+    // A recorded PID that contradicts the authenticated peer is not transient.
+    await app.restart(async () => {
+      await inactive();
+      await Deno.writeTextFile(
+        recordPath,
+        JSON.stringify({ ...record, pid: record.pid + 1 }),
+      );
+    });
+    const mismatched = new WsClient(app.url);
+    await mismatched.connect(project);
+    const rejected = await mismatched.wait((frame) => {
+      const status = otherStatus(frame);
+      return status === "needs-recovery" || status === "running";
+    });
+    assertEquals(otherStatus(rejected), "needs-recovery", "Wrong PID");
+    await inactive();
+    await unchanged();
+    await mismatched.close();
+    await app.stop();
+    assertEquals(app.process.exitCode, 0, app.log);
+    await Deno.writeTextFile(recordPath, recordText);
+
+    const root = await tempDir("reattach-restart-");
+    const overlay = join(root, "otk.toml");
+    await Deno.writeTextFile(
+      overlay,
+      stringify({
+        server: { host: "127.0.0.1", port: 0 },
+        auth: { type: "none" },
+        state: { path: app.statePath },
+        harness: { type: "opencode-v1", url: "http://127.0.0.1:1", db: "" },
+        log: { level: "info" },
+      }),
+    );
+    const env = Object.fromEntries(
+      Object.entries(Deno.env.toObject()).filter(([key]) =>
+        !key.startsWith("OTK_")
+      ),
+    );
+    const { child, stop } = ownedProcess(
+      Deno.execPath(),
+      [
+        ...sourceSidecarArgs(true).slice(0, -1),
+        fromFileUrl(new URL("./reattach-restart.ts", import.meta.url)),
+        new URL("/api/info", record.url).href,
+        id,
+        `${containerPort}/tcp`,
+      ],
+      {
+        cwd: fromFileUrl(new URL("../../", import.meta.url)),
+        env: { ...env, OTK_CONFIG: overlay, TMPDIR: root },
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
+    let log = "";
+    function recordLog(chunk: Uint8Array) {
+      const text = new TextDecoder().decode(chunk);
+      log += text;
+      Deno.writeTextFileSync(join(root, "restart.log"), text, { append: true });
+    }
+    child.stdout!.on("data", recordLog);
+    child.stderr!.on("data", recordLog);
+    function releaseProbe() {
+      if (!child.stdin!.writableEnded) child.stdin!.end();
+    }
+    let ws: WsClient | undefined;
+    try {
+      const client = new WsClient((await otkEndpoint(child)).origin);
+      ws = client;
+      await client.connect(project);
+      const statusSeen = (wanted: ProgramContainerStatus) =>
+        client.frames.some((frame) => otherStatus(frame) === wanted);
+      const witness = await waitFor(
+        () => ({
+          held: log.includes("Registration retry held after Podman proof"),
+          starting: statusSeen("starting"),
+          recovery: statusSeen("needs-recovery"),
+          running: statusSeen("running"),
+        }),
+        ({ held, starting, recovery, running }) =>
+          (held && starting) || recovery || running,
+      );
+      assert(log.includes("First registration probe returned HTTP 503"), log);
+      assert(!witness.recovery, "HTTP 503 must not publish Needs recovery");
+      assert(
+        !witness.running,
+        "Must not publish Running before registration proof",
+      );
+      assert(witness.held, "Retry must re-prove Podman publication");
+      await inactive();
+      await unchanged();
+      releaseProbe();
+      await client.wait((frame) =>
+        (frame.t === "welcome" &&
+          frame.roster?.instances.some(({ id, status }) =>
+            id === "other" && status === "connected"
+          )) ||
+        (frame.t === "harness" && frame.target?.id === "other" &&
+          frame.target.status === "connected")
+      );
+      assertEquals(statusSeen("running"), true);
+      const active = JSON.parse(await Deno.readTextFile(activePath));
+      assertEquals(active.id, record.id);
+      assertEquals(active.url, record.url);
+      assertEquals(active.version, record.version);
+      assertEquals(active.pid, record.pid);
+      const { session: retained } = await client.rpc<MessagePage>(
+        "session.messages",
+        { sessionID: session.id },
+      );
+      assertEquals(retained.id, session.id);
+      assertEquals(retained.owner, "other");
+      const title = "Same live session after OTK restart";
+      const renamed = await client.rpc<ContentSession>("session.rename", {
+        sessionID: session.id,
+        title,
+      });
+      assertEquals(renamed.id, session.id);
+      assertEquals(renamed.title, title);
+      using native = new DatabaseSync(db, { readOnly: true });
+      assertEquals(
+        native.prepare("SELECT title FROM session_v2 WHERE id = ?")
+          .get(ids.decode(session.id))?.title,
+        title,
+      );
+      assertEquals(statusSeen("needs-recovery"), false);
+      await unchanged();
+      console.log(`Reattached ${id}; same StartedAt=${startedAt} and session`);
+    } finally {
+      releaseProbe();
+      try {
+        await ws?.close();
+      } finally {
+        await stop();
+      }
+    }
+  }));
+
 Deno.test("Other starts on explicit use with live shared config and private retained history", () =>
   withResources("rootless Docker sidecar", async () => {
     assertEquals(
@@ -1282,6 +1763,47 @@ Deno.test("Other starts on explicit use with live shared config and private reta
       );
       const marker = join(added, "mount-witness");
       await Deno.writeTextFile(marker, "new mounted bytes");
+      const overrideSigner = join(added, "override-signer");
+      const localSigner = join(project, "local-signer");
+      const keyFile = join(project, "test-ssh-key");
+      const witness = join(project, "signer-witness");
+      for (const path of [overrideSigner, localSigner]) {
+        await Deno.writeTextFile(
+          path,
+          '#!/bin/sh\nprintf "%s\\n" "$0" > signer-witness\nexec ssh-keygen "$@"\n',
+          { mode: 0o700 },
+        );
+      }
+      const keygen = await new Deno.Command("ssh-keygen", {
+        args: ["-q", "-t", "ed25519", "-N", "", "-f", keyFile],
+      }).output();
+      assert(keygen.success, new TextDecoder().decode(keygen.stderr));
+      await signingGit(project, "init", "-q");
+      await signingGit(project, "config", "gpg.ssh.program", localSigner);
+      await signingGit(project, "config", "user.signingKey", keyFile);
+      async function expectSigner(id: string, signer: string) {
+        await dockerPodman(
+          "exec",
+          id,
+          "git",
+          "-C",
+          project,
+          "-c",
+          "user.name=Template Test",
+          "-c",
+          "user.email=template@example.test",
+          "commit",
+          "-S",
+          "--allow-empty",
+          "-m",
+          "Template signer",
+        );
+        assertEquals(await Deno.readTextFile(witness), `${signer}\n`);
+        assertStringIncludes(
+          await signingGit(project, "cat-file", "commit", "HEAD"),
+          "-----BEGIN SSH SIGNATURE-----",
+        );
+      }
       const login = join(home, ".fixture-login");
       await dockerPodman(
         "exec",
@@ -1316,14 +1838,32 @@ Deno.test("Other starts on explicit use with live shared config and private reta
         row.status === "running" &&
         row.templateChanged?.includes(
             `+ mount ~${added.slice(home.length)}`,
-          ) === true
+          ) === true &&
+        row.templateChanged.includes(`+ git gpg.ssh.program=${overrideSigner}`)
       );
       await Deno.writeTextFile(
         template,
-        stringify({ ...config, mounts: [...config.mounts, added] }),
+        stringify({
+          ...config,
+          mounts: [...config.mounts, added],
+          git_config: { "gpg.ssh.program": overrideSigner },
+        }),
       );
       await changed;
       assertEquals(await a.list(), priorID);
+      assertEquals(
+        await dockerPodman(
+          "exec",
+          priorID,
+          "git",
+          "-C",
+          project,
+          "config",
+          "--get",
+          "gpg.ssh.program",
+        ),
+        join(home, ".local/bin/git-ssh-sign"),
+      );
       const held = fake.queueHeld({ chunks: ["Release after checking apply"] });
       const priorRequests = fake.requests.length;
       try {
@@ -1381,6 +1921,26 @@ Deno.test("Other starts on explicit use with live shared config and private reta
         left.frames.indexOf(frame) >= beforeApply
       );
       await transcript(left, original.id, "dock-test output A");
+      await expectSigner(next, overrideSigner);
+      const removed = profile((row) =>
+        row.status === "running" &&
+        row.templateChanged?.includes(
+            `- git gpg.ssh.program=${overrideSigner}`,
+          ) === true
+      );
+      await Deno.writeTextFile(
+        template,
+        stringify({
+          ...config,
+          mounts: [...config.mounts, added],
+          git_config: { "gpg.ssh.program": "" },
+        }),
+      );
+      await removed;
+      await apply();
+      const fallback = await a.list();
+      assert(fallback && fallback !== next);
+      await expectSigner(fallback, localSigner);
       await Deno.writeTextFile(template, source);
     }
     const shared = join(a.config, `shared-${crypto.randomUUID()}`);

@@ -1,31 +1,33 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export interface DockerSigning {
   wrapper: string;
-  hasKey(): boolean;
+  wrapperVersion?: number;
   open(
     profile: {
       home: string;
       mounts: readonly string[];
-      required: boolean;
     },
   ): Promise<{ close(): Promise<void> }>;
 }
 
 export const launchSigningProgram = "/usr/local/bin/otk-git-sign";
-export const compatibilitySigningProgram = "/opt/1Password/op-ssh-sign";
+export const legacyCompatibilityMount = "/opt/1Password/op-ssh-sign";
 
-export function signingLaunchEnvironment(
+export const legacySigningConfig = {
+  "gpg.format": "ssh",
+  "gpg.ssh.program": launchSigningProgram,
+  "commit.gpgsign": "true",
+  "tag.gpgsign": "true",
+  "gpg.ssh.defaultKeyCommand": `${launchSigningProgram} --default-key`,
+};
+
+/** Reproduce the old env file only when starting the same legacy container. */
+export function legacySigningEnvironment(
   env: readonly string[],
   selected: boolean,
 ): readonly string[] {
   if (!selected) return env;
-  const config = [
-    ["gpg.format", "ssh"],
-    ["gpg.ssh.program", launchSigningProgram],
-    ["commit.gpgsign", "true"],
-    ["tag.gpgsign", "true"],
-    ["gpg.ssh.defaultKeyCommand", `${launchSigningProgram} --default-key`],
-  ];
+  const config = Object.entries(legacySigningConfig);
   const raw = env.findLast((entry) => entry.startsWith("GIT_CONFIG_COUNT="));
   const count = raw ? Number(raw.slice("GIT_CONFIG_COUNT=".length)) : 0;
   if (!Number.isSafeInteger(count) || count < 0 || count > 1024) {

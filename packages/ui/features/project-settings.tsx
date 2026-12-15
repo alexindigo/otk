@@ -3,8 +3,11 @@ import { tooltip } from "../components/tooltip.ts";
 import { createUniqueId, For, Show } from "solid-js";
 import type {
   ExecutionEditor,
+  Feedback,
   ProjectEditor,
   ProjectSettingConflict,
+  ProjectSettingsSession,
+  SigningPickerIntent,
   SigningPickerView,
 } from "@otk/client";
 import type { ProjectSettingField as ProjectEditField } from "@otk/client";
@@ -23,6 +26,7 @@ import ActionButton from "../components/ActionButton.tsx";
 import ScrollRegion from "../components/ScrollRegion.tsx";
 import SigningPicker from "../components/SigningPicker.tsx";
 import ExecutionList, { ExecutionRow } from "../components/ExecutionList.tsx";
+import { ProfilePaths, profilePathsEditor } from "./container-paths.tsx";
 import {
   ExecutionButton,
   executionLabel,
@@ -36,11 +40,13 @@ import {
 } from "../keyboard/context.tsx";
 
 export interface ProjectSettingsInput {
-  key?: string;
+  sidecarId: string;
   name: string;
-  editor?: ProjectEditor;
-  execution?: ExecutionEditor;
-  signing?: { readonly picker?: SigningPickerView; pick(value: string): void };
+  settings: ProjectSettingsSession;
+  signing?: {
+    readonly picker?: SigningPickerView;
+    pick(value: SigningPickerIntent): void;
+  };
   openPrograms?(): void;
 }
 export function registerProjectSettings(dialogs: DialogRegistry): void {
@@ -48,12 +54,16 @@ export function registerProjectSettings(dialogs: DialogRegistry): void {
     id: "project-settings",
     size: "editor",
     title: (input) =>
-      `Project settings: ${input.editor?.state.values.name || input.name}`,
-    dirty: (input) =>
-      !!(input.editor?.state.dirty || input.editor?.state.reading ||
-        input.execution?.dirty),
+      `Project settings: ${
+        input.settings.native.section.editor?.state.values.name || input.name
+      }`,
+    dirty(input) {
+      const editor = input.settings.native.section.editor;
+      return !!(editor?.state.dirty || editor?.state.reading ||
+        input.settings.execution?.dirty);
+    },
     reviewDetail: "Any save already sent will finish.",
-    ended: (input) => input.editor?.dispose(),
+    ended: (input) => input.settings.dispose(),
     component: ProjectSettingsPage,
   });
 }
@@ -168,7 +178,7 @@ function ConflictReview(props: {
 
 function ProjectExecutionSlot(props: DialogProps<ProjectSettingsInput>) {
   return (
-    <Show when={props.input.execution}>
+    <Show when={props.input.settings.execution}>
       {(editor) => (
         <ProjectExecution
           editor={editor()}
@@ -180,22 +190,35 @@ function ProjectExecutionSlot(props: DialogProps<ProjectSettingsInput>) {
 }
 
 function ProjectSettingsPage(props: DialogProps<ProjectSettingsInput>) {
+  const { native } = props.input.settings;
+  const formID = createUniqueId();
+  const reviewID = (field: ProjectEditField) => `${formID}-${field}-review`;
   return (
     <section class="otk-native-project-settings" aria-label="Project settings">
       <Show
-        when={props.input.editor}
-        fallback={
-          <>
-            <p>
-              This server can't edit the project's name, icon or startup script.
-              Execution still applies.
-            </p>
-            <ProjectExecutionSlot {...props} />
-            <ProjectSigningSlot signing={props.input.signing} />
-          </>
-        }
+        when={native.section.editor}
+        keyed
+        fallback={<FeedbackStatus feedback={native.section.feedback} />}
       >
-        {(editor) => <NativeProjectSettings {...props} editor={editor()} />}
+        {(editor) => (
+          <NativeProjectSettings
+            editor={editor}
+            reviewID={reviewID}
+            name={props.input.name}
+            sidecarId={props.input.sidecarId}
+          />
+        )}
+      </Show>
+      <ProjectExecutionSlot {...props} />
+      <ProjectSigningSlot signing={props.input.signing} />
+      <Show when={native.section.editor} keyed>
+        {(editor) => (
+          <NativeProjectReview
+            editor={editor}
+            reviewID={reviewID}
+            feedback={native.section.feedback}
+          />
+        )}
       </Show>
     </section>
   );
@@ -250,6 +273,10 @@ function ProjectExecution(
     editor.inherited?.scope.kind === "program"
       ? `Program ${editor.inherited.label}`
       : "Other";
+  const profile = () =>
+    editor.project?.setting.mode === "container"
+      ? editor.programs.profile(editor.project.targetProfile)
+      : undefined;
   const effect = () =>
     editor.setting?.mode === "inherit"
       ? "New sessions will follow the program. Running sessions stay."
@@ -275,6 +302,16 @@ function ProjectExecution(
           >
             <ExecutionRow
               name="This project"
+              followup={profile()?.effectivePaths === undefined
+                ? undefined
+                : (
+                  <ProfilePaths
+                    profile={profile()}
+                    connected={editor.editable}
+                    editor={profilePathsEditor(editor.programs, profile())}
+                    placement="project"
+                  />
+                )}
               target={
                 <ExecutionPicker
                   setting={setting()}
@@ -368,24 +405,15 @@ function ProjectExecution(
   );
 }
 
-function NativeProjectSettings(
-  props: DialogProps<ProjectSettingsInput> & { editor: ProjectEditor },
+interface NativeProjectProps {
+  editor: ProjectEditor;
+  reviewID(field: ProjectEditField): string;
+}
+
+function NativeProjectReview(
+  props: NativeProjectProps & { feedback?: Feedback },
 ) {
-  const editor = props.editor;
-  if (props.input.key) {
-    retainForReload(
-      `project-settings:${props.input.key}`,
-      {
-        snapshot: editor.checkpoint,
-        restore: editor.restore,
-      },
-    );
-  }
-  const formID = createUniqueId();
-  const reviewID = (field: ProjectEditField) => `${formID}-${field}-review`;
-  const describes = (field: ProjectEditField) =>
-    editor.state.conflicts[field] ? reviewID(field) : undefined;
-  const has = (field: ProjectEditField) => editor.state.fields.includes(field);
+  const { editor, reviewID } = props;
   const review = (field: ProjectEditField, label: string) => (
     <Show when={editor.state.conflicts[field]}>
       {(conflict) => (
@@ -399,6 +427,39 @@ function NativeProjectSettings(
       )}
     </Show>
   );
+  return (
+    <div class="otk-project-availability">
+      <ScrollRegion axis="y" aria-label="Project settings review">
+        <Show when={props.feedback}>
+          {(status) => <p role="status">{status().text}</p>}
+        </Show>
+        {review("name", "project name")}
+        {review("icon", "project icon")}
+        {review("color", "project color")}
+        {review("autoAccept", "auto-accept permissions")}
+        {review("startScript", "startup script")}
+      </ScrollRegion>
+    </div>
+  );
+}
+
+function NativeProjectSettings(
+  props: NativeProjectProps & { name: string; sidecarId: string },
+) {
+  const { editor, reviewID } = props;
+  retainForReload(
+    `project-settings:${
+      JSON.stringify([
+        props.sidecarId,
+        editor.target.directory,
+        editor.target.projectID,
+      ])
+    }`,
+    { snapshot: editor.checkpoint, restore: editor.restore },
+  );
+  const describes = (field: ProjectEditField) =>
+    editor.state.conflicts[field] ? reviewID(field) : undefined;
+  const has = (field: ProjectEditField) => editor.state.fields.includes(field);
   const upload = async (file: File | undefined) => {
     if (!file || !file.type.startsWith("image/")) return;
     await editor.image(() =>
@@ -411,29 +472,6 @@ function NativeProjectSettings(
     );
   };
   const iconPicker = nativeFilePicker((file) => void upload(file));
-  // Keep the review slots stable without putting them ahead of the form.
-  const feedback = () => (
-    <>
-      <div class="otk-project-availability">
-        <ScrollRegion axis="y" aria-label="Project settings review">
-          <Show when={editor.state.availability !== "ready"}>
-            <p role="status">
-              {editor.state.availability === "updating"
-                ? "Checking current project settings..."
-                : editor.state.availability === "retargeted"
-                ? "This folder now belongs to another project. Copy any edits you want to keep, then reopen Project settings."
-                : "Current project settings are unavailable. Your edits are kept."}
-            </p>
-          </Show>
-          {review("name", "project name")}
-          {review("icon", "project icon")}
-          {review("color", "project color")}
-          {review("autoAccept", "auto-accept permissions")}
-          {review("startScript", "startup script")}
-        </ScrollRegion>
-      </div>
-    </>
-  );
   return (
     <>
       <Show when={editor.state.fields.length}>
@@ -474,7 +512,7 @@ function NativeProjectSettings(
               <div class="otk-control-row">
                 <ProjectAvatar
                   size="control"
-                  name={editor.state.values.name || props.input.name}
+                  name={editor.state.values.name || props.name}
                   icon={editor.state.values.icon || (!editor.state.values.color
                     ? editor.state.iconSource
                     : undefined)}
@@ -589,9 +627,6 @@ function NativeProjectSettings(
           }}
         />
       </Show>
-      <ProjectExecutionSlot {...props} />
-      <ProjectSigningSlot signing={props.input.signing} />
-      {feedback()}
     </>
   );
 }

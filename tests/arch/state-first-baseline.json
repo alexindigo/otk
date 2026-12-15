@@ -94,11 +94,5 @@
     "line": 969,
     "site": "onkeydown:frame",
     "path": "packages/ui/components/VirtualList.tsx"
-  },
-  {
-    "rule": "C",
-    "line": 22,
-    "site": "loading",
-    "path": "packages/ui/features/project-chip.tsx"
   }
 ]

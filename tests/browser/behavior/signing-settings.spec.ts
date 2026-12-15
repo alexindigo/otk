@@ -205,9 +205,11 @@ test("settings.signing-pool-and-policy-publications", {
   const defaultCard = signing.getByRole("region", { name: "Default key" });
   await expect(defaultCard.getByText("Default key", { exact: true }))
     .toHaveCount(1);
-  const defaultPicker = signing.getByRole("button", { name: /^Default key:/ });
+  const defaultPicker = defaultCard.getByRole("button", {
+    name: /^Default key:/,
+  });
   await defaultPicker.click();
-  await page.getByRole("option", { name: /^Work commits/ }).click();
+  await page.getByRole("checkbox", { name: "Work commits" }).check();
   const localRef = { holderID: local.holderID, fingerprint: local.fingerprint };
   const remoteRef = {
     holderID: remote.holderID,
@@ -223,6 +225,9 @@ test("settings.signing-pool-and-policy-publications", {
   };
   frame.policy[1].desired = frame.policy[0].desired;
   publish();
+  await expect(page.getByRole("checkbox", { name: "Work commits" }))
+    .toBeChecked();
+  await defaultPicker.click();
   const programs = page.getByRole("region", { name: "Programs", exact: true });
   const programRow = programs.getByRole("row").filter({
     has: page.getByRole("rowheader", { name: "Development", exact: true }),
@@ -238,6 +243,7 @@ test("settings.signing-pool-and-policy-publications", {
   const executionPicker = programRow.getByRole("button", {
     name: /^New sessions run on:/,
   });
+  await programPicker.scrollIntoViewIfNeeded();
   const execBox = (await executionPicker.boundingBox())!;
   const signBox = (await programPicker.boundingBox())!;
   expect(execBox.x + execBox.width).toBeLessThan(signBox.x);
@@ -246,28 +252,56 @@ test("settings.signing-pool-and-policy-publications", {
       (execBox.y + execBox.height / 2) - (signBox.y + signBox.height / 2),
     ),
   ).toBeLessThanOrEqual(1);
+  await programPicker.click();
+  const programScope = { kind: "program", id: program } as const;
+  await page.getByRole("checkbox", { name: "Work commits" }).check();
+  await receipt("signing.set", { scope: programScope, key: localRef }, {
+    revision: frame.revision + 1,
+  });
+  function publishProgram(
+    key: typeof localRef & { allowed?: (typeof localRef)[] },
+  ) {
+    frame.policy[1] = {
+      scope: programScope,
+      setting: key,
+      desired: { source: programScope, key },
+    };
+    frame.policy[2].desired = frame.policy[1].desired;
+    publish();
+  }
+  publishProgram(localRef);
+  const allowed = [localRef, remoteRef];
+  await page.getByRole("checkbox", { name: "Lab commits" }).check();
+  await receipt("signing.set", {
+    scope: programScope,
+    key: { ...localRef, allowed },
+  }, {
+    revision: frame.revision + 1,
+  });
+  publishProgram({ ...localRef, allowed });
+  await expect(page.getByRole("checkbox", { name: "Lab commits" }))
+    .toBeChecked();
+  await expect(page.getByRole("checkbox", { name: "Work commits" }))
+    .toBeChecked();
+  await programRow.getByRole("button", { name: /^Use by default:/ }).click();
+  await page.getByRole("option", { name: /^Lab commits/ }).click();
+  const programKey = { ...remoteRef, allowed };
+  await receipt("signing.set", { scope: programScope, key: programKey }, {
+    revision: frame.revision + 1,
+  });
+  publishProgram(programKey);
+  await expect(programPicker).toHaveAccessibleName(
+    /2 keys, default: Lab commits.*In effect: Program Development/,
+  );
+  await programPicker.click();
+  expect(await programPicker.boundingBox()).toEqual(signBox);
+  await capture(page, info, state, "program-picker-closed");
   await capture(
     page,
     info,
     state,
-    "program-picker",
+    "program-picker-open",
     () => programPicker.click(),
-  );
-  await programPicker.click();
-  await page.getByRole("option", { name: /^Lab commits/ }).click();
-  const programScope = { kind: "program", id: program } as const;
-  await receipt("signing.set", { scope: programScope, key: remoteRef }, {
-    revision: frame.revision + 1,
-  });
-  frame.policy[1] = {
-    scope: programScope,
-    setting: remoteRef,
-    desired: { source: programScope, key: remoteRef },
-  };
-  frame.policy[2].desired = frame.policy[1].desired;
-  publish();
-  await expect(programPicker).toHaveAccessibleName(
-    /Lab commits.*In effect: Program Development/,
   );
 
   await page.getByRole("button", { name: "Close settings", exact: true })
@@ -293,7 +327,7 @@ test("settings.signing-pool-and-policy-publications", {
     () => projectPicker.click(),
   );
   await projectPicker.click();
-  await page.getByRole("option", { name: /^Work commits/ }).click();
+  await page.getByRole("checkbox", { name: "Work commits" }).check();
   const projectScope = { kind: "project", id: project } as const;
   const change: SigningSet = { scope: projectScope, key: localRef };
   await receipt("signing.set", change, { revision: frame.revision + 1 });

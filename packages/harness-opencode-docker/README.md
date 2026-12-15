@@ -54,10 +54,14 @@ url = "https://downloads.claude.ai/claude-code-releases/2.1.323/linux-x64/claude
 sha256 = "604d29a6869409106b6a1110bdadcc8b72e8654a5a865d23258f938a696e348e"
 ```
 
-`mounts`, `shared`, and `readonly` bind existing directories at the same paths.
-The shipped `pasta` network gives each container its own IPv4 address in its
-network namespace and publishes only OpenCode's server port on host loopback.
-Host LAN services are reachable by their normal DNS names and addresses; no name
+`mounts` and `shared` bind existing directories at the same paths. `readonly`
+can bind an existing file or directory without granting write access. The
+shipped `pasta` network gives each container its own IPv4 address in its network
+namespace and publishes only OpenCode's server port on host IPv4 loopback.
+Podman owns this publication for the container's lifetime, including when OTK
+detaches. OpenCode's pasta server is an IPv4 listener; adding an `::1`
+publication to this pasta recipe also prevents startup on Podman 5.4.2. Host LAN
+services are reachable by their normal DNS names and addresses; no name
 overrides are installed. Services bound only to host loopback are not reachable
 in this mode. Pasta can map them to its gateway with `--map-gw`, which OTK does
 not turn on. Existing templates keep their network mode.
@@ -67,6 +71,52 @@ The first workspace is the working directory. Both `mounts` and `shared` are
 both sides. `opencode_config`, if set, must name a file inside a mounted
 directory. `env` accepts `KEY=VALUE` strings except reserved HOME, OpenCode
 paths/password, and XDG keys. Use only trusted images and downloads.
+
+### Edit paths in Settings
+
+In **Settings > Programs > Templates**, add or remove paths for a user template.
+Choose Read-write for workspaces, Shared (read-write) for live shared
+configuration, or Read-only. Paths are absolute or start with `~/` on the
+machine that runs OTK. OTK rewrites just that path list in the template file.
+The shipped template is read-only.
+
+For an exception, open **Paths** on a program or Other container row, or in
+**Project settings > Execution** for a project's own container. Add a path for
+just that instance, or remove and restore template paths for that instance.
+Edits before the first start are saved for that row. A replacement instance
+copies the previous instance's overrides once; later edits to a retained
+instance do not affect its replacement. These changes do not edit a template.
+
+Running containers are unchanged until you select **Apply template changes**.
+Apply keeps the private home and refuses while the container is busy.
+
+### Git configuration
+
+Use `[git_config]` to set Git configuration for a container. Quote each full Git
+key (the dots are part of the key) and use single-line strings for values:
+
+```toml
+[git_config]
+"gpg.ssh.program" = "/usr/bin/ssh-keygen"
+"gpg.ssh.defaultKeyCommand" = ""
+"fetch.prune" = "true"
+```
+
+New launches default to `gpg.format = ssh`,
+`gpg.ssh.program =
+<HOME>/.local/bin/git-ssh-sign`, and that wrapper's
+`--default-key` command to look up the current OTK pool key. OTK never enables
+commit or tag signing by default; the repository or Git command decides whether
+to sign. A request through the OTK wrapper fails if the checkout has no
+effective OTK signing key.
+
+An empty string removes that entry from OTK's configuration so Git can use its
+normal config files. For example, set `"gpg.ssh.program" = ""` to let a repo use
+its own signer path. Git receives the merged settings in `GIT_CONFIG_*`
+variables, which take precedence over repo and user config without editing
+either file. Use `git_config`, not `env`, for these variables. Changed settings
+appear under **Apply template changes**; existing containers keep the old
+settings until recreated. Keep credentials out of `git_config`.
 
 OTK verifies the HTTPS downloads before caching read-only executables under
 `$XDG_DATA_HOME/otk/releases/<opencode>-<claude>/` (`none` if Claude is
@@ -88,10 +138,12 @@ remains visible if its directory is shared, just like other shared files. The
 Claude login command is available on templates with Claude Code.
 
 For browser sign-in, use **Settings > Providers** from a browser on the same
-machine as OTK. In `pasta` mode OTK briefly listens on IPv4 loopback and
-forwards the provider's callback into the selected container's loopback. If
-another sign-in holds that port, finish or cancel it first. `host` mode needs no
-relay. A browser on another machine cannot deliver this loopback callback; use a
+machine as OTK. In `pasta` mode OTK briefly listens on both host loopback
+addresses (`127.0.0.1` and `::1`) and forwards the callback to the redirect's
+address inside the selected container. For `localhost` it tries IPv6 and IPv4 in
+the container's resolution order, within one connect attempt. If another sign-in
+holds that port, finish or cancel it first. `host` mode needs no relay. A
+browser on another machine cannot deliver this loopback callback; use a
 provider's device code or paste option when offered.
 
 ## Bind the legacy Other profile to its OTK installation
