@@ -18,7 +18,8 @@ import { DigestBridge } from "../../core/digest/bridge.ts";
 import { cfg } from "../support/config.ts";
 import { nativeDigest } from "../support/native-testing.ts";
 import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
+import { hostedFixture } from "../support/hosted-registration.ts";
+import { registration } from "@otk/harness-opencode-v2-server";
 
 async function seeds(
   oc: OpencodeTest | OpencodeV2Test,
@@ -163,18 +164,19 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
       publish() {},
     });
     const adapter = oc instanceof OpencodeV2Test
-      ? withTestReports(
-        OpencodeV2ServerAdapter,
+      ? hostedFixture(
+        registration,
         {
           serviceFile: oc.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
+          nativeDbPath: oc.db,
         },
+        { digest: bridge, ownDigest: true, nativeDbPath: oc.db },
         testPublication(settings.messages),
         undefined,
         () => {},
         fetcher,
-        bridge,
       )
       : withTestReports(
         OpencodeV1Adapter,

@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
-import { knownDerived } from "@otk/protocol";
+import {
+  testPublication,
+} from "../../../tests/support/transcript-publication.ts";
+import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
+import type { HelperSummary } from "../native-derived.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { Messages, type NativeMessage, SCAN_ROWS } from "../messages.ts";
 import { TranscriptReads } from "../transcript-reads.ts";
-import { Transcript } from "../transcript.ts";
 import type { V2Client } from "../client.ts";
-import type { ContentOp, HelperSummary, MessagePolicy } from "@otk/protocol";
+
+import type { MessagePolicy } from "../native-policies.ts";
+
+type ContentOp = Parameters<
+  Parameters<typeof legacyTranscriptFixture>[0]["content"]
+>[1];
 
 const policy: MessagePolicy = {
   bridgepages: 4,
@@ -70,14 +77,15 @@ Deno.test("V2 demanded helper API reads bounded pages, yields, normalizes names 
     {
       state: "ready",
       revision: 0,
-      progress: knownDerived(
-        {
+      progress: {
+        state: "known",
+        value: {
           toolCount: SCAN_ROWS + 1,
           current: { name: "bash", title: "Probe", startedAt: 10 },
         },
-        "opcv2-ses_child",
-        0,
-      ),
+        final: false,
+        witness: { source: "opcv2-ses_child", revision: 0 },
+      },
     },
   );
   assertEquals(requests.map((r) => [r.limit, r.order, r.cursor]), [[
@@ -120,7 +128,7 @@ Deno.test("V2 helper demand starts only for acquired parent links and cancels wi
       }),
   } as unknown as V2Client;
   const events: ContentOp[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => client,
     policy,
@@ -233,7 +241,7 @@ Deno.test("V2 acquired helper progress stays coherent through held refresh and s
       }),
   } as unknown as V2Client;
   const events: ContentOp[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => client,
     policy,

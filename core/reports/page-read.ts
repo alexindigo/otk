@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { HarnessCore, TranscriptIngress } from "@otk/harness";
 import { HarnessError, readTranscriptPage } from "@otk/harness";
-import type { MessageFact, SessionID } from "@otk/contract";
+import type { MessagesListResult, SessionFact, SessionID } from "@otk/contract";
 import {
   compareTranscriptVersion,
   type ContentSession,
@@ -10,18 +10,18 @@ import {
 import { messageFactToMessage, type ReportBridge } from "./bridge.ts";
 import { omitUndefined } from "./capability-data.ts";
 import {
+  activePagePrompt,
   associatePageCatchup,
   buildMessagePage,
   enrichPageTurns,
   foldCoveredCatchup,
   pagePrompt,
   PageQuestionCut,
+  pageReplyRanges,
   pageTurnBoundaries,
 } from "./message-page.ts";
 
-export interface ReportedNativePage {
-  items: readonly MessageFact[];
-  older?: string;
+export interface ReportedNativePage extends MessagesListResult {
   session?: ContentSession;
   prompt?: MessagePage["prompt"];
   questionTurns?: MessagePage["questionTurns"];
@@ -45,6 +45,7 @@ interface PageReadOptions {
   bridge(): ReportBridge | undefined;
   read: ReadNativePage;
   session?(id: string, signal?: AbortSignal): Promise<ContentSession>;
+  presentSession?(fact: SessionFact): ContentSession;
   borrow?(id: string): () => void;
   colors?(page: MessagePage): void;
   summaries?(id: string): Parameters<typeof enrichPageTurns>[1];
@@ -63,7 +64,6 @@ export function reportedPageRead(
       async function readPage() {
         const release = options.borrow?.(id);
         try {
-          const session = await options.session?.(id, signal);
           const version = publication.replay.version(id);
           const capture = publication.replay.capture(id);
           let releaseEdits: (() => void) | undefined;
@@ -79,6 +79,9 @@ export function reportedPageRead(
               signal,
               opts.foreground,
             );
+            const presentation = native.session ?? (native.page?.session &&
+              options.presentSession?.(native.page.session)) ??
+              await options.session?.(id, signal);
             while (true) {
               signal?.throwIfAborted();
               if (
@@ -126,6 +129,7 @@ export function reportedPageRead(
               function reported(body) {
                 return bridge?.messageQuestions(sourceMessage(body));
               },
+              native.page?.questionSteps,
             );
             const coveredCatchup = hadSnapshot ? catchup : catchup.filter(
               function editedRow({ event }) {
@@ -139,7 +143,6 @@ export function reportedPageRead(
             const cut = hadSnapshot || coveredCatchup.length
               ? foldCoveredCatchup(messages, coveredCatchup, questions)
               : { items: messages, prompt: pagePrompt(messages) };
-            const presentation = native.session ?? session;
             if (!presentation) {
               throw new HarnessError(
                 "unavailable",
@@ -149,7 +152,8 @@ export function reportedPageRead(
             const page = omitUndefined(buildMessagePage({
               session: presentation,
               ...cut,
-              prompt: native.prompt ?? cut.prompt,
+              prompt: activePagePrompt(native.page) ?? native.prompt ??
+                cut.prompt,
               older: native.older,
               from: capture.from,
               clock: sealed.clock,
@@ -157,7 +161,8 @@ export function reportedPageRead(
               catchup,
               recovering,
               questionTurns: questions.turns(cut.items) ?? native.questionTurns,
-              turns: native.turns ?? pageTurnBoundaries(cut.items),
+              turns: pageReplyRanges(native.page) ?? native.turns ??
+                pageTurnBoundaries(cut.items),
             }));
             bridge?.attachHelpers(page);
             opts.publish?.(page);

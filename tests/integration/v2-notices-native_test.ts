@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { testPublication } from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { createTranscriptProjection } from "@otk/client";
 import {
   type NativeMessage,
-  OpencodeV2ServerAdapter,
+  registration,
 } from "@otk/harness-opencode-v2-server";
 import {
   type Message,
@@ -23,6 +21,7 @@ import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
 import { cfg } from "../support/config.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
+import { providerAreaPath } from "../../core/digest/provider-area.ts";
 import { nativeKind } from "../support/native.ts";
 import { waitFor } from "../support/opencode.ts";
 import { resources, tempDir, withResources } from "../support/resources.ts";
@@ -45,19 +44,20 @@ async function observed(
     errors: unknown[] = [],
     connections: string[] = [],
     removed: string[] = [];
-  const adapter = withTestReports(
-    OpencodeV2ServerAdapter,
+  const adapter = hostedFixture(
+    registration,
     {
       serviceFile: native.serviceFile,
       harness: config.harness,
       messages: config.messages,
     },
+    {},
     testPublication(config.messages),
     undefined,
     (e) => errors.push(e),
   );
+  if (storage) adapter.storage?.(storage);
   resources().defer("notice adapter", () => adapter.core.stop());
-  if (storage) adapter.storage(storage);
   await adapter.core.start({
     connection(state) {
       connections.push(state);
@@ -108,7 +108,7 @@ Deno.test({
           formID: form.id,
         });
         await waitFor(
-          () => adapter.transcript.requests.get(target.id, form.id),
+          () => adapter.native.transcript.requests.get(target.id, form.id),
           (record) => !!record?.outcome,
         );
         requests.push(form.id);
@@ -116,11 +116,12 @@ Deno.test({
       await native.api.session.remove({ sessionID: a.nativeID });
       await waitFor(() => Promise.resolve(removed.includes(a.id)), Boolean);
       assertEquals(
-        await adapter.transcript.requests.get(a.id, requests[0]),
+        await adapter.native.transcript.requests.get(a.id, requests[0]),
         undefined,
       );
       assert(
-        (await adapter.transcript.requests.get(b.id, requests[1]))?.outcome,
+        (await adapter.native.transcript.requests.get(b.id, requests[1]))
+          ?.outcome,
       );
     }),
 });
@@ -293,24 +294,10 @@ Deno.test({
         sessionID: target.nativeID,
         formID: form.id,
       });
-      // Inspect the plugin's stored identity through a read-only test connection.
-      // A WS crumb would itself acquire transcript demand and invalidate this case.
-      const stored = new DatabaseSync(`${app.statePath}/otk.db`, {
-        readOnly: true,
-      });
-      resources().defer(
-        "V2 unviewed request observation",
-        () => stored.close(),
+      await waitFor(
+        () => Promise.resolve(storedRequest(app.statePath, target.id, form.id)),
+        settledRequest,
       );
-      await waitFor(() =>
-        stored.prepare(
-          "SELECT value FROM plugin_storage WHERE namespace=? AND key=?",
-        ).get(
-          "opencode-v2-server",
-          `requests/identity/${encodeURIComponent(target.id)}/${
-            encodeURIComponent(form.id)
-          }`,
-        ), (row) => !!row && settledRequest(JSON.parse(String(row.value))));
       const page = await ws.rpc<MessagePage>("session.messages", {
         sessionID: target.id,
       });
@@ -347,19 +334,24 @@ function settledRequest(
 ): boolean {
   return !!row?.outcome && !!row.position && row.position.basis !== "pending";
 }
-/** Read-only view of the plugin's own stored record; never transcript demand. */
-function storedRequest(file: string, sessionID: string, requestID: string) {
+/** Read OTK's instance records without opening a transcript or warming its reader. */
+function storedRequest(
+  statePath: string,
+  sessionID: string,
+  requestID: string,
+) {
+  const file = `${providerAreaPath(statePath, "opencode-v2-server")}/otk.db`;
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     const row = db.prepare(
       "SELECT value FROM plugin_storage WHERE namespace=? AND key=?",
     ).get(
-      "opencode-v2-server",
+      "reader",
       `requests/identity/${encodeURIComponent(sessionID)}/${
         encodeURIComponent(requestID)
       }`,
     );
-    return row ? JSON.parse(String(row.value)) : undefined;
+    return row ? JSON.parse(JSON.parse(String(row.value))) : undefined;
   } finally {
     db.close();
   }
@@ -428,12 +420,12 @@ Deno.test({
       await waitFor(
         () =>
           Promise.resolve(
-            forms.map((id) => storedRequest(state + "/otk.db", target.id, id)),
+            forms.map((id) => storedRequest(state, target.id, id)),
           ),
         (rows) => rows.every(settledRequest),
       );
       const positions = forms.map((id) =>
-        storedRequest(state + "/otk.db", target.id, id).position
+        storedRequest(state, target.id, id).position
       );
       // Delivery order is position order. Durable events without a message
       // (e.g. session updates) may separate them; native messages may not,
@@ -475,8 +467,7 @@ Deno.test({
         native = await OpencodeV2Test.start(fake),
         target = await native.createSession();
       await turn(fake, native, target, "Before OTK");
-      const app = await SidecarTest.start(native),
-        file = `${app.statePath}/otk.db`;
+      const app = await SidecarTest.start(native);
       resources().defer("V2 request revert sidecar", () => app.stop());
       const watch = new WsClient(app.url);
       await connectNativeEventObserver(watch);
@@ -491,7 +482,8 @@ Deno.test({
           formID: form.id,
         });
         await waitFor(
-          () => Promise.resolve(storedRequest(file, target.id, form.id)),
+          () =>
+            Promise.resolve(storedRequest(app.statePath, target.id, form.id)),
           settledRequest,
         );
         return form.id;
@@ -512,7 +504,7 @@ Deno.test({
       assertEquals(before.at(-1), `request:${reverted}`);
       // The append proved the first settlement's exact native predecessor.
       assertEquals(
-        storedRequest(file, target.id, kept).position.basis,
+        storedRequest(app.statePath, target.id, kept).position.basis,
         "stream",
       );
       await native.stageRevert(target.id, appended.id, false);
@@ -525,7 +517,8 @@ Deno.test({
       assert(!staged.includes(`request:${reverted}`));
       await turn(fake, native, target, "After revert");
       await waitFor(
-        () => Promise.resolve(storedRequest(file, target.id, reverted)),
+        () =>
+          Promise.resolve(storedRequest(app.statePath, target.id, reverted)),
         (row) => row === undefined,
       );
       const after = order(await newest(app, target.id));
@@ -941,7 +934,7 @@ Deno.test({
       // Hold after both native and retained history are in the baseline, but
       // before replay is sealed. Holding the native read alone still lets the
       // retained read pick up the failed child's notice as a baseline row.
-      const reader = adapter.transcript.reader;
+      const reader = adapter.native.transcript.reader;
       const readInbox = reader.inbox;
       const captured = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();

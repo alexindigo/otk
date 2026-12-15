@@ -1,28 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
-import type { DigestPort, HarnessSink } from "@otk/harness";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
-import { StoppedError } from "@otk/protocol";
+import { assertEquals } from "@std/assert";
+import { registration } from "../registration.ts";
+import { assertHostedStartupStopped } from "../../../tests/support/hosted-failures.ts";
 import { reportedReads } from "../../../core/reports/reads.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { bounded } from "../../../tests/support/resources.ts";
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import { hostedFixture } from "../../../tests/support/hosted-registration.ts";
 
-Deno.test("V2 stop fences stream startup after a held digest bootstrap", async () => {
+Deno.test("V2 stop fences stream startup during a held adapter bootstrap", async () => {
   const entered = Promise.withResolvers<void>();
-  const workerReady = Promise.withResolvers<void>();
+  const requestsReady = Promise.withResolvers<void>();
   const events: string[] = [];
   function unexpected(): never {
     throw new Error("Native data is not needed for this startup test");
   }
-  const digest: DigestPort = {
+  const digest: NonNullable<Parameters<typeof hostedFixture>[2]["digest"]> = {
     start() {
       events.push("digest.start");
-      entered.resolve();
-      return workerReady.promise;
+      return Promise.resolve();
     },
     stop() {
       events.push("digest.stop");
@@ -39,26 +35,25 @@ Deno.test("V2 stop fences stream startup after a held digest bootstrap", async (
     read: unexpected,
   };
   const { harness, messages } = cfg();
-  const adapter = withTestReports(
-    OpencodeV2ServerAdapter,
+  const adapter = hostedFixture(
+    registration,
     { serviceFile: "unused", harness, messages },
+    { digest, ownDigest: true },
     testPublication(messages),
-    undefined,
-    undefined,
-    undefined,
-    digest,
-    undefined,
-    (phase) => events.push(phase),
   );
-  adapter.stream.start = () => {
+  adapter.native.transcript.requests.initialize = () => {
+    entered.resolve();
+    return requestsReady.promise;
+  };
+  adapter.native.stream.start = () => {
     events.push("stream.start");
     return Promise.resolve();
   };
-  adapter.stream.stop = () => {
+  adapter.native.stream.stop = () => {
     events.push("stream.stop");
     return Promise.resolve();
   };
-  const sink: HarnessSink = {
+  const sink: NonNullable<Parameters<typeof adapter.core.start>[0]> = {
     connection() {},
     indexReset: unexpected,
     indexUpsert: unexpected,
@@ -71,23 +66,23 @@ Deno.test("V2 stop fences stream startup after a held digest bootstrap", async (
   void starting.catch(() => {});
   let stopping: Promise<void> | undefined;
   try {
-    await bounded("digest bootstrap entered", entered.promise);
+    await bounded("request bootstrap entered", entered.promise);
     assertEquals([...reportedReads(adapter.core)!.capabilities].sort(), [
       "forms.feed",
       "permissions.feed",
       "questions.feed",
     ]);
     stopping = adapter.core.stop();
-    await bounded("V2 stop while digest readiness is held", stopping);
+    await bounded("V2 stop while request bootstrap is held", stopping);
     assertEquals(events, ["digest.start", "stream.stop", "digest.stop"]);
-    workerReady.resolve();
+    requestsReady.resolve();
     // Waiting for startup settlement gives a deterministic observation of any
     // stale stream acquisition, without real worker I/O or elapsed assertions.
     await starting.catch(() => {});
     assertEquals(events, ["digest.start", "stream.stop", "digest.stop"]);
-    await assertRejects(() => starting, StoppedError);
+    await assertHostedStartupStopped(() => starting);
   } finally {
-    workerReady.resolve();
+    requestsReady.resolve();
     await starting.catch(() => {});
     await (stopping ?? adapter.core.stop());
   }

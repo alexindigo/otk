@@ -3,7 +3,8 @@ import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { createInbox, lamp, permissionVisible } from "@otk/client";
 import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
+import { registration } from "@otk/harness-opencode-v2-server";
+import { hostedFixture } from "../support/hosted-registration.ts";
 import { OtkDb, permissionMigrations, PermissionStore } from "@otk/store";
 import { entityKey, type PermissionActivityPage } from "@otk/protocol";
 import { startApplication } from "../../application.ts";
@@ -269,13 +270,14 @@ for (const outcome of [false, true, "rejected", "ack-pending"] as const) {
     };
     const publication = testPublication(settings.messages);
     const adapter = oc instanceof BrowserV2Native
-      ? withTestReports(
-        OpencodeV2ServerAdapter,
+      ? hostedFixture(
+        registration,
         {
           serviceFile: oc.native.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
         },
+        {},
         publication,
         undefined,
         undefined,

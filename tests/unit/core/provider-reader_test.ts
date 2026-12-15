@@ -1,13 +1,41 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
-import type { ReaderHost } from "@otk/contract";
+import type { ReaderHost, SessionID } from "@otk/contract";
 import { type TurnTiming, UsageLedger } from "@otk/protocol";
 import {
   createProviderReader,
   providerReaderMembers,
+  providerReadMember,
   readProviderMember,
   readProviderUsage,
 } from "../../../core/digest/provider-reader.ts";
+
+Deno.test("the chunked identity read projects the typed A10 lookup result", async function testIdentity() {
+  const ids = ["native-child"] as SessionID[];
+  assertEquals(providerReadMember("identity.batch"), "sessions.identities");
+  const result = await readProviderMember(
+    "identity.batch",
+    { ids },
+    function read(input) {
+      assertEquals(input, { member: "sessions.identities", input: { ids } });
+      return Promise.resolve({
+        items: [{
+          id: ids[0],
+          workspace: { kind: "directory", path: "/worktree" },
+          parentID: "native-parent",
+        }],
+      });
+    },
+    function legacy() {
+      throw new Error("Declared identity read must use A10");
+    },
+  );
+  assertEquals(result, [{
+    id: "native-child",
+    directory: "/worktree",
+    parentID: "native-parent",
+  }]);
+});
 
 Deno.test("provider scans report bounded session facts and positive delivery evidence", async function testScan() {
   const reports: unknown[] = [], changes: unknown[] = [];

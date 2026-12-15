@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import { OpencodeV2ServerAdapter } from "../adapter.ts";
+import type { Admission } from "@otk/contract";
+import { registration } from "../registration.ts";
 import { runBoundedConcurrency } from "../startup-chunks.ts";
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedFixture } from "../../../tests/support/hosted-registration.ts";
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
@@ -29,7 +28,7 @@ Deno.test("runBoundedConcurrency bounds peak parallelism across async workers", 
   assertEquals(peak, 4);
 });
 
-test("V2 resync reads locations in parallel with bounded concurrency on the activity lane and calls digest.projects once", async () => {
+test("V2 resync reads locations in parallel with bounded concurrency on the activity lane", async () => {
   const root = await tempDir("v2-bounded-resync-");
   const locations = Array.from({ length: 12 }, (_, i) => ({
     directory: `/repo-${i}`,
@@ -38,7 +37,6 @@ test("V2 resync reads locations in parallel with bounded concurrency on the acti
   let peakLocationReads = 0;
   const phases: string[] = [];
   const lanes: string[] = [];
-  let projectsCalls = 0;
   const server = Deno.serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
     async (request) => {
@@ -74,11 +72,6 @@ test("V2 resync reads locations in parallel with bounded concurrency on the acti
                   'data: {"type":"server.connected","data":{}}\n\n',
                 ),
               );
-              request.signal.addEventListener("abort", () => {
-                try {
-                  controller.close();
-                } catch { /* closed */ }
-              }, { once: true });
             },
           }),
           { headers: { "content-type": "text/event-stream" } },
@@ -96,44 +89,25 @@ test("V2 resync reads locations in parallel with bounded concurrency on the acti
       pid: 42,
     }),
   );
-  const digest = {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
-    projects: () => {
-      projectsCalls++;
-      return Promise.resolve({ projects: [] });
-    },
-    admission(_signal: AbortSignal, lane: string) {
+  const admission: Admission = {
+    acquire({ lane }) {
       lanes.push(lane);
-      return Promise.resolve(() => {});
+      return Promise.resolve({ release() {} });
     },
-    catalog: () => Promise.reject(new Error("Unexpected catalog")),
-    read(kind: string) {
-      if (kind === "supervision.terminals") return Promise.resolve([]);
-      return Promise.resolve([]);
-    },
-    detail: () => Promise.reject(new Error("Unexpected detail")),
-    transcriptMetadata: () => Promise.reject(new Error("Unexpected metadata")),
-    observe() {},
-    scope() {},
-    release() {},
-    deleted: () => Promise.resolve(),
-    deleteIntent: () => Promise.resolve(),
-  } as unknown as ConstructorParameters<typeof OpencodeV2ServerAdapter>[5];
-
-  const adapter = withTestReports(
-    OpencodeV2ServerAdapter,
+  };
+  const host = hostedFixture(
+    registration,
     { serviceFile, harness: settings.harness, messages: settings.messages },
+    { admission },
     testPublication(settings.messages),
     undefined,
     () => {},
     fetch,
-    digest,
     undefined,
     (phase) => phases.push(phase),
   );
   try {
-    await adapter.core.start(
+    await host.core.start(
       {
         retainedSessions: [],
         connection() {},
@@ -143,7 +117,7 @@ test("V2 resync reads locations in parallel with bounded concurrency on the acti
         invalidate() {},
         bootstrapComplete() {},
         indexUpsert() {},
-      } as unknown as Parameters<typeof adapter.core.start>[0],
+      } as unknown as Parameters<typeof host.core.start>[0],
     );
     await waitFor(
       () => Promise.resolve(phases.includes("v2-generation-ready")),
@@ -153,7 +127,6 @@ test("V2 resync reads locations in parallel with bounded concurrency on the acti
       peakLocationReads > 1 && peakLocationReads <= 16,
       `expected parallel bounded location reads, saw peak=${peakLocationReads}`,
     );
-    assertEquals(projectsCalls, 1);
     assertEquals(
       lanes.every((lane) => lane === "activity"),
       true,
@@ -162,7 +135,7 @@ test("V2 resync reads locations in parallel with bounded concurrency on the acti
       }`,
     );
   } finally {
-    await adapter.core.stop();
+    await host.core.stop();
     await server.shutdown();
   }
 });

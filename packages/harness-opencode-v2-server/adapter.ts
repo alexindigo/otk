@@ -1,66 +1,74 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isOpencodeV2Version } from "./native-compatibility.ts";
+import type { NativeMetadata } from "./native-metadata.ts";
+import type { PublicFailureFact as PublicFailure } from "@otk/contract";
+import type { NativeSessionView } from "./session-view.ts";
+import { latestTerminal, type TerminalEvidence } from "./terminal-evidence.ts";
+import {
+  sessionListFacts,
+  type SessionListInput,
+  sessionListScope,
+  V2SessionLists,
+} from "./session-lists.ts";
+import {
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
+import { EventRefresh } from "./event-refresh.ts";
 import { projectEditor } from "./project-edit.ts";
+import {
+  type LocalProjectsResult,
+  readLocalProjects,
+} from "./local-projects.ts";
+import { V2ProjectSeeds } from "./project-seeds.ts";
 import { V2Providers } from "./providers.ts";
 import type { ClaudeExternalRuntime } from "./claude-external.ts";
 import {
   affectedProjectDirectories,
   nativeProjectMetadata,
-  observedProjectFacts,
   reportedProject,
   reportedProjects,
   V2ProjectInventory,
 } from "./project-presentation.ts";
 import type {
+  Adapter,
+  AdapterCapabilities,
+  Admission,
+  Call,
+  Files,
+  Instance,
+  MessageReads,
+  MessagesSnapshotCapability,
   NativeProjectListResult,
   ReportPort,
   SessionFact,
   SessionID,
+  SessionReads,
+  Storage,
   StreamID,
 } from "@otk/contract";
-import {
-  createSerializedReview,
-  DeliveryBackfill,
-  DeliveryJoin,
-  reviewActivity,
-} from "@otk/harness";
-import {
-  type DigestPolicy,
-  type DigestPort,
-  EventRefresh,
-  type ExternalToolRegistration,
-  ExternalToolSignIns,
-  type Harness,
-  type HarnessCore,
-  HarnessError,
-  type HarnessSink,
-  imageReads,
-  type ProviderReadPort,
-  SessionErrors,
-  SessionIndex,
-  StartupTerminalOrder,
-} from "@otk/harness";
-import type {
-  Capabilities,
-  ContentSession,
-  OperationContext,
-  SessionMetadata,
-} from "@otk/protocol";
+import { createSerializedReview, reviewActivity } from "./activity-review.ts";
 import {
   type ErrorObservation,
-  historicalTerminalDelta,
-  latestTerminal,
-  OperationFailure,
-  type PublicFailure,
   sessionErrorMessage,
-  StoppedError,
-  type TerminalEvidence,
-} from "@otk/protocol";
+  SessionErrors,
+} from "./session-errors.ts";
+import type {
+  AttachmentPolicy,
+  DigestPolicy,
+  EventDispatchPressure,
+  MessagePolicy,
+} from "./native-policies.ts";
 import { type DiscoveredService, discoverV2 } from "./discovery.ts";
+import {
+  type DeliveryObservation,
+  DeliveryObservations,
+} from "./delivery-observations.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { type V2Event, V2Stream } from "./stream.ts";
 import {
-  type OpenCodeClient,
+  type ActionOperation,
+  callRead,
   type V2Client,
   V2HttpFailure,
   V2MissingSession,
@@ -69,42 +77,59 @@ import {
   deliveryCoversTerminal,
   metadata,
   millis,
-  type NativeSession,
   reportedSession,
+  reportedSessionDetails,
   reportedSessionRead,
   session,
   type SessionFacts,
 } from "./metadata.ts";
-import { V2SessionLists } from "./session-lists.ts";
 import { applyStartupChunks, runBoundedConcurrency } from "./startup-chunks.ts";
 import { V2Catalogs } from "./catalogs.ts";
-import { mapAgents } from "./catalog-readers.ts";
 import { Transcript } from "./transcript.ts";
+import {
+  type NativeHeadInput,
+  readNativeTranscriptHead,
+  readNativeTranscriptPosition,
+} from "./native-transcript-position.ts";
+import { readNativeTranscriptFacts } from "./native-transcript-facts.ts";
+import { type TranscriptInput, TranscriptReads } from "./transcript-reads.ts";
 import { errorText } from "./classify.ts";
 import { revertSession, sessionActions } from "./session-actions.ts";
-import { readSessionActivity } from "./recency.ts";
+import { readSessionActivity, withSessionActivity } from "./recency.ts";
 import { commands } from "./commands.ts";
 import { pendingReport, type PendingRoute, V2Pending } from "./pending.ts";
-import { V2Prompt, v2PromptDelivery } from "./prompt.ts";
+import { V2Prompt } from "./prompt.ts";
 import { parkedShellResult, V2Shells } from "./shells.ts";
 import { requestFailureRecord } from "./request-failure.ts";
 import { V2SessionCache } from "./session-cache.ts";
+import { sessionCreation } from "./session-create.ts";
+import { contractActions } from "./contract-actions.ts";
+import { contractReads } from "./contract-reads.ts";
+import { hydratedFacts, sessionFactsSource } from "./hydrated-facts.ts";
+import { Messages } from "./messages.ts";
+import { localHistory } from "./history.ts";
+import { apiImageAttachment } from "./task-images.ts";
 
 export interface OpencodeV2ServerConfig {
   serviceFile: string;
+  /** This service's own database in the start environment, if host-mappable. */
+  nativeDbPath?: string;
   harness: {
     requestms: number;
     reconnectmax: number;
     heartbeattimeout: number;
   };
-  messages: import("@otk/protocol").MessagePolicy;
+  messages: MessagePolicy;
   digest?: DigestPolicy;
   catalogs?: { pending: number; concurrency: number };
-  attachments?: import("@otk/protocol").AttachmentPolicy;
+  attachments?: AttachmentPolicy;
   claude?: ClaudeExternalRuntime;
-  externalTools?: readonly ExternalToolRegistration[];
+  toolSignIns?: V2Providers["tools"];
   activityReviewMs?: number;
   report: ReportPort;
+  admission?: Admission;
+  storage?: Storage;
+  catalogSnapshots?: import("@otk/contract").CatalogSnapshots;
 }
 type MetadataRefresh = {
   event: V2Event;
@@ -115,18 +140,128 @@ type MetadataRefresh = {
   shellEnd?: number;
   projects?: boolean;
 };
+
+/** Keep diagnostic causes private while retaining the client's public evidence. */
+function sessionRead<T>(
+  signal: AbortSignal,
+  read: () => Promise<T>,
+  text = "The session read could not be completed.",
+) {
+  return callRead({ signal }, read, text);
+}
+
+function transcriptRead<T>(
+  signal: AbortSignal,
+  read: () => Promise<T>,
+): Promise<T> {
+  return sessionRead(signal, read, "The message read could not be completed.");
+}
+
+function startupCancelled(): DOMException {
+  return new DOMException("Opencode V2 bootstrap stopped", "AbortError");
+}
+
 /** Managed-service connection, native identity and capability composition. */
-export class OpencodeV2ServerAdapter implements Harness {
-  storage(storage: import("@otk/harness").PluginStorage): void {
-    this.transcript.requests.bind(storage);
-    this.transcript.helperEdges.bind(storage);
-  }
-  catalogSnapshots: NonNullable<Harness["catalogSnapshots"]> = (snapshots) => {
-    this.catalogs?.catalogs.bindSnapshots(snapshots);
+export class OpencodeV2ServerAdapter implements Adapter {
+  readonly start: Instance["start"] = async (input, call) => {
+    await this.#start(
+      call,
+      input.environment.facets.files,
+      input.retainedSessions,
+    );
+    return {};
   };
-  readonly core: HarnessCore;
-  readonly capabilities: Readonly<Capabilities>;
-  readonly digest?: DigestPort;
+  readonly stop: Instance["stop"] = async () => {
+    await this.#stop();
+    return {};
+  };
+  readonly retire: Instance["retire"] = async () => {
+    await this.#stop();
+    return {};
+  };
+  readonly sessions: SessionReads = {
+    identities: (input, { signal }) =>
+      sessionRead(signal, async () => ({
+        items: (await this.#readIdentities(input.ids, signal)).map(
+          function fact(row) {
+            return {
+              id: row.id as SessionID,
+              workspace: { kind: "directory", path: row.directory },
+              ...(row.parentID ? { parentID: row.parentID as SessionID } : {}),
+            };
+          },
+        ),
+      })),
+    get: ({ id, purpose }, { signal }) =>
+      sessionRead(signal, async () => {
+        if (purpose === "route") {
+          return { session: await this.readReportedSession(id, signal) };
+        }
+        if (purpose === "hydrate") {
+          const raw = await readSessionActivity(
+            this.stream.client,
+            ids.decode(id),
+            signal,
+            "background",
+          );
+          return { session: reportedSession(metadata(raw)) };
+        }
+        const { raw, value } = await this.#readSession(
+          id,
+          signal,
+          purpose === "send",
+        );
+        return { session: reportedSessionDetails(value, metadata(raw)) };
+      }),
+    list: (input, { signal }) =>
+      sessionRead(signal, async () => {
+        const page = await this.#readSessionList(
+          sessionListScope(input),
+          signal,
+        );
+        return sessionListFacts(page);
+      }),
+    children: ({ id }, { signal }) =>
+      sessionRead(signal, async () => ({
+        items: await this.#readChildren(id, signal, reportedSessionDetails),
+      })),
+  };
+  readonly sessionCreation: ReturnType<typeof sessionCreation>;
+  readonly messages: MessageReads = {
+    list: ({ id, before }, { signal }) =>
+      transcriptRead(signal, async () => {
+        await this.#errors.retryHistory(id);
+        const result = await this.transcript.listFacts(id, before, signal);
+        const session = result.page?.session;
+        if (session) {
+          session.failure = this.#errors.snapshot(id);
+          session.error = sessionErrorMessage(session.failure);
+        }
+        return result;
+      }),
+    get: ({ id, messageID }, { signal }) =>
+      transcriptRead(signal, async () => {
+        const message = await this.transcript.readRepair(id, messageID, signal);
+        return message ? { message } : {};
+      }),
+  };
+  readonly messagesSnapshot: Required<MessagesSnapshotCapability> = {
+    snapshot: ({ id, before, scope }, { signal }) =>
+      transcriptRead(
+        signal,
+        () => this.transcript.readSnapshotFacts(id, before, scope, signal),
+      ),
+    metadata: ({ id }, { signal }) =>
+      transcriptRead(
+        signal,
+        () => this.transcript.readSnapshotMetadata(id, signal),
+      ),
+  };
+  readonly capabilities: AdapterCapabilities;
+  readonly #deliveryObservations = new DeliveryObservations(
+    () => this.config.storage,
+  );
+  readonly #deliveryWrites = new Set<Promise<void>>();
   readonly catalogs?: V2Catalogs;
   readonly stream: V2Stream;
   readonly providers: V2Providers;
@@ -134,26 +269,22 @@ export class OpencodeV2ServerAdapter implements Harness {
   readonly pending: V2Pending;
   readonly prompts: V2Prompt;
   readonly #shells = new V2Shells();
-  #sink?: HarnessSink;
+  #run?: { files?: Files };
+  #retainedSessions: readonly SessionID[] = [];
+  #stopping?: Promise<void>;
   #reportStream?: StreamID;
   readonly #projectInventory = new V2ProjectInventory();
   #sessionBatch?: SessionFact[];
   readonly #cache = new V2SessionCache();
-  #index: import("@otk/harness").SessionIndexView = new SessionIndex();
   #running = new Map<string, number>();
   #activityReview?: Promise<void>;
   #activityReviewGuard?: ReturnType<typeof createSerializedReview>;
   #finished = new Map<string, TerminalEvidence>();
-  #deliveries?: DeliveryBackfill;
-  #deliveryJoin?: DeliveryJoin;
-  #deliveryParents = new Set<string>();
   #version = "";
   #generation = 0;
-  #publicationEpoch = 0;
+  #readerConnected = false;
   #lists = new V2SessionLists();
   #activityCurrent = false;
-  #observation = 0;
-  #helperListener?: () => void;
   #refresh?: EventRefresh;
   #metadataRefresh = new Map<string, MetadataRefresh>();
   #inventoryChanges?: Map<string, PendingRoute | undefined>;
@@ -169,29 +300,31 @@ export class OpencodeV2ServerAdapter implements Harness {
       if (entry) this.#upsert(entry, state);
     },
     (id) =>
-      !!this.#sink &&
+      !!this.#run &&
       !!this.#cache.row(id),
-    (id) => this.#sink ? this.#cache.row(id)?.attention.errorState : undefined,
+    (id) => this.#run ? this.#cache.row(id)?.attention.errorState : undefined,
   );
   constructor(
     readonly config: OpencodeV2ServerConfig,
-    publication: import("@otk/harness").TranscriptIngress,
     initial?: DiscoveredService,
     readonly diagnostic: (error: unknown) => void = () => {},
     fetcher: typeof fetch = fetch,
-    reads?: ProviderReadPort,
-    dispatch?: (pressure: import("@otk/harness").EventDispatchPressure) => void,
+    dispatch?: (pressure: EventDispatchPressure) => void,
     readonly phase?: (phase: string) => void,
   ) {
-    const digest = this.digest = reads && "start" in reads
-      ? reads as DigestPort
-      : undefined;
     this.#version = initial?.version ?? "";
     let diagnosed: string | undefined;
     this.stream = new V2Stream(
       {
-        admission: (signal, lane) =>
-          digest?.admission?.(signal, lane) ?? Promise.resolve(() => {}),
+        admission: async function acquire(signal, lane) {
+          if (config.admission) {
+            const lease = await config.admission.acquire({
+              lane: lane === "interactive" ? "foreground" : lane,
+            }, { signal });
+            return lease.release.bind(lease);
+          }
+          return function release() {};
+        },
         discover: async (signal) => {
           const service = await discoverV2(config.serviceFile, signal);
           const identity =
@@ -210,8 +343,6 @@ export class OpencodeV2ServerAdapter implements Harness {
         },
         resync: (client, signal, generation) =>
           this.#resync(client, signal, generation),
-        history: (_client, signal, generation) =>
-          this.#publishHistory(signal, generation),
         event: (event, client, signal, generation, replay) =>
           this.#event(event, client, signal, generation, replay),
         connected: (client, generation) => {
@@ -225,7 +356,15 @@ export class OpencodeV2ServerAdapter implements Harness {
           config.report.status({
             state: "connected",
             runtimeVersion: this.#version,
+            ...(this.#readerConnected && { readerSetupChanged: true as const }),
           });
+          this.#readerConnected = true;
+          if (this.#reportStream) {
+            config.report.sessions({
+              stream: this.#reportStream,
+              bootstrapped: true,
+            });
+          }
           this.#activityReviewGuard?.cancel();
           const review = this.#activityReviewGuard = createSerializedReview(
             client.signal,
@@ -247,7 +386,6 @@ export class OpencodeV2ServerAdapter implements Harness {
           );
         },
         disconnected: (generation) => {
-          this.#publicationEpoch++;
           this.#activityReviewGuard?.cancel();
           this.#activityReviewGuard = undefined;
           this.#refresh?.cancel();
@@ -282,76 +420,68 @@ export class OpencodeV2ServerAdapter implements Harness {
       },
       { ...config.harness, ...config.messages, heartbeattimeout: 45 },
       fetcher,
-      digest?.admission?.bind(digest),
     );
-    this.transcript = new Transcript({
-      publication,
+    const transcriptOptions = {
+      storage: () => config.storage,
       reports: {
         port: config.report,
         stream: () => this.#reportStream,
       },
       client: () => this.stream.readClient,
-      policy: config.messages,
-      digest,
-      content: (id, event, clock) => this.#sink?.content(id, event, clock),
-      heldRepair: (id, target) => this.#sink?.heldRepair?.(id, target),
-      recoveredFailure: (id, failure) => this.#errors.enrich(id, failure),
-      invalidated: (value) => this.#sink?.invalidate(value),
-      diagnostic,
-      summaries: (id, turns) => {
-        const entry = this.#index.snapshotEntry(id);
-        return Object.fromEntries(
-          turns.flatMap((turn) =>
-            entry?.digest.turns[turn] ? [[turn, entry.digest.turns[turn]]] : []
-          ),
+      sequence: async (
+        input: { sessionID: string; messageID?: string },
+        lifetime: AbortSignal,
+      ) => {
+        const native = this.#nativeTranscript(lifetime);
+        if (!native) return;
+        return await readNativeTranscriptPosition(
+          native.source,
+          input,
+          native.signal,
         );
       },
-      helper: (id) => this.#index.helper(id),
-      requestHelper: digest
-        ? (id) =>
-          digest.observe(this.#generation, [{
-            sessionID: id,
-            revision: 0,
-            reason: "helper-hint",
-          }])
-        : undefined,
-      agents: (directory, signal) =>
-        this.catalogs
-          ? this.catalogs.catalogs.get(directory, "agents", signal)
-          : this.stream.client.read(
-            (api) => api.agent.list({ location: { directory } }, { signal }),
-            signal,
-            "interactive",
-          ).then((result) => mapAgents(result.data)),
-    });
-    const digestCapabilities: Capabilities = digest
-      ? {
-        usage: {
-          getUsage: async (
-            id: string,
-            turnID: string,
-            signal?: AbortSignal,
-          ) => {
-            ids.decode(id);
-            const clock = this.transcript.replay.clock(id),
-              version = this.transcript.replay.version(id);
-            const value = await digest.detail(
-              id,
-              turnID,
-              signal ?? new AbortController().signal,
+      head: async (input: NativeHeadInput, lifetime: AbortSignal) => {
+        const native = this.#nativeTranscript(lifetime);
+        if (!native) return null;
+        return await readNativeTranscriptHead(
+          native.source,
+          input,
+          native.signal,
+          diagnostic,
+        );
+      },
+      ...(config.nativeDbPath && {
+        facts: (
+          input: TranscriptInput,
+          lifetime: AbortSignal,
+          messages: Messages,
+          observed?: import("./messages.ts").NativeSession,
+          lane: "foreground" | "background" = "foreground",
+        ) => {
+          const native = this.#nativeTranscript(lifetime);
+          return native
+            ? readNativeTranscriptFacts(
+              native.source,
+              messages,
+              input,
+              native.signal,
+              lane,
+              observed,
+            )
+            : new TranscriptReads(messages, () => undefined).facts(
+              input,
+              lifetime,
             );
-            return { ...value, clock, version };
-          },
         },
-        digests: {
-          scope: (
-            owner: string,
-            value: { directory?: string; sessions: string[] },
-          ) => digest.scope(owner, value),
-          release: (owner: string) => digest.release(owner),
-        },
-      }
-      : {};
+      }),
+      policy: config.messages,
+      recoveredFailure: (
+        id: string,
+        failure: PublicFailure,
+      ) => this.#errors.enrich(id, failure),
+      diagnostic,
+    };
+    this.transcript = new Transcript(transcriptOptions);
     if (config.digest && config.catalogs) {
       this.catalogs = new V2Catalogs(
         () => this.stream.client,
@@ -364,7 +494,8 @@ export class OpencodeV2ServerAdapter implements Harness {
         config.digest,
         { ...config.catalogs, requestms: config.harness.requestms },
         diagnostic,
-        reads,
+        () => config.catalogSnapshots,
+        () => this.#run?.files,
       );
     }
     const readPendingClient = () => this.stream.readClient;
@@ -393,6 +524,10 @@ export class OpencodeV2ServerAdapter implements Harness {
         ),
       this.#reportPending.bind(this),
       readPendingClient,
+      (value) => {
+        const stream = this.#reportStream;
+        if (stream) config.report.requestsAtLocation?.({ stream, ...value });
+      },
     );
     this.prompts = new V2Prompt(
       () => this.stream.client,
@@ -402,28 +537,6 @@ export class OpencodeV2ServerAdapter implements Harness {
       (id, messageID, origin) =>
         this.transcript.submission(id, messageID, origin),
       this.transcript.reader,
-    );
-    const catalogCapabilities: Capabilities = this.catalogs
-      ? {
-        agents: this.catalogs.agents,
-        models: this.catalogs.models,
-        files: this.catalogs.files,
-        catalogs: {
-          watch: (directory, listener, signal, files) =>
-            this.catalogs!.watch(directory, listener, signal, files),
-          demand: (directory, demand, signal) =>
-            this.catalogs!.demand(directory, demand, signal),
-          refresh: (directory, signal, kinds) =>
-            this.catalogs!.refresh(directory, signal, kinds),
-        },
-        ...(this.catalogs.history ? { history: this.catalogs.history } : {}),
-        // Catalog metadata remains available. V2 cannot materialize MCP URI inputs.
-      }
-      : {};
-    const tools = config.externalTools && new ExternalToolSignIns(
-      config.externalTools,
-      () => this.#generation,
-      () => this.providers.changed(),
     );
     this.providers = new V2Providers(
       () => this.stream.client,
@@ -436,578 +549,287 @@ export class OpencodeV2ServerAdapter implements Harness {
         )).directory;
         return this.catalogs!.readAgentModels(resolved, signal);
       }),
-      tools,
+      config.toolSignIns,
     );
-    const capabilities: Capabilities = {
-      ...(digest ? { images: imageReads(digest) } : {}),
-      providers: this.providers,
-      ...(tools ? { externalTools: tools } : {}),
-      revertCommit: this.transcript.revertCommit,
-      "shell.terminate": {
-        terminate: (id, shellID, operation) =>
-          this.#shells.terminate(this.stream.client, id, shellID, operation),
-        lookupOwner: (id, shellID, signal) =>
-          this.#shells.lookupOwner(this.stream.client, id, shellID, signal),
-      },
-      projectEdit: projectEditor(
-        () => this.stream.client,
-        (project) => {
-          this.catalogs?.catalogs.invalidateProject(project.id);
-          const update = nativeProjectMetadata({ ...project });
-          if (update && this.#reportStream) {
-            config.report.projects({
-              stream: this.#reportStream,
-              upsert: [reportedProject(update)],
-              origin: "edit",
-            });
-          }
-        },
-      ),
-      ...digestCapabilities,
-      ...catalogCapabilities,
-      source: {
-        getSource: (id, ref, signal) =>
-          this.transcript.source(
-            id,
-            ref,
-            signal ?? new AbortController().signal,
-          ),
-      },
-      promptDelivery: true,
-      prompt: {
-        delivery: v2PromptDelivery,
-        prompt: (input, operation) =>
-          this.#action(
-            input.sessionID,
-            "prompt",
-            operation,
-            () =>
-              this.#admit(input.sessionID, () =>
-                this.prompts.prompt(input, operation)),
-          ),
-        abort: (id, operation) => this.prompts.abort(id, operation),
-        findSubmission: (id, messageID, signal) =>
-          this.prompts.findSubmission(id, messageID, signal),
-        checkSubmission: (id, messageID, signal) =>
-          this.prompts.checkSubmission(id, messageID, signal),
-        withdraw: (id, messageID, operation) =>
-          this.prompts.withdraw(id, messageID, operation),
-      },
-      permissions: this.pending.permissions,
-      forms: this.pending.forms,
-      questions: this.pending.questions,
-      commands: commands(
-        () => this.stream.client,
-        config.attachments,
-        this.catalogs
-          ? (id, signal) => this.catalogs!.listCommands(id, signal)
-          : undefined,
-      ),
-      ...sessionActions({
-        client: () => this.stream.client,
-        observeResult: (client, operation) => {
-          const handoff = this.#nativeResult(client.signal, operation);
-          // Metadata actions publish terminal facts, never execution ownership.
-          return (raw) =>
-            this.#publishResult(
-              raw,
-              handoff,
-              (row, current) => this.#upsert(row, undefined, current),
-              this.#metadata(raw, this.#running.has(raw.id)),
+    this.providers.observe(() =>
+      config.report.status({ changed: ["providers"] })
+    );
+    const stream = this.stream;
+    const nativeReads = !!config.nativeDbPath;
+    const images: Parameters<typeof contractReads>[3] =
+      config.attachments || nativeReads
+        ? {
+          async attachment(input, signal) {
+            const client = stream.readClient;
+            const [item] = await apiImageAttachment(
+              new Messages(() => client),
+              input,
+              config.attachments?.maxbytes ?? input.maxBytes,
+              signal,
             );
-        },
-        removed: async (client, id, operation) => {
-          const handoff = this.#nativeResult(client.signal, operation);
-          const native = ids.decode(id);
-          // Preserve last-known metadata without blocking a lifetime mutation
-          // behind unrelated finite reads (for example a delayed seen lookup).
-          const metadata = this.#cache.row(id) ?? this.#metadata(
-            await handoff.wait(client.read(
-              (api) =>
-                api.session.get({ sessionID: native }, {
-                  signal: operation?.signal,
-                }),
-              operation?.signal,
-              "interactive",
-            )),
-            this.#running.has(native),
-          );
-          if (metadata.id !== id) {
-            throw new OperationFailure(
-              "unavailable",
-              "session.unconfirmed",
-              undefined,
-            );
-          }
-          handoff.requireCurrent();
-          const intent = crypto.randomUUID(), generation = this.#generation;
-          if (digest) {
-            await handoff.wait(
-              digest.deleteIntent(id, intent, "begin", generation),
-            );
-          }
-          handoff.requireCurrent();
-          try {
-            await client.effect(
-              (api) => api.session.remove({ sessionID: native }),
-              operation,
-            );
-          } catch (error) {
-            if (digest && handoff.current()) {
-              await handoff.wait(
-                digest.deleteIntent(id, intent, "failed", generation),
-              );
-            }
-            throw error;
-          }
-          if (!handoff.current()) return;
-          if (digest) {
-            await handoff.wait(
-              digest.deleteIntent(id, intent, "confirmed", generation),
-            );
-          }
-          await handoff.wait(
-            this.#deleted(id, metadata, generation, handoff.current),
-          );
-        },
-      }),
-    };
-    // Session command diagnostics share one owner with native execution events.
-    // Wrapping the capability lifetime keeps independent HTTP and event provenance.
-    if (capabilities.shell) {
-      const shell = capabilities.shell;
-      capabilities.shell = {
-        shell: (input, operation) =>
-          this.#action(
-            input.sessionID,
-            "shell",
-            operation,
-            () => shell.shell(input, operation),
-          ),
-      };
-    }
-    if (capabilities.commands) {
-      const commands = capabilities.commands;
-      capabilities.commands = {
-        ...commands,
-        command: (input, operation) =>
-          this.#action(
-            input.sessionID,
-            "command",
-            operation,
-            () => commands.command(input, operation),
-          ),
-      };
-    }
-    if (capabilities.sessionActions) {
-      const actions = capabilities.sessionActions;
-      capabilities.sessionActions = {
-        ...actions,
-        compact: (id, model, operation) =>
-          this.#action(
-            id,
-            "compact",
-            operation,
-            () => actions.compact(id, model, operation),
-          ),
-      };
-    }
-    this.capabilities = Object.freeze(capabilities);
-    const version = () => this.#version;
-    this.core = {
-      reserveSessionID: () => ids.reserve(),
-      kind: "opencode-v2-server",
-      get version() {
-        return version();
-      },
-      start: async (sink) => {
-        if (this.#sink) {
-          throw new HarnessError("started", "Harness is already started");
+            return item?.part ?? null;
+          },
         }
-        this.#index = sink.index ?? new SessionIndex();
-        this.#helperListener = this.#index.observeDigest((id) => {
-          const summary = this.#index.helper(id);
-          if (summary) this.transcript.helper(id, summary);
-        });
-        this.#sink = sink;
-        if (digest) {
-          this.#deliveryJoin = new DeliveryJoin(
-            digest,
-            (id, fact) => this.#applyDelivered(id, fact),
-            this.diagnostic,
-            config.digest?.publishrows,
-            (id) => this.#cache.deliveryTarget(id),
-          );
-        }
-        this.transcript.start();
-        config.report.status({
-          state: "connecting",
-          runtimeVersion: this.#version || undefined,
-          capabilities: ["permissions.feed", "questions.feed", "forms.feed"],
-        });
-        try {
-          await digest?.start();
-          // Stop can already have retired the stream while the worker opened.
-          if (this.#sink !== sink) {
-            throw new StoppedError("Opencode V2 bootstrap stopped");
-          }
-          this.phase?.("digest-worker-online");
-          await this.stream.start();
-        } catch (error) {
-          // Once stop retires the sink, it owns both cleanup paths.
-          if (this.#sink === sink) {
-            await this.stream.stop();
-            await digest?.stop();
-            if (this.#sink === sink) {
-              this.#closeReportStream();
-              this.#sink = undefined;
-            }
-          }
-          throw error;
-        }
-      },
-      stop: async () => {
-        tools?.retire();
-        publication.ownerLost();
-        // Retire the publication port synchronously before joining any read.
-        this.#sink = undefined;
-        this.#closeReportStream();
-        this.#projectInventory.clear();
-        await this.#deliveries?.stop();
-        this.#deliveries = undefined;
-        await this.#deliveryJoin?.stop();
-        this.#deliveryJoin = undefined;
-        this.#deliveryParents.clear();
-        this.#errors.reset();
-        await this.catalogs?.stop();
-        this.#helperListener?.();
-        this.#helperListener = undefined;
-        await this.stream.stop();
-        this.#activityReviewGuard?.cancel();
-        this.#activityReviewGuard = undefined;
-        await this.#activityReview;
-        await this.#refresh?.stop();
-        await this.transcript.stop();
-        await digest?.stop();
-        await this.prompts.stop();
-        this.pending.clear();
-        this.#running.clear();
-        this.#shells.clear();
-        this.#finished.clear();
-        this.#cache.clear();
-      },
-      subscriptions: (id, count) => {
-        this.transcript.subscriptions(id, count);
-        if (count) this.#reportPendingCoverage(id);
-        if (!count) this.#errors.release(id);
-      },
-      holdTranscript: (id, held) => this.transcript.hold(id, held),
-      resumeTranscript: (id, from) => this.transcript.replay.since(id, from),
-      hydrate: (keys, signal = new AbortController().signal) =>
-        this.#hydrate(keys, signal),
-      completeIdentityLookup: true,
-      identities: async (keys, signal, priority = "user") => {
-        keys.forEach(ids.decode);
-        if (digest) {
-          return await digest.read("identity.batch", { ids: [...keys] }, {
-            owner: `identity:${crypto.randomUUID()}`,
-            priority,
-            signal,
+        : undefined;
+    const projectEdit = projectEditor(
+      () => this.stream.client,
+      (project) => {
+        this.catalogs?.catalogs.invalidateProject(project.id);
+        const update = nativeProjectMetadata({ ...project });
+        if (update && this.#reportStream) {
+          config.report.projects({
+            stream: this.#reportStream,
+            upsert: [reportedProject(update)],
+            origin: "edit",
           });
         }
-        const result = [];
-        const batch = [...new Set(keys)].map((key) => ({
-          key,
-          native: ids.decode(key),
-        }));
-        for (const { key, native } of batch) {
-          try {
-            const raw = await this.stream.client.read(
-              (api) =>
-                api.session.get({
-                  sessionID: native,
-                }, { signal }),
-              signal,
-              priority === "background" ? "background" : "interactive",
-            );
-            signal?.throwIfAborted();
-            if (raw.id !== native) throw new Error("Native identity mismatch");
-            result.push({
-              id: key,
-              directory: raw.location.directory,
-              ...(raw.parentID ? { parentID: ids.encode(raw.parentID) } : {}),
-            });
-          } catch (error) {
-            if (error instanceof V2MissingSession) continue;
-            throw error;
-          }
-        }
-        return result;
       },
-      getSession: async (id, signal, purpose) => {
-        const native = ids.decode(id);
-        if (purpose === "destination") {
-          return await this.#destinationSession(native, signal);
-        }
-        if (purpose === "send") {
-          const client = this.stream.client;
-          const raw = await client.read(
-            (api) => api.session.get({ sessionID: native }, { signal }),
-            signal,
-            "control",
-          );
-          this.#observeSessionLocation(id, raw.location);
-          return await revertSession(client, raw, signal);
-        }
-        const client = this.stream.readClient;
-        const raw = await readSessionActivity(
-          client,
-          native,
-          signal,
-          "interactive",
-        );
-        this.#observeSessionLocation(id, raw.location);
+    );
+    const terminate = (
+      id: string,
+      shellID: string,
+      operation?: ActionOperation,
+    ) => this.#shells.terminate(this.stream.client, id, shellID, operation);
+    const submit = (
+      input: Parameters<V2Prompt["prompt"]>[0],
+      operation?: ActionOperation,
+    ) =>
+      this.#action(
+        input.sessionID,
+        "prompt",
+        operation,
+        () =>
+          this.#admit(
+            input.sessionID,
+            () => this.prompts.prompt(input, operation),
+          ),
+      );
+    const commandActions = commands(
+      () => this.stream.client,
+      config.attachments,
+      this.catalogs
+        ? (id, signal) => this.catalogs!.listCommands(id, signal)
+        : undefined,
+    );
+    const runCommand = commandActions.command;
+    commandActions.command = (input, operation) =>
+      this.#action(
+        input.sessionID,
+        "command",
+        operation,
+        () => runCommand(input, operation),
+      );
+    const actions = sessionActions({
+      client: () => this.stream.client,
+      observed: (raw) => {
         this.transcript.observe(raw);
-        return this.#sessionErrors(
-          await revertSession(client, raw, signal),
-        );
+        // Metadata actions publish terminal facts, never execution ownership.
+        this.#upsert(this.#metadata(raw, this.#running.has(raw.id)));
       },
-      listSessions: async (input, signal = new AbortController().signal) => {
-        if (input.parentID) ids.decode(input.parentID);
-        const handoff = this.#nativeResult(signal);
-        const result = digest
-          ? await digest.read("sessions.list", input, {
-            owner: `sessions:${crypto.randomUUID()}`,
-            priority: "user",
-            signal,
-          })
-          : await this.#lists.readFrom(input, signal, () => ({
-            client: this.stream.client,
-            db: undefined,
-          }));
-        for (const row of result.items) await this.#mergeResult(row, handoff);
-        handoff.requireCurrent();
-        return {
-          ...result,
-          items: result.items.map((row) =>
-            (handoff.sink?.index
-              ? handoff.index.getMetadata(row.id)
-              : this.#cache.row(row.id)) ?? row
-          ),
-        };
-      },
-      listChildren: async (id, signal) => {
+      removed: async (id, operation) => {
         const client = this.stream.client;
-        const handoff = this.#nativeResult(client.signal, undefined, signal);
-        const native = ids.decode(id),
-          result: ContentSession[] = [],
-          seen = new Set<string>();
-        let cursor: string | undefined;
-        do {
-          const page = await client.read(
+        const native = ids.decode(id);
+        // Preserve last-known metadata without blocking a lifetime mutation
+        // behind unrelated finite reads (for example a delayed seen lookup).
+        const metadata = this.#cache.row(id) ?? this.#metadata(
+          await client.read(
             (api) =>
-              api.session.list(
-                cursor
-                  ? { cursor, limit: 200 }
-                  : { parentID: native, limit: 200, order: "desc" },
-                { signal },
-              ),
-            signal,
-            "interactive",
-          );
-          for (const raw of page.data) {
-            await this.#mergeResult(metadata(raw), handoff);
-            result.push(this.#sessionErrors(session(raw)));
-          }
-          handoff.requireCurrent();
-          const next = page.cursor.next;
-          if (next && (seen.has(next) || !page.data.length)) {
-            throw new Error("Child cursor did not advance");
-          }
-          if (next) seen.add(next);
-          cursor = next ?? undefined;
-        } while (cursor);
-        return result;
-      },
-      listMessages: async (id, input, signal) => {
-        if (input.retryRecovery) this.transcript.recovery.retry(id);
-        await this.#errors.retryHistory(id);
-        const decorate = (page: import("@otk/protocol").MessagePage) => ({
-          ...page,
-          ...(page.session
-            ? { session: this.#sessionErrors(page.session) }
-            : {}),
-        });
-        return decorate(
-          await this.transcript.page(
-            id,
-            input?.before,
-            signal,
-            input?.publish
-              ? (page) => input.publish!(decorate(page))
-              : undefined,
-            input.foreground,
-          ),
-        );
-      },
-      retainArchiveWitness: (id, messageIDs) =>
-        this.transcript.retainArchiveWitness(id, messageIDs),
-      snapshotMessages: (id, input, signal) =>
-        this.transcript.snapshot(id, input.before, signal, input.scope),
-      createSession: async (input, operation) => {
-        const client = this.stream.client;
-        const handoff = this.#nativeResult(client.signal, operation);
-        const parentID = input.parentID === undefined
-          ? undefined
-          : ids.decode(input.parentID);
-        if (parentID !== undefined) {
-          const parent = await handoff.wait(client.read(
-            (api) =>
-              api.session.get({ sessionID: parentID }, {
+              api.session.get({ sessionID: native }, {
                 signal: operation?.signal,
               }),
             operation?.signal,
             "interactive",
-          ));
-          if (parent.location.directory !== input.directory) {
-            throw new HarnessError(
-              "params",
-              "Child session directory must match its parent",
-            );
-          }
-        }
-        handoff.requireCurrent();
-        const raw = await client.effect(
-          (api) =>
-            api.session.create({
-              ...(input.correlation?.kind === "identity"
-                ? { id: ids.decode(input.correlation.key) }
-                : {}),
-              ...(parentID === undefined
-                ? { location: { directory: input.directory } }
-                : { parentID }),
-              ...(input.title === undefined ? {} : { title: input.title }),
-            }),
+          ),
+          this.#running.has(native),
+        );
+        const generation = this.#generation;
+        await client.effect(
+          (api) => api.session.remove({ sessionID: native }),
           operation,
         );
-        await this.#publishResult(
-          raw,
-          handoff,
-          (row, current) => this.#merge(row, current),
-        );
-        return session(raw);
+        await this.#deleted(id, metadata, generation);
       },
-    };
-  }
-  async #destinationSession(native: string, signal?: AbortSignal) {
-    const client = this.stream.readClient;
-    const handoff = this.#nativeResult(client.signal, undefined, signal);
-    const raw = await client.read(
-      (api) => api.session.get({ sessionID: native }, { signal }),
-      signal,
-      "interactive",
-    );
-    signal?.throwIfAborted();
-    if (raw.id !== native) throw new Error("Native identity mismatch");
-    this.#observeSessionLocation(ids.encode(raw.id), raw.location);
-    const accepted = handoff.fillMetadata(
-      metadata(raw),
-      (row) => this.#publishMetadata(row),
-    );
-    signal?.throwIfAborted();
-    handoff.requireCurrent();
-    if (!accepted) {
-      throw new OperationFailure(
-        "unavailable",
-        "session.unconfirmed",
-        undefined,
-      );
-    }
-    return session(raw);
-  }
-  #nativeResult(
-    signal?: AbortSignal,
-    operation?: OperationContext,
-    caller?: AbortSignal,
-  ) {
-    const sink = this.#sink,
-      index = this.#index,
-      cache = this.#cache,
-      generation = this.#generation;
-    const epoch = this.#publicationEpoch;
-    const current = () =>
-      !!sink && this.#sink === sink && this.#index === index &&
-      this.#generation === generation && this.#publicationEpoch === epoch &&
-      !signal?.aborted && !operation?.signal.aborted && !caller?.aborted;
-    const wait: OperationContext["wait"] = operation?.wait ??
-      ((value) => value);
-    const present = (id: string) =>
-      !!(sink?.index ? index.getMetadata(id) : cache.row(id));
-    return {
-      index,
-      sink,
-      current,
-      wait,
-      requireCurrent() {
-        if (!current()) {
-          throw new OperationFailure(
-            "unavailable",
-            "native.unavailable",
-            undefined,
-          );
-        }
-      },
-      publish(row: SessionMetadata, apply: () => void): boolean {
-        if (!current()) return false;
-        apply();
-        return current() && present(row.id);
-      },
-      fillMetadata: (
-        row: SessionMetadata,
-        publish?: (entry: SessionMetadata) => void,
-      ): boolean => {
-        if (!current()) return false;
-        if (present(row.id)) return true;
-        if (publish) publish(row);
-        else this.#publishMetadata(row, current);
-        return current() && present(row.id);
-      },
-    };
-  }
-  #publishResult(
-    raw: NativeSession,
-    handoff: {
-      current(): boolean;
-      publish(row: SessionMetadata, apply: () => void): boolean;
-    },
-    publish: (row: SessionMetadata, current: () => boolean) => void,
-    row = metadata(raw),
-  ): void {
-    const accepted = handoff.publish(row, () => {
-      this.#observeSessionLocation(row.id, raw.location);
-      this.transcript.observe(raw);
-      publish(row, handoff.current);
     });
-    if (!accepted && handoff.current()) {
-      throw new OperationFailure(
-        "unavailable",
-        "session.unconfirmed",
-        undefined,
+    // Native action diagnostics keep the HTTP and event observations independent.
+    const runShell = actions.shell.shell;
+    actions.shell.shell = (input, operation) =>
+      this.#action(
+        input.sessionID,
+        "shell",
+        operation,
+        () => runShell(input, operation),
       );
-    }
-    // A retired stream must not publish, but the exact native effect outcome
-    // can still reach Core's independent admission and receipt checkpoint.
+    const compact = actions.sessionActions.compact;
+    actions.sessionActions.compact = (id, model, operation) =>
+      this.#action(
+        id,
+        "compact",
+        operation,
+        () => compact(id, model, operation),
+      );
+    this.sessionCreation = sessionCreation(() => this.stream.client, (raw) => {
+      this.transcript.observe(raw);
+      this.#merge(metadata(raw));
+    });
+    const subscriptions = (id: string, count: number) => {
+      this.transcript.subscriptions(id, count, false);
+      if (count) this.#reportPendingCoverage(id);
+      if (!count) this.#errors.release(id);
+    };
+    const liveDemand = (
+      sessionIDs: readonly SessionID[],
+      signal: AbortSignal,
+      held: boolean,
+    ) => {
+      signal.throwIfAborted();
+      for (const id of sessionIDs) {
+        if (!ids.is(id)) continue;
+        subscriptions(id, held ? 1 : 0);
+        if (held) {
+          if (
+            this.#cache.row(id)?.parentID || this.transcript.isHelperChild(id)
+          ) {
+            this.transcript.hold(id, true);
+          }
+        } else {
+          this.transcript.hold(id, false);
+        }
+      }
+      return Promise.resolve({});
+    };
+    this.capabilities = Object.freeze(
+      {
+        ...contractActions(
+          actions,
+          commandActions,
+          this.prompts,
+          submit,
+          terminate,
+        ),
+        ...this.pending.contract,
+        ...contractReads(
+          this.transcript,
+          this.catalogs,
+          nativeReads,
+          images,
+          config.nativeDbPath && config.attachments
+            ? localHistory(
+              (signal) => this.#nativeTranscript(signal),
+              config.attachments,
+            )
+            : undefined,
+          () => config.report.status({ changed: ["catalogs.directory"] }),
+        ),
+        providers: this.providers.contract(),
+        "sessions.create": this.sessionCreation,
+        "messages.snapshot": this.messagesSnapshot,
+        "sessions.live": {
+          retainedInventory: true,
+          hold: ({ ids }, { signal }) => liveDemand(ids, signal, true),
+          release: ({ ids }, { signal }) => liveDemand(ids, signal, false),
+        },
+        "projects.native": {
+          ...projectEdit,
+          list: (_, call) =>
+            callRead(call, (signal) => this.readProjects(signal)),
+        },
+        activity: {
+          activeSessions: (_, call) =>
+            callRead(
+              call,
+              async (signal) => ({ count: await this.activeSessions(signal) }),
+            ),
+        },
+      } satisfies AdapterCapabilities,
+    );
   }
-  #mergeResult(
-    row: SessionMetadata,
-    handoff: {
-      current(): boolean;
-      requireCurrent(): void;
-      publish(row: SessionMetadata, apply: () => void): boolean;
-    },
-  ): void {
-    handoff.publish(row, () => this.#merge(row, handoff.current));
-    handoff.requireCurrent();
+  #nativeTranscript(lifetime: AbortSignal) {
+    const path = this.config.nativeDbPath, files = this.#run?.files;
+    const generation = this.stream.readSignal;
+    if (!path || !files || !generation) return;
+    return {
+      source: { path, files, admission: this.config.admission },
+      signal: AbortSignal.any([lifetime, generation]),
+    };
+  }
+
+  async #start(
+    { signal }: Call,
+    files: Files | undefined,
+    retainedSessions: readonly SessionID[] = [],
+  ): Promise<void> {
+    signal.throwIfAborted();
+    if (this.#run || this.#stopping) {
+      throw new HarnessError("started", "Harness is already started");
+    }
+    const run = this.#run = { files };
+    this.#readerConnected = false;
+    this.#retainedSessions = retainedSessions;
+    const { config } = this;
+    this.transcript.start();
+    // The typed members declare themselves; these extra names are report feeds.
+    config.report.status({
+      state: "connecting",
+      runtimeVersion: this.#version || undefined,
+      requestFeeds: ["permissions.feed", "questions.feed", "forms.feed"],
+    });
+    const cancelled = Promise.withResolvers<never>();
+    const cancel = () => {
+      cancelled.reject(startupCancelled());
+      void this.#stop().catch(this.diagnostic);
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      if (signal.aborted) cancel();
+      await Promise.race([
+        this.transcript.requests.initialize(),
+        cancelled.promise,
+      ]);
+      signal.throwIfAborted();
+      if (this.#run !== run) {
+        throw startupCancelled();
+      }
+      await Promise.race([this.stream.start(), cancelled.promise]);
+      signal.throwIfAborted();
+    } catch (error) {
+      if (this.#run === run) await this.#stop();
+      else await this.#stopping;
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+  }
+
+  #stop(): Promise<void> {
+    if (this.#stopping) return this.#stopping;
+    if (!this.#run) return Promise.resolve();
+    this.#run = undefined;
+    this.#retainedSessions = [];
+    this.providers.tools?.retire();
+    this.#closeReportStream();
+    this.#projectInventory.clear();
+    const stream = this.stream.stop();
+    return this.#stopping = this.#joinStop(stream).finally(() => {
+      this.#stopping = undefined;
+    });
+  }
+
+  async #joinStop(stream: Promise<void>): Promise<void> {
+    this.#errors.reset();
+    await this.catalogs?.stop();
+    await stream;
+    this.#activityReviewGuard?.cancel();
+    this.#activityReviewGuard = undefined;
+    await this.#activityReview;
+    await this.#refresh?.stop();
+    await Promise.all(this.#deliveryWrites);
+    await this.transcript.stop();
+    await this.prompts.stop();
+    this.pending.clear();
+    this.#running.clear();
+    this.#shells.clear();
+    this.#finished.clear();
+    this.#cache.clear();
   }
   #closeReportStream(): void {
     const stream = this.#reportStream;
@@ -1015,32 +837,34 @@ export class OpencodeV2ServerAdapter implements Harness {
     if (stream) this.config.report.close({ stream });
   }
 
+  #projectSeeds = new V2ProjectSeeds();
   async readProjects(signal: AbortSignal): Promise<NativeProjectListResult> {
-    const result = await this.digest?.projects?.(this.#generation, signal);
-    const seeds = result?.projects ?? [];
-    const reported = reportedProjects(seeds);
-    this.#projectInventory.observe(
-      reported.projects,
-      undefined,
-      observedProjectFacts(seeds),
+    const { projects, directories, observed } = await this.#readProjectScope(
+      signal,
     );
-    return reported;
+    this.#projectInventory.observe(projects, undefined, observed);
+    return { projects, directories };
   }
 
-  async readPageFacts(
-    id: SessionID,
-    before?: string,
-    signal?: AbortSignal,
-    foreground?: boolean,
-  ): Promise<import("./transcript-reports.ts").V2PageFacts> {
-    await this.#errors.retryHistory(id);
-    const page = await this.transcript.readPageFacts(
-      id,
-      before,
-      signal,
-      foreground,
-    );
-    return { ...page, session: this.#sessionErrors(page.session) };
+  async #readProjectScope(
+    signal: AbortSignal,
+    directory?: string,
+  ): Promise<LocalProjectsResult> {
+    const path = this.config.nativeDbPath;
+    if (path) {
+      const native = this.#nativeTranscript(signal);
+      return await readLocalProjects(
+        this.#projectSeeds,
+        this.stream.readClient,
+        path,
+        native?.source,
+        signal,
+        this.config.digest?.batch ?? 64,
+        this.diagnostic,
+        directory,
+      );
+    }
+    return { ...reportedProjects([]), observed: [] };
   }
 
   async readReportedSession(
@@ -1048,16 +872,130 @@ export class OpencodeV2ServerAdapter implements Harness {
     signal: AbortSignal,
   ): Promise<SessionFact> {
     const sessionID = ids.decode(id);
-    function readScalar(api: OpenCodeClient) {
-      return api.session.get({ sessionID }, { signal });
-    }
-    const raw = await this.stream.readClient.read(
-      readScalar,
+    const raw = await this.#readSessionScalar(
+      this.stream.readClient,
+      sessionID,
       signal,
-      "interactive",
     );
     this.#observeSessionLocation(id, raw.location);
     return reportedSessionRead(session(raw));
+  }
+
+  async #readIdentities(keys: readonly string[], signal?: AbortSignal) {
+    keys.forEach(ids.decode);
+    const result = [];
+    for (const key of new Set(keys)) {
+      try {
+        const raw = await this.#readSessionScalar(
+          this.stream.client,
+          ids.decode(key),
+          signal,
+        );
+        signal?.throwIfAborted();
+        result.push({
+          id: key,
+          directory: raw.location.directory,
+          ...(raw.parentID ? { parentID: ids.encode(raw.parentID) } : {}),
+        });
+      } catch (error) {
+        if (error instanceof V2MissingSession) continue;
+        throw error;
+      }
+    }
+    return result;
+  }
+
+  #readSessionScalar(
+    client: V2Client,
+    sessionID: string,
+    signal?: AbortSignal,
+    lane: "interactive" | "control" = "interactive",
+  ) {
+    return client.read(
+      function readScalar(api) {
+        return api.session.get({ sessionID }, { signal });
+      },
+      signal,
+      lane,
+    );
+  }
+
+  async #readSession(
+    id: string,
+    signal: AbortSignal | undefined,
+    send: boolean,
+  ) {
+    const native = ids.decode(id);
+    const client = send ? this.stream.client : this.stream.readClient;
+    const scalar = await this.#readSessionScalar(
+      client,
+      native,
+      signal,
+      send ? "control" : "interactive",
+    );
+    const raw = send
+      ? scalar
+      : await withSessionActivity(client, scalar, signal, "bulk");
+    this.#observeSessionLocation(id, raw.location);
+    if (!send) this.transcript.observe(raw);
+    const value = await revertSession(client, raw, signal);
+    return { raw, value: send ? value : this.#sessionErrors(value) };
+  }
+
+  async #readSessionList(
+    input: SessionListInput,
+    signal = new AbortController().signal,
+  ) {
+    const result = await this.#lists.readFrom(input, signal, () => ({
+      client: this.stream.client,
+      db: undefined,
+    }));
+    for (const row of result.items) this.#merge(row);
+    return result;
+  }
+
+  async #readChildren<T>(
+    id: string,
+    signal: AbortSignal | undefined,
+    project: (
+      value: Omit<NativeSessionView, "revert">,
+      evidence: NativeMetadata,
+    ) => T,
+  ): Promise<T[]> {
+    const native = ids.decode(id), result: T[] = [], seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await this.stream.client.read(
+        (api) =>
+          api.session.list(
+            cursor
+              ? { cursor, limit: 200 }
+              : { parentID: native, limit: 200, order: "desc" },
+            { signal },
+          ),
+        signal,
+        "interactive",
+      );
+      for (const raw of page.data) {
+        const value = this.#sessionErrors(session(raw));
+        const row = metadata(raw);
+        result.push(project(value, row));
+        this.#merge(row);
+      }
+      const next = page.cursor.next;
+      if (next && (seen.has(next) || !page.data.length)) {
+        throw new HarnessError(
+          "native.unavailable",
+          "Child cursor did not advance",
+          {
+            reason: "Child cursor did not advance",
+          },
+        );
+      }
+      if (next) seen.add(next);
+      cursor = next ?? undefined;
+    } while (cursor);
+    return result;
   }
 
   #observeSessionLocation(
@@ -1103,17 +1041,12 @@ export class OpencodeV2ServerAdapter implements Harness {
   }
 
   #reportProjects(
-    seeds: Parameters<typeof reportedProjects>[0],
+    { projects, directories, observed }: LocalProjectsResult,
     directory?: string,
   ): void {
     const stream = this.#reportStream;
     if (!stream) return;
-    const { projects, directories } = reportedProjects(seeds);
-    this.#projectInventory.observe(
-      projects,
-      directory,
-      observedProjectFacts(seeds),
-    );
+    this.#projectInventory.observe(projects, directory, observed);
     this.config.report.projects({
       stream,
       upsert: projects,
@@ -1125,12 +1058,11 @@ export class OpencodeV2ServerAdapter implements Harness {
     });
   }
   #upsert(
-    entry: SessionMetadata,
+    entry: NativeMetadata,
     errors = this.#errors.snapshot(entry.id),
-    current?: () => boolean,
-    options?: { deliveryJoined?: boolean },
   ): void {
-    if (!this.#sink) return;
+    if (!this.#run) return;
+    const previous = this.#cache.row(entry.id);
     const terminal = latestTerminal(
       this.#finished.get(entry.id),
       entry.activity,
@@ -1149,7 +1081,6 @@ export class OpencodeV2ServerAdapter implements Harness {
       activity: {
         ...terminal,
         completion: this.#completion.get(entry.id),
-        delivered: this.#delivered(entry),
         work: {
           keys: [
             ...(runID ? [runID] : []),
@@ -1178,33 +1109,28 @@ export class OpencodeV2ServerAdapter implements Harness {
         error: sessionErrorMessage(errors),
       },
     };
-    this.#publishMetadata(entry, current);
+    this.#publishMetadata(entry);
     // A session admitted after bootstrap joins its location's known request
     // coverage; bootstrap batches report theirs once the inventory commits.
     if (!this.#sessionBatch && !this.#coverageReported.has(entry.id)) {
       this.#reportPendingCoverage(entry.id);
     }
-    const delivered = entry.activity?.delivered;
-    const covered = deliveryCoversTerminal(entry.parentID, terminal, delivered);
     if (
-      entry.parentID && terminal.terminal && !covered &&
-      !options?.deliveryJoined
+      entry.parentID && terminal.terminal &&
+      !deliveryCoversTerminal(
+        entry.parentID,
+        terminal,
+        entry.activity?.delivered,
+      ) &&
+      (previous?.parentID !== entry.parentID ||
+        previous?.activity?.terminal !== terminal.terminal ||
+        previous?.activity?.runID !== terminal.runID)
     ) {
-      this.#deliveryJoin?.request([entry.id]);
-    }
-    if (
-      entry.parentID && terminal.terminal && !covered &&
-      !this.#deliveryParents.has(entry.parentID)
-    ) {
-      this.#deliveryParents.add(entry.parentID);
-      this.#deliveries?.request(entry.parentID);
+      this.#observeDelivery(entry.parentID);
     }
   }
-  #publishMetadata(
-    entry: SessionMetadata,
-    current?: () => boolean,
-  ): void {
-    if (!this.#sink || current && !current()) return;
+  #publishMetadata(entry: NativeMetadata): void {
+    if (!this.#run) return;
     const fact = reportedSession(entry);
     this.#cache.remember(fact, entry);
     if (this.#sessionBatch) this.#sessionBatch.push(fact);
@@ -1229,44 +1155,36 @@ export class OpencodeV2ServerAdapter implements Harness {
       this.config.report.sessions({ stream, upsert: batch });
     }
   }
-  /** Delivery is the digest store's durable fact. A digest-joined row updates
-   * it; inventory rows without a delivery field keep the last joined fact. */
-  #delivered(entry: SessionMetadata) {
-    const published = this.#cache.row(entry.id);
-    return entry.activity?.delivered ?? published?.activity?.delivered;
-  }
-  #applyDelivered(
-    id: string,
-    fact: import("@otk/protocol").DeliveredEvidence | undefined,
+  #observeDelivery(
+    parentID: string,
+    witness?: DeliveryObservation["witness"],
+    refresh = false,
   ): void {
-    const entry = this.#cache.row(id);
-    if (
-      !entry || JSON.stringify(entry.activity?.delivered) ===
-        JSON.stringify(fact)
-    ) return;
-    this.#publishMetadata({
-      ...entry,
-      activity: {
-        ...entry.activity,
-        delivered: fact,
-        terminalOrigin: "historical",
-      },
-    });
+    const signal = this.stream.readSignal;
+    if (!signal || signal.aborted) return;
+    const write = this.#deliveryObservations.remember({
+      parentID: parentID as SessionID,
+      ...(witness && { witness }),
+      ...(refresh && { refresh: true as const }),
+    }, signal).catch((error) => {
+      if (!signal.aborted) this.stream.reconnect(error);
+    }).finally(() => this.#deliveryWrites.delete(write));
+    this.#deliveryWrites.add(write);
   }
-  #sessionErrors(value: ContentSession): ContentSession {
+  #sessionErrors<T extends NativeSessionView>(value: T): T {
     const errorState = this.#errors.snapshot(value.id);
     return { ...value, errorState, error: sessionErrorMessage(errorState) };
   }
   async #action<T>(
     id: string,
     kind: NonNullable<ErrorObservation["operation"]> | "prompt",
-    operation: import("@otk/protocol").OperationContext | undefined,
+    operation: ActionOperation | undefined,
     run: () => Promise<T>,
   ): Promise<T> {
     const token = this.#errors.begin(
       id,
       kind === "prompt" ? undefined : kind,
-      operation?.key.key,
+      operation?.key?.key,
     );
     try {
       return await run();
@@ -1291,7 +1209,7 @@ export class OpencodeV2ServerAdapter implements Harness {
           facts: {
             ...error.facts,
             action: `session.${kind}`,
-            origin: operation?.key.origin,
+            origin: operation?.key?.origin,
             target: {
               sessionID: id,
               label: this.#cache.label(id),
@@ -1300,8 +1218,7 @@ export class OpencodeV2ServerAdapter implements Harness {
           },
         };
         const message = requestFailureRecord(id, failure);
-        // Resolving the retained record's native anchor borrows the digest
-        // scheduler. Release the interactive turn just as for native I/O.
+        // Release the interactive turn while awaiting native I/O admission.
         const retained = this.transcript.failure(message, operation?.signal);
         await (operation?.wait ? operation.wait(retained) : retained);
         const part = message.parts[0];
@@ -1315,7 +1232,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       // invented native execution event. Its observation borrows the retained
       // record's diagnostic and facts so every origin has a displayed pointer.
       if (
-        !operation?.signal.aborted && this.#sink
+        !operation?.signal.aborted && this.#run
       ) {
         let cause: unknown = error;
         const seen = new Set<unknown>();
@@ -1354,11 +1271,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       this.#errors.settled(token);
     }
   }
-  #merge(
-    row: SessionMetadata,
-    active?: () => boolean,
-    options?: { deliveryJoined?: boolean },
-  ): void {
+  #merge(row: NativeMetadata): void {
     const current = this.#cache.row(row.id);
     if (current && current.timeUpdated > row.timeUpdated) {
       row = {
@@ -1390,15 +1303,12 @@ export class OpencodeV2ServerAdapter implements Harness {
           : current?.activityAuthority ?? "unknown",
       },
       undefined,
-      active,
-      options,
     );
   }
   #execution(
-    entry: SessionMetadata,
+    entry: NativeMetadata,
     ended?: number,
     _alreadyObserved = false,
-    current?: () => boolean,
   ): void {
     if (ended) {
       this.#finished.set(
@@ -1410,7 +1320,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         ),
       );
     }
-    this.#upsert(entry, undefined, current);
+    this.#upsert(entry, undefined);
   }
   /** Check fresh native activity as well as admitted prompts and running tools. */
   async activeSessions(signal: AbortSignal): Promise<number> {
@@ -1431,7 +1341,7 @@ export class OpencodeV2ServerAdapter implements Harness {
 
   #completion = new Map<
     string,
-    NonNullable<NonNullable<SessionMetadata["activity"]>["completion"]>
+    NonNullable<NonNullable<NativeMetadata["activity"]>["completion"]>
   >();
   #completionReads = new Map<string, { terminal: number }>();
   #completionCandidates = new Map<string, number>();
@@ -1573,66 +1483,21 @@ export class OpencodeV2ServerAdapter implements Harness {
       }
     });
   }
-  async #hydrate(
-    wanted: readonly string[],
-    signal: AbortSignal,
-  ): Promise<void> {
-    // Retained references from an unproven provider transition remain user data,
-    // not native V2 identities. Optional hydration must not block valid keys.
-    wanted = wanted.filter(ids.is);
-    if (!wanted.length) return;
-    const handoff = this.#nativeResult(signal);
-    if (this.digest?.hydrate) {
-      await this.digest.hydrate(wanted, signal);
-      signal.throwIfAborted();
-      const keys = new Set(wanted);
-      for (const key of keys) {
-        const row = handoff.index.getMetadata(key);
-        if (row) {
-          await this.#mergeResult(row, handoff);
-          if (row.parentID) keys.add(row.parentID);
-        }
-      }
-      handoff.requireCurrent();
-      return;
-    }
-    const client = this.stream.client;
-    const remaining = [...new Set(wanted)], seen = new Set<string>();
-    while (remaining.length) {
-      signal.throwIfAborted();
-      const key = remaining.shift()!;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      try {
-        const raw = await readSessionActivity(
-          client,
-          ids.decode(key),
-          signal,
-          "background",
-        );
-        await this.#mergeResult(metadata(raw), handoff);
-        if (raw.parentID) remaining.push(ids.encode(raw.parentID));
-      } catch (error) {
-        if (!(error instanceof V2MissingSession)) throw error;
-      }
-    }
-    handoff.requireCurrent();
-  }
   async #deleted(
     id: string,
-    metadata: SessionMetadata | undefined,
+    metadata: NativeMetadata | undefined,
     generation: number,
-    current: () => boolean,
   ): Promise<void> {
-    if (!current()) return;
-    const transcript = this.transcript.deleted(id, current);
+    if (generation !== this.#generation) return;
+    const stream = this.#reportStream;
+    const transcript = this.transcript.deleted(id);
     const history = this.#errors.remove(id);
     const native = ids.decode(id);
     this.#refresh?.forget(`session:${native}`);
     this.#metadataRefresh.delete(native);
     this.pending.retireSession(native);
     await Promise.all([history, transcript]);
-    if (!current()) return;
+    if (generation !== this.#generation) return;
     this.#shells.retire(ids.decode(id));
     this.#running.delete(ids.decode(id));
     this.#finished.delete(id);
@@ -1642,16 +1507,15 @@ export class OpencodeV2ServerAdapter implements Harness {
     this.#admissions.delete(id);
     this.#lists.invalidate();
     this.#cache.remove(id);
-    if (this.digest) {
-      await this.digest.deleted(generation, id, Date.now(), metadata);
-    } else if (this.#reportStream) {
+    if (stream && stream === this.#reportStream) {
       this.config.report.sessions({
-        stream: this.#reportStream,
+        stream,
+        ...(metadata ? { upsert: [reportedSession(metadata)] } : {}),
         remove: [id as SessionID],
       });
     }
   }
-  #metadata(raw: SessionFacts, busy: boolean): SessionMetadata {
+  #metadata(raw: SessionFacts, busy: boolean): NativeMetadata {
     busy ||= this.#shells.busy(raw.id);
     const mapped = metadata(raw);
     return {
@@ -1734,7 +1598,6 @@ export class OpencodeV2ServerAdapter implements Harness {
   ): Promise<(current?: () => boolean) => Promise<void>> {
     this.phase?.("v2-resync-start");
     if (reconnect) {
-      this.#sink?.historyStarted?.();
       await this.#activityReview;
       await this.#refresh?.stop();
       this.#metadataRefresh.clear();
@@ -1743,9 +1606,6 @@ export class OpencodeV2ServerAdapter implements Harness {
         signal,
         (error) => this.stream.reconnect(error),
       );
-      await this.#deliveries?.stop();
-      this.#deliveries = undefined;
-      this.#deliveryParents.clear();
     }
     const changes = this.#inventoryChanges = new Map<
       string,
@@ -1779,7 +1639,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     const directories = new Set(
       locations.map((location) => location.directory),
     );
-    const projects = await this.digest?.projects?.(generation, signal);
+    const projects = await this.#readProjectScope(signal);
     this.phase?.("v2-projects-and-shells-read");
     const inventories: (() => void)[] = [];
     const coverage = new Set<string>();
@@ -1795,9 +1655,7 @@ export class OpencodeV2ServerAdapter implements Harness {
           row.sessionID !== "global" && directories.has(row.directory)
         )
         .map((row) => row.sessionID),
-      ...(this.#sink?.retainedSessions ?? []).filter((id) => ids.is(id)).map((
-        id,
-      ) => ids.decode(id)),
+      ...this.#retainedSessions.filter(ids.is).map((id) => ids.decode(id)),
     ]);
     await runBoundedConcurrency(
       locations,
@@ -1879,34 +1737,23 @@ export class OpencodeV2ServerAdapter implements Harness {
     // decide absence. No per-event location read is needed on the stream path.
     for (const owner of this.pending.unlocatedOwners()) owners.add(owner);
     const sessions: SessionFacts[] = [];
-    const hydrated = new Set<string>();
-    if (this.digest) {
-      let keys = [...owners].map(ids.encode);
-      while (keys.length) {
-        const rows = await this.digest.read("opcv2.sessions", { ids: keys }, {
-          owner: `resync:${generation}`,
-          priority: "attention",
-          signal,
-        });
-        keys.forEach((key) => hydrated.add(ids.decode(key)));
-        keys = [];
-        for (const row of rows) {
-          sessions.push(row);
-          if (row.parentID && !hydrated.has(row.parentID)) {
-            keys.push(ids.encode(row.parentID));
-          }
-        }
-      }
-    }
+    const cachedFacts = hydratedFacts(
+      this.config.storage,
+      sessionFactsSource(client.service),
+    );
     for (const id of owners) {
-      if (hydrated.has(id)) continue;
-      hydrated.add(id);
+      let cached: SessionFacts | undefined;
       try {
-        const raw = await readSessionActivity(client, id, signal, "activity");
+        cached = await cachedFacts.read(ids.encode(id), signal);
+      } catch (error) {
+        signal.throwIfAborted();
+        this.diagnostic(error);
+      }
+      try {
+        const raw = cached ??
+          await readSessionActivity(client, id, signal, "activity");
         sessions.push(raw);
-        if (raw.parentID && !hydrated.has(raw.parentID)) {
-          owners.add(raw.parentID);
-        }
+        if (raw.parentID) owners.add(raw.parentID);
       } catch (error) {
         signal.throwIfAborted();
         this.diagnostic(error);
@@ -1922,23 +1769,6 @@ export class OpencodeV2ServerAdapter implements Harness {
       if (!current()) return;
       this.#generation = generation;
       this.#reportStream ??= this.config.report.open({}).stream;
-      if (this.digest && !this.#deliveries) {
-        this.#deliveries = new DeliveryBackfill(
-          this.digest,
-          (parent, updates, reset, invalidated) => {
-            if (generation !== this.#generation || !this.#sink) return;
-            const dirty = new Set([
-              ...invalidated,
-              ...updates.map((row) => row.id),
-            ]);
-            if (reset) {
-              for (const id of this.#cache.children(parent)) dirty.add(id);
-            }
-            this.#deliveryJoin?.request(dirty);
-          },
-          this.diagnostic,
-        );
-      }
       this.#activityCurrent = true;
       this.#shells.replace(shells);
       for (const raw of sessions) {
@@ -1970,14 +1800,11 @@ export class OpencodeV2ServerAdapter implements Harness {
       this.#requestCoverage = coverage;
       if (reconnect) await transcriptCommit?.();
       this.phase?.("v2-transcript-resync-committed");
-      const currentSeeds = () =>
-        !signal.aborted && generation === this.#generation && current();
-      if (!currentSeeds()) return;
-      this.#reportProjects(projects?.projects ?? []);
+      this.#reportProjects(projects);
       this.phase?.("v2-project-seeds-published");
       await applyStartupChunks(
         sessions,
-        { ...this.#startupBudget(), cpu: 1 },
+        this.config.digest?.publishrows ?? 64,
         signal,
         (rows) =>
           this.#publishSessionBatch(() => {
@@ -2000,7 +1827,9 @@ export class OpencodeV2ServerAdapter implements Harness {
             }
           }),
       );
-      if (!currentSeeds()) return;
+      if (signal.aborted || generation !== this.#generation || !current()) {
+        return;
+      }
       const hydratedIDs = new Set(sessions.map((session) => session.id));
       for (const sid of new Set([...this.#running.keys(), ...previousShells])) {
         if (!active[sid]) this.#running.delete(sid);
@@ -2040,107 +1869,6 @@ export class OpencodeV2ServerAdapter implements Harness {
     };
   }
 
-  async #publishHistory(
-    signal: AbortSignal,
-    generation: number,
-  ): Promise<void> {
-    this.phase?.("v2-terminal-inventory-start");
-    const digest = this.digest;
-    const budget = this.#startupBudget();
-    const current = () => !signal.aborted && generation === this.#generation;
-    const historyOptions = {
-      deliveryJoined: true,
-    };
-    const apply = (rows: readonly SessionMetadata[]) => {
-      if (!current()) return;
-      this.phase?.("v2-historical-publication-start");
-      this.#publishSessionBatch(() => {
-        for (const row of rows) {
-          if (!this.#errors.accepts(row.id)) continue;
-          const live = this.#cache.row(row.id);
-          if (this.#index.snapshotEntry(row.id)?.deleted) continue;
-          if (!live) {
-            this.#merge(row, undefined, historyOptions);
-            continue;
-          }
-          const terminal = historicalTerminalDelta(
-            live.activity,
-            row.activity,
-          );
-          const delivered = row.activity?.delivered &&
-              JSON.stringify(live.activity?.delivered) !==
-                JSON.stringify(row.activity.delivered)
-            ? row.activity.delivered
-            : undefined;
-          if (terminal || delivered) {
-            this.#merge(
-              {
-                ...live,
-                activity: {
-                  ...live.activity,
-                  ...(terminal ?? {}),
-                  ...(delivered ? { delivered } : {}),
-                },
-              },
-              undefined,
-              historyOptions,
-            );
-          }
-        }
-      });
-    };
-    if (digest) {
-      const readOptions = {
-        owner: `supervision:${generation}`,
-        priority: "background" as const,
-        signal,
-      };
-      const order = new StartupTerminalOrder({
-        order: "desc",
-        current,
-        signal,
-        batch: budget.maxRows,
-        snapshot: (id) => this.#index.snapshotEntry(id),
-        read: (ids) =>
-          digest.read("supervision.terminalsByID", { ids }, readOptions),
-      });
-      const chunkState = { limit: 1 };
-      let after = "";
-      while (current()) {
-        const rows = await digest.read(
-          "supervision.terminals",
-          { after },
-          readOptions,
-        );
-        signal.throwIfAborted();
-        if (!current()) return;
-        if (!rows.length) break;
-        const ordered = await order.page(rows);
-        if (!current()) return;
-        await applyStartupChunks(
-          ordered,
-          budget,
-          signal,
-          apply,
-          undefined,
-          undefined,
-          chunkState,
-        );
-        after = rows.at(-1)!.id;
-      }
-    }
-    signal.throwIfAborted();
-    if (!current()) return;
-    this.phase?.("v2-terminal-inventory-read");
-    this.phase?.("v2-historical-publication-complete");
-    if (this.#reportStream) {
-      this.config.report.sessions({
-        stream: this.#reportStream,
-        bootstrapped: true,
-      });
-    }
-    this.phase?.("v2-inventory-idle");
-  }
   async #event(
     event: V2Event,
     client: V2Client,
@@ -2179,7 +1907,7 @@ export class OpencodeV2ServerAdapter implements Harness {
           event.data,
           this.#projectInventory.directoriesFor(update.presentation.id),
         );
-        if (affected.length && this.digest?.projects) {
+        if (affected.length && this.config.nativeDbPath) {
           this.#queueProjects(affected, signal, generation);
         } else {
           this.#queueInventory(client, signal, generation);
@@ -2203,7 +1931,6 @@ export class OpencodeV2ServerAdapter implements Harness {
       (pendingForm && typeof pendingForm === "object"
         ? Reflect.get(pendingForm, "sessionID")
         : undefined);
-    const current = () => !signal.aborted && generation === this.#generation;
     const parked = event.type === "session.inbox.enqueued" &&
       parkedShellResult(event.data.item);
     if (
@@ -2247,7 +1974,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         event.type === "session.inbox.delivered" &&
         typeof event.data.inboxID === "string"
       ) {
-        this.#deliveries?.record(changedID, { id: event.data.inboxID });
+        this.#observeDelivery(changedID, { id: event.data.inboxID });
       }
       if (
         event.type === "session.tool.success" &&
@@ -2262,64 +1989,35 @@ export class OpencodeV2ServerAdapter implements Harness {
           (typeof result.sessionID === "string" ||
             typeof result.sessionId === "string")
         ) {
-          this.#deliveries?.record(changedID, {
+          this.#observeDelivery(changedID, {
             id: event.data.assistantMessageID,
             call: event.data.id,
           });
         }
       }
       if (event.type.startsWith("session.revert.")) {
-        this.#deliveries?.request(changedID, true);
+        this.#observeDelivery(changedID, undefined, true);
       }
       if (
         /^session\.execution\.(succeeded|failed|interrupted)$/.test(event.type)
       ) {
         const parent = this.#cache.fact(changedID)?.parentID;
-        if (parent) this.#deliveries?.request(parent, true);
+        if (parent) this.#observeDelivery(parent, undefined, true);
       }
     }
     if (changedID && event.type === "session.deleted") {
       const previous = this.#cache.row(changedID);
-      const sink = this.#sink;
       await this.#deleted(
         changedID,
         previous,
         generation,
-        () => !!sink && sink === this.#sink && current(),
       );
       // Population refresh belongs to the event stream, not the confirmed
       // mutation's receipt. A held read cannot delay deletion confirmation.
-      if (previous && current() && sink === this.#sink) {
+      if (previous && generation === this.#generation) {
         this.#queueProjects([previous.directory], signal, generation);
       }
       return;
-    }
-    if (
-      changedID &&
-      /^session\.tool\.(called|progress|success|failed)$/.test(event.type)
-    ) {
-      this.digest?.observe(generation, [{
-        sessionID: changedID,
-        revision: event.durable?.seq ?? event.created ?? Date.now(),
-        reason: "helper",
-        messages: typeof event.data.assistantMessageID === "string"
-          ? [event.data.assistantMessageID]
-          : undefined,
-      }]);
-    }
-    if (
-      changedID && event.data.sessionID !== "global" &&
-      /^session\.(step\.|tool\.(called|success|failed)$|usage\.updated|compaction\.|inbox\.delivered|revert\.)/
-        .test(event.type)
-    ) {
-      this.digest?.observe(generation, [{
-        sessionID: changedID,
-        revision: event.durable?.seq ?? event.created ?? Date.now(),
-        reason: "messages",
-        messages: typeof event.data.assistantMessageID === "string"
-          ? [event.data.assistantMessageID]
-          : undefined,
-      }]);
     }
     if (
       event.type === "session.execution.failed" &&
@@ -2352,9 +2050,12 @@ export class OpencodeV2ServerAdapter implements Harness {
       await this.#errors.retainHistory(
         requestOwner,
         `${event.type}:${identity}`,
+        // Retain a delivered outcome even if its native position is no longer
+        // available. The lookup borrows the current generation independently.
         () => this.transcript.event(event),
       );
-    } else await this.transcript.event(event);
+      signal.throwIfAborted();
+    } else await this.transcript.event(event, signal);
     const shell = this.#shells.event(event);
     if (shell) {
       this.#queueMetadata(
@@ -2392,18 +2093,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         .test(event.type)
     ) return;
     this.#lists.invalidate();
-    this.digest?.observe(generation, [{
-      sessionID: ids.encode(sid),
-      revision: ++this.#observation,
-      reason: "metadata",
-    }]);
-    this.#queueMetadata(
-      event,
-      client,
-      signal,
-      generation,
-      executionFailure,
-    );
+    this.#queueMetadata(event, client, signal, generation, executionFailure);
   }
   #queueProjects(
     directories: readonly string[],
@@ -2412,15 +2102,10 @@ export class OpencodeV2ServerAdapter implements Harness {
   ): void {
     for (const directory of new Set(directories)) {
       this.#refresh?.request(`project:${directory}`, async (current) => {
-        if (!this.digest?.projects) return;
-        const result = await this.digest.projects(
-          generation,
-          signal,
-          undefined,
-          directory,
-        );
+        if (!this.config.nativeDbPath) return;
+        const result = await this.#readProjectScope(signal, directory);
         if (current() && generation === this.#generation) {
-          this.#reportProjects(result.projects, directory);
+          this.#reportProjects(result, directory);
         }
       });
     }
@@ -2717,7 +2402,6 @@ export class OpencodeV2ServerAdapter implements Harness {
       ended ?? (entry.parentID ? undefined : value.shellEnd),
       previousRun !== undefined && event.type !== "session.execution.started" &&
         this.#cache.row(entry.id)?.status === "idle",
-      live,
     );
     if (!live()) return;
     this.#confirmCompletion(entry.id, client, signal);

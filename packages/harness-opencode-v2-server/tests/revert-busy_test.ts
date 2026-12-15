@@ -36,7 +36,7 @@ function makeOperation(
 ): RevertOperation {
   return {
     signal,
-    key: { key: "k", clientID: "c", window: "w" },
+    key: { key: "k" },
     progress() {},
     beforeEffect: () => Promise.resolve(),
     checkpoint: () => Promise.resolve(),
@@ -141,7 +141,7 @@ Deno.test("V2 revert stage waits for native idle on 409 SessionBusyError and ret
   );
   const actions = sessionActions({
     client: () => client,
-    observeResult: () => () => Promise.resolve(),
+    observed: () => {},
     removed: () => Promise.resolve(),
   });
   const waits: number[] = [];
@@ -215,7 +215,7 @@ Deno.test("V2 restore clear waits for native idle on 409 SessionBusyError and re
   );
   const actions = sessionActions({
     client: () => client,
-    observeResult: () => () => Promise.resolve(),
+    observed: () => {},
     removed: () => Promise.resolve(),
   });
   const pending = actions.restore!.restore(
@@ -269,7 +269,7 @@ Deno.test("V2 revert cancels native idle wait via AbortSignal and surfaces non-b
   const op = new AbortController();
   const pending = sessionActions({
     client: () => busyClient,
-    observeResult: () => () => Promise.resolve(),
+    observed: () => {},
     removed: () => Promise.resolve(),
   }).revert!.revert("opcv2-ses_1", "msg_1", makeOperation(op.signal));
   await waitStarted.promise;
@@ -301,7 +301,7 @@ Deno.test("V2 revert cancels native idle wait via AbortSignal and surfaces non-b
     () =>
       sessionActions({
         client: () => failClient,
-        observeResult: () => () => Promise.resolve(),
+        observed: () => {},
         removed: () => Promise.resolve(),
       }).revert!.revert(
         "opcv2-ses_1",

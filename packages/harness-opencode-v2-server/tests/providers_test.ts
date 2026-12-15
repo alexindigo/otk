@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { OperationFailure } from "@otk/protocol";
 import { V2Client } from "../client.ts";
 import type { DiscoveredService } from "../discovery.ts";
 import { V2Providers } from "../providers.ts";
@@ -104,6 +104,59 @@ Deno.test("provider integration maps V2 location, projects summaries and never r
   await assertRejects(() => attempt.status());
   assertEquals(called.length, requests);
   assert(!called.includes("GET /api/credential"));
+});
+
+Deno.test("V2 contract provider attempts expire with the native generation without contacting the successor", async function contractProviderAttempt() {
+  const generation = new AbortController();
+  const time = { created: Date.now(), expires: Date.now() + 60_000 };
+  let requests = 0;
+  const service = {
+    endpoint: { url: "http://127.0.0.1:1" },
+  } as DiscoveredService;
+  let client = new V2Client(service, 1000, generation.signal, (input, init) => {
+    const request = new Request(input, init);
+    requests++;
+    return Promise.resolve(
+      Response.json({
+        data: request.method === "POST"
+          ? {
+            attemptID: "captured",
+            url: "https://example.test",
+            instructions: "Follow the link",
+            mode: "code",
+            time,
+          }
+          : { status: "pending", time },
+      }),
+    );
+  });
+  const providers = new V2Providers(() => client).contract();
+  const call = { signal: new AbortController().signal };
+  try {
+    const { attemptID } = await providers.start!({
+      kind: "oauth",
+      integrationID: "test",
+      methodID: "browser",
+    }, call);
+    assert(attemptID);
+    assertEquals(
+      (await providers.attempt!({ attemptID }, call)).state,
+      "pending",
+    );
+    generation.abort();
+    await client.join();
+    client = new V2Client(service, 1000, call.signal, () => {
+      requests++;
+      throw new Error("Provider attempt crossed generations");
+    });
+    assertEquals(await providers.attempt!({ attemptID }, call), {
+      state: "expired",
+    });
+    assertEquals(requests, 2);
+  } finally {
+    generation.abort();
+    await client.join();
+  }
 });
 
 Deno.test("Claude external connection only switches OpenCode credentials after confirmed login", async () => {

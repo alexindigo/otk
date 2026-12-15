@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError } from "@otk/harness";
+import { V2NativeError as HarnessError } from "./native-failures.ts";
 import { createHash } from "node:crypto";
-import {
-  type Message,
-  type NativeSource,
-  type Part,
-  referenceSources,
-} from "@otk/protocol";
+import type { NativeSourceFact, NativeSourceViewFact } from "@otk/contract";
 
 /** Native objects have no wire spelling after SDK decoding. Stable key order
  * makes snapshot and event projections inspect identically; arrays stay ordered. */
@@ -25,7 +20,7 @@ export function nativeSource(
   kind: string,
   value: unknown,
   payload?: string,
-): NativeSource {
+): NativeSourceFact {
   const source = stable(value),
     bytes = new TextEncoder().encode(source),
     limit = 16384;
@@ -66,8 +61,97 @@ export function parseSourceRef(ref: string): V2SourceRef {
   }
 }
 const REQUEST = "request:";
+
+type SourceOwner = { source?: NativeSourceFact };
+type SourceCall = SourceOwner & {
+  callID: string;
+  children?: readonly SourceCall[];
+};
+type SourcePart = SourceOwner & {
+  id: string;
+  kind: string;
+  call?: SourceCall;
+  content?: boolean;
+  data?: string;
+};
+type SourceMessage = SourceOwner & {
+  role: string;
+  parts: readonly SourcePart[];
+};
+type SourceItem = SourceMessage | SourcePart;
+type SourceLocation = {
+  path: string;
+  owner: SourceOwner;
+  part?: SourcePart;
+};
+
+function* callLocations(
+  call: SourceCall,
+  path: string,
+): Generator<SourceLocation> {
+  yield { path, owner: call };
+  for (const child of call.children ?? []) {
+    yield* callLocations(child, `${path}/${child.callID}`);
+  }
+}
+
+function* partLocations(part: SourcePart): Generator<SourceLocation> {
+  const path = `p:${part.id}`;
+  yield { path, owner: part, part };
+  if (part.kind === "tool" && part.call) {
+    yield* callLocations(part.call, `${path}/c`);
+  }
+}
+
+function* sourceLocations(value: SourceItem): Generator<SourceLocation> {
+  if ("role" in value) {
+    yield { path: "", owner: value };
+    for (const part of value.parts) yield* partLocations(part);
+  } else yield* partLocations(value);
+}
+
+/** Strip acquisition bodies while keeping exact external content when declared. */
+export function referenceSources<T extends SourceItem>(
+  value: T,
+  ref: (path: string) => string,
+): T {
+  for (const { path, owner, part } of sourceLocations(value)) {
+    const source = owner.source;
+    if (!source) continue;
+    if (part?.kind === "external") delete part.data;
+    if (source.ref !== undefined) continue;
+    owner.source = {
+      kind: source.kind,
+      ref: ref(path),
+      ...(source.revision === undefined ? {} : { revision: source.revision }),
+      ...(part?.kind === "external" && part.content &&
+          source.payload !== undefined
+        ? { payload: source.payload }
+        : {}),
+    };
+  }
+  return value;
+}
+
+/** View the exact selected native source location before the page is projected. */
+export function sourceAt(
+  value: SourceItem,
+  path: string,
+): NativeSourceViewFact | undefined {
+  for (const location of sourceLocations(value)) {
+    const source = location.owner.source;
+    if (location.path !== path || source?.preview === undefined) continue;
+    return {
+      kind: source.kind,
+      preview: source.preview,
+      bytes: source.bytes ?? new TextEncoder().encode(source.preview).length,
+      truncated: !!source.truncated,
+    };
+  }
+}
+
 /** Loaded items reference the owner that can derive their source again. */
-export function referenced<T extends Message | Part>(
+export function referenced<T extends SourceItem>(
   value: T,
   messageID: string,
 ): T {

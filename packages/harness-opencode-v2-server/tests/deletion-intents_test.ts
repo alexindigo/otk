@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import type { SessionMetadata } from "@otk/protocol";
-import type { DigestPublication } from "@otk/harness";
+import type { NativeMetadata } from "../native-metadata.ts";
 import { OpencodeV2DigestSink, type V2DigestStorage } from "../digest.ts";
 import { opencodeV2DigestMigrations } from "../digest-migrations.ts";
 import { cfg } from "../../../tests/support/config.ts";
 
 Deno.test("V2 deletion intents persist, fence ownership/generations and classify event-before-response exactly once", async () => {
   const db = new DatabaseSync(":memory:"),
-    publications: DigestPublication[] = [];
+    publications: Parameters<V2DigestStorage["publish"]>[0][] = [];
   try {
     for (const migration of opencodeV2DigestMigrations.migrations) {
       db.exec(await Deno.readTextFile(migration.sql));
@@ -69,7 +68,7 @@ Deno.test("V2 deletion intents persist, fence ownership/generations and classify
       );
     let sink = open();
     sink.connection(7);
-    const entry = (suffix: string): SessionMetadata => ({
+    const entry = (suffix: string): NativeMetadata => ({
       id: `opcv2-ses_${suffix}`,
       directory: "/repo",
       projectID: "project",

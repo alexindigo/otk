@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { NativeMetadata } from "./native-metadata.ts";
+import type { NativeSessionView } from "./session-view.ts";
+import { latestTerminal, type TerminalEvidence } from "./terminal-evidence.ts";
 import type { ActivityFact, SessionFact, SessionID } from "@otk/contract";
-import {
-  type ContentSession,
-  latestTerminal,
-  type SessionMetadata,
-  type TerminalEvidence,
-  type TerminalOutcome,
-} from "@otk/protocol";
 import type { OpenCodeClient } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { sessionRecency } from "./recency.ts";
@@ -29,6 +25,7 @@ export type SessionFacts = Pick<
   | "location"
   | "projectID"
   | "title"
+  | "metadata"
   | "agent"
   | "parentID"
   | "time"
@@ -63,7 +60,7 @@ export function terminalEvidence(
       : 0,
   ) || undefined;
 }
-export function session(raw: SessionFacts): ContentSession {
+export function session(raw: SessionFacts): NativeSessionView {
   return {
     id: ids.encode(raw.id),
     directory: raw.location.directory,
@@ -89,7 +86,7 @@ export function terminalFacts(
     end
       ? {
         terminal: end,
-        outcome: outcome as TerminalOutcome,
+        outcome: outcome as TerminalEvidence["outcome"],
         terminalOrigin: "historical",
         ...(runID ? { runID } : {}),
         ...(proof !== undefined ? { legacyAcknowledgement: proof } : {}),
@@ -99,8 +96,9 @@ export function terminalFacts(
   );
 }
 /** Scalar acquisition cannot certify activity or erase live attention. */
-export function metadata(raw: SessionFacts): SessionMetadata {
+export function metadata(raw: SessionFacts): NativeMetadata {
   const mapped = session(raw);
+  const creationKey = raw.metadata?.["otk.task-create"];
   // A top-level user shell can contribute its own completion history. A
   // helper terminal is the model execution covered by a parent's receipt.
   const terminal = terminalFacts(
@@ -123,6 +121,9 @@ export function metadata(raw: SessionFacts): SessionMetadata {
     id: mapped.id,
     directory: mapped.directory,
     projectID: mapped.projectID,
+    ...(!raw.parentID && typeof creationKey === "string"
+      ? { taskCreateMarker: creationKey }
+      : {}),
     ...(recordedCheckout(mapped.directory, raw.subpath) === undefined
       ? {}
       : { checkoutRoot: recordedCheckout(mapped.directory, raw.subpath) }),
@@ -148,7 +149,7 @@ export function metadata(raw: SessionFacts): SessionMetadata {
 }
 
 /** Adapter-native scalars and evidence only, never admitted attention counts. */
-export function reportedSession(row: SessionMetadata): SessionFact {
+export function reportedSession(row: NativeMetadata): SessionFact {
   const id = row.id as SessionID;
   const evidence = row.activity;
   const failure = row.attention.errorState;
@@ -201,6 +202,9 @@ export function reportedSession(row: SessionMetadata): SessionFact {
     parentID: row.parentID as SessionID | undefined,
     workspace: { kind: "directory", path: row.directory },
     nativeProject: row.projectID,
+    ...(row.taskCreateMarker === undefined
+      ? {}
+      : { creationKey: row.taskCreateMarker }),
     title: row.title,
     created: row.timeCreated,
     updated: row.timeUpdated,
@@ -226,7 +230,7 @@ export function reportedSession(row: SessionMetadata): SessionFact {
 export function deliveryCoversTerminal(
   parentID: string | undefined,
   terminal: Pick<TerminalEvidence, "terminal" | "runID"> | undefined,
-  delivered: NonNullable<SessionMetadata["activity"]>["delivered"] | undefined,
+  delivered: NonNullable<NativeMetadata["activity"]>["delivered"] | undefined,
 ): boolean {
   if (!parentID || !terminal?.terminal || !delivered) return false;
   return delivered.parentID === parentID &&
@@ -238,8 +242,8 @@ export function deliveryCoversTerminal(
       : true);
 }
 
-/** Legacy keyed reads still return a ContentSession in this slice. */
-export function reportedSessionRead(row: ContentSession): SessionFact {
+/** Project an acquired native session onto the contract's keyed result. */
+export function reportedSessionRead(row: NativeSessionView): SessionFact {
   return {
     id: row.id as SessionID,
     parentID: row.parentID as SessionID | undefined,
@@ -250,5 +254,25 @@ export function reportedSessionRead(row: ContentSession): SessionFact {
     updated: row.time.updated,
     archived: row.archived,
     error: row.error,
+  };
+}
+
+/** Same native acquisition as the content read, with its safe structured evidence. */
+export function reportedSessionDetails(
+  row: Omit<NativeSessionView, "revert"> & Pick<SessionFact, "revert">,
+  evidence: NativeMetadata,
+): SessionFact {
+  return {
+    ...reportedSession({
+      ...evidence,
+      attention: {
+        ...evidence.attention,
+        error: row.error,
+        errorState: row.errorState,
+      },
+    }),
+    ...(row.selection ? { selection: row.selection } : {}),
+    ...(row.revert ? { revert: row.revert } : {}),
+    ...(row.revertCommitted ? { revertCommitted: row.revertCommitted } : {}),
   };
 }

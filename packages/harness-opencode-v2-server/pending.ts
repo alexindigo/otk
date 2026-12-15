@@ -1,18 +1,32 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { RequestsReport, SessionID, StreamID } from "@otk/contract";
+import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
+import type {
+  AdapterCapabilities,
+  LocationRequestsReport,
+  RequestFact,
+  RequestsReport,
+  SessionID,
+  StreamID,
+} from "@otk/contract";
+import { directoryPath } from "./contract-workspace.ts";
+import { belongsToSession, type SessionLookup } from "./session-ancestry.ts";
 import {
-  belongsToSession,
   type FormAnswer,
+  type FormField,
   type FormRequest,
   type FormsCapability,
-  OperationFailure,
+  type PendingObservation,
   type PendingReplyIdentity,
   type PermissionRequest,
   type PermissionsCapability,
+  type QuestionRequest,
+  type QuestionsCapability,
   samePendingReply,
-  type SessionLookup,
-} from "@otk/protocol";
+} from "./pending-facts.ts";
 import {
+  type ActionOperation,
+  callAction,
+  callRead,
   errorTag,
   type OpenCodeClient,
   permissionDecision,
@@ -24,6 +38,12 @@ import { mapFileDiffs, record } from "./map.ts";
 import { resolve } from "@std/path";
 
 export { permissionDecision, permissionOptions } from "./client.ts";
+
+type PendingPorts = {
+  permissions: Required<NonNullable<AdapterCapabilities["permissions"]>>;
+  questions: Required<NonNullable<AdapterCapabilities["questions"]>>;
+  forms: Required<NonNullable<AdapterCapabilities["forms"]>>;
+};
 
 type NativePermission = Awaited<
   ReturnType<OpenCodeClient["permission"]["request"]["list"]>
@@ -42,6 +62,41 @@ export type PendingRoute = {
   sessionID: string;
   directory: string;
 };
+
+function permissionFact(
+  { sessionID, kind, options, ...request }: PermissionRequest,
+): RequestFact {
+  return {
+    ...request,
+    kind: "permission",
+    permissionKind: kind,
+    options: [...options],
+    ownerSessionID: sessionID as SessionID,
+  };
+}
+
+export function questionFact(
+  { sessionID, ...request }: QuestionRequest,
+): RequestFact {
+  return {
+    ...request,
+    kind: "question",
+    ownerSessionID: sessionID as SessionID,
+  };
+}
+
+function formFact(
+  { owner, instance: _, ...request }: FormRequest,
+): RequestFact {
+  return {
+    ...request,
+    kind: "form",
+    owner: owner.kind === "session" ? { kind: "session" } : owner,
+    ...(owner.kind === "session"
+      ? { ownerSessionID: owner.sessionID as SessionID }
+      : {}),
+  };
+}
 /** Convert direct request observations without carrying an OTK recipient route. */
 export function pendingReport(
   stream: StreamID,
@@ -51,30 +106,30 @@ export function pendingReport(
   const session = id as SessionID;
   switch (operation.op) {
     case "permission.upsert": {
-      const { sessionID: _, kind, options, ...request } = operation.request;
       return {
         stream,
         session,
-        upsert: [{
-          ...request,
-          kind: "permission",
-          fresh: true,
-          permissionKind: kind,
-          options: [...options],
-        }],
+        upsert: [
+          withoutOwnerSession({
+            ...permissionFact(operation.request),
+            fresh: true,
+          }),
+        ],
       };
     }
     case "question.upsert": {
-      const { sessionID: _, ...request } = operation.request;
-      return { stream, session, upsert: [{ ...request, kind: "question" }] };
-    }
-    case "form.upsert": {
-      const { owner, instance: _, ...request } = operation.request;
-      if (owner.kind !== "session") return;
       return {
         stream,
         session,
-        upsert: [{ ...request, kind: "form", owner: { kind: "session" } }],
+        upsert: [withoutOwnerSession(questionFact(operation.request))],
+      };
+    }
+    case "form.upsert": {
+      if (operation.request.owner.kind !== "session") return;
+      return {
+        stream,
+        session,
+        upsert: [withoutOwnerSession(formFact(operation.request))],
       };
     }
     case "permission.remove":
@@ -89,6 +144,12 @@ export function pendingReport(
         view: "question",
       };
   }
+}
+
+function withoutOwnerSession(
+  { ownerSessionID: _, ...fact }: RequestFact,
+): RequestFact {
+  return fact;
 }
 
 /** One canonical pending-request owner; routing location stays private to this adapter.
@@ -114,13 +175,74 @@ export class V2Pending {
       request: FormRequest;
       native: string;
       location: Location;
-      question?: import("@otk/protocol").QuestionRequest;
+      question?: QuestionRequest;
     }
   >();
   #listeners = new Set<() => void>();
   readonly permissions: PermissionsCapability;
   readonly forms: FormsCapability;
-  readonly questions: import("@otk/protocol").QuestionsCapability;
+  readonly questions: QuestionsCapability;
+  readonly contract: PendingPorts = {
+    permissions: {
+      list: ({ id }, call) =>
+        callRead(call, async (signal) => ({
+          items: (await this.permissions.listPermissions(id, signal)).map(
+            permissionFact,
+          ),
+        })),
+      reply: ({ requestID, optionId, note }, call) =>
+        callAction(call, async (operation) => {
+          await this.permissions.replyPermission({
+            requestID,
+            optionId,
+            message: note,
+          }, operation);
+          return {};
+        }),
+    },
+    questions: {
+      list: ({ id }, call) =>
+        callRead(call, async (signal) => ({
+          items: (await this.questions.listQuestions(id, signal)).map(
+            questionFact,
+          ),
+        })),
+      answer: ({ requestID, answers }, call) =>
+        callAction(call, async (operation) => {
+          await this.questions.answerQuestion(
+            requestID,
+            answers?.map((row) => [...row]),
+            operation,
+          );
+          return {};
+        }),
+    },
+    forms: {
+      list: ({ id, workspace }, call) =>
+        callRead(call, async (signal) => ({
+          items: (await this.forms.list({
+            sessionID: id,
+            directory: directoryPath(workspace),
+          }, signal)).map(function listForm(request) {
+            return formFact(
+              request.presentation === "question"
+                ? { ...request, questionID: request.id }
+                : request,
+            );
+          }),
+        })),
+      reply: ({ requestID, answer }, call) =>
+        callAction(call, async (operation) => {
+          await this.forms.reply(requestID, answer, operation);
+          return {};
+        }),
+      cancel: ({ requestID, message }, call) =>
+        callAction(call, async (operation) => {
+          await this.forms.cancel(requestID, message, operation);
+          return {};
+        }),
+    },
+  };
   constructor(
     readonly client: () => V2Client,
     readonly entry: (id: string) =>
@@ -128,7 +250,7 @@ export class V2Pending {
       | undefined,
     readonly changed: (
       sessionID: string,
-      op: import("@otk/protocol").ContentOp,
+      op: PendingObservation,
     ) => void,
     readonly observed: (
       sessionID: string,
@@ -141,6 +263,9 @@ export class V2Pending {
       op: Parameters<V2Pending["changed"]>[1],
     ) => void = function ignoreMissingLocation() {},
     readonly readClient: () => V2Client = client,
+    readonly changedLocation: (
+      value: Omit<LocationRequestsReport, "stream">,
+    ) => void = () => {},
   ) {
     this.permissions = {
       pendingReply: {
@@ -682,7 +807,7 @@ export class V2Pending {
     id: string,
     answer?: FormAnswer,
     message?: string,
-    operation?: import("@otk/protocol").OperationContext,
+    operation?: ActionOperation,
   ): Promise<void> {
     const pending = this.#forms.get(id);
     if (!pending) return this.#requireSettlement("form", id);
@@ -815,6 +940,11 @@ export class V2Pending {
           op: "form.upsert",
           request: pending.request,
         });
+      } else {
+        this.changedLocation({
+          directory: owner.directory,
+          upsert: [formFact(pending.request)],
+        });
       }
       changed = true;
     }
@@ -852,6 +982,11 @@ export class V2Pending {
       this.changed(pending.request.owner.sessionID, {
         op: "form.remove",
         requestID: id,
+      });
+    } else {
+      this.changedLocation({
+        directory: pending.location.directory,
+        remove: [id],
       });
     }
     if (pending.question) {
@@ -1108,6 +1243,20 @@ export class V2Pending {
     if (request.owner.kind === "session") {
       this.observed(request.owner.sessionID, raw.id, structuredClone(raw));
       this.changed(request.owner.sessionID, { op: "form.upsert", request });
+    } else {
+      if (
+        previous?.request.owner.kind === "location" &&
+        previous.location.directory !== location.directory
+      ) {
+        this.changedLocation({
+          directory: previous.location.directory,
+          remove: [raw.id],
+        });
+      }
+      this.changedLocation({
+        directory: location.directory,
+        upsert: [formFact(request)],
+      });
     }
     if (previous?.question && !question) {
       this.changed(previous.question.sessionID, {
@@ -1138,7 +1287,7 @@ export class V2Pending {
           ...(field.default === undefined
             ? {}
             : { default: Number(field.default) }),
-        } as import("@otk/protocol").FormField
+        } as FormField
         : structuredClone(field)
     );
     const request: FormRequest = {
@@ -1158,34 +1307,33 @@ export class V2Pending {
         !field.hidden && !field.when?.length
       );
     const source = record(raw.metadata?.tool);
-    const question: import("@otk/protocol").QuestionRequest | undefined =
-      compatible
-        ? {
-          id: raw.id,
-          sessionID: ids.encode(raw.sessionID),
-          ...(typeof source.id === "string" && source.id &&
-              typeof source.messageID === "string" && source.messageID
-            ? { toolSource: { callID: source.id, messageID: source.messageID } }
-            : {}),
-          questions: fields.map((field) => {
-            if (
-              field.type !== "string" && field.type !== "multiselect"
-            ) {
-              throw new Error("Invalid question projection");
-            }
-            return {
-              header: field.title,
-              text: field.description ?? field.title ?? field.key,
-              options: (field.options ?? []).map((o) => ({
-                label: o.label,
-                description: o.description,
-              })),
-              multiple: field.type === "multiselect",
-              custom: !!field.custom,
-            };
-          }),
-        }
-        : undefined;
+    const question: QuestionRequest | undefined = compatible
+      ? {
+        id: raw.id,
+        sessionID: ids.encode(raw.sessionID),
+        ...(typeof source.id === "string" && source.id &&
+            typeof source.messageID === "string" && source.messageID
+          ? { toolSource: { callID: source.id, messageID: source.messageID } }
+          : {}),
+        questions: fields.map((field) => {
+          if (
+            field.type !== "string" && field.type !== "multiselect"
+          ) {
+            throw new Error("Invalid question projection");
+          }
+          return {
+            header: field.title,
+            text: field.description ?? field.title ?? field.key,
+            options: (field.options ?? []).map((o) => ({
+              label: o.label,
+              description: o.description,
+            })),
+            multiple: field.type === "multiselect",
+            custom: !!field.custom,
+          };
+        }),
+      }
+      : undefined;
     if (question) request.presentation = "question";
     return { request, question };
   }

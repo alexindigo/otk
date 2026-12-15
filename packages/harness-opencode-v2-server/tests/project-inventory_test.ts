@@ -1,74 +1,123 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
+import { DatabaseSync } from "node:sqlite";
 import {
   nativeProjectMetadata,
   V2ProjectInventory,
 } from "../project-presentation.ts";
-import { OpencodeV2ServerAdapter } from "../adapter.ts";
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { registration } from "../registration.ts";
+import { hostedFixture } from "../../../tests/support/hosted-registration.ts";
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
 
 Deno.test("OC2I8 V2 refreshes inventory for changed or unknown project fingerprints, not presentation updates", function testProjectInventoryRefresh() {
   const inventory = new V2ProjectInventory();
-  const observed = nativeProjectMetadata({
-    id: "repo",
+  const initial = nativeProjectMetadata({
+    id: "proj_1",
+    name: "Repo",
     canonical: "/repo",
-    sandboxes: ["/leaf"],
+    sandboxes: ["/wt-b", "/wt-a"],
     time: { updated: 10 },
   })!;
-  const renamed = {
-    ...observed,
-    updated: 20,
-    presentation: { id: "repo", name: "Renamed" },
-  };
-  const moved = nativeProjectMetadata({
-    id: "repo",
-    canonical: "/moved",
-    sandboxes: ["/leaf"],
-    time: { updated: 10 },
-  })!;
+  inventory.observe([{ id: "proj_1", topology: initial.topology }]);
 
-  assertEquals(inventory.needsRefresh(observed), true);
-  inventory.observe([{ id: "repo", topology: observed.topology }]);
-  assertEquals(inventory.needsRefresh(renamed), false);
-  assertEquals(inventory.needsRefresh(moved), true);
   assertEquals(
-    inventory.needsRefresh(moved),
+    inventory.needsRefresh(
+      nativeProjectMetadata({
+        id: "proj_1",
+        name: "Renamed",
+        icon: { color: "#123456" },
+        canonical: "/repo",
+        sandboxes: ["/wt-a", "/wt-b"],
+        time: { updated: 20 },
+      }),
+    ),
+    false,
+  );
+  assertEquals(
+    inventory.needsRefresh(
+      nativeProjectMetadata({
+        id: "proj_1",
+        name: "Renamed",
+        canonical: "/repo",
+        sandboxes: ["/wt-a"],
+        time: { updated: 30 },
+      }),
+    ),
     true,
-    "an event is not inventory",
+  );
+  assertEquals(
+    inventory.needsRefresh(
+      nativeProjectMetadata({
+        id: "proj_unknown",
+        canonical: "/other",
+        sandboxes: [],
+        time: { updated: 40 },
+      }),
+    ),
+    true,
   );
   assertEquals(inventory.needsRefresh(undefined), true);
 });
 
-Deno.test("OC2I8 V2 replaces full inventory fingerprints and retains unrelated scoped observations", function testProjectInventoryScope() {
+Deno.test("OC2I8 V2 replaces full inventory fingerprints and retains unrelated scoped ones", function testProjectInventoryScope() {
   const inventory = new V2ProjectInventory();
-  const a = { presentation: { id: "a" }, updated: 1, topology: "a" };
-  const b = { presentation: { id: "b" }, updated: 1, topology: "b" };
-  const moved = { ...a, topology: "moved" };
-  inventory.observe([{ id: "a", topology: a.topology }, {
-    id: "b",
-    topology: b.topology,
-  }]);
-  inventory.observe([{ id: "a", topology: moved.topology }], "/moved");
+  const first = nativeProjectMetadata({
+    id: "proj_1",
+    canonical: "/one",
+    sandboxes: [],
+    time: { updated: 10 },
+  })!;
+  const second = nativeProjectMetadata({
+    id: "proj_2",
+    canonical: "/two",
+    sandboxes: [],
+    time: { updated: 10 },
+  })!;
+  inventory.observe([
+    { id: "proj_1", topology: first.topology },
+    { id: "proj_2", topology: second.topology },
+  ]);
+  const moved = nativeProjectMetadata({
+    id: "proj_1",
+    canonical: "/one",
+    sandboxes: ["/one-wt"],
+    time: { updated: 20 },
+  })!;
+  inventory.observe([{ id: "proj_1", topology: moved.topology }], "/one");
   assertEquals(inventory.needsRefresh(moved), false);
-  assertEquals(inventory.needsRefresh(b), false);
-  inventory.observe([{ id: "a" }], "/moved");
-  assertEquals(inventory.needsRefresh(moved), true);
-  assertEquals(inventory.needsRefresh(b), false);
-  inventory.observe([{ id: "a", topology: moved.topology }]);
-  assertEquals(inventory.needsRefresh(b), true);
+  assertEquals(inventory.needsRefresh(second), false);
+  inventory.observe([{ id: "proj_1", topology: moved.topology }]);
+  assertEquals(inventory.needsRefresh(second), true);
   inventory.clear();
   assertEquals(inventory.needsRefresh(moved), true);
 });
 
 test("project.updated triggers one scoped directory refresh instead of full resync and converges on multi-owner directories", async () => {
   const root = await tempDir("v2-project-updated-");
-  const projectCalls: Array<string | undefined> = [];
+  const nativeDbPath = root + "/native.db";
+  const db = new DatabaseSync(nativeDbPath);
+  db.exec(`
+    CREATE TABLE project(id TEXT PRIMARY KEY,worktree TEXT);
+    CREATE TABLE worktree(project_id TEXT,directory TEXT,strategy TEXT);
+    CREATE TABLE session_v2(
+      id TEXT PRIMARY KEY,
+      project_id TEXT,
+      directory TEXT,
+      parent_id TEXT,
+      time_created INTEGER,
+      time_updated INTEGER,
+      path TEXT
+    );
+    INSERT INTO project VALUES ('git_owner','/shared'),('dir_hash_x','/shared');
+    INSERT INTO session_v2 VALUES
+      ('ses_1','git_owner','/shared',NULL,1,10,''),
+      ('ses_2','dir_hash_x','/shared',NULL,2,10,'');
+  `);
+  db.close();
+  let projectListCalls = 0;
   let activeCalls = 0;
   let locationCalls = 0;
   let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
@@ -79,6 +128,25 @@ test("project.updated triggers one scoped directory refresh instead of full resy
       const path = new URL(request.url).pathname;
       if (path === "/api/info") {
         return Response.json({ version: "2.2.6", pid: 42 });
+      }
+      if (path === "/api/project") {
+        projectListCalls++;
+        return Response.json([
+          {
+            id: "git_owner",
+            canonical: "/shared",
+            sandboxes: [],
+            time: { updated: 10 },
+          },
+          ...(projectListCalls >= 2
+            ? [{
+              id: "dir_hash_x",
+              canonical: "/shared",
+              sandboxes: [],
+              time: { updated: 20 },
+            }]
+            : []),
+        ]);
       }
       if (path === "/api/session/active") {
         activeCalls++;
@@ -98,11 +166,6 @@ test("project.updated triggers one scoped directory refresh instead of full resy
                   'data: {"type":"server.connected","data":{}}\n\n',
                 ),
               );
-              request.signal.addEventListener("abort", () => {
-                try {
-                  controller.close();
-                } catch { /* closed */ }
-              }, { once: true });
             },
           }),
           { headers: { "content-type": "text/event-stream" } },
@@ -120,69 +183,27 @@ test("project.updated triggers one scoped directory refresh instead of full resy
       pid: 42,
     }),
   );
-  const dirHashMeta = nativeProjectMetadata({
-    id: "dir_hash_x",
-    canonical: "/shared",
-    sandboxes: [],
-    time: { updated: 10 },
-  })!;
-  const digest = {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
-    projects: (
-      _generation: number,
-      _signal: AbortSignal,
-      _publish?: unknown,
-      directory?: string,
-    ) => {
-      projectCalls.push(directory);
-      return Promise.resolve({
-        projects: [{
-          directory: "/shared",
-          identities: [{
-            source: "opencode-v2:fixture",
-            repoID: "git_owner",
-            canonicalRoot: "/shared",
-          }],
-          observedProjects: directory === "/shared"
-            ? [{
-              id: "dir_hash_x",
-              topology: dirHashMeta.topology,
-            }]
-            : undefined,
-          hasSessions: true,
-          sessionCount: 5,
-          lastActivity: 10,
-          authority: "current" as const,
-        }],
-      });
-    },
-    catalog: () => Promise.reject(new Error("Unexpected catalog")),
-    read: () => Promise.resolve([]),
-    detail: () => Promise.reject(new Error("Unexpected detail")),
-    transcriptMetadata: () => Promise.reject(new Error("Unexpected metadata")),
-    observe() {},
-    scope() {},
-    release() {},
-    deleted: () => Promise.resolve(),
-    deleteIntent: () => Promise.resolve(),
-  } as unknown as ConstructorParameters<typeof OpencodeV2ServerAdapter>[5];
   let ready = false;
-  const adapter = withTestReports(
-    OpencodeV2ServerAdapter,
-    { serviceFile, harness: settings.harness, messages: settings.messages },
+  const host = hostedFixture(
+    registration,
+    {
+      serviceFile,
+      nativeDbPath,
+      harness: settings.harness,
+      messages: settings.messages,
+    },
+    { nativeDbPath },
     testPublication(settings.messages),
     undefined,
     () => {},
     fetch,
-    digest,
     undefined,
     (phase) => {
       if (phase === "v2-generation-ready") ready = true;
     },
   );
   try {
-    await adapter.core.start(
+    await host.core.start(
       {
         retainedSessions: [],
         connection() {},
@@ -192,12 +213,12 @@ test("project.updated triggers one scoped directory refresh instead of full resy
         invalidate() {},
         bootstrapComplete() {},
         indexUpsert() {},
-      } as unknown as Parameters<typeof adapter.core.start>[0],
+      } as unknown as Parameters<typeof host.core.start>[0],
     );
     await waitFor(() => Promise.resolve(ready), Boolean);
     const initialActive = activeCalls;
     const initialLocations = locationCalls;
-    assertEquals(projectCalls, [undefined]);
+    assertEquals(projectListCalls, 1);
 
     // First project.updated for a newly resolved placeholder project sharing /shared.
     const updateEvent = {
@@ -213,14 +234,14 @@ test("project.updated triggers one scoped directory refresh instead of full resy
       encoder.encode(`data: ${JSON.stringify(updateEvent)}\n\n`),
     );
     await waitFor(
-      () => Promise.resolve(projectCalls.length),
+      () => Promise.resolve(projectListCalls),
       (count) => count >= 2,
     );
     // Allow any duplicate full resync or recoverProject to settle if present.
     await new Promise((resolve) => setTimeout(resolve, 100));
     assertEquals(
-      projectCalls,
-      [undefined, "/shared"],
+      projectListCalls,
+      2,
       "project.updated must run a single scoped directory refresh, never an unscoped pair",
     );
     assertEquals(
@@ -235,9 +256,9 @@ test("project.updated triggers one scoped directory refresh instead of full resy
       encoder.encode(`data: ${JSON.stringify(updateEvent)}\n\n`),
     );
     await new Promise((resolve) => setTimeout(resolve, 100));
-    assertEquals(projectCalls, [undefined, "/shared"]);
+    assertEquals(projectListCalls, 2);
   } finally {
-    await adapter.core.stop();
+    await host.core.stop();
     await server.shutdown();
   }
 });

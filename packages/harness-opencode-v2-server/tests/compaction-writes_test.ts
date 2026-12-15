@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import type { ContentOp } from "@otk/protocol";
-import { createTranscriptProjection } from "@otk/client";
+import type { ContentOp } from "../../../tests/support/transcript-observation.ts";
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { requestFailureFacts } from "../request-failure.ts";
-import { Transcript } from "../transcript.ts";
 import type { V2Client } from "../client.ts";
+import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
 
 const sid = "opcv2-ses_fixture";
 const deltas = 40;
 
 /** A V2 transcript counting durable retains and held invalidations. */
 function fixture(subscribed: boolean) {
-  const projection = createTranscriptProjection();
   const published: ContentOp[] = [];
   const retained: { input: string }[] = [];
   const repairs: string[] = [];
@@ -28,7 +26,7 @@ function fixture(subscribed: boolean) {
       ),
     })
   );
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication,
     client: () =>
       ({
@@ -47,7 +45,6 @@ function fixture(subscribed: boolean) {
       }),
     content: (_id, op) => {
       published.push(op);
-      projection.apply(op);
     },
     diagnostic(error) {
       throw error;

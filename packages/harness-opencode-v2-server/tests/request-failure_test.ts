@@ -5,8 +5,8 @@ import {
   requestFailureRecord,
 } from "../request-failure.ts";
 import { V2RequestRetention } from "../request-retention.ts";
-import type { ContextMessage } from "@otk/protocol";
 import { requestFailureCases } from "../../../tests/support/request-failure-cases.ts";
+import { V2OperationFailure } from "../native-failures.ts";
 
 const service = {
   endpoint: { url: "http://127.0.0.1:42" },
@@ -14,6 +14,7 @@ const service = {
   pid: 42,
 };
 requestFailureCases("v2", {
+  operationFailure: V2OperationFailure,
   submit: (fetcher) =>
     new V2Client(service, 1000, new AbortController().signal, fetcher).effect(
       (api) => api.session.prompt({ sessionID: "ses_one", text: "draft" }),
@@ -48,6 +49,6 @@ requestFailureCases("v2", {
       message.sessionID,
       undefined,
       10,
-    ) as ContextMessage[];
+    ) as ReturnType<typeof requestFailureRecord>[];
   },
 });

@@ -1,5 +1,28 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-export { applyStartupChunks, startupHistory } from "@otk/harness";
+function yieldBatchTurn(): Promise<void> {
+  return new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
+
+/** Finish a bounded packet, then let already-ready interactive work run. */
+export async function applyStartupChunks<T>(
+  rows: Iterable<T>,
+  limit: number,
+  signal: AbortSignal,
+  apply: (rows: readonly T[]) => void,
+  yieldTurn: () => Promise<void> = yieldBatchTurn,
+): Promise<void> {
+  let batch: T[] = [];
+  for (const row of rows) {
+    signal.throwIfAborted();
+    batch.push(row);
+    if (batch.length !== limit) continue;
+    apply(batch);
+    batch = [];
+    await yieldTurn();
+  }
+  signal.throwIfAborted();
+  if (batch.length) apply(batch);
+}
 
 /** Run async work across items with a fixed concurrency ceiling, preserving error propagation. */
 export async function runBoundedConcurrency<T>(

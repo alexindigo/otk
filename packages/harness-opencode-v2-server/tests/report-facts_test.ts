@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertObjectMatch } from "@std/assert";
-import type { SessionID } from "@otk/contract";
+import type { SessionID, WorkEvidenceFact } from "@otk/contract";
 import { reportedSession, reportedSessionRead } from "../metadata.ts";
 import { reportedProject, reportedProjects } from "../project-presentation.ts";
 
 Deno.test("V2 reports native session fields and supervision evidence without OTK owners or counts", function testSessionReport() {
   const pending = { pending: ["queued"], continuation: ["work"] };
   const retry = { attempt: 2, message: "Retrying", next: 50 };
-  const fact = reportedSession({
+  const row = {
     id: "opcv2-child",
     parentID: "opcv2-root",
     title: "Session",
@@ -39,7 +39,11 @@ Deno.test("V2 reports native session fields and supervision evidence without OTK
       childQuestions: 2,
       error: "Failed",
     },
-  });
+  } satisfies Parameters<typeof reportedSession>[0] & {
+    owner: string;
+    activity: { permissions: WorkEvidenceFact; inputs: WorkEvidenceFact };
+  };
+  const fact = reportedSession(row);
   assertObjectMatch(fact, {
     id: "opcv2-child",
     parentID: "opcv2-root",

@@ -54,7 +54,6 @@ export class V2SessionCache {
             legacyAcknowledgement: activity.legacyAcknowledgement,
             work: activity.work,
             completion: activity.completion,
-            delivered: activity.delivered,
           },
         attention: {
           permissions: 0,
@@ -93,22 +92,8 @@ export class V2SessionCache {
     return this.fact(id)?.retry;
   }
 
-  deliveryTarget(id: string): { parentID: string; runID: string } | undefined {
-    const fact = this.fact(id);
-    const runID = fact?.activity?.terminal?.runID;
-    return fact?.parentID && runID
-      ? { parentID: fact.parentID, runID }
-      : undefined;
-  }
-
   *entries(): IterableIterator<NativeRow> {
     for (const { native } of this.#rows.values()) yield native;
-  }
-
-  *children(parentID: string): IterableIterator<string> {
-    for (const { fact } of this.#rows.values()) {
-      if (fact.parentID === parentID) yield fact.id;
-    }
   }
 
   remove(id: string): void {

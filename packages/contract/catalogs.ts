@@ -35,6 +35,68 @@ export interface DirectoryAgentFact extends SessionAgentFact {
   variant?: string;
 }
 
+/** Public source of catalog metadata; no native config bodies or credentials. @implementedBy adapter */
+export interface CatalogProvenanceFact {
+  source: "native" | "configuration";
+  path?: string;
+  order?: number;
+}
+
+/** USD per million tokens; zero is a known free rate, absence is unknown. @implementedBy adapter */
+export interface CatalogModelCostFact {
+  input: number;
+  output: number;
+  cache: { read: number; write: number };
+}
+
+/** @implementedBy adapter */
+export interface CatalogModelCostTierFact extends CatalogModelCostFact {
+  tier?: { type: "context"; size: number };
+}
+
+/** A model within a provider group in a complete last-good catalog. @implementedBy adapter */
+export interface CatalogSnapshotModelFact {
+  id: string;
+  name: string;
+  variants: string[];
+  status: "alpha" | "beta" | "active" | "deprecated";
+  free: boolean | null;
+  contextLimit?: number;
+  cost?: CatalogModelCostFact;
+  costs?: CatalogModelCostTierFact[];
+  provenance?: CatalogProvenanceFact[];
+  releaseDate?: string;
+}
+
+/** Provider facts also describe providers with no current model offers. @implementedBy adapter */
+export interface CatalogProviderFact {
+  id: string;
+  name: string;
+  provenance?: CatalogProvenanceFact[];
+  availability?: "automatic" | "enabled" | "disabled";
+}
+
+/** Draft 9 A4: portable last-good values, without readiness or revisions. @implementedBy adapter */
+export interface CatalogSnapshotValues {
+  agents: {
+    id?: string;
+    name: string;
+    description?: string;
+    color?: `#${string}` | "accent" | "secondary";
+    model?: { provider: string; model: string };
+    variant?: string;
+    primary: boolean;
+    mention: boolean;
+  }[];
+  models: {
+    providers: (CatalogProviderFact & { models: CatalogSnapshotModelFact[] })[];
+    defaultState: "configured" | "applied" | "unknown";
+    default?: { provider: string; model: string };
+    defaultVariant?: string;
+    provenance?: CatalogProvenanceFact[];
+  };
+}
+
 /** Draft 9 A6 row 9. @implementedBy adapter */
 export interface DirectoryCatalogValues {
   agents?: DirectoryCatalogEntry<DirectoryAgentFact[]>;

@@ -3,10 +3,8 @@ import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import type { DigestPort, Harness } from "@otk/harness";
 import { DigestNativeDb, OpencodeV1Adapter } from "@otk/harness-opencode-v1";
-import {
-  OpencodeV2ServerAdapter,
-  V2NativeDb,
-} from "@otk/harness-opencode-v2-server";
+import { registration, V2NativeDb } from "@otk/harness-opencode-v2-server";
+import { hostedFixture } from "../../support/hosted-registration.ts";
 import {
   entityKey,
   type IndexMetadata,
@@ -312,7 +310,13 @@ for (const pin of ["1.19.3", "2.2.6"]) {
     const complete = Promise.withResolvers<void>();
     const delivery = Promise.withResolvers<string>();
     const rows = [history, opened, prompt];
-    const digest: DigestPort = {
+    const readerInitialListeners = new Set<() => void>();
+    let readerActive = false;
+    const digest: DigestPort & {
+      managedReader?: boolean;
+      readerStatus?(ready: boolean): void;
+      observeReaderInitialComplete?(listener: () => void): () => void;
+    } = {
       start: () => Promise.resolve(),
       stop: () => Promise.resolve(),
       projects: () => Promise.resolve({ projects: [], hints: [] }),
@@ -327,6 +331,33 @@ for (const pin of ["1.19.3", "2.2.6"]) {
         }
         return Promise.resolve();
       },
+      ...(v1 ? {} : {
+        managedReader: true,
+        observeReaderInitialComplete(listener: () => void) {
+          readerInitialListeners.add(listener);
+          return () => {
+            readerInitialListeners.delete(listener);
+          };
+        },
+        readerStatus(ready: boolean) {
+          readerActive = ready;
+          if (!ready) return;
+          void (async () => {
+            entered.resolve();
+            await release.promise;
+            if (!readerActive) return;
+            const admission = ownership.scope(instance.publication());
+            if (admission.claim(history.id)) {
+              f.index.upsertMetadata({
+                ...history,
+                activity: { ...run(20), terminalOrigin: "historical" },
+              });
+            }
+            if (history.parentID) delivery.resolve(history.parentID);
+            for (const listener of [...readerInitialListeners]) listener();
+          })();
+        },
+      }),
       read: (async function read(kind: string, input: unknown) {
         if (kind === "supervision.terminals") {
           if ((input as { after: string }).after) return [];
@@ -336,18 +367,6 @@ for (const pin of ["1.19.3", "2.2.6"]) {
             ...history,
             activity: { ...run(20), terminalOrigin: "historical" },
           }];
-        }
-        if (kind === "opcv2.sessions") {
-          const { ids } = input as { ids: readonly string[] };
-          queried.push(...ids);
-          return rows.filter(({ id }) => ids.includes(id)).map((entry) => ({
-            id: entry.id.slice(prefix.length),
-            projectID: entry.projectID,
-            location: { directory: entry.directory },
-            title: entry.title,
-            outcome: "succeeded",
-            time: { created: 1, updated: 21, idle: entry.activity?.terminal },
-          }));
         }
         if (kind === "supervision.deliveries") {
           delivery.resolve((input as { parentID: string }).parentID);
@@ -375,6 +394,24 @@ for (const pin of ["1.19.3", "2.2.6"]) {
       }
       if (route === "/api/session/active") return Response.json({ data: {} });
       if (route === "/api/debug/location") return Response.json([]);
+      if (route === "/api/shell") return Response.json({ data: [] });
+      if (!v1 && route.startsWith("/api/session/")) {
+        const rawID = route.slice("/api/session/".length);
+        const entry = rows.find(({ id }) => id === prefix + rawID);
+        if (entry) {
+          queried.push(entry.id);
+          return Response.json({
+            data: {
+              id: rawID,
+              projectID: entry.projectID,
+              location: { directory: entry.directory },
+              title: entry.title,
+              outcome: "succeeded",
+              time: { created: 1, updated: 21, idle: entry.activity?.terminal },
+            },
+          });
+        }
+      }
       if (route === "/global/event" || route === "/api/event") {
         const body = v1
           ? { payload: { type: "server.connected", properties: {} } }
@@ -416,18 +453,18 @@ for (const pin of ["1.19.3", "2.2.6"]) {
     const publication = testPublication(settings.messages);
     const adapter = v1
       ? withTestReports(OpencodeV1Adapter, settings, publication, fetch, digest)
-      : withTestReports(
-        OpencodeV2ServerAdapter,
+      : hostedFixture(
+        registration,
         {
           serviceFile,
           harness: settings.harness,
           messages: settings.messages,
         },
+        { digest },
         publication,
         undefined,
         () => {},
         fetch,
-        digest,
       );
     const instance = InstanceRegistry.standalone(adapter).default;
     const ownership = new OwnershipMap(f.owners, () => {});

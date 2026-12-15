@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
+import { boundImageResponse, imageEncodedLimit } from "./image-reads.ts";
+import {
   errorTag,
   type OpenCodeClient,
   type V2Client,
   V2HttpFailure,
   V2MissingSession,
 } from "./client.ts";
-import {
-  boundImageResponse,
-  HarnessError,
-  imageEncodedLimit,
-  type NativeReadLane,
-} from "@otk/harness";
-import { OperationFailure } from "@otk/protocol";
+import type { NativeReadLane } from "./read-admission.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import type { V2Event } from "./stream.ts";
 export type NativeMessage = Awaited<
@@ -333,7 +332,7 @@ export class Messages {
     cursor?: string,
     signal?: AbortSignal,
     type?: NativeMessage["type"],
-    purpose?: MessageReadPurpose,
+    purposeOrLane?: MessageReadPurpose | "bulk" | "background",
   ): Promise<NativePage> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > SCAN_ROWS) {
       throw new RangeError("Invalid message page size");
@@ -348,7 +347,9 @@ export class Messages {
           ...(type ? { type } : {}),
         }, { signal }),
       signal,
-      messageReadLane(purpose, "bulk"),
+      purposeOrLane === "bulk" || purposeOrLane === "background"
+        ? purposeOrLane
+        : messageReadLane(purposeOrLane, "bulk"),
     );
     // Only synthesize anchored cursors when a real first page exhibits the
     // stock dialect. Otherwise keep following the server's opaque tokens.

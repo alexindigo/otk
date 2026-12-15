@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isShellNotFoundError } from "@opencode/client";
-import { type OperationContext, OperationFailure } from "@otk/protocol";
-import { type OpenCodeClient, type V2Client, V2HttpFailure } from "./client.ts";
+import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
+import {
+  type ActionOperation,
+  type OpenCodeClient,
+  type V2Client,
+  V2HttpFailure,
+} from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { interrupt } from "./interrupt.ts";
 import type { V2Event } from "./stream.ts";
@@ -296,7 +301,7 @@ export class V2Shells {
     client: V2Client,
     id: string,
     shellID: string,
-    operation?: OperationContext,
+    operation?: ActionOperation,
   ): Promise<void> {
     const owner = await this.#exactOwner(
       client,
@@ -327,7 +332,7 @@ export class V2Shells {
   async #terminate(
     client: V2Client,
     shell: Pick<RunningShell, "id" | "location">,
-    operation?: OperationContext,
+    operation?: ActionOperation,
   ): Promise<boolean> {
     return (await client.effect(
       async (api) => {
@@ -342,7 +347,7 @@ export class V2Shells {
   async interrupt(
     client: V2Client,
     id: string,
-    operation?: OperationContext,
+    operation?: ActionOperation,
   ): Promise<void> {
     const sessionID = ids.decode(id);
     const session = await client.read(

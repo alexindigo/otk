@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+} from "../../../tests/support/transcript-publication.ts";
+import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import type { DigestPort } from "@otk/harness";
-import type { MessagePage, MessagePolicy } from "@otk/protocol";
-import { Transcript } from "../transcript.ts";
+import type { MessagePage } from "../../../tests/support/transcript-observation.ts";
+import type { MessagePolicy } from "../native-policies.ts";
 import type { V2Client } from "../client.ts";
 import type { NativeMessage, NativeSession } from "../messages.ts";
 import type { PrefetchPage, TranscriptFacts } from "../transcript-reads.ts";
@@ -45,7 +47,10 @@ function fixture(
   source = "sql:fixture:1",
   replyTo?: string,
   olderRows = older,
-  requestTranscriptCoverage?: DigestPort["requestTranscriptCoverage"],
+  requestTranscriptCoverage?: (
+    sessionID: string,
+    priority: "attention" | "background",
+  ) => void,
 ) {
   let bodies = 0, scalars = 0, coverage = 0, failedFacts = false;
   const speculative: { optional?: boolean; priority?: string }[] = [];
@@ -79,53 +84,44 @@ function fixture(
     failureFacts: requestFailureFacts,
     read: <T>(run: (api: unknown) => Promise<T>) => run(api),
   } as unknown as V2Client;
-  const digest = {
-    read: (
-      kind: string,
-      _input: unknown,
-      options: { optional?: boolean; priority?: string; signal: AbortSignal },
-    ) => {
-      if (kind === "opcv2.transcript") {
-        scalars++;
-        if (failedFacts) {
-          return Promise.reject(new Error("Fixture facts unavailable"));
-        }
-        const input = _input as { messages: string[] };
-        return Promise.resolve({
-          ...facts(
-            [...rows, ...olderRows].filter((row) =>
-              input.messages.includes(row.id)
-            ),
-          ),
-          source,
-          ...(replyTo
-            ? {
-              contexts: Object.fromEntries(
-                input.messages.map((id) => [id, { order: 19, replyTo }]),
-              ),
-            }
-            : {}),
-        });
+  const recoveries: import("@otk/contract").PublicFailureFact[] = [];
+  const value = legacyTranscriptFixture({
+    publication: testPublication(),
+    client: () => client,
+    policy,
+    facts(input) {
+      scalars++;
+      if (failedFacts) {
+        return Promise.reject(new Error("Fixture facts unavailable"));
       }
+      return Promise.resolve({
+        ...facts(
+          [...rows, ...olderRows].filter((row) =>
+            input.messages.includes(row.id)
+          ),
+        ),
+        source,
+        ...(replyTo
+          ? {
+            contexts: Object.fromEntries(
+              input.messages.map((id) => [id, { order: 19, replyTo }]),
+            ),
+          }
+          : {}),
+      });
+    },
+    prefetch(_input, options) {
       speculative.push(options);
       return prefetch ? prefetch(options.signal) : Promise.resolve({
         page: { items: older },
         facts: { ...facts(older), source },
       });
     },
-    transcriptMetadata: () => {
+    coverage() {
       coverage++;
       return cover ? cover() : Promise.resolve(facts(newest).metadata);
     },
     requestTranscriptCoverage,
-    release: () => {},
-  } as unknown as DigestPort;
-  const recoveries: import("@otk/protocol").PublicFailure[] = [];
-  const value = new Transcript({
-    publication: testPublication(),
-    client: () => client,
-    policy,
-    digest,
     content: () => {},
     invalidated: () => {},
     diagnostic: () => {},
@@ -294,7 +290,7 @@ async function retain(
     },
     position: after === null
       ? { after, rank: 0, basis: "clock" }
-      : { after, rank: f.value.requests.rank(id, after), basis: "stream" },
+      : { after, rank: 0, basis: "stream" },
   });
 }
 

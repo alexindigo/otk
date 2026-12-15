@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError } from "@otk/harness";
+import { MAX_UPLOAD_BYTES, uploadSize } from "./native-upload.ts";
+import type { CommandInput } from "./submission-facts.ts";
+import { ascendingID } from "./native-identity.ts";
 import {
-  ascendingID,
-  type AttachmentPolicy,
-  type CommandInput,
-  type CommandOption,
-  type CommandsCapability,
-  MAX_UPLOAD_BYTES,
-  type OperationContext,
-  OperationFailure,
-  uploadSize,
-} from "@otk/protocol";
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
+import type { CommandOption } from "./catalog-facts.ts";
+import type { AttachmentPolicy } from "./native-policies.ts";
 import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
-import type { OpenCodeClient, V2Client } from "./client.ts";
+import type { ActionOperation, OpenCodeClient, V2Client } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { selectAction } from "./session-actions.ts";
 import { mapSkills, mergeCommands, readCommands } from "./catalog-readers.ts";
@@ -25,7 +22,7 @@ export async function commandFiles(
   input: CommandInput,
   directory: string,
   policy?: AttachmentPolicy,
-  operation?: OperationContext,
+  operation?: ActionOperation,
 ): Promise<Files> {
   try {
     return await prepareCommandFiles(input, directory, policy, operation);
@@ -42,7 +39,7 @@ async function prepareCommandFiles(
   input: CommandInput,
   directory: string,
   policy?: AttachmentPolicy,
-  operation?: OperationContext,
+  operation?: ActionOperation,
 ): Promise<Files> {
   const parts = input.parts ?? [], files: Files[number][] = [];
   if (policy && parts.length > policy.maxrefs) {
@@ -132,7 +129,7 @@ export function commands(
   client: () => V2Client,
   policy?: AttachmentPolicy,
   list?: (id: string, signal?: AbortSignal) => Promise<CommandOption[]>,
-): CommandsCapability {
+) {
   const catalogs = async (id: string, signal?: AbortSignal): Promise<{
     raw: Awaited<ReturnType<OpenCodeClient["session"]["get"]>>;
     options: CommandOption[];
@@ -162,10 +159,10 @@ export function commands(
     };
   };
   return {
-    async listCommands(id, signal) {
+    async listCommands(id: string, signal?: AbortSignal) {
       return (await catalogs(id, signal)).options;
     },
-    async command(input, operation) {
+    async command(input: CommandInput, operation?: ActionOperation) {
       return await client().sequence(ids.decode(input.sessionID), async () => {
         const c = client(),
           { raw, options } = await catalogs(

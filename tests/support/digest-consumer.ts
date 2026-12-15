@@ -2,14 +2,14 @@
 /** Independent application composition for source/compiled worker qualification. */
 import { DigestBridge } from "../../core/digest/bridge.ts";
 import { opencodeV1ReadCodecs } from "@otk/harness-opencode-v1";
-import { opencodeV2ReadCodecs } from "@otk/harness-opencode-v2-server";
+import { v2ReadCodecs } from "../../core/digest/providers.ts";
 const [statePath, url, db, target, provider = "opencode-v1", serviceFile] =
   Deno.args;
 const bridge = new DigestBridge({
   statePath,
   provider,
   reads: provider === "opencode-v2-server"
-    ? opencodeV2ReadCodecs
+    ? v2ReadCodecs
     : opencodeV1ReadCodecs,
   native: provider === "opencode-v2-server"
     ? {

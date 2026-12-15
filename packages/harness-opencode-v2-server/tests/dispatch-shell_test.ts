@@ -1,12 +1,36 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+} from "../../../tests/support/transcript-publication.ts";
+import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
+
+type ContentOp = Parameters<
+  Parameters<typeof legacyTranscriptFixture>[0]["content"]
+>[1];
+type Message = Extract<ContentOp, { op: "message.upsert" }>["message"];
+
 import { assert, assertEquals } from "@std/assert";
-import type { ContentOp, Message } from "@otk/protocol";
-import { Transcript } from "../transcript.ts";
 import { V2Client } from "../client.ts";
 import type { NativeMessage } from "../messages.ts";
 import { factsFrom, scalarMessage } from "../transcript-reads.ts";
+import { nativePartFact } from "../transcript-reports.ts";
 import { cfg } from "../../../tests/support/config.ts";
+
+Deno.test("V2 retained shell output survives the legacy block storage shape", () => {
+  const part = JSON.parse(JSON.stringify({
+    id: "shell",
+    kind: "external",
+    name: "shell",
+    activity: {
+      work: { kind: "shell" },
+      body: [{ b: "code", text: "literal **output**" }],
+    },
+  }));
+  assertEquals(
+    nativePartFact(part, "msg_shell").activity?.body,
+    "literal **output**",
+  );
+});
 
 Deno.test("V2 missing shell identity is looked up once off dispatch without delaying the next native record", async () => {
   const lifetime = new AbortController(),
@@ -17,7 +41,7 @@ Deno.test("V2 missing shell identity is looked up once off dispatch without dela
     lifetime.signal,
   );
   const content: ContentOp[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(cfg().messages),
     client: () => client,
     policy: cfg().messages,
@@ -121,7 +145,7 @@ Deno.test("V2 direct shell delivery supersedes a held lookup for the same shell"
     lifetime.signal,
   );
   const content: ContentOp[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(cfg().messages),
     client: () => client,
     policy: cfg().messages,
@@ -222,7 +246,7 @@ Deno.test("V2 stale history and duplicate starts cannot reopen an exited shell",
     read: <T>(run: (api: unknown) => Promise<T>) => run(api),
   } as unknown as V2Client;
   const published: Message[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
     publication: testPublication(cfg().messages),
     client: () => client,
     policy: cfg().messages,

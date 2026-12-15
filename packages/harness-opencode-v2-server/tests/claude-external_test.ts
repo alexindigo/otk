@@ -40,7 +40,7 @@ Deno.test("Claude source maps host absence and container sign-in without output"
     await claudeExternalSource({
       home: "/private",
       status: () => Promise.resolve({ code: 1, stdout: '{"loggedIn":false}' }),
-      signIn: () => ({ cwd: "/private", argv: ["fixture"] }),
+      signIn: true,
     }),
     {
       description: "Uses Claude Code's own sign-in in this container",

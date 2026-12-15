@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertFalse } from "@std/assert";
-import { type NativeReadLane, ReadAdmission } from "@otk/harness";
-import { modelCatalogCodec } from "@otk/protocol";
+import { type NativeReadLane, ReadAdmission } from "../read-admission.ts";
+import { roundTripModelCatalog } from "../../../tests/support/catalog-round-trip.ts";
 import {
   catalogReaders,
   mapAgents,
@@ -17,6 +17,9 @@ import {
 } from "../catalog-readers.ts";
 import { V2Client } from "../client.ts";
 import { V2Catalogs } from "../catalogs.ts";
+import type { NativeCatalogReads } from "../catalog-facts.ts";
+import { CatalogFiles } from "../catalog-files.ts";
+import { tempDir, test } from "../../../tests/support/resources.ts";
 
 function model(id = "model", cost: NativeModel["cost"] = []): NativeModel {
   return {
@@ -223,11 +226,7 @@ Deno.test("V2 model prices keep all tiers, known zero, unknown and applied/confi
   }]);
   assertFalse(JSON.stringify(catalog).includes("do-not-expose"));
   assertFalse(JSON.stringify(catalog).includes("secret-package"));
-  const decoder = modelCatalogCodec.create();
-  for (const chunk of modelCatalogCodec.chunks(catalog, 1)) {
-    decoder.append(chunk);
-  }
-  assertEquals(decoder.finish(), catalog);
+  assertEquals(roundTripModelCatalog(catalog), catalog);
   assertEquals(mapModels([base], [provider], base, []).defaultState, "applied");
   assertEquals(
     mapModels([base], [provider], undefined, config).defaultState,
@@ -285,11 +284,7 @@ Deno.test("V2 partial integration rows cannot poison other provider/model pairs"
     opus,
     [],
   );
-  const decoder = modelCatalogCodec.create();
-  for (const chunk of modelCatalogCodec.chunks(catalog, 1)) {
-    decoder.append(chunk);
-  }
-  assertEquals(decoder.finish(), catalog);
+  assertEquals(roundTripModelCatalog(catalog), catalog);
   assertEquals(catalog.default, { provider: "claude-agent", model: "opus" });
   assertEquals(catalog.providers.map((p) => [p.id, p.name, p.availability]), [
     ["claude-agent", "claude-agent", undefined],
@@ -303,7 +298,6 @@ Deno.test("V2 partial integration rows cannot poison other provider/model pairs"
 Deno.test("V2 findFiles uses native /api/fs/find without triggering a full catalog.files walk", async () => {
   const controller = new AbortController();
   const calls: string[] = [];
-  let catalogFileReads = 0;
   const client = new V2Client(
     { endpoint: { url: "http://127.0.0.1:42" }, version: "2.2.6", pid: 42 },
     10_000,
@@ -343,13 +337,6 @@ Deno.test("V2 findFiles uses native /api/fs/find without triggering a full catal
     },
     { pending: 64, concurrency: 2, requestms: 5000 },
     () => {},
-    {
-      read(kind) {
-        if (kind === "catalog.files") catalogFileReads++;
-        return Promise.reject(new Error(`Unexpected worker read: ${kind}`));
-      },
-      release() {},
-    },
   );
   try {
     const found = await catalogs.files.findFiles(
@@ -359,10 +346,72 @@ Deno.test("V2 findFiles uses native /api/fs/find without triggering a full catal
     );
     assertEquals(found, [{ path: "src/app.ts", directory: false }]);
     assertEquals(calls, ["/api/fs/find"]);
-    assertEquals(catalogFileReads, 0);
   } finally {
     controller.abort();
     await catalogs.stop();
     await client.join();
   }
+});
+
+test("V2 excludes Git-ignored directories before requesting descendants", async () => {
+  const directory = await tempDir("catalog-ignore-");
+  await Deno.mkdir(directory + "/pruned");
+  const calls: string[] = [];
+  const { signal } = new AbortController();
+  const location = { directory };
+  const client = new V2Client(
+    { endpoint: { url: "http://127.0.0.1:42" }, version: "2.2.6", pid: 42 },
+    10000,
+    signal,
+    (input) => {
+      const url = new URL(String(input));
+      assertEquals(url.pathname, "/api/fs/list");
+      const path = url.searchParams.get("path") ?? "";
+      calls.push(path);
+      return Promise.resolve(Response.json({
+        location,
+        data: path ? [] : [
+          { path: ".git", type: "directory" },
+          { path: "pruned", type: "directory" },
+          { path: "visible", type: "file" },
+        ],
+      }));
+    },
+  );
+  function filesWith(facet?: Parameters<typeof catalogReaders>[2]) {
+    const reader =
+      catalogReaders(() => client, undefined, facet)["catalog.files"];
+    return new CatalogFiles(
+      directory,
+      {
+        async read<K extends keyof NativeCatalogReads>(
+          kind: K,
+          input: NativeCatalogReads[K]["input"],
+          { signal: request }: { signal?: AbortSignal },
+        ): Promise<NativeCatalogReads[K]["result"]> {
+          assertEquals(kind, "catalog.files");
+          const result = await reader(
+            input as { directory: string; path: string },
+            request!,
+          );
+          return result as NativeCatalogReads[K]["result"];
+        },
+        release() {},
+      },
+      "test",
+      10,
+    );
+  }
+  const filtered = await filesWith({
+    ignored(input, call) {
+      call.signal.throwIfAborted();
+      assertEquals(input, { path: directory, entries: ["pruned/", "visible"] });
+      return Promise.resolve({ ignored: ["pruned/"] });
+    },
+  }).read(signal);
+  assertEquals(filtered.map(({ path }) => path), ["visible"]);
+  assertEquals(calls.splice(0), [""]);
+  const unfiltered = await filesWith().read(signal);
+  assertEquals(unfiltered.map(({ path }) => path), ["pruned", "visible"]);
+  assertEquals(calls, ["", "pruned"]);
 });

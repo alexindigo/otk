@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { RequestHandles } from "./core/features/request-handles.ts";
+import { directoryCatalogSnapshots } from "./core/reports/catalog-snapshots.ts";
 import { registerTaskImages } from "./core/features/task-images.ts";
 import {
   AdapterSettingsStore,
@@ -250,17 +251,10 @@ export async function startApplication(
       },
     );
     const installStorage = (owner: typeof instance): Promise<void> => {
-      const id = owner.descriptor.id;
       owner.harness.storage?.(pluginStorage.scopeInstance(owner.descriptor));
-      owner.harness.catalogSnapshots?.({
-        read(directory, kind) {
-          const saved = catalogSnapshots.read(id, directory, kind);
-          return saved === undefined ? undefined : JSON.parse(saved);
-        },
-        save(directory, kind, value) {
-          catalogSnapshots.save(id, directory, kind, JSON.stringify(value));
-        },
-      });
+      owner.harness.catalogSnapshots?.(
+        directoryCatalogSnapshots(catalogSnapshots, owner.descriptor.id),
+      );
       return Promise.resolve();
     };
     await installStorage(instance);

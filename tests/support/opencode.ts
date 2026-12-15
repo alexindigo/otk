@@ -26,25 +26,8 @@ function sessionFixture<T extends { id: string }>(
     nativeID: raw.id,
   };
 }
-export async function waitFor<T>(
-  read: () => T | Promise<T>,
-  predicate: (value: T) => boolean,
-  timeout = 30_000,
-): Promise<T> {
-  const deadline = Date.now() + timeout;
-  let last: unknown;
-  while (Date.now() < deadline) {
-    try {
-      const value = await read();
-      if (predicate(value)) return value;
-      last = value;
-    } catch (error) {
-      last = error;
-    }
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  throw new Error(`Timed out waiting: ${JSON.stringify(last)}`);
-}
+import { waitFor } from "./wait-for.ts";
+export { waitFor } from "./wait-for.ts";
 type LocationReadiness = "warm" | "deferred";
 
 export class OpencodeTest {

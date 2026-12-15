@@ -104,11 +104,17 @@ export class ReaderGenerations {
       return { served: false };
     }
     const call = AbortSignal.any([signal, active.lifetime.signal]);
-    await this.#pending;
-    call.throwIfAborted();
-    const result = await active.connection?.read(input, call);
-    call.throwIfAborted();
-    return result ?? { served: false };
+    try {
+      await this.#pending;
+      call.throwIfAborted();
+      const result = await active.connection?.read(input, call);
+      call.throwIfAborted();
+      return result ?? { served: false };
+    } catch (error) {
+      signal.throwIfAborted();
+      if (active.lifetime.signal.aborted) return { served: false };
+      throw error;
+    }
   }
 
   async scan(

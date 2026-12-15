@@ -3,9 +3,11 @@ import {
   lifecycleRecord,
   mapMessage,
   type NativeMessage,
+  nativeMessageFact,
 } from "@otk/harness-opencode-v2-server";
 import type { Message, RpcParams, RpcResult } from "@otk/protocol";
 import { VISUAL_TIME } from "./visual-canon-content.ts";
+import { observedMessageFact } from "./transcript-observation.ts";
 
 export async function seedRecoveredRetry(
   client: {
@@ -94,13 +96,23 @@ export function recoveredRetryMessages(sessionID: string) {
     },
   }, sessionID);
   const messages = raw.map((row, i) =>
-    mapMessage(row, sessionID, {
-      order: i < 2 ? i + 1 : i + 2,
-      agent: "build",
-      model,
-      replyTo: raw[0].id,
-    })
+    observedMessageFact(
+      sessionID,
+      nativeMessageFact(mapMessage(row, sessionID, {
+        order: i < 2 ? i + 1 : i + 2,
+        agent: "build",
+        model,
+        replyTo: raw[0].id,
+      })),
+    )
   );
-  messages.splice(2, 0, { ...scheduled, sourceOrder: 3 });
+  messages.splice(
+    2,
+    0,
+    observedMessageFact(
+      sessionID,
+      nativeMessageFact({ ...scheduled, sourceOrder: 3 }),
+    ),
+  );
   return messages;
 }

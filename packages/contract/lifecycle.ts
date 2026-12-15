@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Call } from "./call.ts";
 import type { EnvironmentView } from "./environment.ts";
+import type { SessionID } from "./ids.ts";
 import type { Settings } from "./registration.ts";
 import type { CheckState, StopIntent } from "./values.ts";
 
@@ -8,6 +9,8 @@ import type { CheckState, StopIntent } from "./values.ts";
 export interface StartInput {
   environment: EnvironmentView;
   settings: Settings;
+  /** Existing session references the host needs the first native inventory to cover. */
+  retainedSessions?: readonly SessionID[];
 }
 
 /** Draft 9 A3. @implementedBy adapter */

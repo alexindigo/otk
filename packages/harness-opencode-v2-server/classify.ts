@@ -1,37 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { fileImagePartID, outcomeTime, promptTextBlocks } from "@otk/protocol";
-import { markdown } from "@otk/content";
+import { outcomeTime } from "./native-outcome-time.ts";
+import type { NativeSessionView } from "./session-view.ts";
+import { nativeSource, referenceSources, sourceRef } from "./native-source.ts";
+import { fileImagePartID } from "./image-reads.ts";
+import type { TokenFact } from "@otk/contract";
 import type {
   Activity,
   ActivityParameter,
   ActivityState,
+  ExternalPart,
   Message,
-  Part,
-  ReportedTokens,
+  NativePart,
   RunStatus,
-} from "@otk/protocol";
+  TextIdentity,
+} from "./native-transcript-content.ts";
 import type { NativeMessage, NativeSession } from "./messages.ts";
 import { session } from "./metadata.ts";
 import { mapTool, shellFailure } from "./tool-interpretation.ts";
-import { nativeSource, sourceRef } from "./native-source.ts";
-import { referenceSources } from "@otk/protocol";
 import { subagentBody } from "./tool-results.ts";
 import { helperFailure } from "./request-failure.ts";
 import { opencodeV2SessionID as ids, optionalSessionID } from "./ids.ts";
 import type { V2Event } from "./stream.ts";
-const rawActivityBodies = new WeakMap<NonNullable<Activity["body"]>, string>();
-
-function nativeActivityBody(text: string): NonNullable<Activity["body"]> {
-  const blocks = markdown(text);
-  rawActivityBodies.set(blocks, text);
-  return blocks;
-}
-
-export function activityBodySource(body: Activity["body"]): string | undefined {
-  if (!body) return;
-  return rawActivityBodies.get(body) ??
-    (body[0]?.b === "code" ? body[0].text : undefined);
-}
 export {
   mapFileDiffs,
   mapTool,
@@ -56,7 +45,7 @@ export const reported = (value: unknown): number | null =>
     value <= Number.MAX_SAFE_INTEGER
     ? value
     : null;
-export function tokens(value: unknown): ReportedTokens {
+export function tokens(value: unknown): TokenFact {
   const t = record(value), c = record(t.cache);
   const count = (v: unknown): number | null =>
     Number.isSafeInteger(v) && Number(v) >= 0 ? Number(v) : null;
@@ -69,7 +58,7 @@ export function tokens(value: unknown): ReportedTokens {
 }
 export function completeTokens(
   value: unknown,
-): import("@otk/protocol").Tokens | undefined {
+): TokenFact<number> | undefined {
   const t = tokens(value);
   return t.input !== null && t.output !== null && t.reasoning !== null &&
       t.cache.read !== null && t.cache.write !== null
@@ -83,7 +72,7 @@ export function completeTokens(
 }
 export function mapSession(
   raw: NativeSession,
-): import("@otk/protocol").ContentSession {
+): NativeSessionView {
   return {
     ...session(raw),
     selection: {
@@ -204,10 +193,10 @@ export function mapMessage(
   sessionID: string,
   context: MessageContext,
   textPart?: (
-    shell: import("@otk/harness").TextPartIdentity,
+    shell: TextIdentity,
     text: string,
     ended: boolean,
-  ) => Part,
+  ) => NativePart,
 ): Message {
   const message = deriveMessage(raw, sessionID, context, textPart);
   if (message.role === "assistant" || message.role === "context") {
@@ -246,14 +235,14 @@ function deriveMessage(
   };
   if (raw.type === "assistant") {
     const ordinals = { text: 0, reasoning: 0 };
-    const parts: Part[] = [
+    const parts: NativePart[] = [
       {
         kind: "step",
         id: `${raw.id}:start`,
         phase: "start",
         source: nativeSource("assistant", raw),
       },
-      ...raw.content.map((p, index): Part => {
+      ...raw.content.map((p, index): NativePart => {
         if (p.type === "tool") {
           return {
             kind: "tool",
@@ -294,7 +283,7 @@ function deriveMessage(
             p.text,
             shell.kind === "reasoning" && shell.time.end !== undefined,
           )
-          : { ...shell, blocks: markdown(p.text) };
+          : { ...shell, text: p.text };
       }),
     ];
     if (raw.time.completed != null) {
@@ -334,7 +323,7 @@ function deriveMessage(
           layout: "boundary",
           category: "record",
           tone: "normal",
-          body: nativeActivityBody(errorText(raw.error)),
+          body: errorText(raw.error),
           state: {
             key: "interrupted",
             label: "Interrupted",
@@ -403,11 +392,11 @@ function deriveMessage(
         {
           kind: "text",
           id: partID(raw.id, "text", 0),
-          blocks: promptTextBlocks(raw.text),
+          text: raw.text,
           synthetic: false,
           source: nativeSource("text", { text: raw.text }, raw.text),
         },
-        ...(raw.files ?? []).map((f, i): Part => ({
+        ...(raw.files ?? []).map((f, i): NativePart => ({
           kind: "file",
           id: `${raw.id}:file:${i}`,
           name: f.name ?? "file",
@@ -421,13 +410,13 @@ function deriveMessage(
           }),
           path: f.source.type === "uri" ? f.source.uri : undefined,
         })),
-        ...(raw.agents ?? []).map((a, i): Part => ({
+        ...(raw.agents ?? []).map((a, i): NativePart => ({
           kind: "agent",
           id: `${raw.id}:agent:${i}`,
           name: a.name,
           source: nativeSource("agent", a),
         })),
-        ...(raw.skills ?? []).map((s, i): Part => ({
+        ...(raw.skills ?? []).map((s, i): NativePart => ({
           kind: "external",
           id: `${raw.id}:skill:${i}`,
           name: "skill",
@@ -510,7 +499,7 @@ function deriveMessage(
         cost: Reflect.get(raw, "cost"),
         tokens: Reflect.get(raw, "tokens"),
       }),
-      ...(summary ? { body: nativeActivityBody(summary) } : {}),
+      ...(summary ? { body: summary } : {}),
     });
     // A summary is message content; lifecycle/error bookkeeping is not.
     if (!failed) {
@@ -590,9 +579,7 @@ function deriveMessage(
           facts: { active: false, terminal: true },
         },
         parameters: parameters({ outcome: raw.outcome }),
-        ...(raw.error
-          ? { body: nativeActivityBody(errorText(raw.error)) }
-          : {}),
+        ...(raw.error ? { body: errorText(raw.error) } : {}),
       })],
     };
   }
@@ -613,7 +600,7 @@ function deriveMessage(
         tone: "normal",
         detail: raw.description?.trim() ||
           raw.text.split(/\r?\n/).find((line) => line.trim())?.trim(),
-        body: nativeActivityBody(raw.text),
+        body: raw.text,
       })],
     };
   }
@@ -629,7 +616,7 @@ function deriveMessage(
         category: "record",
         tone: "normal",
         parameters: parameters({ skill: raw.skill, name: raw.name }),
-        body: nativeActivityBody(raw.text),
+        body: raw.text,
       })],
     };
   }
@@ -705,9 +692,7 @@ function deriveMessage(
                 ...(child ? { child: { ...child, label: childID! } } : {}),
               },
             ],
-            body: failure?.facts?.helperStart
-              ? undefined
-              : nativeActivityBody(body),
+            body: failure?.facts?.helperStart ? undefined : body,
           }),
           ...(failure ? { failure } : {}),
         }],
@@ -743,7 +728,7 @@ function deriveMessage(
         category: raw.description?.trim() ? "record" : "outgoing",
         ...(!raw.description?.trim() ? { direction: "outgoing" as const } : {}),
         tone: meta.error ? "error" : "normal",
-        body: nativeActivityBody(raw.text),
+        body: raw.text,
         parameters: parameters(meta),
       })],
     };
@@ -771,7 +756,7 @@ function deriveMessage(
 function activityPart(
   raw: NativeMessage,
   activity: Activity,
-): import("@otk/protocol").ExternalPart {
+): ExternalPart {
   return {
     kind: "external",
     id: `${raw.id}:record`,
@@ -898,7 +883,7 @@ function retryActivity(
       at: retry.at,
       error: retry.error,
     }),
-    body: nativeActivityBody(errorText(retry.error)),
+    body: errorText(retry.error),
   };
 }
 /** Events native does not retain as messages are owned and stored by this plugin. */
@@ -982,7 +967,7 @@ function shellActivity(
     tone: failed ? "error" : "normal",
     state: resultState(state),
     parameters: parameters({ state, ...facts }),
-    body: [{ b: "code", text: output }],
+    body: output,
   };
 }
 /** Ephemeral request outcomes are distinct from their associated tool result. */

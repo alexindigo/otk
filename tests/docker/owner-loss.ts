@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { withTestReports } from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { stringify } from "@std/toml";
@@ -12,10 +12,10 @@ import {
   SHIPPED_TEMPLATE,
 } from "@otk/containers";
 import {
-  opencodeV2ReadCodecs,
-  OpencodeV2ServerAdapter,
   opencodeV2SessionID as ids,
+  registration,
 } from "@otk/harness-opencode-v2-server";
+import { v2ReadCodecs } from "../../core/digest/providers.ts";
 import {
   type ContentSession,
   isAssistantTerminal,
@@ -373,7 +373,7 @@ async function startFixture(
     // digest worker can read terminal facts directly from SQLite and would
     // bypass this fixture's HTTP/SSE observation fence.
     const digest = fetcher ? undefined : new InstanceDigest(instance, {
-      reads: opencodeV2ReadCodecs,
+      reads: v2ReadCodecs,
       provider: "opencode-v2-server",
       native: {
         ...instance.native,
@@ -385,8 +385,8 @@ async function startFixture(
     }, diagnostic);
     const transcript = new TranscriptPublication(cfg.messages);
     const makeInner = ({ serviceFile } = instance.native) =>
-      withTestReports(
-        OpencodeV2ServerAdapter,
+      hostedFixture(
+        registration,
         {
           serviceFile,
           harness: cfg.harness,
@@ -395,6 +395,7 @@ async function startFixture(
           catalogs: cfg.catalogs,
           attachments: cfg.attachments,
         },
+        { digest: digest?.bridge },
         transcript,
         instance.kind === "opencode-v2-server"
           ? instance.native.initialService

@@ -527,6 +527,8 @@ export interface RevertedPrompt {
 }
 export interface RevertInfo {
   boundaryID: string;
+  /** Exact native order of the boundary message, if known. */
+  sourceOrder?: number;
   /** Fixed in native order when the boundary is staged. Never a live tail scan. */
   messageIDs: string[];
   files: { path?: string; additions: number; deletions: number }[];

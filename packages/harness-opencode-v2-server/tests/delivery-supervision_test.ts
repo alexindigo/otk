@@ -1,19 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { OpencodeV2ServerAdapter } from "../adapter.ts";
+import { DatabaseSync } from "node:sqlite";
 import { deliverySchema } from "../delivery.ts";
 import { deliveryCoversTerminal } from "../metadata.ts";
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { OpencodeV2DigestSink } from "../digest.ts";
+import { opencodeV2DigestMigrations } from "../digest-migrations.ts";
+import { DeliveryObservations } from "../delivery-observations.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
-import { waitFor } from "../../../tests/support/opencode.ts";
+import { openReaderStorage } from "../../../core/digest/reader-storage.ts";
 
-test("V2 adapter preserves joined delivery receipts from supervision.terminals without DeliveryJoin or backfill", async () => {
-  const root = await tempDir("v2-delivered-terminal-");
-  const rows = new Map<string, Record<string, unknown>>();
+Deno.test("deliveryCoversTerminal matches exact parent, receipt, terminal and runID", () => {
   const receipt = {
     parentID: "opcv2-ses_parent",
     receipt: "msg_report",
@@ -36,279 +33,14 @@ test("V2 adapter preserves joined delivery receipts from supervision.terminals w
     ),
     false,
   );
-  let joinCalls = 0;
-  let backfillCalls = 0;
-  const child = {
-    id: "opcv2-ses_child",
-    parentID: "opcv2-ses_parent",
-    directory: "/repo",
-    projectID: "proj",
-    title: "Helper",
-    timeCreated: 1,
-    timeUpdated: 200,
-    archived: false,
-    status: "idle" as const,
-    activity: {
-      terminal: 200,
-      runID: "run_1",
-      outcome: "succeeded" as const,
-      delivered: receipt,
-    },
-    attention: {
-      permissions: 0,
-      questions: 0,
-      childPermissions: 0,
-      childQuestions: 0,
-    },
-  };
-  const digest = {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
-    projects: () => Promise.resolve({ projects: [] }),
-    catalog: () => Promise.reject(new Error("Unexpected catalog")),
-    read(kind: string, input: { after?: string }) {
-      if (kind === "supervision.terminals") {
-        return Promise.resolve(input.after ? [] : [child]);
-      }
-      if (kind === "supervision.terminalsByID") return Promise.resolve([]);
-      if (kind === "supervision.delivered") {
-        joinCalls++;
-        return Promise.resolve([]);
-      }
-      if (kind === "supervision.deliveries") {
-        backfillCalls++;
-        return Promise.resolve({ updates: [] });
-      }
-      return Promise.reject(new Error(`Unexpected read ${kind}`));
-    },
-    detail: () => Promise.reject(new Error("Unexpected detail")),
-    transcriptMetadata: () => Promise.reject(new Error("Unexpected metadata")),
-    observe() {},
-    scope() {},
-    release() {},
-    deleted: () => Promise.resolve(),
-    deleteIntent: () => Promise.resolve(),
-  } as unknown as ConstructorParameters<typeof OpencodeV2ServerAdapter>[5];
-  const server = Deno.serve(
-    { hostname: "127.0.0.1", port: 0, onListen() {} },
-    (request) => {
-      const path = new URL(request.url).pathname;
-      if (path === "/api/info") {
-        return Response.json({ version: "2.2.6", pid: 42 });
-      }
-      if (path === "/api/session/active") return Response.json({ data: {} });
-      if (path === "/api/debug/location") return Response.json([]);
-      if (path === "/api/event") {
-        return new Response(
-          new ReadableStream({
-            start(controller) {
-              controller.enqueue(
-                new TextEncoder().encode(
-                  'data: {"type":"server.connected","data":{}}\n\n',
-                ),
-              );
-              request.signal.addEventListener("abort", () => {
-                try {
-                  controller.close();
-                } catch { /* closed */ }
-              }, { once: true });
-            },
-          }),
-          { headers: { "content-type": "text/event-stream" } },
-        );
-      }
-      return new Response(null, { status: 404 });
-    },
+  assertEquals(
+    deliveryCoversTerminal(
+      "opcv2-ses_parent",
+      { terminal: 200 },
+      { parentID: "opcv2-ses_parent", receipt: "msg_report", terminal: 200 },
+    ),
+    true,
   );
-  const serviceFile = root + "/service.json", settings = cfg();
-  await Deno.writeTextFile(
-    serviceFile,
-    JSON.stringify({
-      url: `http://127.0.0.1:${server.addr.port}`,
-      version: "2.2.6",
-      pid: 42,
-    }),
-  );
-  let historyDone = false;
-  const adapter = withTestReports(
-    OpencodeV2ServerAdapter,
-    { serviceFile, harness: settings.harness, messages: settings.messages },
-    testPublication(settings.messages),
-    undefined,
-    () => {},
-    fetch,
-    digest,
-    undefined,
-    (phase) => {
-      if (phase === "v2-historical-publication-complete") historyDone = true;
-    },
-  );
-  try {
-    await adapter.core.start(
-      {
-        retainedSessions: [],
-        connection() {},
-        indexReset() {},
-        indexRemove() {},
-        content() {},
-        invalidate() {},
-        bootstrapComplete() {},
-        indexUpsert: (entry: { id: string }) => {
-          rows.set(entry.id, entry as unknown as Record<string, unknown>);
-        },
-      } as unknown as Parameters<typeof adapter.core.start>[0],
-    );
-    await waitFor(() => Promise.resolve(historyDone), Boolean);
-    const published = rows.get("opcv2-ses_child") as
-      | { activity?: { delivered?: unknown } }
-      | undefined;
-    assertEquals(published?.activity?.delivered, receipt);
-    assertEquals(joinCalls, 0);
-    assertEquals(backfillCalls, 0);
-  } finally {
-    await adapter.core.stop();
-    await server.shutdown();
-  }
-});
-
-test("V2 adapter skips redundant DeliveryJoin for undelivered supervision.terminals rows already checked by attachDeliveryReceipts", async () => {
-  const root = await tempDir("v2-undelivered-terminal-");
-  let joinCalls = 0;
-  let backfillCalls = 0;
-  const events: string[] = [];
-  const child = {
-    id: "opcv2-ses_child",
-    parentID: "opcv2-ses_parent",
-    directory: "/repo",
-    projectID: "proj",
-    title: "Undelivered helper",
-    timeCreated: 1,
-    timeUpdated: 200,
-    archived: false,
-    status: "idle" as const,
-    activity: {
-      terminal: 200,
-      runID: "run_1",
-      outcome: "succeeded" as const,
-    },
-    attention: {
-      permissions: 0,
-      questions: 0,
-      childPermissions: 0,
-      childQuestions: 0,
-    },
-  };
-  const digest = {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
-    projects: () => Promise.resolve({ projects: [] }),
-    catalog: () => Promise.reject(new Error("Unexpected catalog")),
-    read(kind: string, input: { after?: string }) {
-      if (kind === "supervision.terminals") {
-        return Promise.resolve(input.after ? [] : [child]);
-      }
-      if (kind === "supervision.terminalsByID") return Promise.resolve([]);
-      if (kind === "supervision.delivered") {
-        joinCalls++;
-        return Promise.resolve([]);
-      }
-      if (kind === "supervision.deliveries") {
-        backfillCalls++;
-        events.push("backfill");
-        return Promise.resolve({ updates: [], complete: true, cursor: "" });
-      }
-      return Promise.reject(new Error(`Unexpected read ${kind}`));
-    },
-    detail: () => Promise.reject(new Error("Unexpected detail")),
-    transcriptMetadata: () => Promise.reject(new Error("Unexpected metadata")),
-    observe() {},
-    scope() {},
-    release() {},
-    deleted: () => Promise.resolve(),
-    deleteIntent: () => Promise.resolve(),
-  } as unknown as ConstructorParameters<typeof OpencodeV2ServerAdapter>[5];
-  const server = Deno.serve(
-    { hostname: "127.0.0.1", port: 0, onListen() {} },
-    (request) => {
-      const path = new URL(request.url).pathname;
-      if (path === "/api/info") {
-        return Response.json({ version: "2.2.6", pid: 42 });
-      }
-      if (path === "/api/session/active") return Response.json({ data: {} });
-      if (path === "/api/debug/location") return Response.json([]);
-      if (path === "/api/event") {
-        return new Response(
-          new ReadableStream({
-            start(controller) {
-              controller.enqueue(
-                new TextEncoder().encode(
-                  'data: {"type":"server.connected","data":{}}\n\n',
-                ),
-              );
-              request.signal.addEventListener("abort", () => {
-                try {
-                  controller.close();
-                } catch { /* closed */ }
-              }, { once: true });
-            },
-          }),
-          { headers: { "content-type": "text/event-stream" } },
-        );
-      }
-      return new Response(null, { status: 404 });
-    },
-  );
-  const serviceFile = root + "/service.json", settings = cfg();
-  await Deno.writeTextFile(
-    serviceFile,
-    JSON.stringify({
-      url: `http://127.0.0.1:${server.addr.port}`,
-      version: "2.2.6",
-      pid: 42,
-    }),
-  );
-  let historyDone = false;
-  const adapter = withTestReports(
-    OpencodeV2ServerAdapter,
-    { serviceFile, harness: settings.harness, messages: settings.messages },
-    testPublication(settings.messages),
-    undefined,
-    () => {},
-    fetch,
-    digest,
-    undefined,
-    (phase) => {
-      if (phase === "v2-historical-publication-complete") {
-        historyDone = true;
-        events.push("history-complete");
-      }
-    },
-  );
-  try {
-    await adapter.core.start(
-      {
-        retainedSessions: [],
-        connection() {},
-        indexReset() {},
-        indexRemove() {},
-        content() {},
-        invalidate() {},
-        bootstrapComplete() {},
-        indexUpsert() {},
-      } as unknown as Parameters<typeof adapter.core.start>[0],
-    );
-    await waitFor(() => Promise.resolve(historyDone), Boolean);
-    await waitFor(() => Promise.resolve(backfillCalls), (n) => n >= 1);
-    assertEquals(
-      joinCalls,
-      0,
-      "supervision.terminals rows already passed through attachDeliveryReceipts",
-    );
-    assertEquals(events[0], "backfill");
-  } finally {
-    await adapter.core.stop();
-    await server.shutdown();
-  }
 });
 
 Deno.test("deliverySchema caches PRAGMA table_info once per DB connection", () => {
@@ -335,60 +67,56 @@ Deno.test("deliverySchema caches PRAGMA table_info once per DB connection", () =
   assertEquals(pragmas, 2, "PRAGMA table_info must run once per DB connection");
 });
 
-test("V2 adapter starts DeliveryBackfill immediately during catch-up before v2-historical-publication-complete", async () => {
-  const root = await tempDir("v2-live-backfill-");
-  const releasePage2 = Promise.withResolvers<void>();
-  let backfillCalls = 0;
-  let historyDone = false;
-  const child = {
-    id: "opcv2-ses_child",
-    parentID: "opcv2-ses_parent",
-    directory: "/repo",
-    projectID: "proj",
-    title: "Undelivered helper",
-    timeCreated: 1,
-    timeUpdated: 200,
-    archived: false,
-    status: "idle" as const,
-    activity: {
-      terminal: 200,
-      runID: "run_1",
-      outcome: "succeeded" as const,
-    },
-    attention: {
-      permissions: 0,
-      questions: 0,
-      childPermissions: 0,
-      childQuestions: 0,
-    },
-  };
-  const digest = {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
-    projects: () => Promise.resolve({ projects: [] }),
-    catalog: () => Promise.reject(new Error("Unexpected catalog")),
-    async read(kind: string, input: { after?: string }) {
-      if (kind === "supervision.terminals") {
-        if (!input.after) return [child];
-        await releasePage2.promise;
-        return [];
-      }
-      if (kind === "supervision.terminalsByID") return [];
-      if (kind === "supervision.delivered") return [];
-      if (kind === "supervision.deliveries") {
-        backfillCalls++;
-        return { updates: [], complete: true, cursor: "" };
-      }
-      throw new Error(`Unexpected read ${kind}`);
-    },
-    detail: () => Promise.reject(new Error("Unexpected detail")),
-    transcriptMetadata: () => Promise.reject(new Error("Unexpected metadata")),
-    observe() {},
-    scope() {},
-    release() {},
-    deleted: () => Promise.resolve(),
-    deleteIntent: () => Promise.resolve(),
-  } as unknown as ConstructorParameters<typeof OpencodeV2ServerAdapter>[5];
+test("V2 A10 reader interleaves live DeliveryObservations before initial terminal scan finishes", async () => {
+  const root = await tempDir("v2-live-delivery-scan-");
+  const nativeFile = root + "/native.db";
+  const native = new DatabaseSync(nativeFile);
+  native.exec(`
+    CREATE TABLE project(id TEXT,worktree TEXT);
+    INSERT INTO project VALUES('p','/repo');
+    CREATE TABLE session_v2(
+      id TEXT PRIMARY KEY,
+      project_id TEXT,
+      directory TEXT,
+      parent_id TEXT,
+      time_created INTEGER,
+      time_updated INTEGER,
+      time_idle INTEGER,
+      idle_outcome TEXT,
+      title TEXT
+    );
+    CREATE TABLE session_message(
+      id TEXT PRIMARY KEY,
+      session_id TEXT,
+      type TEXT,
+      seq INTEGER,
+      time_created INTEGER,
+      time_updated INTEGER,
+      data TEXT
+    );
+    CREATE TABLE session_part(
+      message_id TEXT,
+      session_id TEXT,
+      ordinal INTEGER,
+      type TEXT,
+      call_id TEXT,
+      data TEXT
+    );
+    INSERT INTO session_v2 VALUES
+      ('ses_z_parent','p','/repo',NULL,1,200,200,'succeeded','Parent'),
+      ('ses_m_child','p','/repo','ses_z_parent',2,150,150,'succeeded','Child'),
+      ('ses_a_other','p','/repo',NULL,3,100,100,'succeeded','Other');
+    INSERT INTO session_message VALUES
+      ('msg_idle','ses_m_child','idle',1,150,150,'{"outcome":"succeeded"}'),
+      ('msg_receipt','ses_z_parent','synthetic',1,160,160,
+        '{"metadata":{"source":"subagent","state":"completed","childID":"ses_m_child"}}');
+  `);
+  native.close();
+  const store = new DatabaseSync(":memory:");
+  for (const migration of opencodeV2DigestMigrations.migrations) {
+    store.exec(await Deno.readTextFile(migration.sql));
+  }
+  const records = openReaderStorage(root);
   const server = Deno.serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
     (request) => {
@@ -396,31 +124,13 @@ test("V2 adapter starts DeliveryBackfill immediately during catch-up before v2-h
       if (path === "/api/info") {
         return Response.json({ version: "2.2.6", pid: 42 });
       }
-      if (path === "/api/session/active") return Response.json({ data: {} });
-      if (path === "/api/debug/location") return Response.json([]);
-      if (path === "/api/event") {
-        return new Response(
-          new ReadableStream({
-            start(controller) {
-              controller.enqueue(
-                new TextEncoder().encode(
-                  'data: {"type":"server.connected","data":{}}\n\n',
-                ),
-              );
-              request.signal.addEventListener("abort", () => {
-                try {
-                  controller.close();
-                } catch { /* closed */ }
-              }, { once: true });
-            },
-          }),
-          { headers: { "content-type": "text/event-stream" } },
-        );
+      if (path === "/api/project") {
+        return Response.json([{ id: "p", canonical: "/repo" }]);
       }
       return new Response(null, { status: 404 });
     },
   );
-  const serviceFile = root + "/service.json", settings = cfg();
+  const serviceFile = root + "/service.json";
   await Deno.writeTextFile(
     serviceFile,
     JSON.stringify({
@@ -429,43 +139,50 @@ test("V2 adapter starts DeliveryBackfill immediately during catch-up before v2-h
       pid: 42,
     }),
   );
-  const adapter = withTestReports(
-    OpencodeV2ServerAdapter,
-    { serviceFile, harness: settings.harness, messages: settings.messages },
-    testPublication(settings.messages),
-    undefined,
-    () => {},
-    fetch,
-    digest,
-    undefined,
-    (phase) => {
-      if (phase === "v2-historical-publication-complete") historyDone = true;
+  const signal = new AbortController().signal;
+  const sink = new OpencodeV2DigestSink(
+    {
+      serviceFile,
+      db: nativeFile,
+      requestms: 5000,
+      attachments: cfg().attachments,
     },
+    cfg().digest,
+    {
+      sql: store,
+      transaction: (run) => run(),
+      read: () => undefined,
+      turn: () => undefined,
+      known: () => [],
+      write() {},
+      publish() {},
+      diagnostic() {},
+    },
+    { records: records.storage },
   );
   try {
-    await adapter.core.start(
-      {
-        retainedSessions: [],
-        connection() {},
-        indexReset() {},
-        indexRemove() {},
-        content() {},
-        invalidate() {},
-        bootstrapComplete() {},
-        indexUpsert() {},
-      } as unknown as Parameters<typeof adapter.core.start>[0],
+    // Queue a live delivery observation before the multi-page terminal scan completes.
+    const observations = new DeliveryObservations(() => records.storage);
+    await observations.remember({
+      parentID: "opcv2-ses_z_parent" as import("@otk/contract").SessionID,
+      refresh: true,
+    }, signal);
+    // Page 1 (limit=1) returns ses_z_parent (DESC parent-first).
+    const step1 = await sink.readerInitialScan(1, signal, () => {});
+    assertEquals(step1.report?.sessions?.map((s) => s.id), [
+      "opcv2-ses_z_parent",
+    ]);
+    // Step 2 interleaves live delivery observation BEFORE reading ses_m_child / ses_a_other!
+    const step2 = await sink.readerInitialScan(1, signal, () => {});
+    const deliveredChild = step2.report?.sessions?.find((s) =>
+      s.id === "opcv2-ses_m_child"
     );
-    await waitFor(() => Promise.resolve(backfillCalls), (n) => n >= 1, 1500);
-    assertEquals(
-      historyDone,
-      false,
-      "DeliveryBackfill must run before v2-historical-publication-complete",
-    );
-    releasePage2.resolve();
-    await waitFor(() => Promise.resolve(historyDone), Boolean);
+    assertEquals(deliveredChild?.activity?.delivered?.receipt, "msg_receipt");
+    assertEquals(step2.done, false);
   } finally {
-    releasePage2.resolve();
-    await adapter.core.stop();
+    sink.close();
+    records.close();
+    store.close();
     await server.shutdown();
   }
 });

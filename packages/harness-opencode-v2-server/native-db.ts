@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { NativeMetadata } from "./native-metadata.ts";
+import type { TerminalEvidence } from "./terminal-evidence.ts";
+import type { SessionListInput } from "./session-lists.ts";
 import { DatabaseSync } from "node:sqlite";
-import { cachedStatements } from "@otk/harness";
-import type { ProjectSeed, SessionIdentity } from "@otk/harness";
-import type {
-  SessionListInput,
-  SessionMetadata,
-  TerminalEvidence,
-} from "@otk/protocol";
+import type { SessionID, SessionIdentityFact } from "@otk/contract";
+import { cachedStatements } from "./sqlite-statements.ts";
+import type { ProjectSeed } from "./project-facts.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { type SessionFacts, terminalFacts } from "./metadata.ts";
 import { sessionRecencySql } from "./recency.ts";
@@ -236,7 +235,7 @@ export class V2NativeDb {
       ...(typeof row.strategy === "string" ? { strategy: row.strategy } : {}),
     }));
   }
-  #metadata(row: Record<string, unknown>): SessionMetadata {
+  #metadata(row: Record<string, unknown>): NativeMetadata {
     const terminal = terminalFacts(
       row.time_idle,
       row.idle_outcome,
@@ -290,7 +289,7 @@ export class V2NativeDb {
       },
     };
   }
-  lookup(keys: readonly string[]): SessionMetadata[] {
+  lookup(keys: readonly string[]): NativeMetadata[] {
     this.observe?.("identity");
     return this.db.prepare(
       `SELECT ${this.#projection()} FROM session_v2 s JOIN json_each(?) wanted ON s.id=wanted.value ORDER BY s.id`,
@@ -301,7 +300,7 @@ export class V2NativeDb {
   }
   /** Only proven finishes are startup supervision demand, never an idle catalog.
    * V2 session IDs are inverted-timestamp descending, so DESC visits parents before children. */
-  terminals(after: string, limit: number): SessionMetadata[] {
+  terminals(after: string, limit: number): NativeMetadata[] {
     this.observe?.("supervision-terminals");
     return after
       ? this.#terminalRows(
@@ -312,7 +311,7 @@ export class V2NativeDb {
       )
       : this.#terminalRows("session_v2 s", undefined, [], limit);
   }
-  terminalsByID(keys: readonly string[]): SessionMetadata[] {
+  terminalsByID(keys: readonly string[]): NativeMetadata[] {
     this.observe?.("supervision-terminals-keyed");
     return this.#terminalRows(
       "json_each(?) wanted CROSS JOIN session_v2 s ON s.id=wanted.value",
@@ -326,7 +325,7 @@ export class V2NativeDb {
     keyset: string | undefined,
     parameters: readonly string[],
     limit: number,
-  ): SessionMetadata[] {
+  ): NativeMetadata[] {
     const hasIdle = this.columns.has("time_idle") &&
       this.columns.has("idle_outcome");
     if (!hasIdle && !this.messageClocks) return [];
@@ -426,7 +425,7 @@ export class V2NativeDb {
         };
       });
   }
-  identities(keys: readonly string[]): SessionIdentity[] {
+  identities(keys: readonly SessionID[]): SessionIdentityFact[] {
     this.observe?.("identities");
     const archived = this.columns.has("time_archived")
       ? ",s.time_archived"
@@ -435,12 +434,11 @@ export class V2NativeDb {
       `SELECT s.id,s.directory,s.parent_id${archived} FROM session_v2 s JOIN json_each(?) wanted ON s.id=wanted.value ORDER BY s.id`,
     )
       .all(JSON.stringify([...new Set(keys.map(ids.decode))])).map((row) => ({
-        id: ids.encode(String(row.id)),
-        directory: String(row.directory),
+        id: ids.encode(String(row.id)) as SessionID,
+        workspace: { kind: "directory", path: String(row.directory) },
         ...(row.parent_id == null
           ? {}
-          : { parentID: ids.encode(String(row.parent_id)) }),
-        ...(row.time_archived == null ? {} : { archived: true }),
+          : { parentID: ids.encode(String(row.parent_id)) as SessionID }),
       }));
   }
   projects(
@@ -483,7 +481,7 @@ export class V2NativeDb {
     input: SessionListInput,
     before: { updated: number; id: string } | undefined,
     limit: number,
-  ): SessionMetadata[] {
+  ): NativeMetadata[] {
     // A parent identity is global, even when a child moved to another checkout.
     const filters = typeof input.parentID === "string" ? [] : ["s.directory=?"],
       values: (string | number | null)[] = typeof input.parentID === "string"
@@ -524,7 +522,7 @@ export class V2NativeDb {
     directories: readonly string[],
     before: { updated: number; id: string } | undefined,
     limit: number,
-  ): SessionMetadata[] {
+  ): NativeMetadata[] {
     const rows = this.db.prepare(
       `SELECT ${this.#projection()} FROM session_v2 s WHERE s.directory IN (SELECT value FROM json_each(?)) AND (? IS NULL OR (${
         sessionRecencySql(this.columns, this.messageClocks)

@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Call } from "./call.ts";
 import type {
+  CatalogModelCostFact,
+  CatalogModelCostTierFact,
+  CatalogProvenanceFact,
+  CatalogProviderFact,
+} from "./catalogs.ts";
+import type {
   FormsCapability,
   MessagesSnapshotCapability,
   ProvidersCapability,
@@ -35,6 +41,8 @@ import type {
 import type {
   MessageFact,
   ModelFact,
+  QuestionStepFact,
+  ReplyRangeFact,
   RequestFact,
   SelectionFact,
   SessionFact,
@@ -66,7 +74,7 @@ export interface SessionIdentitiesResult {
 /** Draft 9 A5. Unknown purposes are ordinary reads. @implementedBy otk */
 export interface SessionGetInput {
   id: SessionID;
-  purpose?: OpenValue<"send">;
+  purpose?: OpenValue<"send" | "route" | "hydrate">;
 }
 
 /** Draft 9 A5. @implementedBy adapter */
@@ -78,6 +86,8 @@ export interface SessionGetResult {
 export interface SessionsListInput {
   workspace?: WorkspaceFact;
   parentID?: SessionID;
+  /** With no parentID, apply the roots-only scope before paging. */
+  rootsOnly?: true;
   query?: string;
   cursor?: string;
   limit?: number;
@@ -87,6 +97,8 @@ export interface SessionsListInput {
 export interface SessionsListResult {
   items: readonly SessionFact[];
   cursor?: string;
+  /** Opaque native list authority; a discontinuity changes the token. */
+  sourceGeneration?: string;
 }
 
 /** Draft 9 A5. @implementedBy otk */
@@ -123,6 +135,17 @@ export interface MessagesListInput {
 export interface MessagesListResult {
   items: readonly MessageFact[];
   older?: string;
+  page?: MessagePageFacts;
+}
+
+/** Native evidence acquired with the bodies, including evidence outside the page. @implementedBy adapter */
+export interface MessagePageFacts {
+  session?: SessionFact;
+  /** The effective selection of the active prompt, not necessarily a page item. */
+  activePrompt?: SelectionFact & { messageID: string };
+  replyRanges?: readonly ReplyRangeFact[];
+  /** Native response steps in order, including responses outside the body page. */
+  questionSteps?: readonly QuestionStepFact[];
 }
 
 /** Exact message key for repairing a reported transcript discontinuity. @implementedBy otk */
@@ -201,6 +224,8 @@ export interface SessionsLiveOutcomesResult {
 
 /** Draft 9 A6 row 2. When absent OTK re-reads open sessions with bounded backoff. @implementedBy adapter */
 export interface SessionsLiveCapability {
+  /** Include host-retained references in the initial native inventory. */
+  retainedInventory?: true;
   hold?(input: SessionsLiveInput, call: Call): Promise<SessionsLiveResult>;
   release?(input: SessionsLiveInput, call: Call): Promise<SessionsLiveResult>;
   outcomes?(
@@ -336,6 +361,13 @@ export interface SessionModelFact {
   name?: string;
   providerName?: string;
   status?: OpenValue<"alpha" | "beta" | "active" | "deprecated">;
+  variants?: string[];
+  free?: boolean;
+  contextLimit?: number;
+  releaseDate?: string;
+  cost?: CatalogModelCostFact;
+  costs?: CatalogModelCostTierFact[];
+  provenance?: CatalogProvenanceFact[];
 }
 
 /** Draft 9 A14. @implementedBy adapter */
@@ -348,6 +380,10 @@ export interface SessionModelDefault {
 export interface SessionModelsResult {
   items: readonly SessionModelFact[];
   defaults?: readonly SessionModelDefault[];
+  defaultState?: OpenValue<"configured" | "applied" | "unknown">;
+  defaultVariant?: string;
+  providers?: readonly CatalogProviderFact[];
+  provenance?: CatalogProvenanceFact[];
 }
 
 /** Draft 9 A6 row 9. @implementedBy adapter */
@@ -357,6 +393,9 @@ export interface SessionAgentFact {
   description?: string;
   color?: string;
   model?: ModelFact;
+  primary?: boolean;
+  mention?: boolean;
+  variant?: string;
 }
 
 /** Draft 9 A6 row 9. @implementedBy adapter */

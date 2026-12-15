@@ -8,8 +8,13 @@ import {
 } from "@otk/protocol";
 
 /** Test cases accept ports: private plugin code is tested from its own package. */
-export function requestFailureCases(version: string, ports: {
+export function requestFailureCases<
+  Message extends Pick<ContextMessage, "id" | "role" | "sessionID"> & {
+    parts: readonly { kind: string; failure?: PublicFailure }[];
+  },
+>(version: string, ports: {
   submit(fetcher: typeof fetch): Promise<unknown>;
+  operationFailure?: typeof OperationFailure;
   credentialFacts(raw: unknown): FailureFacts;
   facts(
     raw: unknown,
@@ -20,8 +25,8 @@ export function requestFailureCases(version: string, ports: {
     sessionID: string,
     failure: PublicFailure,
     created?: number,
-  ): ContextMessage;
-  retain(message: ContextMessage): Promise<readonly ContextMessage[]>;
+  ): Message;
+  retain(message: Message): Promise<readonly Message[]>;
 }) {
   Deno.test(`${version} HTTP and asynchronous capture share the configured-credential boundary`, () => {
     for (
@@ -71,7 +76,7 @@ export function requestFailureCases(version: string, ports: {
           ports.submit(() =>
             Promise.resolve(Response.json(sample, { status: sample.status }))
           ),
-        OperationFailure,
+        ports.operationFailure ?? OperationFailure,
       );
       assertEquals(error.outcome, "rejected");
       assertEquals(error.facts?.status, sample.status);

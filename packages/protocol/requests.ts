@@ -249,9 +249,14 @@ export interface OperationContext {
 }
 
 /** Decorate only the actual prompt POST; selection and preparation use the original context. */
-export function promptPost(
-  operation?: OperationContext,
-): OperationContext | undefined {
+export function promptPost<
+  T extends Pick<
+    OperationContext,
+    "beforeEffect" | "beforePrompt" | "progress"
+  >,
+>(
+  operation?: T,
+): T | undefined {
   if (!operation) return;
   return {
     ...operation,

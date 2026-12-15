@@ -9,6 +9,13 @@ import type { DigestNativeConfig } from "./providers.ts";
 import type { TranscriptMetadata } from "@otk/harness";
 import type { ProviderReadKinds, ProviderReadOptions } from "@otk/harness";
 import type { PublicFailure } from "@otk/protocol";
+import type { DeliveryReceiptFact } from "@otk/contract";
+
+/** Missing key retains evidence; null is a named A10 withdrawal. */
+export type ReaderDeliveries = Record<string, {
+  receipt: DeliveryReceiptFact | null;
+  existingOnly?: true;
+}>;
 export type ProviderReadCommand = {
   [K in keyof ProviderReadKinds]: {
     t: "read";
@@ -58,6 +65,7 @@ export type ToWorker =
       instance?: string;
       provider: string;
       generation?: number;
+      managedReader?: true;
       readerMembers?: readonly string[];
       statePath: string;
       native: DigestNativeConfig;
@@ -68,6 +76,9 @@ export type ToWorker =
       storageRecovery?: true;
     }
     | { t: "catalog"; connection: number }
+    | { t: "reader.ready" }
+    | { t: "reader.disconnected" }
+    | { t: "reader.storage.changed" }
     | { t: "retained.list"; input: import("@otk/protocol").SessionListInput }
     | { t: "projects"; connection: number; directory?: string }
     | {
@@ -130,6 +141,7 @@ export type FromWorker =
   & (
     | { t: "accepted" }
     | { t: "reader.changed" }
+    | { t: "reader.initial.complete"; connection: number }
     | {
       t: "projects";
       projects: import("@otk/harness").ProjectSeed[];
@@ -157,6 +169,8 @@ export type FromWorker =
       part: number;
       last: boolean;
       authoritative: boolean;
+      terminalInventory?: true;
+      readerDeliveries?: ReaderDeliveries;
       hints?: string[];
     }
     | ({ t: "digest" } & DigestWorkerValue)

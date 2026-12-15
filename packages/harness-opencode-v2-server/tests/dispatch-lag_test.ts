@@ -1,22 +1,29 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  observedCatalogIndex,
   testPublication,
-  withTestReports,
 } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals, assertThrows } from "@std/assert";
-import type { RequestsReport } from "@otk/contract";
-import { type DigestPort, SessionIndex } from "@otk/harness";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
-import type { SessionMetadata } from "@otk/protocol";
+import type { RequestsReport, SessionID } from "@otk/contract";
+import type { OpencodeV2ServerAdapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import type { V2Event } from "../stream.ts";
-import { metadata, type SessionFacts } from "../metadata.ts";
+import type { SessionFacts } from "../metadata.ts";
+import { reportedReads } from "../../../core/reports/reads.ts";
 import { cfg } from "../../../tests/support/config.ts";
+import { hostedFixture } from "../../../tests/support/hosted-registration.ts";
 import { bounded, tempDir, test } from "../../../tests/support/resources.ts";
+import { openReaderStorage } from "../../../core/digest/reader-storage.ts";
+import { hydratedFacts } from "../hydrated-facts.ts";
+import { resources } from "../../../tests/support/resources.ts";
+import { v2TerminalReader } from "../../../tests/support/v2-terminal-reader.ts";
 
 async function fixture(options?: {
-  digest?: DigestPort;
+  digest?: Parameters<typeof hostedFixture>[2]["digest"];
+  terminalHistory?: string;
+  stored?: SessionFacts[];
   retainedSessions?: string[];
-  publish?(entry: SessionMetadata): void;
+  publish?: Parameters<typeof observedCatalogIndex>[0];
   nativeReady?(): void;
   cold?: {
     permissions: Parameters<
@@ -28,7 +35,9 @@ async function fixture(options?: {
 }) {
   const cold = options?.cold;
   const root = await tempDir("dispatch-lag-"), settings = cfg();
-  const index = new SessionIndex(), calls: string[] = [], events: string[] = [];
+  const index = observedCatalogIndex(options?.publish),
+    calls: string[] = [],
+    events: string[] = [];
   const permissionPublications: { id: string; ancestors: string[] }[] = [];
   const questionPublications: typeof permissionPublications = [];
   const native = {
@@ -61,6 +70,9 @@ async function fixture(options?: {
           data: native.time.busy ? { [native.id]: {} } : {},
         });
       }
+      if (path === "/api/project" && options?.terminalHistory) {
+        return Response.json([{ id: "project", canonical: "/repo" }]);
+      }
       if (path === "/api/debug/location") return Response.json(locations);
       if (path === "/api/permission/request") {
         await inventoryHold;
@@ -78,6 +90,12 @@ async function fixture(options?: {
         return Response.json({ data: [], cursor: {} });
       }
       if (cold?.message.path === path) return await cold.message.respond();
+      if (path.startsWith("/api/session/ses_dispatch/message/")) {
+        return Response.json(
+          { _tag: "MessageNotFoundError", message: "missing" },
+          { status: 404 },
+        );
+      }
       if (path === "/api/event") {
         return new Response(
           new ReadableStream<Uint8Array>({
@@ -86,11 +104,6 @@ async function fixture(options?: {
               value.enqueue(new TextEncoder().encode(
                 'data: {"type":"server.connected","data":{}}\n\n',
               ));
-              request.signal.addEventListener("abort", () => {
-                try {
-                  value.close();
-                } catch { /* already retired */ }
-              }, { once: true });
             },
           }),
           { headers: { "content-type": "text/event-stream" } },
@@ -109,14 +122,48 @@ async function fixture(options?: {
     }),
   );
   const diagnostics: unknown[] = [];
-  const adapter = withTestReports(
-    OpencodeV2ServerAdapter,
-    { serviceFile, harness: settings.harness, messages: settings.messages },
-    testPublication(settings.messages),
+  function diagnostic(error: unknown) {
+    diagnostics.push(error);
+  }
+  const config = {
+    serviceFile,
+    harness: settings.harness,
+    messages: settings.messages,
+  };
+  const reader = options?.terminalHistory
+    ? v2TerminalReader(root, serviceFile, index)
+    : undefined;
+  if (reader) {
+    resources().defer("native terminal history", () => reader.db.close());
+    reader.db.exec(options!.terminalHistory!);
+  }
+  const digest = reader?.digest ?? options?.digest;
+  const publication = testPublication(settings.messages);
+  const records = options?.stored && openReaderStorage(`${root}/adapter`);
+  if (records) {
+    resources().defer("adapter records", records.close);
+    await hydratedFacts(
+      records.storage,
+      JSON.stringify([
+        `http://127.0.0.1:${server.addr.port}`,
+        42,
+        "2.2.6",
+      ]),
+    ).remember(options!.stored!, new AbortController().signal);
+  }
+  const { core, native: adapter } = hostedFixture(
+    registration,
+    { ...config, nativeDbPath: reader?.path },
+    {
+      diagnostic,
+      digest,
+      nativeDbPath: reader?.path,
+      ownDigest: true,
+      adapterStorage: records && (() => records.storage),
+    },
+    publication,
     undefined,
-    (error) => diagnostics.push(error),
-    undefined,
-    options?.digest,
+    diagnostic,
   );
   const original = adapter.transcript.event.bind(adapter.transcript);
   adapter.transcript.event = async (event) => {
@@ -124,7 +171,7 @@ async function fixture(options?: {
     await original(event);
   };
   cold?.setup(adapter);
-  const starting = adapter.core.start({
+  const starting = core.start({
     index,
     retainedSessions: options?.retainedSessions,
     connection(state) {
@@ -183,6 +230,7 @@ async function fixture(options?: {
   return {
     adapter,
     historyComplete: historyComplete.promise,
+    core,
     starting,
     locations,
     get publications() {
@@ -195,8 +243,12 @@ async function fixture(options?: {
     questionPublications,
     sessions,
     native,
+    reader,
     diagnostics,
     send,
+    closeStream() {
+      controller.close();
+    },
     hold(value: Promise<void> | undefined) {
       hold = value;
     },
@@ -207,7 +259,7 @@ async function fixture(options?: {
       activeHold = value;
     },
     async close() {
-      await adapter.core.stop();
+      await core.stop();
       await server.shutdown();
     },
   };
@@ -230,48 +282,42 @@ test("V2 resync never publishes older legacy proof over newer explicit ambiguity
     legacyAcknowledgement: { terminal: 10, runID: "msg_idle" },
   };
   const control = { ...child, id: "ses_history_only" };
-  const startup: string[] = [];
   const receipts: unknown[] = [];
-  const digest = {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
-    release() {},
-    read(kind: string, input: { after?: string; ids?: string[] }) {
-      if (kind === "supervision.terminals") {
-        if (!input.after) startup.push("history");
-        return Promise.resolve(
-          input.after ? [] : [metadata(child), metadata(control)],
-        );
-      }
-      if (kind === "opcv2.sessions") {
-        return Promise.resolve([
-          parent,
-          { ...child, legacyAcknowledgement: null },
-        ].filter((row) => input.ids!.includes(`opcv2-${row.id}`)));
-      }
-      if (kind === "supervision.deliveries") {
-        return Promise.resolve({ updates: [] });
-      }
-      if (kind === "supervision.delivered") return Promise.resolve([]);
-      throw new Error(`Unexpected digest read: ${kind}`);
-    },
-  } as unknown as DigestPort;
   const f = await fixture({
-    digest,
+    terminalHistory: `
+      INSERT INTO project VALUES ('project','/repo');
+      INSERT INTO session_v2 VALUES
+        ('ses_parent','project','/repo','ses_root',1,2,NULL,NULL,'Parent'),
+        ('ses_root','project','/repo',NULL,1,3,NULL,NULL,'Nonterminal ancestor'),
+        ('ses_child','project','/repo','ses_parent',1,2,10,'succeeded','Ambiguous'),
+        ('ses_history_only','project','/repo','ses_parent',1,2,10,'succeeded','History only');
+      INSERT INTO session_message VALUES
+        ('msg_idle','ses_child','idle',1,10,10,'{"outcome":"succeeded"}'),
+        ('msg_idle','ses_history_only','idle',1,10,10,'{"outcome":"succeeded"}'),
+        ('msg_receipt','ses_parent','synthetic',1,12,12,
+          '{"metadata":{"source":"subagent","state":"completed","childID":"ses_history_only"}}');`,
+    stored: [{ ...child, legacyAcknowledgement: null }],
     retainedSessions: [`opcv2-${child.id}`],
-    nativeReady() {
-      startup.push("native-ready");
-    },
     publish(entry) {
       if (entry.id === `opcv2-${child.id}`) {
-        if (!receipts.length) startup.push("keyed-hydration");
-        receipts.push(entry.activity?.legacyAcknowledgement);
+        const receipt = entry.activity?.legacyAcknowledgement;
+        if (!receipts.length || !Object.is(receipts.at(-1), receipt)) {
+          receipts.push(receipt);
+        }
       }
     },
   });
   try {
-    await bounded("historical catch-up", f.historyComplete);
-    assertEquals(startup, ["keyed-hydration", "native-ready", "history"]);
+    await until(() => !!f.index.getMetadata(`opcv2-${control.id}`));
+    assertEquals(f.reader!.starts, 1);
+    assertEquals(f.index.ancestors(`opcv2-${control.id}`), [
+      "opcv2-ses_parent",
+      "opcv2-ses_root",
+    ]);
+    assertEquals(
+      f.index.getMetadata("opcv2-ses_root")?.activity?.terminal,
+      undefined,
+    );
     assertEquals(
       f.index.getMetadata(`opcv2-${control.id}`)?.activity
         ?.legacyAcknowledgement,
@@ -282,61 +328,52 @@ test("V2 resync never publishes older legacy proof over newer explicit ambiguity
       null,
     );
     assertEquals(receipts, [null]);
-  } finally {
-    await f.close();
-  }
-});
-
-test("V2 terminal history publishes eligible ancestors before the child across scan pages", async () => {
-  const row = (id: string, parentID?: string) =>
-    metadata({
-      id: `ses_${id}`,
-      parentID: parentID && `ses_${parentID}`,
-      projectID: "project",
-      location: { directory: "/repo" },
-      time: { created: 1, updated: 2, idle: 2 },
-      outcome: "succeeded",
-    });
-  const child = row("y", "a"), parent = row("a", "z"), root = row("z");
-  const cursor: string[] = [], published: string[] = [];
-  const f = await fixture({
-    digest: {
-      start: () => Promise.resolve(),
-      stop: () => Promise.resolve(),
-      release() {},
-      read(kind: string, input: { after?: string; ids?: string[] }) {
-        if (kind === "supervision.terminals") {
-          cursor.push(input.after!);
-          return Promise.resolve(
-            !input.after
-              ? [root, child]
-              : input.after === child.id
-              ? [parent]
-              : [],
-          );
-        }
-        if (kind === "supervision.terminalsByID") {
-          assertEquals(input.ids, [parent.id]);
-          return Promise.resolve([parent]);
-        }
-        if (kind === "supervision.deliveries") {
-          return Promise.resolve({ updates: [] });
-        }
-        if (kind === "supervision.delivered") return Promise.resolve([]);
-        throw new Error(`Unexpected digest read: ${kind}`);
+    await until(() =>
+      !!f.index.getMetadata(`opcv2-${control.id}`)?.activity?.delivered
+    );
+    assertEquals(
+      f.index.getMetadata(`opcv2-${control.id}`)?.activity?.delivered,
+      {
+        parentID: "opcv2-ses_parent",
+        receipt: "msg_receipt",
+        terminal: 10,
+        runID: "msg_idle",
       },
-    } as unknown as DigestPort,
-    retainedSessions: [],
-    publish(entry) {
-      if ([root.id, parent.id, child.id].includes(entry.id)) {
-        published.push(entry.id);
-      }
-    },
-  });
-  try {
-    await bounded("historical catch-up", f.historyComplete);
-    assertEquals(published, [root.id, parent.id, child.id]);
-    assertEquals(cursor, ["", child.id, parent.id]);
+    );
+    await f.adapter.stream.ports.event(
+      { type: "project.updated", created: 40, data: {} },
+      f.adapter.stream.client,
+      new AbortController().signal,
+      1,
+    );
+    assertEquals(f.reader!.starts, 1);
+    const deleted = "opcv2-ses_deleted";
+    const idle = "opcv2-ses_unrelated";
+    const current = f.index.getMetadata("opcv2-ses_root")!;
+    f.index.upsertMetadata({ ...current, id: idle, title: "Retained idle" });
+    f.index.upsertMetadata({ ...current, id: deleted, title: "Deleted" });
+    f.index.applyDigest({
+      id: deleted,
+      revision: 1,
+      summary: { state: "unavailable", revision: 1 },
+      turns: { upsert: {}, remove: [] },
+      deleted: { at: 30, how: "provider" },
+    });
+    f.reader!.db.exec(`
+      INSERT INTO session_v2 VALUES
+        ('ses_deleted','project','/repo',NULL,1,40,40,'failed','Stale history'),
+        ('ses_reconnect','project','/repo',NULL,1,40,40,'failed','Reconnect');
+    `);
+    f.closeStream();
+    await until(() => !!f.index.getMetadata("opcv2-ses_reconnect"));
+    assertEquals(f.reader!.starts, 2);
+    assertEquals(
+      f.index.getMetadata("opcv2-ses_reconnect")?.activity?.outcome,
+      "failed",
+    );
+    assertEquals(f.index.get(deleted)?.deleted, { at: 30, how: "provider" });
+    assertEquals(f.index.getMetadata(idle)?.title, "Retained idle");
+    assertEquals(receipts, [null]);
   } finally {
     await f.close();
   }
@@ -352,15 +389,19 @@ async function until(check: () => boolean) {
   }
 }
 
+type PublishedRow = Parameters<
+  NonNullable<Parameters<typeof observedCatalogIndex>[0]>
+>[0];
+
 test("V2 native admission stays visible until the execution projection takes over", async () => {
-  const publications: SessionMetadata[] = [];
+  const publications: PublishedRow[] = [];
   const f = await fixture({
     retainedSessions: ["opcv2-ses_dispatch"],
     publish: (entry) => publications.push(entry),
   });
   const hold = Promise.withResolvers<void>();
   const sessionID = f.native.id;
-  const work = (entry?: SessionMetadata) =>
+  const work = (entry?: PublishedRow) =>
     entry?.activity?.completion?.continuation?.includes("native-admission") ||
     entry?.status === "busy";
   const started = "session.execution.started";
@@ -594,9 +635,10 @@ test("V2 permission burst is incremental and does not put inventories or history
       0,
     );
     assertEquals(
-      (await f.adapter.capabilities.permissions!.listPermissions(
-        "opcv2-ses_dispatch",
-      )).length,
+      (await f.adapter.pending.contract.permissions.list(
+        { id: "opcv2-ses_dispatch" as SessionID },
+        { signal: new AbortController().signal },
+      )).items.length,
       0,
     );
     assertEquals(
@@ -692,14 +734,15 @@ test("V2 background inventory cannot retire or stale requests that arrived durin
       f.calls.includes("/api/form") && f.publications > published
     );
     assertEquals(
-      (await f.adapter.capabilities.permissions!.listPermissions(
-        "opcv2-ses_dispatch",
-      )).map((request) => request.id),
+      (await f.adapter.pending.contract.permissions.list(
+        { id: "opcv2-ses_dispatch" as SessionID },
+        { signal: new AbortController().signal },
+      )).items.map((request) => request.id),
       ["per_new"],
     );
-    const forms = await f.adapter.capabilities.forms!.list({
-      sessionID: "opcv2-ses_dispatch",
-    });
+    const { items: forms } = await f.adapter.pending.contract.forms.list({
+      id: "opcv2-ses_dispatch" as SessionID,
+    }, { signal: new AbortController().signal });
     assertEquals(
       forms.map((request) => [request.id, request.fresh !== false]),
       [[
@@ -736,7 +779,7 @@ test("V2 deletion fences a held metadata refresh rather than reviving its sessio
     await until(() => f.events.includes("session.message.content.updated"));
     assertEquals(f.index.getMetadata("opcv2-ses_dispatch"), undefined);
     release.resolve();
-    await f.adapter.core.stop();
+    await f.core.stop();
     assertEquals(f.index.getMetadata("opcv2-ses_dispatch"), undefined);
   } finally {
     release.resolve();
@@ -899,11 +942,19 @@ test("V2 replays both descendant requests to the new recipient after an ancestor
     assertEquals(f.index.getMetadata(oldRoot.id)?.attention.childQuestions, 0);
     assertEquals(f.index.getMetadata(newRoot.id)?.attention.childQuestions, 1);
     assertEquals(
-      await f.adapter.pending.permissions.listPermissions(oldRoot.id),
+      reportedReads(f.core)!.requestViews(oldRoot.id).filter(
+        function permission(op) {
+          return op.op === "permission.upsert";
+        },
+      ),
       [],
     );
     assertEquals(
-      await f.adapter.pending.questions.listQuestions(oldRoot.id),
+      reportedReads(f.core)!.requestViews(oldRoot.id).filter(
+        function question(op) {
+          return op.op === "question.upsert";
+        },
+      ),
       [],
     );
   } finally {

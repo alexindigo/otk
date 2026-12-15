@@ -2,35 +2,26 @@
 import type {
   ActivityFact,
   MessageFact,
+  MessagePageFacts,
+  MessagesListResult,
   PartFact,
   ReportPort,
+  SessionFact,
   SessionID,
   StreamID,
   ToolCallFact,
   TranscriptReport,
 } from "@otk/contract";
-import { activityBodySource, type mapMessage } from "./classify.ts";
+import type { mapMessage } from "./classify.ts";
+import type { TranscriptObservation } from "./transcript-observations.ts";
+import { reportedSessionRead } from "./metadata.ts";
+import type { mapTool } from "./tool-interpretation.ts";
 import { referenced } from "./native-source.ts";
 import type { Transcript } from "./transcript.ts";
 
 type MappedMessage = ReturnType<typeof mapMessage>;
 type MappedPart = MappedMessage["parts"][number];
 type MessagePage = Awaited<ReturnType<Transcript["page"]>>;
-type TranscriptObservation = Parameters<
-  Transcript["publication"]["publish"]
->[1];
-
-function partText(part: Extract<MappedPart, { kind: "text" | "reasoning" }>) {
-  if (part.source?.payload !== undefined) return part.source.payload;
-  // Inbox prompt parts are already source-referenced but stay literal text.
-  const [block] = part.blocks;
-  if (
-    part.kind === "text" && part.blocks.length === 1 &&
-    block?.b === "paragraph" && block.inline.length === 1 &&
-    block.inline[0].i === "text"
-  ) return block.inline[0].text;
-}
-
 /** These reads remain native; the port never returns a publication baseline. */
 export interface TranscriptReportTarget {
   port: ReportPort;
@@ -46,6 +37,66 @@ export interface V2PageFacts {
   turns?: MessagePage["turns"];
 }
 
+type RevertCutoff = { boundaryID: string; order: number };
+
+export function nativePageSession(
+  session: V2PageFacts["session"],
+  cutoff?: RevertCutoff,
+): SessionFact {
+  const { revert, selection, revertCommitted, errorState, notices } = session;
+  const preview = revert?.prompt;
+  return {
+    ...reportedSessionRead(session),
+    selection,
+    revertCommitted,
+    failure: errorState,
+    notices,
+    revert: revert && {
+      boundaryID: revert.boundaryID,
+      messageIDs: revert.messageIDs,
+      files: revert.files,
+      ...(cutoff && cutoff.boundaryID === revert.boundaryID
+        ? { sourceOrder: cutoff.order }
+        : {}),
+      prompt: preview && {
+        ...preview,
+        parts: preview.parts.filter(function nativePart(part) {
+          return part.kind === "text" ||
+            (part.kind === "file" && part.source === "history");
+        }),
+      },
+    },
+  };
+}
+
+/** Shape the native read value, not its legacy page projection. */
+export function nativePageResult(value: {
+  items: readonly MappedMessage[];
+  session: V2PageFacts["session"];
+  older?: string;
+  prompt?: V2PageFacts["prompt"];
+  revertCutoff?: RevertCutoff;
+  questionSteps?: MessagePageFacts["questionSteps"];
+  replyRanges?: MessagePageFacts["replyRanges"];
+}): MessagesListResult {
+  const { session, prompt, questionSteps, replyRanges, items, older } = value;
+  return {
+    items: items.map(nativeMessageFact),
+    older,
+    page: {
+      session: nativePageSession(session, value.revertCutoff),
+      activePrompt: prompt && {
+        messageID: prompt.id,
+        agent: prompt.agent,
+        model: prompt.model,
+        variant: prompt.variant,
+      },
+      questionSteps,
+      replyRanges,
+    },
+  };
+}
+
 export function nativeToolFact(
   call: Extract<MappedPart, { kind: "tool" }>["call"],
 ): ToolCallFact {
@@ -53,11 +104,13 @@ export function nativeToolFact(
     tool,
     children,
     outputContent,
+    outputItems,
     progress: _progress,
     childSessionID,
     outputTruncated,
     ...body
   } = {
+    outputItems: undefined as ReturnType<typeof mapTool>["outputItems"],
     progress: undefined,
     childSessionID: undefined,
     outputTruncated: undefined,
@@ -71,10 +124,18 @@ export function nativeToolFact(
       : undefined,
     childSessionID: childSessionID as SessionID | undefined,
     children: children?.map(nativeToolFact),
-    outputContent: outputContent?.kind === "blocks"
-      ? { kind: "blocks", text: call.output }
+    outputContent: outputItems
+      ? { kind: "blocks", text: call.output, items: outputItems }
       : outputContent,
   };
+}
+
+/** A retained legacy shell record can still contain its literal output block. */
+function activityText(body: unknown): string | undefined {
+  if (typeof body === "string") return body;
+  if (!Array.isArray(body)) return;
+  const first = body[0];
+  if (first?.b === "code" && typeof first.text === "string") return first.text;
 }
 
 /** Native references survive conversion, raw text never comes from rendered blocks. */
@@ -85,12 +146,15 @@ export function nativePartFact(part: MappedPart, messageID: string): PartFact {
   switch (part.kind) {
     case "text":
     case "reasoning": {
-      const { blocks: _blocks, stream: _stream, ...identity } = part;
-      return { ...identity, source, text: partText(part) };
+      const { kind, id } = part;
+      const text = part.text ?? part.source?.payload;
+      return kind === "text"
+        ? { kind, id, source, text, synthetic: part.synthetic }
+        : { kind, id, source, text, title: part.title, time: part.time };
     }
     case "tool": {
-      const portable = referenced(structuredClone(part), messageID);
-      return { ...portable, call: nativeToolFact(portable.call) };
+      const call = nativeToolFact(part.call);
+      return referenced(structuredClone({ ...part, call }), messageID);
     }
     case "external": {
       const { activity, failure, ...identity } = part;
@@ -100,6 +164,7 @@ export function nativePartFact(part: MappedPart, messageID: string): PartFact {
         publicFailure: failure,
         activity: activity && {
           ...activity,
+          body: activityText(activity.body),
           child: activity.child && {
             ...activity.child,
             sessionID: activity.child.sessionID as SessionID,
@@ -121,7 +186,6 @@ export function nativePartFact(part: MappedPart, messageID: string): PartFact {
               },
             };
           }),
-          body: activityBodySource(activity.body),
         },
       };
     }
@@ -151,6 +215,9 @@ export function nativeMessageFact(message: MappedMessage): MessageFact {
     };
   }
   const status = message.runStatus;
+  const outcome = message.outcomeTime === undefined
+    ? {}
+    : { outcomeTime: message.outcomeTime };
   const runFailure = status?.state === "failed" ? status.failure : undefined;
   const runStatus = status && {
     turnID: status.turnID,
@@ -174,6 +241,7 @@ export function nativeMessageFact(message: MappedMessage): MessageFact {
     } = message;
     return {
       ...base,
+      ...outcome,
       agent,
       model,
       terminal,
@@ -188,6 +256,7 @@ export function nativeMessageFact(message: MappedMessage): MessageFact {
   }
   return {
     ...base,
+    ...outcome,
     replyTo: message.replyTo,
     runStatus,
     runFailure,
@@ -300,16 +369,16 @@ export class V2TranscriptReports {
     });
   }
 
-  publish(session: string, event: TranscriptObservation): boolean {
+  publish(session: string, event: TranscriptObservation): void {
     switch (event.op) {
       case "message.upsert":
         this.transcript(session, {
           upsert: { messages: [nativeMessageFact(event.message)] },
         });
-        return true;
+        return;
       case "message.remove":
         this.transcript(session, { remove: { messages: [event.messageID] } });
-        return true;
+        return;
       case "part.upsert":
         this.transcript(session, {
           upsert: {
@@ -319,30 +388,28 @@ export class V2TranscriptReports {
             }],
           },
         });
-        return true;
+        return;
       case "part.remove":
         this.transcript(session, {
           remove: { parts: [{ message: event.messageID, part: event.partID }] },
         });
-        return true;
+        return;
       case "session.selection":
         this.transcript(session, { state: { selection: event.selection } });
-        return true;
+        return;
       case "session.revert.committed":
         this.transcript(session, {
           state: {
             revertCommitted: { boundaryID: event.boundaryID, at: event.at },
           },
         });
-        return true;
+        return;
       case "todo.set":
         this.transcript(session, { state: { todos: event.items } });
-        return true;
+        return;
       case "diff.set":
         this.transcript(session, { state: { diff: event.files } });
-        return true;
-      default:
-        return false;
+        return;
     }
   }
 }

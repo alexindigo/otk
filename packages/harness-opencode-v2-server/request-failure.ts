@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  type ContextMessage,
-  type FailureFacts,
-  outcomeTime,
-  type PublicFailure,
-  publicFailureReason,
-} from "@otk/protocol";
-import { helperResultFailure } from "@otk/harness";
+import type { PublicFailureFact as PublicFailure } from "@otk/contract";
+import { outcomeTime } from "./native-outcome-time.ts";
+import { type FailureFacts, publicFailureReason } from "./native-failures.ts";
+import { helperResultFailure } from "./helper-failure.ts";
 
 /** V2 owns both tagged HTTP errors and legacy named errors from config. Raw
  * response/config bodies remain diagnostic, not Source or public record data. */
@@ -126,7 +122,7 @@ export function requestFailureRecord(
   failure: PublicFailure,
   created?: number,
   replyTo?: string,
-): ContextMessage {
+) {
   const id = `request:failure:${failure.diagnosticID}`;
   const terminal = failure.code === "native.execution";
   failure = {
@@ -146,13 +142,13 @@ export function requestFailureRecord(
   return {
     id,
     sessionID,
-    role: "context",
+    role: "context" as const,
     outcomeTime: outcomeTime({ error: created }),
     ...(replyTo ? { replyTo } : {}),
     ...(terminal
       ? {
         runStatus: {
-          state: "failed",
+          state: "failed" as const,
           turnID: replyTo ?? id,
           at: created ?? Date.now(),
           cause: failure.facts?.reason ?? "Native execution failed",
@@ -162,7 +158,7 @@ export function requestFailureRecord(
       : {}),
     time: { created: created ?? Date.now() },
     parts: [{
-      kind: "external",
+      kind: "external" as const,
       id: `${id}:failure`,
       name: "opencode-v2/request-failure",
       failure,

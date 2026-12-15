@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertThrows } from "@std/assert";
-import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
-import { tempDir, test } from "../../../tests/support/resources.ts";
+import { assertEquals, assertRejects } from "@std/assert";
+import {
+  legacyRecordStorage,
+  testPluginRecords,
+} from "../../../tests/support/record-storage.ts";
+import { resources, tempDir, test } from "../../../tests/support/resources.ts";
+import { HelperEdges } from "../helper-edges.ts";
+import { opencodeV2SessionID as ids } from "../ids.ts";
 import {
   decodeIndexEntry,
   encodeIndexPointer,
@@ -11,17 +16,65 @@ import {
   V2RequestRetention,
 } from "../request-retention.ts";
 
+test("V2 contract storage opens existing instance records without rewriting them and retires only the selected records", async () => {
+  const root = await tempDir("v2-contract-storage-");
+  const { store, close } = testPluginRecords(root);
+  resources().defer("retained storage", close);
+  const instance = { id: "old", pluginNamespace: "frozen" };
+  const legacy = store.scopeInstance(instance);
+  const isolated = store.scopeInstance({ id: "new" });
+  const parent = ids.encode("ses_legacy-parent");
+  const child = ids.encode("ses_legacy-child");
+  const identity = `requests/identity/${parent}/one`;
+  const helper = `helper-edges/1/${parent}/message%2Fone/call%2Fone`;
+  const archived = `helper-edges/1/${parent}/message%2Ftwo/call%2Fone`;
+  const saved = JSON.stringify({
+    sessionID: parent,
+    id: "one",
+    version: 1,
+    request: { title: "Previously retained" },
+  });
+  legacy.set("requests/schema", "1");
+  legacy.set(identity, saved);
+  legacy.set(helper, child);
+  legacy.set(archived, child);
+  isolated.set(helper, "unrelated instance");
+  const storage = legacyRecordStorage(legacy);
+  const requests = new V2RequestRetention(() => storage);
+  const edges = new HelperEdges((cause) => {
+    throw cause;
+  }, () => storage);
+  await requests.initialize();
+  assertEquals(
+    (await requests.get(parent, "one"))?.request?.title,
+    "Previously retained",
+  );
+  assertEquals(await edges.child(parent, "message/one", "call/one"), child);
+  await Promise.all([requests.close(), edges.close()]);
+  assertEquals(legacy.get(identity), saved);
+  assertEquals(legacy.get(helper), child);
+  await requests.initialize();
+  await edges.retire(parent, "message/one", "call/one");
+  assertEquals(legacy.get(helper), undefined);
+  assertEquals(legacy.get(archived), child);
+  await edges.retire(parent);
+  await requests.remove(parent);
+  assertEquals(legacy.get(archived), undefined);
+  assertEquals(legacy.get(identity), undefined);
+  assertEquals(legacy.get("requests/schema"), "1");
+  assertEquals(isolated.get(helper), "unrelated instance");
+});
+
 test("V2 placement revision is durable and changes only when an existing index position changes", async () => {
   const root = await tempDir("v2-request-revision-"), sid = "revision/session";
-  let db = new OtkDb(root, [pluginStorageMigrations], { busyms: 1000 });
-  const revision = (owner: V2RequestRetention) =>
-    (owner as V2RequestRetention & { revision?(id: string): number })
-      .revision?.(sid);
+  let db = testPluginRecords(root);
+  const revision = (owner: V2RequestRetention) => owner.revision(sid);
   try {
-    const own = new PluginStore(db).scope("opencode-v2-server"),
-      owner = new V2RequestRetention();
-    owner.bind(own);
-    assertEquals(revision(owner), 0);
+    const own = db.store.scope("opencode-v2-server"),
+      port = legacyRecordStorage(own),
+      owner = new V2RequestRetention(() => port);
+    await owner.initialize();
+    assertEquals(await revision(owner), 0);
     const value = {
       id: "one",
       sessionID: sid,
@@ -35,14 +88,18 @@ test("V2 placement revision is durable and changes only when an existing index p
       position: { after: null, rank: 0, basis: "pending" as const },
     };
     await owner.put(value);
-    assertEquals(revision(owner), 0, "Insertion needs no placement reset");
+    assertEquals(
+      await revision(owner),
+      0,
+      "Insertion needs no placement reset",
+    );
     await owner.put({
       ...value,
       request: { title: "Body only" },
       position: { after: null, rank: 0, basis: "clock" },
     });
     assertEquals(
-      revision(owner),
+      await revision(owner),
       0,
       "An unchanged physical index remains usable",
     );
@@ -50,24 +107,27 @@ test("V2 placement revision is durable and changes only when an existing index p
       ...value,
       position: { after: 7, rank: 1, basis: "lookup" },
     });
-    assertEquals(revision(owner), 1);
+    assertEquals(await revision(owner), 1);
     await owner.put({
       ...value,
       position: { after: 7, rank: 1, basis: "stream" },
     });
     assertEquals(
-      revision(owner),
+      await revision(owner),
       1,
       "Evidence strengthening does not move a position",
     );
     await owner.close();
     db.close();
-    db = new OtkDb(root, [pluginStorageMigrations], { busyms: 1000 });
-    const reopened = new V2RequestRetention();
-    reopened.bind(new PluginStore(db).scope("opencode-v2-server"));
-    assertEquals(revision(reopened), 1);
+    db = testPluginRecords(root);
+    const reopenedPort = legacyRecordStorage(
+      db.store.scope("opencode-v2-server"),
+    );
+    const reopened = new V2RequestRetention(() => reopenedPort);
+    await reopened.initialize();
+    assertEquals(await revision(reopened), 1);
     await reopened.retire(sid, 7);
-    assertEquals(revision(reopened), 2);
+    assertEquals(await revision(reopened), 2);
     await reopened.close();
   } finally {
     db.close();
@@ -76,14 +136,15 @@ test("V2 placement revision is durable and changes only when an existing index p
 
 test("V2 request schema survives SQLite reopen and identical hostile-plugin names remain isolated", async () => {
   const root = await tempDir("v2-request-retention-");
-  let db = new OtkDb(root, [pluginStorageMigrations], { busyms: 1000 });
+  let db = testPluginRecords(root);
   try {
-    const storage = new PluginStore(db),
+    const storage = db.store,
       own = storage.scope("opencode-v2-server"),
       other = storage.scope("fake-plugin"),
-      retention = new V2RequestRetention();
+      port = legacyRecordStorage(own),
+      retention = new V2RequestRetention(() => port);
     other.set("requests/schema", "incompatible fake schema");
-    retention.bind(own);
+    await retention.initialize();
     for (let index = 0; index < 35; index++) {
       const id = `request:${String(index).padStart(3, "0")}`;
       await retention.put({
@@ -108,18 +169,18 @@ test("V2 request schema survives SQLite reopen and identical hostile-plugin name
     }
     await retention.close();
     db.close();
-    db = new OtkDb(root, [pluginStorageMigrations], { busyms: 1000 });
-    const reopened = new V2RequestRetention(),
-      scopes = new PluginStore(db),
-      scope = scopes.scope("opencode-v2-server");
+    db = testPluginRecords(root);
+    const scopes = db.store,
+      scope = legacyRecordStorage(scopes.scope("opencode-v2-server"));
     const limits: number[] = [];
-    reopened.bind({
+    const reopened = new V2RequestRetention(() => ({
       ...scope,
-      scan(input) {
-        limits.push(input.limit);
-        return scope.scan(input);
+      scan(input, call) {
+        limits.push(input.limit!);
+        return scope.scan(input, call);
       },
-    });
+    }));
+    await reopened.initialize();
     const ids: string[] = [];
     let edge: { created: number; id: string } | undefined;
     for (;;) {
@@ -177,9 +238,10 @@ test("V2 request schema survives SQLite reopen and identical hostile-plugin name
       scopes.scope("fake-plugin").get(entries[0].key),
       "hostile value with exactly the same key",
     );
-    const invalid = new V2RequestRetention();
-    assertThrows(
-      () => invalid.bind(scopes.scope("fake-plugin")),
+    const wrongPort = legacyRecordStorage(scopes.scope("fake-plugin"));
+    const invalid = new V2RequestRetention(() => wrongPort);
+    await assertRejects(
+      () => invalid.initialize(),
       Error,
       "Unsupported V2 request schema",
     );
@@ -204,7 +266,7 @@ test("V2 observation positions rank within a native sequence gap, bound pages, k
     });
   // Three settlements with no native message between them share sequence 7.
   for (const [index, id] of ["a", "b", "c"].entries()) {
-    assertEquals(retention.rank(sid, 7), index + 1);
+    assertEquals(await retention.rank(sid, 7), index + 1);
     await put(id, 900 - index, { after: 7, rank: index + 1, basis: "stream" });
   }
   await put("d", 5, { after: 3, rank: 1, basis: "lookup" });
@@ -246,90 +308,115 @@ test("V2 observation positions rank within a native sequence gap, bound pages, k
   // Moving a provisional position re-indexes it without duplicates.
   await put("d", 5, { after: 4, rank: 1, basis: "stream" });
   assertEquals(await ids(5), ["request:d"]);
-  assertEquals(retention.cutoff(sid, 6), 6);
-  assertEquals(await retention.retire(sid, retention.cutoff(sid)!), 3);
+  assertEquals(await retention.cutoff(sid, 6), 6);
+  assertEquals(await retention.retire(sid, (await retention.cutoff(sid))!), 3);
   assertEquals(await retention.get(sid, "a"), undefined);
   assertEquals(
     (await retention.page(sid, undefined, 10, "sequence")).map((m) => m.id),
     ["request:d"],
   );
-  assertEquals(retention.cutoff(sid, null), undefined);
+  assertEquals(await retention.cutoff(sid, null), undefined);
   await retention.remove(sid);
   assertEquals(await retention.page(sid, undefined, 10), []);
 });
 
 test("V2RequestRetention deduplicates index payloads, reads legacy full-JSON entries, and prunes beyond maxSettled", async () => {
   const root = await tempDir("v2-request-retention-bounds-");
-  const db = new OtkDb(root, [pluginStorageMigrations], { busyms: 1000 });
-  try {
-    assertEquals(MAX_SETTLED_REQUESTS, 5000);
-    assertEquals(encodeIndexPointer("req1"), '{"ref":"req1"}');
-    assertEquals(
-      encodeIndexPointer("req1", 7.5),
-      '{"ref":"req1","sourceOrder":7.5}',
-    );
-    const scope = new PluginStore(db).scope("opencode-v2-server");
-    const retention = new V2RequestRetention(3);
-    retention.bind(scope);
-    const largePayload = "x".repeat(400);
-    for (let i = 1; i <= 5; i++) {
-      const id = `r${i}`;
-      await retention.put({
+  const { store, close } = testPluginRecords(root);
+  resources().defer("bounded retention storage", close);
+  assertEquals(MAX_SETTLED_REQUESTS, 5000);
+  assertEquals(encodeIndexPointer("req1"), '{"ref":"req1"}');
+  assertEquals(
+    encodeIndexPointer("req1", 7.5),
+    '{"ref":"req1","sourceOrder":7.5}',
+  );
+  const scope = store.scope("opencode-v2-server");
+  const storage = legacyRecordStorage(scope);
+  const retention = new V2RequestRetention(() => storage, 3);
+  await retention.initialize();
+  const largePayload = "x".repeat(400);
+  for (let i = 1; i <= 5; i++) {
+    const id = `r${i}`;
+    await retention.put({
+      sessionID: "s-cap",
+      id,
+      outcome: {
+        id: `request:${id}`,
         sessionID: "s-cap",
+        role: "context",
+        time: { created: i * 10 },
+        parts: [{
+          kind: "text",
+          id: `p-${i}-${largePayload}`,
+          synthetic: false,
+          text: "",
+        }],
+      },
+      position: { after: i, rank: 1, basis: "stream" },
+    });
+  }
+  // Index rows store thin pointers rather than duplicating the large payload.
+  const timelineRows = scope.scan({
+    prefix: "requests/timeline/s-cap/",
+    limit: 10,
+  });
+  assertEquals(timelineRows.length, 3);
+  for (const row of timelineRows) {
+    assertEquals(row.value.includes(largePayload), false);
+  }
+  const sequenceRows = scope.scan({
+    prefix: "requests/sequence/s-cap/",
+    limit: 10,
+  });
+  assertEquals(sequenceRows.length, 3);
+  for (const row of sequenceRows) {
+    assertEquals(row.value.includes(largePayload), false);
+  }
+  // Oldest two settled requests (r1, r2) were pruned; newest three remain.
+  assertEquals(
+    (await retention.page("s-cap", undefined, 10)).map((m) => m.id),
+    ["request:r5", "request:r4", "request:r3"],
+  );
+  assertEquals(await retention.get("s-cap", "r1"), undefined);
+  assertEquals(await retention.get("s-cap", "r2"), undefined);
+
+  // Legacy full-JSON index entries continue decoding seamlessly.
+  const legacy = {
+    id: "request:legacy",
+    sessionID: "s-legacy",
+    role: "context" as const,
+    time: { created: 99 },
+    parts: [],
+  };
+  assertEquals(
+    decodeIndexEntry(JSON.stringify(legacy), () => undefined),
+    legacy,
+  );
+});
+
+test("V2 queues rank allocation with each atomic placement", async () => {
+  const requests = new V2RequestRetention(), sessionID = "same/gap";
+  const placements = await Promise.all(
+    ["first", "second"].map((id) =>
+      requests.put({
         id,
+        sessionID,
         outcome: {
           id: `request:${id}`,
-          sessionID: "s-cap",
+          sessionID,
           role: "context",
-          time: { created: i * 10 },
-          parts: [{
-            kind: "text",
-            id: `p-${i}-${largePayload}`,
-            synthetic: false,
-            blocks: [],
-          }],
+          time: { created: 1 },
+          parts: [],
         },
-        position: { after: i, rank: 1, basis: "stream" },
-      });
-    }
-    // Index rows store thin pointers rather than duplicating the large payload.
-    const timelineRows = scope.scan({
-      prefix: "requests/timeline/s-cap/",
-      limit: 10,
-    });
-    assertEquals(timelineRows.length, 3);
-    for (const row of timelineRows) {
-      assertEquals(row.value.includes(largePayload), false);
-    }
-    const sequenceRows = scope.scan({
-      prefix: "requests/sequence/s-cap/",
-      limit: 10,
-    });
-    assertEquals(sequenceRows.length, 3);
-    for (const row of sequenceRows) {
-      assertEquals(row.value.includes(largePayload), false);
-    }
-    // Oldest two settled requests (r1, r2) were pruned; newest three remain.
-    assertEquals(
-      (await retention.page("s-cap", undefined, 10)).map((m) => m.id),
-      ["request:r5", "request:r4", "request:r3"],
-    );
-    assertEquals(await retention.get("s-cap", "r1"), undefined);
-    assertEquals(await retention.get("s-cap", "r2"), undefined);
-
-    // Legacy full-JSON index entries continue decoding seamlessly.
-    const legacy = {
-      id: "request:legacy",
-      sessionID: "s-legacy",
-      role: "context" as const,
-      time: { created: 99 },
-      parts: [],
-    };
-    assertEquals(
-      decodeIndexEntry(JSON.stringify(legacy), () => undefined),
-      legacy,
-    );
-  } finally {
-    db.close();
-  }
+        position: { after: 7, rank: 0, basis: "stream" },
+      })
+    ),
+  );
+  assertEquals(placements.map(({ rank }) => rank), [1, 2]);
+  assertEquals(
+    (await requests.page(sessionID, undefined, 10, "sequence")).map(({ id }) =>
+      id
+    ),
+    ["request:second", "request:first"],
+  );
 });

@@ -1,21 +1,47 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { SessionsListInput, SessionsListResult } from "@otk/contract";
 import {
-  HarnessError,
-  type SessionListResult,
-  settleSessionListRead,
-} from "@otk/harness";
-import {
-  MAX_SESSION_LIST_SIZE,
-  OperationFailure,
-  SESSION_LIST_SIZE,
-  type SessionListInput,
-  sessionListKey,
-} from "@otk/protocol";
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
+import { settleSessionListRead } from "./generation-read.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
-import { metadata } from "./metadata.ts";
+import { metadata, reportedSession } from "./metadata.ts";
 import type { V2Client } from "./client.ts";
 import type { V2NativeDb } from "./native-db.ts";
 import { withSessionActivity } from "./recency.ts";
+
+const DEFAULT_LIST_LIMIT = 20;
+const MAX_LIST_LIMIT = 200;
+
+/** Directory, all/root/parent selection and continuation fence of a native list. */
+export interface SessionListInput {
+  directory: string;
+  parentID?: string | null;
+  query?: SessionsListInput["query"];
+  before?: SessionsListInput["cursor"];
+  limit?: SessionsListInput["limit"];
+}
+
+export interface SessionListResult {
+  items: ReturnType<typeof metadata>[];
+  older: string | null;
+  generation: string;
+}
+
+export function sessionListKey(input: SessionListInput): string {
+  return JSON.stringify([
+    input.directory,
+    input.parentID === undefined
+      ? ["all"]
+      : input.parentID === null
+      ? ["roots"]
+      : ["parent", input.parentID],
+    input.query ?? "",
+    input.limit ?? DEFAULT_LIST_LIMIT,
+    input.before ?? null,
+  ]);
+}
 type Cursor = {
   scope: string;
   generation: string;
@@ -28,6 +54,44 @@ type ListSource = {
   db: V2NativeDb | undefined;
   check?: () => void;
 };
+
+export function sessionListScope({
+  workspace,
+  parentID,
+  rootsOnly,
+  query,
+  cursor,
+  limit,
+}: SessionsListInput): SessionListInput {
+  const directory = workspace?.path;
+  if (
+    workspace && workspace.kind !== "directory" ||
+    directory === undefined && parentID === undefined
+  ) {
+    throw new HarnessError(
+      "params",
+      "A session directory or parent is required.",
+    );
+  }
+  if (parentID) ids.decode(parentID);
+  return {
+    // Parent-scoped reads ignore directory, including across checkouts.
+    directory: directory ?? "",
+    parentID: parentID ?? (rootsOnly ? null : undefined),
+    query,
+    before: cursor,
+    limit,
+  };
+}
+
+export function sessionListFacts(page: SessionListResult): SessionsListResult {
+  return {
+    items: page.items.map(reportedSession),
+    sourceGeneration: page.generation,
+    ...(page.older === null ? {} : { cursor: page.older }),
+  };
+}
+
 export class V2SessionLists {
   #generation = crypto.randomUUID();
   #pages = new Map<string, SessionListResult>();
@@ -92,9 +156,9 @@ export class V2SessionLists {
       if (version !== this.#dataVersion) this.invalidate();
       this.#dataVersion = version;
     }
-    const limit = input.limit ?? SESSION_LIST_SIZE;
+    const limit = input.limit ?? DEFAULT_LIST_LIMIT;
     if (
-      !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_SESSION_LIST_SIZE
+      !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT
     ) {
       throw new OperationFailure(
         "rejected",
@@ -136,12 +200,12 @@ export class V2SessionLists {
       const rows = db.list(
         input,
         cursor,
-        Math.min(limit + 1, MAX_SESSION_LIST_SIZE),
+        Math.min(limit + 1, MAX_LIST_LIMIT),
       );
       items = rows.slice(0, limit);
       if (
         rows.length > limit ||
-        limit === MAX_SESSION_LIST_SIZE && rows.length === limit
+        limit === MAX_LIST_LIMIT && rows.length === limit
       ) next = "sql";
     } else {
       // Native pages are metadata-ordered, not activity-ordered. Each demanded
@@ -152,7 +216,7 @@ export class V2SessionLists {
         const response = await client.read(
           (api) =>
             api.session.list(
-              native ? { cursor: native, limit: MAX_SESSION_LIST_SIZE } : {
+              native ? { cursor: native, limit: MAX_LIST_LIMIT } : {
                 directory: typeof input.parentID === "string"
                   ? undefined
                   : input.directory,
@@ -162,7 +226,7 @@ export class V2SessionLists {
                   : input.parentID
                   ? ids.decode(input.parentID)
                   : undefined,
-                limit: MAX_SESSION_LIST_SIZE,
+                limit: MAX_LIST_LIMIT,
                 order: "desc",
               },
               { signal },

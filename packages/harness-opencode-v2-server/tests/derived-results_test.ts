@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import { derivedValue, type DigestDelta } from "@otk/protocol";
+import { derivedValue } from "../native-derived.ts";
 import {
   OpencodeV2TranscriptDigestSink,
   type V2DigestStorage,
@@ -11,8 +11,10 @@ import { V2NativeDb } from "../native-db.ts";
 import type { V2Client } from "../client.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
-import { DigestScheduler } from "@otk/harness";
-import { Transcript } from "../transcript.ts";
+import { fixtureDigestScheduler } from "../../../tests/support/v2-terminal-reader.ts";
+import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
+
+type DigestDelta = Parameters<V2DigestStorage["write"]>[1];
 
 const id = "opcv2-ses_one";
 const zero = {
@@ -243,20 +245,17 @@ Deno.test("V2 first foreground page returns facts and requests coverage separate
   const f = await fixture(false, false, (id, priority) => {
     factDemands.push([id, priority]);
   }, true);
-  const read = f.sink.readers["opcv2.transcript"]!;
-  const transcript = new Transcript({
+  const read = (
+    input: Parameters<typeof f.sink.readTranscriptFacts>[0],
+    signal: AbortSignal,
+  ) => f.sink.readTranscriptFacts(input, signal);
+  const transcript = legacyTranscriptFixture({
     client: () => f.client,
     policy: cfg().messages,
     publication: testPublication(),
     facts: read,
-    digest: {
-      read() {
-        throw new Error("Unexpected digest read");
-      },
-      release() {},
-      requestTranscriptCoverage(id, priority) {
-        demanded.push([id, priority]);
-      },
+    requestTranscriptCoverage(id, priority) {
+      demanded.push([id, priority]);
     },
     content() {},
     invalidated() {},
@@ -546,17 +545,7 @@ Deno.test("V2 fully indexed idle population schedules no digest work or SQLite w
   const f = await fixture(true), keys: string[] = [];
   const policy = { ...cfg().digest, cpu: 1, background: true, idlems: 1 };
   let steps = 0, helperSteps = 0;
-  const scheduler = new DigestScheduler(policy, {
-    freeMemory: () => Number.MAX_SAFE_INTEGER,
-    sleep: (ms, signal) =>
-      new Promise<void>((resolve, reject) => {
-        const t = setTimeout(resolve, ms);
-        signal.addEventListener("abort", () => {
-          clearTimeout(t);
-          reject(signal.reason);
-        }, { once: true });
-      }),
-  });
+  const scheduler = fixtureDigestScheduler(policy);
   scheduler.register({
     identity: f.sink.identity,
     catalog: f.sink.catalog.bind(f.sink),

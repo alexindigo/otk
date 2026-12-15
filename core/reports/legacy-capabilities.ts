@@ -7,6 +7,7 @@ import {
   type OperationContext,
 } from "@otk/protocol";
 import { requestFactToOp } from "./bridge.ts";
+import { publicReadFailure } from "./read-failure.ts";
 import {
   attachmentReference,
   commandInput,
@@ -36,6 +37,7 @@ interface CallServices {
   result<T>(result: Promise<T>): Promise<T>;
   session(fact: Contract.SessionFact): ContentSession;
   now(): number;
+  withRemovalIntent?(id: string, remove: () => Promise<void>): Promise<void>;
 }
 
 export function declaredMembers(
@@ -76,7 +78,7 @@ function statusIncludes(
 export function additionalCapabilities(
   capabilities: Contract.AdapterCapabilities,
   declared: Declare,
-  { call, read, result, session, now }: CallServices,
+  { call, read, result, session, now, withRemovalIntent }: CallServices,
 ): Harness["capabilities"] {
   const {
     commands,
@@ -214,12 +216,19 @@ export function additionalCapabilities(
           return session(value.session);
         },
         async remove(id, operation) {
-          await result(
-            actions.remove!(
-              { id: id as Contract.SessionID },
-              call(undefined, operation),
-            ),
-          );
+          const context = call(undefined, operation);
+          context.signal.throwIfAborted();
+          const perform = actions.remove!.bind(actions);
+          async function remove() {
+            await result(
+              perform(
+                { id: id as Contract.SessionID },
+                context,
+              ),
+            );
+          }
+          if (withRemovalIntent) await withRemovalIntent(id, remove);
+          else await remove();
         },
         async fork(id, through, operation) {
           const value = await result(
@@ -333,10 +342,16 @@ export function additionalCapabilities(
     ...(images?.list && images.attachment && declared("images.list") &&
       declared("images.attachment") && {
       images: {
-        async list(input, signal) {
+        async list(page, signal) {
+          const input = imageListInput(page);
+          const context = call(signal);
           return imagePage(
-            input.id,
-            await result(images.list!(imageListInput(input), call(signal))),
+            page.id,
+            await result(
+              read("images.list", input, context, function mainRead() {
+                return images.list!(input, context);
+              }),
+            ),
           );
         },
         async attachment({ sessionID, maxBytes, ...ref }, signal) {
@@ -358,10 +373,18 @@ export function additionalCapabilities(
     ...(source?.read && declared("source.read") && {
       source: {
         async getSource(id, ref, signal) {
-          const { source: { kind, preview, bytes, truncated } } = await result(
-            source.read!({ id: id as Contract.SessionID, ref }, call(signal)),
-          );
-          return { kind, preview, bytes, truncated };
+          try {
+            const { source: { kind, preview, bytes, truncated } } =
+              await result(
+                source.read!(
+                  { id: id as Contract.SessionID, ref },
+                  call(signal),
+                ),
+              );
+            return { kind, preview, bytes, truncated };
+          } catch (error) {
+            throw publicReadFailure(error);
+          }
         },
       },
     }),
@@ -379,15 +402,19 @@ export function additionalCapabilities(
         },
         async prepare(target, patch, signal, expected) {
           const workspace = directoryWorkspace(target.directory);
-          const { settings } = await result(
-            projects.read!({ workspace }, call(signal)),
-          );
-          assertProjectEditBase(
-            target,
-            projectSettings(settings),
-            patch,
-            expected,
-          );
+          // Only a compare-and-set needs a value snapshot here. The adapter
+          // validates the target and writable fields before its effect fence.
+          if (expected !== undefined) {
+            const { settings } = await result(
+              projects.read!({ workspace }, call(signal)),
+            );
+            assertProjectEditBase(
+              target,
+              projectSettings(settings),
+              patch,
+              expected,
+            );
+          }
           const input = omitUndefined({
             workspace,
             projectID: target.projectID,

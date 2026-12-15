@@ -1,13 +1,71 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
-import { OpencodeV2ServerAdapter } from "../adapter.ts";
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { assertEquals, assertStrictEquals } from "@std/assert";
+import type { Admission } from "@otk/contract";
+import { createSerializedReview, reviewActivity } from "../activity-review.ts";
+import { registration } from "../registration.ts";
+import { hostedFixture } from "../../../tests/support/hosted-registration.ts";
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
+
+Deno.test("V2 reviews live activity serially and drops a pending review after cancellation", async function reviewUntilAborted() {
+  const controller = new AbortController();
+  const secondWait = Promise.withResolvers<void>();
+  const secondEntered = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let waits = 0;
+  let checks = 0;
+  const review = reviewActivity(controller.signal, async function check() {
+    checks++;
+    entered.resolve();
+    await release.promise;
+  }, function wait(signal) {
+    assertStrictEquals(signal, controller.signal);
+    if (++waits === 1) return Promise.resolve();
+    secondEntered.resolve();
+    return secondWait.promise;
+  });
+  await entered.promise;
+  assertEquals([waits, checks], [1, 1]);
+  release.resolve();
+  await secondEntered.promise;
+  assertEquals([waits, checks], [2, 1]);
+  controller.abort();
+  secondWait.resolve();
+  await review;
+  assertEquals(checks, 1);
+});
+
+Deno.test("V2 wakes the real activity review wait on stream cancellation", async function cancelReviewTimer() {
+  const controller = new AbortController();
+  const review = reviewActivity(controller.signal, function check() {
+    throw new Error("An aborted stream must not review activity");
+  });
+  controller.abort();
+  await review;
+});
+
+Deno.test("createSerializedReview coalesces concurrent runs and aborts on cancel", async () => {
+  const controller = new AbortController();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let runs = 0;
+  const guard = createSerializedReview(controller.signal, async () => {
+    runs++;
+    entered.resolve();
+    await release.promise;
+  });
+  const first = guard.run();
+  const duplicate = guard.run();
+  await entered.promise;
+  assertStrictEquals(first, duplicate);
+  assertEquals(runs, 1);
+  release.resolve();
+  await first;
+  guard.cancel();
+});
 
 test("V2 activity-review uses activity lane and does not block live EventRefresh when parked or background-saturated", async () => {
   const root = await tempDir("v2-activity-review-");
@@ -86,6 +144,9 @@ test("V2 activity-review uses activity lane and does not block live EventRefresh
           },
         });
       }
+      if (path.endsWith("/message")) {
+        return Response.json({ data: [], cursor: {} });
+      }
       if (path === "/api/event") {
         return new Response(
           new ReadableStream({
@@ -96,11 +157,6 @@ test("V2 activity-review uses activity lane and does not block live EventRefresh
                   'data: {"type":"server.connected","data":{}}\n\n',
                 ),
               );
-              request.signal.addEventListener("abort", () => {
-                try {
-                  controller.close();
-                } catch { /* closed */ }
-              }, { once: true });
             },
           }),
           { headers: { "content-type": "text/event-stream" } },
@@ -121,66 +177,32 @@ test("V2 activity-review uses activity lane and does not block live EventRefresh
   // Saturate background admission permanently after startup to prove
   // activity-review runs on the activity lane rather than background.
   let backgroundSaturated = false;
-  const sesA = {
-    id: "ses_a",
-    projectID: "p",
-    location: { directory: "/repo" },
-    title: "Session A",
-    time: { created: 1, updated: 10, busy: 10 },
-  };
-  const digest = {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
-    projects: () => Promise.resolve({ projects: [] }),
-    catalog: () => Promise.reject(new Error("Unexpected catalog")),
-    read(kind: string, input?: { ids?: string[] }) {
-      if (kind === "supervision.terminals") return Promise.resolve([]);
-      if (kind === "opcv2.sessions") {
-        return Promise.resolve(
-          input?.ids?.includes("opcv2-ses_a") ? [sesA] : [],
-        );
-      }
-      return Promise.resolve([]);
-    },
-    admission(
-      signal: AbortSignal,
-      lane: string,
-    ): Promise<() => void> {
+  const admission: Admission = {
+    acquire({ lane }, { signal }) {
       lanes.push(lane);
       if (backgroundSaturated && lane === "background") {
-        return new Promise<() => void>((_resolve, reject) => {
+        return new Promise((_resolve, reject) => {
           signal.addEventListener("abort", () => reject(signal.reason), {
             once: true,
           });
         });
       }
-      return Promise.resolve(() => {});
+      return Promise.resolve({ release() {} });
     },
-    detail: () => Promise.reject(new Error("Unexpected detail")),
-    transcriptMetadata: () => Promise.reject(new Error("Unexpected metadata")),
-    observe() {},
-    scope() {},
-    release() {},
-    deleted: () => Promise.resolve(),
-    deleteIntent: () => Promise.resolve(),
-  } as unknown as ConstructorParameters<typeof OpencodeV2ServerAdapter>[5];
-
-  const adapter = withTestReports(
-    OpencodeV2ServerAdapter,
+  };
+  const host = hostedFixture(
+    registration,
     {
       serviceFile,
       harness: settings.harness,
       messages: settings.messages,
       activityReviewMs: 15,
     },
+    { admission },
     testPublication(settings.messages),
-    undefined,
-    () => {},
-    fetch,
-    digest,
   );
   try {
-    await adapter.core.start(
+    await host.core.start(
       {
         retainedSessions: [],
         connection() {},
@@ -196,7 +218,7 @@ test("V2 activity-review uses activity lane and does not block live EventRefresh
         }) => {
           rows.set(entry.id, entry);
         },
-      } as unknown as Parameters<typeof adapter.core.start>[0],
+      } as unknown as Parameters<typeof host.core.start>[0],
     );
     backgroundSaturated = true;
     // Wait until periodic activity-review fires and parks on /api/session/active
@@ -223,7 +245,7 @@ test("V2 activity-review uses activity lane and does not block live EventRefresh
     assertEquals(rows.get("opcv2-ses_b")?.status, "busy");
   } finally {
     releaseReview.resolve();
-    await adapter.core.stop();
+    await host.core.stop();
     await server.shutdown();
   }
 });

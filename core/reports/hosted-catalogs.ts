@@ -21,15 +21,20 @@ interface CatalogHost {
   models(result: Contract.SessionModelsResult): Legacy.ModelCatalog;
 }
 
+export function catalogAgentColor(
+  color?: string,
+): Legacy.AgentColor | undefined {
+  return color === "accent" || color === "secondary" || color?.startsWith("#")
+    ? color as Legacy.AgentColor
+    : undefined;
+}
+
 function catalogAgent(fact: Contract.DirectoryAgentFact): Legacy.CatalogAgent {
-  const color = fact.color;
   return omitUndefined({
     id: fact.id,
     name: fact.name ?? fact.id,
     description: fact.description,
-    color: color === "accent" || color === "secondary" || color?.startsWith("#")
-      ? color as Legacy.AgentColor
-      : undefined,
+    color: catalogAgentColor(fact.color),
     model: fact.model &&
       { provider: fact.model.provider ?? "", model: fact.model.model },
     primary: fact.primary,
@@ -75,7 +80,11 @@ function catalogEntry<Fact, Value>(
       value: fact.value === undefined ? undefined : convert(fact.value),
     });
   }
-  return omitUndefined({ state: "unavailable", failure });
+  return omitUndefined({
+    state: "unavailable",
+    failure,
+    value: fact.value === undefined ? undefined : convert(fact.value),
+  });
 }
 
 function copyCatalogValue<T>(value: T): T {

@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError } from "@otk/harness";
+import type { NativeSessionView } from "./session-view.ts";
+import { ascendingID } from "./native-identity.ts";
 import {
-  ascendingID,
-  type Capabilities,
-  type ContentSession,
-  type OperationContext,
-  OperationFailure,
-} from "@otk/protocol";
-import { type V2Client, V2HttpFailure } from "./client.ts";
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
+import type { SelectionFact } from "@otk/contract";
+import {
+  type ActionOperation,
+  type V2Client,
+  V2HttpFailure,
+} from "./client.ts";
 import {
   Messages,
   type NativeMessage,
@@ -28,7 +31,7 @@ export async function selectAction(
   client: V2Client,
   raw: NativeSession,
   input: SelectionInput,
-  operation?: OperationContext,
+  operation?: ActionOperation,
 ): Promise<void> {
   const request = deliberateSelection(input);
   await applySelection(client, raw, request, operation, async (raw) => {
@@ -48,11 +51,23 @@ export async function selectAction(
   });
 }
 
+type Revert = NonNullable<NativeSessionView["revert"]>;
+type RevertPrompt = NonNullable<Revert["prompt"]>;
+/** A V2 stage previews only literal text and native history-file references. */
+type NativeRevert = Omit<Revert, "prompt"> & {
+  prompt?: Omit<RevertPrompt, "parts"> & {
+    parts: Extract<
+      RevertPrompt["parts"][number],
+      { kind: "text" } | { kind: "file"; source: "history" }
+    >[];
+  };
+};
+
 const revertRecords = new WeakMap<
   V2Client,
   Map<string, {
     boundaryID: string;
-    record: Promise<NonNullable<ContentSession["revert"]>>;
+    record: Promise<NativeRevert>;
   }>
 >();
 
@@ -61,25 +76,32 @@ export async function revertSession(
   client: V2Client,
   raw: NativeSession,
   signal?: AbortSignal,
-): Promise<ContentSession> {
-  const mapped = mapSession(raw);
+): Promise<Omit<NativeSessionView, "revert"> & { revert?: NativeRevert }> {
+  const { revert, ...mapped } = mapSession(raw);
   let records = revertRecords.get(client);
   if (!records) revertRecords.set(client, records = new Map());
-  if (!raw.revert || !mapped.revert) {
+  if (!raw.revert || !revert) {
     records.delete(raw.id);
     return mapped;
   }
   const boundaryID = raw.revert.messageID;
   const previous = records.get(raw.id);
   if (previous?.boundaryID === boundaryID) {
-    mapped.revert = { ...await previous.record, files: mapped.revert.files };
-    return mapped;
+    return {
+      ...mapped,
+      revert: { ...await previous.record, files: revert.files },
+    };
   }
-  const record = resolveRevert(client, mapped, boundaryID, signal);
+  const record = resolveRevert(
+    client,
+    mapped.id,
+    revert.files,
+    boundaryID,
+    signal,
+  );
   records.set(raw.id, { boundaryID, record });
   try {
-    mapped.revert = await record;
-    return mapped;
+    return { ...mapped, revert: await record };
   } catch (error) {
     if (records.get(raw.id)?.record === record) records.delete(raw.id);
     throw error;
@@ -87,16 +109,17 @@ export async function revertSession(
 }
 async function resolveRevert(
   client: V2Client,
-  mapped: ContentSession,
+  id: string,
+  files: Revert["files"],
   boundaryID: string,
   signal?: AbortSignal,
-): Promise<NonNullable<ContentSession["revert"]>> {
+): Promise<NativeRevert> {
   const messages = new Messages(() => client);
   let cursor: string | undefined, foundBoundary = false;
   const messageIDs: string[] = [];
   let boundary: Extract<NativeMessage, { type: "user" }> | undefined;
   do {
-    const page = await messages.page(mapped.id, SCAN_ROWS, cursor, signal);
+    const page = await messages.page(id, SCAN_ROWS, cursor, signal);
     let found = false;
     for (const message of [...page.items].reverse()) {
       messageIDs.unshift(message.id);
@@ -117,8 +140,8 @@ async function resolveRevert(
       new Error("Revert boundary changed during preview acquisition"),
     );
   }
-  const revert = { boundaryID, messageIDs, files: mapped.revert!.files };
-  let prompt: import("@otk/protocol").HistoryEntry | undefined;
+  const revert = { boundaryID, messageIDs, files };
+  let prompt: NativeRevert["prompt"];
   if (boundary) {
     prompt = {
       input: boundary.text,
@@ -154,33 +177,18 @@ export function isNativeBusy409(cause: unknown): boolean {
 
 export function sessionActions(ports: {
   client(): V2Client;
-  observeResult(
-    client: V2Client,
-    operation?: OperationContext,
-  ): (raw: NativeSession) => void | Promise<void>;
-  removed(
-    client: V2Client,
-    id: string,
-    operation?: OperationContext,
-  ): Promise<void>;
-}): Pick<
-  Capabilities,
-  | "sessionActions"
-  | "sessionArchive"
-  | "revert"
-  | "revertCode"
-  | "restore"
-  | "shell"
-> {
+  observed(raw: NativeSession): void;
+  removed(id: string, operation?: ActionOperation): Promise<void>;
+}) {
   const ordered = <T>(
     id: string,
-    operation: OperationContext | undefined,
+    operation: ActionOperation | undefined,
     run: (client: V2Client) => Promise<T>,
   ) => {
     const client = ports.client();
     return client.sequence(ids.decode(id), () => run(client), operation);
   };
-  const get = (client: V2Client, id: string, operation?: OperationContext) =>
+  const get = (client: V2Client, id: string, operation?: ActionOperation) =>
     waitForRead(
       operation,
       readSessionActivity(
@@ -193,11 +201,10 @@ export function sessionActions(ports: {
   const result = async (
     client: V2Client,
     id: string,
-    observe: ReturnType<typeof ports.observeResult>,
-    operation?: OperationContext,
+    operation?: ActionOperation,
   ) => {
     const raw = await get(client, id, operation);
-    await observe(raw);
+    ports.observed(raw);
     return await waitForRead(
       operation,
       revertSession(client, raw, operation?.signal),
@@ -207,8 +214,7 @@ export function sessionActions(ports: {
     client: V2Client,
     id: string,
     after: number,
-    observe: ReturnType<typeof ports.observeResult>,
-    operation?: OperationContext,
+    operation?: ActionOperation,
   ) => {
     await client.settled(ids.decode(id), operation);
     const settled = await get(client, id, operation);
@@ -222,13 +228,13 @@ export function sessionActions(ports: {
         new Error("Restore execution has not settled"),
       );
     }
-    await observe(settled);
+    ports.observed(settled);
     revertRecords.get(client)?.delete(ids.decode(id));
     return mapSession(settled);
   };
   const runBoundaryUntilIdle = async <T>(
     id: string,
-    operation: OperationContext | undefined,
+    operation: ActionOperation | undefined,
     attempt: (client: V2Client) => Promise<T>,
   ): Promise<T> => {
     const sessionID = ids.decode(id);
@@ -249,16 +255,15 @@ export function sessionActions(ports: {
     }
   };
   const stage = (files: boolean) => ({
-    async revert(id: string, messageID: string, operation?: OperationContext) {
+    async revert(id: string, messageID: string, operation?: ActionOperation) {
       return await runBoundaryUntilIdle(id, operation, async (client) => {
-        const observe = ports.observeResult(client, operation);
         await client.effect((api) =>
           api.session.revert.stage({
             sessionID: ids.decode(id),
             messageID,
             files,
           }), operation);
-        return await result(client, id, observe, operation);
+        return await result(client, id, operation);
       });
     },
   });
@@ -266,21 +271,17 @@ export function sessionActions(ports: {
     revert: stage(false),
     revertCode: stage(true),
     restore: {
-      settle: (id, after, operation) =>
-        ordered(id, operation, (client) =>
-          settleRestore(
-            client,
-            id,
-            after,
-            ports.observeResult(client, operation),
-            operation,
-          )),
-      async restore(id, operation) {
+      settle: (id: string, after: number, operation?: ActionOperation) =>
+        ordered(
+          id,
+          operation,
+          (client) => settleRestore(client, id, after, operation),
+        ),
+      async restore(id: string, operation?: ActionOperation) {
         return await runBoundaryUntilIdle(id, operation, async (client) => {
-          const observe = ports.observeResult(client, operation);
           const raw = await get(client, id, operation);
           if (!raw.revert) {
-            await observe(raw);
+            ports.observed(raw);
             return mapSession(raw);
           }
           // Capture the clear-owned execution watermark BEFORE dispatch. Native clear
@@ -302,12 +303,15 @@ export function sessionActions(ports: {
             (api) => api.session.revert.clear({ sessionID: raw.id }),
             operation,
           );
-          return await settleRestore(client, id, watermark, observe, operation);
+          return await settleRestore(client, id, watermark, operation);
         });
       },
     },
     shell: {
-      async shell(input, operation) {
+      async shell(
+        input: { sessionID: string; messageID?: string; command: string },
+        operation?: ActionOperation,
+      ) {
         return await ordered(input.sessionID, operation, async (client) => {
           const sessionID = ids.decode(input.sessionID),
             messageID = input.messageID ?? ascendingID("msg");
@@ -327,36 +331,38 @@ export function sessionActions(ports: {
       },
     },
     sessionArchive: {
-      async archive(id, archived, operation) {
+      async archive(
+        id: string,
+        archived: boolean,
+        operation?: ActionOperation,
+      ) {
         return await ordered(id, operation, async (client) => {
-          const observe = ports.observeResult(client, operation);
           await client.effect(
             (api) =>
               api.session.update({ sessionID: ids.decode(id), archived }),
             operation,
           );
-          return await result(client, id, observe, operation);
+          return await result(client, id, operation);
         });
       },
     },
     sessionActions: {
-      async rename(id, title, operation) {
+      async rename(id: string, title: string, operation?: ActionOperation) {
         return await ordered(id, operation, async (client) => {
-          const observe = ports.observeResult(client, operation);
           await client.effect(
             (api) => api.session.update({ sessionID: ids.decode(id), title }),
             operation,
           );
-          return await result(client, id, observe, operation);
+          return await result(client, id, operation);
         });
       },
-      remove: (id, operation) =>
-        ordered(
-          id,
-          operation,
-          (client) => ports.removed(client, id, operation),
-        ),
-      async compact(id, _model, operation) {
+      remove: (id: string, operation?: ActionOperation) =>
+        ordered(id, operation, () => ports.removed(id, operation)),
+      async compact(
+        id: string,
+        _model: NonNullable<SelectionFact["model"]>,
+        operation?: ActionOperation,
+      ) {
         return await ordered(id, operation, async (client) => {
           // Native compaction keeps the applied model and variant. A model
           // argument would be a selection change the user never made (2.62).
@@ -368,9 +374,8 @@ export function sessionActions(ports: {
           if (operation) await client.settled(raw.id, operation);
         });
       },
-      async fork(id, through, operation) {
+      async fork(id: string, through?: string, operation?: ActionOperation) {
         return await ordered(id, operation, async (client) => {
-          const observe = ports.observeResult(client, operation);
           const raw = await get(client, id, operation),
             reader = new Messages(() => client);
           let cursor: string | undefined,
@@ -433,7 +438,7 @@ export function sessionActions(ports: {
                 }),
             operation,
           );
-          await observe(fork);
+          ports.observed(fork);
           return mapSession(fork);
         });
       },
@@ -442,7 +447,7 @@ export function sessionActions(ports: {
 }
 
 function waitForRead<T>(
-  operation: OperationContext | undefined,
+  operation: ActionOperation | undefined,
   result: Promise<T>,
 ): Promise<T> {
   return operation?.wait ? operation.wait(result) : result;

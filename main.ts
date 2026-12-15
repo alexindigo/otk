@@ -28,8 +28,10 @@ import {
   agyArgv as standaloneSignInCommand,
   registration as containerAdapter,
 } from "@otk/harness-antigravity-acp";
-import type { InstanceID } from "@otk/contract";
+import type { EnvironmentView, InstanceID } from "@otk/contract";
+import { hostEnvironmentFiles } from "./core/files/environment.ts";
 import { hostContractAdapter } from "./core/reports/host.ts";
+import { hostedAdmission } from "./core/reports/admission.ts";
 import { legacyReportBinding } from "./core/reports/legacy-binding.ts";
 import {
   indexBackground as v1BackgroundIndex,
@@ -40,15 +42,17 @@ import {
 import { TranscriptPublication } from "./core/transcript-publication.ts";
 import { IndexStore } from "./core/index/store.ts";
 import { InstanceDigest } from "./core/digest/runtime.ts";
+import { v2DigestBinding } from "./core/digest/providers.ts";
 import type { ServingDiagnostics } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import {
-  indexBackground as v2BackgroundIndex,
-  opencodeV2ReadCodecs,
-  OpencodeV2ServerAdapter,
+  registration as v2Registration,
   settingsIdentity as v2SettingsIdentity,
 } from "@otk/harness-opencode-v2-server";
-import { hostExternalTools } from "./core/features/host-claude-status.ts";
+import {
+  hostExternalTools,
+  placeToolSignIns,
+} from "./core/features/host-claude-status.ts";
 import {
   applyPathOverrides,
   bindLegacyOther,
@@ -411,9 +415,12 @@ async function compose(
         );
         return dockerConfigForProfile(profile, env, effective);
       },
-      makeInner: primary?.makeInner ?? function noInnerAdapter() {
-        return noHarness;
-      },
+      makeInner: primary
+        ? (_paths, externalTools, environment) =>
+          primary.attach(() => environment(descriptor.id), externalTools)
+        : function noInnerAdapter() {
+          return noHarness;
+        },
       loadTemplates: () => loadContainerTemplates(env),
       pathOverrides: () =>
         programContainers.pathOverrides({ instance: descriptor.id }),
@@ -453,7 +460,6 @@ async function compose(
     const scope: ExecutionScope = profile.owner.kind === "other"
       ? { kind: "other", id: OTHER_CONTAINER_PROGRAM }
       : profile.owner;
-    primary?.publishReads(lifecycle.core);
     const instance = primary
       ? instances.add(descriptor, lifecycle, primary.digest, primary.transcript)
       : new InstanceRuntime(descriptor, lifecycle);
@@ -571,16 +577,13 @@ async function compose(
     const digest = new InstanceDigest(
       instance,
       {
-        reads: opencodeV2ReadCodecs,
-        provider: "opencode-v2-server",
-        background: v2BackgroundIndex({
+        ...v2DigestBinding({
           serviceFile: native.serviceFile,
           db: native.db,
           requestms: cfg.harness.requestms,
           attachments: cfg.attachments,
         }),
         policy: cfg.digest,
-        keepNewerMetadata: true,
       },
       diagnostic,
       diagnostics,
@@ -596,50 +599,42 @@ async function compose(
     }
     let dispatchReportAt = 0;
     const transcript = new TranscriptPublication(cfg.messages);
-    let readSession: Parameters<typeof legacyReportBinding>[0]["readSession"];
-    let readProjects: Parameters<typeof legacyReportBinding>[0]["readProjects"];
-    let readRepair: Parameters<typeof legacyReportBinding>[0]["readRepair"];
-    const binding = legacyReportBinding({
-      publication: transcript,
-      recoveryPolicy: cfg.messages,
-      holdChildren: true,
-      now: Date.now,
-      diagnostic: function reportDiagnostic(value) {
-        diagnostic("warn", `adapter reports (${instance.id})`, value);
-      },
-      readSession: function getSession(id, signal) {
-        return readSession!(id, signal);
-      },
-      readProjects: function getProjects(signal) {
-        return readProjects!(signal);
-      },
-      readRepair: function getRepair(id, message, signal) {
-        return readRepair!(id, message, signal);
-      },
-    });
-    function makeInner(
-      _paths?: unknown,
+    function attach(
+      environment: Parameters<typeof hostContractAdapter>[0]["environment"],
       externalTools?: Parameters<
         Parameters<typeof createDockerHarness>[0]["makeInner"]
       >[1],
     ) {
-      const adapter = new OpencodeV2ServerAdapter(
+      let hostedReport:
+        | Parameters<Parameters<typeof hostContractAdapter>[0]["adapter"]>[0]
+        | undefined;
+      const toolDefinitions = externalTools ??
+        hostExternalTools(standaloneSignInCommand);
+      const toolSignIns = placeToolSignIns(
+        toolDefinitions,
+        function epoch() {
+          return typeof environment === "function"
+            ? environment()?.epoch
+            : environment.epoch;
+        },
+        function changed() {
+          hostedReport?.status({ changed: ["providers"] });
+        },
+      );
+      const registration = v2Registration(
         {
           serviceFile: native.serviceFile,
+          nativeDbPath: native.db,
           harness: cfg.harness,
           messages: cfg.messages,
           digest: cfg.digest,
           catalogs: cfg.catalogs,
           attachments: cfg.attachments,
-          externalTools: externalTools ??
-            hostExternalTools(standaloneSignInCommand),
-          report: binding.report,
+          toolSignIns,
         },
-        transcript,
         "initialService" in native ? native.initialService : undefined,
         (error) => diagnostic("warn", `opencode V2 (${instance.id})`, error),
         fetch,
-        digest.bridge,
         (pressure) => {
           diagnostics?.dispatch?.(pressure, instance.id);
           diagnostics?.section(
@@ -653,17 +648,83 @@ async function compose(
         },
         descriptorPhase(instance.id),
       );
-      readSession = adapter.readReportedSession.bind(adapter);
-      readProjects = adapter.readProjects.bind(adapter);
-      readRepair = adapter.transcript.readRepair.bind(adapter.transcript);
-      binding.bind(adapter.core, adapter.readPageFacts.bind(adapter));
-      return adapter;
+      // This path is the native instance's registered host-side database,
+      // including for a container whose data directory is mounted here.
+      function nativeEnvironment(): EnvironmentView | undefined {
+        const view = typeof environment === "function"
+          ? environment()
+          : environment;
+        if (!view) return;
+        const files = view.facets.files;
+        return {
+          ...view,
+          facets: {
+            ...view.facets,
+            files: {
+              async local(input, call) {
+                if (input.path !== native.db && files) {
+                  return await files.local(input, call);
+                }
+                call.signal.throwIfAborted();
+                if (
+                  input.path !== native.db || !isAbsolute(native.db) ||
+                  !(await Deno.lstat(native.db)).isFile
+                ) throw new Error("V2 native database is not a local file");
+                call.signal.throwIfAborted();
+                return { path: native.db };
+              },
+              shared: files
+                ? files.shared.bind(files)
+                : () => Promise.resolve({}),
+              ...(files?.ignored && { ignored: files.ignored.bind(files) }),
+            },
+          },
+        };
+      }
+      return hostContractAdapter({
+        registration,
+        environment: nativeEnvironment,
+        settings: {},
+        publication: transcript,
+        externalTools: toolSignIns,
+        digest: digest.bridge,
+        async startDigest() {
+          await digest.bridge.start();
+          descriptorPhase(instance.id)?.("digest-worker-online");
+        },
+        adapterStorage: () => digest.bridge.adapterStorage,
+        adapter(report, ports) {
+          hostedReport = report;
+          return registration.create({
+            instanceID: instance.id as InstanceID,
+            report,
+            get storage() {
+              return ports.storage;
+            },
+            get catalogSnapshots() {
+              return ports.catalogSnapshots;
+            },
+            admission: hostedAdmission(
+              digest.bridge.admission.bind(digest.bridge),
+            ),
+            log({ text }) {
+              diagnostic("info", text);
+            },
+          });
+        },
+        bridgeDeps: {
+          recoveryPolicy: cfg.messages,
+          now: Date.now,
+          diagnostic(value) {
+            diagnostic("warn", `adapter reports (${instance.id})`, value);
+          },
+        },
+      });
     }
     return {
       digest,
-      makeInner,
+      attach,
       transcript,
-      publishReads: binding.publishReads,
     };
   }
   function descriptorPhase(id: string): StartupPhase | undefined {
@@ -743,12 +804,20 @@ async function compose(
       transcript,
     );
   } else {
-    const { digest, makeInner, transcript } = v2(instance);
+    const { digest, attach, transcript } = v2(instance);
+    const environment: EnvironmentView = {
+      id: instance.id,
+      epoch: 0,
+      facets: {
+        ...(home && isAbsolute(home) && { home: { path: home } }),
+        files: hostEnvironmentFiles(),
+      },
+    };
     instances = new InstanceRegistry<
       AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
     >(
       { ...instance, adapterKind: hostAdapterKinds.second.kind },
-      makeInner(),
+      attach(environment),
       digest,
       true,
       transcript,

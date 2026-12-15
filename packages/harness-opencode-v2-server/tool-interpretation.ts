@@ -1,12 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { parseDiff } from "@otk/content";
-import type { FileDiff, ToolBase, ToolCall } from "@otk/protocol";
+import { nativeDiff, type NativeFileDiff as FileDiff } from "./native-diff.ts";
+import type {
+  DiagnosticFact,
+  QuestionOptionFact,
+  TodoFact,
+  ToolCallFact,
+  ToolResultItemFact,
+} from "@otk/contract";
 import { stripVTControlCharacters } from "node:util";
 import type { NativeMessage } from "./messages.ts";
 import { optionalSessionID } from "./ids.ts";
-import { fileLanguage } from "@otk/content";
 import { toolContent } from "./tool-results.ts";
 import { nativeSource } from "./native-source.ts";
+import type { HelperSummary } from "./native-derived.ts";
 
 const record = (v: unknown): Record<string, unknown> =>
   v && typeof v === "object" && !Array.isArray(v)
@@ -29,6 +35,65 @@ const preview = (v: unknown): string =>
 type Tool = Extract<NativeMessage, { type: "assistant" }>["content"][number] & {
   type: "tool";
 };
+const todoStates = [
+  "pending",
+  "in_progress",
+  "completed",
+  "cancelled",
+] as const;
+type ToolFields<K extends keyof ToolCallFact> = Required<Pick<ToolCallFact, K>>;
+type Diagnostic = Omit<DiagnosticFact, "severity"> & {
+  severity: "error" | "warning" | "info" | "hint";
+};
+type Question =
+  & Omit<NonNullable<ToolCallFact["questions"]>[number], "options">
+  & {
+    options: Required<Pick<QuestionOptionFact, "label" | "description">>[];
+  };
+type Todo = Omit<TodoFact, "status"> & { status: typeof todoStates[number] };
+type NativeToolBase =
+  & Omit<
+    ToolCallFact,
+    | "kind"
+    | "status"
+    | "children"
+    | "childSessionID"
+    | "outputContent"
+    | "files"
+    | "diagnostics"
+    | "items"
+    | "questions"
+  >
+  & {
+    status: "pending" | "running" | "completed" | "error" | "denied";
+    children?: NativeToolCall[];
+    childSessionID?: ReturnType<typeof optionalSessionID>;
+    outputContent?: Exclude<ReturnType<typeof toolContent>, { kind: "blocks" }>;
+    outputItems?: ToolResultItemFact[];
+  };
+type NativeToolCall =
+  & NativeToolBase
+  & (
+    | ({ tool: "bash" } & ToolFields<"command" | "output">)
+    | ({ tool: "task"; progress?: HelperSummary } & ToolFields<"description">)
+    | ({ tool: "read" } & ToolFields<"path" | "loaded">)
+    | { tool: "search"; mode: "glob" | "grep" | "list" }
+    | (
+      & { tool: "edit"; files: FileDiff[]; diagnostics: Diagnostic[] }
+      & ToolFields<"path">
+    )
+    | (
+      & { tool: "write"; diagnostics: Diagnostic[] }
+      & ToolFields<"path" | "content">
+    )
+    | { tool: "patch"; files: FileDiff[] }
+    | ({ tool: "fetch" } & ToolFields<"url">)
+    | ({ tool: "websearch" } & ToolFields<"query">)
+    | ({ tool: "skill" } & ToolFields<"name">)
+    | { tool: "todo"; items: Todo[] }
+    | { tool: "question"; questions: Question[] }
+    | ({ tool: "external" } & ToolFields<"name" | "summary">)
+  );
 
 /** Native versions do not determine a history's dialect: migrated calls coexist
  * with current calls. All consumers ask this owner, retaining sourceName. */
@@ -125,7 +190,7 @@ export function toolProgress(
     startedAt: millis(created),
   };
 }
-export function mapTool(tool: Tool, messageID?: string): ToolCall {
+export function mapTool(tool: Tool, messageID?: string): NativeToolCall {
   const state = tool.state;
   const { name, input, metadata: meta, child, title } = interpretTool(
     tool.name,
@@ -146,18 +211,18 @@ export function mapTool(tool: Tool, messageID?: string): ToolCall {
   const nested = name === "execute" && Array.isArray(meta.toolCalls)
     ? meta.toolCalls
     : [];
-  const children = nested.map((value, index): ToolCall => {
+  const children = nested.map((value, index) => {
     const child = record(value), failed = child.status === "error";
     return {
-      tool: "external",
+      tool: "external" as const,
       callID: `${tool.id}:nested:${index}`,
       name: text(child.tool) ?? "Call",
       summary: "",
       status: failed
-        ? "error"
+        ? "error" as const
         : child.status === "running"
-        ? "running"
-        : "completed",
+        ? "running" as const
+        : "completed" as const,
       ...(failed
         ? {
           failure: {
@@ -187,7 +252,19 @@ export function mapTool(tool: Tool, messageID?: string): ToolCall {
         output,
       ) ?? "Script failed"
       : undefined);
-  const base: ToolBase = {
+  const status = state.status === "streaming"
+    ? "pending"
+    : state.status === "error" && declined
+    ? "denied"
+    : state.status;
+  const outputContent = toolContent(
+    name,
+    "content" in state ? state.content : undefined,
+    input,
+    meta,
+    messageID === undefined ? undefined : { messageID, toolID: tool.id },
+  );
+  const base: NativeToolBase = {
     callID: tool.id,
     source: nativeSource("tool", tool),
     ...(resultFailure !== undefined
@@ -195,11 +272,7 @@ export function mapTool(tool: Tool, messageID?: string): ToolCall {
       : {}),
     ...(children.length ? { children } : {}),
     sourceName: tool.name,
-    status: state.status === "streaming"
-      ? "pending"
-      : state.status === "error" && declined
-      ? "denied"
-      : state.status,
+    status,
     title,
     time: {
       start: millis(tool.time.ran ?? tool.time.created),
@@ -210,13 +283,9 @@ export function mapTool(tool: Tool, messageID?: string): ToolCall {
       ? text(error.message) ?? text(error._tag) ?? "Native operation failed"
       : undefined,
     output,
-    outputContent: toolContent(
-      name,
-      "content" in state ? state.content : undefined,
-      input,
-      meta,
-      messageID === undefined ? undefined : { messageID, toolID: tool.id },
-    ),
+    ...(outputContent?.kind === "blocks"
+      ? { outputItems: outputContent.items }
+      : { outputContent }),
     ...(childSessionID ? { childSessionID } : {}),
   };
   const path = text(input.path) ?? "";
@@ -224,7 +293,7 @@ export function mapTool(tool: Tool, messageID?: string): ToolCall {
     case "bash":
       return {
         ...base,
-        tool: "bash",
+        tool: "bash" as const,
         command: text(input.command) ?? "",
         description: text(input.description),
         cwd: text(input.cwd),
@@ -234,7 +303,7 @@ export function mapTool(tool: Tool, messageID?: string): ToolCall {
     case "task":
       return {
         ...base,
-        tool: "task",
+        tool: "task" as const,
         agent: text(input.agent),
         description: text(input.description) ?? "",
         duration: base.time.end !== undefined && base.time.start !== undefined
@@ -245,8 +314,8 @@ export function mapTool(tool: Tool, messageID?: string): ToolCall {
       if (base.outputContent?.kind === "paths") {
         return {
           ...base,
-          tool: "search",
-          mode: "list",
+          tool: "search" as const,
+          mode: "list" as const,
           path,
           matches: base.outputContent.truncated
             ? undefined
@@ -256,8 +325,8 @@ export function mapTool(tool: Tool, messageID?: string): ToolCall {
       if (record(meta.display).type === "directory") {
         return {
           ...base,
-          tool: "search",
-          mode: "list",
+          tool: "search" as const,
+          mode: "list" as const,
           path,
           matches: typeof record(meta.display).totalEntries === "number"
             ? record(meta.display).totalEntries as number
@@ -266,7 +335,7 @@ export function mapTool(tool: Tool, messageID?: string): ToolCall {
       }
       return {
         ...base,
-        tool: "read",
+        tool: "read" as const,
         path,
         offset: typeof input.offset === "number" ? input.offset : undefined,
         limit: typeof input.limit === "number" ? input.limit : undefined,
@@ -277,7 +346,7 @@ export function mapTool(tool: Tool, messageID?: string): ToolCall {
     case "edit":
       return {
         ...base,
-        tool: "edit",
+        tool: "edit" as const,
         path,
         files: mapFileDiffs(
           meta.files ??
@@ -290,16 +359,15 @@ export function mapTool(tool: Tool, messageID?: string): ToolCall {
     case "write":
       return {
         ...base,
-        tool: "write",
+        tool: "write" as const,
         path,
         content: text(input.content) ?? "",
-        lang: fileLanguage(path),
         diagnostics: [],
       };
     case "patch":
       return {
         ...base,
-        tool: "patch",
+        tool: "patch" as const,
         files: mapFileDiffs(meta.files, text(input.patchText)),
       };
     case "glob":
@@ -307,7 +375,7 @@ export function mapTool(tool: Tool, messageID?: string): ToolCall {
     case "list":
       return {
         ...base,
-        tool: "search",
+        tool: "search" as const,
         mode: name,
         path: text(input.path),
         pattern: text(input.pattern),
@@ -320,39 +388,33 @@ export function mapTool(tool: Tool, messageID?: string): ToolCall {
     case "webfetch":
       return {
         ...base,
-        tool: "fetch",
+        tool: "fetch" as const,
         url: text(input.url) ?? "",
         format: text(input.format),
       };
     case "websearch":
       return {
         ...base,
-        tool: "websearch",
+        tool: "websearch" as const,
         query: text(input.query) ?? "",
         provider: text(input.provider),
       };
     case "skill":
       return {
         ...base,
-        tool: "skill",
+        tool: "skill" as const,
         name: text(input.id) ?? text(input.name) ?? "",
       };
     case "todowrite":
       return {
         ...base,
-        tool: "todo",
+        tool: "todo" as const,
         items: Array.isArray(input.todos)
           ? input.todos.flatMap((v) => {
             const t = record(v);
-            return typeof t.content === "string" &&
-                ["pending", "in_progress", "completed", "cancelled"].includes(
-                  String(t.status),
-                )
-              ? [{
-                content: t.content,
-                status: t.status as import("@otk/protocol").Todo["status"],
-                priority: text(t.priority),
-              }]
+            const status = todoStates.find((status) => status === t.status);
+            return typeof t.content === "string" && status !== undefined
+              ? [{ content: t.content, status, priority: text(t.priority) }]
               : [];
           })
           : [],
@@ -360,7 +422,7 @@ export function mapTool(tool: Tool, messageID?: string): ToolCall {
     case "question":
       return {
         ...base,
-        tool: "question",
+        tool: "question" as const,
         questions: Array.isArray(input.questions)
           ? input.questions.flatMap((value, index) => {
             const q = record(value),
@@ -393,7 +455,7 @@ export function mapTool(tool: Tool, messageID?: string): ToolCall {
     default:
       return {
         ...base,
-        tool: "external",
+        tool: "external" as const,
         name: tool.name,
         summary: base.title ?? "",
         input: preview(state.input),
@@ -444,7 +506,7 @@ export function mapFileDiffs(value: unknown, patchText?: string): FileDiff[] {
           ? legacy[String(file.type)]
           : "unknown";
       const parsed = typeof file.patch === "string"
-        ? parseDiff(file.patch)
+        ? nativeDiff(file.patch)
         : [];
       const moved = [...moves].find(([target]) =>
         path === target || path.endsWith("/" + target)

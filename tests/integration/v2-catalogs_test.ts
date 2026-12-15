@@ -1,25 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { testPublication } from "../support/transcript-publication.ts";
+import { hostEnvironmentFiles } from "../../core/files/environment.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
 import { assert, assertEquals, assertFalse, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import {
   discoverV2,
   HistoryReader,
-  OpencodeV2ServerAdapter,
+  registration,
   V2Client,
 } from "@otk/harness-opencode-v2-server";
 import {
   arrayReadCodec,
   historyAttachmentCodec,
   ProviderHistory,
+  type ProviderReaders,
   type ProviderReadKinds,
   type ProviderReadOptions,
   type ProviderReadPort,
 } from "@otk/harness";
+import { hostedFailure } from "../../core/reports/contract-failure.ts";
 import { OperationFailure } from "@otk/protocol";
 import { cfg } from "../support/config.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
@@ -80,8 +81,8 @@ for line in sys.stdin:
       const refreshed = Promise.withResolvers<void>();
       const parked = Promise.withResolvers<void>();
       let reads = 0;
-      const adapter = withTestReports(
-        OpencodeV2ServerAdapter,
+      const adapter = hostedFixture(
+        registration,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
@@ -89,13 +90,16 @@ for line in sys.stdin:
           digest: settings.digest,
           catalogs: settings.catalogs,
         },
+        {},
         testPublication(settings.messages),
         undefined,
         () => {},
         async (input, init) => {
           const path = new URL(String(input)).pathname;
           if (path === "/api/config" && reads === 1) {
-            adapter.catalogs!.catalogs.invalidate(native.directory, ["models"]);
+            adapter.native.catalogs!.catalogs.invalidate(native.directory, [
+              "models",
+            ]);
           }
           if (path === "/api/model" && ++reads === 2) {
             parked.resolve();
@@ -115,7 +119,7 @@ for line in sys.stdin:
         bootstrapComplete: () => {},
         invalidate: () => {},
       });
-      const catalogs = adapter.catalogs!.catalogs;
+      const catalogs = adapter.native.catalogs!.catalogs;
       const saved: string[] = [];
       catalogs.bindSnapshots({
         read: () =>
@@ -231,13 +235,24 @@ Deno.test({
         },
       });
       const target = await native.createSession(), settings = cfg();
-      const adapter = withTestReports(OpencodeV2ServerAdapter, {
-        serviceFile: native.serviceFile,
-        harness: settings.harness,
-        messages: settings.messages,
-        digest: settings.digest,
-        catalogs: settings.catalogs,
-      }, testPublication(settings.messages));
+      const adapter = hostedFixture(
+        registration,
+        {
+          serviceFile: native.serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+          digest: settings.digest,
+          catalogs: settings.catalogs,
+        },
+        {
+          environment: {
+            id: "host",
+            epoch: 1,
+            facets: { files: hostEnvironmentFiles() },
+          },
+        },
+        testPublication(settings.messages),
+      );
       resources().defer("catalog adapter", () => adapter.core.stop());
       await adapter.core.start({
         connection: () => {},
@@ -249,7 +264,7 @@ Deno.test({
         invalidate: () => {},
       });
       assertFalse(Object.hasOwn(adapter.capabilities, "resources"));
-      const services = adapter.catalogs!;
+      const services = adapter.native.catalogs!;
       const models = await adapter.capabilities.models!.listModels(target.id);
       const model = models.providers.find((provider) => provider.id === "fake")!
         .models.find((model) => model.id === "scripted")!;
@@ -364,7 +379,7 @@ Deno.test({
         reads++;
         return db;
       }, cfg().attachments);
-      const readers = reader.readers();
+      const readers: ProviderReaders = reader.readers();
       const port: ProviderReadPort = {
         async read<K extends keyof ProviderReadKinds>(
           kind: K,
@@ -373,10 +388,14 @@ Deno.test({
         ): Promise<ProviderReadKinds[K]["result"]> {
           const run = readers[kind];
           if (!run) throw new Error("Test read not selected");
-          return await run(
-            input,
-            options.signal ?? new AbortController().signal,
-          );
+          try {
+            return await run(
+              input,
+              options.signal ?? new AbortController().signal,
+            );
+          } catch (error) {
+            throw hostedFailure(error);
+          }
         },
         release: () => {},
       };
