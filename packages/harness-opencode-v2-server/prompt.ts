@@ -29,6 +29,13 @@ import { submissionID } from "./submission-id.ts";
 type NativeInput = Parameters<OpenCodeClient["session"]["prompt"]>[0];
 type Prepared = Pick<NativeInput, "text" | "files" | "agents">;
 
+/** Bound best-effort post-admission work to the client's finite request budget. */
+export function postAdmissionBudget(
+  client: Pick<V2Client, "requestms">,
+): number {
+  return client.requestms;
+}
+
 /** All input validation/preparation precedes every native selection effect. */
 export async function preparePrompt(
   parts: readonly PromptPart[],
@@ -457,8 +464,9 @@ export class V2Prompt implements PromptCapability {
     operation?: OperationContext,
   ): Promise<void> {
     try {
-      await client.effect(
+      await client.boundedEffect(
         (api) => api.session.background({ sessionID }),
+        postAdmissionBudget(client),
         operation,
       );
     } catch (cause) {

@@ -559,3 +559,46 @@ Deno.test("V2 last prompt check can read native state without dispatching the pr
   assertEquals([reads, checks, attempts], [1, 1, 0]);
   await client.join();
 });
+
+Deno.test("V2 boundedEffect aborts unresponsive effects at its deadline without aborting client or operation signals", async () => {
+  const clientSignal = new AbortController().signal;
+  const opSignal = new AbortController().signal;
+  let aborted = false;
+  const client = new V2Client(
+    service,
+    1000,
+    clientSignal,
+    (_input, options) =>
+      new Promise<Response>((_resolve, reject) => {
+        options!.signal!.addEventListener(
+          "abort",
+          () => {
+            aborted = true;
+            reject(options!.signal!.reason);
+          },
+          { once: true },
+        );
+      }),
+  );
+  const operation: OperationContext = {
+    signal: opSignal,
+    key: { key: "key", clientID: "client", window: "window" },
+    progress() {},
+    beforeEffect: () => Promise.resolve(),
+    checkpoint: () => Promise.resolve(),
+  };
+  const failure = await assertRejects(
+    () =>
+      client.boundedEffect(
+        (api) => api.session.background({ sessionID: "ses_one" }),
+        25,
+        operation,
+      ),
+    OperationFailure,
+  );
+  assertEquals(failure.outcome, "unknown");
+  assertEquals(aborted, true);
+  assertEquals(clientSignal.aborted, false);
+  assertEquals(opSignal.aborted, false);
+  await client.join();
+});
