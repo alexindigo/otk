@@ -63,6 +63,7 @@ import {
   createDockerHarness,
   createMaterializedDockerProfile,
   dockerConfigForProfile,
+  dockerPaths,
   type DockerProfile,
   editPathOverrides,
   effectiveContainerPaths,
@@ -71,6 +72,7 @@ import {
   loadContainerTemplates,
   type LoadedContainerTemplate,
   mergePathOverrides,
+  promoteDockerProfile,
   protectedContainerPaths,
   recordedDockerConfig,
   recordedDockerProfiles,
@@ -308,6 +310,7 @@ async function compose(
           : "Cannot resolve container paths";
       }
     },
+    normalize: normalizePath,
   };
   phase?.("templates-loaded");
   const registrations = [
@@ -401,6 +404,7 @@ async function compose(
       attachOnly: true,
       recordPlaceEpoch: placeEpochs.record.bind(placeEpochs),
       async initialConfig() {
+        templates = await loadContainerTemplates(env);
         const choice = findTemplate(profile.templateSnapshot.name);
         const overrides = programContainers.pathOverrides({
           instance: profile.key,
@@ -527,6 +531,13 @@ async function compose(
       generation: profile.generation,
       template: profile.templateSnapshot.name,
       templateLabel: profile.templateSnapshot.label,
+      staged: profile.staged,
+      privateHome: dockerPaths(descriptor.docker).home,
+      ...(profile.key === OTHER_CONTAINER_PROGRAM ? {} : {
+        promoteProfile: async () => {
+          await promoteDockerProfile(profile);
+        },
+      }),
     }, recorded);
   }
   const programContainers: ProgramContainerRuntime =
@@ -535,8 +546,9 @@ async function compose(
       templates.map(programTemplate),
       undefined,
       containersEnabled
-        ? async ({ scope, template }, generation, signal, paths) => {
+        ? async ({ scope, template }, generation, signal, paths, options) => {
           if (!paths) throw new Error("Container path storage is not ready");
+          templates = await loadContainerTemplates(env);
           const choice = findTemplate(template);
           let recipe = choice.template;
           try {
@@ -562,7 +574,11 @@ async function compose(
             generation,
             cfg.state.path,
             env,
-            { signal, materialize: paths.materialize },
+            {
+              signal,
+              materialize: paths.materialize,
+              ...(options?.staged ? { staged: true } : {}),
+            },
           );
           signal.throwIfAborted();
           return bindProfile(profile);

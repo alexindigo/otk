@@ -343,6 +343,7 @@ export {
   type SigningPickerView,
 } from "./signing.ts";
 export type { ExecutionIndicator } from "./execution-owner.ts";
+export * from "./container-drain.ts";
 export type {
   PendingCreationTarget,
   PendingTaskMember,

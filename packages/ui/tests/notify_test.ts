@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import {
+  activeFailureSignature,
   CommandHub,
   createEntityStateStore,
   type EntryChanges,
   NotificationHub,
   operationFailure,
+  operationFailureNote,
+  RequestFailure,
   type SidecarConnection,
 } from "@otk/client";
 import {
@@ -377,6 +380,103 @@ Deno.test("toast consumer keeps keyed active/error replacements past old transie
     assertEquals(toast.model.state.items.map((item) => item.note.id), [
       "input",
     ]);
+  } finally {
+    hub.stop();
+    toast.stop();
+  }
+});
+
+Deno.test("identical active failure notices coalesce into one toast across all failure kinds while distinct failures stay separate", () => {
+  const hub = new NotificationHub(
+    () => ({ channels: ["toast"] }),
+    async () => {},
+    (error) => {
+      throw error;
+    },
+  );
+  const toast = registerToastChannel(hub);
+  const publishFailure = (
+    code: string,
+    reason: string,
+    directory: string,
+    action = "sessions.list",
+    outcome?: "rejected" | "unavailable",
+  ) => {
+    const note = operationFailureNote(
+      operationFailure(
+        new RequestFailure({
+          code,
+          retry: "none",
+          diagnosticID: crypto.randomUUID(),
+          facts: {
+            action,
+            ...(outcome ? { outcome } : {}),
+            target: { sidecarId: "local", directory },
+            reason,
+          },
+        }),
+      ),
+    )!;
+    hub.publish(note);
+  };
+  try {
+    // 10 identical provider-auth failures on the same project coalesce to 1 toast.
+    assertEquals(
+      activeFailureSignature({
+        id: "info-1",
+        kind: "info",
+        title: "Info",
+        actions: [],
+      }),
+      undefined,
+    );
+    for (let i = 0; i < 10; i++) {
+      publishFailure(
+        "provider-auth",
+        "Sign in to provider in Settings > Providers",
+        "/projects/otk",
+      );
+    }
+    assertEquals(toast.model.state.items.length, 1);
+    assertEquals(toast.model.remaining().length, 0);
+
+    // Identical warning/unavailable failures also coalesce into 1 toast.
+    for (let i = 0; i < 5; i++) {
+      publishFailure(
+        "native.unavailable",
+        "The agent is unavailable.",
+        "/projects/otk",
+        "sessions.list",
+        "unavailable",
+      );
+    }
+    assertEquals(toast.model.state.items.length, 2);
+
+    // Distinct project, distinct operation, or distinct error code stay separate.
+    publishFailure(
+      "provider-auth",
+      "Sign in to provider in Settings > Providers",
+      "/projects/other",
+    );
+    publishFailure(
+      "native.rejected",
+      "Permission denied",
+      "/projects/otk",
+      "project.update",
+    );
+    assertEquals(toast.model.state.items.length, 4);
+    assertEquals(toast.model.remaining().length, 1);
+
+    // Dismissing an active notice allows a later identical failure to appear again.
+    toast.model.state.items[0].delivery.dismiss();
+    assertEquals(toast.model.state.items.length, 3);
+    publishFailure(
+      "native.rejected",
+      "Permission denied",
+      "/projects/otk",
+      "project.update",
+    );
+    assertEquals(toast.model.state.items.length, 4);
   } finally {
     hub.stop();
     toast.stop();

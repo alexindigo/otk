@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertStrictEquals } from "@std/assert";
-import { Rpc } from "@otk/client";
+import { RequestFailure, Rpc } from "@otk/client";
 import type {
   IntentIdentity,
   SessionListInput,
@@ -448,6 +448,71 @@ Deno.test("reactivating an invalidated inactive list cannot join its old in-flig
     finish(1, "Current hierarchy");
     await tick();
     assertEquals(list.items[0].title, "Current hierarchy");
+  } finally {
+    owner.stop();
+    rpc.close();
+  }
+});
+
+Deno.test("non-retryable provider-auth failure stops automatic sessions.changed retries until explicit retry or reconnect", async () => {
+  const rpc = new Rpc(() => {});
+  let calls = 0;
+  let signedOut = true;
+  rpc.call = (_method, _input, options) => {
+    calls++;
+    const intent = (options as { intent: IntentIdentity }).intent;
+    if (signedOut) {
+      return Promise.reject(
+        new RequestFailure({
+          code: "provider-auth",
+          retry: "none",
+          diagnosticID: `diag-${calls}`,
+          facts: { reason: "Sign in to provider in Settings > Providers" },
+        }),
+      ) as never;
+    }
+    return Promise.resolve({
+      items: [{
+        id: "ok",
+        directory: "/otk",
+        title: "Healthy",
+        timeCreated: 1,
+      }],
+      older: null,
+      load: {
+        id: intent.key,
+        scope: { kind: "project-sessions", directory: "/otk" },
+        boundary: { kind: "page", limit: 20 },
+        generation: "source",
+        revision: 1,
+        state: "complete",
+      },
+    }) as never;
+  };
+  const owner = createSessionLists(rpc, () => 1);
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  try {
+    const list = owner.get({ directory: "/otk" });
+    await tick();
+    assertEquals(calls, 1);
+    assertEquals(list.readout.tag, "failed");
+
+    // Repeated sessions.changed frames for the same project do not re-fire
+    // sessions.list while a non-retryable provider-auth failure is active.
+    for (let i = 0; i < 5; i++) {
+      owner.receive({ t: "sessions.changed", directory: "/otk" });
+      await tick();
+    }
+    assertEquals(calls, 1);
+
+    // Explicit user Retry runs again and recovers cleanly once signed in.
+    signedOut = false;
+    assert(list.readout.tag === "failed" && list.readout.cause.action);
+    list.readout.cause.action.run();
+    await tick();
+    assertEquals(calls, 2);
+    assertEquals(list.readout.tag, "ready");
+    assertEquals(list.items.map((item) => item.id), ["ok"]);
   } finally {
     owner.stop();
     rpc.close();

@@ -6,6 +6,7 @@ import {
   AdapterSettingsStore,
   CatalogSnapshots,
   Checkouts,
+  ContainerDrainsStore,
   Finishes,
   Frecency,
   HeldTranscripts,
@@ -86,6 +87,7 @@ import {
 import type { SectionObserver } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import type { ProgramContainerRuntime } from "./core/features/program-container-runtime.ts";
+import { ContainerDrainCoordinator } from "./core/features/container-drain.ts";
 import { SigningBroker } from "./core/features/signing-broker.ts";
 import { SigningPeers } from "./core/peers/pool.ts";
 import { WebSocketPeerTransport } from "./core/peers/websocket.ts";
@@ -185,6 +187,7 @@ export async function startApplication(
   let closePreparedStorage: (() => Promise<void>) | undefined;
   let terminals: TerminalHost | undefined;
   let terminalSockets: TerminalMux | undefined;
+  let drains: ContainerDrainCoordinator | undefined;
   let core: CoreServer | undefined;
   type Attempt = (release: () => unknown) => Promise<void>;
   // Owned by composition until passed to startCore, which joins its own rollback.
@@ -204,7 +207,8 @@ export async function startApplication(
     closePreparedStorage = () => store.closeAsync();
     if (!options.store) options.phase?.("otk-store-open-migrated");
     options.bindPlaceEpochs?.(new PlaceEpochsStore(store));
-    options.bindProfileInstances?.(new ProfileInstancesStore(store));
+    const profileInstancesStore = new ProfileInstancesStore(store);
+    options.bindProfileInstances?.(profileInstancesStore);
     const index = options.index ?? new IndexStore();
     const ownership = new OwnershipMap(new SessionOwners(store), diagnostic);
     const heldTranscripts = new HeldTranscriptWindow(
@@ -536,11 +540,12 @@ export async function startApplication(
     if (catalogs) sources.push(catalogs);
     registerResources(rpc);
     const runtimes = [...instances.values()];
+    const permissionStore = new PermissionStore(store);
     const approvals = instances.expandable || runtimes.some((owner) =>
         owner.harness.capabilities.permissions
       )
       ? new PermissionFeature(
-        new PermissionStore(store),
+        permissionStore,
         index,
         backend.capabilities.permissions,
         instances,
@@ -673,6 +678,41 @@ export async function startApplication(
             operationDiagnostic(diagnostic, "terminal.attach", id, error),
         ),
     );
+    if (containers?.configured()) {
+      drains = new ContainerDrainCoordinator({
+        store: new ContainerDrainsStore(store),
+        runtime: containers,
+        instances,
+        ownership,
+        index,
+        migrating: rpc.migrating,
+        directory: heldTranscripts.directory,
+        heldTranscripts: heldTranscripts.store,
+        permissions: permissionStore,
+        profileInstances: profileInstancesStore,
+        promptLedger,
+        requests: new Requests(store),
+        forms,
+        terminals: terminals.tracking,
+        hydrateTarget: (instanceID, ids, signal) => {
+          const bridge = digests.bridges.get(instanceID);
+          if (bridge) {
+            return bridge.hydrate(
+              ids,
+              signal ?? new AbortController().signal,
+              true,
+            );
+          }
+          return instances.get(instanceID)?.harness.core.hydrate?.(
+            ids,
+            signal,
+          ) ?? Promise.resolve();
+        },
+        diagnostic,
+      });
+      inbox.programs?.bindDrains(drains);
+      await drains.resume();
+    }
     const legacyTextSize = readRetiredPreference(store.connection, "textSize");
     const starting = startCore({
       cfg,
@@ -738,6 +778,7 @@ export async function startApplication(
           const failures: unknown[] = [];
           for (
             const release of [
+              () => drains?.close(),
               () => terminalSockets!.stop(),
               () => terminals!.tracking.stop(),
               () => inbox.stopDependencies(),
@@ -765,6 +806,7 @@ export async function startApplication(
         failures.push(failure);
       }
     };
+    await attempt(() => drains?.close());
     await attempt(() => terminalSockets?.stop());
     await attempt(() => terminals?.stop());
     await rollbackPrepared?.(attempt);

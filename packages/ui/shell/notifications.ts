@@ -244,18 +244,19 @@ export function applicationNotifications(input: {
     };
     const published = (previous && hub.replace(previous, next)) ??
       hub.publish(next);
-    receiptsByOccurrence.set(note.id, published);
+    receiptsByOccurrence.set(published.id, published);
     return () => {
       if (
-        receiptsByOccurrence.get(note.id)?.dismissalKey !== note.dismissalKey
+        receiptsByOccurrence.get(published.id)?.dismissalKey !==
+          published.dismissalKey
       ) {
         return;
       }
-      receiptsByOccurrence.delete(note.id);
+      receiptsByOccurrence.delete(published.id);
       recovery.delete(note.id);
       recovery.delete(`${note.id}/discard`);
       recovery.delete(`${note.id}/dismiss`);
-      hub.retract(note.id);
+      hub.retract(published.id);
     };
   };
   /** Location and the link to a retained record, shared by every notice. */

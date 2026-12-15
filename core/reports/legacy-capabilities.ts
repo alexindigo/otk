@@ -75,6 +75,25 @@ function statusIncludes(
   return name === "sessions.create.create" && status.has("sessions.create");
 }
 
+function importOutcome(
+  value: string,
+):
+  | "imported"
+  | "conflict-existing"
+  | "conflict-message"
+  | "rejected"
+  | "unknown" {
+  switch (value) {
+    case "imported":
+    case "conflict-existing":
+    case "conflict-message":
+    case "rejected":
+      return value;
+    default:
+      return "unknown";
+  }
+}
+
 export function additionalCapabilities(
   capabilities: Contract.AdapterCapabilities,
   declared: Declare,
@@ -87,6 +106,7 @@ export function additionalCapabilities(
     history,
     questions,
     "sessions.actions": actions,
+    "sessions.transfer": transfer,
     revert,
     "revert.code": code,
     restore,
@@ -249,6 +269,54 @@ export function additionalCapabilities(
             ),
           );
           return session(value.session);
+        },
+      },
+    }),
+    ...(transfer?.listNativeSessions && transfer.quiescence &&
+      transfer.availableModels && transfer.exportSession &&
+      transfer.importSession && transfer.removeUnownedCopy &&
+      declared("sessions.transfer.listNativeSessions") &&
+      declared("sessions.transfer.quiescence") &&
+      declared("sessions.transfer.availableModels") &&
+      declared("sessions.transfer.exportSession") &&
+      declared("sessions.transfer.importSession") &&
+      declared("sessions.transfer.removeUnownedCopy") && {
+      sessionTransfer: {
+        listNativeSessions(input, signal) {
+          return result(transfer.listNativeSessions!(input, call(signal)));
+        },
+        async quiescence(input, signal) {
+          const value = await result(transfer.quiescence!(input, call(signal)));
+          const { agent, model, variant } = value.effectiveSelection;
+          return {
+            ...value,
+            effectiveSelection: omitUndefined({
+              agent,
+              model: model && {
+                provider: model.provider ?? "",
+                model: model.model,
+              },
+              variant,
+            }),
+          };
+        },
+        availableModels(input, signal) {
+          return result(transfer.availableModels!(input, call(signal)));
+        },
+        exportSession(input, signal) {
+          return result(transfer.exportSession!(input, call(signal)));
+        },
+        async importSession(input, signal) {
+          const value = await result(
+            transfer.importSession!(input, call(signal)),
+          );
+          return omitUndefined({
+            outcome: importOutcome(value.outcome),
+            reason: value.reason,
+          });
+        },
+        removeUnownedCopy(input, signal) {
+          return result(transfer.removeUnownedCopy!(input, call(signal)));
         },
       },
     }),

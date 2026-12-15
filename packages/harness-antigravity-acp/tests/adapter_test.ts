@@ -41,9 +41,13 @@ const updateText = (sessionUpdate: string, text: string) => ({
   content: { type: "text", text },
 });
 
-function fake(signedOut = false) {
+function fake(
+  signedOut = false,
+  options: { persistOnPrompt?: boolean } = {},
+) {
   let created = false;
   let saved = false;
+  let authOut = signedOut;
   const methods: string[] = [], replies: unknown[] = [];
   let cancelled = Promise.withResolvers<void>();
   let started = 0;
@@ -70,7 +74,7 @@ function fake(signedOut = false) {
             },
           };
         }
-        if (signedOut) throw new AcpError(-32000);
+        if (authOut) throw new AcpError(-32000);
         switch (method) {
           case "session/new":
             assertEquals(params.cwd, directory);
@@ -78,11 +82,12 @@ function fake(signedOut = false) {
             return { sessionId, configOptions: nativeConfig };
           case "session/list":
             return {
-              sessions: created
+              sessions: (options.persistOnPrompt ? saved : created)
                 ? [{ sessionId, cwd: directory, title: "Fixture" }]
                 : [],
             };
           case "session/load":
+            if (options.persistOnPrompt && !saved) throw new AcpError(-32002);
             if (saved) {
               await update(
                 updateText("user_message_chunk", "Use the fixture tool"),
@@ -154,7 +159,20 @@ function fake(signedOut = false) {
       }),
     });
   }
-  return { pipe, methods, replies };
+  return {
+    pipe,
+    methods,
+    replies,
+    pipes() {
+      return started;
+    },
+    setSaved(value: boolean) {
+      saved = value;
+    },
+    setSignedOut(value: boolean) {
+      authOut = value;
+    },
+  };
 }
 
 function fixture(peer: ReturnType<typeof fake>) {
@@ -162,18 +180,27 @@ function fixture(peer: ReturnType<typeof fake>) {
     replayops: 128,
     replaybytes: 64 * 1024,
   });
-  const states: string[] = [], events: ContentOp[] = [];
+  const states: string[] = [], events: ContentOp[] = [], upserts: string[] = [];
+  const problems: Array<{ code: string; text: string } | undefined> = [];
+  const errors: Array<{ code: string; message: string }> = [];
   let arrival = Promise.withResolvers<void>();
   const sink: HarnessSink = {
-    connection(state) {
+    connection(state, problem) {
       states.push(state);
+      problems.push(problem);
+    },
+    error(value) {
+      errors.push(value);
     },
     content(_id, op) {
       events.push(op);
       arrival.resolve();
     },
     indexReset() {},
-    indexUpsert() {},
+    indexUpsert(meta) {
+      upserts.push(meta.id);
+      arrival.resolve();
+    },
     indexRemove() {},
     bootstrapComplete() {},
     invalidate() {},
@@ -231,7 +258,23 @@ function fixture(peer: ReturnType<typeof fake>) {
       arrival = Promise.withResolvers<void>();
     }
   }
-  return { adapter, sink, events, states, observe };
+  async function waitFor(predicate: () => boolean) {
+    while (!predicate()) {
+      await arrival.promise;
+      arrival = Promise.withResolvers<void>();
+    }
+  }
+  return {
+    adapter,
+    sink,
+    events,
+    upserts,
+    states,
+    problems,
+    errors,
+    observe,
+    waitFor,
+  };
 }
 
 Deno.test("ACP adapter creates, lists, streams, accepts the chosen permission and reopens native history", async () => {
@@ -326,29 +369,146 @@ Deno.test("ACP adapter creates, lists, streams, accepts the chosen permission an
   }
 });
 
-Deno.test("ACP signed-out listing and creation fail without disconnecting the adapter", async () => {
-  const f = fixture(fake(true)), { core } = f.adapter;
+Deno.test("ACP signed-out adapter reports unavailable quietly instead of failing session lists and recovers on sign-in", async () => {
+  const peer = fake(true), f = fixture(peer), { core } = f.adapter;
   await core.start(f.sink);
   try {
-    for (
-      const read of [
-        () => core.listSessions({ directory }),
-        () => core.createSession({ directory }),
-      ]
-    ) {
-      const error = await assertRejects(async () => {
-        await read();
-      }, OperationFailure);
-      assertEquals(error.code, "provider-auth");
-      assertEquals(error.outcome, "rejected");
-      assertEquals(error.cause, undefined);
-      assertEquals(JSON.stringify(error).includes("ProviderAuthError"), false);
-      assertEquals(
-        error.facts?.reason,
-        "Sign in to Antigravity in Settings > Providers",
-      );
-    }
-    assertEquals(f.states, ["connecting", "connected"]);
+    assertEquals(f.states, ["connecting", "unavailable"]);
+    assertEquals(f.problems, [undefined, {
+      code: "provider-auth",
+      text: "Sign in to Antigravity in Settings > Providers",
+    }]);
+    assertEquals(f.errors, []);
+
+    const listed = await core.listSessions({ directory });
+    assertEquals(listed.items, []);
+    assertEquals(listed.older, null);
+    assertEquals(await core.identities([id]), []);
+    assertEquals(f.states, ["connecting", "unavailable"]);
+    assertEquals(f.errors, []);
+
+    const error = await assertRejects(
+      () => core.createSession({ directory }),
+      OperationFailure,
+    );
+    assertEquals(error.code, "provider-auth");
+    assertEquals(error.outcome, "rejected");
+    assertEquals(error.cause, undefined);
+    assertEquals(JSON.stringify(error).includes("ProviderAuthError"), false);
+    assertEquals(
+      error.facts?.reason,
+      "Sign in to Antigravity in Settings > Providers",
+    );
+    assertEquals(f.states, ["connecting", "unavailable"]);
+
+    // Once signed in, the next session list transitions cleanly back to connected.
+    peer.setSignedOut(false);
+    assertEquals((await core.listSessions({ directory })).items, []);
+    assertEquals(f.states, ["connecting", "unavailable", "connected"]);
+    assertEquals(f.problems.at(-1), undefined);
+    const created = await core.createSession({ directory });
+    assertEquals(created.id, id);
+    assertEquals(
+      (await core.listSessions({ directory })).items.map((row) => row.id),
+      [id],
+    );
+
+    // Mid-session auth expiry transitions quietly back to unavailable on listing.
+    peer.setSignedOut(true);
+    assertEquals((await core.listSessions({ directory })).items, []);
+    assertEquals(f.states, [
+      "connecting",
+      "unavailable",
+      "connected",
+      "unavailable",
+    ]);
+    assertEquals(f.problems.at(-1), {
+      code: "provider-auth",
+      text: "Sign in to Antigravity in Settings > Providers",
+    });
+    assertEquals(f.errors, []);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("ACP adapter serves identity, list entry, and empty history for fresh unpersisted sessions until first turn persists", async () => {
+  const peer = fake(false, { persistOnPrompt: true }),
+    f = fixture(peer),
+    { core } = f.adapter;
+  await core.start(f.sink);
+  try {
+    const created = await core.createSession({ directory });
+    assertEquals(created.id, id);
+
+    // Before first turn persists, session/list omits the session and session/load returns -32002.
+    assertEquals(await core.identities([id, "opcv2-other"]), [{
+      id,
+      directory,
+    }]);
+    assertEquals(
+      (await core.listSessions({ directory })).items.map((row) => row.id),
+      [id],
+    );
+    assertEquals(
+      (await core.listSessions({ directory: "/guest/other" })).items,
+      [],
+    );
+
+    // Fresh empty session must return empty history without spawning a second ACP peer or session/load.
+    const emptyPage = await core.listMessages(id, {});
+    assertEquals(emptyPage.items, []);
+    assertEquals(peer.methods.includes("session/load"), false);
+    assertEquals(peer.pipes(), 1);
+
+    // Holding a fresh session must snapshot empty history without spawning a second ACP peer.
+    const upsertsBeforeHold = f.upserts.length;
+    core.subscriptions(id, 1);
+    await f.waitFor(() => f.upserts.length > upsertsBeforeHold);
+    assertEquals(f.errors, []);
+    assertEquals(peer.methods.includes("session/load"), false);
+    assertEquals(peer.pipes(), 1);
+
+    // Starting a prompt clears fresh; while the first turn is still unpersisted (-32002),
+    // listMessages returns [] instead of failing the live session.
+    const call = f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "first-turn",
+      parts: [{ kind: "text", text: "Use the fixture tool" }],
+    });
+    await f.observe((op) => op.op === "permission.upsert");
+    const midTurnPage = await core.listMessages(id, {});
+    assertEquals(midTurnPage.items, []);
+    assertEquals(peer.methods.includes("session/load"), true);
+
+    const [request] = await f.adapter.capabilities.permissions!.listPermissions(
+      id,
+    );
+    await f.adapter.capabilities.permissions!.replyPermission({
+      sessionID: id,
+      requestID: request.id,
+      optionId: "one",
+    });
+    assertEquals(await call, { messageID: "first-turn", state: "started" });
+
+    // Once the turn persists, session/list returns it once (no duplicate) and session/load replays history.
+    assertEquals(
+      (await core.listSessions({ directory })).items.map((row) => row.id),
+      [id],
+    );
+    const persistedPage = await core.listMessages(id, {});
+    assertEquals(
+      persistedPage.items.map((item) => item.role),
+      ["user", "assistant"],
+    );
+
+    // After persistence was confirmed, a later -32002 indicates a genuinely missing session and must reject.
+    peer.setSaved(false);
+    await assertRejects(
+      () => core.listMessages(id, {}),
+      OperationFailure,
+    );
   } finally {
     await core.stop();
   }

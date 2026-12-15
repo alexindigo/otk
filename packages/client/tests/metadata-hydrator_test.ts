@@ -12,6 +12,7 @@ import {
   createMemoryCacheStorage,
   LocalCache,
 } from "../local-cache.ts";
+import { isNonRetryableAuthFailure, RequestFailure } from "../failures.ts";
 import {
   deliveredProjectTasks,
   type HydrationRpc,
@@ -834,5 +835,105 @@ Deno.test("MetadataHydrator does not tight-loop on a rejecting tasks.sessionsLis
     "taskSessions:t2",
   ]);
   assertEquals(delivered.at(-1), "t2:tstv1-t2-5");
+  hydrator.stop();
+});
+
+Deno.test("MetadataHydrator stops project-sessions hydration on non-retryable provider-auth failure until reset", async () => {
+  assertEquals(
+    isNonRetryableAuthFailure(
+      new RequestFailure({
+        code: "provider-auth",
+        retry: "none",
+        diagnosticID: "d1",
+      }),
+    ),
+    true,
+  );
+  assertEquals(
+    isNonRetryableAuthFailure(
+      new RequestFailure({
+        code: "provider-auth",
+        retry: "new-intent",
+        diagnosticID: "d2",
+      }),
+    ),
+    false,
+  );
+  assertEquals(isNonRetryableAuthFailure(new Error("plain")), false);
+  const cache = new LocalCache("http://localhost:1507", {
+    storage: createMemoryCacheStorage(),
+    principalStore: fakePrincipalStore(),
+    now: () => 10,
+  });
+  cache.setPrincipal("alice");
+  const calls: string[] = [];
+  let signedOut = true;
+  const rpc: HydrationRpc = {
+    taskSessions: () => Promise.resolve([]),
+    projectSessions: (dir) => {
+      calls.push(`projectSessions:${dir}`);
+      if (signedOut) {
+        return Promise.reject(
+          new RequestFailure({
+            code: "provider-auth",
+            retry: "none",
+            diagnosticID: `auth-${calls.length}`,
+            facts: { reason: "Sign in to provider in Settings > Providers" },
+          }),
+        );
+      }
+      return Promise.resolve(listPage([]));
+    },
+    projectTasks: () => Promise.resolve([]),
+  };
+  const hydrator = new MetadataHydrator({
+    cache,
+    rpc,
+    settings: defaultSettings,
+  });
+  const summaries = {
+    "/cur": summary("/cur", { taskVersion: 0, lastActivity: 300 }),
+    "/p1": summary("/p1", {
+      taskVersion: 0,
+      lastActivity: 200,
+      sessionCount: 1,
+    }),
+    "/p2": summary("/p2", {
+      taskVersion: 0,
+      lastActivity: 100,
+      sessionCount: 1,
+    }),
+  };
+  hydrator.sync({ currentDirectory: "/cur", summaries, tasks: [] });
+  await hydrator.drain();
+  // First project hits non-retryable provider-auth; remaining projects are not hammered.
+  assertEquals(calls, ["projectSessions:/p1"]);
+
+  // Updating summary stamps while auth is still blocked does not re-fire sessions.list.
+  hydrator.sync({
+    currentDirectory: "/cur",
+    summaries: {
+      ...summaries,
+      "/p1": summary("/p1", {
+        taskVersion: 0,
+        lastActivity: 250,
+        sessionCount: 2,
+      }),
+    },
+    tasks: [],
+  });
+  await hydrator.drain();
+  assertEquals(calls, ["projectSessions:/p1"]);
+
+  // After reset (reconnect / sign-in recovery), hydration resumes cleanly.
+  signedOut = false;
+  hydrator.reset();
+  hydrator.sync({ currentDirectory: "/cur", summaries, tasks: [] });
+  await hydrator.drain();
+  assertEquals(calls, [
+    "projectSessions:/p1",
+    "projectSessions:/p1",
+    "projectSessions:/p2",
+  ]);
   hydrator.stop();
 });

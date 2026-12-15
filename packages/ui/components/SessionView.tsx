@@ -150,6 +150,7 @@ export default function SessionView(props: {
   connected: boolean;
   dockHost?: ComposerDockHost;
   executionOwner?: import("@otk/client").ExecutionIndicator;
+  onOpenOwnerDrain?(owner: import("@otk/client").ExecutionIndicator): void;
   onStartOwner?: import("@otk/client").ActionControl;
   displayMenu?: Element;
   transcriptOverlay?: Element;
@@ -1480,6 +1481,7 @@ export default function SessionView(props: {
                   >
                     <Prompt
                       owner={props.executionOwner}
+                      onOpenOwnerDrain={props.onOpenOwnerDrain}
                       collapsed={props.composerCollapsed}
                       onJoin={props.onJoinComposer}
                       suspended={suspended() || !!props.onStartOwner}
