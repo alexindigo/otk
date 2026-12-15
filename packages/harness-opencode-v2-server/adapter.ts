@@ -99,7 +99,12 @@ import {
 } from "./transcript-reads.ts";
 import { errorText } from "./classify.ts";
 import { revertSession, sessionActions } from "./session-actions.ts";
-import { readSessionActivity, withSessionActivity } from "./recency.ts";
+import {
+  needsQualifyingIdleCheck,
+  NON_WORK_SWITCH_TYPES,
+  readSessionActivity,
+  withSessionActivity,
+} from "./recency.ts";
 import { commands } from "./commands.ts";
 import { pendingReport, type PendingRoute, V2Pending } from "./pending.ts";
 import { V2Prompt } from "./prompt.ts";
@@ -285,6 +290,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
   #activityReview?: Promise<void>;
   #activityReviewGuard?: ReturnType<typeof createSerializedReview>;
   #finished = new Map<string, TerminalEvidence>();
+  #workObserved = new Set<string>();
   #version = "";
   #generation = 0;
   #readerConnected = false;
@@ -876,6 +882,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     this.#running.clear();
     this.#shells.clear();
     this.#finished.clear();
+    this.#workObserved.clear();
     this.#cache.clear();
   }
   #closeReportStream(): void {
@@ -1022,7 +1029,18 @@ export class OpencodeV2ServerAdapter implements Adapter {
         signal,
         "interactive",
       );
-      for (const raw of page.data) {
+      for (const item of page.data) {
+        const raw = needsQualifyingIdleCheck(
+            item,
+            this.#finished.get(ids.encode(item.id)),
+          )
+          ? await withSessionActivity(
+            this.stream.client,
+            item,
+            signal,
+            "interactive",
+          )
+          : item;
         const value = this.#sessionErrors(session(raw));
         const row = metadata(raw);
         result.push(project(value, row));
@@ -1547,6 +1565,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     this.#shells.retire(ids.decode(id));
     this.#running.delete(ids.decode(id));
     this.#finished.delete(id);
+    this.#workObserved.delete(ids.decode(id));
     this.#completion.delete(id);
     this.#completionReads.delete(id);
     this.#completionCandidates.delete(id);
@@ -2151,6 +2170,14 @@ export class OpencodeV2ServerAdapter implements Adapter {
       return;
     }
     if (typeof sid !== "string" || sid === "global") return;
+    if (
+      event.type === "session.step.started" ||
+      (/^message\./.test(event.type) &&
+        event.data.type !== "idle" &&
+        !NON_WORK_SWITCH_TYPES.includes(String(event.data.type ?? "")))
+    ) {
+      this.#workObserved.add(sid);
+    }
     if (!parked && /^session\.inbox\./.test(event.type)) {
       this.#confirmCompletion(ids.encode(sid), client, signal);
     }
@@ -2284,11 +2311,18 @@ export class OpencodeV2ServerAdapter implements Adapter {
         const id = ids.encode(sid);
         let raw: SessionFacts | undefined;
         try {
-          raw = await client.read(
+          const fetched = await client.read(
             (api) => api.session.get({ sessionID: sid }, { signal }),
             signal,
             "activity",
           );
+          raw = needsQualifyingIdleCheck(
+              fetched,
+              this.#finished.get(id),
+              this.#workObserved.has(sid),
+            )
+            ? await withSessionActivity(client, fetched, signal, "activity")
+            : fetched;
         } catch (error) {
           if (!(error instanceof V2MissingSession)) this.diagnostic(error);
         }
@@ -2335,7 +2369,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     const previousRun = this.#running.get(sid);
     const executionFailure = value.failure;
     const previous = this.#cache.row(ids.encode(sid));
-    const raw = proven ?? await client.read(
+    let raw: SessionFacts = proven ?? await client.read(
       (api) => api.session.get({ sessionID: sid }, { signal }),
       signal,
       "control",
@@ -2345,6 +2379,21 @@ export class OpencodeV2ServerAdapter implements Adapter {
       !signal.aborted &&
       generation === this.#generation && current();
     if (!live()) return;
+    const prevTerminal = previous?.activity ??
+      this.#finished.get(ids.encode(sid));
+    if (
+      !proven &&
+      needsQualifyingIdleCheck(raw, prevTerminal, this.#workObserved.has(sid))
+    ) {
+      raw = await withSessionActivity(client, raw, signal, "control");
+      signal.throwIfAborted();
+      if (!live()) return;
+    }
+    if (
+      /^session\.execution\.(succeeded|failed|interrupted)$/.test(event.type)
+    ) {
+      this.#workObserved.delete(sid);
+    }
     // Buffered events and metadata clocks are not process ownership. Read the
     // same native owner used at bootstrap, then admit the metadata before the
     // synchronous activity and ancestry mutations below.

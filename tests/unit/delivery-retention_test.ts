@@ -269,7 +269,8 @@ test("V2 inventory resyncs keep durable delivery; only the store can change it",
     db.exec(
       `UPDATE session_v2 SET time_updated=500,time_idle=500 WHERE id='ses_child';
       INSERT INTO session_message VALUES
-        ('msg_idle_new','ses_child','idle',2,500,500,'{"outcome":"succeeded"}');`,
+        ('msg_work_new','ses_child','assistant',2,499,499,'{}'),
+        ('msg_idle_new','ses_child','idle',3,500,500,'{"outcome":"succeeded"}');`,
     );
     natives.get("ses_child")!.time = { created: 1, updated: 500, idle: 500 };
     natives.get("ses_child")!.runID = "msg_idle_new";
