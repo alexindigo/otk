@@ -76,6 +76,7 @@ export class ProjectSummaries {
     }
   }
   #authority = new Map<string, Authority>();
+  #unknownScopes = new Map<string, Set<string>>();
   #leafAuthority = new Map<string, ReadonlyMap<string, Authority>>();
   #catalog = new Set<string>();
   #known = new Set<string>();
@@ -100,6 +101,18 @@ export class ProjectSummaries {
   }
   #seedLeaf(seed: SeedContributor): string {
     return this.leaf(seed.directory, undefined, seed.instance);
+  }
+  directoryAuthority(
+    directory: string,
+    authority: "current" | "unknown",
+    instance: string,
+  ): void {
+    const scopes = this.#unknownScopes.get(instance) ?? new Set<string>();
+    if (authority === "unknown") scopes.add(directory);
+    else scopes.delete(directory);
+    if (scopes.size) this.#unknownScopes.set(instance, scopes);
+    else this.#unknownScopes.delete(instance);
+    this.touch(directory);
   }
   context(directory: string): string | undefined {
     return this.#topology.get(directory)?.parentDirectory;
@@ -558,7 +571,14 @@ export class ProjectSummaries {
     const authorityFacts = new Map<string, Authority>();
     for (const instance of contributors) {
       const state = this.#authority.get(instance) ?? "unknown";
-      if (state === "stale") {
+      const uncertainty = this.#unknownScopes.get(instance);
+      if (
+        uncertainty?.has(directory) || seeds.some(function unknown(seed) {
+          return seed.instance === instance && uncertainty?.has(seed.directory);
+        })
+      ) {
+        authorityFacts.set(instance, "unknown");
+      } else if (state === "stale") {
         authorityFacts.set(
           instance,
           previous?.get(instance) === "unknown" ? "unknown" : "stale",

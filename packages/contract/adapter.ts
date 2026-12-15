@@ -1,6 +1,30 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Call } from "./call.ts";
 import type {
+  ActivityCapability,
+  CommandsCapability,
+  FilesCapability,
+  HistoryCapability,
+  ImagesCapability,
+  ModelsWarmCapability,
+  ProjectsNativeCapability,
+  PromptCheckSubmissionInput,
+  PromptCheckSubmissionResult,
+  PromptDeliveryFact,
+  PromptFindSubmissionInput,
+  PromptFindSubmissionResult,
+  PromptWithdrawInput,
+  PromptWithdrawResult,
+  QuestionsCapability,
+  RestoreCapability,
+  RevertCapability,
+  RevertCodeCapability,
+  SessionsActionsCapability,
+  ShellCapability,
+  ShellTerminateCapability,
+  SourceCapability,
+} from "./capabilities.ts";
+import type {
   MessageFact,
   ModelFact,
   RequestFact,
@@ -160,6 +184,11 @@ export interface PromptPartInput {
   server?: string;
   message?: string;
   part?: string;
+  label?: string;
+  size?: number;
+  sidecarID?: string;
+  range?: { start: number; end?: number };
+  mention?: { start: number; end: number; text: string };
 }
 
 /** Draft 9 A6 row 4 and A11. @implementedBy otk */
@@ -208,6 +237,21 @@ export interface PromptCapability {
   ): Promise<PromptReceipt | PromptBlocked>;
   /** When absent, no adapter interrupt. */
   abort?(input: PromptAbortInput, call: Call): Promise<PromptAbortResult>;
+  /** Draft 9 A6 row 4, A12; legacy `prompt.findSubmission`. Absent: no presence witness. */
+  findSubmission?(
+    input: PromptFindSubmissionInput,
+    call: Call,
+  ): Promise<PromptFindSubmissionResult>;
+  /** Draft 9 A6 row 4, A12; legacy `prompt.checkSubmission`. Absent: uncertainty stays unsettled. */
+  checkSubmission?(
+    input: PromptCheckSubmissionInput,
+    call: Call,
+  ): Promise<PromptCheckSubmissionResult>;
+  /** Draft 9 A6 row 4; legacy `prompt.withdraw`. Absent: no native withdrawal. */
+  withdraw?(
+    input: PromptWithdrawInput,
+    call: Call,
+  ): Promise<PromptWithdrawResult>;
 }
 
 /** Draft 9 A6 row 6. @implementedBy otk */
@@ -295,6 +339,23 @@ export interface AdapterCapabilities {
   readonly prompt?: PromptCapability;
   readonly permissions?: PermissionsCapability;
   readonly "catalogs.session"?: SessionCatalogCapability;
+  /** Draft 9 A6 row 4; legacy `prompt.delivery`. Absent: OTK queue and defaults. */
+  readonly "prompt.delivery"?: PromptDeliveryFact;
+  readonly commands?: CommandsCapability;
+  readonly files?: FilesCapability;
+  readonly history?: HistoryCapability;
+  readonly questions?: QuestionsCapability;
+  readonly "sessions.actions"?: SessionsActionsCapability;
+  readonly revert?: RevertCapability;
+  readonly "revert.code"?: RevertCodeCapability;
+  readonly restore?: RestoreCapability;
+  readonly shell?: ShellCapability;
+  readonly "shell.terminate"?: ShellTerminateCapability;
+  readonly images?: ImagesCapability;
+  readonly source?: SourceCapability;
+  readonly "projects.native"?: ProjectsNativeCapability;
+  readonly activity?: ActivityCapability;
+  readonly "models.warm"?: ModelsWarmCapability;
 }
 
 /** Draft 9 A3 and A5: one running instance owns these reads. @implementedBy adapter */

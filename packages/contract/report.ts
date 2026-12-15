@@ -4,9 +4,11 @@ import type {
   ActivityFact,
   DeliveryFact,
   MessageFact,
+  NativeDirectoryFact,
   NativeProjectFact,
   PartFact,
   RequestFact,
+  RequestKind,
   SessionFact,
   SessionStateFact,
   WorkspaceFact,
@@ -129,6 +131,8 @@ export interface TranscriptReport {
 export interface RequestsComplete {
   ids: string[];
   authority: ReportAuthority;
+  /** When omitted, the original stream-wide request cut applies. */
+  kind?: RequestKind;
 }
 
 /** Design section 2.4: ambient pending requests. @implementedBy adapter */
@@ -145,6 +149,11 @@ export interface ProjectsReport {
   stream: StreamID;
   upsert?: NativeProjectFact[];
   authority?: ReportAuthority;
+  origin?: OpenValue<"event" | "edit">;
+  directories?: {
+    items: NativeDirectoryFact[];
+    complete?: { authority: ReportAuthority };
+  };
 }
 
 /** Design section 2, draft 9 A7: one-way, synchronous reports; never throws.

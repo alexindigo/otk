@@ -11,3 +11,39 @@ export interface ContractFailure {
   retry?: boolean;
   facts?: Readonly<Record<string, unknown>>;
 }
+
+/** Safe producer-selected terminal failure evidence, not a thrown exception.
+ * @implementedBy adapter
+ */
+export interface PublicFailureFact {
+  code: string;
+  retry: "same-intent" | "new-intent" | "none";
+  field?: string;
+  diagnosticID: string;
+  diagnosticSource?: "server";
+  facts?: {
+    helperStart?: {
+      model: { provider: string; model: string };
+      agent?: string;
+      modelLabel?: string;
+    };
+    runVerdict?: true;
+    action?: string;
+    actionLabel?: string;
+    target?: {
+      sidecarId?: string;
+      sessionID?: string;
+      directory?: string;
+      label?: string;
+    };
+    reason?: string;
+    status?: number;
+    recovery?: string;
+    details?: string;
+    outcome?: "unknown" | "unavailable" | "rejected";
+    origin?: "composer" | "palette" | "api" | "session";
+    record?: { messageID: string; label?: string };
+    revision?: string;
+    acknowledged?: true;
+  };
+}

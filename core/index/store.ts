@@ -16,6 +16,11 @@ type ProjectMetadataListener = (
   source: "event" | "reply",
   instance: string,
 ) => boolean;
+type ProjectDirectoryAuthorityListener = (
+  directory: string,
+  authority: "current" | "unknown",
+  instance: string,
+) => void;
 export class IndexStore extends SessionIndex {
   requestID?: (
     session: string,
@@ -196,6 +201,22 @@ export class IndexStore extends SessionIndex {
     instance = this.defaultInstance,
   ): void {
     for (const listener of this.#seeds) listener(values, instance);
+  }
+  #scopeAuthority?: ProjectDirectoryAuthorityListener;
+  observeProjectDirectoryAuthority(
+    listener: ProjectDirectoryAuthorityListener,
+  ): () => void {
+    this.#scopeAuthority = listener;
+    return () => {
+      if (this.#scopeAuthority === listener) this.#scopeAuthority = undefined;
+    };
+  }
+  projectDirectoryAuthority(
+    directory: string,
+    authority: "current" | "unknown",
+    instance = this.defaultInstance,
+  ): void {
+    this.#scopeAuthority?.(directory, authority, instance);
   }
   #projectMetadata?: ProjectMetadataListener;
   observeProjectMetadata(

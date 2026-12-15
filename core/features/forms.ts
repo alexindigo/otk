@@ -20,6 +20,35 @@ import {
 import { completionReceipt } from "./session-receipts.ts";
 import { capability as requirePort } from "./session-capability.ts";
 import type { RequestHandles } from "./request-handles.ts";
+import { hostsReportedReads, reportedReads } from "../reports/reads.ts";
+import type { SessionAdmission } from "../index/ownership.ts";
+
+function reportedFormRows(
+  operations: ReturnType<
+    NonNullable<ReturnType<typeof reportedReads>>["requestViews"]
+  >,
+  directory: string | undefined,
+  handles?: RequestHandles,
+  owner?: SessionAdmission,
+): FormRequest[] {
+  return operations.flatMap(function form(operation) {
+    if (
+      operation.op !== "form.upsert" ||
+      directory && operation.request.directory !== directory
+    ) return [];
+    if (
+      owner &&
+      (!owner.active() ||
+        (operation.request.owner.kind !== "location" &&
+          !owner.owns(operation.request.owner.sessionID)))
+    ) return [];
+    return [
+      handles && owner
+        ? handles.form(owner, operation.request)
+        : operation.request,
+    ];
+  });
+}
 
 type Partition = {
   runtime?: InstanceRuntime;
@@ -150,14 +179,15 @@ export function register(
   harness: Harness,
   handles?: RequestHandles,
 ): void {
+  const reports = hostsReportedReads(harness.core);
   if (
-    !harness.capabilities.forms && !handles?.qualified &&
+    !reports && !harness.capabilities.forms && !handles?.qualified &&
     !handles?.instances.expandable
   ) return;
   const replied = completionReceipt("form-replied"),
     cancelled = completionReceipt("form-cancelled");
   rpc.register("form.list", {
-    legacyCapability: "forms",
+    legacyCapability: reports ? undefined : "forms",
     execution: readExecution((
       input: { sessionID?: string; directory?: string },
     ) => input),
@@ -168,22 +198,49 @@ export function register(
         : { directory: text(p, "directory")! }),
     }),
     handler: async (ctx, input) => {
+      const session = input.sessionID;
+      const target = session && handles?.qualified
+        ? ctx.sessionTarget(session)
+        : undefined;
+      const retained = session
+        ? reportedReads(target?.harness.core ?? harness.core)?.requestViews(
+          session,
+        )
+        : !handles?.qualified
+        ? reportedReads(harness.core)?.requestViews()
+        : undefined;
+      if (retained) {
+        return reportedFormRows(
+          retained,
+          input.directory,
+          handles,
+          target?.sessionAdmission,
+        );
+      }
       if (!handles?.qualified) {
         return await requirePort({ harness }, "forms").list(
           input,
           ctx.execution?.signal,
         );
       }
-      const targets = input.sessionID
-        ? [ctx.sessionTarget(input.sessionID)]
-        : ctx.instanceTargets();
+      const targets = target ? [target] : ctx.instanceTargets();
       const lists = await Promise.all(targets.map(async (target) => {
         const owner = target.sessionAdmission!;
         const port = target.harness.capabilities.forms;
-        if (
-          !port && !input.sessionID || !owner.active() ||
-          target.available === false
-        ) return [];
+        if (!owner.active() || target.available === false) return [];
+        if (!port) {
+          const targetRetained = reportedReads(target.harness.core)
+            ?.requestViews(session);
+          if (targetRetained) {
+            return reportedFormRows(
+              targetRetained,
+              input.directory,
+              handles,
+              owner,
+            );
+          }
+          if (!input.sessionID) return [];
+        }
         const rows = await withHarnessFailure(
           owner.instanceID,
           () =>

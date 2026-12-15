@@ -10,28 +10,43 @@ import {
 import { completionReceipt } from "./session-receipts.ts";
 import { capability } from "./session-capability.ts";
 import type { RequestHandles } from "./request-handles.ts";
+import { hostsReportedReads, reportedReads } from "../reports/reads.ts";
 
 export function register(
   rpc: RpcRegistry,
   harness: Harness,
   handles?: RequestHandles,
 ): void {
+  const reports = hostsReportedReads(harness.core);
   if (
-    !harness.capabilities.questions && !handles?.qualified &&
+    !reports && !harness.capabilities.questions && !handles?.qualified &&
     !handles?.instances.expandable
   ) return;
   const answered = completionReceipt("question-replied"),
     rejected = completionReceipt("question-rejected");
   rpc.register("question.list", {
-    legacyCapability: "questions",
+    legacyCapability: reports ? undefined : "questions",
     execution: readExecution((id: string) => ({ sessionID: id })),
     params: (p) => sessionID(p)!,
     handler: async (ctx, id) => {
       const target = ctx.sessionTarget(id);
-      const rows = await capability(target, "questions").listQuestions(
-        id,
-        ctx.execution?.signal,
-      );
+      const reads = reportedReads(target.harness.core);
+      if (reads) {
+        await reads.ensureRequestCoverage?.(
+          id,
+          "question",
+          ctx.execution?.signal,
+        );
+      }
+      const retained = reads?.requestViews(id);
+      const rows = retained
+        ? retained.flatMap(function question(op) {
+          return op.op === "question.upsert" ? [op.request] : [];
+        })
+        : await capability(target, "questions").listQuestions(
+          id,
+          ctx.execution?.signal,
+        );
       const owner = target.sessionAdmission;
       return handles?.qualified && owner
         ? rows.filter((row) => owner.owns(row.sessionID)).map((row) => ({

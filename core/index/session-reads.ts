@@ -31,6 +31,7 @@ import {
 } from "./ownership.ts";
 import { withHarnessFailure } from "../requests/harness-failure.ts";
 import { ExecutionFailure } from "../requests/failures.ts";
+import { reportedReads } from "../reports/reads.ts";
 
 type Source = { core: HarnessCore; admission?: SessionAdmission };
 function readSource<T>(source: Source, run: () => Promise<T>): Promise<T> {
@@ -467,7 +468,11 @@ export class SessionReads {
       source: Source,
       before: string | undefined,
       signal?: AbortSignal,
-    ) => {
+    ): Promise<
+      SessionListResult & {
+        sortKeys: Map<string, SortKey>;
+      }
+    > => {
       const listing = () =>
         readSource(
           source,
@@ -477,7 +482,20 @@ export class SessionReads {
         ? await this.#guarded(source, parent, listing)
         : await listing();
       signal?.throwIfAborted();
-      if (!source.admission) return page;
+      const reports = reportedReads(source.core);
+      if (!source.admission) {
+        const sortKeys = new Map<string, SortKey>(
+          page.items.map((row) => [
+            row.id,
+            { id: row.id, timeUpdated: row.timeUpdated },
+          ]),
+        );
+        return {
+          ...page,
+          items: reports ? reports.mergeListed(page.items) : page.items,
+          sortKeys,
+        };
+      }
       if (!source.admission.active()) {
         throw new Error(
           `Session list source ${source.admission.instanceID} retired`,
@@ -488,9 +506,18 @@ export class SessionReads {
         source.admission!.claim(row.id, row.parentID)
       );
       for (const row of items) this.#found(source, row.id);
+      const sortKeys = new Map<string, SortKey>(
+        items.map((row) => [
+          row.id,
+          { id: row.id, timeUpdated: row.timeUpdated },
+        ]),
+      );
       return {
         ...page,
-        items: items.map((row) => owned(row, source.admission)),
+        items: (reports?.mergeListed(items) ?? items).map((row) =>
+          owned(row, source.admission)
+        ),
+        sortKeys,
       };
     };
     return {
@@ -503,7 +530,14 @@ export class SessionReads {
         const aggregate = sources.length > 1;
         const combined = input.before?.startsWith("owners:");
         if (input.before && aggregate !== combined) this.#cursorChanged();
-        if (!aggregate) return await read(sources[0], input.before, signal);
+        if (!aggregate) {
+          const { sortKeys: _sortKeys, ...page } = await read(
+            sources[0],
+            input.before,
+            signal,
+          );
+          return page;
+        }
         return await this.#merged(input, scope, sources, read, signal);
       },
     };
@@ -528,7 +562,7 @@ export class SessionReads {
       source: Source,
       before?: string,
       signal?: AbortSignal,
-    ) => Promise<SessionListResult>,
+    ) => Promise<SessionListResult & { sortKeys: Map<string, SortKey> }>,
     signal?: AbortSignal,
   ): Promise<SessionListResult> {
     const prior = input.before
@@ -539,7 +573,7 @@ export class SessionReads {
       source,
       position: { ...prior?.positions[index] } as Position,
       next: null as string | null,
-      items: [] as SessionListResult["items"],
+      items: [] as { row: SessionListResult["items"][number]; key: SortKey }[],
       visited: new Set<string>(),
     }));
     const fill = async (shard: typeof shards[number]) => {
@@ -559,24 +593,31 @@ export class SessionReads {
           );
         }
         if (before !== undefined) shard.visited.add(before);
-        shard.items = page.items.filter((row) =>
-          !prior || order(row, prior.last) > 0
-        ).sort(order);
+        shard.items = page.items.map((row) => ({
+          row,
+          key: page.sortKeys.get(row.id) ??
+            { id: row.id, timeUpdated: row.timeUpdated },
+        })).filter(({ key }) => !prior || order(key, prior.last) > 0).sort(
+          (a, b) => order(a.key, b.key),
+        );
         shard.next = page.older;
         if (!shard.items.length) shard.position.before = shard.next;
       }
     };
     await Promise.all(shards.map(fill));
     const items: SessionListResult["items"] = [];
+    let lastKey: SortKey | undefined;
     const limit = input.limit ?? SESSION_LIST_SIZE;
     while (items.length < limit) {
       const shard = shards.filter(({ items }) =>
         items.length
-      ).sort((a, b) => order(a.items[0], b.items[0]))[0];
+      ).sort((a, b) => order(a.items[0].key, b.items[0].key))[0];
       if (!shard) {
         break;
       }
-      items.push(shard.items.shift()!);
+      const next = shard.items.shift()!;
+      items.push(next.row);
+      lastKey = next.key;
       if (!shard.items.length) {
         shard.position.before = shard.next;
         if (items.length < limit) {
@@ -585,14 +626,13 @@ export class SessionReads {
       }
     }
     const positions = shards.map(({ position }) => position);
-    const last = items.at(-1);
     let older = null;
-    if (last && positions.some(({ before }) => before !== null)) {
+    if (lastKey && positions.some(({ before }) => before !== null)) {
       // A partial shard is read again from its opaque cursor. The global key
       // skips already emitted rows without relying on a mutable shard offset.
       const state = {
         scope,
-        last: { id: last.id, timeUpdated: last.timeUpdated },
+        last: lastKey,
         positions,
       };
       older = `owners:${await requestFingerprint(JSON.stringify(state))}`;

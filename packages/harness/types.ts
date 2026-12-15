@@ -52,6 +52,11 @@ export interface HarnessSink {
   indexRemove(sessionID: string): void;
   /** Complete scalar catalog/activity authority, independently of digest readiness. */
   projectAuthority?(activity: "current" | "unknown"): void;
+  /** Reported scope authority, independently of ambient project readiness. */
+  projectDirectoryAuthority?(
+    directory: string,
+    authority: "current" | "unknown",
+  ): void;
   projectSeeds?(projects: readonly ProjectSeed[]): void;
   /** False: the presentation cannot be placed without reconciling inventory. */
   projectMetadata?(

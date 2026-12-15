@@ -743,6 +743,11 @@ export class InboxFeature implements FrameSource {
       index.observeAuthority((value, instance) => {
         this.summaries.authority(value, instance);
       }),
+      index.observeProjectDirectoryAuthority(
+        (directory, authority, instance) => {
+          this.summaries.directoryAuthority(directory, authority, instance);
+        },
+      ),
       index.observeSeeds((values, instance) => {
         for (const entry of this.summaries.seed(values, instance)) {
           this.index.hierarchy.entry(entry);

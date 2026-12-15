@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
   Adapter,
+  AdapterCapabilities,
   Call,
   EnvironmentView,
   PromptBlocked as ContractBlocked,
-  PromptPartInput,
+  PromptDeliveryFact,
   PromptReceipt as ContractReceipt,
   PromptSendInput,
   Registration,
@@ -31,7 +32,6 @@ import {
   OperationFailure,
   type PromptBlocked,
   type PromptInput,
-  type PromptPart,
   type PromptReceipt,
 } from "@otk/protocol";
 import {
@@ -39,11 +39,26 @@ import {
   messageFactToMessage,
   type ReportBridge,
   type ReportBridgeOptions,
-  requestFactToOp,
   sessionFactToMetadata,
 } from "./bridge.ts";
 import { encodeContractCheckpoint } from "./checkpoint.ts";
 import { buildMessagePage } from "./message-page.ts";
+import {
+  directoryWorkspace,
+  omitUndefined,
+  optionalHistoryEntry,
+  promptDelivery,
+  promptEvidence,
+  promptPartInput,
+  submissionReceipt,
+  withdrawReceipt,
+} from "./capability-data.ts";
+import {
+  additionalCapabilities,
+  type Declare,
+  declaredMembers,
+} from "./legacy-capabilities.ts";
+import { bindReportedReads, type ReportedReads } from "./reads.ts";
 
 export interface ContractHostOptions {
   adapter(report: ReportPort): Adapter;
@@ -113,19 +128,6 @@ async function contractResult<T>(result: Promise<T>): Promise<T> {
   }
 }
 
-/** G11: an unknown optional field is absent from converted data. */
-function omitUndefined<T>(value: T): T {
-  if (Array.isArray(value)) return value.map(omitUndefined) as T;
-  if (value === null || typeof value !== "object") return value;
-  const prototype = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) return value;
-  const fields: [string, unknown][] = [];
-  for (const [key, field] of Object.entries(value)) {
-    if (field !== undefined) fields.push([key, omitUndefined(field)]);
-  }
-  return Object.fromEntries(fields) as T;
-}
-
 function contentSession(fact: SessionFact): ContentSession {
   const m = sessionFactToMetadata(fact);
   return omitUndefined({
@@ -147,18 +149,62 @@ function contentSession(fact: SessionFact): ContentSession {
   });
 }
 
-function promptPart(part: PromptPart): PromptPartInput {
-  if (part.kind === "file" && part.source === "history") {
-    return { ...part, message: part.messageID, part: part.partID };
-  }
-  return part;
+function sessionWithRevert(fact: SessionFact): ContentSession {
+  const { revert, revertCommitted } = fact;
+  return omitUndefined({
+    ...contentSession(fact),
+    revert: revert?.boundaryID !== undefined
+      ? {
+        boundaryID: revert.boundaryID,
+        messageIDs: [...revert.messageIDs],
+        files: revert.files,
+        prompt: revert.prompt && optionalHistoryEntry(revert.prompt),
+      }
+      : undefined,
+    revertCommitted,
+  });
+}
+
+function awaitWithSignal<T>(
+  task: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return task;
+  if (signal.aborted) return Promise.reject(signal.reason);
+  const active = signal;
+  return new Promise<T>(function raceCaller(resolve, reject) {
+    function aborted() {
+      reject(active.reason);
+    }
+    active.addEventListener("abort", aborted, { once: true });
+    task.then(
+      function settled(value) {
+        active.removeEventListener("abort", aborted);
+        resolve(value);
+      },
+      function failed(error) {
+        active.removeEventListener("abort", aborted);
+        reject(error);
+      },
+    );
+  });
+}
+
+function capabilitiesCacheKey(
+  names: ReadonlySet<string>,
+  delivery: PromptDeliveryFact | undefined,
+): string {
+  const deliverySnapshot = delivery && names.has("prompt.delivery")
+    ? promptDelivery(delivery)
+    : null;
+  return JSON.stringify([[...names], deliverySnapshot]);
 }
 
 function promptInput(input: PromptInput): PromptSendInput {
   return omitUndefined({
     id: input.sessionID as SessionID,
     correlation: input.messageID ?? crypto.randomUUID(),
-    parts: input.parts.map(promptPart),
+    parts: input.parts.map(promptPartInput),
     mode: input.mode,
     delivery: input.delivery,
     selection: {
@@ -228,16 +274,25 @@ function modelCatalog({ items, defaults }: SessionModelsResult): ModelCatalog {
 /** Present one contract instance to the current harness consumer. */
 export function hostContractAdapter(
   options: ContractHostOptions,
-): Harness & { placeChanged(): Promise<void> } {
+): Harness & {
+  placeChanged(): Promise<void>;
+  activeSessions?(signal: AbortSignal): Promise<number>;
+} {
   const { environment, settings, registration, publication, bridgeDeps } =
     options;
   let generation = crypto.randomUUID(), epoch = 0, runtimeVersion = "unknown";
   let life = new AbortController();
   let bridge: ReportBridge | undefined;
+  let readsView: ReportedReads | undefined;
   let started = false;
   let sink = options.sink;
   let placed: EnvironmentView | undefined;
   let synchronizing = Promise.resolve();
+  let declaration: ReadonlySet<string> | undefined;
+  let cached:
+    | { key: string; capabilities: Harness["capabilities"] }
+    | undefined;
+  const requestPulls = new Map<string, Promise<void>>();
   const report: ReportPort = {
     open(value) {
       return bridge?.open(value) ?? { stream: "inactive" };
@@ -247,6 +302,13 @@ export function hostContractAdapter(
     },
     status(value) {
       if (!bridge) return;
+      if (value.capabilities !== undefined) {
+        declaration = new Set(
+          value.capabilities.map(function canonicalName(name) {
+            return name.toLowerCase();
+          }),
+        );
+      }
       if (value.runtimeVersion !== undefined) {
         runtimeVersion = value.runtimeVersion;
       }
@@ -271,8 +333,70 @@ export function hostContractAdapter(
     return hostedCall(signal, operation, bridgeDeps.diagnostic);
   }
 
+  function pullRequests(
+    id: SessionID,
+    kind: "permission" | "question",
+    signal = life.signal,
+  ): Promise<void> {
+    if (signal.aborted) {
+      return signal === life.signal
+        ? Promise.resolve()
+        : Promise.reject(signal.reason);
+    }
+    const key = `${kind}:${id}`;
+    const pending = requestPulls.get(key);
+    if (pending) return awaitWithSignal(pending, signal);
+    const group = kind === "permission" ? "permissions" : "questions";
+    const port = adapter.capabilities?.[group];
+    const owner = bridge;
+    const sharedSignal = life.signal;
+    if (
+      !owner || !port?.list || sharedSignal.aborted ||
+      !isDeclared(`${group}.list`)
+    ) {
+      return Promise.resolve();
+    }
+    const { token } = owner.markRequests({ session: id, kind });
+    const task = contractResult(port.list({ id }, call(sharedSignal))).then(
+      function apply({ items }) {
+        if (!sharedSignal.aborted) {
+          owner.applyPulledRequests({ session: id, token, items: [...items] });
+        }
+      },
+    ).finally(function settle() {
+      if (requestPulls.get(key) === task) requestPulls.delete(key);
+    });
+    void task.catch(function ignoreDetachedPull() {});
+    requestPulls.set(key, task);
+    return awaitWithSignal(task, signal);
+  }
+
+  function refreshRequests(ids: readonly SessionID[]): void {
+    const signal = life.signal;
+    void (async function refresh() {
+      for (const id of new Set(ids)) {
+        if (signal.aborted) break;
+        try {
+          await Promise.all([
+            pullRequests(id, "permission", signal),
+            pullRequests(id, "question", signal),
+          ]);
+        } catch (error) {
+          if (!signal.aborted) {
+            bridgeDeps.diagnostic({
+              report: "requests-pull",
+              session: id,
+              error,
+            });
+          }
+        }
+      }
+    })();
+  }
+
   async function detach() {
     life.abort();
+    requestPulls.clear();
     try {
       if (started) {
         await contractResult(adapter.stop(
@@ -287,6 +411,8 @@ export function hostContractAdapter(
     } finally {
       started = false;
       placed = undefined;
+      declaration = undefined;
+      cached = undefined;
       epoch++;
     }
   }
@@ -311,9 +437,22 @@ export function hostContractAdapter(
         ...bridgeDeps,
         sink: bound,
         publication,
+        declaredMembers: currentDeclaredMembers,
         startGeneration: function startGeneration() {
           return epoch;
         },
+        async readSession(id, signal) {
+          return (await contractResult(
+            adapter.sessions.get({ id }, call(signal)),
+          )).session;
+        },
+        refreshRequests,
+        readProjects: adapter.capabilities?.["projects.native"]?.list &&
+          function readProjects(signal) {
+            return contractResult(
+              adapter.capabilities!["projects.native"]!.list!({}, call(signal)),
+            );
+          },
       });
       const input = { environment: next, settings };
       placed = next;
@@ -333,9 +472,19 @@ export function hostContractAdapter(
       }
       await contractResult(adapter.start(input, call()));
       started = true;
-      await adapter.capabilities?.["sessions.live"]?.hold?.({
-        ids: (bound.retainedSessions ?? []) as readonly SessionID[],
-      }, call());
+      if (isDeclared("sessions.live.hold")) {
+        await adapter.capabilities?.["sessions.live"]?.hold?.({
+          ids: (bound.retainedSessions ?? []) as readonly SessionID[],
+        }, call());
+      }
+      if (bound.index) {
+        refreshRequests([
+          ...(bound.retainedSessions ?? []),
+          ...bound.index.snapshotEntries().map(function id(row) {
+            return row.id;
+          }),
+        ] as SessionID[]);
+      }
     });
     synchronizing = pending.catch(function retainQueue() {});
     return pending;
@@ -361,11 +510,16 @@ export function hostContractAdapter(
       const live = adapter.capabilities?.["sessions.live"];
       const request = { ids: [id as SessionID] };
       const result = count > 0
-        ? live?.hold?.(request, call())
-        : live?.release?.(request, call());
+        ? isDeclared("sessions.live.hold")
+          ? live?.hold?.(request, call())
+          : undefined
+        : isDeclared("sessions.live.release")
+        ? live?.release?.(request, call())
+        : undefined;
       void result?.catch(function subscriptionFailed(error) {
         bridgeDeps.diagnostic({ report: "subscriptions", error });
       });
+      if (count > 0 && sink?.index) refreshRequests([id as SessionID]);
     },
     resumeTranscript(id, position) {
       return omitUndefined(publication.replay.since(id, position));
@@ -394,7 +548,7 @@ export function hostContractAdapter(
           call(signal),
         ),
       );
-      return contentSession(result.session);
+      return sessionWithRevert(result.session);
     },
     async listSessions({ directory, parentID, query, before, limit }, signal) {
       const admitted = generation;
@@ -482,9 +636,12 @@ export function hostContractAdapter(
         },
       );
     },
-    async createSession({ directory, title, parentID }, operation) {
+    async createSession(
+      { directory, title, parentID, correlation },
+      operation,
+    ) {
       const create = adapter.capabilities?.["sessions.create"];
-      if (!create?.create) {
+      if (!create?.create || !isDeclared("sessions.create.create")) {
         throw new HarnessError(
           "unsupported",
           "Session creation is not offered",
@@ -496,114 +653,282 @@ export function hostContractAdapter(
           workspace: { kind: "directory", path: directory },
           title,
           parentID: parentID as SessionID | undefined,
-          idempotencyKey: key
-            ? JSON.stringify([key.clientID, key.key])
-            : crypto.randomUUID(),
+          idempotencyKey: correlation?.key ??
+            (key
+              ? JSON.stringify([key.clientID, key.key])
+              : crypto.randomUUID()),
         }),
         call(undefined, operation),
       ));
       return contentSession(result.session);
     },
+    get findTaskCreateMarker() {
+      const create = adapter.capabilities?.["sessions.create"];
+      if (
+        create?.idempotency !== "witness" || !create.find ||
+        !isDeclared("sessions.create.find")
+      ) return undefined;
+      return async function findTaskCreateMarker(
+        _directory: string,
+        idempotencyKey: string,
+        signal: AbortSignal,
+      ) {
+        const { session } = await contractResult(
+          create!.find!({ idempotencyKey }, call(signal)),
+        );
+        return session?.id;
+      };
+    },
   };
 
+  function currentDeclaredMembers(): string[] {
+    return declaredMembers(adapter.capabilities ?? {}, declaration);
+  }
+
+  function isDeclared(member: string): boolean {
+    return currentDeclaredMembers().includes(member);
+  }
+
+  function legacyCapabilitiesFor(
+    ports: AdapterCapabilities,
+  ): Harness["capabilities"] {
+    const names = new Set(declaredMembers(ports, declaration));
+    const {
+      prompt,
+      permissions,
+      "catalogs.session": catalog,
+      "prompt.delivery": delivery,
+    } = ports;
+    const key = capabilitiesCacheKey(names, delivery);
+    if (cached?.key === key) return cached.capabilities;
+    function declared(member: Parameters<Declare>[0]): boolean {
+      return names.has(member);
+    }
+    const capabilities: Harness["capabilities"] = {
+      ...additionalCapabilities(ports, declared, {
+        call,
+        result: contractResult,
+        session: sessionWithRevert,
+        now: bridgeDeps.now,
+      }),
+      ...(prompt?.send && declared("prompt.send") && {
+        ...(delivery && declared("prompt.delivery") &&
+          { promptDelivery: true as const }),
+        prompt: {
+          ...(delivery && declared("prompt.delivery") &&
+            { delivery: promptDelivery(delivery) }),
+          async prompt(input, operation) {
+            return promptResult(
+              await contractResult(
+                prompt.send!(promptInput(input), call(undefined, operation)),
+              ),
+            );
+          },
+          ...(prompt.findSubmission && declared("prompt.findSubmission") && {
+            async findSubmission(
+              id: string,
+              correlation: string,
+              signal: AbortSignal,
+            ) {
+              const value = await contractResult(
+                prompt.findSubmission!(
+                  { id: id as SessionID, correlation },
+                  call(signal),
+                ),
+              );
+              return submissionReceipt(value.receipt);
+            },
+          }),
+          ...(prompt.checkSubmission && declared("prompt.checkSubmission") && {
+            async checkSubmission(
+              id: string,
+              correlation: string,
+              signal: AbortSignal,
+            ) {
+              return promptEvidence(
+                await contractResult(
+                  prompt.checkSubmission!(
+                    { id: id as SessionID, correlation },
+                    call(signal),
+                  ),
+                ),
+              );
+            },
+          }),
+          ...(prompt.withdraw && declared("prompt.withdraw") && {
+            async withdraw(
+              id: string,
+              correlation: string,
+              operation?: OperationContext,
+            ) {
+              return withdrawReceipt(
+                await contractResult(
+                  prompt.withdraw!(
+                    { id: id as SessionID, correlation },
+                    call(undefined, operation),
+                  ),
+                ),
+              );
+            },
+          }),
+          async abort(id, operation) {
+            if (!prompt.abort || !isDeclared("prompt.abort")) {
+              throw new HarnessError(
+                "unsupported",
+                "Interrupt is not offered",
+              );
+            }
+            await contractResult(
+              prompt.abort(
+                { id: id as SessionID },
+                call(undefined, operation),
+              ),
+            );
+          },
+        },
+      }),
+      ...(permissions?.list && permissions.reply &&
+        declared("permissions.list") && declared("permissions.reply") && {
+        permissions: {
+          async listPermissions(id, signal) {
+            await pullRequests(id as SessionID, "permission", signal);
+            return (bridge?.requestViews(id) ?? []).flatMap(
+              function permission(op) {
+                return op.op === "permission.upsert"
+                  ? [omitUndefined(op.request)]
+                  : [];
+              },
+            );
+          },
+          async replyPermission(input, operation) {
+            const { requestID, optionId, message: note } = input;
+            await contractResult(
+              permissions.reply!(
+                omitUndefined({ requestID, optionId, note }),
+                call(undefined, operation),
+              ),
+            );
+          },
+        },
+      }),
+      ...(catalog?.models && declared("catalogs.session.models") && {
+        models: {
+          async listModels(id, signal) {
+            return modelCatalog(
+              await contractResult(
+                catalog.models!({ id: id as SessionID }, call(signal)),
+              ),
+            );
+          },
+        },
+      }),
+      ...(catalog?.agents && declared("catalogs.session.agents") && {
+        agents: {
+          async listAgents(id, _primary, signal) {
+            const { items } = await contractResult(
+              catalog.agents!({ id: id as SessionID }, call(signal)),
+            );
+            return items.map(function agent(item) {
+              return omitUndefined({
+                id: item.id,
+                name: item.name ?? item.id,
+                description: item.description,
+                model: item.model &&
+                  {
+                    provider: item.model.provider ?? "",
+                    model: item.model.model,
+                  },
+              });
+            });
+          },
+        },
+      }),
+    };
+    cached = { key, capabilities };
+    return capabilities;
+  }
+
+  function ensureRequestCoverage(
+    session: string,
+    kind: "permission" | "question",
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const owner = bridge;
+    if (!owner) return Promise.resolve();
+    const uncovered = owner.uncoveredRequestSessions(session, kind);
+    if (!uncovered.length) return Promise.resolve();
+    return Promise.all(
+      uncovered.map(function pull(id) {
+        return pullRequests(id, kind, signal);
+      }),
+    ).then(function done() {});
+  }
+
+  bindReportedReads(core, function activeReports() {
+    if (!placed || !bridge) return undefined;
+    readsView ??= Object.assign(Object.create(bridge), {
+      ensureRequestCoverage,
+    });
+    return readsView;
+  });
   return {
     core,
     placeChanged,
-    get capabilities(): Harness["capabilities"] {
-      const { prompt, permissions, "catalogs.session": catalog } =
-        adapter.capabilities ?? {};
-      return {
-        ...(prompt?.send && {
-          prompt: {
-            async prompt(input, operation) {
-              return promptResult(
-                await contractResult(
-                  prompt.send!(promptInput(input), call(undefined, operation)),
-                ),
-              );
-            },
-            async abort(id, operation) {
-              if (!prompt.abort) {
-                throw new HarnessError(
-                  "unsupported",
-                  "Interrupt is not offered",
-                );
-              }
-              await contractResult(
-                prompt.abort(
-                  { id: id as SessionID },
-                  call(undefined, operation),
-                ),
-              );
-            },
-          },
-        }),
-        ...(permissions?.list && permissions.reply && {
-          permissions: {
-            async listPermissions(id, signal) {
-              const session = id as SessionID;
-              const active = bridge,
-                token = active?.markRequests({ session }).token;
-              const { items } = await contractResult(
-                permissions.list!({ id: session }, call(signal)),
-              );
-              if (token) {
-                active?.applyPulledRequests({
-                  session,
-                  items: [...items],
-                  token,
-                });
-              }
-              return items.flatMap(function permission(item) {
-                const op = requestFactToOp(session, item, bridgeDeps.now());
-                return op?.op === "permission.upsert"
-                  ? [omitUndefined(op.request)]
-                  : [];
-              });
-            },
-            async replyPermission(input, operation) {
-              const { requestID, optionId, message: note } = input;
-              await contractResult(
-                permissions.reply!(
-                  omitUndefined({ requestID, optionId, note }),
-                  call(undefined, operation),
-                ),
-              );
-            },
-          },
-        }),
-        ...(catalog?.models && {
-          models: {
-            async listModels(id, signal) {
-              return modelCatalog(
-                await contractResult(
-                  catalog.models!({ id: id as SessionID }, call(signal)),
-                ),
-              );
-            },
-          },
-        }),
-        ...(catalog?.agents && {
-          agents: {
-            async listAgents(id, _primary, signal) {
-              const { items } = await contractResult(
-                catalog.agents!({ id: id as SessionID }, call(signal)),
-              );
-              return items.map(function agent(item) {
-                return omitUndefined({
-                  id: item.id,
-                  name: item.name ?? item.id,
-                  description: item.description,
-                  model: item.model &&
-                    {
-                      provider: item.model.provider ?? "",
-                      model: item.model.model,
-                    },
-                });
-              });
-            },
-          },
-        }),
+    get capabilities() {
+      return legacyCapabilitiesFor(adapter.capabilities ?? {});
+    },
+    get activeSessions() {
+      const activity = adapter.capabilities?.activity;
+      if (!activity?.activeSessions || !isDeclared("activity.activeSessions")) {
+        return undefined;
+      }
+      return async function activeSessions(signal: AbortSignal) {
+        return (await contractResult(
+          activity!.activeSessions!({}, call(signal)),
+        )).count;
+      };
+    },
+    get warmSelectedModels() {
+      const models = adapter.capabilities?.["models.warm"];
+      if (
+        !models?.warm || !models.release || !isDeclared("models.warm.warm") ||
+        !isDeclared("models.warm.release")
+      ) return undefined;
+      return function warmSelectedModels(id: string, directory: string) {
+        const controller = new AbortController();
+        const signal = AbortSignal.any([life.signal, controller.signal]);
+        let leaseID: string | undefined;
+        function reportWarmError(error: unknown) {
+          bridgeDeps.diagnostic({ report: "models.warm", error });
+        }
+        function releaseWarm() {
+          if (leaseID === undefined) return;
+          const lease = leaseID;
+          leaseID = undefined;
+          void contractResult(
+            models!.release!(
+              { leaseID: lease },
+              call(new AbortController().signal),
+            ),
+          ).catch(reportWarmError);
+        }
+        function warmReady(value: { leaseID: string }) {
+          leaseID = value.leaseID;
+          if (signal.aborted) releaseWarm();
+        }
+        function warmFailed(error: unknown) {
+          if (!signal.aborted) reportWarmError(error);
+        }
+        signal.addEventListener("abort", releaseWarm, { once: true });
+        void contractResult(
+          models!.warm!({
+            id: id as SessionID,
+            workspace: directoryWorkspace(directory),
+          }, call(signal)),
+        ).then(warmReady, warmFailed);
+        return function disposeWarm() {
+          controller.abort();
+        };
       };
     },
   };

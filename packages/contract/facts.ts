@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ContractFailure } from "./failure.ts";
+import type { PublicFailureFact } from "./failure.ts";
 import type { SessionID } from "./ids.ts";
 import type { ReportAuthority } from "./report.ts";
 import type { OpenValue, WorkspaceKind } from "./values.ts";
@@ -59,6 +60,46 @@ export type ActivityState = OpenValue<"busy" | "idle" | "retrying" | "ended">;
 /** Design section 2.2: unknown outcomes do not prove settlement. */
 export type ActivityOutcome = OpenValue<"idle" | "error" | "aborted">;
 
+/** Positive native evidence; missing keys are not proof of absence unless fresh.
+ * @implementedBy adapter
+ */
+export interface WorkEvidenceFact {
+  keys: readonly string[];
+  fresh: boolean;
+  shellsComplete?: boolean;
+  terminalShells?: readonly string[];
+  items?: readonly {
+    id: string;
+    kind: OpenValue<"shell" | "execution">;
+    label: string;
+    title: string;
+    startedAt?: number;
+  }[];
+}
+
+/** A native completion watermark and the outcome of that exact run.
+ * @implementedBy adapter
+ */
+export interface TerminalEvidenceFact {
+  terminal: number;
+  runID?: string;
+  outcome?: OpenValue<"succeeded" | "failed" | "interrupted">;
+  origin?: OpenValue<"live" | "historical">;
+  observedLive?: boolean;
+  acknowledgement?: { terminal: number; runID: string } | null;
+  failure?: PublicFailureFact;
+}
+
+/** A parent's native receipt for this exact child run, not a user's acknowledgement.
+ * @implementedBy adapter
+ */
+export interface DeliveryReceiptFact {
+  parentID: SessionID;
+  receipt: string;
+  terminal: number;
+  runID?: string;
+}
+
 /** Design section 2.2: ambient or terminal session activity. @implementedBy adapter */
 export interface ActivityFact {
   session: SessionID;
@@ -69,6 +110,16 @@ export interface ActivityFact {
   cause?: string;
   /** Present for ended activity. */
   outcome?: ActivityOutcome;
+  work?: WorkEvidenceFact;
+  inputs?: WorkEvidenceFact;
+  permissions?: WorkEvidenceFact;
+  completion?: {
+    pending: string[];
+    continuation?: string[];
+    confirmed?: number;
+  };
+  terminal?: TerminalEvidenceFact;
+  delivered?: DeliveryReceiptFact;
   ext?: FactExtension;
 }
 
@@ -411,6 +462,10 @@ export interface PromptPartFact {
   partID?: string;
   path?: string;
   range?: { start: number; end: number };
+  label?: string;
+  size?: number;
+  sidecarID?: string;
+  mention?: { start: number; end: number; text: string };
 }
 
 /** Design section 2.3: only supplied state fields replace their values.
@@ -529,5 +584,31 @@ export interface NativeProjectFact {
   updated?: number;
   directories?: string[];
   topology?: string;
+  ext?: FactExtension;
+}
+
+/** Native location identity, independent of Git inference or OTK placement.
+ * @implementedBy adapter
+ */
+export interface NativeDirectoryIdentityFact {
+  source: string;
+  repoID: string;
+  canonicalRoot?: string;
+  recordedRoot?: string | null;
+  inventory?: readonly {
+    directory: string;
+    kind: OpenValue<"checkout" | "worktree" | "unknown">;
+  }[];
+}
+
+/** Exact directory population; zero positively proves an empty scope.
+ * @implementedBy adapter
+ */
+export interface NativeDirectoryFact {
+  directory: string;
+  sessions: number;
+  updated?: number;
+  owners: string[];
+  identity?: NativeDirectoryIdentityFact[];
   ext?: FactExtension;
 }
