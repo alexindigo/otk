@@ -33,6 +33,7 @@ import {
 } from "../requests/policies.ts";
 import { object } from "../ws/params.ts";
 import { projectPath } from "./project-scan.ts";
+import { currentReportedPermissions } from "../reports/reads.ts";
 
 const policyReceipt = metadataReceipt("approval-policy", (value) => {
   const snapshot = object(value);
@@ -404,6 +405,13 @@ export class PermissionFeature implements FrameSource {
     ) return;
     return this.#owners.get(instance);
   }
+  #reportedPermissions(id: string): PermissionRequest[] | undefined {
+    const instance = this.#instance(id);
+    const runtime = instance && this.instances?.get(instance);
+    return runtime
+      ? currentReportedPermissions(runtime.harness.core, id)
+      : undefined;
+  }
   #scanPolicies(instance?: string): void {
     for (const id of this.#asking) {
       if (instance === undefined || this.#instance(id) === instance) {
@@ -485,10 +493,11 @@ export class PermissionFeature implements FrameSource {
           state.again = false;
           const generation = this.#generation;
           const epoch = native.epoch;
-          const rows = await native.capability.listPermissions(
-            root,
-            this.#controller.signal,
-          );
+          const rows = this.#reportedPermissions(root) ??
+            await native.capability.listPermissions(
+              root,
+              this.#controller.signal,
+            );
           if (
             this.#closed || generation !== this.#generation ||
             epoch !== native.epoch
@@ -577,7 +586,8 @@ export class PermissionFeature implements FrameSource {
   ): Promise<void> {
     const native = this.#checkNative(input.sessionID);
     const epoch = native.epoch;
-    const requests = await native.capability.listPermissions(input.sessionID);
+    const requests = this.#reportedPermissions(input.sessionID) ??
+      await native.capability.listPermissions(input.sessionID);
     const request = requests.find((request) =>
       request.id === input.requestID && request.sessionID === input.sessionID
     );

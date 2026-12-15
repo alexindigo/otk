@@ -431,6 +431,7 @@ export class TranscriptPublication implements TranscriptIngress {
 
   disconnect(): void {
     this.ownerLost();
+    this.replay.disconnectWitnesses();
     this.#text.suspend();
   }
 

@@ -303,14 +303,29 @@ export class Transcript {
     this.#retire(id);
     this.options.publication.resetClock(id);
   }
+  releaseView(id: string): void {
+    this.#retire(id, this.options.publication.replay.retireView(id));
+  }
+  retainArchiveWitness(id: string, messageIDs: readonly string[]) {
+    ids.decode(id);
+    const { publication } = this.options;
+    const witness = publication.replay.retainWitness(id, messageIDs);
+    return {
+      ...witness,
+      release: () => {
+        if (witness.release() && !publication.subscribed(id)) this.release(id);
+      },
+    };
+  }
   invalidate(id?: string): void {
     this.#retire(id);
     const value = this.options.publication.invalidate(id);
     this.options.invalidated?.(value);
   }
-  #retire(id?: string): void {
+  #retire(id?: string, keepBaseline = false): void {
     this.changed(id);
     this.options.retire?.(id);
+    if (keepBaseline) return;
     for (const [key, opening] of this.#opening) {
       if (id !== undefined && key !== id) continue;
       this.#opening.delete(key);

@@ -5,6 +5,8 @@ import type {
   Activity,
   ActivityParameter,
   ActivityState,
+  Block,
+  Inline,
   Message,
   Part,
   ReportedTokens,
@@ -19,6 +21,122 @@ import { subagentBody } from "./tool-results.ts";
 import { helperFailure } from "./request-failure.ts";
 import { opencodeV2SessionID as ids, optionalSessionID } from "./ids.ts";
 import type { V2Event } from "./stream.ts";
+const rawActivityBodies = new WeakMap<NonNullable<Activity["body"]>, string>();
+
+function nativeActivityBody(text: string): NonNullable<Activity["body"]> {
+  const blocks = markdown(text);
+  rawActivityBodies.set(blocks, text);
+  return blocks;
+}
+
+function inlinesToMarkdown(inlines: readonly Inline[]): string {
+  let result = "";
+  for (const node of inlines) {
+    switch (node.i) {
+      case "text":
+        result += node.text;
+        break;
+      case "strong":
+        result += `**${inlinesToMarkdown(node.inline)}**`;
+        break;
+      case "em":
+        result += `*${inlinesToMarkdown(node.inline)}*`;
+        break;
+      case "del":
+        result += `~~${inlinesToMarkdown(node.inline)}~~`;
+        break;
+      case "code":
+        result += `\`${node.text}\``;
+        break;
+      case "link":
+        result += `[${inlinesToMarkdown(node.inline)}](${node.href})`;
+        break;
+      case "image":
+        result += `![${node.alt}](${node.src})`;
+        break;
+      case "break":
+        result += "\n";
+        break;
+    }
+  }
+  return result;
+}
+
+function blocksToMarkdown(blocks: readonly Block[]): string {
+  const parts: string[] = [];
+  for (const block of blocks) {
+    switch (block.b) {
+      case "paragraph":
+        parts.push(inlinesToMarkdown(block.inline));
+        break;
+      case "heading":
+        parts.push(
+          `${"#".repeat(block.level)} ${inlinesToMarkdown(block.inline)}`,
+        );
+        break;
+      case "code":
+        parts.push(`\`\`\`${block.lang ?? ""}\n${block.text}\n\`\`\``);
+        break;
+      case "list": {
+        const start = block.start ?? 1;
+        const lines = block.items.map(function formatItem(item, index) {
+          const marker = block.ordered ? `${start + index}. ` : "- ";
+          const task = item.task ? (item.checked ? "[x] " : "[ ] ") : "";
+          const content = blocksToMarkdown(item.blocks).replaceAll(
+            "\n",
+            "\n  ",
+          );
+          return `${marker}${task}${content}`;
+        });
+        parts.push(lines.join("\n"));
+        break;
+      }
+      case "quote":
+        parts.push(
+          blocksToMarkdown(block.blocks)
+            .split("\n")
+            .map(function quoteLine(line) {
+              return `> ${line}`;
+            })
+            .join("\n"),
+        );
+        break;
+      case "table": {
+        const header = `| ${block.header.map(inlinesToMarkdown).join(" | ")} |`;
+        const divider = `| ${
+          block.header.map(function alignCell(_cell, index) {
+            const align = block.align[index];
+            return align === "center"
+              ? ":---:"
+              : align === "right"
+              ? "---:"
+              : align === "left"
+              ? ":---"
+              : "---";
+          }).join(" | ")
+        } |`;
+        const rows = block.rows.map(function formatRow(row) {
+          return `| ${row.map(inlinesToMarkdown).join(" | ")} |`;
+        });
+        parts.push([header, divider, ...rows].join("\n"));
+        break;
+      }
+      case "rule":
+        parts.push("---");
+        break;
+    }
+  }
+  return parts.join("\n\n");
+}
+
+export function activityBodySource(body: Activity["body"]): string | undefined {
+  if (!body?.length) return;
+  const raw = rawActivityBodies.get(body);
+  if (raw !== undefined) return raw;
+  if (body.length === 1 && body[0].b === "code") return body[0].text;
+  const text = blocksToMarkdown(body);
+  return text || undefined;
+}
 export {
   mapFileDiffs,
   mapTool,
@@ -321,7 +439,7 @@ function deriveMessage(
           layout: "boundary",
           category: "record",
           tone: "normal",
-          body: markdown(errorText(raw.error)),
+          body: nativeActivityBody(errorText(raw.error)),
           state: {
             key: "interrupted",
             label: "Interrupted",
@@ -497,7 +615,7 @@ function deriveMessage(
         cost: Reflect.get(raw, "cost"),
         tokens: Reflect.get(raw, "tokens"),
       }),
-      ...(summary ? { body: markdown(summary) } : {}),
+      ...(summary ? { body: nativeActivityBody(summary) } : {}),
     });
     // A summary is message content; lifecycle/error bookkeeping is not.
     if (!failed) {
@@ -577,7 +695,9 @@ function deriveMessage(
           facts: { active: false, terminal: true },
         },
         parameters: parameters({ outcome: raw.outcome }),
-        ...(raw.error ? { body: markdown(errorText(raw.error)) } : {}),
+        ...(raw.error
+          ? { body: nativeActivityBody(errorText(raw.error)) }
+          : {}),
       })],
     };
   }
@@ -598,7 +718,7 @@ function deriveMessage(
         tone: "normal",
         detail: raw.description?.trim() ||
           raw.text.split(/\r?\n/).find((line) => line.trim())?.trim(),
-        body: markdown(raw.text),
+        body: nativeActivityBody(raw.text),
       })],
     };
   }
@@ -614,7 +734,7 @@ function deriveMessage(
         category: "record",
         tone: "normal",
         parameters: parameters({ skill: raw.skill, name: raw.name }),
-        body: markdown(raw.text),
+        body: nativeActivityBody(raw.text),
       })],
     };
   }
@@ -690,7 +810,9 @@ function deriveMessage(
                 ...(child ? { child: { ...child, label: childID! } } : {}),
               },
             ],
-            body: failure?.facts?.helperStart ? undefined : markdown(body),
+            body: failure?.facts?.helperStart
+              ? undefined
+              : nativeActivityBody(body),
           }),
           ...(failure ? { failure } : {}),
         }],
@@ -726,7 +848,7 @@ function deriveMessage(
         category: raw.description?.trim() ? "record" : "outgoing",
         ...(!raw.description?.trim() ? { direction: "outgoing" as const } : {}),
         tone: meta.error ? "error" : "normal",
-        body: markdown(raw.text),
+        body: nativeActivityBody(raw.text),
         parameters: parameters(meta),
       })],
     };
@@ -881,7 +1003,7 @@ function retryActivity(
       at: retry.at,
       error: retry.error,
     }),
-    body: markdown(errorText(retry.error)),
+    body: nativeActivityBody(errorText(retry.error)),
   };
 }
 /** Events native does not retain as messages are owned and stored by this plugin. */

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
-import { assertEquals } from "@std/assert";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
+import { assert, assertEquals, assertThrows } from "@std/assert";
+import type { RequestsReport } from "@otk/contract";
 import { type DigestPort, SessionIndex } from "@otk/harness";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 import type { SessionMetadata } from "@otk/protocol";
@@ -10,10 +14,18 @@ import { cfg } from "../../../tests/support/config.ts";
 import { bounded, tempDir, test } from "../../../tests/support/resources.ts";
 
 async function fixture(options?: {
-  digest: DigestPort;
-  retainedSessions: string[];
-  publish(entry: SessionMetadata): void;
+  digest?: DigestPort;
+  retainedSessions?: string[];
+  publish?(entry: SessionMetadata): void;
+  cold?: {
+    permissions: Parameters<
+      OpencodeV2ServerAdapter["pending"]["replacePermissions"]
+    >[1];
+    message: { path: string; respond(): Promise<Response> };
+    setup(adapter: OpencodeV2ServerAdapter): void;
+  };
 }) {
+  const cold = options?.cold;
   const root = await tempDir("dispatch-lag-"), settings = cfg();
   const index = new SessionIndex(), calls: string[] = [], events: string[] = [];
   const permissionPublications: { id: string; ancestors: string[] }[] = [];
@@ -29,7 +41,7 @@ async function fixture(options?: {
   const sessions = new Map([[native.id, native]]);
   let hold: Promise<void> | undefined;
   let inventoryHold: Promise<void> | undefined;
-  const locations: { directory: string }[] = [];
+  const locations: { directory: string }[] = cold ? [native.location] : [];
   let publications = 0;
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   const server = Deno.serve(
@@ -44,7 +56,7 @@ async function fixture(options?: {
       if (path === "/api/debug/location") return Response.json(locations);
       if (path === "/api/permission/request") {
         await inventoryHold;
-        return Response.json({ data: [] });
+        return Response.json({ data: cold?.permissions ?? [] });
       }
       if (path === "/api/form" || path === "/api/shell") {
         return Response.json({ data: [] });
@@ -57,6 +69,7 @@ async function fixture(options?: {
       if (path === "/api/session/ses_dispatch/message") {
         return Response.json({ data: [], cursor: {} });
       }
+      if (cold?.message.path === path) return await cold.message.respond();
       if (path === "/api/event") {
         return new Response(
           new ReadableStream<Uint8Array>({
@@ -88,7 +101,8 @@ async function fixture(options?: {
     }),
   );
   const diagnostics: unknown[] = [];
-  const adapter = new OpencodeV2ServerAdapter(
+  const adapter = withTestReports(
+    OpencodeV2ServerAdapter,
     { serviceFile, harness: settings.harness, messages: settings.messages },
     testPublication(settings.messages),
     undefined,
@@ -101,7 +115,8 @@ async function fixture(options?: {
     events.push(event.type);
     await original(event);
   };
-  await adapter.core.start({
+  cold?.setup(adapter);
+  const starting = adapter.core.start({
     index,
     retainedSessions: options?.retainedSessions,
     connection() {},
@@ -120,32 +135,38 @@ async function fixture(options?: {
     indexUpsert: (entry) => {
       publications++;
       index.upsertMetadata(entry);
-      options?.publish(entry);
+      options?.publish?.(entry);
     },
   });
-  index.upsertMetadata({
-    id: "opcv2-ses_dispatch",
-    title: "Initial",
-    projectID: "project",
-    directory: "/repo",
-    timeCreated: 1,
-    timeUpdated: 1,
-    archived: false,
-    status: "idle",
-    attention: {
-      permissions: 0,
-      questions: 0,
-      childPermissions: 0,
-      childQuestions: 0,
-    },
-  });
-  calls.length = 0;
+  if (cold) {
+    void starting.catch(function deferStartupFailureToTest() {});
+  } else {
+    await starting;
+    index.upsertMetadata({
+      id: "opcv2-ses_dispatch",
+      title: "Initial",
+      projectID: "project",
+      directory: "/repo",
+      timeCreated: 1,
+      timeUpdated: 1,
+      archived: false,
+      status: "idle",
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    });
+    calls.length = 0;
+  }
   const send = (event: V2Event) =>
     controller.enqueue(new TextEncoder().encode(
       `data: ${JSON.stringify(event)}\n\n`,
     ));
   return {
     adapter,
+    starting,
     locations,
     get publications() {
       return publications;
@@ -254,6 +275,140 @@ async function until(check: () => boolean) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
+
+test("V2 enriches cold inventory shell permissions before generation readiness", async function testColdPermissionDetail() {
+  const allowReady = Promise.withResolvers<void>();
+  const allowResponse = Promise.withResolvers<void>();
+  const readsArrived = Promise.withResolvers<void>();
+  const removed = Promise.withResolvers<void>();
+  const reports: RequestsReport[] = [];
+  const enrichment = new Map<string, Promise<void>>();
+  const pending = {
+    id: "per_cold",
+    sessionID: "ses_dispatch",
+    action: "shell",
+    resources: ["printf"],
+    source: { type: "tool" as const, messageID: "msg_cold", id: "call_cold" },
+  };
+  const settled = { ...pending, id: "per_settled" };
+  const detail = {
+    kind: "bash" as const,
+    command: "printf cold",
+    cwd: "/repo",
+  };
+  let reads = 0;
+  const f = await fixture({
+    cold: {
+      permissions: [pending, settled],
+      message: {
+        path: "/api/session/ses_dispatch/message/msg_cold",
+        async respond() {
+          if (++reads === 2) readsArrived.resolve();
+          await allowResponse.promise;
+          return Response.json({
+            data: {
+              id: pending.source.messageID,
+              type: "assistant",
+              time: { created: 1 },
+              content: [{
+                type: "tool",
+                id: pending.source.id,
+                name: "shell",
+                state: {
+                  status: "running",
+                  input: { command: detail.command, cwd: detail.cwd },
+                  metadata: {},
+                },
+              }],
+            },
+          });
+        },
+      },
+      setup(adapter) {
+        const report = adapter.config.report;
+        const requests = report.requests.bind(report);
+        report.requests = function observeRequests(input) {
+          reports.push(input);
+          requests(input);
+          if (input.remove?.includes(settled.id)) removed.resolve();
+        };
+        const ports = adapter.stream.ports;
+        const resync = ports.resync.bind(ports);
+        ports.resync = async function holdReadiness(
+          client,
+          signal,
+          generation,
+        ) {
+          const commit = await resync(client, signal, generation);
+          return async function commitBeforeReady() {
+            await commit();
+            await allowReady.promise;
+          };
+        };
+        // Join the original background tasks without issuing a legacy list.
+        const enrich = adapter.pending.enrichPermission.bind(adapter.pending);
+        adapter.pending.enrichPermission = function trackEnrichment(
+          id,
+          signal,
+        ) {
+          const task = enrich(id, signal);
+          if (task) enrichment.set(id, task);
+          return task;
+        };
+      },
+    },
+  });
+  function details(id: string) {
+    return reports.flatMap(function permissionDetails(report) {
+      return (report.upsert ?? []).flatMap(function requestDetail(request) {
+        return request.kind === "permission" && request.id === id
+          ? [request.detail]
+          : [];
+      });
+    });
+  }
+  const generic = { kind: "generic" as const, summary: "printf" };
+  try {
+    await bounded("cold permission message reads", readsArrived.promise);
+    assertThrows(function reconciledClientIsNotReady() {
+      return f.adapter.stream.client;
+    });
+    assertEquals(details(pending.id), [generic]);
+    assertEquals(details(settled.id), [generic]);
+    allowReady.resolve();
+    await bounded("generation ready while shell detail is held", f.starting);
+    f.send({
+      type: "permission.replied",
+      created: 2,
+      data: {
+        sessionID: settled.sessionID,
+        requestID: settled.id,
+        reply: "once",
+      },
+    });
+    await bounded("cold permission removed", removed.promise);
+    const pendingTask = enrichment.get(pending.id);
+    const settledTask = enrichment.get(settled.id);
+    assert(pendingTask && settledTask);
+    allowResponse.resolve();
+    await bounded(
+      "cold permission enrichment settled",
+      Promise.all([pendingTask, settledTask]),
+    );
+    assertEquals(details(pending.id), [generic, detail]);
+    assertEquals(
+      details(settled.id),
+      [generic],
+      "Late detail cannot resurrect",
+    );
+    assertEquals(reads, 2);
+    assertEquals(f.diagnostics, []);
+  } finally {
+    allowResponse.resolve();
+    allowReady.resolve();
+    await f.close();
+  }
+});
 
 test("V2 permission burst is incremental and does not put inventories or history before transcript delivery", async () => {
   const f = await fixture();
@@ -565,18 +720,6 @@ test("V2 retains both kinds of request until keyed hydration supplies the uninde
     assertEquals(f.index.getMetadata(root.id)?.attention.childPermissions, 1);
     assertEquals(f.index.getMetadata(root.id)?.attention.childQuestions, 1);
     assertEquals(
-      (await f.adapter.pending.permissions.listPermissions(root.id)).map((r) =>
-        r.id
-      ),
-      ["per_route"],
-    );
-    assertEquals(
-      (await f.adapter.pending.questions.listQuestions(root.id)).map((r) =>
-        r.id
-      ),
-      ["frm_route"],
-    );
-    assertEquals(
       f.calls.filter((p) =>
         p === "/api/permission/request" || p === "/api/form"
       ),
@@ -584,47 +727,6 @@ test("V2 retains both kinds of request until keyed hydration supplies the uninde
     );
   } finally {
     release.resolve();
-    await f.close();
-  }
-});
-
-test("V2 pending-owner hydration walks through an indexed parent to a missing grandparent", async () => {
-  const f = await fixture();
-  try {
-    const child = f.index.getMetadata("opcv2-ses_dispatch")!;
-    const parent = {
-      ...child,
-      id: "opcv2-ses_parent",
-      parentID: "opcv2-ses_root",
-    };
-    f.index.upsertMetadata(parent);
-    f.index.remove(child.id);
-    f.native.parentID = "ses_parent";
-    f.sessions.set("ses_root", {
-      ...f.native,
-      id: "ses_root",
-      parentID: undefined,
-    });
-    askBoth(f, child.directory);
-    await until(() => !!f.index.getMetadata(parent.parentID));
-    assertEquals(f.calls.includes("/api/session/ses_parent"), false);
-    assertEquals(
-      f.index.getMetadata(parent.parentID)?.attention.childPermissions,
-      1,
-    );
-    assertEquals(
-      f.index.getMetadata(parent.parentID)?.attention.childQuestions,
-      1,
-    );
-    assertEquals(f.permissionPublications.at(-1), {
-      id: child.id,
-      ancestors: [parent.id, parent.parentID],
-    });
-    assertEquals(
-      f.questionPublications.at(-1),
-      f.permissionPublications.at(-1),
-    );
-  } finally {
     await f.close();
   }
 });
@@ -667,6 +769,36 @@ test("V2 replays both descendant requests to the new recipient after an ancestor
     assertEquals(
       await f.adapter.pending.questions.listQuestions(oldRoot.id),
       [],
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("V2 resolves a reported request owner's scalar location without reading history", async function testReportRouteScalar() {
+  const f = await fixture();
+  try {
+    const child = f.index.getMetadata("opcv2-ses_dispatch")!;
+    const parent = {
+      ...child,
+      id: "opcv2-ses_parent",
+      parentID: "opcv2-ses_root",
+    };
+    f.index.upsertMetadata(parent);
+    f.index.remove(child.id);
+    f.native.parentID = "ses_parent";
+    f.sessions.set("ses_root", {
+      ...f.native,
+      id: "ses_root",
+      parentID: undefined,
+    });
+    askBoth(f, child.directory);
+    await until(() => !!f.index.getMetadata(parent.parentID));
+    assertEquals(
+      f.calls.filter(function wasRequestRouteRead(path) {
+        return path.startsWith("/api/session/");
+      }),
+      ["/api/session/ses_dispatch", "/api/session/ses_root"],
     );
   } finally {
     await f.close();

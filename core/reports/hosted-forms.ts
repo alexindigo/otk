@@ -92,6 +92,7 @@ export function formRequest(
     owner,
     title: fact.title ?? "",
     fields: (fact.fields ?? []).map(formField),
+    fresh: fact.fresh,
     presentation: fact.presentation === "question"
       ? "question" as const
       : undefined,

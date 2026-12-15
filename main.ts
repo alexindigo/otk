@@ -17,6 +17,7 @@ import {
 import { registration as containerAdapter } from "@otk/harness-antigravity-acp";
 import type { InstanceID } from "@otk/contract";
 import { hostContractAdapter } from "./core/reports/host.ts";
+import { legacyReportBinding } from "./core/reports/legacy-binding.ts";
 import {
   indexBackground as v1BackgroundIndex,
   OpencodeV1Adapter,
@@ -254,7 +255,7 @@ export async function start(
   let signingUid: number;
   function bindProfile(profile: DockerProfile, recorded = false) {
     const descriptor = describeContainer(cfg.state.path, profile, env);
-    const { digest, makeInner, transcript } = v2(descriptor);
+    const { digest, makeInner, transcript, publishReads } = v2(descriptor);
     let hosted: ReturnType<typeof hostContractAdapter> | undefined;
     const lifecycle = createDockerHarness({
       config: descriptor.docker,
@@ -318,6 +319,7 @@ export async function start(
     const scope: ExecutionScope = profile.owner.kind === "other"
       ? { kind: "other", id: OTHER_CONTAINER_PROGRAM }
       : profile.owner;
+    publishReads(lifecycle.core);
     const instance = instances.add(descriptor, lifecycle, digest, transcript);
     const additional = [];
     if (!cfg.adapters.disabled.includes(containerAdapter.kind)) {
@@ -453,13 +455,33 @@ export async function start(
     }
     let dispatchReportAt = 0;
     const transcript = new TranscriptPublication(cfg.messages);
-    const makeInner = (
+    let readSession: Parameters<typeof legacyReportBinding>[0]["readSession"];
+    let readProjects: Parameters<typeof legacyReportBinding>[0]["readProjects"];
+    let readRepair: Parameters<typeof legacyReportBinding>[0]["readRepair"];
+    const binding = legacyReportBinding({
+      publication: transcript,
+      recoveryPolicy: cfg.messages,
+      now: Date.now,
+      diagnostic: function reportDiagnostic(value) {
+        diagnostic("warn", `adapter reports (${instance.id})`, value);
+      },
+      readSession: function getSession(id, signal) {
+        return readSession!(id, signal);
+      },
+      readProjects: function getProjects(signal) {
+        return readProjects!(signal);
+      },
+      readRepair: function getRepair(id, message, signal) {
+        return readRepair!(id, message, signal);
+      },
+    });
+    function makeInner(
       _paths?: unknown,
       externalTools?: Parameters<
         Parameters<typeof createDockerHarness>[0]["makeInner"]
       >[1],
-    ) =>
-      new OpencodeV2ServerAdapter(
+    ) {
+      const adapter = new OpencodeV2ServerAdapter(
         {
           serviceFile: native.serviceFile,
           harness: cfg.harness,
@@ -468,6 +490,7 @@ export async function start(
           catalogs: cfg.catalogs,
           attachments: cfg.attachments,
           externalTools: externalTools ?? hostExternalTools(),
+          report: binding.report,
         },
         transcript,
         "initialService" in native ? native.initialService : undefined,
@@ -487,7 +510,18 @@ export async function start(
         },
         descriptorPhase(instance.id),
       );
-    return { digest, makeInner, transcript };
+      readSession = adapter.readReportedSession.bind(adapter);
+      readProjects = adapter.readProjects.bind(adapter);
+      readRepair = adapter.transcript.readRepair.bind(adapter.transcript);
+      binding.bind(adapter.core, adapter.readPageFacts.bind(adapter));
+      return adapter;
+    }
+    return {
+      digest,
+      makeInner,
+      transcript,
+      publishReads: binding.publishReads,
+    };
   }
   function descriptorPhase(id: string): StartupPhase | undefined {
     return id === "host" ? phase : undefined;

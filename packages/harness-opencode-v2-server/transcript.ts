@@ -6,6 +6,7 @@ import {
 } from "@otk/harness";
 import type {
   DigestPort,
+  HarnessCore,
   TranscriptIngress,
   TranscriptObservation,
 } from "@otk/harness";
@@ -29,6 +30,7 @@ import type {
   Message,
   MessagePage,
   MessagePolicy,
+  Part,
   RevertCommit,
   RevertCommitCapability,
   TranscriptInvalidation,
@@ -90,6 +92,13 @@ import { opencodeV2SessionID as ids } from "./ids.ts";
 import type { V2Event } from "./stream.ts";
 import { revertSession } from "./session-actions.ts";
 import { AgentColors } from "./agent-colors.ts";
+import {
+  nativeMessageFact,
+  nativePartFact,
+  type TranscriptReportTarget,
+  type V2PageFacts,
+  V2TranscriptReports,
+} from "./transcript-reports.ts";
 interface Baseline {
   raw: NativeSession;
   epoch: string;
@@ -254,6 +263,7 @@ function decode(token: string): Cursor {
 }
 /** One demand-owned transcript lifetime for pages, source, recovery and prefetch. */
 export class Transcript {
+  readonly #reports?: V2TranscriptReports;
   readonly colors?: AgentColors;
   get replay(): TranscriptIngress["replay"] {
     return this.options.publication.replay;
@@ -688,6 +698,7 @@ export class Transcript {
         input: PrefetchInput,
         signal: AbortSignal,
       ): Promise<PrefetchPage>;
+      reports?: TranscriptReportTarget;
       content(
         session: string,
         event: ContentOp,
@@ -716,6 +727,7 @@ export class Transcript {
       ): Promise<readonly import("@otk/protocol").CatalogAgent[]>;
     },
   ) {
+    this.#reports = options.reports && new V2TranscriptReports(options.reports);
     this.requests = options.requests ?? new V2RequestRetention();
     this.helperEdges = new HelperEdges(options.diagnostic);
     if (options.agents) {
@@ -805,6 +817,26 @@ export class Transcript {
       failed: options.diagnostic,
     });
   }
+
+  /** The repair owner requests one native point, not a replacement page. */
+  async readRepair(
+    id: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<import("@otk/contract").MessageFact | undefined> {
+    const point = await this.reader.exact(id, messageID, signal);
+    if (point.state === "absent") return;
+    const baseline = await this.#baseline(id, signal);
+    const facts = await this.#facts({
+      sessionID: id,
+      messages: [messageID],
+      cutoff: baseline.raw.revert?.messageID,
+    }, signal);
+    signal.throwIfAborted();
+    const context = facts.contexts[messageID];
+    if (!context) return;
+    return nativeMessageFact(mapMessage(point.message, id, context));
+  }
   /** Derives one referenced source again from the owner that minted it. */
   async source(
     id: string,
@@ -856,12 +888,14 @@ export class Transcript {
                 if (
                   part.type !== "text" && part.type !== "reasoning" || terminal
                 ) return part;
-                const acquired = this.publication.source(
-                  partID(raw.id, part.type, ordinals[part.type]++),
-                  id,
+                const partKey = partID(
                   raw.id,
-                  part.text,
+                  part.type,
+                  ordinals[part.type]++,
                 );
+                const acquired = this.#reports
+                  ? this.#reports.text(id, partKey)
+                  : this.publication.source(partKey, id, raw.id, part.text);
                 return acquired === undefined
                   ? part
                   : { ...part, text: acquired };
@@ -941,6 +975,7 @@ export class Transcript {
   #publish(id: string, event: TranscriptObservation): void {
     if (!this.#lifetime.signal.aborted) {
       event = this.#causalEvent(id, event);
+      if (this.#reports?.publish(id, event)) return;
       if (event.op === "message.upsert") {
         event = {
           ...event,
@@ -952,7 +987,15 @@ export class Transcript {
       }
     }
     if (!this.#subscriptions.has(id) || this.#lifetime.signal.aborted) {
-      if (!this.#lifetime.signal.aborted) this.publication.retain(id, event);
+      if (!this.#lifetime.signal.aborted) {
+        const messageID = event.op === "message.upsert"
+          ? event.message.id
+          : "messageID" in event
+          ? event.messageID
+          : undefined;
+        if (messageID !== undefined) this.replay.observeWitness(id, messageID);
+        this.publication.retain(id, event);
+      }
       this.replay.delivery.record({
         sessionID: id,
         operation: event.op,
@@ -1115,8 +1158,29 @@ export class Transcript {
       this.#releaseSubscriberWork(id);
       const boundary = this.#boundaryUses.get(id);
       if (boundary) boundary.retire = true;
-      else this.#releaseBoundary(id);
+      else this.#releaseViewBoundary(id);
     }
+  }
+
+  #releaseViewBoundary(id: string): void {
+    if (!this.replay.retireView(id)) this.#releaseBoundary(id);
+  }
+
+  retainArchiveWitness(
+    id: string,
+    messageIDs: readonly string[],
+  ): ReturnType<NonNullable<HarnessCore["retainArchiveWitness"]>> {
+    ids.decode(id);
+    const witness = this.replay.retainWitness(id, messageIDs);
+    return {
+      ...witness,
+      release: () => {
+        if (!witness.release() || this.#subscriptions.has(id)) return;
+        const boundary = this.#boundaryUses.get(id);
+        if (boundary) boundary.retire = true;
+        else this.#releaseBoundary(id);
+      },
+    };
   }
 
   /** A page or admitted delivery borrows the baseline, not the live subscription. */
@@ -1146,7 +1210,7 @@ export class Transcript {
     } finally {
       if (--use.count === 0 && this.#boundaryUses.get(id) === use) {
         this.#boundaryUses.delete(id);
-        if (use.retire) this.#releaseBoundary(id);
+        if (use.retire) this.#releaseViewBoundary(id);
       }
     }
   }
@@ -1212,6 +1276,7 @@ export class Transcript {
         this.#live.delete(key);
       }
     }
+    this.#reports?.releaseText(id);
     this.publication.release(id);
   }
   invalidate(id?: string, retain = false): void {
@@ -1237,21 +1302,24 @@ export class Transcript {
     if (!retain) {
       if (id === undefined) this.#finished.clear();
       else this.#finished.delete(id);
-      this.publication.release(id);
+      if (this.#reports) this.#reports.releaseText(id);
+      else this.publication.release(id);
       for (const [key, value] of this.#live) {
         if (id === undefined || value.session === id) this.#live.delete(key);
       }
     }
-    const notice = this.publication.invalidate(id);
-    this.options.invalidated(notice);
-    if (retain) {
+    if (!this.#reports) {
+      this.options.invalidated(this.publication.invalidate(id));
+    }
+    if (retain && !this.#reports) {
       this.publication.rebind(
         (session, message, part) => this.recovery.touch(session, message, part),
       );
     }
   }
   disconnect(): void {
-    this.publication.disconnect();
+    if (this.#reports) this.#reports.releaseText();
+    else this.publication.disconnect();
     this.#archiveGeneration = randomID();
     this.#retireBaseline();
     this.#releaseShellLookups();
@@ -1272,7 +1340,7 @@ export class Transcript {
     for (const [key, live] of this.#live) {
       if (!this.#subscriptions.has(live.session)) {
         this.#live.delete(key);
-        this.publication.replyRemoved(live.session, key);
+        if (!this.#reports) this.publication.replyRemoved(live.session, key);
       }
     }
   }
@@ -1298,7 +1366,15 @@ export class Transcript {
       ? this.#boundaries.get(id) !== key
       : key !== boundaryKey(undefined);
     this.#boundaries.set(id, key);
-    if (changed || force) this.invalidate(id);
+    if (changed || force) {
+      this.invalidate(id);
+      const boundaryID = text(record(revert).messageID);
+      this.#reports?.transcript(id, {
+        ...(boundaryID
+          ? { invalid: { kind: "tail", from: boundaryID } }
+          : { state: { cleared: ["revert"] } }),
+      });
+    }
     return changed || force;
   }
   #readSession(id: string, signal: AbortSignal): Promise<NativeSession> {
@@ -1468,7 +1544,7 @@ export class Transcript {
       raw,
       id,
       settled ? { ...context, terminal: true } : context,
-      !settled && raw.type === "assistant"
+      !this.#reports && !settled && raw.type === "assistant"
         ? (part, text, ended) =>
           this.publication.observePart(
             id,
@@ -1480,8 +1556,17 @@ export class Transcript {
         : undefined,
     );
     if (!mapped) return;
-    mapped = this.#decorateAgent(mapped, id);
-    mapped = this.#decorateHelpers(mapped, !settled);
+    if (!this.#reports) {
+      mapped = this.#decorateAgent(mapped, id);
+      mapped = this.#decorateHelpers(mapped, !settled);
+    } else {
+      mapped = {
+        ...mapped,
+        parts: mapped.parts.map((part) =>
+          this.#linkHelperEdge(id, raw.id, part, !settled)
+        ),
+      };
+    }
     if (raw.type !== "assistant") return mapped;
     if (!settled && !this.#finished.get(id)?.has(raw.id)) {
       this.#live.set(raw.id, {
@@ -1506,11 +1591,13 @@ export class Transcript {
         start: millis(raw.time.created),
         ...(at === undefined ? {} : { at }),
       });
-      if (!fromRecovery) this.publication.replyEnded(id, raw.id);
+      if (!fromRecovery && !this.#reports) {
+        this.publication.replyEnded(id, raw.id);
+      }
       if (!fromRecovery) this.recovery.message(raw.id, id);
       return mapped;
     }
-    return this.publication.overlay(mapped);
+    return this.#reports ? mapped : this.publication.overlay(mapped);
   }
   page(
     id: string,
@@ -1525,6 +1612,19 @@ export class Transcript {
           signal,
           (owned) => this.#page(id, before, owned, publish),
         )),
+    );
+  }
+  readPageFacts(
+    id: string,
+    before?: string,
+    signal?: AbortSignal,
+  ): Promise<V2PageFacts> {
+    return this.#own(
+      this.#withBoundary(
+        id,
+        signal,
+        (owned) => this.#page(id, before, owned, undefined, false, true),
+      ),
     );
   }
   snapshot(
@@ -1673,13 +1773,29 @@ export class Transcript {
       ),
     };
   }
+  #page(
+    id: string,
+    before: string | undefined,
+    signal: AbortSignal,
+    publish: undefined,
+    snapshot: false,
+    factsOnly: true,
+  ): Promise<V2PageFacts>;
+  #page(
+    id: string,
+    before: string | undefined,
+    signal: AbortSignal,
+    publish?: (page: MessagePage) => void,
+    snapshot?: boolean,
+  ): Promise<MessagePage>;
   async #page(
     id: string,
     before: string | undefined,
     signal: AbortSignal,
     publish?: (page: MessagePage) => void,
     snapshot = false,
-  ): Promise<MessagePage> {
+    factsOnly = false,
+  ): Promise<MessagePage | V2PageFacts> {
     ids.decode(id);
     signal.throwIfAborted();
     const token = before === undefined ? undefined : decode(before);
@@ -2038,8 +2154,10 @@ export class Transcript {
           }])),
         };
       }
-      this.publication.checkpoint(id);
-      items = items.map((m) => this.publication.overlay(m));
+      if (!factsOnly && !this.#reports) {
+        this.publication.checkpoint(id);
+        items = items.map((m) => this.publication.overlay(m));
+      }
       const covered = new Set(items.map((m) => m.id));
       let notices: import("@otk/protocol").PublicFailure[] | undefined;
       if (!token) {
@@ -2109,6 +2227,44 @@ export class Transcript {
           "Retained message placement changed. Refresh messages.",
         );
       }
+      if (!token && this.#subscriptions.has(id)) {
+        this.#reports?.snapshot(id, items);
+      }
+      const presentation = {
+        ...owner.presentation,
+        revertCommitted: this.revertCommit.latest(id),
+        ...(owner.notices
+          ? {
+            notices: owner.notices.map(function currentTitle(notice) {
+              return {
+                ...notice,
+                facts: {
+                  ...notice.facts,
+                  target: { ...notice.facts?.target, label: owner.raw.title },
+                },
+              };
+            }),
+          }
+          : {}),
+      };
+      if (factsOnly) {
+        const prompt = currentPrompt(owner.raw, facts.metadata.prompt);
+        owner.prompt = prompt;
+        if (!token) this.#seedHistory(id, page.items.at(-1)?.id);
+        this.#next(id, owner, page.next);
+        return {
+          items: items.map(nativeMessageFact),
+          older: older ?? undefined,
+          session: presentation,
+          prompt,
+          questionTurns,
+          turns: Object.fromEntries(
+            facts.metadata.boundaries.map(function boundary(value) {
+              return [value.turnID, { boundary: value }];
+            }),
+          ),
+        };
+      }
       const sealed = capture.seal(), recovering = this.recovery.snapshot(id);
       const catchup = this.publication.pageCatchup(sealed.events, recovering)
         .map((value) => {
@@ -2156,30 +2312,12 @@ export class Transcript {
           ),
         ),
       ];
-      const presentation = owner.presentation;
       const result: MessagePage = {
         sessionID: id,
         version: this.replay.version(id),
         from: capture.from,
         clock: sealed.clock,
-        session: {
-          ...presentation,
-          revertCommitted: this.revertCommit.latest(id),
-          ...(owner.notices
-            ? {
-              notices: owner.notices.map((notice) => ({
-                ...notice,
-                facts: {
-                  ...notice.facts,
-                  target: {
-                    ...notice.facts?.target,
-                    label: presentation.title,
-                  },
-                },
-              })),
-            }
-            : {}),
-        },
+        session: presentation,
         items,
         older,
         prompt: currentPrompt(owner.raw, facts.metadata.prompt),
@@ -2275,6 +2413,7 @@ export class Transcript {
       signal.throwIfAborted();
       this.invalidate(undefined, true);
       const parentSignal = signal;
+      const completed = new Set<string>();
       for (const { id, start } of starts) {
         if (!this.#subscriptions.has(id)) continue;
         const controller = new AbortController(),
@@ -2293,6 +2432,7 @@ export class Transcript {
             ),
             cutoff = rawSession.revert?.messageID;
           this.#boundaries.set(id, boundaryKey(rawSession.revert));
+          const backfill: Message[] = [];
           const publishRows = async (rows: NativeMessage[]) => {
             const facts = await this.#facts(
               {
@@ -2310,7 +2450,10 @@ export class Transcript {
               const live = this.#live.get(raw.id);
               if (live) live.context = context;
               const message = this.#map(raw, id, context);
-              if (message) this.#publish(id, { op: "message.upsert", message });
+              if (message) {
+                if (this.#reports) backfill.push(message);
+                else this.#publish(id, { op: "message.upsert", message });
+              }
             }
           };
           if (client.service.version === "2.2.6") {
@@ -2343,6 +2486,10 @@ export class Transcript {
               cursor = page.next;
             } while (cursor);
           }
+          if (this.#reports) {
+            this.#reports.snapshot(id, backfill);
+            completed.add(id);
+          }
         } catch (error) {
           if (!controller.signal.aborted) throw error;
           parentSignal.throwIfAborted();
@@ -2357,7 +2504,8 @@ export class Transcript {
       // Epoch rebinding resets the append baseline. Checkpoint full source
       // before buffered or live suffixes can resume in that new generation.
       for (const id of this.#subscriptions) {
-        this.publication.checkpoint(id);
+        if (!this.#reports) this.publication.checkpoint(id);
+        else if (!completed.has(id)) this.#reports.snapshot(id, []);
       }
     };
   }
@@ -2906,6 +3054,33 @@ export class Transcript {
       throw error;
     }
   }
+  /** Native body changes can bypass the offscreen transcript projector. */
+  #observeArchiveEvent(id: string, event: V2Event): void {
+    const { type, data } = event;
+    const sourceID = event.id?.replace(/^evt_/, "msg_");
+    const messageID = type === "session.message.content.updated"
+      ? text(data.messageID)
+      : /^session\.(step|text|reasoning|tool)\./.test(type)
+      ? text(data.assistantMessageID)
+      : type === "session.inbox.delivered" || type === "session.inbox.cancelled"
+      ? text(data.inboxID)
+      : type.startsWith("session.compaction.")
+      ? this.#compactionID(id, event, sourceID)
+      : type === "session.shell.ended"
+      ? this.#shellRecords.get(id)?.get(text(record(data.shell).id) ?? "")
+        ?.messageID
+      : undefined;
+    if (messageID) this.replay.observeWitness(id, messageID);
+  }
+  #compactionID(id: string, event: V2Event, sourceID?: string) {
+    const known = this.#compactions.get(id);
+    return text(event.data.inputID) ??
+      (event.type.endsWith("started")
+        ? sourceID
+        : known?.status === "running" || event.type.endsWith("failed")
+        ? known?.id ?? sourceID
+        : sourceID);
+  }
   async #event(event: V2Event): Promise<void> {
     if (event.type === "agent.updated" || event.type === "config.updated") {
       this.colors?.reset(event.location?.directory);
@@ -2917,22 +3092,30 @@ export class Transcript {
     if (event.type === "session.message.content.updated") {
       const messageID = text(d.messageID);
       if (messageID) {
-        this.options.heldRepair?.(id, { kind: "message", messageID });
+        if (this.#reports) {
+          this.#reports.transcript(id, {
+            invalid: { kind: "edit", from: messageID },
+          });
+        } else this.options.heldRepair?.(id, { kind: "message", messageID });
       }
     } else if (
       event.type === "session.revert.staged" ||
       event.type === "session.revert.committed"
     ) {
-      this.options.heldRepair?.(id, {
-        kind: "revert",
-        boundaryID: text(record(d.revert).messageID) ?? text(d.messageID),
-      });
+      if (!this.#reports) {
+        this.options.heldRepair?.(id, {
+          kind: "revert",
+          boundaryID: text(record(d.revert).messageID) ?? text(d.messageID),
+        });
+      }
     } else if (
       !this.#subscriptions.has(id) &&
       event.type.startsWith("session.compaction.") &&
       event.type !== "session.compaction.started"
     ) {
-      this.options.heldRepair?.(id, { kind: "compaction" });
+      if (this.#reports) {
+        this.#reports.transcript(id, { invalid: { kind: "compaction" } });
+      } else this.options.heldRepair?.(id, { kind: "compaction" });
     }
     // Capture execution identity before the viewer/coverage fences. A helper
     // can start or settle while no transcript body is acquired.
@@ -2960,6 +3143,7 @@ export class Transcript {
     const covered = coveredSeq !== undefined &&
       event.durable?.aggregateID === sid && event.durable.seq <= coveredSeq &&
       knownSessionEvent(event.type);
+    if (!covered) this.#observeArchiveEvent(id, event);
     if (
       !covered && event.durable?.aggregateID === sid &&
       Number.isSafeInteger(event.durable.seq)
@@ -2982,7 +3166,20 @@ export class Transcript {
       }
       return;
     }
-    if (event.type === "session.execution.succeeded") {
+    if (
+      this.#reports &&
+      /^session\.execution\.(succeeded|interrupted|failed)$/.test(event.type)
+    ) {
+      this.#reports.activity(id, {
+        state: "ended",
+        outcome: event.type.endsWith("failed")
+          ? "error"
+          : event.type.endsWith("interrupted")
+          ? "aborted"
+          : "idle",
+        at: event.created,
+      });
+    } else if (event.type === "session.execution.succeeded") {
       this.publication.sessionEnded(id, "idle");
     } else if (event.type === "session.execution.interrupted") {
       this.publication.sessionEnded(id, "aborted");
@@ -3090,7 +3287,7 @@ export class Transcript {
     }
     if (event.type === "session.message.content.updated") {
       const target = text(d.messageID);
-      if (target) this.publication.replyRemoved(id, target);
+      if (target && !this.#reports) this.publication.replyRemoved(id, target);
       this.#repairHistory(id, target);
       return;
     }
@@ -3196,12 +3393,7 @@ export class Transcript {
     }
     if (event.type.startsWith("session.compaction.") && sourceID) {
       const known = this.#compactions.get(id),
-        nativeID = text(d.inputID) ??
-          (event.type.endsWith("started")
-            ? sourceID
-            : known?.status === "running" || event.type.endsWith("failed")
-            ? known?.id ?? sourceID
-            : sourceID);
+        nativeID = this.#compactionID(id, event, sourceID)!;
       const status = event.type.endsWith("started")
         ? "running"
         : event.type.endsWith("failed")
@@ -3423,19 +3615,30 @@ export class Transcript {
       this.#context(baseline, messageID, context);
       const endedParts = existing?.endedParts ?? new Set<string>();
       this.#live.set(messageID, { session: id, raw, context, endedParts });
-      this.publication.replyOpened(id, messageID);
+      if (this.#reports) {
+        this.#reports.activity(id, {
+          state: "busy",
+          reply: messageID,
+          at: raw.time.created,
+          attempt: Number.isSafeInteger(d.attempt)
+            ? Number(d.attempt)
+            : undefined,
+        });
+      } else this.publication.replyOpened(id, messageID);
       const message = mapMessage(
         raw,
         id,
         context,
-        (part, text, ended) =>
-          this.publication.observePart(
-            id,
-            messageID,
-            part,
-            () => ({ text }),
-            ended || endedParts.has(part.id),
-          ),
+        this.#reports
+          ? undefined
+          : (part, text, ended) =>
+            this.publication.observePart(
+              id,
+              messageID,
+              part,
+              () => ({ text }),
+              ended || endedParts.has(part.id),
+            ),
       );
       this.#publish(id, {
         op: "message.upsert",
@@ -3469,7 +3672,12 @@ export class Transcript {
           ordinal = d.ordinal;
         if (!Number.isSafeInteger(ordinal) || Number(ordinal) < 0) return;
         const pid = partID(messageID, kind, Number(ordinal));
-        const previous = this.publication.part(id, messageID, pid);
+        const previous = this.#reports
+          ? undefined
+          : this.publication.part(id, messageID, pid);
+        const priorNative = live?.raw.content.filter((p) =>
+          p.type === kind
+        )[Number(ordinal)];
         const shell: Extract<
           import("@otk/protocol").Part,
           { kind: "text" | "reasoning" }
@@ -3482,6 +3690,9 @@ export class Transcript {
             time: {
               start: previous?.kind === "reasoning"
                 ? previous.time.start
+                : priorNative?.type === "reasoning" &&
+                    priorNative.time?.created !== undefined
+                ? millis(priorNative.time.created)
                 : event.type.endsWith(".started")
                 ? (event.created ?? Date.now())
                 : (millis(live?.raw.time.created) || event.created ||
@@ -3492,6 +3703,12 @@ export class Transcript {
             },
           };
         if (event.type.endsWith(".delta")) {
+          if (this.#reports && typeof d.delta === "string") {
+            if (acquired || this.#reports.text(id, pid) !== undefined) {
+              this.#reports.appendText(id, messageID, pid, d.delta);
+            }
+            return;
+          }
           if (
             typeof d.delta === "string" &&
             !this.publication.append(
@@ -3526,6 +3743,14 @@ export class Transcript {
               },
             );
           }
+          if (this.#reports) {
+            this.#reports.startText(
+              id,
+              messageID,
+              nativePartFact(shell, messageID),
+            );
+            return;
+          }
           const part = this.publication.open(id, messageID, shell, "");
           if (acquired) {
             this.#publish(id, {
@@ -3538,7 +3763,9 @@ export class Transcript {
           return;
         }
         if (event.type.endsWith(".ended") && typeof d.text === "string") {
-          if (!acquired && !previous) return;
+          if (
+            !acquired && !previous && this.#reports?.text(id, pid) === undefined
+          ) return;
           const nativePart = live?.raw.content.filter((p) =>
             p.type === kind
           )[Number(ordinal)];
@@ -3569,6 +3796,16 @@ export class Transcript {
               },
             d.text,
           );
+          if (this.#reports) {
+            this.#reports.endText(
+              id,
+              messageID,
+              nativePartFact(shell, messageID),
+              d.text,
+            );
+            live?.endedParts.add(pid);
+            return;
+          }
           const finished = this.publication.partEnded(
             id,
             messageID,
@@ -3627,7 +3864,13 @@ export class Transcript {
               : { completed: event.created }),
           },
         } as typeof live.raw;
-        this.publication.replyEnded(id, messageID);
+        if (this.#reports) {
+          this.#reports.activity(id, {
+            state: "ended",
+            reply: messageID,
+            at: event.created,
+          });
+        } else this.publication.replyEnded(id, messageID);
         const header = mapMessage(raw, id, live.context)!;
         if (header.role === "assistant" && event.created === undefined) {
           header.terminal = true;
@@ -4064,16 +4307,15 @@ export class Transcript {
   #helperPart(
     parent: string,
     message: string,
-    part: import("@otk/protocol").Part,
+    part: Part,
     restoreRunning = true,
-  ): import("@otk/protocol").Part {
+  ): Part {
+    part = this.#linkHelperEdge(parent, message, part, restoreRunning);
+    if (this.#reports) return part;
     const key = JSON.stringify([parent, message, part.id]);
     this.#helperLinks.delete(key);
     if (part.kind !== "tool" || part.call.tool !== "task") return part;
-    const child = part.call.childSessionID ??
-      (restoreRunning && part.call.status === "running"
-        ? this.helperEdges.child(parent, message, part.call.callID)
-        : undefined);
+    const child = part.call.childSessionID;
     if (!child) return part;
     const progress = this.#helperSummary(child);
     if (this.#subscriptions.has(parent)) {
@@ -4091,6 +4333,23 @@ export class Transcript {
       this.options.requestHelper(child);
     }
     return { ...part, call: { ...part.call, childSessionID: child, progress } };
+  }
+  #linkHelperEdge(
+    parent: string,
+    message: string,
+    part: Part,
+    restoreRunning: boolean,
+  ): Part {
+    if (
+      part.kind !== "tool" || part.call.tool !== "task" ||
+      part.call.childSessionID
+    ) return part;
+    const childSessionID = restoreRunning && part.call.status === "running"
+      ? this.helperEdges.child(parent, message, part.call.callID)
+      : undefined;
+    return childSessionID
+      ? { ...part, call: { ...part.call, childSessionID } }
+      : part;
   }
   #helperSummary(child: string): import("@otk/protocol").HelperSummary {
     return this.#helperProgress.get(child) ?? this.options.helper?.(child) ?? {

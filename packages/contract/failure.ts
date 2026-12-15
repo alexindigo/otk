@@ -47,3 +47,24 @@ export interface PublicFailureFact {
     acknowledged?: true;
   };
 }
+
+/** Safe session error observations and their producer-owned revision.
+ * @implementedBy adapter
+ */
+export interface SessionFailureFact {
+  revision: number;
+  currentRequestID?: string;
+  observations: {
+    failure?: PublicFailureFact;
+    id: string;
+    source: "http" | "event";
+    message: string;
+    kind?: string;
+    ref?: string;
+    status?: number;
+    requestID?: string;
+    operation?: "shell" | "command" | "compact";
+    eventID?: string;
+    cleared?: boolean;
+  }[];
+}

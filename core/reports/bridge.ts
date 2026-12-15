@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { markdown } from "@otk/content";
+import { omitUndefined } from "./capability-data.ts";
 import type {
   ActivityFact,
   DeliveryFact,
@@ -145,6 +146,7 @@ export interface ReportBridge extends ReportPort {
     input: { session: SessionID; correlation: string },
   ): Delivery | undefined;
   requestViews(session: string): RequestUpsert[];
+  permissionsCurrent(session: string): boolean;
   formCut(): number;
   mergeLocationForms(
     items: FormRequest[],
@@ -205,14 +207,24 @@ function activityEvidence(
   fact: ActivityFact,
   current?: SupervisionEvidence,
 ): SupervisionEvidence | undefined {
-  const { work, inputs, permissions, completion, delivered, terminal } = fact;
+  const {
+    work,
+    inputs,
+    permissions,
+    completion,
+    delivered,
+    terminal,
+    withdrawn,
+  } = fact;
   if (
-    !work && !inputs && !permissions && !completion && !delivered && !terminal
+    !work && !inputs && !permissions && completion === undefined &&
+    delivered === undefined && !terminal && !withdrawn?.length
   ) return current;
   const outcome = terminal?.outcome;
   const origin = terminal?.origin;
-  return {
-    ...(terminal ? withoutTerminal(current) : current),
+  const base = { ...(terminal ? withoutTerminal(current) : current) };
+  const value = {
+    ...base,
     ...(work ? { work: workEvidence(work) } : {}),
     ...(inputs ? { inputs: workEvidence(inputs) } : {}),
     ...(permissions ? { permissions: workEvidence(permissions) } : {}),
@@ -240,6 +252,9 @@ function activityEvidence(
       })
       : {}),
   };
+  if (withdrawn?.includes("completion")) delete value.completion;
+  if (withdrawn?.includes("delivered")) delete value.delivered;
+  return value;
 }
 
 function activityStatus(
@@ -265,6 +280,10 @@ function activityError(
 export function sessionFactToMetadata(fact: SessionFact): SessionMetadata {
   const activity = fact.activity && activityEvidence(fact.activity);
   const error = fact.error ?? activityError(fact.activity);
+  const errorState = fact.failure &&
+    (fact.cleared?.includes("failure")
+      ? { revision: fact.failure.revision, observations: [] }
+      : structuredClone(fact.failure));
   return {
     id: fact.id,
     parentID: fact.parentID,
@@ -293,6 +312,7 @@ export function sessionFactToMetadata(fact: SessionFact): SessionMetadata {
       childPermissions: 0,
       childQuestions: 0,
       ...(error === undefined ? {} : { error }),
+      ...(errorState === undefined ? {} : { errorState }),
     },
   };
 }
@@ -300,12 +320,19 @@ export function sessionFactToMetadata(fact: SessionFact): SessionMetadata {
 function mergeSessionMetadata(
   current: SessionMetadata | undefined,
   next: SessionMetadata,
+  scalar = false,
 ): SessionMetadata {
   if (!current) return next;
   const metadata = current.timeUpdated > next.timeUpdated ? current : next;
   if (metadata === current) return current;
+  const activity = scalar && next.activityAuthority === "unknown"
+    ? current
+    : next;
   return {
     ...metadata,
+    status: activity.status,
+    retry: activity.retry,
+    activityAuthority: activity.activityAuthority,
     ...(current.activity || next.activity
       ? {
         activity: {
@@ -316,7 +343,7 @@ function mergeSessionMetadata(
       }
       : {}),
     attention: {
-      ...next.attention,
+      ...activity.attention,
       permissions: current.attention.permissions,
       questions: current.attention.questions,
       childPermissions: current.attention.childPermissions,
@@ -357,7 +384,7 @@ export function messageFactToMessage(
       },
       terminal: fact.terminal,
       replyTo: fact.replyTo,
-      runStatus: runStatusFor(fact.runStatus),
+      runStatus: runStatusFor(fact.runStatus, fact.runFailure),
       tokens: fact.tokens ??
         {
           input: null,
@@ -372,6 +399,7 @@ export function messageFactToMessage(
   }
   if (fact.role === "user") {
     const origin = fact.origin as Extract<Message, { role: "user" }>["origin"];
+    const { deliveryMode } = fact;
     return {
       ...base,
       role: "user",
@@ -379,6 +407,11 @@ export function messageFactToMessage(
       model,
       variant: fact.variant,
       origin,
+      ...(deliveryMode === "queue"
+        ? { inbox: { delivery: "queue" } }
+        : deliveryMode === "steer"
+        ? { inbox: { delivery: "steer" } }
+        : {}),
     };
   }
   return {
@@ -386,17 +419,26 @@ export function messageFactToMessage(
     role: "context",
     replyTo: fact.replyTo,
     revert: fact.revert,
-    runStatus: runStatusFor(fact.runStatus),
+    runStatus: runStatusFor(fact.runStatus, fact.runFailure),
   };
 }
 
-function runStatusFor(fact?: RunStatusFact): RunStatus | undefined {
+function runStatusFor(
+  fact?: RunStatusFact,
+  failure?: MessageFact["runFailure"],
+): RunStatus | undefined {
   if (!fact) return;
   const { turnID, at, state, attempt, cause } = fact;
   if (state === "running") return { turnID, at, state: "running" };
   if (state === "done") return { turnID, at, state: "done" };
   if (state === "failed" && cause !== undefined) {
-    return { turnID, at, state: "failed", cause };
+    return {
+      turnID,
+      at,
+      state: "failed",
+      cause,
+      ...(failure ? { failure } : {}),
+    };
   }
   if (state === "retrying" && attempt !== undefined && cause !== undefined) {
     return { turnID, at, state: "retrying", attempt, cause };
@@ -545,14 +587,35 @@ export function partFactToPart(
         status: fact.status as Extract<Part, { kind: "compaction" }>["status"],
       };
     case "external":
-      return {
+      return omitUndefined({
         ...base,
         kind: "external",
         name: fact.name ?? kind,
         data: fact.data,
         content: fact.content,
         runAttempt: fact.runAttempt,
-      };
+        failure: fact.publicFailure,
+        activity: fact.activity && {
+          ...fact.activity,
+          layout: activityLayout(fact.activity.layout),
+          category: activityCategory(fact.activity.category),
+          tone: fact.activity.tone === "error" ? "error" : "normal",
+          direction: fact.activity.direction === "outgoing"
+            ? "outgoing"
+            : undefined,
+          work: fact.activity.work?.kind === "shell"
+            ? { kind: "shell" }
+            : undefined,
+          completion: fact.activity.completion?.placement === "footer"
+            ? { placement: "footer" }
+            : undefined,
+          body: fact.activity.body === undefined
+            ? undefined
+            : fact.activity.work?.kind === "shell"
+            ? [{ b: "code", text: fact.activity.body }]
+            : markdown(fact.activity.body),
+        },
+      });
     case "tool":
       if (fact.call) {
         return { ...base, kind: "tool", call: toolCallFor(fact.call) };
@@ -560,6 +623,37 @@ export function partFactToPart(
       break;
   }
   return { ...base, kind: "unknown", label: fact.label ?? kind };
+}
+
+function activityLayout(value: string): "boundary" | "row" {
+  switch (value) {
+    case "boundary":
+      return "boundary";
+    default:
+      return "row";
+  }
+}
+
+function activityCategory(
+  value: string,
+): import("@otk/protocol").DisclosureCategory {
+  switch (value) {
+    case "work":
+    case "toolOutput":
+    case "reasoning":
+    case "fileChanges":
+    case "system":
+    case "delegation":
+    case "outgoing":
+    case "compaction":
+    case "record":
+    case "stepMarkers":
+    case "snapshots":
+    case "source":
+      return value;
+    default:
+      return "record";
+  }
 }
 
 type RequestUpsert = Extract<
@@ -678,6 +772,9 @@ type RequestMark = { position: number; stream: StreamID };
 interface RequestState {
   present: Map<string, RequestUpsert>;
   live: Map<string, RequestMark>;
+  // Positive observations do not establish inventory coverage or absence.
+  livePermissions: Map<string, Set<StreamID>>;
+  stalePermissions: Set<string>;
   removed: Map<string, RequestMark>;
   coverage: Map<RequestView, { authority: ReportAuthority; stream?: StreamID }>;
   missingOptions: Set<string>;
@@ -690,6 +787,16 @@ function initialRequestCoverage(declared: boolean): ReportAuthority {
 
 function requestViewKey(kind: string, id: string): string {
   return `${kind}.upsert:${id}`;
+}
+
+function retireLivePermission(
+  state: RequestState,
+  key: string,
+  stream?: StreamID,
+): void {
+  const owners = state.livePermissions.get(key);
+  if (stream !== undefined) owners?.delete(stream);
+  if (stream === undefined || !owners?.size) state.livePermissions.delete(key);
 }
 
 type MessageOrder = Pick<Message, "id" | "time" | "sourceOrder">;
@@ -957,6 +1064,9 @@ export function createReportBridge(
         }
         const request = pending.get(id);
         if (request) {
+          for (const key of request.livePermissions.keys()) {
+            retireLivePermission(request, key, stream);
+          }
           for (const [kind, coverage] of request.coverage) {
             if (coverage.stream === stream) {
               request.coverage.set(kind, { authority: "unknown" });
@@ -1017,7 +1127,17 @@ export function createReportBridge(
         (sink.index
           ? sink.index.getMetadata(fact.id)
           : metadata.get(fact.id)?.value);
-      const value = mergeSessionMetadata(current, sessionFactToMetadata(fact));
+      const row = sessionFactToMetadata({
+        ...fact,
+        failure: fact.failure ?? current?.attention.errorState,
+      });
+      const merged = mergeSessionMetadata(current, row);
+      const value = fact.activity && merged !== current && merged.activity
+        ? {
+          ...merged,
+          activity: activityEvidence(fact.activity, merged.activity),
+        }
+        : merged;
       stream.sessions.add(fact.id);
       metadata.set(fact.id, { stream: input.stream, value });
       upserts.set(fact.id, value);
@@ -1032,17 +1152,40 @@ export function createReportBridge(
       requestRoutes.remove(id);
       sink.indexRemove(id);
     }
+    function refreshSessionRequestProjection(value: SessionMetadata): void {
+      requestRoutes.refresh(value.id, value.activityAuthority);
+      if (!pending.has(value.id as SessionID)) {
+        projectRequestAttention(
+          value.id,
+          requestState(value.id as SessionID),
+          false,
+        );
+      }
+    }
     if (input.complete?.authority === "current") {
       const rows: SessionMetadata[] = [];
+      const resetRows: SessionMetadata[] = [];
       for (const id of input.complete.ids) {
         const row = metadata.get(id)?.value;
         if (row) rows.push(row);
         stream.sessions.add(id);
+        const upserted = upserts.get(id);
+        if (upserted) resetRows.push(upserted);
         upserts.delete(id);
       }
       sink.indexReset(rows);
+      for (const value of resetRows) {
+        refreshSessionRequestProjection(value);
+      }
     }
-    for (const value of upserts.values()) sink.indexUpsert(value);
+    for (const value of upserts.values()) {
+      const previous = sink.index?.getMetadata(value.id);
+      sink.indexUpsert(value);
+      refreshSessionRequestProjection(value);
+      if (previous && !previous.directory && value.directory) {
+        replayRequestRoutes(value.id);
+      }
+    }
   }
   function retireDeletedTranscript(id: SessionID): void {
     deleted.add(id);
@@ -1070,8 +1213,13 @@ export function createReportBridge(
     index.publicationPacket(function applyList() {
       for (const next of items) {
         const previous = index.getMetadata(next.id);
-        const row = mergeSessionMetadata(previous, next);
-        if (row !== previous) sink.indexUpsert(row);
+        const row = mergeSessionMetadata(previous, next, true);
+        if (row !== previous) {
+          sink.indexUpsert(row);
+          if (next.activityAuthority !== "unknown") {
+            requestRoutes.refresh(row.id, row.activityAuthority);
+          }
+        }
         const accepted = index.getMetadata(next.id);
         if (accepted) rows.push(accepted);
       }
@@ -1213,6 +1361,7 @@ export function createReportBridge(
     };
     if (indexed) indexed.value = value;
     sink.indexUpsert(value);
+    requestRoutes.reproject(value.id);
   }
   function sessionBootstrap(bootstrapped: true | undefined): void {
     if (bootstrapped) sink.bootstrapComplete();
@@ -1224,7 +1373,6 @@ export function createReportBridge(
       const publishSessions = function publishSessions() {
         sessionIndex(input, stream);
         sessionActivity(input.activity ?? [], stream, input.stream);
-        requestRoutes.refresh();
       };
       if (sink.index) sink.index.publicationPacket(publishSessions);
       else publishSessions();
@@ -1377,7 +1525,7 @@ export function createReportBridge(
     }
     const summaries: MessagePage["helpers"] = {};
     for (const { child } of pageHelperLinks(id, page.items)) {
-      const summary = helpers.summary(child);
+      const summary = sink.index?.helper(child) ?? helpers.summary(child);
       if (summary) summaries[child] = summary;
     }
     attachPageHelpers(page, summaries);
@@ -1449,8 +1597,9 @@ export function createReportBridge(
       }
       replyBodies.set(session, message);
     }
-    const mode = !repairing ? "live" : terminal ? "terminal" : "full-point";
-    for (let i = 0; i < fact.parts.length; i++) {
+    const mode = terminal ? "terminal" : repairing ? "full-point" : "live";
+    // A committed prompt is literal input, never an appendable output.
+    for (let i = 0; message.role !== "user" && i < fact.parts.length; i++) {
       if (repairing) {
         // The accepted point supersedes the append base that hit the gap.
         const partID = fact.parts[i].id;
@@ -1480,6 +1629,17 @@ export function createReportBridge(
       );
     }
     if (fact.questions) questions.set(message, fact.questions);
+    if (
+      message.role === "user" && !message.origin &&
+      fact.correlation !== undefined &&
+      (fact.deliveryMode === undefined || message.inbox)
+    ) {
+      transcriptDelivered(session, [{
+        correlation: fact.correlation,
+        message: fact.id,
+        state: message.inbox ? "queued" : "started",
+      }]);
+    }
     publishTranscript(session, { op: "message.upsert", message });
     if (message.parts.length) {
       const { id, sourceOrder, time: { created } } = message;
@@ -1910,6 +2070,8 @@ export function createReportBridge(
       {
         present: new Map(),
         live: new Map(),
+        livePermissions: new Map(),
+        stalePermissions: new Set<string>(),
         removed: new Map(),
         coverage: new Map(),
         missingOptions: new Set<string>(),
@@ -1966,26 +2128,65 @@ export function createReportBridge(
     const index = sink.index;
     if (
       !index ||
-      index.getMetadata(session) && !index.snapshotEntry(session)?.deleted
+      index.getMetadata(session)?.directory &&
+        !index.snapshotEntry(session)?.deleted
     ) {
-      publication.publish(session, op);
+      publication.publish(
+        session,
+        locatedRequest(op, index?.getMetadata(session)?.directory),
+      );
     }
   }
 
-  function projectRequestAttention(session: string, state: RequestState): void {
+  function locatedRequest<T extends RequestUpsert | RequestRemoval>(
+    op: T,
+    directory?: string,
+  ): T {
+    if (op.op !== "form.upsert" || op.request.directory || !directory) {
+      return op;
+    }
+    return { ...op, request: { ...op.request, directory } };
+  }
+
+  function projectRequestAttention(
+    session: string,
+    state: RequestState,
+    evidence = true,
+  ): void {
     const permissions = new Set<string>(), inputs = new Set<string>();
-    for (const op of state.present.values()) {
-      if (op.op === "permission.upsert") permissions.add(op.request.id);
-      else if (
+    const inventoryPermissions = new Set<string>();
+    const livePermissions = new Set<string>();
+    const staleInputs = new Set<string>();
+    const permissionsFresh = requestIsCurrent(state, "permission");
+    for (const [key, op] of state.present) {
+      if (op.op === "permission.upsert") {
+        const id = op.request.id;
+        permissions.add(id);
+        if (permissionsFresh && !state.stalePermissions.has(key)) {
+          inventoryPermissions.add(id);
+        }
+        if (state.livePermissions.has(key)) livePermissions.add(id);
+      } else if (
         op.op === "question.upsert" || op.request.owner.kind === "session"
-      ) inputs.add(op.request.id);
+      ) {
+        inputs.add(op.request.id);
+        if (op.op === "form.upsert" && op.request.fresh === false) {
+          staleInputs.add(op.request.id);
+        }
+      }
     }
     requestRoutes.update(session, {
       permissions: [...permissions],
       inputs: [...inputs],
-      permissionsFresh: requestIsCurrent(state, "permission"),
+      permissionsFresh,
       inputsFresh: requestIsCurrent(state, "form") &&
         requestIsCurrent(state, "question"),
+      freshPermissions: [...inventoryPermissions],
+      livePermissions: [...livePermissions],
+      freshInputs: [...inputs].filter(function notStale(id) {
+        return !staleInputs.has(id);
+      }),
+      evidence,
     });
   }
 
@@ -2022,7 +2223,8 @@ export function createReportBridge(
     if (!readSession || !index || !stream || !streams.has(stream)) return;
     const missing = [session, ...index.ancestors(session)].find(
       function missingRow(id) {
-        return !index.getMetadata(id);
+        const row = index.getMetadata(id);
+        return !row || id === session && !row.directory;
       },
     );
     if (!missing) return;
@@ -2049,8 +2251,10 @@ export function createReportBridge(
       }
     }).finally(function settleRoute() {
       if (routeReads.get(missing) !== attempt) return;
-      if (index.getMetadata(missing)) routeReads.delete(missing);
-      else {
+      const row = index.getMetadata(missing);
+      if (row && (missing !== session || row.directory)) {
+        routeReads.delete(missing);
+      } else {
         attempt.task = undefined;
         attempt.after = now() +
           Math.min(5000, 100 * 2 ** Math.min(attempt.attempts, 6));
@@ -2064,20 +2268,44 @@ export function createReportBridge(
     const result: RequestUpsert[] = [];
     for (const id of index ? index.descendants(session) : [session]) {
       if (
-        index && (!index.getMetadata(id) || index.snapshotEntry(id)?.deleted)
+        index &&
+        (!index.getMetadata(id)?.directory || index.snapshotEntry(id)?.deleted)
       ) continue;
+      const directory = index?.getMetadata(id)?.directory;
       for (
         const operation of pending.get(id as SessionID)?.present.values() ?? []
       ) {
-        result.push(structuredClone(operation));
+        result.push(structuredClone(locatedRequest(operation, directory)));
       }
     }
     return result;
   }
+
+  function recordPermissionFreshness(
+    state: RequestState,
+    key: string,
+    fresh: boolean | undefined,
+    stream?: StreamID,
+  ): void {
+    if (fresh === undefined) return;
+    if (!fresh) {
+      state.stalePermissions.add(key);
+      retireLivePermission(state, key, stream);
+      return;
+    }
+    state.stalePermissions.delete(key);
+    // Pulls can establish coverage, but only an open stream owns live evidence.
+    if (stream === undefined) return;
+    const owners = state.livePermissions.get(key) ?? new Set<StreamID>();
+    owners.add(stream);
+    state.livePermissions.set(key, owners);
+  }
+
   function putRequest(
     session: SessionID,
     state: RequestState,
     fact: RequestFact,
+    stream?: StreamID,
   ): void {
     const op = requestFactToOp(session, fact, now());
     if (!op) return;
@@ -2093,7 +2321,11 @@ export function createReportBridge(
         message: "permission request without options",
       });
     }
-    state.present.set(requestViewKey(fact.kind, fact.id), op);
+    const key = requestViewKey(fact.kind, fact.id);
+    if (op.op === "permission.upsert") {
+      recordPermissionFreshness(state, key, fact.fresh, stream);
+    }
+    state.present.set(key, op);
     publishRequest(session, op);
   }
   function removeRequest(
@@ -2114,6 +2346,8 @@ export function createReportBridge(
         sessionID: session,
       };
     state.present.delete(key);
+    state.livePermissions.delete(key);
+    state.stalePermissions.delete(key);
     publishRequest(session, op);
   }
   function declaredRequestReport(
@@ -2158,12 +2392,16 @@ export function createReportBridge(
       for (const fact of input.upsert ?? []) {
         if (fact.kind === "form") formChanged = true;
         state.live.set(requestViewKey(fact.kind, fact.id), mark);
-        putRequest(session, state, fact);
+        putRequest(session, state, fact, input.stream);
       }
       for (const id of input.remove ?? []) {
-        state.removed.set(id, mark);
+        if (input.view === undefined) state.removed.set(id, mark);
+        else state.live.set(requestViewKey(input.view, id), mark);
         for (const [key, op] of state.present) {
-          if (op.request.id === id) {
+          if (
+            op.request.id === id && (input.view === undefined ||
+              op.op === `${input.view}.upsert`)
+          ) {
             if (op.op === "form.upsert") formChanged = true;
             removeRequest(session, state, key);
           }
@@ -2189,7 +2427,12 @@ export function createReportBridge(
           if (
             complete.kind !== undefined && op.op !== `${complete.kind}.upsert`
           ) continue;
-          if (state.live.get(key)?.stream !== input.stream) continue;
+          if (state.live.get(key)?.stream !== input.stream) {
+            if (!ids.has(op.request.id)) {
+              retireLivePermission(state, key, input.stream);
+            }
+            continue;
+          }
           state.live.set(key, mark);
           if (!ids.has(op.request.id)) {
             if (op.op === "form.upsert") formChanged = true;
@@ -2341,6 +2584,37 @@ export function createReportBridge(
     }
   }
 
+  /** Project topology is a compatibility projection; population stays exact. */
+  function directorySeedTopology(
+    fact: NativeDirectoryFact,
+  ): ProjectSeed["topology"] {
+    if (fact.owners.length !== 1 || fact.identity?.length !== 1) return;
+    const { repoID, canonicalRoot, inventory } = fact.identity[0];
+    if (
+      repoID !== fact.owners[0] || !canonicalRoot || inventory === undefined
+    ) {
+      return;
+    }
+    const roots = [{ directory: canonicalRoot }, ...inventory];
+    let leafDirectory: string | undefined;
+    for (const { directory: root } of roots) {
+      if (
+        root && (!leafDirectory || root.length > leafDirectory.length) &&
+        (fact.directory === root ||
+          fact.directory.startsWith(root.endsWith("/") ? root : root + "/"))
+      ) leafDirectory = root;
+    }
+    if (!leafDirectory) return;
+    return {
+      repoID,
+      canonicalRoot,
+      leafDirectory,
+      ...(leafDirectory === canonicalRoot
+        ? {}
+        : { parentDirectory: canonicalRoot }),
+    };
+  }
+
   function directorySeed(
     fact: NativeDirectoryFact,
     authority: ReportAuthority | undefined,
@@ -2354,10 +2628,12 @@ export function createReportBridge(
       project?.updated !== undefined && project.topology !== undefined
         ? { updated: project.updated, topology: project.topology }
         : undefined;
+    const topology = directorySeedTopology(fact);
     return {
       directory: fact.directory,
       ...(presentation ? { presentation } : {}),
       ...(nativeProject ? { nativeProject } : {}),
+      ...(topology ? { topology } : {}),
       ...(fact.identity
         ? {
           identities: fact.identity.map(function identity(item) {
@@ -2382,10 +2658,12 @@ export function createReportBridge(
           }),
         }
         : {}),
-      hasSessions: fact.sessions > 0,
-      sessionCount: fact.sessions,
-      lastActivity: fact.updated ?? null,
-      authority: authority === "current"
+      ...(fact.populationUnknown ? {} : { hasSessions: fact.sessions > 0 }),
+      sessionCount: fact.populationUnknown ? null : fact.sessions,
+      lastActivity: fact.populationUnknown ? null : fact.updated ?? null,
+      authority: fact.populationUnknown
+        ? "unknown"
+        : authority === "current"
         ? "current"
         : authority === "stale"
         ? "stale"
@@ -2441,7 +2719,8 @@ export function createReportBridge(
       if (!accept(input.stream, "projects")) return;
       const authority = input.directories?.complete?.authority ??
         input.authority;
-      projectAuthority(authority);
+      const scope = input.directoryScope;
+      if (scope === undefined) projectAuthority(authority);
       const seeds: ProjectSeed[] = [];
       const metas: Parameters<
         NonNullable<HarnessSink["projectMetadata"]>
@@ -2478,14 +2757,24 @@ export function createReportBridge(
         if (nativeProject) metas.push({ presentation, ...nativeProject });
       }
       for (const fact of input.directories?.items ?? []) {
-        const seed = directorySeed(fact, authority);
+        const seed = directorySeed(
+          fact,
+          scope === undefined || scope.includes(fact.directory)
+            ? authority
+            : undefined,
+        );
         directories.set(fact.directory, fact);
         seeds.push(seed);
       }
       if (seeds.length) sink.projectSeeds?.(seeds);
       if (authority === "current") {
         for (const fact of input.directories?.items ?? []) {
-          sink.projectDirectoryAuthority?.(fact.directory, "current");
+          if (scope === undefined || scope.includes(fact.directory)) {
+            sink.projectDirectoryAuthority?.(
+              fact.directory,
+              fact.populationUnknown ? "unknown" : "current",
+            );
+          }
         }
       }
       for (const meta of metas) {
@@ -2505,6 +2794,26 @@ export function createReportBridge(
       log({ report: "projects", stream: input.stream, error });
     }
   }
+  function permissionsCurrent(session: string): boolean {
+    synchronizeStart();
+    const index = sink.index;
+    const ids = index ? index.descendants(session) : [session];
+    let matched = false;
+    for (const id of ids) {
+      if (
+        index && (!index.getMetadata(id) || index.snapshotEntry(id)?.deleted)
+      ) continue;
+      matched = true;
+      const state = pending.get(id as SessionID);
+      const current = state
+        ? requestIsCurrent(state, "permission")
+        : initialRequestCoverage(declaredRequestKinds.has("permission")) ===
+          "current";
+      if (!current) return false;
+    }
+    return matched;
+  }
+
   return {
     capabilities,
     open,
@@ -2521,6 +2830,7 @@ export function createReportBridge(
     applyPulledRequests,
     deliveryFor,
     requestViews: listRequestViews,
+    permissionsCurrent,
     mergeListed,
     hasTranscriptSnapshot,
     projectHeldPageMessage,

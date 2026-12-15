@@ -20,6 +20,132 @@ import { heldOperation } from "../../../../core/held-transcript-input.ts";
 const session = "tstv1-a" as SessionID;
 const other = "tstv1-b" as SessionID;
 
+Deno.test("message facts preserve native inbox delivery mode but not unknown modes", function () {
+  const fact: MessageFact = {
+    id: "msg_reserved",
+    role: "user",
+    correlation: "msg_reserved",
+    time: { created: 1 },
+    parts: [],
+  };
+  for (const deliveryMode of ["queue", "steer", "future", undefined]) {
+    const message = messageFactToMessage(session, { ...fact, deliveryMode });
+    assert(message.role === "user");
+    assertEquals(message.id, fact.id);
+    assertEquals(
+      message.inbox,
+      deliveryMode === "queue" || deliveryMode === "steer"
+        ? { delivery: deliveryMode }
+        : undefined,
+    );
+  }
+});
+
+Deno.test("correlated inbox promotion stays under one message identity", function () {
+  const { bridge } = fixture();
+  const { stream } = bridge.open({});
+  const id = "msg_reserved";
+  const fact: MessageFact = {
+    id,
+    role: "user",
+    correlation: id,
+    time: { created: 1 },
+    parts: [],
+  };
+  bridge.transcript({
+    stream,
+    session,
+    upsert: { messages: [{ ...fact, deliveryMode: "steer" }] },
+  });
+  assertEquals(bridge.deliveryFor({ session, correlation: id }), {
+    message: id,
+    state: "queued",
+  });
+  bridge.transcript({ stream, session, upsert: { messages: [fact] } });
+  assertEquals(bridge.deliveryFor({ session, correlation: id }), {
+    message: id,
+    state: "started",
+  });
+  bridge.transcript({ stream, session, remove: { messages: ["unknown"] } });
+  assertEquals(
+    bridge.deliveryFor({ session, correlation: "unknown" }),
+    undefined,
+  );
+});
+
+Deno.test("report projection preserves structured execution and record failures", function () {
+  const failure = {
+    code: "provider.auth",
+    retry: "none" as const,
+    diagnosticID: "diagnostic",
+    facts: { runVerdict: true as const, reason: "Usage limit reached" },
+  };
+  const message = messageFactToMessage(session, {
+    id: "failure",
+    role: "context",
+    time: { created: 10 },
+    runStatus: {
+      turnID: "prompt",
+      at: 10,
+      state: "failed",
+      cause: "Usage limit reached",
+    },
+    runFailure: failure,
+    parts: [{ kind: "external", id: "failure:record", publicFailure: failure }],
+  });
+  assert(message.role === "context" && message.runStatus?.state === "failed");
+  assertEquals(message.runStatus.failure, failure);
+  const part = message.parts[0];
+  assert(part.kind === "external");
+  assertEquals(part.failure, failure);
+});
+
+Deno.test("reported prompt text stays literal and unstamped across snapshots", function () {
+  const { publication, ops, bridge, stream } = liveFixture();
+  publication.subscriptions(session, 1);
+  bridge.transcript({
+    stream,
+    session,
+    snapshot: {
+      messages: [{
+        id: "prompt",
+        role: "user",
+        time: { created: 1 },
+        parts: [{ kind: "text", id: "prompt:text", text: "*literal*" }],
+      }],
+    },
+  });
+  const row = ops.find((op) => op.op === "message.upsert");
+  assert(row?.op === "message.upsert");
+  const part = row.message.parts[0];
+  assert(part.kind === "text");
+  assertEquals(part.blocks, [{
+    b: "paragraph",
+    inline: [{ i: "text", text: "*literal*" }],
+  }]);
+  assertEquals(part.stream, undefined);
+});
+
+Deno.test("reported external shell activity retains literal output", function () {
+  const part = partFactToPart({
+    id: "shell",
+    kind: "external",
+    name: "test/shell",
+    activity: {
+      kindLabel: "Shell result",
+      title: "Shell",
+      layout: "row",
+      category: "record",
+      tone: "normal",
+      work: { kind: "shell" },
+      body: "# literal\n",
+    },
+  });
+  assert(part.kind === "external");
+  assertEquals(part.activity?.body, [{ b: "code", text: "# literal\n" }]);
+  assertEquals(part.activity?.work, { kind: "shell" });
+});
+
 function fixture(members: string[] = []) {
   const calls: unknown[][] = [];
   const retirements: unknown[][] = [];
@@ -639,6 +765,20 @@ Deno.test("stream close marks joined metadata stale without releasing untracked 
     dropped: 1,
   }]);
   assertEquals(calls.at(-1), ["remove", other]);
+});
+
+Deno.test("closing a mixed stream suspends only its reported transcript", function testMixedStreamClose() {
+  const { bridge, stream, calls } = fixture();
+  bridge.sessions({ stream, upsert: [{ id: session }] });
+  bridge.sessions({ stream, upsert: [{ id: other }] });
+  bridge.transcript({ stream, session, snapshot: { messages: [] } });
+  const beforeClose = calls.length;
+  bridge.close({ stream });
+  assertEquals(calls.slice(beforeClose), [
+    ["upsert", session, "stale"],
+    ["session-ended", session, "idle"],
+    ["upsert", other, "stale"],
+  ]);
 });
 
 Deno.test("transcript cut checkpoints and publishes messages and full part changes", function testTranscriptCut() {

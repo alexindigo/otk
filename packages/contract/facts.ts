@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ContractFailure } from "./failure.ts";
-import type { PublicFailureFact } from "./failure.ts";
+import type { PublicFailureFact, SessionFailureFact } from "./failure.ts";
 import type { SessionID } from "./ids.ts";
 import type { ReportAuthority } from "./report.ts";
 import type { OpenValue, WorkspaceKind } from "./values.ts";
@@ -48,6 +48,9 @@ export interface SessionFact {
   revert?: RevertFact;
   revertCommitted?: { boundaryID: string; at: number };
   error?: string;
+  failure?: SessionFailureFact;
+  /** Omission retains evidence; a named value is explicitly withdrawn. */
+  cleared?: OpenValue<"failure">[];
   activity?: ActivityFact;
   activityAuthority?: ReportAuthority;
   retry?: { attempt: number; message: string; next: number };
@@ -120,6 +123,8 @@ export interface ActivityFact {
   };
   terminal?: TerminalEvidenceFact;
   delivered?: DeliveryReceiptFact;
+  /** Omitted evidence is retained; these named values are explicitly withdrawn. */
+  withdrawn?: OpenValue<"delivered" | "completion">[];
   ext?: FactExtension;
 }
 
@@ -183,6 +188,7 @@ export interface MessageFact {
   terminal?: boolean;
   replyTo?: string;
   runStatus?: RunStatusFact;
+  runFailure?: PublicFailureFact;
   tokens?: TokenFact;
   cost?: number | null;
   error?: { kind: string; message: string };
@@ -190,6 +196,8 @@ export interface MessageFact {
   parts: PartFact[];
   revert?: { messageID: string };
   correlation?: string;
+  /** Native inbox admission, not yet a committed transcript prompt. */
+  deliveryMode?: OpenValue<"queue" | "steer">;
   /** Optional adapter revision for full values crossing streams (A7 rule 3). */
   revision?: string;
   questions?: QuestionStepFact;
@@ -259,6 +267,7 @@ export interface PartFact {
   activity?: ExternalActivityFact;
   runAttempt?: true | { number: number; cause: string };
   failure?: ContractFailure;
+  publicFailure?: PublicFailureFact;
   content?: boolean;
   revision?: string;
   ext?: FactExtension;
@@ -601,6 +610,7 @@ export interface RequestFact {
   questionID?: string;
   directory?: string;
   fields?: FormFieldFact[];
+  fresh?: boolean;
   ext?: FactExtension;
 }
 
@@ -635,6 +645,8 @@ export interface NativeDirectoryIdentityFact {
 export interface NativeDirectoryFact {
   directory: string;
   sessions: number;
+  /** Population is unknown; ignore sessions and updated, but retain identity. */
+  populationUnknown?: true;
   updated?: number;
   owners: string[];
   identity?: NativeDirectoryIdentityFact[];

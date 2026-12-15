@@ -22,7 +22,6 @@ import {
   type HarnessCore,
   HarnessError,
   type HarnessSink,
-  readTranscriptPage,
   type TranscriptIngress,
 } from "@otk/harness";
 import {
@@ -50,12 +49,11 @@ import { encodeContractCheckpoint } from "./checkpoint.ts";
 import {
   buildMessagePage,
   enrichPageTurns,
-  foldCoveredCatchup,
   pageAgentColors,
   pagePrompt,
-  PageQuestionCut,
   pageTurnBoundaries,
 } from "./message-page.ts";
+import { reportedPageRead } from "./page-read.ts";
 import {
   directoryWorkspace,
   historyEntry,
@@ -858,92 +856,25 @@ export function hostContractAdapter(
       );
       return items.map(contentSession);
     },
-    listMessages(id, opts, signal) {
-      return readTranscriptPage(
-        publication.replay,
-        id,
-        signal,
-        async function readPage() {
-          const releasePage = borrowPage(id);
-          try {
-            const session = await core.getSession(id, signal);
-            const version = publication.replay.version(id);
-            const capture = publication.replay.capture(id);
-            try {
-              const hasSnapshot = bridge?.hasTranscriptSnapshot(
-                id as SessionID,
-              );
-              const { items, older } = await contractResult(
-                adapter.messages.list(
-                  omitUndefined({
-                    id: id as SessionID,
-                    before: opts.before,
-                  }),
-                  call(signal),
-                ),
-              );
-              signal?.throwIfAborted();
-              if (
-                compareTranscriptVersion(
-                  version,
-                  publication.replay.version(id),
-                ) !== 0
-              ) {
-                throw new HarnessError(
-                  "capture-stale",
-                  "Transcript capture was replaced",
-                );
-              }
-              if (hasSnapshot) publication.checkpoint(id);
-              const sealed = capture.seal();
-              const recovering =
-                bridge?.recovery(id as SessionID, opts.retryRecovery) ?? [];
-              const messages = items.map(function message(fact) {
-                return hasSnapshot && bridge
-                  ? publication.overlay(
-                    bridge.projectHeldPageMessage(id as SessionID, fact),
-                  )
-                  : messageFactToMessage(id as SessionID, fact);
-              });
-              const catchup = publication.pageCatchup(
-                sealed.events,
-                recovering,
-              );
-              const questions = new PageQuestionCut(
-                items,
-                function reported(body) {
-                  return bridge?.messageQuestions(body);
-                },
-              );
-              const cut = hasSnapshot
-                ? foldCoveredCatchup(messages, catchup, questions)
-                : { items: messages, prompt: pagePrompt(messages) };
-              const page = omitUndefined(buildMessagePage({
-                session,
-                ...cut,
-                older,
-                from: capture.from,
-                clock: sealed.clock,
-                version,
-                catchup,
-                recovering,
-                questionTurns: questions.turns(cut.items),
-                turns: pageTurnBoundaries(cut.items),
-              }));
-              bridge?.attachHelpers(page);
-              opts.publish?.(page);
-              publishPageColors(page);
-              const entry = sink?.index?.snapshotEntry(id);
-              return enrichPageTurns(page, entry?.digest.turns ?? {});
-            } finally {
-              capture.release();
-            }
-          } finally {
-            releasePage();
-          }
-        },
-      );
-    },
+    listMessages: reportedPageRead({
+      publication,
+      bridge: function activeBridge() {
+        return bridge;
+      },
+      session: function getSession(id, signal) {
+        return core.getSession(id, signal);
+      },
+      read: function read(id, before, signal) {
+        return contractResult(
+          adapter.messages.list(omitUndefined({ id, before }), call(signal)),
+        );
+      },
+      borrow: borrowPage,
+      colors: publishPageColors,
+      summaries: function summaries(id) {
+        return sink?.index?.snapshotEntry(id)?.digest.turns ?? {};
+      },
+    }),
     get snapshotMessages() {
       const port = adapter.capabilities?.["messages.snapshot"];
       if (!port?.snapshot || !isDeclared("messages.snapshot.snapshot")) {

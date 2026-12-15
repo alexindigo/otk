@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
   OpencodeV2ServerAdapter,
@@ -42,7 +45,7 @@ function operation() {
 }
 async function adapter(native: OpencodeV2Test) {
   const config = cfg(), events: string[] = [];
-  const value = new OpencodeV2ServerAdapter({
+  const value = withTestReports(OpencodeV2ServerAdapter, {
     serviceFile: native.serviceFile,
     harness: config.harness,
     messages: config.messages,

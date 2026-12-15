@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../support/transcript-publication.ts";
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { selectHarness } from "../../harness-selection.ts";
 import {
@@ -88,7 +91,7 @@ Deno.test({
       const native = await OpencodeV2Test.start(fake);
       const target = await native.createSession();
       const config = cfg();
-      const adapter = new OpencodeV2ServerAdapter({
+      const adapter = withTestReports(OpencodeV2ServerAdapter, {
         serviceFile: native.serviceFile,
         harness: config.harness,
         messages: config.messages,

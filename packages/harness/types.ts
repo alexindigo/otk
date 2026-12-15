@@ -226,6 +226,11 @@ export interface HarnessCore {
     },
     signal?: AbortSignal,
   ): Promise<MessagePage>;
+  /** Pin the exact archive identities across view retirement, never subscribe. */
+  retainArchiveWitness?(
+    id: string,
+    messageIDs: readonly string[],
+  ): import("./content-replay.ts").ArchiveWitness;
   /** Bounded retained history, including rows hidden by a reversible stage.
    * This read must not publish bodies or change live transcript state. */
   snapshotMessages?(

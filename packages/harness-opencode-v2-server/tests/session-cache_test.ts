@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assertEquals } from "@std/assert";
+import { V2SessionCache } from "../session-cache.ts";
+import { type metadata, reportedSession } from "../metadata.ts";
+
+Deno.test("V2 remembers its own report and evidence, not admitted index projections", function testSessionCache() {
+  const activity = {
+    terminal: 2,
+    runID: "run",
+    work: { keys: ["shell"], fresh: true },
+    delivered: { parentID: "opcv2-parent", receipt: "done", terminal: 2 },
+    permissions: { keys: ["approval"], fresh: true },
+  };
+  const retry = { attempt: 2, message: "Retrying", next: 4 };
+  const row: ReturnType<typeof metadata> = {
+    id: "opcv2-child",
+    parentID: "opcv2-parent",
+    title: "Native title",
+    directory: "/work",
+    projectID: "project",
+    status: "retry",
+    retry,
+    timeCreated: 1,
+    timeUpdated: 2,
+    archived: false,
+    activity,
+    activityAuthority: "current",
+    owner: "OTK",
+    hierarchyRevision: 27,
+    attention: {
+      permissions: 8,
+      childPermissions: 4,
+      questions: 1,
+      childQuestions: 2,
+      error: "Failed",
+      errorState: { revision: 7, observations: [] },
+    },
+  };
+  const native = new V2SessionCache();
+  const fact = reportedSession(row);
+  native.remember(fact, row);
+  assertEquals(native.fact(row.id), fact);
+  assertEquals(native.directory(row.id), "/work");
+  assertEquals(native.label(row.id), "Native title");
+  assertEquals(native.retry(row.id), retry);
+  assertEquals(native.deliveryTarget(row.id), {
+    parentID: row.parentID!,
+    runID: "run",
+  });
+  assertEquals([...native.children(row.parentID!)], [row.id]);
+  const own = native.row(row.id)!;
+  assertEquals([own.owner, own.hierarchyRevision, own.activity?.permissions], [
+    undefined,
+    undefined,
+    undefined,
+  ]);
+  assertEquals(own.attention, {
+    permissions: 0,
+    childPermissions: 0,
+    questions: 0,
+    childQuestions: 0,
+    error: row.attention.error,
+    errorState: row.attention.errorState,
+  });
+  assertEquals(own.activity?.work, activity.work);
+  assertEquals(own.activity?.delivered, activity.delivered);
+  assertEquals(
+    [...native.entries()].map(function id(entry) {
+      return entry.id;
+    }),
+    [row.id],
+  );
+  native.remove(row.id);
+  assertEquals(native.row(row.id), undefined);
+  assertEquals(native.deliveryTarget(row.id), undefined);
+  assertEquals(native.directory(row.id), undefined);
+  native.observeDirectory(row.id, "/observed");
+  assertEquals(native.fact(row.id), undefined);
+  assertEquals(native.directory(row.id), "/observed");
+  native.remember(fact, row);
+  native.clear();
+  assertEquals([...native.entries()], []);
+  assertEquals(native.directory(row.id), undefined);
+});

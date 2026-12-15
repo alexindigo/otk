@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
@@ -49,7 +52,7 @@ Deno.test({
         { mode: 0o600 },
       );
       const config = cfg();
-      const adapter = new OpencodeV2ServerAdapter({
+      const adapter = withTestReports(OpencodeV2ServerAdapter, {
         serviceFile,
         harness: config.harness,
         messages: config.messages,

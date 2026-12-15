@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { withTestReports } from "../support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { stringify } from "@std/toml";
@@ -384,7 +385,8 @@ async function startFixture(
     }, diagnostic);
     const transcript = new TranscriptPublication(cfg.messages);
     const makeInner = ({ serviceFile } = instance.native) =>
-      new OpencodeV2ServerAdapter(
+      withTestReports(
+        OpencodeV2ServerAdapter,
         {
           serviceFile,
           harness: cfg.harness,

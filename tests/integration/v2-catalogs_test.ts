@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../support/transcript-publication.ts";
 import { assert, assertEquals, assertFalse, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
@@ -77,7 +80,8 @@ for line in sys.stdin:
       const refreshed = Promise.withResolvers<void>();
       const parked = Promise.withResolvers<void>();
       let reads = 0;
-      const adapter = new OpencodeV2ServerAdapter(
+      const adapter = withTestReports(
+        OpencodeV2ServerAdapter,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
@@ -227,7 +231,7 @@ Deno.test({
         },
       });
       const target = await native.createSession(), settings = cfg();
-      const adapter = new OpencodeV2ServerAdapter({
+      const adapter = withTestReports(OpencodeV2ServerAdapter, {
         serviceFile: native.serviceFile,
         harness: settings.harness,
         messages: settings.messages,

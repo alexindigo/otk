@@ -28,7 +28,15 @@ type Retained = (sessionID: string, messageID: string, partID: string) => void;
 export interface TranscriptIngress {
   readonly replay: Pick<
     ContentReplay,
-    "clock" | "version" | "revisions" | "capture" | "since" | "delivery"
+    | "clock"
+    | "version"
+    | "revisions"
+    | "capture"
+    | "since"
+    | "delivery"
+    | "retainWitness"
+    | "observeWitness"
+    | "retireView"
   >;
   bind(
     emit: (id: string, op: ContentOp, clock?: ContentClock) => void,
