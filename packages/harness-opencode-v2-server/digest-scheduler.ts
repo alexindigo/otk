@@ -632,16 +632,41 @@ export class DigestScheduler {
       value: PromiseLike<U>,
       kind: "readiness" | "io",
       join = false,
+      discard?: (value: U) => void,
     ): Promise<U> => {
       if (phase !== "running") {
         throw new Error("Digest wait requires its executing turn");
       }
+      let settled = false;
+      let disposed = false;
+      let resolved: { value: U } | undefined;
+      const dispose = () => {
+        if (disposed || !resolved) return;
+        disposed = true;
+        discard?.(resolved.value);
+      };
       const ready = Promise.withResolvers<{ value: U } | { error: unknown }>();
-      const abort = () => ready.resolve({ error: combined.reason });
+      const abort = () => {
+        if (settled) return;
+        settled = true;
+        ready.resolve({ error: combined.reason });
+      };
       if (!join) combined.addEventListener("abort", abort, { once: true });
       void Promise.resolve(value).then(
-        (value) => ready.resolve({ value }),
-        (error) => ready.resolve({ error }),
+        (v) => {
+          resolved = { value: v };
+          if (settled) {
+            dispose();
+            return;
+          }
+          settled = true;
+          ready.resolve({ value: v });
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          ready.resolve({ error });
+        },
       );
       if (!join && combined.aborted) abort();
       waitKind = kind;
@@ -652,8 +677,14 @@ export class DigestScheduler {
       queue(() => admitted.resolve());
       await admitted.promise;
       waitKind = undefined;
-      if (!join) combined.throwIfAborted();
-      if ("error" in outcome) throw outcome.error;
+      if (!join && combined.aborted) {
+        dispose();
+        combined.throwIfAborted();
+      }
+      if ("error" in outcome) {
+        dispose();
+        throw outcome.error;
+      }
       return outcome.value;
     };
     const measuredWork = () =>
@@ -676,7 +707,8 @@ export class DigestScheduler {
         }
         rows = (rows ?? 0) + count;
       },
-      wait: (value, kind = "readiness") => suspend(value, kind),
+      wait: (value, kind = "readiness", discard) =>
+        suspend(value, kind, false, discard),
       join: (value) => suspend(value, "io", true),
       charge: (elapsed) => {
         if (!Number.isFinite(elapsed) || elapsed < 0) {
@@ -714,9 +746,7 @@ export class DigestScheduler {
     void this.resources.sleep(
       remaining,
       AbortSignal.any([controller.signal, this.#controller.signal]),
-    ).then(() => {
-      if (!controller.signal.aborted) this.#dutyUntil = 0;
-    }, (error) => {
+    ).then(() => {}, (error) => {
       if (!controller.signal.aborted && !this.#controller.signal.aborted) {
         this.#errors.push(error);
       }

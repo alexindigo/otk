@@ -45,7 +45,11 @@ export interface DigestBudget {
 export interface DigestExecution {
   readonly priority: DigestPriority;
   readonly workms: number;
-  wait<T>(readiness: PromiseLike<T>, kind?: "readiness" | "io"): Promise<T>;
+  wait<T>(
+    readiness: PromiseLike<T>,
+    kind?: "readiness" | "io",
+    discard?: (value: T) => void,
+  ): Promise<T>;
   /** Cleanup joins real I/O settlement before releasing an acquired permission. */
   join<T>(readiness: PromiseLike<T>): Promise<T>;
   /** Account bounded CPU work performed off-thread, excluding readiness waits. */

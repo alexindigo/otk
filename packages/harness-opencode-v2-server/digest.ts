@@ -1432,41 +1432,6 @@ export class OpencodeV2TranscriptDigestSink {
       },
     };
   }
-  async helperProgress(
-    sessionID: string,
-    signal: AbortSignal,
-  ): Promise<HelperSummary> {
-    const raw = await this.#ensure(sessionID, signal);
-    const source = this.#source, connection = this.#connection;
-    const result = await this.transcript.helperProgress(
-      sessionID,
-      signal,
-    );
-    this.source.check(signal);
-    if (source !== this.#source || connection !== this.#connection) {
-      throw new Error("V2 helper source changed");
-    }
-    return {
-      ...result,
-      progress: result.progress.state !== "known"
-        ? result.progress
-        : knownDerived(
-          {
-            ...result.progress.value,
-            time: {
-              start: millis(raw.time.created),
-              ...(raw.time.idle &&
-                  millis(raw.time.idle) >= millis(raw.time.busy)
-                ? { end: millis(raw.time.idle) }
-                : {}),
-            },
-          },
-          `${sessionID}@${source}`,
-          0,
-          !!raw.time.idle && millis(raw.time.idle) >= millis(raw.time.busy),
-        ),
-    };
-  }
   async getMessage(
     { id, messageID }: MessagesGetInput,
     signal: AbortSignal,

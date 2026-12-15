@@ -94,6 +94,7 @@ export class CatalogExecutor implements CatalogReadPort {
               kind === "catalog.models" ? modelCatalogLane : "interactive",
             ),
             "io",
+            (release) => release(),
           );
           let work: Promise<NativeCatalogReads[K]["result"]> | undefined;
           try {
