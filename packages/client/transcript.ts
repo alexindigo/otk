@@ -137,6 +137,17 @@ export function olderJoinsNewestRead(input: {
     (input.fetching || input.syncState === "cached");
 }
 
+/** Show visible paging status only for explicit user paging, explicit gap
+ * bridges, or an empty view; automatic background reserve fills stay silent
+ * when messages are already painted. */
+export function shouldShowPagingStatus(input: {
+  automatic: boolean;
+  gapKey?: string;
+  messageCount: number;
+}): boolean {
+  return !input.automatic || !!input.gapKey || input.messageCount === 0;
+}
+
 /** Replace any clockless cached preview with the server's authoritative held
  * window, pruning retired rows while preserving browser-held Sends. */
 export function applyAuthoritativeHeldPreview(
@@ -1950,7 +1961,7 @@ export function createTranscript(
   };
   const reserve = () => {
     if (
-      !selected || repairingHead || state.loading || state.paging ||
+      !selected || repairingHead || state.loading || state.paging || inFlight ||
       state.exhausted ||
       state.pageError || state.gaps.length || state.continuity !== "ready" ||
       state.load?.state === "loading"
@@ -2642,7 +2653,14 @@ export function createTranscript(
       }
     },
     older(): Promise<void> {
-      if (inFlight) return inFlight;
+      if (inFlight) {
+        if (!automatic && !state.paging && current(generation, load)) {
+          setState((draft) => {
+            draft.paging = true;
+          });
+        }
+        return inFlight;
+      }
       if (repairingHead) return repairingHead;
       if (!selected || state.loading || state.paging) return Promise.resolve();
       if (
@@ -2694,8 +2712,9 @@ export function createTranscript(
     until?: () => boolean,
     pages?: number,
     failedCursor?: MessageCursor,
+    isAutomatic = automatic,
   ): Promise<void> => {
-    if (!selected || state.loading || state.paging || missing) {
+    if (!selected || state.loading || state.paging || inFlight || missing) {
       return Promise.resolve();
     }
     let lease = acquired.leasePage();
@@ -2709,18 +2728,30 @@ export function createTranscript(
       id = generation,
       request = load;
     let repair = false;
-    const retain = !automatic && !gapKey;
+    const retain = !isAutomatic && !gapKey;
+    const showStatus = shouldShowPagingStatus({
+      automatic: isAutomatic,
+      gapKey,
+      messageCount: state.messageIDs.length,
+    });
     if (retain) {
       for (const message of state.content.messages) visited.add(message.id);
     }
-    setState((draft) => {
-      draft.paging = true;
-      draft.error = undefined;
-      draft.pageError = undefined;
-      draft.retryOlderPage = undefined;
-      bridging = gapKey ? { key: gapKey } : undefined;
-      if (gapKey) publishGaps(draft);
-    });
+    if (
+      showStatus || gapKey || state.error !== undefined ||
+      state.pageError !== undefined || state.retryOlderPage !== undefined
+    ) {
+      setState((draft) => {
+        if (showStatus) draft.paging = true;
+        draft.error = undefined;
+        draft.pageError = undefined;
+        draft.retryOlderPage = undefined;
+        bridging = gapKey ? { key: gapKey } : undefined;
+        if (gapKey) publishGaps(draft);
+      });
+    } else {
+      bridging = undefined;
+    }
     const read = async () => {
       try {
         for (let i = 0; i < limit && lease;) {
@@ -2729,15 +2760,25 @@ export function createTranscript(
           const progressGeneration = `${id}:${request}:older:${
             before ?? "tail"
           }`;
-          readLabel = "Loading earlier messages";
-          readStage("queued", progressGeneration);
+          if (showStatus) {
+            readLabel = "Loading earlier messages";
+            readStage("queued", progressGeneration);
+          }
           let consumed: TranscriptReadWitness | undefined;
           const replaced = (result: TranscriptSuperseded) => {
             if (!current(id, request) || !boundary.current()) return;
             reconcileSuperseded(
               result,
               consumed,
-              () => paginate(gapKey, requested, until, limit - i),
+              () =>
+                paginate(
+                  gapKey,
+                  requested,
+                  until,
+                  limit - i,
+                  undefined,
+                  isAutomatic,
+                ),
             );
           };
           const outcome = await readBoundary(
@@ -2746,7 +2787,7 @@ export function createTranscript(
             false,
             () => {
               consumed = readWitness();
-              readStage("reading", progressGeneration);
+              if (showStatus) readStage("reading", progressGeneration);
             },
             (result) => {
               // Its bodies already painted, so only repair the head.
@@ -2880,15 +2921,15 @@ export function createTranscript(
               ? { key: gaps[0].key }
               : undefined;
             publishGaps(draft);
-            draft.paging = again;
+            draft.paging = showStatus ? again : draft.paging && again;
             if (clearLoad) draft.load = undefined;
           });
-          if (!page.load || page.load.state === "complete") {
+          if (showStatus && (!page.load || page.load.state === "complete")) {
             readStage("ready", progressGeneration, page.items.length);
           }
           if (boundaryRead) boundaryRead.painted = true;
           finishCoverage();
-          retireReadNotice();
+          if (showStatus) retireReadNotice();
           if (!again || next == null) return;
           lease = acquired.leasePage();
           boundary.release();
