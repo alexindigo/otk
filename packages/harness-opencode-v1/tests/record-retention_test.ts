@@ -1,45 +1,69 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { V1RecordRetention } from "../record-retention.ts";
 import { eventRecord } from "../records.ts";
 import { openReaderStorage } from "../../../core/digest/reader-storage.ts";
 import { importInstanceRecords } from "../../../core/reports/instance-storage.ts";
-import { legacyRecordStorage } from "../../../core/reports/legacy-record-storage.ts";
+import {
+  legacyRecordStorage,
+  testPluginRecords,
+} from "../../../tests/support/record-storage.ts";
 
-test("V1 request observations preserve raw evidence and terminal authority across transports", () => {
+test("V1 request observations preserve raw evidence and terminal authority across transports", async () => {
   for (const kind of ["permission", "question"]) {
     const retained = new V1RecordRetention();
     const id = `${kind}:r`, sessionID = "opcv1-s";
-    retained.observe(sessionID, id, { title: "inventory" }, 10);
-    retained.observe(sessionID, id, { metadata: { native: "raw" } }, 20, true);
-    retained.observe(sessionID, id, { title: "normalized again" }, 30);
-    assertEquals(retained.get(sessionID, id)?.request, {
+    await retained.retainObservation(sessionID, id, { title: "inventory" }, 10);
+    await retained.retainObservation(
+      sessionID,
+      id,
+      { metadata: { native: "raw" } },
+      20,
+      true,
+    );
+    await retained.retainObservation(
+      sessionID,
+      id,
+      { title: "normalized again" },
+      30,
+    );
+    assertEquals((await retained.read(sessionID, id))?.request, {
       metadata: { native: "raw" },
     });
-    assertEquals(retained.get(sessionID, id)?.created, 10);
+    assertEquals((await retained.read(sessionID, id))?.created, 10);
     const message = eventRecord("s", id, 10, `${kind}.replied`, {
       requestID: "r",
       reply: "reject",
     });
-    retained.put({ id, sessionID, created: 10, message });
-    const settled = retained.get(sessionID, id);
-    retained.observe(sessionID, id, { title: "late inventory" }, 40);
-    retained.observe(sessionID, id, { metadata: "late raw" }, 50, true);
-    assertEquals(retained.get(sessionID, id), settled);
-    assertEquals(retained.page(sessionID, undefined, 10), [message]);
+    await retained.retain({ id, sessionID, created: 10, message });
+    const settled = await retained.read(sessionID, id);
+    await retained.retainObservation(
+      sessionID,
+      id,
+      { title: "late inventory" },
+      40,
+    );
+    await retained.retainObservation(
+      sessionID,
+      id,
+      { metadata: "late raw" },
+      50,
+      true,
+    );
+    assertEquals(await retained.read(sessionID, id), settled);
+    assertEquals(await retained.readPage(sessionID, undefined, 10), [message]);
   }
 });
 
 test("V1 retained request outcomes and retry actions survive a restart beside an incompatible plugin", async () => {
   const root = await tempDir("v1-record-retention-");
-  let db = new OtkDb(root, [pluginStorageMigrations], { busyms: 1000 });
+  let db = testPluginRecords(root);
   try {
-    const storage = new PluginStore(db);
-    const retained = new V1RecordRetention();
-    retained.bind(storage.scope("opencode-v1"));
-    const fake = storage.scope("fake-plugin");
+    const storage = legacyRecordStorage(db.store.scope("opencode-v1"));
+    const retained = new V1RecordRetention(() => storage);
+    await retained.open();
+    const fake = db.store.scope("fake-plugin");
     fake.set("records/schema", "different-schema");
     const sid = "opcv1-s";
     for (
@@ -65,7 +89,7 @@ test("V1 retained request outcomes and retry actions survive a restart beside an
       ] as const
     ) {
       const message = eventRecord("s", id, 10, type, data);
-      retained.put({
+      await retained.retain({
         id,
         sessionID: sid,
         created: 10,
@@ -78,28 +102,29 @@ test("V1 retained request outcomes and retry actions survive a restart beside an
       );
     }
     db.close();
-    db = new OtkDb(root, [pluginStorageMigrations], { busyms: 1000 });
-    const reopened = new V1RecordRetention();
-    reopened.bind(new PluginStore(db).scope("opencode-v1"));
-    assertEquals(reopened.get(sid, "permission:per")?.request, {
+    db = testPluginRecords(root);
+    const reopenedStorage = legacyRecordStorage(db.store.scope("opencode-v1"));
+    const reopened = new V1RecordRetention(() => reopenedStorage);
+    await reopened.open();
+    assertEquals((await reopened.read(sid, "permission:per"))?.request, {
       original: "kept",
     });
-    const rows = reopened.page(sid, undefined, 2);
+    const rows = await reopened.readPage(sid, undefined, 2);
     assertEquals(rows.map((row) => row.id), ["retry:one", "question:que"]);
     assertEquals(
-      reopened.page(sid, { created: 10, id: rows[1].id }, 2).map((row) =>
-        row.id
+      (await reopened.readPage(sid, { created: 10, id: rows[1].id }, 2)).map(
+        (row) => row.id,
       ),
       ["permission:per"],
     );
     assertEquals(
-      new PluginStore(db).scope("fake-plugin").get("records/schema"),
+      db.store.scope("fake-plugin").get("records/schema"),
       "different-schema",
     );
-    reopened.remove(sid);
-    assertEquals(reopened.page(sid, undefined, 10), []);
+    await reopened.retire(sid);
+    assertEquals(await reopened.readPage(sid, undefined, 10), []);
     assertEquals(
-      new PluginStore(db).scope("fake-plugin").get(
+      db.store.scope("fake-plugin").get(
         `records/identity/${encodeURIComponent(sid)}/retry%3Aone`,
       ),
       "incompatible JSON from another harness",
@@ -111,12 +136,8 @@ test("V1 retained request outcomes and retry actions survive a restart beside an
 
 test("V1 contract storage reopens retained request bodies and preserves native hydration keys on purge", async function retainedContractStorage() {
   const root = await tempDir("v1-contract-records-");
-  const legacy = new OtkDb(await tempDir("v1-legacy-records-"), [
-    pluginStorageMigrations,
-  ], { busyms: 1000 });
-  const source = legacyRecordStorage(
-    new PluginStore(legacy).scope("opencode-v1"),
-  );
+  const legacy = testPluginRecords(await tempDir("v1-legacy-records-"));
+  const source = legacyRecordStorage(legacy.store.scope("opencode-v1"));
   const session = "opcv1-session", key = "question:pending";
   const message = eventRecord("session", key, 10, "question.rejected", {
     requestID: "pending",

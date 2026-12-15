@@ -27,14 +27,14 @@ requestFailureCases("v1", {
       .failureFacts(raw),
   facts: requestFailureFacts,
   record: requestFailureRecord,
-  retain: (message) => {
+  async retain(message) {
     const retention = new V1RecordRetention();
-    retention.put({
+    await retention.retain({
       id: message.id,
       sessionID: message.sessionID,
       created: message.time.created,
       message,
     });
-    return Promise.resolve(retention.page(message.sessionID, undefined, 10));
+    return await retention.readPage(message.sessionID, undefined, 10);
   },
 });

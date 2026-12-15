@@ -435,7 +435,7 @@ Deno.test("V1 retained outcomes compose with native history in ten-row pages wit
   const settings = cfg(), retained = new V1RecordRetention();
   for (let i = 13; i <= 32; i++) {
     const id = `question:${i % 2 ? "A" : "a"}${i}`;
-    retained.put({
+    await retained.retain({
       id,
       sessionID: "opcv1-s",
       created: 13,
@@ -488,7 +488,7 @@ Deno.test("V1 retained outcomes compose with native history in ten-row pages wit
       }),
     decorate: (message) => message,
     metadata: () => Promise.resolve({ boundaries: [], prompt: { id: "m12" } }),
-    retained: (id, before, limit) => retained.page(id, before, limit),
+    retained: (id, before, limit) => retained.readPage(id, before, limit),
   });
   const { core } = hostedNativePages(
     transcript,
