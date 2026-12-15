@@ -14,10 +14,33 @@ export function selectCreateInstance(
   });
 }
 
+export interface CreateSlotCandidate {
+  readonly id: string;
+  readonly kind: string;
+  readonly adapterKind?: string;
+}
+
+export function selectCreateSlot(
+  requestedSlot: string | undefined,
+  fallback: string,
+  placed: readonly CreateSlotCandidate[],
+  available?: (id: string) => boolean,
+): string {
+  if (requestedSlot === undefined) return fallback;
+  const match = placed.find(function matchesSlot(entry) {
+    return (entry.adapterKind ?? entry.kind) === requestedSlot;
+  });
+  if (match && (!available || available(match.id))) return match.id;
+  throw new OperationFailure("rejected", "instance.unavailable", undefined, {
+    reason: "That adapter is not available right now",
+  });
+}
+
 export type PlacementScope = Readonly<{
   directory: string;
   projectID?: string;
   instance?: string;
+  slot?: string;
   waitFor?: Extract<
     import("@otk/protocol").DesiredExecution,
     { mode: "container" }

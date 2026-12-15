@@ -711,6 +711,10 @@ export class ProgramContainerRuntime {
             desired === profile.instance.descriptor.id ||
             desired === owner.descriptor.id;
         })
+        : typeof desired === "string"
+        ? this.#instances(profile).find(function selects(owner) {
+          return owner.descriptor.id === desired;
+        }) ?? profile.instance
         : profile.instance;
       const key = !profile.placeOnly && typeof desired === "string"
         ? desired
