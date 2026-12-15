@@ -7,6 +7,17 @@ import {
   type SessionReferenceUpgrade,
 } from "./session-ids.ts";
 
+export const upgradeRead = "opcv2.upgrade";
+declare module "@otk/harness" {
+  interface ProviderReadKinds {
+    [upgradeRead]: {
+      input: { ids: string[] };
+      result: string[];
+      chunk: string[];
+    };
+  }
+}
+
 const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 /** Feature allowlists only. Never rewrite arbitrary IDs or scope_resource. */
@@ -121,7 +132,7 @@ export function createOpencodeV2Upgrade(
     }
     if (!candidates.size) return;
     await owner.startBeforeCore("digest", digest);
-    const proof = await digest.read("opcv2.upgrade", {
+    const proof = await digest.read(upgradeRead, {
       ids: [...candidates].map((id) => codec.source(id)!),
     }, { owner: "upgrade:opencode-v2", priority: "user", signal });
     signal.throwIfAborted();

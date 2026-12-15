@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertMatch, assertRejects } from "@std/assert";
 import type {
   Adapter,
   AdapterCapabilities,
@@ -10,6 +10,7 @@ import type {
   SessionID,
 } from "@otk/contract";
 import type { Harness, HarnessSink } from "@otk/harness";
+import { isSessionNotFound } from "@otk/harness";
 import {
   type ContentOp,
   derivedValue,
@@ -289,6 +290,7 @@ function fixture(
     adapter,
     registration: {
       kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
       reader: reader && "test-reader",
       check: check && function checkDependencies(input) {
         calls.push(["check", input]);
@@ -1335,6 +1337,104 @@ Deno.test("contract hosting: deferred forms retain location and question linkage
   await f.harness.core.stop();
 });
 
+Deno.test("contract hosting: native page evidence preserves off-page prompt, question and reply anchors", async function testNativePageFacts() {
+  const notice = {
+    code: "inbox.unavailable",
+    retry: "none" as const,
+    diagnosticID: "inbox",
+  };
+  const range = {
+    turnID: "prompt",
+    firstID: "question-step",
+    lastID: "reply",
+    complete: true,
+  };
+  const timing = {
+    source: "native",
+    start: 1,
+    end: 3,
+    terminal: true,
+    busy: [{ start: 1, end: 2 }],
+    waits: [],
+  };
+  const result = {
+    items: [{
+      id: "reply",
+      role: "assistant",
+      replyTo: "prompt",
+      time: { created: 4 },
+      parts: [],
+    }],
+    older: "opaque",
+    page: {
+      session: { ...session, title: "Page title", notices: [notice] },
+      activePrompt: { messageID: "newer-prompt", model: { model: "native" } },
+      replyRanges: [range],
+      questionSteps: [
+        {
+          messageID: "question-step",
+          turnID: "prompt",
+          timing,
+          questions: [{ callID: "q", askedAt: 2 }],
+        },
+        {
+          messageID: "reply",
+          turnID: "prompt",
+          timing: { ...timing, start: 4, end: 5, busy: [{ start: 4, end: 5 }] },
+          questions: [],
+        },
+      ],
+    },
+  };
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "messages.snapshot": { snapshot: () => Promise.resolve(result) },
+    },
+    undefined,
+    () => Promise.resolve(result),
+    {
+      session() {
+        throw new Error("A page carries its own native session evidence");
+      },
+    },
+  );
+  await f.harness.core.start(f.sink);
+  f.declare(["messages.snapshot.snapshot"]);
+  try {
+    const { core } = f.harness;
+    for (
+      const page of [
+        await core.listMessages(id, {}),
+        await core.snapshotMessages!(id, {}),
+      ]
+    ) {
+      assertEquals(page.session.title, "Page title");
+      assertEquals(page.session.notices, [notice]);
+      assertEquals(page.prompt, {
+        id: "newer-prompt",
+        model: { model: "native", provider: "" },
+      });
+      assertEquals(page.older, "opaque");
+      assertEquals(page.turns, { prompt: { boundary: range } });
+      assertEquals(
+        page.questionTurns?.map((
+          { firstID, lastID, calls },
+        ) => [firstID, lastID, calls]),
+        [
+          ["question-step", "question-step", ["q"]],
+          ["reply", "reply", []],
+        ],
+      );
+      assertEquals(page.catchup, []);
+    }
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
 Deno.test("contract hosting: retained history validation uses replay witnesses without reading bodies", async function testHostedSnapshot() {
   const inputs: unknown[] = [];
   const f = fixture(undefined, true, environment, {
@@ -1412,6 +1512,52 @@ Deno.test("contract hosting: retained history validation uses replay witnesses w
   assert(again.clock.epoch !== changed.clock.epoch);
   assertEquals(inputs.length, 2);
   await core.stop();
+});
+
+Deno.test("contract hosting: an archive witness stays held without a viewer and fences unseen mutations", async function testHostedArchiveWitness() {
+  const holds: [string, readonly SessionID[]][] = [];
+  const f = fixture(undefined, true, environment, {
+    "sessions.live": {
+      hold({ ids }) {
+        holds.push(["hold", ids]);
+        return Promise.resolve({});
+      },
+      release({ ids }) {
+        holds.push(["release", ids]);
+        return Promise.resolve({});
+      },
+    },
+    "messages.snapshot": {
+      snapshot() {
+        throw new Error("Validation must not fetch bodies");
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  try {
+    const core = f.harness.core;
+    const ids = ["record"];
+    core.subscriptions(child, 1);
+    const lease = core.retainArchiveWitness!(child, ids);
+    const snapshot = await core.snapshotMessages!(child, {
+      scope: { messageIDs: ids, validate: true },
+    });
+    assert(lease.matches(snapshot.clock.epoch, snapshot.revisions!));
+    core.subscriptions(child, 0);
+    assert(lease.matches(snapshot.clock.epoch, snapshot.revisions!));
+    assertEquals(holds.filter(([, ids]) => ids.includes(child)), [
+      ["hold", [child]],
+    ]);
+    f.publication.publish(child, { op: "message.remove", messageID: "record" });
+    assert(!lease.matches(snapshot.clock.epoch, snapshot.revisions!));
+    lease.release();
+    assertEquals(holds.filter(([, ids]) => ids.includes(child)), [
+      ["hold", [child]],
+      ["release", [child]],
+    ]);
+  } finally {
+    await f.harness.core.stop();
+  }
 });
 
 Deno.test("contract hosting: deferred usage shares replay clocks and revert evidence is synchronous", async function testUsageAndRevertWitnesses() {
@@ -1737,7 +1883,10 @@ Deno.test("an empty permissions pull lets a permissions-only adapter hand an aft
         },
       };
     },
-    registration: { kind: "test" },
+    registration: {
+      kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
     environment,
     settings,
     publication: new TranscriptPublication({
@@ -2587,6 +2736,125 @@ Deno.test("contract hosting: optional prompt evidence, withdrawal and delivery",
   await core.stop();
 });
 
+Deno.test("the host supplies an ordered prompt correlation when the caller omitted it", async function testPromptCorrelation() {
+  const f = maximal();
+  await f.harness.core.start(f.sink);
+  try {
+    f.declare(["prompt.send", "prompt.abort"]);
+    const port = f.harness.capabilities.prompt!;
+    for (const messageID of [undefined, undefined, "caller-owned"]) {
+      await port.prompt({
+        sessionID: id,
+        mode: "normal",
+        parts: [],
+        messageID,
+      });
+    }
+    const [first, second, explicit] = f.captured.map(({ input }) =>
+      (input as { correlation: string }).correlation
+    );
+    for (const value of [first, second]) {
+      assertMatch(value, /^msg_[0-9a-f]{12}[0-9A-Za-z]{14}$/);
+    }
+    assert(first < second);
+    assertEquals(explicit, "caller-owned");
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("a contract session rejection proves absence only when explicitly witnessed", async function testSessionAbsence() {
+  let absent = false;
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    {
+      session() {
+        return Promise.reject({
+          outcome: "rejected",
+          code: "session",
+          text: "This session is unavailable.",
+          facts: { status: 404, ...(absent && { sessionAbsent: true }) },
+        });
+      },
+    },
+  );
+  await f.harness.core.start(f.sink);
+  try {
+    assert(
+      !isSessionNotFound(
+        await assertRejects(() => f.harness.core.getSession(id)),
+      ),
+    );
+    absent = true;
+    assert(
+      isSessionNotFound(
+        await assertRejects(() => f.harness.core.getSession(id)),
+      ),
+    );
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("the host routes retained keys and hydrates ancestors through scalar reads without a worker", async function testHostedHydration() {
+  const missing = "tstv1-missing";
+  const foreign = "othv1-foreign";
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "sessions.live": { retainedInventory: true },
+    },
+    undefined,
+    undefined,
+    {
+      session({ id: key, purpose }) {
+        assertEquals(purpose, "hydrate");
+        if (key === missing) {
+          return Promise.reject({
+            outcome: "rejected",
+            code: "session",
+            text: "Missing session",
+            facts: { sessionAbsent: true },
+          });
+        }
+        return Promise.resolve({
+          session: key === child
+            ? { ...session, id: child, parentID: id }
+            : session,
+        });
+      },
+    },
+  );
+  const { core } = f.harness;
+  await core.start({ ...f.sink, retainedSessions: [child, foreign] });
+  try {
+    assertEquals(f.calls.find(([name]) => name === "start"), [
+      "start",
+      { environment, settings, retainedSessions: [child] },
+    ]);
+    await core.hydrate!([child, child, foreign, missing]);
+    assertEquals(
+      f.calls.filter(([name]) => name === "get"),
+      [child, missing, id].map((id) => ["get", { id, purpose: "hydrate" }]),
+    );
+    assertEquals(
+      f.calls.filter(([name]) => name === "upsert").map(([, row]) =>
+        (row as { id: string }).id
+      ),
+      [child, id],
+    );
+  } finally {
+    await core.stop();
+  }
+});
+
 Deno.test("contract hosting: restore settlement is separately declared", async function testRestoreSettle() {
   const f = maximal(), op = operation();
   await f.harness.core.start(f.sink);
@@ -2630,6 +2898,13 @@ Deno.test("contract hosting: project preparation checks before effect and preser
     input: { workspace, projectID: target.projectID, patch, expected },
     signal: op.signal,
   });
+  const beforeBlind = f.captured.length;
+  const blind = await port.prepare(target, patch, signal);
+  assertEquals(f.captured.length, beforeBlind);
+  assertEquals((await blind(op)).values.name, "after");
+  assertEquals(f.captured.slice(beforeBlind).map((call) => call.name), [
+    "projects.native.edit",
+  ]);
   await f.harness.core.stop();
 });
 
@@ -2857,6 +3132,7 @@ Deno.test("host converts the required reads and captures the publication during 
   assertEquals(list.older, "next");
   assertEquals(calls.at(-1), ["list", {
     workspace,
+    rootsOnly: true,
     query: "Exam",
     cursor: "token",
     limit: 4,
@@ -2885,6 +3161,128 @@ Deno.test("host converts the required reads and captures the publication during 
   assertEquals(calls.at(-1), ["release", { ids: [id] }]);
   await core.stop();
 });
+
+for (const cause of ["edit", "later edit", "tail"] as const) {
+  Deno.test(`a hosted page in flight joins an edit but retires on a tail invalidation (${cause})`, async function testPageInvalidation() {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const pointEntered = Promise.withResolvers<void>();
+    const pointRelease = Promise.withResolvers<void>();
+    const old: MessageFact = {
+      id: "edited-reply",
+      role: "assistant",
+      time: { created: 1, completed: 2 },
+      terminal: true,
+      parts: [
+        { id: "body", kind: "text", text: "Old body" },
+        { id: "removed", kind: "text", text: "Removed part" },
+      ],
+    };
+    const replacement: MessageFact = {
+      ...old,
+      parts: [{ id: "body", kind: "text", text: "Edited body" }],
+    };
+    let repairReads = 0;
+    const {
+      harness: { core },
+      calls,
+      publication,
+      reporter,
+      liveStream,
+      sink,
+    } = fixture(
+      undefined,
+      true,
+      environment,
+      undefined,
+      undefined,
+      async function listBodies() {
+        const items = structuredClone([old]);
+        entered.resolve();
+        await release.promise;
+        return { items };
+      },
+      {
+        message: async function getMessage(key) {
+          assertEquals(key, { id, messageID: old.id });
+          repairReads++;
+          if (cause === "later edit" && repairReads === 1) {
+            pointEntered.resolve();
+            await pointRelease.promise;
+            return { message: old };
+          }
+          return { message: replacement };
+        },
+      },
+    );
+    await core.start(sink);
+    let reading: Promise<MessagePage> | undefined;
+    try {
+      core.subscriptions(id, 1);
+      const scope = { stream: liveStream(), session: id };
+      reporter.transcript({ ...scope, snapshot: { messages: [old] } });
+      const version = publication.replay.version(id);
+      const from = publication.replay.clock(id);
+      const pageRead = core.listMessages(id, {});
+      reading = pageRead;
+      await entered.promise;
+      const kind = cause === "tail" ? "tail" : "edit";
+      reporter.transcript({ ...scope, invalid: { kind, from: old.id } });
+      release.resolve();
+      const invalidations = calls.filter(function invalidation([name]) {
+        return name === "invalidate";
+      });
+      if (kind === "tail") {
+        await assertRejects(() => pageRead, DOMException);
+        assertEquals(invalidations.length, 1);
+        assertEquals(repairReads, 0);
+      } else {
+        assertEquals(
+          invalidations,
+          [],
+          "A targeted edit must not retire the read",
+        );
+        if (cause === "later edit") {
+          await Promise.race([pointEntered.promise, pageRead]);
+          assertEquals(repairReads, 1);
+          reporter.transcript({ ...scope, invalid: { kind, from: old.id } });
+          reporter.transcript({
+            ...scope,
+            invalid: { kind, from: "off-page" },
+          });
+          pointRelease.resolve();
+        }
+        const page = await pageRead;
+        assertEquals(page.version, version);
+        assertEquals(page.from, from);
+        assertEquals(page.clock.epoch, from.epoch);
+        assertEquals(repairReads, cause === "later edit" ? 2 : 1);
+        const edits = page.catchup.filter(function replacement({ event }) {
+          return event.op === "message.upsert" && event.message.id === old.id;
+        });
+        assertEquals(edits.length, 1, "Do not publish a superseded point read");
+        const [edit] = edits;
+        assert(edit?.event.op === "message.upsert");
+        assert(edit.clock.seq > from.seq);
+        assertEquals(edit.event.message.parts.map(({ id }) => id), ["body"]);
+        assert(
+          JSON.stringify(edit.event.message.parts).includes("Edited body"),
+        );
+        assertEquals(page.items[0].parts, edit.event.message.parts);
+        assertEquals(
+          reduceMessage(page.items[0], edit.event)?.parts.map(({ id }) => id),
+          ["body"],
+        );
+      }
+      assertEquals(calls.filter(([name]) => name === "messages").length, 1);
+    } finally {
+      release.resolve();
+      pointRelease.resolve();
+      await reading?.catch(function ignoreExpectedFailure() {});
+      await core.stop();
+    }
+  });
+}
 
 Deno.test("host maps prompt, permissions, model and agent lists, creation and subscription calls", async function testCapabilities() {
   const { harness, calls, sink, setSend } = fixture();
@@ -2987,4 +3385,234 @@ Deno.test("host maps prompt, permissions, model and agent lists, creation and su
     idempotencyKey: '["client","intent-key"]',
   }]);
   await core.stop();
+});
+
+Deno.test("placeChanged rechecks current placement after detach so stale B is not started", async function testPlaceChangedRechecksAfterDetach() {
+  let place = { id: "A", epoch: 1, facets: {} };
+  const stopGate = Promise.withResolvers<void>();
+  const startedPlaces: string[] = [];
+  const publication = new TranscriptPublication({
+    replayops: 30,
+    replaybytes: 30000,
+  });
+  const hosted = hostContractAdapter({
+    registration: {
+      kind: "fixture",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment: () => place,
+    settings: {},
+    publication,
+    adapter(report) {
+      return {
+        start(input) {
+          startedPlaces.push(input.environment.id);
+          report.status({ state: "connected" });
+          return Promise.resolve({});
+        },
+        async stop() {
+          await stopGate.promise;
+          return {};
+        },
+        retire: () => Promise.resolve({}),
+        sessions: {
+          identities: () => Promise.resolve({ items: [] }),
+          get: () => Promise.resolve({ session }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+      };
+    },
+    bridgeDeps: {
+      now: () => 1,
+      diagnostic() {},
+      recoveryPolicy: { recoveryconcurrency: 1, recoverypending: 4 },
+    },
+  });
+  const noopSink: HarnessSink = {
+    connection() {},
+    indexReset() {},
+    indexUpsert() {},
+    indexRemove() {},
+    content() {},
+    bootstrapComplete() {},
+    invalidate() {},
+  };
+  await hosted.core.start(noopSink);
+  assertEquals(startedPlaces, ["A"]);
+  // Switch to B while A's stop() is blocked.
+  place = { id: "B", epoch: 2, facets: {} };
+  const first = hosted.placeChanged();
+  await Promise.resolve();
+  // While A is detaching, placement advances to C.
+  place = { id: "C", epoch: 3, facets: {} };
+  const second = hosted.placeChanged();
+  stopGate.resolve();
+  await Promise.all([first, second]);
+  assertEquals(startedPlaces, ["A", "C"]);
+  await hosted.core.stop();
+  publication.stop();
+});
+
+Deno.test("createSession preserves OperationFailure rejected outcome for params rejections", async function testCreateSessionPreservesRejectedOutcome() {
+  const f = fixture(undefined, true, environment, {
+    "sessions.create": {
+      create() {
+        return Promise.reject({
+          outcome: "rejected",
+          code: "params",
+          text: "Invalid directory",
+          facts: { status: 400 },
+        });
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  try {
+    const error = await assertRejects(
+      () => f.harness.core.createSession({ directory: "/bad" }),
+    );
+    assert(error instanceof OperationFailure);
+    assertEquals(error.outcome, "rejected");
+    assertEquals(error.code, "params");
+    assertEquals(error.facts?.reason, "Invalid directory");
+    assertEquals(error.facts?.status, 400);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("hostedProviders allows external terminal sign-in for registered tool routes and hides unlaunchable signIn", async function testHostedExternalSignIn() {
+  const launches: string[] = [];
+  const toolSpec = {
+    command: "fixture-cli",
+    args: ["auth", "login"],
+  };
+  const baseProviders = {
+    list() {
+      return Promise.resolve({
+        items: [{
+          id: "fixture-agent",
+          name: "Fixture",
+          methods: [{
+            kind: "external" as const,
+            id: "fixture-login",
+            label: "Fixture CLI",
+            source: {
+              description: "Uses Fixture CLI",
+              state: "sign-in-needed" as const,
+              signIn: true,
+              toolID: "fixture-tool",
+            },
+          }],
+          connections: [],
+        }],
+      });
+    },
+    start() {
+      throw new Error(
+        "external signIn must not invoke adapter providers.start",
+      );
+    },
+    attempt: () => Promise.resolve({ state: "pending" as const }),
+    complete: () => Promise.resolve({}),
+    cancel: () => Promise.resolve({}),
+    account: () => Promise.resolve({}),
+  };
+  // Without host tools, signIn must NOT be advertised.
+  const withoutTools = fixture(undefined, true, environment, {
+    providers: baseProviders,
+  });
+  await withoutTools.harness.core.start(withoutTools.sink);
+  try {
+    const listed = await withoutTools.harness.capabilities.providers!.list({});
+    const method = listed[0].methods[0];
+    assert(method.kind === "external");
+    assertEquals(method.source?.signIn, undefined);
+  } finally {
+    await withoutTools.harness.core.stop();
+  }
+  // With host tools, signIn is advertised, signIn() returns launch, and start() returns null.
+  const pub = new TranscriptPublication({ replayops: 30, replaybytes: 30000 });
+  const withTools = hostContractAdapter({
+    registration: {
+      kind: "fixture",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment,
+    settings: {},
+    publication: pub,
+    externalTools: {
+      list: () => [],
+      launch(toolID: string) {
+        launches.push(toolID);
+        return toolSpec as never;
+      },
+      refresh: () => undefined,
+      snapshot: () => undefined,
+    } as never,
+    adapter(report) {
+      return {
+        start() {
+          report.status({ state: "connected" });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          identities: () => Promise.resolve({ items: [] }),
+          get: () => Promise.resolve({ session }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: {
+          providers: baseProviders,
+        },
+      };
+    },
+    bridgeDeps: {
+      now: () => 1,
+      diagnostic() {},
+      recoveryPolicy: { recoveryconcurrency: 1, recoverypending: 4 },
+    },
+  });
+  await withTools.core.start({
+    connection() {},
+    indexReset() {},
+    indexUpsert() {},
+    indexRemove() {},
+    content() {},
+    bootstrapComplete() {},
+    invalidate() {},
+  });
+  try {
+    const listed = await withTools.capabilities.providers!.list({});
+    const method = listed[0].methods[0];
+    assert(method.kind === "external");
+    assertEquals(method.source?.signIn, true);
+    const input = {
+      integrationID: "fixture-agent",
+      kind: "external" as const,
+      methodID: "fixture-login",
+      signIn: true as const,
+    };
+    assertEquals(
+      withTools.capabilities.providers!.signIn?.(input),
+      toolSpec as never,
+    );
+    assertEquals(launches, ["fixture-tool"]);
+    assertEquals(
+      await withTools.capabilities.providers!.start(input),
+      null,
+    );
+  } finally {
+    await withTools.core.stop();
+    pub.stop();
+  }
 });

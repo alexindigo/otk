@@ -15,9 +15,9 @@ import {
   startApplication,
 } from "./application.ts";
 import { registration as containerAdapter } from "@otk/harness-antigravity-acp";
-import type { InstanceID } from "@otk/contract";
+import type { EnvironmentView, InstanceID } from "@otk/contract";
 import { hostContractAdapter } from "./core/reports/host.ts";
-import { legacyReportBinding } from "./core/reports/legacy-binding.ts";
+import { hostedAdmission } from "./core/reports/admission.ts";
 import {
   indexBackground as v1BackgroundIndex,
   OpencodeV1Adapter,
@@ -29,15 +29,17 @@ import { createOpencodeV2Upgrade } from "./core/features/opencode-v2-upgrade.ts"
 import { TranscriptPublication } from "./core/transcript-publication.ts";
 import { IndexStore } from "./core/index/store.ts";
 import { InstanceDigest } from "./core/digest/runtime.ts";
+import { v2DigestBinding } from "./core/digest/providers.ts";
 import type { ServingDiagnostics } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import {
-  indexBackground as v2BackgroundIndex,
-  opencodeV2ReadCodecs,
-  OpencodeV2ServerAdapter,
   opencodeV2SessionID,
+  registration as v2Registration,
 } from "@otk/harness-opencode-v2-server";
-import { hostExternalTools } from "./core/features/host-claude-status.ts";
+import {
+  hostExternalTools,
+  placeToolSignIns,
+} from "./core/features/host-claude-status.ts";
 import {
   applyPathOverrides,
   bindLegacyOther,
@@ -255,7 +257,7 @@ export async function start(
   let signingUid: number;
   function bindProfile(profile: DockerProfile, recorded = false) {
     const descriptor = describeContainer(cfg.state.path, profile, env);
-    const { digest, makeInner, transcript, publishReads } = v2(descriptor);
+    const { digest, attach, transcript } = v2(descriptor);
     let hosted: ReturnType<typeof hostContractAdapter> | undefined;
     const lifecycle = createDockerHarness({
       config: descriptor.docker,
@@ -279,7 +281,9 @@ export async function start(
         );
         return dockerConfigForProfile(profile, env, effective);
       },
-      makeInner,
+      makeInner(_paths, externalTools, environment) {
+        return attach(() => environment(descriptor.id), externalTools);
+      },
       loadTemplates: () => loadContainerTemplates(env),
       pathOverrides: () =>
         programContainers.pathOverrides({ instance: descriptor.id }),
@@ -319,7 +323,6 @@ export async function start(
     const scope: ExecutionScope = profile.owner.kind === "other"
       ? { kind: "other", id: OTHER_CONTAINER_PROGRAM }
       : profile.owner;
-    publishReads(lifecycle.core);
     const instance = instances.add(descriptor, lifecycle, digest, transcript);
     const additional = [];
     if (!cfg.adapters.disabled.includes(containerAdapter.kind)) {
@@ -430,16 +433,13 @@ export async function start(
     const digest = new InstanceDigest(
       instance,
       {
-        reads: opencodeV2ReadCodecs,
-        provider: "opencode-v2-server",
-        background: v2BackgroundIndex({
+        ...v2DigestBinding({
           serviceFile: native.serviceFile,
           db: native.db,
           requestms: cfg.harness.requestms,
           attachments: cfg.attachments,
         }),
         policy: cfg.digest,
-        keepNewerMetadata: true,
       },
       diagnostic,
       diagnostics,
@@ -455,33 +455,28 @@ export async function start(
     }
     let dispatchReportAt = 0;
     const transcript = new TranscriptPublication(cfg.messages);
-    let readSession: Parameters<typeof legacyReportBinding>[0]["readSession"];
-    let readProjects: Parameters<typeof legacyReportBinding>[0]["readProjects"];
-    let readRepair: Parameters<typeof legacyReportBinding>[0]["readRepair"];
-    const binding = legacyReportBinding({
-      publication: transcript,
-      recoveryPolicy: cfg.messages,
-      now: Date.now,
-      diagnostic: function reportDiagnostic(value) {
-        diagnostic("warn", `adapter reports (${instance.id})`, value);
-      },
-      readSession: function getSession(id, signal) {
-        return readSession!(id, signal);
-      },
-      readProjects: function getProjects(signal) {
-        return readProjects!(signal);
-      },
-      readRepair: function getRepair(id, message, signal) {
-        return readRepair!(id, message, signal);
-      },
-    });
-    function makeInner(
-      _paths?: unknown,
+    function attach(
+      environment: Parameters<typeof hostContractAdapter>[0]["environment"],
       externalTools?: Parameters<
         Parameters<typeof createDockerHarness>[0]["makeInner"]
       >[1],
     ) {
-      const adapter = new OpencodeV2ServerAdapter(
+      let hostedReport:
+        | Parameters<Parameters<typeof hostContractAdapter>[0]["adapter"]>[0]
+        | undefined;
+      const toolDefinitions = externalTools ?? hostExternalTools();
+      const toolSignIns = placeToolSignIns(
+        toolDefinitions,
+        function epoch() {
+          return typeof environment === "function"
+            ? environment()?.epoch
+            : environment.epoch;
+        },
+        function changed() {
+          hostedReport?.status({ changed: ["providers"] });
+        },
+      );
+      const registration = v2Registration(
         {
           serviceFile: native.serviceFile,
           harness: cfg.harness,
@@ -489,10 +484,8 @@ export async function start(
           digest: cfg.digest,
           catalogs: cfg.catalogs,
           attachments: cfg.attachments,
-          externalTools: externalTools ?? hostExternalTools(),
-          report: binding.report,
+          toolSignIns,
         },
-        transcript,
         "initialService" in native ? native.initialService : undefined,
         (error) => diagnostic("warn", `opencode V2 (${instance.id})`, error),
         fetch,
@@ -510,17 +503,46 @@ export async function start(
         },
         descriptorPhase(instance.id),
       );
-      readSession = adapter.readReportedSession.bind(adapter);
-      readProjects = adapter.readProjects.bind(adapter);
-      readRepair = adapter.transcript.readRepair.bind(adapter.transcript);
-      binding.bind(adapter.core, adapter.readPageFacts.bind(adapter));
-      return adapter;
+      return hostContractAdapter({
+        registration,
+        environment,
+        settings: {},
+        publication: transcript,
+        externalTools: toolSignIns,
+        digest: digest.bridge,
+        adapterStorage: () => digest.bridge.adapterStorage,
+        adapter(report, ports) {
+          hostedReport = report;
+          return registration.create({
+            instanceID: instance.id as InstanceID,
+            report,
+            get storage() {
+              return ports.storage;
+            },
+            get catalogSnapshots() {
+              return ports.catalogSnapshots;
+            },
+            admission: hostedAdmission(
+              digest.bridge.admission.bind(digest.bridge),
+            ),
+            log({ text }) {
+              diagnostic("info", text);
+            },
+          });
+        },
+        bridgeDeps: {
+          recoveryPolicy: cfg.messages,
+          now: Date.now,
+          diagnostic(value) {
+            diagnostic("warn", `adapter reports (${instance.id})`, value);
+          },
+        },
+      });
     }
     return {
       digest,
-      makeInner,
+      attach,
       transcript,
-      publishReads: binding.publishReads,
     };
   }
   function descriptorPhase(id: string): StartupPhase | undefined {
@@ -567,12 +589,17 @@ export async function start(
       return [createOpencodeV1Upgrade(opencodeV1SessionID.legacy)];
     })()
     : (() => {
-      const { digest, makeInner, transcript } = v2(instance);
+      const { digest, attach, transcript } = v2(instance);
+      const environment: EnvironmentView = {
+        id: instance.id,
+        epoch: 0,
+        facets: home && isAbsolute(home) ? { home: { path: home } } : {},
+      };
       instances = new InstanceRegistry<
         InstanceDescriptor | ProfileAdapterDescriptor
       >(
         instance,
-        makeInner(),
+        attach(environment),
         digest,
         true,
         transcript,

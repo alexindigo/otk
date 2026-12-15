@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { testPublication } from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
-  OpencodeV2ServerAdapter,
   opencodeV2SessionID as ids,
+  registration,
 } from "@otk/harness-opencode-v2-server";
 import type { OperationContext } from "@otk/protocol";
 import { createDuringHeldResync } from "../support/cold-session-create.ts";
@@ -26,11 +24,16 @@ Deno.test({
         native = await OpencodeV2Test.start(fake),
         settings = cfg();
       const observed: string[] = [];
-      const adapter = withTestReports(OpencodeV2ServerAdapter, {
-        serviceFile: native.serviceFile,
-        harness: settings.harness,
-        messages: settings.messages,
-      }, testPublication(settings.messages));
+      const adapter = hostedFixture(
+        registration,
+        {
+          serviceFile: native.serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+        },
+        {},
+        testPublication(settings.messages),
+      );
       resources().defer("creation adapter", () => adapter.core.stop());
       await adapter.core.start({
         connection() {},
@@ -44,7 +47,7 @@ Deno.test({
         invalidate() {},
       });
       let effects = 0;
-      const operation: OperationContext = {
+      const operation = (): OperationContext => ({
         signal: new AbortController().signal,
         key: {
           key: crypto.randomUUID(),
@@ -58,11 +61,11 @@ Deno.test({
         },
         checkpoint: () => Promise.resolve(),
         wait: (pending) => pending,
-      };
+      });
       const parent = await adapter.core.createSession({
         directory: native.directory,
         title: "Created in OTK",
-      }, operation);
+      }, operation());
       assertEquals(effects, 1);
       assertEquals(parent.title, "Created in OTK");
       assertEquals(parent.directory, native.directory);
@@ -77,7 +80,7 @@ Deno.test({
         directory: native.directory,
         title: "Created child",
         parentID: parent.id,
-      }, operation);
+      }, operation());
       assertEquals(effects, 2);
       assertEquals(child.parentID, parent.id);
       assertEquals(child.directory, native.directory);
@@ -92,7 +95,7 @@ Deno.test({
           adapter.core.createSession({
             directory: native.root,
             parentID: parent.id,
-          }, operation),
+          }, operation()),
         Error,
         "must match its parent",
       );
@@ -107,7 +110,7 @@ Deno.test({
         adapter.core.createSession({
           directory: native.directory,
           title: "Cancelled",
-        }, { ...operation, signal: controller.signal })
+        }, { ...operation(), signal: controller.signal })
       );
       assertEquals(effects, 2);
       assertEquals(

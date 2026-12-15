@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
   AppliedSelection,
-  OperationContext,
   SelectionField,
   SelectionPlan,
   SelectionRequest,
 } from "@otk/protocol";
 import { OperationFailure, planSelection } from "@otk/protocol";
-import type { V2Client } from "./client.ts";
+import type { ActionOperation, V2Client } from "./client.ts";
 import type { NativeSession } from "./messages.ts";
 
 /** Neutral agent/model/variant choice for one native submission. */
@@ -50,7 +49,7 @@ export function appliedSelection(session: NativeSession): AppliedSelection {
 export async function nativeApplied(
   client: V2Client,
   session: NativeSession,
-  operation?: OperationContext,
+  operation?: ActionOperation,
 ): Promise<AppliedSelection> {
   const applied = appliedSelection(session);
   if (applied.model) return applied;
@@ -85,7 +84,7 @@ export async function selectionModel(
   client: V2Client,
   session: NativeSession,
   plan: SelectionPlan,
-  operation?: OperationContext,
+  operation?: ActionOperation,
 ): Promise<NativeSession["model"] | undefined> {
   if (plan.variant.kind === "keep" && !plan.model) return undefined;
   const identity = plan.model
@@ -127,7 +126,7 @@ export async function selectionChanges(
   client: V2Client,
   raw: NativeSession,
   input: SelectionRequest,
-  operation: OperationContext | undefined,
+  operation: ActionOperation | undefined,
 ): Promise<{ agent?: string; model?: NativeSession["model"] }> {
   // Without a model of its own the session runs native's choice; compare
   // against that, so naming the same model is no switch.
@@ -158,7 +157,7 @@ export async function applySelection(
   client: V2Client,
   raw: NativeSession,
   input: SelectionRequest,
-  operation: OperationContext | undefined,
+  operation: ActionOperation | undefined,
   checkpoint: (
     raw: NativeSession,
     change: "agent" | "model",

@@ -7,10 +7,8 @@ import {
   type AttachmentPolicy,
   MAX_UPLOAD_BYTES,
   nativeAhead,
-  type OperationContext,
   OperationFailure,
   type PromptBlocked,
-  type PromptCapability,
   type PromptDeliveryCapability,
   type PromptEvidence,
   type PromptInput,
@@ -19,13 +17,12 @@ import {
   uploadSize,
   type WithdrawReceipt,
 } from "@otk/protocol";
-import type { OpenCodeClient, V2Client } from "./client.ts";
+import type { ActionOperation, OpenCodeClient, V2Client } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { interrupt } from "./interrupt.ts";
 import { Messages } from "./messages.ts";
 import { applySelection } from "./selection.ts";
 import { promptPost } from "@otk/protocol";
-import { submissionID } from "./submission-id.ts";
 type NativeInput = Parameters<OpenCodeClient["session"]["prompt"]>[0];
 type Prepared = Pick<NativeInput, "text" | "files" | "agents">;
 
@@ -281,7 +278,7 @@ export function selectionRefusedBusy(cause: unknown): boolean {
 }
 
 /** Direct callers and core callers share one same-session selection/prompt sequence. */
-export class V2Prompt implements PromptCapability {
+export class V2Prompt {
   readonly delivery = v2PromptDelivery;
   async findSubmission(
     sessionID: string,
@@ -355,7 +352,7 @@ export class V2Prompt implements PromptCapability {
     readonly policy?: AttachmentPolicy,
     readonly interruptSession?: (
       id: string,
-      operation?: OperationContext,
+      operation?: ActionOperation,
     ) => Promise<void>,
     readonly submitted?: (
       sessionID: string,
@@ -365,8 +362,8 @@ export class V2Prompt implements PromptCapability {
     readonly reader: Messages = new Messages(client),
   ) {}
   async prompt(
-    input: PromptInput,
-    operation?: OperationContext,
+    input: PromptInput & { messageID: string },
+    operation?: ActionOperation,
   ): Promise<PromptReceipt | PromptBlocked> {
     const native = ids.decode(input.sessionID),
       client = this.client();
@@ -398,7 +395,7 @@ export class V2Prompt implements PromptCapability {
       // A drain is an immediate handoff when idle, not a second FIFO. A native
       // run racing it may accept a same-selection prompt in its own inbox.
       const effective = input.delivery === "idle" ? undefined : input.delivery;
-      const id = input.messageID ?? submissionID();
+      const id = input.messageID;
       try {
         await this.#select(input, session, operation, busy);
       } catch (cause) {
@@ -412,7 +409,7 @@ export class V2Prompt implements PromptCapability {
           blocker: "selection-needs-idle",
         } satisfies PromptBlocked;
       }
-      const origin = operation?.key.origin;
+      const origin = operation?.key?.origin;
       if (this.submitted && origin) {
         await this.submitted(input.sessionID, id, origin);
       }
@@ -451,7 +448,7 @@ export class V2Prompt implements PromptCapability {
   async #select(
     input: PromptInput,
     session: Parameters<typeof applySelection>[1],
-    operation: OperationContext | undefined,
+    operation: ActionOperation | undefined,
     busy: () => Promise<boolean>,
   ): Promise<void> {
     const client = this.client();
@@ -493,14 +490,14 @@ export class V2Prompt implements PromptCapability {
         : undefined,
     );
   }
-  abort(id: string, operation?: OperationContext): Promise<void> {
+  abort(id: string, operation?: ActionOperation): Promise<void> {
     if (this.interruptSession) return this.interruptSession(id, operation);
     return interrupt(this.client(), id, operation);
   }
   withdraw(
     id: string,
     messageID: string,
-    operation?: OperationContext,
+    operation?: ActionOperation,
   ): Promise<WithdrawReceipt> {
     const native = ids.decode(id), client = this.client();
     return client.sequence(native, async () => {

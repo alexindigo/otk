@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+} from "../../../tests/support/transcript-publication.ts";
+import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
 import {
   assert,
   assertEquals,
@@ -21,8 +24,9 @@ import {
   scalarMessage,
   TranscriptReads,
 } from "../transcript-reads.ts";
-import { Transcript } from "../transcript.ts";
 import { requestFailureFacts } from "../request-failure.ts";
+import { test } from "../../../tests/support/resources.ts";
+import { hostedTranscript } from "./hosted-transcript-fixture.ts";
 
 const sessionID = "opcv2-ses_history";
 const policy: MessagePolicy = {
@@ -52,26 +56,46 @@ const reply = (id: string, created: number): NativeMessage => ({
   content: [{ type: "text", text: "reply after compaction" }],
   time: { created, completed: created + 1 },
 });
-function fixture(retryms = 1000) {
+function fakeHistory(retryms = 1000) {
   const rows: NativeMessage[] = [prompt("before", 1)];
   const failure: { next?: Error } = {};
   const diagnostics: unknown[] = [];
   const gets: string[] = [];
   const projection = createTranscriptProjection();
   const reads: { limit: number; cursor?: string }[] = [];
+  const session = {
+    id: "ses_history",
+    projectID: "project",
+    location: { directory: "/project" },
+    time: { created: 1, updated: 1 },
+  };
+  function historyPage(input: { limit: number; cursor?: string }) {
+    reads.push(input);
+    const cursor = input.cursor
+      ? JSON.parse(atob(input.cursor.replaceAll("-", "+").replaceAll("_", "/")))
+      : undefined;
+    const at = cursor ? rows.findIndex((r) => r.id === cursor.id) : rows.length;
+    const page = cursor?.order === "asc"
+      ? rows.slice(at + 1, at + 1 + input.limit)
+      : rows.slice(Math.max(0, at - input.limit), at).reverse();
+    return {
+      data: structuredClone(page),
+      cursor: {
+        next: page.length === input.limit
+          ? (cursor?.order === "asc"
+            ? nativeForwardCursor(page.at(-1)!.id)
+            : nativeCursor(page.at(-1)!.id))
+          : undefined,
+      },
+    };
+  }
   const client = {
     service: { version: "2.2.6" },
     failureFacts: requestFailureFacts,
     read: <T>(run: (api: unknown) => Promise<T>) =>
       run({
         session: {
-          get: () =>
-            Promise.resolve({
-              id: "ses_history",
-              projectID: "project",
-              location: { directory: "/project" },
-              time: { created: 1, updated: 1 },
-            }),
+          get: () => Promise.resolve(session),
           inbox: { list: () => Promise.resolve([]) },
           message: {
             get: ({ messageID }: { messageID: string }) => {
@@ -89,35 +113,14 @@ function fixture(retryms = 1000) {
           },
         },
         message: {
-          list: (input: { limit: number; cursor?: string }) => {
-            reads.push(input);
-            const cursor = input.cursor
-              ? JSON.parse(
-                atob(input.cursor.replaceAll("-", "+").replaceAll("_", "/")),
-              )
-              : undefined;
-            const at = cursor
-              ? rows.findIndex((r) => r.id === cursor.id)
-              : rows.length;
-            const page = cursor?.order === "asc"
-              ? rows.slice(at + 1, at + 1 + input.limit)
-              : rows.slice(Math.max(0, at - input.limit), at).reverse();
-            return Promise.resolve({
-              data: structuredClone(page),
-              cursor: {
-                next: page.length === input.limit
-                  ? (cursor?.order === "asc"
-                    ? nativeForwardCursor(page.at(-1)!.id)
-                    : nativeCursor(page.at(-1)!.id))
-                  : undefined,
-              },
-            });
-          },
+          list: (input: Parameters<typeof historyPage>[0]) =>
+            Promise.resolve(historyPage(input)),
         },
       }),
   } as unknown as V2Client;
-  const transcript = new Transcript({
-    publication: testPublication(),
+  const publication = testPublication();
+  const options = {
+    publication,
     client: () => client,
     policy: { ...policy, retryms },
     facts: (input) =>
@@ -135,9 +138,64 @@ function fixture(retryms = 1000) {
       diagnostics.push(error);
     },
     invalidated() {},
-  });
+  } satisfies Parameters<typeof legacyTranscriptFixture>[0];
+  return {
+    options,
+    rows,
+    projection,
+    reads,
+    gets,
+    failure,
+    diagnostics,
+    session,
+    historyPage,
+  };
+}
+
+function fixture(retryms = 1000) {
+  const { options, ...fake } = fakeHistory(retryms);
+  const transcript = legacyTranscriptFixture(options);
   transcript.subscriptions(sessionID, 1);
-  return { rows, projection, transcript, reads, gets, failure, diagnostics };
+  return { ...fake, transcript };
+}
+
+async function hostedHistory() {
+  const { options, ...fake } = fakeHistory();
+  const { host } = await hostedTranscript(
+    function readNativeHistory(path, query) {
+      const base = "/api/session/ses_history";
+      if (path === base) return Response.json({ data: fake.session });
+      if (path === `${base}/inbox`) return Response.json({ data: [] });
+      if (path === `${base}/message`) {
+        return Response.json(fake.historyPage({
+          limit: Number(query.get("limit")),
+          cursor: query.get("cursor") ?? undefined,
+        }));
+      }
+      if (path.startsWith(`${base}/message/`)) {
+        const id = path.slice(`${base}/message/`.length);
+        fake.gets.push(id);
+        const data = fake.rows.find((row) => row.id === id);
+        return data
+          ? Response.json({ data })
+          : Response.json({ _tag: "MessageNotFoundError" }, { status: 404 });
+      }
+    },
+    {
+      content: options.content,
+    },
+    options.policy,
+    options.publication,
+  );
+  const transcript = host.native.transcript;
+  transcript.options.facts = options.facts;
+  host.core.subscriptions(sessionID, 1);
+  return {
+    ...fake,
+    transcript,
+    core: host.core,
+    publication: options.publication,
+  };
 }
 
 function useHead(
@@ -173,10 +231,10 @@ Deno.test("native head is a keyed scalar witness and respects a staged boundary"
     db.close();
   }
 });
-Deno.test("native history repairs a missed compaction, prompt and reply without a live event", async () => {
-  const x = fixture();
+test("native history repairs a missed compaction, prompt and reply without a live event", async function repairHistory() {
+  const x = await hostedHistory();
   try {
-    x.projection.reset((await x.transcript.page(sessionID)).items);
+    x.projection.reset((await x.core.listMessages(sessionID, {})).items);
     x.rows.push(
       {
         id: "compact",
@@ -211,12 +269,12 @@ Deno.test("native history repairs a missed compaction, prompt and reply without 
       "An unchanged native head costs only one bounded probe",
     );
   } finally {
-    await x.transcript.stop();
+    await x.core.stop();
   }
 });
 
-Deno.test("initial page owns repair demand while its native boundary is still held", async () => {
-  const x = fixture(),
+test("initial page owns repair demand while its native boundary is still held", async function heldPage() {
+  const x = await hostedHistory(),
     entered = Promise.withResolvers<void>(),
     gate = Promise.withResolvers<void>();
   const page = x.transcript.reader.page.bind(x.transcript.reader);
@@ -227,28 +285,39 @@ Deno.test("initial page owns repair demand while its native boundary is still he
     }
     return await page(...args);
   };
+  // Keep the read joined even if the clock assertion fails while it is held.
+  const reading = x.core.listMessages(sessionID, {}).then(
+    function read(page) {
+      return { page } as const;
+    },
+    function rejected(error) {
+      return { error } as const;
+    },
+  );
   try {
-    const reading = x.transcript.page(sessionID);
     await entered.promise;
-    const clock = x.transcript.replay.clock(sessionID);
+    const clock = x.publication.replay.clock(sessionID);
     x.rows.push(prompt("during-page", 2));
     await x.transcript.event({
       type: "session.message.content.updated",
       data: { sessionID: "ses_history", messageID: "during-page" },
     });
     assertEquals(
-      x.transcript.replay.clock(sessionID),
+      x.publication.replay.clock(sessionID),
       clock,
       "Repair must join the held boundary, not invalidate it with stream.reconcile",
     );
     gate.resolve();
-    x.projection.reset((await reading).items);
+    const result = await reading;
+    if ("error" in result) throw result.error;
+    x.projection.reset(result.page.items);
     await x.transcript.check(sessionID);
     assertEquals(x.projection.state.messageIDs, ["before", "during-page"]);
     assertEquals(x.reads.filter((read) => read.limit === 10).length, 1);
   } finally {
     gate.resolve();
-    await x.transcript.stop();
+    await reading;
+    await x.core.stop();
   }
 });
 

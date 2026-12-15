@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type OperationContext, OperationFailure } from "@otk/protocol";
+import { OperationFailure } from "@otk/protocol";
+import type { ActionOperation } from "./client.ts";
 import type { OpenCodeClient, V2Client } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { interrupt } from "./interrupt.ts";
@@ -212,7 +213,7 @@ export class V2Shells {
     client: V2Client,
     id: string,
     shellID: string,
-    operation?: OperationContext,
+    operation?: ActionOperation,
   ): Promise<void> {
     const shell = this.#bySession.get(ids.decode(id))?.get(shellID);
     if (!shell || !await this.#terminate(client, shell, operation)) {
@@ -223,7 +224,7 @@ export class V2Shells {
   async #terminate(
     client: V2Client,
     shell: RunningShell,
-    operation?: OperationContext,
+    operation?: ActionOperation,
   ): Promise<boolean> {
     return (await client.effect(
       async (api) => {
@@ -238,7 +239,7 @@ export class V2Shells {
   async interrupt(
     client: V2Client,
     id: string,
-    operation?: OperationContext,
+    operation?: ActionOperation,
   ): Promise<void> {
     const sessionID = ids.decode(id);
     const session = await client.read(

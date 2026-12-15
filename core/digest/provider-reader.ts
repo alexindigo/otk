@@ -11,8 +11,11 @@ import type {
   ImagesListResult,
   PromptPartFact,
   ReaderReadInput,
+  ReaderReportInput,
   SessionFact,
   SessionID,
+  SessionIdentitiesInput,
+  SessionIdentitiesResult,
   UsageReadInput,
   UsageReadResult,
 } from "@otk/contract";
@@ -31,10 +34,27 @@ import {
   imagePage,
   omitUndefined,
 } from "../reports/capability-data.ts";
-import { usageSnapshot } from "../reports/hosted-reads.ts";
+import { sessionIdentity, usageSnapshot } from "../reports/hosted-reads.ts";
 import type { ReaderReadResult } from "./reader-generations.ts";
+import type { DirtySession } from "@otk/harness";
+import type { ReaderDeliveries } from "./protocol.ts";
 
 export interface NativeReader extends Pick<DigestSink, "detail"> {
+  observeDelivery?(dirty: DirtySession): void;
+  readerDeliveryScan?(
+    limit: number,
+    signal: AbortSignal,
+    sourceChanged: () => void,
+  ): Promise<{ report?: ReaderReportInput; done: boolean }>;
+  readerInitialScan?(
+    limit: number,
+    signal: AbortSignal,
+    sourceChanged: () => void,
+  ): Promise<{ report?: ReaderReportInput; done: boolean }>;
+  identities?(
+    input: SessionIdentitiesInput,
+    signal: AbortSignal,
+  ): Promise<SessionIdentitiesResult>;
   readerInventory?(
     cursor: string | undefined,
     limit: number,
@@ -60,6 +80,23 @@ export interface NativeReader extends Pick<DigestSink, "detail"> {
   close(): void | Promise<void>;
 }
 
+export function readerDeliveryPatch(
+  facts: readonly SessionFact[],
+): ReaderDeliveries {
+  const patches: ReaderDeliveries = Object.create(null);
+  for (const { id, activity, workspace } of facts) {
+    if (activity?.withdrawn?.includes("delivered")) {
+      patches[id] = {
+        receipt: null,
+        ...(!workspace && { existingOnly: true }),
+      };
+    } else if (activity?.delivered) {
+      patches[id] = { receipt: activity.delivered };
+    }
+  }
+  return patches;
+}
+
 const providerReadKinds = [
   "history.list",
   "history.attachments",
@@ -74,6 +111,10 @@ export const providerReaderMembers = [
 
 type ReadKind = (typeof providerReadKinds)[number];
 type ReaderGateway = (input: ReaderReadInput) => Promise<unknown>;
+
+export function providerReadMember(kind: keyof ProviderReadKinds): string {
+  return kind === "identity.batch" ? "sessions.identities" : kind;
+}
 
 export async function readProviderUsage(
   id: string,
@@ -109,9 +150,22 @@ export async function readProviderMember<K extends keyof ProviderReadKinds>(
   read: ReaderGateway,
   legacy: () => Promise<ProviderReadKinds[K]["result"]>,
 ): Promise<ProviderReadKinds[K]["result"]> {
-  if (!providerReadKinds.includes(kind as ReadKind)) return await legacy();
+  if (
+    kind !== "identity.batch" && !providerReadKinds.includes(kind as ReadKind)
+  ) {
+    return await legacy();
+  }
   let result: unknown;
   switch (kind) {
+    case "identity.batch": {
+      const { ids } = input as ProviderReadKinds["identity.batch"]["input"];
+      const { items } = await read({
+        member: providerReadMember(kind),
+        input: { ids: ids as SessionID[] } satisfies SessionIdentitiesInput,
+      }) as SessionIdentitiesResult;
+      result = items.map(sessionIdentity);
+      break;
+    }
     case "history.list": {
       const { directory } = input as ProviderReadKinds["history.list"]["input"];
       const value = await read({
@@ -221,9 +275,12 @@ export function sessionFact(entry: SessionMetadata): SessionFact {
 export function createProviderReader(
   native: NativeReader,
   reconcileRetained = false,
+  initialScan = false,
+  managedScan = () => initialScan,
 ): CreateReader {
   return function createReader({ host }) {
     let position = 0;
+    let initial = initialScan && !!native.readerInitialScan;
     let inventory = reconcileRetained && native.readerInventory
       ? new Set<SessionID>()
       : undefined;
@@ -232,6 +289,36 @@ export function createProviderReader(
       async scan({ cursor, budget }, call) {
         if (cursor !== undefined && cursor !== String(position)) {
           throw new Error("Reader cursor was replaced");
+        }
+        if (initial) {
+          const page = await native.readerInitialScan!(
+            budget.items,
+            call.signal,
+            function sourceChanged() {
+              host.sourceChanged({
+                reason: "native terminal source replaced",
+              });
+            },
+          );
+          call.signal.throwIfAborted();
+          const next = String(++position);
+          if (page.report) host.report({ ...page.report, cursor: next });
+          const completed = page.done && !!page.report?.complete;
+          initial = !completed;
+          return { cursor: next, done: page.done };
+        }
+        if (managedScan() && native.readerDeliveryScan) {
+          const page = await native.readerDeliveryScan(
+            budget.items,
+            call.signal,
+            function sourceChanged() {
+              host.sourceChanged({ reason: "native delivery source replaced" });
+            },
+          );
+          call.signal.throwIfAborted();
+          const next = String(++position);
+          if (page.report) host.report({ ...page.report, cursor: next });
+          return { cursor: next, done: page.done };
         }
         if (inventory) {
           const page = await native.readerInventory!(
@@ -292,6 +379,12 @@ export function createProviderReader(
       },
       async read({ member, input }, { signal }) {
         switch (member) {
+          case "sessions.identities":
+            if (!native.identities) break;
+            return await native.identities(
+              input as SessionIdentitiesInput,
+              signal,
+            );
           case "usage.get": {
             const { id, turnID } = input as UsageReadInput;
             const { calls, summary, aggregation } = await native.detail(

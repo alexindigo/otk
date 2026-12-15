@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { createTranscriptProjection } from "@otk/client";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
+import { registration } from "@otk/harness-opencode-v2-server";
 import type { PluginStorage } from "@otk/harness";
 import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
 import type { Message, MessagePage } from "@otk/protocol";
@@ -134,18 +132,19 @@ async function observe(
     projection = createTranscriptProjection(),
     connections: string[] = [],
     errors: unknown[] = [];
-  const adapter = withTestReports(
-    OpencodeV2ServerAdapter,
+  const adapter = hostedFixture(
+    registration,
     {
       serviceFile: native.serviceFile,
       harness: config.harness,
       messages: config.messages,
     },
+    {},
     testPublication(config.messages),
     undefined,
     (error) => errors.push(error),
   );
-  if (storage) adapter.storage(storage);
+  if (storage) adapter.storage!(storage);
   resources().defer("NT3 adapter", () => adapter.core.stop());
   await adapter.core.start({
     connection: (s) => connections.push(s),

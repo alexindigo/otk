@@ -9,7 +9,7 @@ import type {
   QuestionTurnBoundary,
   ReplyBoundary,
 } from "@otk/protocol";
-import type { ProviderReadPort } from "./provider-reads.ts";
+import type { DeliveryWitness, ProviderReadPort } from "./provider-reads.ts";
 /** Inclusive oldest message under the source's collection creation clock. */
 export interface DigestBoundary {
   messageID: string;
@@ -50,8 +50,11 @@ export interface DirtySession {
     | "presence"
     | "attention"
     | "helper"
-    | "helper-hint";
+    | "helper-hint"
+    | "delivery";
   messages?: string[];
+  /** Native acquisition hints for this parent, never evidence. */
+  delivery?: { witnesses?: DeliveryWitness[]; refresh?: boolean };
 }
 export interface DigestScope {
   directory?: string;

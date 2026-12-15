@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type {
+  MessagesListResult,
+  MessagesSnapshotResult,
+  ReplyRangeFact,
+} from "@otk/contract";
 import {
   HarnessError,
   QuestionTurnWatch,
@@ -87,13 +92,16 @@ import {
   TranscriptReads,
 } from "./transcript-reads.ts";
 import { MessagePrefetchCache } from "./prefetch.ts";
-import { MessageRecovery } from "./recovery.ts";
+import type { MessageRecovery } from "./recovery.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import type { V2Event } from "./stream.ts";
 import { revertSession } from "./session-actions.ts";
 import { AgentColors } from "./agent-colors.ts";
 import {
+  alignedPageTurns,
   nativeMessageFact,
+  nativePageResult,
+  nativePageSession,
   nativePartFact,
   type TranscriptReportTarget,
   type V2PageFacts,
@@ -101,7 +109,8 @@ import {
 } from "./transcript-reports.ts";
 interface Baseline {
   raw: NativeSession;
-  epoch: string;
+  /** Native acquisition boundary, independent of the host's replay clock. */
+  cursorKey: string;
   controller: AbortController;
   prompt?: LatestPrompt;
   contexts: Map<string, MessageContext>;
@@ -261,18 +270,56 @@ function decode(token: string): Cursor {
     );
   }
 }
-/** One demand-owned transcript lifetime for pages, source, recovery and prefetch. */
+/** Direct legacy fixtures still exercise the pre-host wire projection. */
+interface LegacyTranscriptFixtureOptions {
+  publication: TranscriptIngress;
+  createRecovery(
+    options: ConstructorParameters<typeof MessageRecovery>[0],
+  ): MessageRecovery;
+  reports?: TranscriptReportTarget;
+  content(
+    session: string,
+    event: ContentOp,
+    clock?: import("@otk/protocol").ContentClock,
+  ): void;
+  invalidated(value: TranscriptInvalidation): void;
+  heldRepair?(id: string, target: import("@otk/harness").HeldRepair): void;
+  summaries?(
+    id: string,
+    turns: readonly string[],
+  ): Record<
+    string,
+    import("@otk/protocol").Derived<import("@otk/protocol").UsageSummary>
+  >;
+  helper?(id: string): import("@otk/protocol").HelperSummary | undefined;
+  requestHelper?(id: string): void;
+  agents?(
+    directory: string,
+    signal: AbortSignal,
+  ): Promise<readonly import("@otk/protocol").CatalogAgent[]>;
+}
+
+/** One demand-owned native transcript lifetime for pages, source and prefetch. */
 export class Transcript {
   readonly #reports?: V2TranscriptReports;
+  readonly #legacy?: LegacyTranscriptFixtureOptions;
   readonly colors?: AgentColors;
   get replay(): TranscriptIngress["replay"] {
-    return this.options.publication.replay;
+    return this.publication.replay;
   }
+  /** Only direct legacy fixtures have a publication owner. */
   get publication(): TranscriptIngress {
-    return this.options.publication;
+    const value = this.#legacy?.publication;
+    if (!value) throw new Error("No legacy transcript fixture");
+    return value;
   }
   readonly reader: Messages;
-  readonly recovery: MessageRecovery;
+  readonly #legacyRecovery?: MessageRecovery;
+  get recovery(): MessageRecovery {
+    const value = this.#legacyRecovery;
+    if (!value) throw new Error("No legacy transcript recovery fixture");
+    return value;
+  }
   #baselines = new Map<string, Baseline>();
   #boundaryUses = new Map<string, {
     count: number;
@@ -305,9 +352,18 @@ export class Transcript {
   >();
   #lifetime = new AbortController();
   #archiveGeneration = randomID();
+  #archiveBoundaries = new Map<string, string>();
   #archiveEpoch(id: string): string {
     const { generation, revision } = this.replay.version(id);
     return `${this.#archiveGeneration}:${generation}:${revision}`;
+  }
+  #nativeArchiveKey(id: string): string {
+    let key = this.#archiveBoundaries.get(id);
+    if (!key) {
+      key = `${this.#archiveGeneration}:${randomID()}`;
+      this.#archiveBoundaries.set(id, key);
+    }
+    return key;
   }
   #revisions = 0;
   /** Last durable sequence per session aggregate delivered on this connection. */
@@ -513,13 +569,13 @@ export class Transcript {
           }
           const unchanged = JSON.stringify(work.head) === JSON.stringify(head);
           const deferred = [...work.deferred].filter((message) =>
-            !this.recovery.owns(id, message)
+            !this.#legacyRecovery?.owns(id, message)
           );
           if (!forced && unchanged && !deferred.length) continue;
           // The scan can advance past a point owned by fine recovery, but its
           // identity must survive until a canonical body covers it.
           const defer = (message: string) => {
-            if (!this.recovery.owns(id, message)) return false;
+            if (!this.#legacyRecovery?.owns(id, message)) return false;
             work.deferred.add(message);
             return true;
           };
@@ -554,7 +610,12 @@ export class Transcript {
                   signal,
                 );
               } else {
-                const message = this.#map(raw, id, context);
+                const message = await this.#mapWithHelperEdges(
+                  raw,
+                  id,
+                  context,
+                  signal,
+                );
                 if (message) {
                   this.#publish(id, { op: "message.upsert", message });
                 }
@@ -679,66 +740,42 @@ export class Transcript {
   readonly helperEdges: HelperEdges;
   #executionFailures = new Map<string, Promise<Message>>();
   constructor(
-    readonly options: {
-      client(): V2Client;
-      policy: MessagePolicy;
-      publication: TranscriptIngress;
-      digest?: DigestPort;
-      requests?: RequestRetention;
-      /** Keyed native sequence probe: latest message, or one message's. */
-      sequence?(
-        input: { sessionID: string; messageID?: string },
-        signal: AbortSignal,
-      ): Promise<number | undefined>;
-      facts?(
-        input: TranscriptInput,
-        signal: AbortSignal,
-      ): Promise<TranscriptFacts>;
-      prefetch?(
-        input: PrefetchInput,
-        signal: AbortSignal,
-      ): Promise<PrefetchPage>;
-      reports?: TranscriptReportTarget;
-      content(
-        session: string,
-        event: ContentOp,
-        clock?: import("@otk/protocol").ContentClock,
-      ): void;
-      invalidated(value: TranscriptInvalidation): void;
-      heldRepair?(id: string, target: import("@otk/harness").HeldRepair): void;
-      diagnostic(error: unknown): void;
-      /** Live context recovery enriches an existing observation, never an archive read. */
-      recoveredFailure?(
-        id: string,
-        failure: import("@otk/protocol").PublicFailure,
-      ): void;
-      summaries?(
-        id: string,
-        turns: readonly string[],
-      ): Record<
-        string,
-        import("@otk/protocol").Derived<import("@otk/protocol").UsageSummary>
-      >;
-      helper?(id: string): import("@otk/protocol").HelperSummary | undefined;
-      requestHelper?(id: string): void;
-      agents?(
-        directory: string,
-        signal: AbortSignal,
-      ): Promise<readonly import("@otk/protocol").CatalogAgent[]>;
-    },
+    readonly options:
+      & {
+        client(): V2Client;
+        policy: MessagePolicy;
+        digest?: DigestPort;
+        requests?: RequestRetention;
+        storage?: () => import("@otk/contract").Storage | undefined;
+        /** Keyed native sequence probe: latest message, or one message's. */
+        sequence?(
+          input: { sessionID: string; messageID?: string },
+          signal: AbortSignal,
+        ): Promise<number | undefined>;
+        facts?(
+          input: TranscriptInput,
+          signal: AbortSignal,
+        ): Promise<TranscriptFacts>;
+        prefetch?(
+          input: PrefetchInput,
+          signal: AbortSignal,
+        ): Promise<PrefetchPage>;
+        diagnostic(error: unknown): void;
+        /** Live context recovery enriches an existing observation, never an archive read. */
+        recoveredFailure?(
+          id: string,
+          failure: import("@otk/protocol").PublicFailure,
+        ): void;
+      }
+      & ({
+        reports: TranscriptReportTarget;
+        publication?: never;
+      } | LegacyTranscriptFixtureOptions),
   ) {
     this.#reports = options.reports && new V2TranscriptReports(options.reports);
-    this.requests = options.requests ?? new V2RequestRetention();
-    this.helperEdges = new HelperEdges(options.diagnostic);
-    if (options.agents) {
-      this.colors = new AgentColors(
-        options.agents,
-        (id, colors) => this.#publish(id, { op: "agent.colors", colors }),
-        options.diagnostic,
-      );
-    }
+    this.requests = options.requests ?? new V2RequestRetention(options.storage);
+    this.helperEdges = new HelperEdges(options.diagnostic, options.storage);
     this.reader = new Messages(() => this.#client ?? options.client());
-    this.publication.bind(options.content, referenced);
     if (
       options.policy.prefetchms !== undefined &&
       options.policy.prefetchbytes !== undefined
@@ -748,11 +785,21 @@ export class Transcript {
         prefetchbytes: options.policy.prefetchbytes,
       });
     }
+    if (!options.publication) return;
+    this.#legacy = options;
+    if (options.agents) {
+      this.colors = new AgentColors(
+        options.agents,
+        (id, colors) => this.#publish(id, { op: "agent.colors", colors }),
+        options.diagnostic,
+      );
+    }
+    options.publication.bind(options.content, referenced);
     const witnesses = new WeakMap<
       NativeMessage,
       { work: HistoryCheck; head: NativeHead }
     >();
-    this.recovery = new MessageRecovery({
+    this.#legacyRecovery = options.createRecovery({
       concurrency: options.policy.recoveryconcurrency,
       pending: options.policy.recoverypending,
       wanted: (id) => this.#subscriptions.has(id),
@@ -796,7 +843,14 @@ export class Transcript {
         ) {
           throw new Error("Native response checkpoint is not settled yet");
         }
-        const mapped = this.#map(raw, id, context, terminal, true);
+        const mapped = await this.#mapWithHelperEdges(
+          raw,
+          id,
+          context,
+          signal,
+          terminal,
+          true,
+        );
         if (mapped) {
           this.#publish(id, { op: "message.upsert", message: mapped });
           const witness = witnesses.get(raw);
@@ -837,6 +891,25 @@ export class Transcript {
     if (!context) return;
     return nativeMessageFact(mapMessage(point.message, id, context));
   }
+
+  #sourcePart<T extends { text: string }>(
+    id: string,
+    messageID: string,
+    partKey: string,
+    part: T,
+  ): T {
+    const reports = this.#reports;
+    const acquired = reports
+      ? reports.text(id, partKey)
+      : this.publication.source(partKey, id, messageID, part.text);
+    if (
+      acquired === undefined ||
+      (reports && part.text.length > acquired.length &&
+        part.text.startsWith(acquired))
+    ) return part;
+    return { ...part, text: acquired };
+  }
+
   /** Derives one referenced source again from the owner that minted it. */
   async source(
     id: string,
@@ -893,12 +966,7 @@ export class Transcript {
                   part.type,
                   ordinals[part.type]++,
                 );
-                const acquired = this.#reports
-                  ? this.#reports.text(id, partKey)
-                  : this.publication.source(partKey, id, raw.id, part.text);
-                return acquired === undefined
-                  ? part
-                  : { ...part, text: acquired };
+                return this.#sourcePart(id, raw.id, partKey, part);
               }),
             };
           }
@@ -975,7 +1043,21 @@ export class Transcript {
   #publish(id: string, event: TranscriptObservation): void {
     if (!this.#lifetime.signal.aborted) {
       event = this.#causalEvent(id, event);
-      if (this.#reports?.publish(id, event)) return;
+      if (this.#reports) {
+        switch (event.op) {
+          case "message.upsert":
+          case "message.remove":
+          case "part.upsert":
+          case "part.remove":
+          case "session.selection":
+          case "session.revert.committed":
+          case "todo.set":
+          case "diff.set":
+            this.#reports.publish(id, event);
+            return;
+        }
+      }
+      if (!this.#legacy) return;
       if (event.op === "message.upsert") {
         event = {
           ...event,
@@ -986,6 +1068,7 @@ export class Transcript {
         };
       }
     }
+    if (!this.#legacy) return;
     if (!this.#subscriptions.has(id) || this.#lifetime.signal.aborted) {
       if (!this.#lifetime.signal.aborted) {
         const messageID = event.op === "message.upsert"
@@ -1010,7 +1093,13 @@ export class Transcript {
   }
   /** Diagnostics share the transcript clock and page catchup with body events. */
   error(id: string, state: import("@otk/protocol").SessionErrorState): void {
-    if (sessionErrorMessage(state)) this.publication.sessionEnded(id, "error");
+    if (this.#reports) {
+      this.#reports.transcript(id, { state: { failure: state } });
+      return;
+    }
+    if (sessionErrorMessage(state)) {
+      this.#legacy?.publication.sessionEnded(id, "error");
+    }
     this.#publish(id, {
       op: "session.error",
       errorState: state,
@@ -1045,9 +1134,8 @@ export class Transcript {
   }
   #key(id: string, baseline: Baseline, before: string): string {
     return JSON.stringify([
-      this.replay.version(id),
       id,
-      baseline.epoch,
+      baseline.cursorKey,
       baseline.raw.revert?.messageID ?? null,
       before,
       MESSAGE_PAGE_SIZE,
@@ -1146,9 +1234,9 @@ export class Transcript {
       }),
     );
   }
-  subscriptions(id: string, count: number): void {
+  subscriptions(id: string, count: number, project = true): void {
     ids.decode(id);
-    this.publication.subscriptions(id, count);
+    if (project) this.#legacy?.publication.subscriptions(id, count);
     if (count > 0) {
       this.#subscriptions.add(id);
       const boundary = this.#boundaryUses.get(id);
@@ -1158,12 +1246,15 @@ export class Transcript {
       this.#releaseSubscriberWork(id);
       const boundary = this.#boundaryUses.get(id);
       if (boundary) boundary.retire = true;
-      else this.#releaseViewBoundary(id);
+      else if (project) this.#releaseViewBoundary(id);
+      else this.#releaseBoundary(id);
     }
   }
 
   #releaseViewBoundary(id: string): void {
-    if (!this.replay.retireView(id)) this.#releaseBoundary(id);
+    if (!this.#legacy?.publication.replay.retireView(id)) {
+      this.#releaseBoundary(id);
+    }
   }
 
   retainArchiveWitness(
@@ -1221,7 +1312,7 @@ export class Transcript {
     this.colors?.release(id);
     this.#cancelBackfills(id);
     this.changed(id);
-    this.recovery.release(id);
+    this.#legacyRecovery?.release(id);
     this.#releaseHelpers(id);
     for (const [key, shell] of this.#shells) {
       if (id === undefined || shell.session === id) {
@@ -1244,7 +1335,7 @@ export class Transcript {
     if (id === undefined) this.#queued.clear();
     else this.#queued.delete(id);
     this.#retireBaseline(id);
-    this.publication.resetClock(id);
+    this.#legacy?.publication.resetClock(id);
   }
 
   #retireBaseline(id?: string): void {
@@ -1277,14 +1368,16 @@ export class Transcript {
       }
     }
     this.#reports?.releaseText(id);
-    this.publication.release(id);
+    this.#legacy?.publication.release(id);
   }
   invalidate(id?: string, retain = false): void {
+    if (id === undefined) this.#archiveBoundaries.clear();
+    else this.#archiveBoundaries.delete(id);
     this.#releaseShellLookups(id);
     this.#releaseHistory(id);
     this.#cancelBackfills(id);
     this.changed(id);
-    this.recovery.release(id);
+    this.#legacyRecovery?.release(id);
     this.#releaseHelpers(id);
     for (const [key, shell] of this.#shells) {
       if (id === undefined || shell.session === id) {
@@ -1303,24 +1396,26 @@ export class Transcript {
       if (id === undefined) this.#finished.clear();
       else this.#finished.delete(id);
       if (this.#reports) this.#reports.releaseText(id);
-      else this.publication.release(id);
+      else this.#legacy?.publication.release(id);
       for (const [key, value] of this.#live) {
         if (id === undefined || value.session === id) this.#live.delete(key);
       }
     }
-    if (!this.#reports) {
-      this.options.invalidated(this.publication.invalidate(id));
+    const legacy = this.#legacy;
+    if (legacy && !this.#reports) {
+      legacy.invalidated(legacy.publication.invalidate(id));
     }
     if (retain && !this.#reports) {
-      this.publication.rebind(
+      legacy?.publication.rebind(
         (session, message, part) => this.recovery.touch(session, message, part),
       );
     }
   }
   disconnect(): void {
     if (this.#reports) this.#reports.releaseText();
-    else this.publication.disconnect();
+    else this.#legacy?.publication.disconnect();
     this.#archiveGeneration = randomID();
+    this.#archiveBoundaries.clear();
     this.#retireBaseline();
     this.#releaseShellLookups();
     this.#releaseHistory();
@@ -1332,7 +1427,7 @@ export class Transcript {
     this.#cancelBackfills();
     this.#releaseHelpers();
     this.changed();
-    this.recovery.release();
+    this.#legacyRecovery?.release();
     for (const shell of this.#shells.values()) shell.controller.abort();
     this.#shells.clear();
     // With no viewer, a broken native stream ends the retained append lease.
@@ -1348,10 +1443,11 @@ export class Transcript {
     const id = ids.encode(raw.id), baseline = this.#baselines.get(id);
     this.changed(id);
     const changed = this.#boundary(id, raw.revert);
+    if (changed) this.#reportRevertBoundary(id, raw.revert?.messageID);
     if (changed && baseline) {
       this.#baselines.set(id, {
         raw,
-        epoch: this.replay.clock(id).epoch,
+        cursorKey: randomID(),
         controller: new AbortController(),
         contexts: new Map(),
       });
@@ -1366,16 +1462,61 @@ export class Transcript {
       ? this.#boundaries.get(id) !== key
       : key !== boundaryKey(undefined);
     this.#boundaries.set(id, key);
-    if (changed || force) {
-      this.invalidate(id);
-      const boundaryID = text(record(revert).messageID);
-      this.#reports?.transcript(id, {
-        ...(boundaryID
-          ? { invalid: { kind: "tail", from: boundaryID } }
-          : { state: { cleared: ["revert"] } }),
-      });
-    }
+    if (changed || force) this.invalidate(id);
     return changed || force;
+  }
+
+  #reportRevertBoundary(
+    id: string,
+    boundaryID?: string,
+    revert?: import("@otk/contract").RevertFact,
+  ): void {
+    this.#reports?.transcript(
+      id,
+      boundaryID
+        ? {
+          invalid: { kind: "tail", from: boundaryID },
+          ...(revert && { state: { revert } }),
+        }
+        : { state: { cleared: ["revert"] } },
+    );
+  }
+
+  async #revertEvent(
+    id: string,
+    revert: unknown,
+    force: boolean,
+  ): Promise<void> {
+    const changed = this.#boundary(id, revert, force);
+    if (!this.#reports) return;
+    const boundaryID = text(record(revert).messageID);
+    if (!boundaryID || !this.#subscriptions.has(id)) {
+      if (changed) this.#reportRevertBoundary(id, boundaryID);
+      return;
+    }
+    // The marker carries the cutoff, not the ordered removal IDs or original
+    // prompt. Use the same native preview read as sessions.get and messages.list.
+    const key = boundaryKey(revert), signal = this.#lifetime.signal;
+    try {
+      const raw = await this.#readSession(id, signal);
+      if (raw.revert?.messageID !== boundaryID) return;
+      const { revert: preview } = await revertSession(
+        this.options.client(),
+        raw,
+        signal,
+      );
+      if (signal.aborted || this.#boundaries.get(id) !== key) return;
+      if (changed) this.#reportRevertBoundary(id, boundaryID, preview);
+      else if (preview) {
+        this.#reports.transcript(id, { state: { revert: preview } });
+      }
+    } catch (error) {
+      signal.throwIfAborted();
+      if (changed && this.#boundaries.get(id) === key) {
+        this.#reportRevertBoundary(id, boundaryID);
+      }
+      this.options.diagnostic(error);
+    }
   }
   #readSession(id: string, signal: AbortSignal): Promise<NativeSession> {
     return this.reader.client().read(
@@ -1391,8 +1532,7 @@ export class Transcript {
     if (existing) return existing;
     let owner = this.#opening.get(id);
     if (!owner) {
-      const controller = new AbortController(),
-        epoch = this.replay.clock(id).epoch;
+      const controller = new AbortController();
       const opening = {
         controller,
         users: 0,
@@ -1403,7 +1543,7 @@ export class Transcript {
       opening.promise = this.#own(
         this.#readSession(id, controller.signal).then((raw) => {
           controller.signal.throwIfAborted();
-          if (epoch !== this.replay.clock(id).epoch) {
+          if (this.#opening.get(id) !== opening) {
             throw new HarnessError(
               "cursor-stale",
               "Message baseline was retired",
@@ -1411,7 +1551,7 @@ export class Transcript {
           }
           const value = {
             raw,
-            epoch,
+            cursorKey: randomID(),
             controller,
             contexts: new Map<string, MessageContext>(),
           };
@@ -1447,12 +1587,51 @@ export class Transcript {
       }
     }
   }
+  async #mapWithHelperEdges(
+    raw: NativeMessage,
+    id: string,
+    context: MessageContext,
+    signal: AbortSignal,
+    terminal = false,
+    fromRecovery = false,
+  ): Promise<Message | undefined> {
+    const children = new Map<string, string>();
+    if (
+      raw.type === "assistant" && !terminal && !context.terminal &&
+      !assistantSettled(raw)
+    ) {
+      const calls = new Set<string>();
+      const live = this.#live.get(raw.id);
+      for (const part of [...raw.content, ...live?.raw.content ?? []]) {
+        if (part.type === "tool" && part.state.status === "running") {
+          const call = mapTool(part);
+          if (call.tool === "task" && !call.childSessionID) {
+            calls.add(call.callID);
+          }
+        }
+      }
+      const reads = [...calls].flatMap((call) => {
+        const child = this.helperEdges.child(id, raw.id, call);
+        return child
+          ? [child.then((child) => {
+            if (child) children.set(call, child);
+          })]
+          : [];
+      });
+      if (reads.length) {
+        await Promise.all(reads);
+      }
+    }
+    signal.throwIfAborted();
+    return this.#map(raw, id, context, terminal, fromRecovery, children);
+  }
   #map(
     raw: NativeMessage,
     id: string,
     context: MessageContext,
     terminal = false,
     fromRecovery = false,
+    children?: ReadonlyMap<string, string>,
   ): Message | undefined {
     // The retained execution outcome owns failed-idle presentation on both
     // snapshot and live paths. Do not project a second native activity record.
@@ -1558,12 +1737,12 @@ export class Transcript {
     if (!mapped) return;
     if (!this.#reports) {
       mapped = this.#decorateAgent(mapped, id);
-      mapped = this.#decorateHelpers(mapped, !settled);
+      mapped = this.#decorateHelpers(mapped, settled ? undefined : children);
     } else {
       mapped = {
         ...mapped,
         parts: mapped.parts.map((part) =>
-          this.#linkHelperEdge(id, raw.id, part, !settled)
+          this.#linkHelperEdge(part, settled ? undefined : children)
         ),
       };
     }
@@ -1594,7 +1773,7 @@ export class Transcript {
       if (!fromRecovery && !this.#reports) {
         this.publication.replyEnded(id, raw.id);
       }
-      if (!fromRecovery) this.recovery.message(raw.id, id);
+      if (!fromRecovery) this.#legacyRecovery?.message(raw.id, id);
       return mapped;
     }
     return this.#reports ? mapped : this.publication.overlay(mapped);
@@ -1614,16 +1793,16 @@ export class Transcript {
         )),
     );
   }
-  readPageFacts(
+  listFacts(
     id: string,
-    before?: string,
-    signal?: AbortSignal,
-  ): Promise<V2PageFacts> {
+    before: string | undefined,
+    signal: AbortSignal,
+  ): Promise<MessagesListResult> {
     return this.#own(
       this.#withBoundary(
         id,
         signal,
-        (owned) => this.#page(id, before, owned, undefined, false, true),
+        (owned) => this.#page(id, before, owned, undefined, false, "contract"),
       ),
     );
   }
@@ -1644,6 +1823,51 @@ export class Transcript {
       ),
     );
   }
+  readSnapshotFacts(
+    id: string,
+    before: string | undefined,
+    scope: import("@otk/contract").MessagesSnapshotInput["scope"],
+    signal: AbortSignal,
+  ): Promise<MessagesSnapshotResult> {
+    return this.#own(this.#withBoundary(id, signal, async (owned) => {
+      if (!scope) {
+        return await this.#page(id, before, owned, undefined, true, "contract");
+      }
+      const owner = await this.#baseline(id, owned);
+      owned = AbortSignal.any([owned, owner.controller.signal]);
+      const items = await this.#snapshotItems(id, owner, scope, owned);
+      const session = scope.bodyOnly
+        ? mapSession(owner.raw)
+        : await revertSession(this.options.client(), owner.raw, owned);
+      owned.throwIfAborted();
+      if (owner !== this.#baselines.get(id)) {
+        throw new HarnessError("capture-stale", "Archive baseline changed");
+      }
+      return nativePageResult({
+        items,
+        session: { ...session, revertCommitted: this.revertCommit.latest(id) },
+        replyRanges: snapshotRanges(items),
+      });
+    }));
+  }
+  readSnapshotMetadata(
+    id: string,
+    signal: AbortSignal,
+  ): Promise<{ session: ReturnType<typeof nativePageSession> }> {
+    return this.#own(this.#withBoundary(id, signal, async (owned) => {
+      const owner = await this.#baseline(id, owned);
+      owned.throwIfAborted();
+      owner.controller.signal.throwIfAborted();
+      if (owner !== this.#baselines.get(id)) {
+        throw new HarnessError("capture-stale", "Archive baseline changed");
+      }
+      const session = nativePageSession({
+        ...mapSession(owner.raw),
+        revertCommitted: this.revertCommit.latest(id),
+      });
+      return { session };
+    }));
+  }
   async #snapshotIDs(
     id: string,
     scope: import("@otk/protocol").MessageSnapshotScope,
@@ -1660,15 +1884,57 @@ export class Transcript {
     const ownedClock = () => {
       signal.throwIfAborted();
       const clock = this.replay.clock(id);
-      if (owner !== this.#baselines.get(id) || clock.epoch !== owner.epoch) {
+      if (owner !== this.#baselines.get(id)) {
         throw new HarnessError("capture-stale", "Archive epoch changed");
       }
       return clock;
     };
     const from = ownedClock(),
       revisions = this.replay.revisions(id, scope.messageIDs);
+    const items = scope.validate
+      ? []
+      : await this.#snapshotItems(id, owner, scope, signal);
+    signal.throwIfAborted();
+    const session = scope.validate || scope.bodyOnly
+      ? mapSession(owner.raw)
+      : owner.presentation ??= await revertSession(
+        this.options.client(),
+        owner.raw,
+        signal,
+      );
+    const clock = ownedClock();
+    const turns = legacyTurnRanges(snapshotRanges(items));
+    const summaries = scope.bodyOnly
+      ? {}
+      : this.#legacy?.summaries?.(id, Object.keys(turns)) ?? {};
+    for (const [turnID, turn] of Object.entries(turns)) {
+      turn.summary = summaries[turnID];
+    }
+    return {
+      sessionID: id,
+      session: { ...session, revertCommitted: this.revertCommit.latest(id) },
+      items,
+      from,
+      clock,
+      revisions: scope.validate
+        ? this.replay.revisions(id, scope.messageIDs)
+        : revisions,
+      version: this.replay.version(id),
+      older: null,
+      catchup: [],
+      helpers: {},
+      recovering: [],
+      turns,
+    };
+  }
+  async #snapshotItems(
+    id: string,
+    owner: Baseline,
+    scope: NonNullable<import("@otk/contract").MessagesSnapshotInput["scope"]>,
+    signal: AbortSignal,
+  ): Promise<Message[]> {
     const items: Message[] = [];
-    if (!scope.validate) {
+    {
       const retained = new Map<string, Message>();
       const nativeIDs: string[] = [];
       for (const messageID of scope.messageIDs) {
@@ -1732,53 +1998,22 @@ export class Transcript {
         items.push({ ...mapped, id: messageID });
       }
     }
-    signal.throwIfAborted();
-    const session = scope.validate || scope.bodyOnly
-      ? mapSession(owner.raw)
-      : owner.presentation ??= await revertSession(
-        this.options.client(),
-        owner.raw,
-        signal,
-      );
-    const clock = ownedClock();
-    const turns = [
-      ...new Set(
-        items.map((m) => m.role === "assistant" ? m.replyTo ?? m.id : m.id),
-      ),
-    ];
-    const summaries = scope.bodyOnly
-      ? {}
-      : this.options.summaries?.(id, turns) ?? {};
-    return {
-      sessionID: id,
-      session: { ...session, revertCommitted: this.revertCommit.latest(id) },
-      items,
-      from,
-      clock,
-      revisions: scope.validate
-        ? this.replay.revisions(id, scope.messageIDs)
-        : revisions,
-      version: this.replay.version(id),
-      older: null,
-      catchup: [],
-      helpers: {},
-      recovering: [],
-      turns: Object.fromEntries(
-        turns.map((
-          turnID,
-        ) => [turnID, {
-          boundary: { turnID, complete: true },
-          summary: summaries[turnID],
-        }]),
-      ),
-    };
+    return items;
   }
   #page(
     id: string,
     before: string | undefined,
     signal: AbortSignal,
     publish: undefined,
-    snapshot: false,
+    snapshot: boolean,
+    factsOnly: "contract",
+  ): Promise<MessagesListResult>;
+  #page(
+    id: string,
+    before: string | undefined,
+    signal: AbortSignal,
+    publish: undefined,
+    snapshot: boolean,
     factsOnly: true,
   ): Promise<V2PageFacts>;
   #page(
@@ -1794,8 +2029,8 @@ export class Transcript {
     signal: AbortSignal,
     publish?: (page: MessagePage) => void,
     snapshot = false,
-    factsOnly = false,
-  ): Promise<MessagePage | V2PageFacts> {
+    factsOnly: boolean | "contract" = false,
+  ): Promise<MessagePage | V2PageFacts | MessagesListResult> {
     ids.decode(id);
     signal.throwIfAborted();
     const token = before === undefined ? undefined : decode(before);
@@ -1805,11 +2040,13 @@ export class Transcript {
         "This continuation belongs to another transcript.",
       );
     }
-    const revision = this.requests.revision(id);
-    const epoch = snapshot
-      ? this.#archiveEpoch(id)
-      : this.replay.clock(id).epoch;
+    const revision = await this.requests.revision(id);
+    signal.throwIfAborted();
+    const contract = factsOnly === "contract";
     let baseline = this.#baselines.get(id);
+    const epoch = snapshot
+      ? contract ? this.#nativeArchiveKey(id) : this.#archiveEpoch(id)
+      : baseline?.cursorKey;
     if (
       token &&
       (token.epoch !== epoch ||
@@ -1821,7 +2058,7 @@ export class Transcript {
         "Messages changed. Refresh messages before continuing.",
       );
     }
-    const capture = this.replay.capture(id);
+    const capture = contract ? undefined : this.replay.capture(id);
     if (
       !snapshot && !token && this.#subscriptions.has(id) &&
       !this.#history.has(id)
@@ -1840,7 +2077,7 @@ export class Transcript {
       baseline ??= snapshot
         ? {
           raw: await this.#readSession(id, signal),
-          epoch,
+          cursorKey: epoch!,
           controller: new AbortController(),
           contexts: new Map(),
         }
@@ -1913,7 +2150,11 @@ export class Transcript {
               : undefined,
           ] as const;
           if (!snapshot) await this.#executionFailure(...args, signal);
-          const value = await this.#executionFailureValue(...args, signal);
+          const value = await this.#executionFailureValue(
+            ...args,
+            signal,
+            snapshot,
+          );
           const order = value.position && positionOrder(value.position);
           failures.set(
             raw.id,
@@ -1924,7 +2165,9 @@ export class Transcript {
           signal.throwIfAborted();
         }
       }
-      let items = page.items.flatMap((raw) => {
+      let items: Message[] = [];
+      for (const raw of page.items) {
+        signal.throwIfAborted();
         const context = facts!.contexts[raw.id];
         if (!context) {
           throw new HarnessError(
@@ -1941,9 +2184,10 @@ export class Transcript {
         const mapped = failures.get(raw.id) ??
           (snapshot
             ? mapMessage(raw, id, context)
-            : this.#map(raw, id, context));
-        return mapped ? [mapped] : [];
-      }).sort(compareMessages);
+            : await this.#mapWithHelperEdges(raw, id, context, signal));
+        if (mapped) items.push(mapped);
+      }
+      items.sort(compareMessages);
       const sequence = facts.source.startsWith("sql");
       const edge = (message: Message) => ({
         created: message.time.created,
@@ -2027,7 +2271,7 @@ export class Transcript {
           "timeline",
         );
       if (!snapshot && sequence && facts.cutoffOrder !== undefined) {
-        this.requests.cutoff(id, facts.cutoffOrder);
+        await this.requests.cutoff(id, facts.cutoffOrder);
       }
       signal.throwIfAborted();
       const nativeItems = items;
@@ -2094,7 +2338,7 @@ export class Transcript {
         ? encode({
           v: 3,
           session: id,
-          epoch: snapshot ? epoch : owner.epoch,
+          epoch: snapshot ? epoch! : owner.cursorKey,
           cutoff: boundary ?? null,
           native: (reuse ? native : page.next) ?? "",
           source: facts.source,
@@ -2108,34 +2352,55 @@ export class Transcript {
       const { questionTurns } = facts.metadata;
       if (snapshot) {
         const session = mapSession(owner.raw);
+        const currentRevision = await this.requests.revision(id);
         signal.throwIfAborted();
         if (
-          epoch !== this.#archiveEpoch(id) ||
-          revision !== this.requests.revision(id)
+          epoch !==
+            (contract ? this.#nativeArchiveKey(id) : this.#archiveEpoch(id)) ||
+          revision !== currentRevision
         ) {
           throw new HarnessError(
             "cursor-stale",
             "History baseline was replaced",
           );
         }
-        const sealed = capture.seal();
-        if (sealed.clock.seq !== capture.from.seq) {
+        const turnIDs = new Set(
+          items.flatMap((m) =>
+            m.role === "assistant" ? [m.replyTo ?? m.id] : []
+          ),
+        );
+        const replyRanges = [...turnIDs].map((turnID) =>
+          facts.metadata.boundaries.find((b) => b.turnID === turnID) ??
+            { turnID, complete: false }
+        );
+        if (contract) {
+          const aligned = alignedPageTurns(
+            items,
+            replyRanges,
+            facts.questionSteps,
+          );
+          return nativePageResult({
+            items,
+            older: older ?? undefined,
+            session: {
+              ...session,
+              revertCommitted: this.revertCommit.latest(id),
+            },
+            questionSteps: aligned.questionSteps,
+            replyRanges: aligned.replyRanges,
+          });
+        }
+        const sealed = capture!.seal();
+        if (sealed.clock.seq !== capture!.from.seq) {
           throw new HarnessError(
             "capture-stale",
             "History changed during archive capture",
           );
         }
-        const turnIDs = [
-          ...new Set(
-            items.filter((m) => m.role === "assistant").map((m) =>
-              m.role === "assistant" ? m.replyTo ?? m.id : m.id
-            ),
-          ),
-        ];
         return {
           sessionID: id,
           version: this.replay.version(id),
-          from: capture.from,
+          from: capture!.from,
           clock: sealed.clock,
           session: {
             ...session,
@@ -2147,11 +2412,7 @@ export class Transcript {
           recovering: [],
           catchup: [],
           ...(questionTurns?.length ? { questionTurns } : {}),
-          turns: Object.fromEntries(turnIDs.map((turnID) => [turnID, {
-            boundary: facts.metadata.boundaries.find((b) =>
-              b.turnID === turnID
-            ) ?? { turnID, complete: false },
-          }])),
+          turns: legacyTurnRanges(replyRanges),
         };
       }
       if (!factsOnly && !this.#reports) {
@@ -2196,42 +2457,50 @@ export class Transcript {
           items = overlay(items, { op: "message.upsert", message });
         }
       }
+      const currentRevision = await this.requests.revision(id);
       signal.throwIfAborted();
       if (
         owner !== this.#baselines.get(id) ||
-        owner.epoch !== this.replay.clock(id).epoch ||
-        revision !== this.requests.revision(id)
+        revision !== currentRevision
       ) throw new HarnessError("cursor-stale", "Message baseline was replaced");
       // Session notices belong to the baseline, not only its newest page.
       if (!token) owner.notices = notices;
-      // A metadata observation can replace raw while previews are in flight.
-      // Only cache a presentation derived from the still-current raw snapshot.
-      while (!owner.presentation) {
-        const raw = owner.raw;
-        const presentation = await revertSession(
-          this.reader.client(),
-          raw,
-          signal,
-        );
+      // A metadata observation can replace raw and clear owner.presentation
+      // while previews or the final revision read are in flight. Resolve the
+      // presentation and validate the revision together before returning.
+      let basePresentation: NonNullable<Baseline["presentation"]>;
+      for (;;) {
+        while (!owner.presentation) {
+          const raw = owner.raw;
+          const resolved = await revertSession(
+            this.reader.client(),
+            raw,
+            signal,
+          );
+          signal.throwIfAborted();
+          if (raw === owner.raw) owner.presentation = resolved;
+        }
+        const finalRevision = await this.requests.revision(id);
         signal.throwIfAborted();
-        if (raw === owner.raw) owner.presentation = presentation;
-      }
-      signal.throwIfAborted();
-      if (
-        owner !== this.#baselines.get(id) ||
-        owner.epoch !== this.replay.clock(id).epoch ||
-        revision !== this.requests.revision(id)
-      ) {
-        throw new HarnessError(
-          "cursor-stale",
-          "Retained message placement changed. Refresh messages.",
-        );
+        if (
+          owner !== this.#baselines.get(id) ||
+          revision !== finalRevision
+        ) {
+          throw new HarnessError(
+            "cursor-stale",
+            "Retained message placement changed. Refresh messages.",
+          );
+        }
+        if (owner.presentation) {
+          basePresentation = owner.presentation;
+          break;
+        }
       }
       if (!token && this.#subscriptions.has(id)) {
         this.#reports?.snapshot(id, items);
       }
       const presentation = {
-        ...owner.presentation,
+        ...basePresentation,
         revertCommitted: this.revertCommit.latest(id),
         ...(owner.notices
           ? {
@@ -2250,22 +2519,39 @@ export class Transcript {
       if (factsOnly) {
         const prompt = currentPrompt(owner.raw, facts.metadata.prompt);
         owner.prompt = prompt;
+        if (contract && questionTurns?.length) {
+          (owner.questionWatch ??= new QuestionTurnWatch()).seed(
+            prompt?.id,
+            questionTurns,
+          );
+        }
         if (!token) this.#seedHistory(id, page.items.at(-1)?.id);
         this.#next(id, owner, page.next);
+        if (contract) {
+          const aligned = alignedPageTurns(
+            items,
+            facts.metadata.boundaries,
+            facts.questionSteps,
+          );
+          return nativePageResult({
+            items,
+            older: older ?? undefined,
+            session: presentation,
+            prompt,
+            questionSteps: aligned.questionSteps,
+            replyRanges: aligned.replyRanges,
+          });
+        }
         return {
           items: items.map(nativeMessageFact),
           older: older ?? undefined,
           session: presentation,
           prompt,
           questionTurns,
-          turns: Object.fromEntries(
-            facts.metadata.boundaries.map(function boundary(value) {
-              return [value.turnID, { boundary: value }];
-            }),
-          ),
+          turns: legacyTurnRanges(facts.metadata.boundaries),
         };
       }
-      const sealed = capture.seal(), recovering = this.recovery.snapshot(id);
+      const sealed = capture!.seal(), recovering = this.recovery.snapshot(id);
       const catchup = this.publication.pageCatchup(sealed.events, recovering)
         .map((value) => {
           const event = this.#causalEvent(id, value.event);
@@ -2315,7 +2601,7 @@ export class Transcript {
       const result: MessagePage = {
         sessionID: id,
         version: this.replay.version(id),
-        from: capture.from,
+        from: capture!.from,
         clock: sealed.clock,
         session: presentation,
         items,
@@ -2384,7 +2670,7 @@ export class Transcript {
           ) ?? turn.boundary;
         }
       }
-      const summaries = this.options.summaries?.(id, turnIDs) ?? {};
+      const summaries = this.#legacy?.summaries?.(id, turnIDs) ?? {};
       for (const [turnID, turn] of Object.entries(result.turns)) {
         turn.summary = summaries[turnID];
       }
@@ -2393,7 +2679,7 @@ export class Transcript {
       this.#next(id, owner, page.next);
       return result;
     } finally {
-      capture.release();
+      capture?.release();
     }
   }
   /** Snapshot backfill is staged until the stream's reconnect commit. */
@@ -2449,7 +2735,12 @@ export class Transcript {
               if (!context) continue;
               const live = this.#live.get(raw.id);
               if (live) live.context = context;
-              const message = this.#map(raw, id, context);
+              const message = await this.#mapWithHelperEdges(
+                raw,
+                id,
+                context,
+                signal,
+              );
               if (message) {
                 if (this.#reports) backfill.push(message);
                 else this.#publish(id, { op: "message.upsert", message });
@@ -2527,9 +2818,9 @@ export class Transcript {
       if (!value?.outcome || !value.position) continue;
       const position: RequestPosition = value.position.after === after
         ? { ...value.position, basis: "stream" }
-        : { after, rank: this.requests.rank(id, after), basis: "stream" };
-      await this.requests.put({ ...value, position });
-      this.#announce(id, value.outcome, position);
+        : { after, rank: 0, basis: "stream" };
+      const placed = await this.requests.put({ ...value, position });
+      this.#announce(id, value.outcome, placed);
     }
   }
   /** Submission failures have no native message; reuse plugin-owned retention,
@@ -2702,6 +2993,7 @@ export class Transcript {
     label?: string,
     nativeOrder?: number,
     signal = this.#lifetime.signal,
+    estimateRank = false,
   ) {
     signal.throwIfAborted();
     const diagnosticID = nativeID
@@ -2802,7 +3094,7 @@ export class Transcript {
       message,
       position: after === undefined ? undefined : {
         after,
-        rank: this.requests.rank(id, after),
+        rank: estimateRank ? await this.requests.rank(id, after) : 0,
         basis: "stream" as const,
       },
     };
@@ -2824,12 +3116,12 @@ export class Transcript {
       // A redelivered settlement keeps its first proven position.
       const position = settled ? previous.position! : nativePosition ?? {
         after: known!,
-        rank: this.requests.rank(id, known!),
+        rank: 0,
         basis: "stream" as const,
       };
-      await this.requests.put({ ...value, position });
+      const placed = await this.requests.put({ ...value, position });
       signal.throwIfAborted();
-      this.#announce(id, outcome, position);
+      this.#announce(id, outcome, placed);
       return;
     }
     // Retained before any probe, so an interrupted resolution keeps the record.
@@ -2847,12 +3139,12 @@ export class Transcript {
     signal.throwIfAborted();
     const position: RequestPosition = seq === undefined
       ? { after: null, rank: 0, basis: "clock" }
-      : { after: seq, rank: this.requests.rank(id, seq), basis: "lookup" };
-    await this.requests.put({ ...value, position });
+      : { after: seq, rank: 0, basis: "lookup" };
+    const placed = await this.requests.put({ ...value, position });
     signal.throwIfAborted();
     const pending = this.#anchors.get(id) ?? [];
     this.#anchors.set(id, [...pending, requestID]);
-    this.#announce(id, outcome, position);
+    this.#announce(id, outcome, placed);
   }
   /** Native revert authority: observations after a committed boundary are
    * discarded with the native messages and inbox rows at or after it. */
@@ -2861,7 +3153,7 @@ export class Transcript {
     type: string,
     messageID: string | undefined,
   ): Promise<void> {
-    if (type === "session.revert.cleared") this.requests.cutoff(id, null);
+    if (type === "session.revert.cleared") await this.requests.cutoff(id, null);
     if (type === "session.revert.staged" && messageID) {
       let seq: number | undefined;
       try {
@@ -2871,12 +3163,12 @@ export class Transcript {
         this.options.diagnostic(error);
       }
       this.#lifetime.signal.throwIfAborted();
-      this.requests.cutoff(id, seq ?? null);
+      await this.requests.cutoff(id, seq ?? null);
     }
     if (type === "session.revert.committed") {
-      const from = this.requests.cutoff(id);
+      const from = await this.requests.cutoff(id);
       if (from !== undefined) await this.requests.retire(id, from);
-      this.requests.cutoff(id, null);
+      await this.requests.cutoff(id, null);
     }
   }
   #confirmRevert(id: string, event: V2Event): void {
@@ -2923,14 +3215,15 @@ export class Transcript {
     });
   }
   async deleted(id: string): Promise<void> {
-    this.publication.sessionEnded(id, "deleted");
+    this.#archiveBoundaries.delete(id);
+    this.#legacy?.publication.sessionEnded(id, "deleted");
     this.#revertCommits.delete(id);
     this.#anchors.delete(id);
     this.#watermarks.delete(id);
-    this.helperEdges.retire(id);
+    await this.helperEdges.retire(id);
     await this.requests.remove(id);
     this.release(id);
-    this.publication.invalidate(id);
+    this.#legacy?.publication.invalidate(id);
   }
   #emitShell(
     id: string,
@@ -3070,7 +3363,10 @@ export class Transcript {
       ? this.#shellRecords.get(id)?.get(text(record(data.shell).id) ?? "")
         ?.messageID
       : undefined;
-    if (messageID) this.replay.observeWitness(id, messageID);
+    if (messageID) {
+      if (this.#reports) this.#reports.transcript(id, { changed: [messageID] });
+      else this.replay.observeWitness(id, messageID);
+    }
   }
   #compactionID(id: string, event: V2Event, sourceID?: string) {
     const known = this.#compactions.get(id);
@@ -3096,14 +3392,14 @@ export class Transcript {
           this.#reports.transcript(id, {
             invalid: { kind: "edit", from: messageID },
           });
-        } else this.options.heldRepair?.(id, { kind: "message", messageID });
+        } else this.#legacy?.heldRepair?.(id, { kind: "message", messageID });
       }
     } else if (
       event.type === "session.revert.staged" ||
       event.type === "session.revert.committed"
     ) {
       if (!this.#reports) {
-        this.options.heldRepair?.(id, {
+        this.#legacy?.heldRepair?.(id, {
           kind: "revert",
           boundaryID: text(record(d.revert).messageID) ?? text(d.messageID),
         });
@@ -3115,29 +3411,29 @@ export class Transcript {
     ) {
       if (this.#reports) {
         this.#reports.transcript(id, { invalid: { kind: "compaction" } });
-      } else this.options.heldRepair?.(id, { kind: "compaction" });
+      } else this.#legacy?.heldRepair?.(id, { kind: "compaction" });
     }
     // Capture execution identity before the viewer/coverage fences. A helper
     // can start or settle while no transcript body is acquired.
     const assistant = text(d.assistantMessageID), call = text(d.id);
     if (assistant) {
       if (event.type === "session.tool.progress" && call) {
-        this.helperEdges.observe(id, assistant, call, d.metadata);
+        await this.helperEdges.observe(id, assistant, call, d.metadata);
       } else if (
         (event.type === "session.tool.success" ||
           event.type === "session.tool.failed") && call
-      ) this.helperEdges.retire(id, assistant, call);
+      ) await this.helperEdges.retire(id, assistant, call);
       else if (
         event.type === "session.step.ended" ||
         event.type === "session.step.failed"
-      ) this.helperEdges.retire(id, assistant);
+      ) await this.helperEdges.retire(id, assistant);
     }
     if (
       event.type === "session.execution.succeeded" ||
       event.type === "session.execution.failed" ||
       event.type === "session.execution.interrupted"
     ) {
-      this.helperEdges.retire(id);
+      await this.helperEdges.retire(id);
     }
     const coveredSeq = this.#history.get(id)?.coveredSeq;
     const covered = coveredSeq !== undefined &&
@@ -3274,7 +3570,7 @@ export class Transcript {
       if (event.type === "session.revert.committed") {
         this.#confirmRevert(id, event);
       }
-      this.#boundary(
+      await this.#revertEvent(
         id,
         revert,
         event.type === "session.revert.committed" && !this.#boundaries.has(id),
@@ -3319,7 +3615,15 @@ export class Transcript {
       if (
         typeof d.assistantMessageID === "string" &&
         /^session\.step\.(ended|failed)$/.test(event.type)
-      ) this.publication.replyEnded(id, d.assistantMessageID);
+      ) {
+        if (this.#reports) {
+          this.#reports.transcript(id, {
+            endedReplies: [d.assistantMessageID],
+          });
+        } else {
+          this.#legacy?.publication.replyEnded(id, d.assistantMessageID);
+        }
+      }
       return;
     }
     const sourceID = event.id?.replace(/^evt_/, "msg_");
@@ -3536,7 +3840,7 @@ export class Transcript {
         const message = this.#map(raw, id, contextFor(raw.id));
         if (message) this.#publish(id, { op: "message.upsert", message });
       }
-      this.recovery.terminal(id);
+      this.#legacyRecovery?.terminal(id);
       return;
     }
     const messageID = text(d.assistantMessageID);
@@ -3563,7 +3867,7 @@ export class Transcript {
     if (event.type === "session.step.started" && messageID) {
       const existing = this.#live.get(messageID);
       const restart = finished !== undefined;
-      if (restart) this.recovery.restart(id, messageID);
+      if (restart) this.#legacyRecovery?.restart(id, messageID);
       const model = record(d.model);
       if (
         typeof model.id !== "string" || typeof model.providerID !== "string" ||
@@ -3703,8 +4007,11 @@ export class Transcript {
             },
           };
         if (event.type.endsWith(".delta")) {
-          if (this.#reports && typeof d.delta === "string") {
-            if (acquired || this.#reports.text(id, pid) !== undefined) {
+          if (this.#reports) {
+            if (
+              typeof d.delta === "string" &&
+              (acquired || this.#reports.text(id, pid) !== undefined)
+            ) {
               this.#reports.appendText(id, messageID, pid, d.delta);
             }
             return;
@@ -3835,8 +4142,8 @@ export class Transcript {
             messageID,
             event.created === undefined ? {} : { at: event.created },
           );
-          this.recovery.touch(id, messageID, `${messageID}:finish`);
-          this.recovery.terminal(id, messageID);
+          this.#repairPoint(id, messageID, `${messageID}:finish`);
+          this.#legacyRecovery?.terminal(id, messageID);
           return;
         }
         const raw = {
@@ -3897,7 +4204,7 @@ export class Transcript {
               : {}),
           },
         });
-        this.recovery.terminal(id, messageID);
+        this.#legacyRecovery?.terminal(id, messageID);
         this.#live.delete(messageID);
         let finished = this.#finished.get(id);
         if (!finished) this.#finished.set(id, finished = new Map());
@@ -3911,14 +4218,14 @@ export class Transcript {
       }
       if (/^session\.tool\./.test(event.type)) {
         if (!live) {
-          this.recovery.touch(
+          this.#repairPoint(
             id,
             messageID,
             partID(messageID, "tool", text(d.id) ?? ""),
           );
           return;
         }
-        this.#tool(event, live);
+        await this.#tool(event, live);
         return;
       }
     }
@@ -3989,7 +4296,7 @@ export class Transcript {
     const context = facts.contexts[raw.id];
     if (context) {
       this.#acceptFacts(baseline, facts);
-      const message = this.#map(raw, id, context);
+      const message = await this.#mapWithHelperEdges(raw, id, context, signal);
       if (message) this.#publish(id, { op: "message.upsert", message });
     }
   }
@@ -4117,14 +4424,14 @@ export class Transcript {
       }),
     );
   }
-  #tool(
+  async #tool(
     event: V2Event,
     live: {
       session: string;
       raw: Extract<NativeMessage, { type: "assistant" }>;
       context: MessageContext;
     },
-  ): void {
+  ): Promise<void> {
     const d = event.data, callID = text(d.id);
     if (!callID) return;
     let tool = live.raw.content.find((p) =>
@@ -4156,7 +4463,7 @@ export class Transcript {
       live.raw.content.push(tool);
     }
     if (!tool) {
-      this.recovery.touch(
+      this.#repairPoint(
         live.session,
         live.raw.id,
         partID(live.raw.id, "tool", callID),
@@ -4221,12 +4528,19 @@ export class Transcript {
       } as typeof tool.state;
       tool.time.completed = event.created ?? Date.now();
     }
+    const value = mapTool(tool);
+    const lookup = value.tool === "task" && value.status === "running" &&
+        !value.childSessionID
+      ? this.helperEdges.child(live.session, live.raw.id, value.callID)
+      : undefined;
+    const child = lookup && await lookup;
+    if (lookup && this.#live.get(live.raw.id) !== live) return;
     const part = this.#helperPart(live.session, live.raw.id, {
       kind: "tool",
       id: partID(live.raw.id, "tool", callID),
-      call: mapTool(tool),
+      call: value,
       source: nativeSource("tool", tool),
-    });
+    }, child ? new Map([[value.callID, child]]) : undefined);
     this.#pruneHelpers();
     if (part) {
       this.#publish(live.session, {
@@ -4245,26 +4559,32 @@ export class Transcript {
     }
     this.changed(live.session);
   }
+  #repairPoint(session: string, message: string, part: string): void {
+    if (this.#reports) {
+      this.#reports.transcript(session, { repair: [{ message, part }] });
+    } else this.#legacyRecovery?.touch(session, message, part);
+  }
   async stop(): Promise<void> {
-    this.publication.ownerLost();
+    this.#archiveBoundaries.clear();
+    this.#legacy?.publication.ownerLost();
     this.#checking = false;
     this.#lifetime.abort();
     await this.colors?.stop();
     this.#revertCommits.clear();
     this.#watermarks.clear();
     this.#anchors.clear();
-    await this.requests.close();
     this.#client = undefined;
     const owned = [...this.#tasks];
     const prefetch = [...this.#prefetch.values()].map((w) => w.task);
     const shells = [...this.#shells.values()].map((w) => w.task);
     this.release();
     this.#subscriptions.clear();
-    this.publication.stop();
-    await this.recovery.stop();
+    this.#legacy?.publication.stop();
+    await this.#legacyRecovery?.stop();
     await Promise.all(prefetch);
     await Promise.all(shells);
     await Promise.allSettled(owned);
+    await Promise.all([this.requests.close(), this.helperEdges.close()]);
   }
   #releaseHelpers(parent?: string): void {
     for (const [key, link] of this.#helperLinks) {
@@ -4292,14 +4612,17 @@ export class Transcript {
       }
     }
   }
-  #decorateHelpers(message: Message, restoreRunning: boolean): Message {
+  #decorateHelpers(
+    message: Message,
+    children?: ReadonlyMap<string, string>,
+  ): Message {
     for (const [key, link] of this.#helperLinks) {
       if (link.parent === message.sessionID && link.message === message.id) {
         this.#helperLinks.delete(key);
       }
     }
     const parts = message.parts.map((part) =>
-      this.#helperPart(message.sessionID, message.id, part, restoreRunning)
+      this.#helperPart(message.sessionID, message.id, part, children)
     );
     this.#pruneHelpers();
     return { ...message, parts };
@@ -4308,9 +4631,9 @@ export class Transcript {
     parent: string,
     message: string,
     part: Part,
-    restoreRunning = true,
+    children?: ReadonlyMap<string, string>,
   ): Part {
-    part = this.#linkHelperEdge(parent, message, part, restoreRunning);
+    part = this.#linkHelperEdge(part, children);
     if (this.#reports) return part;
     const key = JSON.stringify([parent, message, part.id]);
     this.#helperLinks.delete(key);
@@ -4328,31 +4651,29 @@ export class Transcript {
       });
       this.#requestHelper(child);
     }
-    if (!this.#helperHints.has(child) && this.options.requestHelper) {
+    if (!this.#helperHints.has(child) && this.#legacy?.requestHelper) {
       this.#helperHints.add(child);
-      this.options.requestHelper(child);
+      this.#legacy.requestHelper(child);
     }
     return { ...part, call: { ...part.call, childSessionID: child, progress } };
   }
   #linkHelperEdge(
-    parent: string,
-    message: string,
     part: Part,
-    restoreRunning: boolean,
+    children?: ReadonlyMap<string, string>,
   ): Part {
     if (
       part.kind !== "tool" || part.call.tool !== "task" ||
       part.call.childSessionID
     ) return part;
-    const childSessionID = restoreRunning && part.call.status === "running"
-      ? this.helperEdges.child(parent, message, part.call.callID)
+    const childSessionID = part.call.status === "running"
+      ? children?.get(part.call.callID)
       : undefined;
     return childSessionID
       ? { ...part, call: { ...part.call, childSessionID } }
       : part;
   }
   #helperSummary(child: string): import("@otk/protocol").HelperSummary {
-    return this.#helperProgress.get(child) ?? this.options.helper?.(child) ?? {
+    return this.#helperProgress.get(child) ?? this.#legacy?.helper?.(child) ?? {
       state: "digesting",
       revision: 0,
       progress: { state: "pending" },
@@ -4474,6 +4795,26 @@ export class Transcript {
     }
   }
 }
+/** An exact archive read covers the requested records, not a paginated turn. */
+function snapshotRanges(items: readonly Message[]): ReplyRangeFact[] {
+  const ids = new Set(items.map(function exactTurn(message) {
+    return message.role === "assistant"
+      ? message.replyTo ?? message.id
+      : message.id;
+  }));
+  return [...ids].map(function range(turnID) {
+    return { turnID, complete: true };
+  });
+}
+
+function legacyTurnRanges(
+  ranges: readonly ReplyRangeFact[],
+): MessagePage["turns"] {
+  return Object.fromEntries(ranges.map(function range(boundary) {
+    return [boundary.turnID, { boundary }];
+  }));
+}
+
 /** Full operations only. Delta blocks require their seeded event stream. */
 function overlay(items: Message[], op: ContentOp): Message[] {
   if (op.op === "message.remove") {

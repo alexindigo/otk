@@ -2,7 +2,10 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { projectEditor } from "../project-edit.ts";
 import type { V2Client } from "../client.ts";
+import type { Call } from "@otk/contract";
 import { OperationFailure } from "@otk/protocol";
+
+const readCall: Call = { signal: new AbortController().signal };
 
 Deno.test("V2 verifies persisted PATCH fields and invalidates only confirmed effects", async () => {
   let project = {
@@ -38,8 +41,9 @@ Deno.test("V2 verifies persisted PATCH fields and invalidates only confirmed eff
   } as unknown as V2Client;
   let invalidated = 0;
   const editor = projectEditor(() => client, () => invalidated++);
-  const snapshot = await editor.read("/repo/sub");
-  assertEquals(snapshot.projectID, "repo");
+  const workspace = { kind: "directory", path: "/repo/sub" };
+  const { settings: snapshot } = await editor.read({ workspace }, readCall);
+  assertEquals(snapshot.project.id, "repo");
   for (
     const [field, value] of Object.entries({
       name: "After",
@@ -49,13 +53,20 @@ Deno.test("V2 verifies persisted PATCH fields and invalidates only confirmed eff
     })
   ) {
     calls.length = 0;
-    const result = await (await editor.prepare(snapshot, { [field]: value }))();
+    const { settings: result } = await editor.edit({
+      workspace,
+      projectID: snapshot.project.id,
+      patch: { [field]: value },
+    }, readCall);
     assertEquals(result.values[field as keyof typeof result.values], value);
     assertEquals(calls, ["write:repo"]);
   }
   assertEquals(invalidated, 4);
   await assertRejects(() =>
-    editor.prepare({ ...snapshot, projectID: "foreign" }, { name: "No" })
+    editor.edit(
+      { workspace, projectID: "foreign", patch: { name: "No" } },
+      readCall,
+    )
   );
 });
 
@@ -83,14 +94,76 @@ Deno.test("V2 mismatching persisted PATCH result stays uncertain and is not publ
     effect: (effect: (api: unknown) => Promise<unknown>) => effect(api),
   } as unknown as V2Client;
   const error = await assertRejects(
-    async () =>
-      (await projectEditor(() => client, () => changes++).prepare({
-        directory: "/fixture",
+    () =>
+      projectEditor(() => client, () => changes++).edit({
+        workspace: { kind: "directory", path: "/fixture" },
         projectID: "fixture",
-      }, { name: "After" }))(),
+        patch: { name: "After" },
+      }, readCall),
     OperationFailure,
   );
   assertEquals(written, true);
   assertEquals(error.outcome, "unknown");
   assertEquals(changes, 0);
+});
+
+Deno.test("V2 contract project edit checks the expected value before crossing the effect fence", async function testContractProjectEdit() {
+  let name = "Before";
+  const effects: string[] = [];
+  function project() {
+    return { id: "repo", canonical: "/repo", name };
+  }
+  const api = {
+    location: { get: () => Promise.resolve({ project: { id: "repo" } }) },
+    project: {
+      list: () => Promise.resolve([project()]),
+      update(input: { name: string }) {
+        effects.push("update");
+        name = input.name;
+        return Promise.resolve(project());
+      },
+    },
+  };
+  const client = {
+    read: (read: (api: unknown) => Promise<unknown>) => read(api),
+    async effect(
+      run: (api: unknown) => Promise<unknown>,
+      effect: ReturnType<typeof import("../client.ts").nativeEffect>,
+    ) {
+      await effect.beforeEffect();
+      return await effect.wait!(run(api));
+    },
+  } as unknown as V2Client;
+  const contract = projectEditor(() => client, function changed() {
+    effects.push("confirmed");
+  });
+  const workspace = { kind: "directory", path: "/repo/sub" };
+  const call: import("@otk/contract").Call = {
+    signal: new AbortController().signal,
+    operation: {
+      intent: "edit",
+      beforeEffect() {
+        effects.push("fence");
+        return Promise.resolve();
+      },
+      checkpoint: () => Promise.resolve(),
+      progress() {},
+      wait({ until }) {
+        effects.push("wait");
+        return until;
+      },
+    },
+  };
+  const { settings } = await contract.read({ workspace }, call);
+  assertEquals(settings.project.id, "repo");
+  assertEquals(settings.workspace, workspace);
+  assertEquals(settings.values.name, "Before");
+  const input = { workspace, projectID: "repo", patch: { name: "After" } };
+  await assertRejects(function staleEdit() {
+    return contract.edit({ ...input, expected: { name: "Stale" } }, call);
+  });
+  assertEquals(effects, []);
+  const saved = await contract.edit({ ...input, expected: { name } }, call);
+  assertEquals(saved.settings.values.name, "After");
+  assertEquals(effects, ["fence", "update", "wait", "confirmed"]);
 });

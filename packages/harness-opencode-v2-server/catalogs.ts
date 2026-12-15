@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isAbsolute, relative, resolve } from "@std/path";
+import type { CatalogSnapshots } from "@otk/contract";
 import {
   type DigestPolicy,
   DigestScheduler,
@@ -164,6 +165,7 @@ export class V2Catalogs {
     options: { pending: number; concurrency: number; requestms: number },
     diagnostic: (error: unknown) => void,
     reads?: ProviderReadPort,
+    snapshots?: () => CatalogSnapshots | undefined,
   ) {
     if (!reads) {
       reads = this.standalone = new CatalogExecutor(
@@ -205,6 +207,14 @@ export class V2Catalogs {
           }),
       },
     });
+    if (snapshots) {
+      // OTK installs the instance namespace after constructing the adapter.
+      this.catalogs.bindSnapshots({
+        read: (directory, kind) => snapshots()?.read({ directory, kind }),
+        save: (directory, kind, value) =>
+          snapshots()?.save({ directory, kind, value }),
+      });
+    }
     this.agents = {
       listAgents: async (id, primary = false, signal) =>
         (await this.catalogs.get(await directory(id, signal), "agents", signal))

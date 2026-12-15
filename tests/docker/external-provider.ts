@@ -8,17 +8,15 @@ import {
   dockerPaths,
   SHIPPED_TEMPLATE,
 } from "@otk/containers";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
+import { hostedFixture } from "../support/hosted-registration.ts";
+import { registration } from "@otk/harness-opencode-v2-server";
 import { startApplication } from "../../application.ts";
 import { config } from "../../core/config/loader.ts";
 import { InstanceRegistry } from "../../core/instances.ts";
 import { dockerPodman } from "../support/opencode-docker.ts";
 import { waitFor } from "../support/opencode.ts";
 import { resources, tempDir } from "../support/resources.ts";
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { testPublication } from "../support/transcript-publication.ts";
 
 const fakeClaude = `#!/bin/sh
 set -eu
@@ -157,13 +155,17 @@ export async function verifyExternalProvider() {
     return createDockerHarness({
       config: instance,
       statePath: cfg.state.path,
-      makeInner({ serviceFile }, externalTools) {
-        return withTestReports(OpencodeV2ServerAdapter, {
-          serviceFile,
-          externalTools,
-          harness: cfg.harness,
-          messages: cfg.messages,
-        }, testPublication(cfg.messages));
+      makeInner({ serviceFile }, externalTools, environment) {
+        return hostedFixture(
+          registration,
+          {
+            serviceFile,
+            harness: cfg.harness,
+            messages: cfg.messages,
+          },
+          { externalTools, environment: () => environment(instance.instance) },
+          testPublication(cfg.messages),
+        );
       },
     });
   }

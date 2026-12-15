@@ -45,7 +45,11 @@ export function createDockerHarness(
     makeInner(
       paths: { serviceFile: string; db: string; statePath: string },
       externalTools: readonly ExternalToolRegistration[],
-    ): Harness & { activeSessions?(signal: AbortSignal): Promise<number> };
+      environment: (instance: string) => EnvironmentView | undefined,
+    ): Harness & {
+      activeSessions?(signal: AbortSignal): Promise<number>;
+      placeChanged?(): Promise<void>;
+    };
   },
 ): Harness & DockerLifecycle & {
   environmentView(instance: string): EnvironmentView | undefined;
@@ -74,6 +78,7 @@ export function createDockerHarness(
       place = start;
       if (status !== "running") callbacks.stop();
       options.status?.(status, cause, start);
+      innerPlaceChanged();
       capabilitySink?.capabilitiesChanged?.();
     },
   });
@@ -88,12 +93,19 @@ export function createDockerHarness(
       instance.externalStatus.bind(instance),
       instance.externalSignIn.bind(instance),
     ),
+    environmentView,
   );
   let startup: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
   let boot: AbortController | undefined;
   type InnerBoot = { stopping?: Promise<void> };
   let innerBoot: InnerBoot | undefined;
+  function innerPlaceChanged() {
+    if (!innerBoot) return;
+    void inner.placeChanged?.().catch((error) => {
+      options.log?.("warn", `Cannot attach ${config.instance}: ${error}`);
+    });
+  }
   type AttachRetry = {
     abort: AbortController;
     failure: VerificationUnavailable;
@@ -186,7 +198,7 @@ export function createDockerHarness(
         }
         throw error;
       }
-    }
+    } else await inner.placeChanged?.();
     signal.throwIfAborted();
     instance.watch(signal);
   };
@@ -358,6 +370,7 @@ export function createDockerHarness(
       signal.throwIfAborted();
       if (action === "stop") {
         await instance.halt(signal);
+        await inner.placeChanged?.();
       } else if (action === "apply") {
         await applyTemplate(signal);
         await connect(sink, signal);
@@ -463,17 +476,15 @@ export function createDockerHarness(
     storage: inner.storage?.bind(inner),
     catalogSnapshots: inner.catalogSnapshots?.bind(inner),
     capabilities: Object.freeze({ ...inherited, ...registry.capabilities }),
-    core: {
-      ...inner.core,
-      kind: "opencode-in-docker",
+    // Keep hosted getters (snapshot and creation witness) live across starts.
+    core: Object.create(inner.core, {
+      kind: { value: "opencode-in-docker" },
       // Before the first connection, the stock adapter has no observed
       // version yet; our successful launch required the pinned version.
-      get version() {
-        return inner.core.version || OPENCODE_VERSION;
-      },
-      start,
-      stop,
-    },
+      version: { get: () => inner.core.version || OPENCODE_VERSION },
+      start: { value: start },
+      stop: { value: stop },
+    }),
   };
 }
 

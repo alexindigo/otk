@@ -8,7 +8,6 @@ Deno.test("V2 remembers its own report and evidence, not admitted index projecti
     terminal: 2,
     runID: "run",
     work: { keys: ["shell"], fresh: true },
-    delivered: { parentID: "opcv2-parent", receipt: "done", terminal: 2 },
     permissions: { keys: ["approval"], fresh: true },
   };
   const retry = { attempt: 2, message: "Retrying", next: 4 };
@@ -43,11 +42,18 @@ Deno.test("V2 remembers its own report and evidence, not admitted index projecti
   assertEquals(native.directory(row.id), "/work");
   assertEquals(native.label(row.id), "Native title");
   assertEquals(native.retry(row.id), retry);
-  assertEquals(native.deliveryTarget(row.id), {
+  assertEquals({
+    parentID: native.fact(row.id)?.parentID,
+    runID: native.fact(row.id)?.activity?.terminal?.runID,
+  }, {
     parentID: row.parentID!,
     runID: "run",
   });
-  assertEquals([...native.children(row.parentID!)], [row.id]);
+  assertEquals(
+    [...native.entries()].filter((entry) => entry.parentID === row.parentID)
+      .map(({ id }) => id),
+    [row.id],
+  );
   const own = native.row(row.id)!;
   assertEquals([own.owner, own.hierarchyRevision, own.activity?.permissions], [
     undefined,
@@ -63,7 +69,7 @@ Deno.test("V2 remembers its own report and evidence, not admitted index projecti
     errorState: row.attention.errorState,
   });
   assertEquals(own.activity?.work, activity.work);
-  assertEquals(own.activity?.delivered, activity.delivered);
+  assertEquals(own.activity?.delivered, undefined);
   assertEquals(
     [...native.entries()].map(function id(entry) {
       return entry.id;
@@ -72,7 +78,7 @@ Deno.test("V2 remembers its own report and evidence, not admitted index projecti
   );
   native.remove(row.id);
   assertEquals(native.row(row.id), undefined);
-  assertEquals(native.deliveryTarget(row.id), undefined);
+  assertEquals(native.fact(row.id), undefined);
   assertEquals(native.directory(row.id), undefined);
   native.observeDirectory(row.id, "/observed");
   assertEquals(native.fact(row.id), undefined);

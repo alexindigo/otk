@@ -2,7 +2,7 @@
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { opencodeV1ReadCodecs } from "@otk/harness-opencode-v1";
-import { opencodeV2ReadCodecs } from "@otk/harness-opencode-v2-server";
+import { v2ReadCodecs } from "../../core/digest/providers.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
 import { cfg } from "../support/config.ts";
 import { resources, tempDir, test } from "../support/resources.ts";
@@ -80,7 +80,7 @@ for (const provider of ["opencode-v1", "opencode-v2-server"] as const) {
     const bridge = new DigestBridge({
       provider,
       statePath: join(root, "state"),
-      reads: v1 ? opencodeV1ReadCodecs : opencodeV2ReadCodecs,
+      reads: v1 ? opencodeV1ReadCodecs : v2ReadCodecs,
       native: v1
         ? {
           harness: { ...settings.harness, url, db },

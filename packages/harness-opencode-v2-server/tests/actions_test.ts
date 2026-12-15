@@ -1,10 +1,68 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertObjectMatch, assertRejects } from "@std/assert";
+import type { SessionID } from "@otk/contract";
 import { type OperationContext, OperationFailure } from "@otk/protocol";
-import { V2Client } from "../client.ts";
+import { callAction, V2Client } from "../client.ts";
 import { V2Pending } from "../pending.ts";
 import { interrupt } from "../interrupt.ts";
 const root = "opcv2-ses_root", helper = "opcv2-ses_helper";
+
+Deno.test("V2 contract action reports a lost post-effect read as unknown without exposing its cause", async function contractUnknownReadback() {
+  const error = await assertRejects(() =>
+    callAction({ signal: new AbortController().signal }, async (operation) => {
+      await operation.beforeEffect();
+      throw new Error("private transport diagnostics");
+    })
+  );
+  assertEquals(error, {
+    outcome: "unknown",
+    code: "native.unknown",
+    text: "The native action could not be completed.",
+  });
+});
+
+Deno.test("V2 contract permissions retain the exact asking session and fence its reply once", async function contractPermissionOwner() {
+  const { pending, calls, client } = fixture();
+  try {
+    pending.acceptPermission({ directory: "/repo" }, {
+      id: "per_contract",
+      sessionID: "ses_helper",
+      action: "read",
+      resources: ["file"],
+    });
+    const call = { signal: client.signal };
+    const { items } = await pending.contract.permissions.list({
+      id: root as SessionID,
+    }, call);
+    assertObjectMatch(items[0], { id: "per_contract", ownerSessionID: helper });
+    let fences = 0;
+    await pending.contract.permissions.reply({
+      requestID: "per_contract",
+      optionId: "once",
+    }, {
+      ...call,
+      operation: {
+        intent: "contract-permission",
+        beforeEffect: () => {
+          fences++;
+          return Promise.resolve();
+        },
+        checkpoint: () => Promise.resolve(),
+        progress: () => {},
+        wait: ({ until }) => until,
+      },
+    });
+    assertEquals(fences, 1);
+    assertEquals(calls.length, 1);
+    assertObjectMatch(calls[0], { body: { decision: "once" } });
+    assertEquals(
+      await pending.contract.permissions.list({ id: root as SessionID }, call),
+      { items: [] },
+    );
+  } finally {
+    await client.join();
+  }
+});
 Deno.test("V2 request events make canonical requests available before attention and preserve unrelated requests", async () => {
   const f = fixture(), location = { directory: "/repo" };
   for (const id of ["per_one", "per_two"]) {

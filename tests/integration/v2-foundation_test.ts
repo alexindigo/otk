@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
+import { testPublication } from "../support/transcript-publication.ts";
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { selectHarness } from "../../harness-selection.ts";
 import {
   discoverV2,
-  OpencodeV2ServerAdapter,
   opencodeV2SessionID,
+  registration as v2Registration,
 } from "@otk/harness-opencode-v2-server";
 import type { HarnessSink } from "@otk/harness";
 import type {
@@ -91,11 +89,16 @@ Deno.test({
       const native = await OpencodeV2Test.start(fake);
       const target = await native.createSession();
       const config = cfg();
-      const adapter = withTestReports(OpencodeV2ServerAdapter, {
-        serviceFile: native.serviceFile,
-        harness: config.harness,
-        messages: config.messages,
-      }, testPublication(config.messages));
+      const adapter = hostedFixture(
+        v2Registration,
+        {
+          serviceFile: native.serviceFile,
+          harness: config.harness,
+          messages: config.messages,
+        },
+        {},
+        testPublication(config.messages),
+      );
       resources().defer("V2 adapter", () => adapter.core.stop());
       const entries = new Map<string, SessionMetadata>();
       let bootstraps = 0;

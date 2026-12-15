@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import { hostedFixture } from "../../../tests/support/hosted-registration.ts";
+import { cfg } from "../../../tests/support/config.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { HarnessError } from "@otk/harness";
-import { Transcript } from "../transcript.ts";
 import { factsFrom, scalarMessage } from "../transcript-reads.ts";
 import type { V2Client } from "../client.ts";
-import type { Message, MessagePolicy } from "@otk/protocol";
+import type {
+  Message,
+  MessagePolicy,
+  MessageSnapshotScope,
+} from "@otk/protocol";
 import type { NativeMessage, NativeSession } from "../messages.ts";
+import { registration } from "../registration.ts";
 
 function fixture(revert?: NativeSession["revert"]) {
   const id = "opcv2-ses_fixture", reads: string[] = [];
+  const publication = testPublication();
   let scans = 0;
   const row: NativeMessage = {
     id: "p",
@@ -31,7 +38,7 @@ function fixture(revert?: NativeSession["revert"]) {
       message: {
         get: (input: { messageID: string }) => {
           reads.push(input.messageID);
-          t.publication.publish(id, {
+          publication.publish(id, {
             op: "message.remove",
             messageID: "unrelated",
           });
@@ -63,54 +70,58 @@ function fixture(revert?: NativeSession["revert"]) {
     recoverypending: 10,
     retryms: 100,
   };
-  const t = new Transcript({
-    publication: testPublication(),
-    client: () => client,
-    policy,
-    content() {},
-    diagnostic() {},
-    invalidated() {},
-    facts: (input) =>
-      Promise.resolve({
-        ...factsFrom([scalarMessage(row, 1)], input.messages),
-        source: "sql",
-      }),
-  });
-  return { t, id, reads, scans: () => scans };
+  const { core, native } = hostedFixture(
+    registration,
+    { serviceFile: "", harness: cfg().harness, messages: policy },
+    {},
+    publication,
+  );
+  Object.defineProperty(native.stream, "client", { value: client });
+  const transcript = native.transcript;
+  transcript.options.facts = function facts(input) {
+    return Promise.resolve({
+      ...factsFrom([scalarMessage(row, 1)], input.messages),
+      source: "sql",
+    });
+  };
+  function snapshot(scope: MessageSnapshotScope, signal?: AbortSignal) {
+    return core.snapshotMessages!(id, { scope }, signal);
+  }
+  return { transcript, publication, snapshot, id, reads, scans: () => scans };
 }
 
 Deno.test("V2 scoped archive reads only requested bodies and validates without bodies despite unrelated activity", async () => {
-  const { t, id, reads } = fixture();
+  const { transcript, publication, snapshot, id, reads } = fixture();
   try {
     const signal = new AbortController().signal;
-    const page = await t.snapshot(id, undefined, signal, { messageIDs: ["p"] });
+    const page = await snapshot({ messageIDs: ["p"] }, signal);
     assertEquals(page.items.map((m) => m.id), ["p"]);
     assertEquals(page.revisions, { p: 0 });
     assertEquals(page.clock.seq > page.from.seq, true);
-    const validation = await t.snapshot(id, undefined, signal, {
+    const validation = await snapshot({
       messageIDs: ["p"],
       validate: true,
-    });
+    }, signal);
     assertEquals(validation.items, []);
     assertEquals(validation.revisions, { p: 0 });
     assertEquals(reads, ["p"]);
-    t.publication.publish(id, {
+    publication.publish(id, {
       op: "part.remove",
       messageID: "p",
       partID: "text",
     });
-    const changed = await t.snapshot(id, undefined, signal, {
+    const changed = await snapshot({
       messageIDs: ["p"],
       validate: true,
-    });
+    }, signal);
     assertEquals(changed.revisions!.p > page.revisions!.p, true);
   } finally {
-    await t.stop();
+    await transcript.stop();
   }
 });
 
 Deno.test("V2 scoped archive resolves retained display IDs without a native body read", async () => {
-  const { t, id, reads } = fixture();
+  const { transcript, snapshot, id, reads } = fixture();
   const retained: Message = {
     id: "request:failure:fixture",
     sessionID: id,
@@ -119,27 +130,27 @@ Deno.test("V2 scoped archive resolves retained display IDs without a native body
     parts: [],
   };
   try {
-    await t.requests.put({
+    await transcript.requests.put({
       id: "failure:fixture",
       sessionID: id,
       outcome: retained,
       position: { after: 1, rank: 1, basis: "stream" },
     });
-    const page = await t.snapshot(id, undefined, undefined, {
+    const page = await snapshot({
       messageIDs: ["p", retained.id],
     });
     assertEquals(page.items.map((m) => m.id), ["p", retained.id]);
     assertEquals(page.items[1].sourceOrder, 1.5);
     assertEquals(reads, ["p"]);
   } finally {
-    await t.stop();
+    await transcript.stop();
   }
 });
 
 Deno.test("a cold V2 witness-only snapshot reads the staged boundary without acquiring presentation", async () => {
-  const { t, id, reads, scans } = fixture({ messageID: "p" });
+  const { transcript, snapshot, reads, scans } = fixture({ messageID: "p" });
   try {
-    const validation = await t.snapshot(id, undefined, undefined, {
+    const validation = await snapshot({
       messageIDs: ["p"],
       validate: true,
     });
@@ -149,16 +160,16 @@ Deno.test("a cold V2 witness-only snapshot reads the staged boundary without acq
     assertEquals(validation.items, []);
     assertEquals(validation.revisions, { p: 0 });
   } finally {
-    await t.stop();
+    await transcript.stop();
   }
 });
 
 Deno.test("V2 single-body history does not fall back to reconstructing missing context", async () => {
-  const { t, id, reads, scans } = fixture({ messageID: "p" });
+  const { transcript, snapshot, reads, scans } = fixture({ messageID: "p" });
   try {
     const error = await assertRejects(
       () =>
-        t.snapshot(id, undefined, undefined, {
+        snapshot({
           messageIDs: ["p"],
           bodyOnly: true,
         }),
@@ -168,6 +179,6 @@ Deno.test("V2 single-body history does not fall back to reconstructing missing c
     assertEquals(reads, []);
     assertEquals(scans(), 0);
   } finally {
-    await t.stop();
+    await transcript.stop();
   }
 });

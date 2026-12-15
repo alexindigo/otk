@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { OpenCode, type OpenCodeClient } from "@opencode/client";
+import type { Call, ContractFailure } from "@otk/contract";
 import {
   HarnessError,
   markSessionNotFound,
@@ -16,6 +17,125 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { DiscoveredService } from "./discovery.ts";
 import { serviceHeaders } from "./discovery.ts";
 import { requestFailureFacts } from "./request-failure.ts";
+
+/** The native dispatch owner only needs cancellation, a fence and I/O waits. */
+interface NativeEffect {
+  signal: AbortSignal;
+  beforeEffect(): Promise<void>;
+  wait?<T>(value: Promise<T>): Promise<T>;
+}
+
+export function nativeEffect(call: Call): NativeEffect {
+  const { operation, signal } = call;
+  return {
+    signal,
+    beforeEffect: function beforeEffect() {
+      return operation?.beforeEffect() ?? Promise.resolve();
+    },
+    wait: function wait<T>(until: Promise<T>) {
+      return operation?.wait({ until }) ?? until;
+    },
+  };
+}
+
+/** The shared action owner does not need a wire request identity. */
+export type ActionOperation = Omit<OperationContext, "key"> & {
+  key?: Pick<OperationContext["key"], "key" | "origin">;
+};
+
+type ActionArgument<T> = T extends OperationContext ? ActionOperation : T;
+/** Transitional projection of an old port onto the native action lifetime. */
+export type NativeActions<T> = {
+  [K in keyof T]: NonNullable<T[K]> extends (...args: infer A) => infer R
+    ? (...args: { [I in keyof A]: ActionArgument<A[I]> }) => R
+    : T[K];
+};
+
+export function refuse(code: string, text: string): never {
+  throw new OperationFailure("rejected", code, undefined, { reason: text });
+}
+
+function contractFailure(
+  error: unknown,
+  dispatched: boolean,
+  text: string,
+): ContractFailure {
+  const known = error instanceof OperationFailure ||
+    error instanceof HarnessError;
+  const facts = known ? error.facts : undefined;
+  const outcome = error instanceof OperationFailure
+    ? error.outcome === "unavailable" && dispatched ? "unknown" : error.outcome
+    : dispatched
+    ? "unknown"
+    : error instanceof V2MissingSession || error instanceof HarnessError &&
+        ["params", "unsupported"].includes(error.code)
+    ? "rejected"
+    : "unavailable";
+  return {
+    outcome,
+    code: known ? error.code : `native.${outcome}`,
+    text: facts?.reason ?? text,
+    ...(error instanceof V2MissingSession && outcome === "rejected"
+      ? { facts: { ...facts, sessionAbsent: true } }
+      : facts
+      ? { facts: { ...facts } }
+      : {}),
+  };
+}
+
+/** Never let a post-dispatch read failure masquerade as a retryable effect. */
+export async function callAction<T>(
+  call: Call,
+  run: (operation: ActionOperation) => Promise<T>,
+): Promise<T> {
+  const { signal, operation } = call;
+  const effect = nativeEffect(call);
+  let dispatched = false;
+  signal.throwIfAborted();
+  try {
+    return await run({
+      ...effect,
+      key: operation && {
+        key: operation.intent,
+        ...(operation.origin ? { origin: operation.origin } : {}),
+      },
+      async beforeEffect() {
+        await effect.beforeEffect();
+        signal.throwIfAborted();
+        dispatched = true;
+      },
+      async checkpoint(kind, receipt) {
+        await operation?.checkpoint({ kind, data: receipt.value });
+      },
+      progress(value) {
+        operation?.progress({ text: value.code });
+      },
+    });
+  } catch (error) {
+    if (!dispatched) signal.throwIfAborted();
+    throw contractFailure(
+      error,
+      dispatched,
+      "The native action could not be completed.",
+    );
+  }
+}
+
+export async function callRead<T>(
+  { signal }: Call,
+  read: (signal: AbortSignal) => Promise<T>,
+  text = "The native read could not be completed.",
+): Promise<T> {
+  signal.throwIfAborted();
+  try {
+    const result = await read(signal);
+    signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    signal.throwIfAborted();
+    throw contractFailure(error, false, text);
+  }
+}
 
 export const permissionOptions = Object.freeze(
   [
@@ -84,7 +204,7 @@ export class V2Client {
   sequence<T>(
     sessionID: string,
     run: () => Promise<T>,
-    operation?: OperationContext,
+    operation?: NativeEffect,
   ): Promise<T> {
     const prior = this.#tails.get(sessionID) ?? Promise.resolve();
     const task = this.#own((async () => {
@@ -142,7 +262,7 @@ export class V2Client {
     await Promise.allSettled([...this.#pending]);
   }
   readonly #effects = new AsyncLocalStorage<{
-    operation?: OperationContext;
+    operation?: NativeEffect;
     dispatched: boolean;
     observation?: boolean;
     failure?: V2HttpFailure;
@@ -247,22 +367,22 @@ export class V2Client {
   /** Classified dispatch has lifecycle cancellation, never a mutation deadline. */
   effect<T>(
     run: (api: OpenCodeClient) => Promise<T>,
-    operation?: OperationContext,
+    operation?: NativeEffect,
   ): Promise<T>;
   effect<T>(
     run: (api: OpenCodeClient) => Promise<T>,
-    operation: OperationContext | undefined,
+    operation: NativeEffect | undefined,
     settled: readonly string[],
   ): Promise<T | undefined>;
   async effect<T>(
     run: (api: OpenCodeClient) => Promise<T>,
-    operation?: OperationContext,
+    operation?: NativeEffect,
     settled: readonly string[] = [],
   ): Promise<T | undefined> {
     this.#checkConnection();
     operation?.signal.throwIfAborted();
     const context: {
-      operation?: OperationContext;
+      operation?: NativeEffect;
       dispatched: boolean;
       failure?: V2HttpFailure;
     } = { operation, dispatched: false };
@@ -324,7 +444,7 @@ export class V2Client {
   /** Native wait is a read-only POST; it must outlive finite-read deadlines. */
   async settled(
     sessionID: string,
-    operation?: OperationContext,
+    operation?: NativeEffect,
   ): Promise<void> {
     const exchange = this.#own(this.#effects.run(
       { operation, dispatched: false, observation: true },

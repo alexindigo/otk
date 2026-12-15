@@ -29,6 +29,7 @@ export type SessionFacts = Pick<
   | "location"
   | "projectID"
   | "title"
+  | "metadata"
   | "agent"
   | "parentID"
   | "time"
@@ -101,6 +102,7 @@ export function terminalFacts(
 /** Scalar acquisition cannot certify activity or erase live attention. */
 export function metadata(raw: SessionFacts): SessionMetadata {
   const mapped = session(raw);
+  const creationKey = raw.metadata?.["otk.task-create"];
   // A top-level user shell can contribute its own completion history. A
   // helper terminal is the model execution covered by a parent's receipt.
   const terminal = terminalFacts(
@@ -123,6 +125,9 @@ export function metadata(raw: SessionFacts): SessionMetadata {
     id: mapped.id,
     directory: mapped.directory,
     projectID: mapped.projectID,
+    ...(!raw.parentID && typeof creationKey === "string"
+      ? { taskCreateMarker: creationKey }
+      : {}),
     ...(recordedCheckout(mapped.directory, raw.subpath) === undefined
       ? {}
       : { checkoutRoot: recordedCheckout(mapped.directory, raw.subpath) }),
@@ -201,6 +206,9 @@ export function reportedSession(row: SessionMetadata): SessionFact {
     parentID: row.parentID as SessionID | undefined,
     workspace: { kind: "directory", path: row.directory },
     nativeProject: row.projectID,
+    ...(row.taskCreateMarker === undefined
+      ? {}
+      : { creationKey: row.taskCreateMarker }),
     title: row.title,
     created: row.timeCreated,
     updated: row.timeUpdated,
@@ -234,5 +242,25 @@ export function reportedSessionRead(row: ContentSession): SessionFact {
     updated: row.time.updated,
     archived: row.archived,
     error: row.error,
+  };
+}
+
+/** Same native acquisition as the content read, with its safe structured evidence. */
+export function reportedSessionDetails(
+  row: Omit<ContentSession, "revert"> & Pick<SessionFact, "revert">,
+  evidence: SessionMetadata,
+): SessionFact {
+  return {
+    ...reportedSession({
+      ...evidence,
+      attention: {
+        ...evidence.attention,
+        error: row.error,
+        errorState: row.errorState,
+      },
+    }),
+    ...(row.selection ? { selection: row.selection } : {}),
+    ...(row.revert ? { revert: row.revert } : {}),
+    ...(row.revertCommitted ? { revertCommitted: row.revertCommitted } : {}),
   };
 }

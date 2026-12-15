@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+} from "../../../tests/support/transcript-publication.ts";
+import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import type { DigestPort } from "@otk/harness";
 import type { MessagePolicy } from "@otk/protocol";
-import { Transcript } from "../transcript.ts";
 import type { V2Client } from "../client.ts";
 import type { NativeMessage, NativeSession } from "../messages.ts";
 import type { PrefetchPage, TranscriptFacts } from "../transcript-reads.ts";
@@ -119,7 +121,7 @@ function fixture(
     release: () => {},
   } as unknown as DigestPort;
   const recoveries: import("@otk/protocol").PublicFailure[] = [];
-  const value = new Transcript({
+  const value = legacyTranscriptFixture({
     publication: testPublication(),
     client: () => client,
     policy,
@@ -292,7 +294,7 @@ async function retain(
     },
     position: after === null
       ? { after, rank: 0, basis: "clock" }
-      : { after, rank: f.value.requests.rank(id, after), basis: "stream" },
+      : { after, rank: 0, basis: "stream" },
   });
 }
 

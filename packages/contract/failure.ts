@@ -9,6 +9,8 @@ export interface ContractFailure {
   code: FailureCode;
   text: string;
   retry?: boolean;
+  /** A rejected `session` failure may carry `sessionAbsent: true` only when
+   * the native producer proved the exact session does not exist. */
   facts?: Readonly<Record<string, unknown>>;
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type AgentColor,
+  type ClockedContent,
   compareMessages,
   isRealPrompt,
   type LatestPrompt,
@@ -10,7 +11,12 @@ import {
   reduceMessage,
   withHelperProgress,
 } from "@otk/protocol";
-import type { MessageFact, SessionAgentFact, SessionID } from "@otk/contract";
+import type {
+  MessageFact,
+  MessagePageFacts,
+  SessionAgentFact,
+  SessionID,
+} from "@otk/contract";
 import { questionTurnBoundaries } from "@otk/harness";
 import type { HelperLink } from "./helper-progress.ts";
 
@@ -19,19 +25,35 @@ type Questions = MessageFact["questions"];
 /** Keep question anchors beside their exact body revision until the page cut. */
 export class PageQuestionCut {
   #steps = new Map<string, Questions>();
+  #replaced = new Set<string>();
 
   constructor(
     facts: readonly MessageFact[],
     readonly reported: (message: Message) => Questions,
+    readonly native?: MessagePageFacts["questionSteps"],
   ) {
     for (const fact of facts) this.#steps.set(fact.id, fact.questions);
   }
 
   replace(message: Message): void {
+    this.#replaced.add(message.id);
     this.#steps.set(message.id, this.reported(message));
   }
 
   turns(items: readonly Message[]): MessagePage["questionTurns"] {
+    if (this.native) {
+      const visible = new Set(items.map(function id(item) {
+        return item.id;
+      }));
+      return questionTurnBoundaries(this.native.flatMap((step) => {
+        if (!this.#steps.has(step.messageID)) return [step];
+        if (!visible.has(step.messageID)) return [];
+        const latest = this.#replaced.has(step.messageID)
+          ? this.#steps.get(step.messageID) ?? step
+          : step;
+        return [latest];
+      }));
+    }
     const steps: NonNullable<Questions>[] = [];
     for (const item of items) {
       const step = this.#steps.get(item.id);
@@ -39,6 +61,31 @@ export class PageQuestionCut {
     }
     return questionTurnBoundaries(steps);
   }
+}
+
+export function activePagePrompt(
+  page?: MessagePageFacts,
+): LatestPrompt | undefined {
+  const prompt = page?.activePrompt;
+  return prompt && {
+    id: prompt.messageID,
+    agent: prompt.agent,
+    model: prompt.model && {
+      model: prompt.model.model,
+      provider: prompt.model.provider ?? "",
+    },
+    variant: prompt.variant,
+  };
+}
+
+export function pageReplyRanges(
+  page?: MessagePageFacts,
+): MessagePage["turns"] | undefined {
+  return page?.replyRanges && Object.fromEntries(page.replyRanges.map(
+    function range(boundary) {
+      return [boundary.turnID, { boundary }];
+    },
+  ));
 }
 
 export function pageHelperLinks(parent: SessionID, items: readonly Message[]) {
@@ -168,6 +215,46 @@ export function pageAgentColors(
       ? [[id, color as AgentColor]]
       : [];
   }));
+}
+
+/** A captured header can predate the native proof of its causal parent. */
+export function associatePageCatchup(
+  facts: readonly MessageFact[],
+  frames: readonly ClockedContent[],
+) {
+  const parents = new Map<string, string>();
+  for (const fact of facts) {
+    if (fact.role === "assistant" && fact.replyTo) {
+      parents.set(fact.id, fact.replyTo);
+    }
+  }
+  const originals = new WeakMap<Message, Message>();
+  const catchup = frames.map(function associate(frame): ClockedContent {
+    const { event } = frame;
+    if (event.op !== "message.upsert" || event.message.role !== "assistant") {
+      return frame;
+    }
+    const { message } = event;
+    const replyTo = parents.get(message.id);
+    if (replyTo === undefined) return frame;
+    const { runStatus } = message;
+    const retarget = runStatus && runStatus.turnID !== replyTo;
+    if (message.replyTo === replyTo && !retarget) return frame;
+    const corrected = {
+      ...message,
+      replyTo,
+      ...(retarget ? { runStatus: { ...runStatus, turnID: replyTo } } : {}),
+    };
+    originals.set(corrected, message);
+    return { ...frame, event: { ...event, message: corrected } };
+  });
+  return {
+    catchup,
+    // A corrected header still represents the original reported revision.
+    sourceMessage(message: Message): Message {
+      return originals.get(message) ?? message;
+    },
+  };
 }
 
 /** Only the in-stream-owned rows participate in a pull's page baseline. */

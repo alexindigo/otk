@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { testPublication } from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { createTranscriptProjection } from "@otk/client";
 import {
   type NativeMessage,
-  OpencodeV2ServerAdapter,
+  registration,
 } from "@otk/harness-opencode-v2-server";
 import {
   type Message,
@@ -45,19 +43,20 @@ async function observed(
     errors: unknown[] = [],
     connections: string[] = [],
     removed: string[] = [];
-  const adapter = withTestReports(
-    OpencodeV2ServerAdapter,
+  const adapter = hostedFixture(
+    registration,
     {
       serviceFile: native.serviceFile,
       harness: config.harness,
       messages: config.messages,
     },
+    {},
     testPublication(config.messages),
     undefined,
     (e) => errors.push(e),
   );
+  if (storage) adapter.storage?.(storage);
   resources().defer("notice adapter", () => adapter.core.stop());
-  if (storage) adapter.storage(storage);
   await adapter.core.start({
     connection(state) {
       connections.push(state);
@@ -108,7 +107,7 @@ Deno.test({
           formID: form.id,
         });
         await waitFor(
-          () => adapter.transcript.requests.get(target.id, form.id),
+          () => adapter.native.transcript.requests.get(target.id, form.id),
           (record) => !!record?.outcome,
         );
         requests.push(form.id);
@@ -116,11 +115,12 @@ Deno.test({
       await native.api.session.remove({ sessionID: a.nativeID });
       await waitFor(() => Promise.resolve(removed.includes(a.id)), Boolean);
       assertEquals(
-        await adapter.transcript.requests.get(a.id, requests[0]),
+        await adapter.native.transcript.requests.get(a.id, requests[0]),
         undefined,
       );
       assert(
-        (await adapter.transcript.requests.get(b.id, requests[1]))?.outcome,
+        (await adapter.native.transcript.requests.get(b.id, requests[1]))
+          ?.outcome,
       );
     }),
 });
@@ -941,7 +941,7 @@ Deno.test({
       // Hold after both native and retained history are in the baseline, but
       // before replay is sealed. Holding the native read alone still lets the
       // retained read pick up the failed child's notice as a baseline row.
-      const reader = adapter.transcript.reader;
+      const reader = adapter.native.transcript.reader;
       const readInbox = reader.inbox;
       const captured = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();

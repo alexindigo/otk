@@ -7,6 +7,7 @@ import {
   type OperationContext,
 } from "@otk/protocol";
 import { requestFactToOp } from "./bridge.ts";
+import { publicReadFailure } from "./read-failure.ts";
 import {
   attachmentReference,
   commandInput,
@@ -358,10 +359,18 @@ export function additionalCapabilities(
     ...(source?.read && declared("source.read") && {
       source: {
         async getSource(id, ref, signal) {
-          const { source: { kind, preview, bytes, truncated } } = await result(
-            source.read!({ id: id as Contract.SessionID, ref }, call(signal)),
-          );
-          return { kind, preview, bytes, truncated };
+          try {
+            const { source: { kind, preview, bytes, truncated } } =
+              await result(
+                source.read!(
+                  { id: id as Contract.SessionID, ref },
+                  call(signal),
+                ),
+              );
+            return { kind, preview, bytes, truncated };
+          } catch (error) {
+            throw publicReadFailure(error);
+          }
         },
       },
     }),
@@ -379,15 +388,19 @@ export function additionalCapabilities(
         },
         async prepare(target, patch, signal, expected) {
           const workspace = directoryWorkspace(target.directory);
-          const { settings } = await result(
-            projects.read!({ workspace }, call(signal)),
-          );
-          assertProjectEditBase(
-            target,
-            projectSettings(settings),
-            patch,
-            expected,
-          );
+          // Only a compare-and-set needs a value snapshot here. The adapter
+          // validates the target and writable fields before its effect fence.
+          if (expected !== undefined) {
+            const { settings } = await result(
+              projects.read!({ workspace }, call(signal)),
+            );
+            assertProjectEditBase(
+              target,
+              projectSettings(settings),
+              patch,
+              expected,
+            );
+          }
           const input = omitUndefined({
             workspace,
             projectID: target.projectID,

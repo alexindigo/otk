@@ -55,6 +55,7 @@ export interface ScalarMessage {
 export interface TranscriptFacts {
   source: string;
   metadata: TranscriptMetadata;
+  questionSteps?: QuestionStep[];
   contexts: Record<string, MessageContext>;
   cutoffOrder?: number;
 }
@@ -289,13 +290,13 @@ export function factsFrom(
   const selectedTurns = new Set(
     wanted.map((id) => contexts[id]?.replyTo ?? id),
   );
-  const questionTurns = questionTurnBoundaries(
-    steps.filter((step) => selectedTurns.has(step.turnID)),
-  );
+  const questionSteps = steps.filter((step) => selectedTurns.has(step.turnID));
+  const questionTurns = questionTurnBoundaries(questionSteps);
   return {
     source: "api",
     contexts,
     cutoffOrder,
+    ...(questionTurns.length ? { questionSteps } : {}),
     metadata: {
       prompt,
       ...(questionTurns.length ? { questionTurns } : {}),
@@ -551,12 +552,15 @@ export class TranscriptReads {
   ): Promise<TranscriptFacts> {
     const native = this.sqlFacts(input);
     if (native) {
-      const questionTurns = await this.#sqlQuestionTurns(
+      const steps = await this.#sqlQuestionSteps(
         input.sessionID,
         native.metadata.boundaries,
         signal,
       );
-      if (questionTurns.length) native.metadata.questionTurns = questionTurns;
+      if (steps.length) {
+        native.questionSteps = steps;
+        native.metadata.questionTurns = questionTurnBoundaries(steps);
+      }
       return native;
     }
     // Fallback retains only scalar headers. Body pages are discarded on each chunk.
@@ -587,7 +591,7 @@ export class TranscriptReads {
         : this.source?.() ?? "api",
     };
   }
-  async #sqlQuestionTurns(
+  async #sqlQuestionSteps(
     sessionID: string,
     boundaries: readonly import("@otk/protocol").ReplyBoundary[],
     signal: AbortSignal,
@@ -635,7 +639,7 @@ export class TranscriptReads {
       }
       turns.push(...steps.reverse());
     }
-    return questionTurnBoundaries(turns);
+    return turns;
   }
   /** One index probe of native sequence: the latest message, or one message.
    * No body, no population. Absent without a source-proven database. */

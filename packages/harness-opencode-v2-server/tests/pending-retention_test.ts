@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+} from "../../../tests/support/transcript-publication.ts";
+import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
 import { assert, assertEquals } from "@std/assert";
 import type { MessagePolicy } from "@otk/protocol";
 import type { V2Client } from "../client.ts";
 import { sourceRef } from "../native-source.ts";
 import { V2Pending } from "../pending.ts";
 import { V2RequestRetention } from "../request-retention.ts";
-import { Transcript } from "../transcript.ts";
 
 const policy: MessagePolicy = {
   bridgepages: 4,
@@ -26,7 +28,7 @@ const sid = "opcv2-ses_fixture", location = { directory: "/repo" };
 for (const kind of ["question", "permission"] as const) {
   Deno.test(`V2 ${kind} first observed in an inventory keeps its facts through settlement`, async () => {
     const requests = new V2RequestRetention();
-    const transcript = new Transcript({
+    const transcript = legacyTranscriptFixture({
       publication: testPublication(),
       requests,
       client: () => {
@@ -169,7 +171,7 @@ for (const kind of ["question", "permission"] as const) {
 
   Deno.test(`V2 ${kind} native facts refresh before settlement and admit a distinct identity`, async () => {
     const requests = new V2RequestRetention();
-    const transcript = new Transcript({
+    const transcript = legacyTranscriptFixture({
       publication: testPublication(),
       requests,
       client: () => {

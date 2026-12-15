@@ -1,60 +1,48 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import { test } from "../../../tests/support/resources.ts";
+import { hostedTranscript } from "./hosted-transcript-fixture.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { deriveInboxMessage, mapMessage } from "../classify.ts";
 import type { NativeMessage } from "../messages.ts";
-import type { ExternalPart } from "@otk/protocol";
-import { Transcript } from "../transcript.ts";
-import type { V2Client } from "../client.ts";
+import { type ExternalPart, OperationFailure } from "@otk/protocol";
 import { createTranscriptProjection } from "@otk/client";
-import { cfg } from "../../../tests/support/config.ts";
 import { eventMessage } from "../messages.ts";
-import { requestFailureFacts } from "../request-failure.ts";
 import { mapMessage as projectNative } from "../map.ts";
 import { referenced } from "../native-source.ts";
 
 const sid = "opcv2-ses_fixture";
 /** Only the named durable records can be read; any other read is a defect. */
-function liveFixture(records: Record<string, NativeMessage> = {}) {
+async function liveFixture(records: Record<string, NativeMessage> = {}) {
   const projection = createTranscriptProjection();
-  const api = {
-    session: {
-      message: {
-        get: ({ messageID }: { messageID: string }) =>
-          records[messageID]
-            ? Promise.resolve(records[messageID])
-            : Promise.reject(new Error("No native body read permitted")),
-      },
+  const { host: { core, native } } = await hostedTranscript(
+    function readRecord(path) {
+      const match = /^\/api\/session\/ses_fixture\/message\/([^/]+)$/.exec(
+        path,
+      );
+      if (!match) return;
+      const data = Object.hasOwn(records, match[1]) && records[match[1]];
+      return data ? Response.json({ data }) : Response.json({
+        _tag: "InvalidRequestError",
+        message: "No native body read permitted",
+      }, { status: 400 });
     },
-  };
-  const transcript = new Transcript({
-    publication: testPublication(cfg().messages),
-    client: () =>
-      ({
-        read: (run: (value: typeof api) => Promise<unknown>) => run(api),
-        failureFacts: requestFailureFacts,
-      }) as unknown as V2Client,
-    policy: cfg().messages,
-    sequence: () => Promise.resolve(8),
-    facts: (input) =>
-      Promise.resolve({
-        source: "sql:fixture",
-        metadata: { boundaries: [] },
-        contexts: Object.fromEntries(
-          input.messages.map((id) => [id, { order: 8 }]),
-        ),
-      }),
-    content: (_id, op) => projection.apply(op),
-    diagnostic(error) {
-      throw error;
-    },
-    invalidated() {},
-  });
-  transcript.subscriptions(sid, 1);
-  return { transcript, projection };
+    { content: (_id, op) => projection.apply(op) },
+  );
+  const { transcript } = native;
+  transcript.options.sequence = () => Promise.resolve(8);
+  transcript.options.facts = (input) =>
+    Promise.resolve({
+      source: "sql:fixture",
+      metadata: { boundaries: [] },
+      contexts: Object.fromEntries(
+        input.messages.map((id) => [id, { order: 8 }]),
+      ),
+    });
+  core.subscriptions(sid, 1);
+  return { transcript, projection, core };
 }
-Deno.test("NT3 live terminal-only compaction, streamed lifecycle and selection records keep native IDs", async () => {
-  const { transcript, projection } = liveFixture();
+test("NT3 live terminal-only compaction, streamed lifecycle and selection records keep native IDs", async function liveBoundaries() {
+  const { transcript, projection, core } = await liveFixture();
   try {
     for (
       const event of [
@@ -156,10 +144,10 @@ Deno.test("NT3 live terminal-only compaction, streamed lifecycle and selection r
       1,
     );
   } finally {
-    await transcript.stop();
+    await core.stop();
   }
 });
-Deno.test("NT3 compaction event sources equal native records through every lifecycle", async () => {
+test("NT3 compaction event sources equal native records through every lifecycle", async function compactionSources() {
   const variants: NativeMessage["metadata"][] = [
     undefined,
     {},
@@ -168,7 +156,7 @@ Deno.test("NT3 compaction event sources equal native records through every lifec
   for (const metadata of variants) {
     for (const started of [false, true]) {
       for (const failed of [false, true]) {
-        const { transcript, projection } = liveFixture();
+        const { transcript, projection, core } = await liveFixture();
         const tokens = {
           input: 20,
           output: 3,
@@ -228,14 +216,14 @@ Deno.test("NT3 compaction event sources equal native records through every lifec
             ],
           );
         } finally {
-          await transcript.stop();
+          await core.stop();
         }
       }
     }
   }
 });
-Deno.test("NT3 retry history and unknown delivered records survive repeat delivery, source stays on demand, active retry ends", async () => {
-  const { transcript, projection } = liveFixture();
+test("NT3 retry history and unknown delivered records survive repeat delivery, source stays on demand, active retry ends", async function retryHistory() {
+  const { transcript, projection, core } = await liveFixture();
   try {
     await transcript.event({
       type: "session.step.started",
@@ -315,7 +303,7 @@ Deno.test("NT3 retry history and unknown delivered records survive repeat delive
     await transcript.deleted(sid);
     assertEquals(await transcript.requests.page(sid, undefined, 10), []);
   } finally {
-    await transcript.stop();
+    await core.stop();
   }
 });
 function mapped(value: Record<string, unknown>) {
@@ -524,7 +512,7 @@ Deno.test("NT3 idle-only provider errors and native interruption types remain vi
     );
   }
 });
-Deno.test("NT3 queued move and compaction delivery retire the queued item without a native read", async () => {
+test("NT3 queued move and compaction delivery retire the queued item without a native read", async function queuedMove() {
   const at = (path: string) => ({ directory: path });
   // The move records are durable native messages derived from each event.
   const moved = (id: string, to: string, from: string) =>
@@ -536,7 +524,7 @@ Deno.test("NT3 queued move and compaction delivery retire the queued item withou
       previous: { location: at(from), projectID: "prj", subpath: "" },
       time: { created: 1 },
     }) as unknown as NativeMessage;
-  const { transcript, projection } = liveFixture({
+  const { transcript, projection, core } = await liveFixture({
     msg_moved1: moved("msg_moved1", "/next", "/start"),
     msg_moved2: moved("msg_moved2", "/last", "/next"),
   });
@@ -644,7 +632,7 @@ Deno.test("NT3 queued move and compaction delivery retire the queued item withou
     ]);
     // An unobserved queued item still reads; a failure that does not prove
     // absence is not swallowed.
-    await assertRejects(
+    const failure = await assertRejects(
       () =>
         transcript.event({
           type: "session.inbox.delivered",
@@ -652,10 +640,11 @@ Deno.test("NT3 queued move and compaction delivery retire the queued item withou
           created: 1,
           data: { sessionID: "ses_fixture", inboxID: "msg_unobserved" },
         }),
-      Error,
-      "No native body read permitted",
+      OperationFailure,
     );
+    assertEquals(failure.code, "native.rejected");
+    assertEquals(failure.facts?.reason, "No native body read permitted");
   } finally {
-    await transcript.stop();
+    await core.stop();
   }
 });

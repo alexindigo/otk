@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { PluginStorage } from "@otk/harness";
+import type { Storage } from "@otk/contract";
 import { optionalSessionID } from "./ids.ts";
+import { putRecord, Records } from "./records.ts";
 import { toolChild } from "./tool-interpretation.ts";
 
 const prefix = (parent: string, message?: string) =>
@@ -12,50 +13,78 @@ const key = (parent: string, message: string, call: string) =>
 /** Stock V2 stores Tool.Called, but Tool.Progress is ephemeral. Retain only
  * the native edge, never the tool body, child transcript or progress summary. */
 export class HelperEdges {
-  #storage?: PluginStorage;
-  constructor(readonly diagnostic: (cause: unknown) => void) {}
-
-  bind(storage: PluginStorage): void {
-    this.#storage = storage;
+  readonly #records: Records;
+  constructor(
+    readonly diagnostic: (cause: unknown) => void,
+    storage?: () => Storage | undefined,
+  ) {
+    this.#records = new Records(storage);
   }
 
-  #access<T>(run: (storage: PluginStorage) => T): T | undefined {
-    if (!this.#storage) return;
+  async #access<T>(run: () => Promise<T>): Promise<T | undefined> {
+    if (!this.#records.storage()) return;
     try {
-      return run(this.#storage);
+      return await run();
     } catch (cause) {
       this.diagnostic(cause);
     }
   }
 
-  observe(parent: string, message: string, call: string, metadata: unknown) {
+  async observe(
+    parent: string,
+    message: string,
+    call: string,
+    metadata: unknown,
+  ) {
     const child = optionalSessionID(toolChild(metadata));
     if (!child || child === parent) return;
-    this.#access((storage) => {
-      const edge = key(parent, message, call);
-      if (storage.get(edge) !== child) storage.set(edge, child);
-    });
-  }
-
-  child(parent: string, message: string, call: string): string | undefined {
-    return this.#access((storage) => storage.get(key(parent, message, call)));
-  }
-
-  retire(parent: string, message?: string, call?: string): void {
-    this.#access((storage) => {
-      if (message !== undefined && call !== undefined) {
+    await this.#access(() =>
+      this.#records.ordered(async () => {
         const edge = key(parent, message, call);
-        if (storage.get(edge) !== undefined) storage.delete(edge);
-        return;
-      }
-      const scope = prefix(parent, message);
-      for (;;) {
-        const rows = storage.scan({ prefix: scope, limit: 32 });
-        if (!rows.length) return;
-        storage.transaction(() => {
-          for (const row of rows) storage.delete(row.key);
-        });
-      }
-    });
+        if (await this.#records.get(edge) !== child) {
+          await this.#records.batch([putRecord(edge, child)]);
+        }
+      })
+    );
+  }
+
+  child(
+    parent: string,
+    message: string,
+    call: string,
+  ): Promise<string | undefined> | undefined {
+    if (this.#records.storage()) {
+      return this.#access(() =>
+        this.#records.ordered(() =>
+          this.#records.get(key(parent, message, call))
+        )
+      );
+    }
+  }
+
+  async retire(parent: string, message?: string, call?: string): Promise<void> {
+    await this.#access(() =>
+      this.#records.ordered(async () => {
+        if (message !== undefined && call !== undefined) {
+          const edge = key(parent, message, call);
+          if (await this.#records.get(edge) !== undefined) {
+            await this.#records.batch([{ kind: "delete", key: edge }]);
+          }
+          return;
+        }
+        const scope = prefix(parent, message);
+        for (;;) {
+          const rows = await this.#records.scan(scope, 32);
+          if (!rows.length) return;
+          await this.#records.batch(
+            rows.map(({ key }) => ({ kind: "delete", key })),
+          );
+        }
+      })
+    );
+  }
+
+  close(): Promise<void> {
+    return this.#records.close();
   }
 }

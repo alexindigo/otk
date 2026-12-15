@@ -18,3 +18,14 @@ export interface SessionCodes {
 
 /** Draft 9 A11 and C4: opaque identity recorded per place and slot. */
 export type InstanceID = string & { readonly [instanceID]: true };
+
+/** The same native ID shape, but repeatable for a caller-owned intent key. */
+export async function keyedNativeID(
+  prefix: string,
+  scope: string,
+  key: string,
+): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify([scope, key]));
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return `${prefix}_${hash.subarray(0, 13).toHex()}`;
+}

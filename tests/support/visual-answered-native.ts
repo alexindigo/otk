@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { testPublication } from "./transcript-publication.ts";
+import { hostedFixture } from "./hosted-registration.ts";
 import type { MessagePage, ModelRef, QuestionRequest } from "@otk/protocol";
 import {
   type Info,
@@ -11,7 +12,7 @@ import {
   type NativeMessage as V2Message,
   type OpenCodeClient,
   opencodeV2SessionID,
-  Transcript as V2Transcript,
+  registration,
   type V2Client,
 } from "@otk/harness-opencode-v2-server";
 import { cfg } from "./config.ts";
@@ -247,20 +248,18 @@ export async function readV2AnsweredQuestions(
       _lane: Parameters<V2Client["read"]>[2],
     ) => run(api as unknown as OpenCodeClient),
   } as V2Client;
-  const transcript = new V2Transcript({
-    publication: testPublication(cfg().messages),
-    client: () => client,
-    policy: cfg().messages,
-    content() {},
-    invalidated() {},
-    diagnostic(error) {
-      throw error;
-    },
-  });
+  const { harness, messages } = cfg();
+  const { core, native } = hostedFixture(
+    registration,
+    { serviceFile: "", harness, messages },
+    {},
+    testPublication(messages),
+  );
+  Object.defineProperty(native.stream, "client", { value: client });
   try {
-    return await transcript.snapshot(id);
+    return await core.snapshotMessages!(id, {});
   } finally {
-    transcript.release();
+    native.transcript.release();
   }
 }
 

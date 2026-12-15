@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { testPublication } from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
 import { assert, assertEquals } from "@std/assert";
 import { SessionIndex } from "@otk/harness";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
+import { registration } from "@otk/harness-opencode-v2-server";
 import { cfg } from "../support/config.ts";
 import { bounded, tempDir, test } from "../support/resources.ts";
 
@@ -89,9 +87,10 @@ Deno.test("V2 buffered deletion uses its event lifetime before stream readiness"
       pid: 42,
     }),
   );
-  const adapter = withTestReports(
-    OpencodeV2ServerAdapter,
+  const adapter = hostedFixture(
+    registration,
     { serviceFile, harness: settings.harness, messages: settings.messages },
+    {},
     testPublication(settings.messages),
     undefined,
     (error) => diagnostics.push(error),
@@ -171,19 +170,20 @@ for (const retirement of ["stop", "close"] as const) {
         pid: 42,
       }),
     );
-    const adapter = withTestReports(
-      OpencodeV2ServerAdapter,
+    const adapter = hostedFixture(
+      registration,
       {
         serviceFile,
         harness: settings.harness,
         messages: settings.messages,
       },
+      {},
       testPublication(settings.messages),
       undefined,
       (error) => diagnostics.push(error),
     );
     let factsSignal: AbortSignal | undefined;
-    adapter.transcript.options.facts = (_input, signal) => {
+    adapter.native.transcript.options.facts = (_input, signal) => {
       factsSignal = signal;
       entered.resolve();
       return new Promise((resolve, reject) => {
@@ -246,7 +246,7 @@ for (const retirement of ["stop", "close"] as const) {
       }
       release.resolve();
       assertEquals(
-        await adapter.transcript.requests.page(
+        await adapter.native.transcript.requests.page(
           "opcv2-ses_failure",
           undefined,
           10,

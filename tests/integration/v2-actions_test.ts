@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { testPublication } from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
-  OpencodeV2ServerAdapter,
   opencodeV2SessionID as ids,
+  registration,
 } from "@otk/harness-opencode-v2-server";
 import type { FormAnswer, SessionMetadata } from "@otk/protocol";
 import { cfg } from "../support/config.ts";
@@ -27,11 +25,16 @@ Deno.test({
       const native = await OpencodeV2Test.start(new FakeLlm()),
         target = await native.createSession(),
         settings = cfg();
-      const adapter = withTestReports(OpencodeV2ServerAdapter, {
-        serviceFile: native.serviceFile,
-        harness: settings.harness,
-        messages: settings.messages,
-      }, testPublication(settings.messages));
+      const adapter = hostedFixture(
+        registration,
+        {
+          serviceFile: native.serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+        },
+        {},
+        testPublication(settings.messages),
+      );
       resources().defer("actions adapter", () => adapter.core.stop());
       const entries = new Map<string, SessionMetadata>();
       let boots = 0;
@@ -290,12 +293,17 @@ Deno.test({
         native = await OpencodeV2Test.start(fake),
         target = await native.createSession(),
         settings = cfg();
-      const adapter = withTestReports(OpencodeV2ServerAdapter, {
-        serviceFile: native.serviceFile,
-        harness: settings.harness,
-        messages: settings.messages,
-        attachments: settings.attachments,
-      }, testPublication(settings.messages));
+      const adapter = hostedFixture(
+        registration,
+        {
+          serviceFile: native.serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+          attachments: settings.attachments,
+        },
+        {},
+        testPublication(settings.messages),
+      );
       resources().defer("prompt adapter", () => adapter.core.stop());
       const entries = new Map<string, SessionMetadata>();
       await adapter.core.start({

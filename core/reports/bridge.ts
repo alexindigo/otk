@@ -36,6 +36,7 @@ import type {
   TextPartIdentity,
   TranscriptIngress,
 } from "@otk/harness";
+import { HarnessError } from "@otk/harness";
 import {
   isAssistantTerminal,
   knownHarnessState,
@@ -54,7 +55,11 @@ import {
   helperLinks,
   pageHelperLinks,
 } from "./message-page.ts";
-import type { MessagePage, MessagePolicy } from "@otk/protocol";
+import {
+  type MessagePage,
+  type MessagePolicy,
+  sessionErrorMessage,
+} from "@otk/protocol";
 import { formRequest } from "./hosted-forms.ts";
 import type {
   ContentOp,
@@ -155,6 +160,7 @@ export interface ReportBridge extends ReportPort {
   ): FormRequest[];
   mergeListed(items: readonly SessionMetadata[]): SessionMetadata[];
   hasTranscriptSnapshot(id: SessionID): boolean;
+  capturePageEdits(id: SessionID, epoch: string): PageEdits;
   projectHeldPageMessage(id: SessionID, fact: MessageFact): Message;
   recovery(id: SessionID, retry?: boolean): MessagePage["recovering"];
   releaseViewer(id: SessionID): void;
@@ -291,6 +297,9 @@ export function sessionFactToMetadata(fact: SessionFact): SessionMetadata {
       ? fact.workspace.path ?? ""
       : "",
     projectID: fact.nativeProject ?? "",
+    ...(fact.creationKey === undefined
+      ? {}
+      : { taskCreateMarker: fact.creationKey }),
     // Legacy V2 metadata.ts:70,76,134-145.
     title: fact.title ?? "Untitled session",
     timeCreated: fact.created ?? 0,
@@ -370,10 +379,14 @@ export function messageFactToMessage(
   };
   const model = fact.model &&
     { model: fact.model.model, provider: fact.model.provider ?? "" };
+  const outcome = fact.outcomeTime === undefined
+    ? {}
+    : { outcomeTime: fact.outcomeTime };
   if (fact.role === "assistant") {
     // Legacy V2 classify.ts:359-360 uses unknown (null) cost and token counts.
     return {
       ...base,
+      ...outcome,
       role: "assistant",
       agent: fact.agent ?? "",
       model: model ?? { provider: "", model: "" },
@@ -414,12 +427,14 @@ export function messageFactToMessage(
         : {}),
     };
   }
+  const runStatus = runStatusFor(fact.runStatus, fact.runFailure);
   return {
     ...base,
+    ...outcome,
     role: "context",
-    replyTo: fact.replyTo,
-    revert: fact.revert,
-    runStatus: runStatusFor(fact.runStatus, fact.runFailure),
+    ...(fact.replyTo === undefined ? {} : { replyTo: fact.replyTo }),
+    ...(fact.revert === undefined ? {} : { revert: fact.revert }),
+    ...(runStatus === undefined ? {} : { runStatus }),
   };
 }
 
@@ -586,8 +601,8 @@ export function partFactToPart(
         kind: "compaction",
         status: fact.status as Extract<Part, { kind: "compaction" }>["status"],
       };
-    case "external":
-      return omitUndefined({
+    case "external": {
+      const part = omitUndefined<Extract<Part, { kind: "external" }>>({
         ...base,
         kind: "external",
         name: fact.name ?? kind,
@@ -616,6 +631,12 @@ export function partFactToPart(
             : markdown(fact.activity.body),
         },
       });
+      // The existing compaction projection includes a detail slot in every state.
+      if (part.activity?.category === "compaction") {
+        part.activity.detail = fact.activity?.detail;
+      }
+      return part;
+    }
     case "tool":
       if (fact.call) {
         return { ...base, kind: "tool", call: toolCallFor(fact.call) };
@@ -744,6 +765,33 @@ interface TrackedPart {
 }
 type FinalParts = NonNullable<TranscriptReport["final"]>;
 type FinalPart = FinalParts[number];
+interface ReplyEnd {
+  at?: number;
+  started?: number;
+  attempt?: number;
+}
+interface ReplyProgress {
+  reply: string;
+  start?: ActivityFact;
+  end?: ReplyEnd;
+  restarted?: boolean;
+  pendingRestart?: boolean;
+  body?: Extract<Message, { role: "assistant" }>;
+}
+
+/** The caller has an affirmative end for this same reply, even if clockless. */
+function hasRestartEvidence(
+  start: Pick<ActivityFact, "at" | "attempt">,
+  end: ReplyEnd,
+): boolean {
+  if (start.attempt !== undefined || end.attempt !== undefined) {
+    return start.attempt !== undefined && start.attempt > (end.attempt ?? -1);
+  }
+  const boundary = end.at ?? end.started;
+  return start.at !== undefined && boundary !== undefined &&
+    start.at > boundary;
+}
+
 interface Stream {
   generation: number;
   sessions: Set<SessionID>;
@@ -754,6 +802,24 @@ interface Transcript {
   settling: Map<string, FinalPart | undefined>;
   invalid: boolean;
   snapshot: boolean;
+}
+interface PageEdit {
+  applied: boolean;
+}
+interface PageEditOwner {
+  epoch: string;
+  stream?: StreamID;
+  controller: AbortController;
+  pending: Map<string, PageEdit>;
+}
+interface PageEdits {
+  readonly repaired: ReadonlySet<string>;
+  join(
+    items: readonly MessageFact[],
+    reread: (signal: AbortSignal) => Promise<readonly MessageFact[]>,
+    signal?: AbortSignal,
+  ): Promise<void> | undefined;
+  release(): void;
 }
 type RequestMark = { position: number; stream: StreamID };
 interface RequestState {
@@ -870,6 +936,15 @@ export function createReportBridge(
     { stream: StreamID; value: SessionMetadata }
   >();
   const transcripts = new Map<SessionID, Transcript>();
+  const pageEdits = new Map<SessionID, Set<PageEditOwner>>();
+  const messageVersions = new Map<string, number>();
+  function messageVersionKey(session: SessionID, id: string): string {
+    return JSON.stringify([session, id]);
+  }
+  function bumpMessageVersion(session: SessionID, id: string): void {
+    const k = messageVersionKey(session, id);
+    messageVersions.set(k, (messageVersions.get(k) ?? 0) + 1);
+  }
   const messages = new Map<SessionID, Map<string, KnownMessage>>();
   const questions = new WeakMap<
     Message,
@@ -878,12 +953,8 @@ export function createReportBridge(
   const endedParts = new Map<SessionID, Set<string>>();
   const deleted = new Set<SessionID>();
   const suspended = new Set<SessionID>();
-  const replies = new Map<SessionID, ActivityFact>();
+  const replies = new Map<SessionID, ReplyProgress>();
   const helperActivityStreams = new Map<SessionID, StreamID>();
-  const replyBodies = new Map<
-    SessionID,
-    Extract<Message, { role: "assistant" }>
-  >();
   const reverts = new ReportedRevertBoundary();
   const reportedReverts = new Map<
     SessionID,
@@ -904,6 +975,8 @@ export function createReportBridge(
   let stopRequestRoutes: (() => void) | undefined;
   const cuts = new WeakMap<RequestToken, RequestCut>();
   const capabilities = new Set<string>();
+  let declaredCapabilities: readonly string[] = [];
+  let requestFeeds: readonly string[] = [];
   let declaredRequestKinds = new Set<string>();
   const requestDeclarationCuts = new Map<string, number>();
   const helpers = new ReportedHelperProgress({
@@ -983,6 +1056,7 @@ export function createReportBridge(
     projectReadAfter = projectReadAttempts = 0;
     generation = next;
     streams.clear();
+    retirePageEdits();
     metadata.clear();
     transcripts.clear();
     messages.clear();
@@ -991,7 +1065,6 @@ export function createReportBridge(
     suspended.clear();
     replies.clear();
     helperActivityStreams.clear();
-    replyBodies.clear();
     reverts.release();
     reportedReverts.clear();
     repair?.release();
@@ -1001,6 +1074,8 @@ export function createReportBridge(
     locationForms.clear();
     requestRoutes.clear();
     capabilities.clear();
+    declaredCapabilities = [];
+    requestFeeds = [];
     declaredRequestKinds = readDeclaredRequestKinds();
     requestDeclarationCuts.clear();
     position = 0;
@@ -1043,6 +1118,7 @@ export function createReportBridge(
         stopRequestRoutes = undefined;
       }
       for (const id of owner.sessions) {
+        retirePageEdits(id, stream);
         const indexed = metadata.get(id), view = transcripts.get(id);
         if (indexed?.stream === stream) {
           const row = sink.index?.getMetadata(id) ?? indexed.value;
@@ -1083,10 +1159,16 @@ export function createReportBridge(
   function statusProblem(result: ReturnType<typeof harnessStatusFor>): void {
     if (result.error) sink.error?.(result.error);
   }
-  function statusCapabilities(values: readonly string[] | undefined): void {
-    if (values === undefined) return;
+  function statusCapabilities(input: StatusReport): void {
+    if (input.capabilities === undefined && input.requestFeeds === undefined) {
+      return;
+    }
+    declaredCapabilities = input.capabilities ?? declaredCapabilities;
+    requestFeeds = input.requestFeeds ?? requestFeeds;
     capabilities.clear();
-    for (const value of values) capabilities.add(value.toLowerCase());
+    for (const value of [...declaredCapabilities, ...requestFeeds]) {
+      capabilities.add(value.toLowerCase());
+    }
     updateRequestDeclaration();
   }
   function status(input: StatusReport): void {
@@ -1099,9 +1181,13 @@ export function createReportBridge(
       if (input.state === "reconnecting") {
         for (const id of helperActivityStreams.keys()) helpers.unavailable(id);
       }
-      statusCapabilities(input.capabilities);
+      statusCapabilities(input);
       statusProblem(statusState(input));
-      if (input.capabilities !== undefined) sink.capabilitiesChanged?.();
+      if (
+        input.capabilities !== undefined || input.requestFeeds !== undefined
+      ) {
+        sink.capabilitiesChanged?.();
+      }
     } catch (error) {
       log({ report: "status", error });
     }
@@ -1176,6 +1262,7 @@ export function createReportBridge(
   }
   function retireDeletedTranscript(id: SessionID): void {
     deleted.add(id);
+    retirePageEdits(id);
     publication.sessionEnded(id, "deleted");
     publication.release(id);
     publication.resetClock(id);
@@ -1186,7 +1273,6 @@ export function createReportBridge(
     suspended.delete(id);
     replies.delete(id);
     helperActivityStreams.delete(id);
-    replyBodies.delete(id);
     repair?.release(id);
     reverts.release(id);
     reportedReverts.delete(id);
@@ -1248,29 +1334,57 @@ export function createReportBridge(
   function observeReplyActivity(fact: ActivityFact): boolean {
     const { session, reply, attempt, state } = fact;
     if (!reply) return true;
-    const previous = replies.get(session);
-    const same = previous?.reply === reply;
+    const current = replies.get(session);
+    const previous: ReplyProgress = current?.reply === reply
+      ? current
+      : { reply };
+    const before = previous.end?.attempt ?? previous.start?.attempt;
     if (
-      same && previous.attempt !== undefined &&
-      (attempt ?? -1) < previous.attempt
+      before !== undefined && (attempt ?? -1) < before &&
+      (state === "busy" || state === "ended" || state === "idle")
     ) {
-      return state !== "ended" && state !== "idle";
+      return false;
     }
-    replies.set(session, fact);
-    if (
-      same && previous.state === "ended" && state === "busy" &&
-      attempt !== undefined && attempt > (previous.attempt ?? -1)
-    ) {
-      const body = replyBodies.get(session);
-      if (body?.id === reply) {
-        const message = restartedReply(body, fact);
-        replyBodies.set(session, message);
+    if (state === "busy") {
+      const restart = previous.end !== undefined;
+      if (previous.end && !hasRestartEvidence(fact, previous.end)) return false;
+      const at = previous.start?.at;
+      if (
+        !restart && at !== undefined && (attempt ?? -1) === (before ?? -1) &&
+        (fact.at === undefined || fact.at < at)
+      ) return false;
+      // Numbered retries already publish at their activity edge. A clocked
+      // start uses the arriving body, so there is only one start upsert.
+      const immediate = restart && attempt !== undefined && previous.body;
+      replies.set(session, {
+        reply,
+        start: fact,
+        restarted: restart || previous.restarted,
+        pendingRestart: restart ? !immediate : previous.pendingRestart,
+        body: previous.body,
+      });
+      if (immediate) {
         publishTranscript(session, {
           op: "message.upsert",
-          message,
+          message: restartedReply(immediate, fact),
           restart: true,
         });
       }
+    } else if (state === "ended") {
+      const started = previous.start?.at ?? previous.body?.time.created;
+      if (
+        previous.restarted && started !== undefined && fact.at !== undefined &&
+        fact.at < started && (attempt ?? -1) === (before ?? -1)
+      ) return false;
+      replies.set(session, {
+        ...previous,
+        pendingRestart: false,
+        end: {
+          started,
+          at: fact.at ?? previous.end?.at,
+          attempt: attempt ?? before,
+        },
+      });
     }
     return true;
   }
@@ -1279,8 +1393,9 @@ export function createReportBridge(
     { at, attempt, cause }: ActivityFact,
   ) {
     const { completed: _completed, ...time } = body.time;
+    const { outcomeTime: _outcomeTime, ...message } = body;
     return {
-      ...body,
+      ...message,
       parts: [],
       terminal: false,
       interrupted: false,
@@ -1300,12 +1415,54 @@ export function createReportBridge(
     message: Message,
     attempt?: number,
   ): ActivityFact | undefined {
-    const activity = replies.get(session);
+    const progress = replies.get(session);
+    const start = progress?.start;
     if (
-      activity?.reply === message.id && activity.state === "busy" &&
-      activity.attempt !== undefined && (attempt ?? -1) < activity.attempt &&
-      isAssistantTerminal(message)
-    ) return activity;
+      !start || progress?.reply !== message.id || progress.end ||
+      message.role !== "assistant" || !isAssistantTerminal(message)
+    ) return;
+    if (
+      attempt === undefined && start.attempt !== undefined &&
+      start.at !== undefined && message.time.completed !== undefined &&
+      message.time.completed >= start.at
+    ) return;
+    if (
+      hasRestartEvidence(
+        {
+          attempt: start.attempt,
+          at: progress.restarted ? start.at : undefined,
+        },
+        { attempt, at: message.time.completed, started: message.time.created },
+      )
+    ) return start;
+  }
+  function rememberReplyBody(
+    session: SessionID,
+    message: Extract<Message, { role: "assistant" }>,
+    attempt?: number,
+  ): void {
+    const current = replies.get(session);
+    const previous = current?.reply === message.id ? current : undefined;
+    // A page may also contain older replies. They do not replace the live
+    // reply's evidence, nor a newer body already acquired from another page.
+    if (
+      !previous && current && (current.start ||
+        (current.body && snapshotOrder(current.body, message) > 0))
+    ) return;
+    const end = isAssistantTerminal(message)
+      ? {
+        started: previous?.start?.at ?? previous?.end?.started ??
+          message.time.created,
+        at: previous?.end?.at ?? message.time.completed,
+        attempt: previous?.end?.attempt ?? attempt ?? previous?.start?.attempt,
+      }
+      : previous?.end;
+    replies.set(session, {
+      ...previous,
+      reply: message.id,
+      body: message,
+      end,
+    });
   }
   function projectHeldPageMessage(
     session: SessionID,
@@ -1317,7 +1474,13 @@ export function createReportBridge(
       message,
       fact.runStatus?.attempt,
     );
-    if (message.role !== "assistant" || !retry) return message;
+    if (message.role !== "assistant") return message;
+    if (!retry) {
+      if (isAssistantTerminal(message) && !deleted.has(session)) {
+        rememberReplyBody(session, message, fact.runStatus?.attempt);
+      }
+      return message;
+    }
     // The restart may predate page capture. Apply the same restart projection
     // before overlaying the appendable text, which ignores terminal rows.
     return reduceMessage(message, {
@@ -1431,6 +1594,147 @@ export function createReportBridge(
     const view = transcripts.get(session);
     return view?.snapshot === true && !view.invalid;
   }
+  function retirePageEdits(session?: SessionID, stream?: StreamID): void {
+    for (const [id, owners] of pageEdits) {
+      if (session !== undefined && id !== session) continue;
+      for (const owner of owners) {
+        if (stream !== undefined && owner.stream !== stream) continue;
+        owners.delete(owner);
+        owner.controller.abort();
+      }
+      if (!owners.size) pageEdits.delete(id);
+    }
+  }
+  function capturePageEdits(session: SessionID, epoch: string): PageEdits {
+    synchronizeStart();
+    const owners = pageEdits.get(session) ?? new Set<PageEditOwner>();
+    const stream = transcripts.get(session)?.stream;
+    const controller = new AbortController();
+    const owner: PageEditOwner = {
+      epoch,
+      stream: stream && streams.has(stream) ? stream : undefined,
+      controller,
+      pending: new Map(),
+    };
+    const repaired = new Set<string>();
+    pageEdits.set(session, owners);
+    owners.add(owner);
+    function current() {
+      synchronizeStart();
+      return !controller.signal.aborted &&
+        publication.replay.clock(session).epoch === epoch &&
+        (owner.stream === undefined ||
+          (streams.has(owner.stream) &&
+            transcripts.get(session)?.stream === owner.stream));
+    }
+    return {
+      repaired,
+      join(items, reread, signal) {
+        if (!current()) return;
+        const batch = items.flatMap(function covered(item) {
+          const edit = owner.pending.get(item.id);
+          if (!edit) return [];
+          if (!edit.applied) return [{ item, edit }];
+          owner.pending.delete(item.id);
+          repaired.add(item.id);
+          return [];
+        });
+        if (!batch.length) return;
+        const owned = signal
+          ? AbortSignal.any([signal, controller.signal])
+          : controller.signal;
+        return joinEdits();
+
+        async function joinEdits() {
+          // A legacy binding without a point reader can prove edits from a
+          // fresh read of this same page, never by widening page coverage.
+          let refreshed: readonly MessageFact[] | undefined;
+          if (!readRepair) {
+            try {
+              refreshed = await reread(owned);
+            } catch (error) {
+              if (!current()) return;
+              throw error;
+            }
+          }
+          for (const { item, edit } of batch) {
+            const id = item.id;
+            if (!current() || owner.pending.get(id) !== edit) continue;
+            if (!edit.applied) {
+              const versionBefore = messageVersions.get(
+                messageVersionKey(session, id),
+              ) ?? 0;
+              let fact: MessageFact | undefined;
+              try {
+                fact = readRepair
+                  ? await readRepair(session, id, owned)
+                  : refreshed?.find(function match(row) {
+                    return row.id === id;
+                  });
+              } catch (error) {
+                if (!current() || owner.pending.get(id) !== edit) continue;
+                throw error;
+              }
+              signal?.throwIfAborted();
+              if (!current() || owner.pending.get(id) !== edit) continue;
+              const versionAfter = messageVersions.get(
+                messageVersionKey(session, id),
+              ) ?? 0;
+              if (versionAfter !== versionBefore) {
+                edit.applied = true;
+              } else if (!edit.applied) {
+                if (fact?.id === id) {
+                  const view = transcripts.get(session)!;
+                  edit.applied = publishMessage(
+                    session,
+                    fact,
+                    view,
+                    true,
+                    item,
+                  );
+                } else if (readRepair) {
+                  throw new HarnessError(
+                    "unavailable",
+                    "Edited message unavailable",
+                  );
+                }
+              }
+            }
+            if (edit.applied) repaired.add(id);
+            if (owner.pending.get(id) === edit) owner.pending.delete(id);
+          }
+        }
+      },
+      release() {
+        owners.delete(owner);
+        if (!owners.size && pageEdits.get(session) === owners) {
+          pageEdits.delete(session);
+        }
+        controller.abort();
+      },
+    };
+  }
+  function captureEdit(session: SessionID, stream: StreamID, id: string) {
+    const owners = pageEdits.get(session);
+    if (!owners?.size) return false;
+    const edit: PageEdit = { applied: false };
+    const epoch = publication.replay.clock(session).epoch;
+    let captured = false;
+    for (const owner of owners) {
+      if (
+        owner.epoch !== epoch ||
+        (owner.stream !== undefined && owner.stream !== stream)
+      ) continue;
+      owner.stream = stream;
+      owner.pending.set(id, edit);
+      captured = true;
+    }
+    if (captured) {
+      sink.heldRepair?.(session, { kind: "message", messageID: id });
+      publication.replay.observeWitness(session, id);
+    }
+    return captured;
+  }
   function suspendTranscript(session: SessionID, view: Transcript): void {
     if (suspended.has(session)) return;
     suspended.add(session);
@@ -1484,6 +1788,7 @@ export function createReportBridge(
   }
 
   async function stopTranscript(): Promise<void> {
+    retirePageEdits();
     await repair?.stop();
     helpers.clear();
   }
@@ -1548,21 +1853,49 @@ export function createReportBridge(
     fact: MessageFact,
     view: Transcript,
     repairing = false,
+    replacing?: MessageFact,
   ): boolean {
     const known = knownMessages(session);
     if (
-      fact.revision !== undefined &&
+      !replacing && fact.revision !== undefined &&
       fact.revision === known.get(fact.id)?.revision
     ) return false;
     const message = messageFactToMessage(session, fact);
     const terminal = isAssistantTerminal(message);
+    let restart = false;
     if (message.role === "assistant") {
       if (
         currentRetryOverCompletion(session, message, fact.runStatus?.attempt)
       ) {
         return false;
       }
-      replyBodies.set(session, message);
+      const progress = replies.get(session);
+      if (progress?.reply === message.id && progress.pendingRestart) {
+        progress.pendingRestart = false;
+        restart = !terminal;
+      }
+      rememberReplyBody(session, message, fact.runStatus?.attempt);
+    }
+    if (replacing) {
+      const previousParts = new Set(known.get(fact.id)?.parts);
+      for (const { id } of replacing.parts) previousParts.add(id);
+      for (const { id } of fact.parts) previousParts.add(id);
+      for (const partID of previousParts) {
+        const partKey = key(fact.id, partID);
+        view.parts.delete(partKey);
+        view.settling.delete(partKey);
+        endedParts.get(session)?.delete(partKey);
+        publication.discardText(session, fact.id, partID);
+        if (!fact.parts.length) {
+          // A bodyless upsert ordinarily means a header. Clear its old parts
+          // explicitly so this exact empty replacement cannot retain them.
+          publication.publish(session, {
+            op: "part.remove",
+            messageID: fact.id,
+            partID,
+          });
+        }
+      }
     }
     const mode = terminal ? "terminal" : repairing ? "full-point" : "live";
     // A committed prompt is literal input, never an appendable output.
@@ -1607,8 +1940,16 @@ export function createReportBridge(
         state: message.inbox ? "queued" : "started",
       }]);
     }
-    publishTranscript(session, { op: "message.upsert", message });
-    if (message.parts.length) {
+    const upsert = {
+      op: "message.upsert",
+      message,
+      ...(restart ? { restart: true } : {}),
+    } as const;
+    // An offscreen edit is normally retention-only, but this exact body was
+    // acquired by a page and must be numbered into that page's capture.
+    if (replacing) publication.publish(session, upsert);
+    else publishTranscript(session, upsert);
+    if (message.parts.length || replacing) {
       const { id, sourceOrder, time: { created } } = message;
       liveHelperLinks(session, id, message.parts, undefined, {
         id,
@@ -1620,7 +1961,9 @@ export function createReportBridge(
     for (const part of message.parts) {
       settleTrackedPart(session, view, message.id, part.id);
     }
-    const parts = known.get(message.id)?.parts ?? new Set<string>();
+    const parts = replacing
+      ? new Set<string>()
+      : known.get(message.id)?.parts ?? new Set<string>();
     for (const part of message.parts) parts.add(part.id);
     known.set(message.id, {
       id: message.id,
@@ -1666,12 +2009,14 @@ export function createReportBridge(
     }, view);
     publication.checkpoint(input.session);
     for (const fact of input.snapshot.messages) {
+      bumpMessageVersion(input.session, fact.id);
       publishMessage(input.session, fact, view);
     }
     helpers.confirm(input.session);
   }
   function transcriptChanges(input: TranscriptReport, view: Transcript): void {
     for (const fact of input.upsert?.messages ?? []) {
+      bumpMessageVersion(input.session, fact.id);
       publishMessage(input.session, fact, view);
     }
     for (const { message, part } of input.upsert?.parts ?? []) {
@@ -1680,6 +2025,7 @@ export function createReportBridge(
         part.revision !== undefined &&
         part.revision === previous?.revisions?.get(part.id)
       ) continue;
+      bumpMessageVersion(input.session, message);
       const projected = track(
         input.session,
         view,
@@ -1714,6 +2060,7 @@ export function createReportBridge(
       known.set(message, owner);
     }
     for (const { message, part } of input.remove?.parts ?? []) {
+      bumpMessageVersion(input.session, message);
       view.parts.delete(key(message, part));
       view.settling.delete(key(message, part));
       publishTranscript(input.session, {
@@ -1727,6 +2074,7 @@ export function createReportBridge(
       liveHelperLinks(input.session, message, [], part);
     }
     for (const message of input.remove?.messages ?? []) {
+      bumpMessageVersion(input.session, message);
       for (const id of view.parts.keys()) {
         if (id.startsWith(`[${JSON.stringify(message)},`)) {
           view.parts.delete(id);
@@ -1750,6 +2098,7 @@ export function createReportBridge(
     session: SessionID,
     invalid?: TranscriptReport["invalid"],
   ): void {
+    retirePageEdits(session);
     if (invalid && invalid.kind === undefined && invalid.from === undefined) {
       // A view-wide invalidation can precede stream closure. Drain the old
       // source on its matching replay epoch before starting the new epoch.
@@ -1879,10 +2228,20 @@ export function createReportBridge(
       tracked.open = false;
     }
   }
-  function transcriptState(input: TranscriptReport): void {
+  function transcriptState(
+    input: TranscriptReport,
+    cutAlreadyInvalidated: boolean,
+  ): void {
     const { state, session } = input;
     if (!state) return;
-    const { selection, revert, todos, diff } = state;
+    const { selection, revert, todos, diff, failure } = state;
+    if (failure) {
+      publication.publish(session, {
+        op: "session.error",
+        errorState: structuredClone(failure),
+        error: sessionErrorMessage(failure),
+      });
+    }
     if (selection) {
       const { agent, model, variant } = selection;
       publication.publish(session, {
@@ -1905,7 +2264,9 @@ export function createReportBridge(
         revert: next,
       });
       const invalidate = reverts.observe(session, next, "stream", true);
-      if (invalidate) sink.invalidate(publication.invalidate(session));
+      if (invalidate && !cutAlreadyInvalidated) {
+        sink.invalidate(publication.invalidate(session));
+      }
       if (
         invalidate || (publication.subscribed(session) &&
           JSON.stringify(previous?.revert) !== JSON.stringify(next))
@@ -1993,7 +2354,11 @@ export function createReportBridge(
       stream.sessions.add(session);
       let view = transcripts.get(session);
       if (view && view.stream !== input.stream && !input.snapshot) return;
+      for (const message of input.changed ?? []) {
+        publication.replay.observeWitness(session, message);
+      }
       if (view && view.stream !== input.stream && input.snapshot) {
+        retirePageEdits(session, view.stream);
         resumeTranscript(session, view);
       }
       if (!view || view.stream !== input.stream) {
@@ -2014,8 +2379,28 @@ export function createReportBridge(
       });
       transcriptAppend(session, view, input.append ?? []);
       transcriptEnded(session, view, input.ended ?? [], input.final);
-      transcriptState(input);
-      if (input.invalid) {
+      for (const reply of input.endedReplies ?? []) {
+        publication.replyEnded(session, reply);
+      }
+      for (const { message, part } of input.repair ?? []) {
+        repair?.request(session, message, part);
+      }
+      // A staged tail also trims held rows. Cut once before publishing the
+      // matching state so its event uses the post-invalidation clock.
+      const stagedTail = input.invalid?.kind === "tail" &&
+        input.invalid.from !== undefined &&
+        input.invalid.from === input.state?.revert?.boundaryID &&
+        !input.state?.cleared?.includes("revert");
+      if (stagedTail) {
+        view.invalid = true;
+        transcriptInvalid(session, input.invalid);
+      }
+      transcriptState(input, stagedTail);
+      if (
+        input.invalid && !stagedTail &&
+        !(input.invalid.kind === "edit" && input.invalid.from !== undefined &&
+          captureEdit(session, input.stream, input.invalid.from))
+      ) {
         view.invalid = true;
         transcriptInvalid(session, input.invalid);
       }
@@ -2797,6 +3182,7 @@ export function createReportBridge(
     permissionsCurrent,
     mergeListed,
     hasTranscriptSnapshot,
+    capturePageEdits,
     projectHeldPageMessage,
     recovery,
     releaseViewer,

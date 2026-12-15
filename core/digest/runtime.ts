@@ -4,12 +4,14 @@ import {
   type DiagnosticSink,
   isCancellation,
   latestTerminal,
+  type SessionMetadata,
 } from "@otk/protocol";
 import type { ServingDiagnostics } from "../diagnostics.ts";
 import type { OwnershipMap } from "../index/ownership.ts";
 import type { IndexStore } from "../index/store.ts";
 import type { InstanceRegistry, InstanceRuntime } from "../instances.ts";
 import { DigestBridge, type DigestBridgeOptions } from "./bridge.ts";
+import type { ReaderDeliveries } from "./protocol.ts";
 
 /** Composition of a single runtime's transport and generation-bound publications. */
 export class InstanceDigest {
@@ -23,7 +25,12 @@ export class InstanceDigest {
     options:
       & Pick<
         DigestBridgeOptions,
-        "provider" | "native" | "background" | "policy" | "reads"
+        | "provider"
+        | "native"
+        | "background"
+        | "managedReader"
+        | "policy"
+        | "reads"
       >
       & {
         /** V2's cache metadata may be older than the live row. */
@@ -38,6 +45,7 @@ export class InstanceDigest {
       provider: options.provider,
       native: options.native,
       background: options.background,
+      managedReader: options.managedReader,
       policy: options.policy,
       reads: options.reads,
       statePath: descriptor.digestStatePath,
@@ -49,13 +57,28 @@ export class InstanceDigest {
         (() => diagnostics.admission!(instance)),
       diagnostic: (error) =>
         diagnostic("warn", `session digest (${instance})`, error),
-      metadata: (entries) => {
-        this.#index?.upsertCatalog(entries, (entry, current) => {
+      metadata: (entries, terminalInventory, deliveries) => {
+        const index = this.#index;
+        if (!index) return;
+        const admitted = terminalInventory
+          ? entries.filter(({ id }) =>
+            !index.get(id)?.deleted &&
+            (!deliveries?.[id]?.existingOnly || !!index.getMetadata(id))
+          )
+          : entries;
+        index.upsertCatalog(admitted, (entry, current) => {
+          if (terminalInventory) {
+            return mergeTerminalInventory(
+              entry,
+              current,
+              deliveries?.[entry.id],
+            );
+          }
           if (!current) return entry;
           if (
             options.keepNewerMetadata && current.timeUpdated > entry.timeUpdated
           ) {
-            return {
+            return options.managedReader ? current : {
               ...current,
               activity: {
                 ...current.activity,
@@ -73,7 +96,9 @@ export class InstanceDigest {
               ...entry.activity,
               ...current.activity,
               ...latestTerminal(entry.activity, current.activity),
-              delivered: entry.activity?.delivered,
+              delivered: options.managedReader
+                ? current.activity?.delivered
+                : entry.activity?.delivered,
             },
           };
         });
@@ -112,6 +137,54 @@ export class InstanceDigest {
     if (this.#index) throw new Error("Instance digest index already bound");
     this.#index = index;
   }
+
+  /** Only derived helper evidence crosses into the native transcript owner. */
+  readonly helperEvidence: Pick<SessionIndexView, "helper" | "observeDigest"> =
+    {
+      helper: (id) => this.#index?.helper(id),
+      observeDigest: (listener) =>
+        this.#index?.observeDigest(listener) ?? (() => {}),
+    };
+}
+
+/** Historical rows enrich the canonical row before observers can grant a receipt. */
+function mergeTerminalInventory(
+  entry: SessionMetadata,
+  current: SessionMetadata | undefined,
+  patch: ReaderDeliveries[string] | undefined,
+): SessionMetadata {
+  if (!current) return mergeReaderDelivery(entry, patch);
+  if ("deleted" in current && current.deleted) return current;
+  if (patch?.existingOnly) return mergeReaderDelivery(current, patch);
+  const live = current.timeUpdated >= entry.timeUpdated;
+  return mergeReaderDelivery({
+    ...(live ? current : entry),
+    status: current.status,
+    retry: current.retry,
+    attention: current.attention,
+    activityAuthority: current.activityAuthority,
+    activity: {
+      ...current.activity,
+      ...latestTerminal(entry.activity, current.activity),
+    },
+  }, patch);
+}
+
+function mergeReaderDelivery(
+  row: SessionMetadata,
+  patch: ReaderDeliveries[string] | undefined,
+): SessionMetadata {
+  if (!patch) return row;
+  const { receipt } = patch;
+  if (
+    receipt && (receipt.parentID !== row.parentID ||
+      receipt.runID !== row.activity?.runID ||
+      receipt.terminal !== row.activity?.terminal)
+  ) return row;
+  const activity = { ...row.activity };
+  if (receipt) activity.delivered = receipt;
+  else delete activity.delivered;
+  return { ...row, activity };
 }
 
 type InboxReplay = {

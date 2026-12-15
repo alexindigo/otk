@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertMatch, assertRejects } from "@std/assert";
 import {
+  ascendingID,
   type OperationContext,
   OperationFailure,
+  type PromptInput,
   type ReceiptData,
 } from "@otk/protocol";
 import { V2Client } from "../client.ts";
@@ -311,16 +313,24 @@ function fixture(variant = "default", staleBusy = false) {
       );
     },
   );
+  const prompt = new V2Prompt(
+    () => client,
+    undefined,
+    undefined,
+    (sessionID, messageID) => {
+      submissions.push({ sessionID, messageID });
+      return Promise.resolve();
+    },
+  );
   return {
-    prompt: new V2Prompt(
-      () => client,
-      undefined,
-      undefined,
-      (sessionID, messageID) => {
-        submissions.push({ sessionID, messageID });
-        return Promise.resolve();
+    prompt: {
+      prompt(input: PromptInput, operation?: OperationContext) {
+        return prompt.prompt({
+          ...input,
+          messageID: input.messageID ?? ascendingID("msg"),
+        }, operation);
       },
-    ),
+    },
     submissions,
     client,
     calls,
@@ -781,4 +791,27 @@ Deno.test("a session without a model compares against native's own choice, so na
     }, undefined)).model,
     { providerID: "fake", id: "gpt-scripted" },
   );
+});
+
+Deno.test("callAction preserves operation origin so contract prompt.send records submitted origin", async () => {
+  const { callAction } = await import("../client.ts");
+  let observed: string | undefined;
+  await callAction(
+    {
+      signal: new AbortController().signal,
+      operation: {
+        intent: "intent-1",
+        origin: "composer",
+        beforeEffect: () => Promise.resolve(),
+        checkpoint: () => Promise.resolve(),
+        progress() {},
+        wait: <T>({ until }: { until: Promise<T> }) => until,
+      } as never,
+    },
+    (op) => {
+      observed = op.key?.origin;
+      return Promise.resolve();
+    },
+  );
+  assertEquals(observed, "composer");
 });

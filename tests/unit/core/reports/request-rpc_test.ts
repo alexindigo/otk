@@ -72,7 +72,10 @@ Deno.test("the browser RPC registry serves descendant report views without nativ
         },
       };
     },
-    registration: { kind: "test" },
+    registration: {
+      kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
     environment: { id: "place", epoch: 1, facets: {} },
     settings: {},
     publication: new TranscriptPublication({

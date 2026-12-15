@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { CommandOption } from "@otk/protocol";
+import type { CommandOptionFact } from "@otk/contract";
+
+type BuiltinCommand = CommandOptionFact & {
+  source: "builtin";
+  aliases: string[];
+};
 
 /** Native 2.2.6 app/TUI registrations. The app merges server commands first. */
-export function nativeCommands(): CommandOption[] {
+export function nativeCommands(): BuiltinCommand[] {
   const bound = (
     name: string,
     action: string,
     aliases: string[] = [],
-  ): CommandOption => ({
+  ): BuiltinCommand => ({
     name,
     action,
     aliases,
@@ -18,7 +23,7 @@ export function nativeCommands(): CommandOption[] {
     name: string,
     description: string,
     aliases: string[] = [],
-  ): CommandOption => ({
+  ): BuiltinCommand => ({
     name,
     description,
     aliases,

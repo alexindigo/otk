@@ -1,5 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { externalToolCommands } from "@otk/harness";
+import {
+  externalToolCommands,
+  type ExternalToolRegistration,
+  ExternalToolSignIns,
+} from "@otk/harness";
+
+export function placeToolSignIns(
+  tools: readonly ExternalToolRegistration[] | undefined,
+  generation: () => unknown,
+  changed: () => void,
+): ExternalToolSignIns | undefined {
+  return tools && new ExternalToolSignIns(tools, generation, changed);
+}
 
 export function hostExternalTools() {
   const home = Deno.env.get("HOME");

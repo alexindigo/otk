@@ -48,6 +48,8 @@ export interface StatusReport {
   state?: InstanceStatus;
   problem?: ContractFailure | null;
   capabilities?: readonly ReportedCapabilityName[];
+  /** Request event feeds, independent of callable capability declarations. */
+  requestFeeds?: readonly ReportedCapabilityName[];
   lifecycle?: LifecycleFacts;
   runtimeVersion?: string;
   readerSetupChanged?: true;
@@ -124,11 +126,17 @@ export interface TranscriptReport {
   remove?: TranscriptRemove;
   append?: TranscriptAppend[];
   ended?: TranscriptPartKey[];
+  /** Native completion of individual replies, not of their enclosing session. */
+  endedReplies?: string[];
   final?: {
     key: TranscriptPartKey;
     text: string;
     kind?: OpenValue<"text" | "reasoning">;
   }[];
+  /** Native bodies changed even though their full values are not available. */
+  changed?: string[];
+  /** The native producer observed a gap for these exact body parts. */
+  repair?: TranscriptPartKey[];
   state?: SessionStateFact;
   invalid?: TranscriptInvalid;
   delivered?: DeliveryFact[];

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { TurnTimingEvidence } from "@otk/harness";
+import type { QuestionStepTimingFact } from "@otk/contract";
 import { assistantSettled, millis, record } from "./map.ts";
 
 /** Scalar clocks only. Native streamed is the provider-body edge, not settlement. */
 export function timingEvidence(
   raw: unknown,
   migrated = false,
-): TurnTimingEvidence {
+): QuestionStepTimingFact {
   const message = record(raw), time = record(message.time);
   const start = millis(time.created),
     completed = time.completed == null ? undefined : millis(time.completed);
@@ -14,8 +14,8 @@ export function timingEvidence(
   const legacy = migrated && streamed === undefined;
   const terminal = legacy ||
     assistantSettled({ time, error: message.error, finish: message.finish });
-  const busy: TurnTimingEvidence["busy"] = [],
-    waits: TurnTimingEvidence["waits"] = [];
+  const busy: QuestionStepTimingFact["busy"] = [],
+    waits: QuestionStepTimingFact["waits"] = [];
   let incomplete = false;
   if (streamed !== undefined) busy.push({ start, end: streamed });
   for (const item of Array.isArray(message.content) ? message.content : []) {

@@ -149,7 +149,8 @@ function v2Port(world: World): Port {
   );
   return (input) => {
     world.attempts++;
-    return port.prompt(input);
+    assert(input.messageID);
+    return port.prompt({ ...input, messageID: input.messageID });
   };
 }
 

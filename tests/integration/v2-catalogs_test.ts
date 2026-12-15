@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { testPublication } from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
 import { assert, assertEquals, assertFalse, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import {
   discoverV2,
   HistoryReader,
-  OpencodeV2ServerAdapter,
+  registration,
   V2Client,
 } from "@otk/harness-opencode-v2-server";
 import {
@@ -80,8 +78,8 @@ for line in sys.stdin:
       const refreshed = Promise.withResolvers<void>();
       const parked = Promise.withResolvers<void>();
       let reads = 0;
-      const adapter = withTestReports(
-        OpencodeV2ServerAdapter,
+      const adapter = hostedFixture(
+        registration,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
@@ -89,13 +87,16 @@ for line in sys.stdin:
           digest: settings.digest,
           catalogs: settings.catalogs,
         },
+        {},
         testPublication(settings.messages),
         undefined,
         () => {},
         async (input, init) => {
           const path = new URL(String(input)).pathname;
           if (path === "/api/config" && reads === 1) {
-            adapter.catalogs!.catalogs.invalidate(native.directory, ["models"]);
+            adapter.native.catalogs!.catalogs.invalidate(native.directory, [
+              "models",
+            ]);
           }
           if (path === "/api/model" && ++reads === 2) {
             parked.resolve();
@@ -115,7 +116,7 @@ for line in sys.stdin:
         bootstrapComplete: () => {},
         invalidate: () => {},
       });
-      const catalogs = adapter.catalogs!.catalogs;
+      const catalogs = adapter.native.catalogs!.catalogs;
       const saved: string[] = [];
       catalogs.bindSnapshots({
         read: () =>
@@ -231,13 +232,18 @@ Deno.test({
         },
       });
       const target = await native.createSession(), settings = cfg();
-      const adapter = withTestReports(OpencodeV2ServerAdapter, {
-        serviceFile: native.serviceFile,
-        harness: settings.harness,
-        messages: settings.messages,
-        digest: settings.digest,
-        catalogs: settings.catalogs,
-      }, testPublication(settings.messages));
+      const adapter = hostedFixture(
+        registration,
+        {
+          serviceFile: native.serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+          digest: settings.digest,
+          catalogs: settings.catalogs,
+        },
+        {},
+        testPublication(settings.messages),
+      );
       resources().defer("catalog adapter", () => adapter.core.stop());
       await adapter.core.start({
         connection: () => {},
@@ -249,7 +255,7 @@ Deno.test({
         invalidate: () => {},
       });
       assertFalse(Object.hasOwn(adapter.capabilities, "resources"));
-      const services = adapter.catalogs!;
+      const services = adapter.native.catalogs!;
       const models = await adapter.capabilities.models!.listModels(target.id);
       const model = models.providers.find((provider) => provider.id === "fake")!
         .models.find((model) => model.id === "scripted")!;

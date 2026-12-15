@@ -1,44 +1,35 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { bounded } from "../../../tests/support/resources.ts";
-import { cfg } from "../../../tests/support/config.ts";
-import { Transcript } from "../transcript.ts";
-import type { V2Client } from "../client.ts";
+import { bounded, test } from "../../../tests/support/resources.ts";
+import { hostedTranscript } from "./hosted-transcript-fixture.ts";
 
-Deno.test("V2 retained failure anchor borrows caller cancellation without publishing a retired position", async () => {
+test("V2 retained failure anchor borrows caller cancellation without publishing a retired position", async function failureLifetime() {
   const entered = Promise.withResolvers<void>(),
     release = Promise.withResolvers<void>();
   const caller = new AbortController(), published: unknown[] = [];
   let anchorSignal: AbortSignal | undefined;
-  const transcript = new Transcript({
-    publication: testPublication(cfg().messages),
-    client: () =>
-      ({
-        failureFacts: () => ({ reason: "Native rejection" }),
-      }) as unknown as V2Client,
-    policy: cfg().messages,
-    facts: () =>
-      Promise.resolve({
-        source: "fixture",
-        contexts: {},
-        metadata: { boundaries: [] },
-      }),
-    sequence: (_input, signal) => {
-      anchorSignal = signal;
-      entered.resolve();
-      return new Promise((resolve, reject) => {
-        release.promise.then(() => resolve(42));
-        signal.addEventListener("abort", () => reject(signal.reason), {
-          once: true,
-        });
-      });
-    },
+  const { host: { core, native } } = await hostedTranscript(() => undefined, {
     content: (_id, op) => published.push(op),
-    diagnostic() {},
-    invalidated() {},
   });
-  transcript.subscriptions("opcv2-ses_failure", 1);
+  const { transcript } = native;
+  transcript.options.facts = function acquireFacts() {
+    return Promise.resolve({
+      source: "fixture",
+      contexts: {},
+      metadata: { boundaries: [] },
+    });
+  };
+  transcript.options.sequence = function acquireSequence(_input, signal) {
+    anchorSignal = signal;
+    entered.resolve();
+    return new Promise((resolve, reject) => {
+      release.promise.then(() => resolve(42));
+      signal.addEventListener("abort", () => reject(signal.reason), {
+        once: true,
+      });
+    });
+  };
+  core.subscriptions("opcv2-ses_failure", 1);
   const work = transcript.executionFailure(
     {
       id: "evt_anchor",
@@ -72,6 +63,5 @@ Deno.test("V2 retained failure anchor borrows caller cancellation without publis
   } finally {
     release.resolve();
     await work.catch(() => {});
-    await transcript.stop();
   }
 });
