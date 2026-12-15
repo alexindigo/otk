@@ -22,6 +22,7 @@ import {
   executionLabel,
   ExecutionPicker,
   ProfileActions,
+  ProfileDrainStatus,
   ProfileStatus,
   ProfileTemplateChanges,
 } from "./execution-cells.tsx";
@@ -129,6 +130,10 @@ export function ProgramExecutionSettings(props: {
     target: ProgramContainerAction,
   ): Promise<void>;
   onApplyTemplate(instance: string): Promise<void>;
+  onUpgrade?(instance: string): Promise<void>;
+  onDrain?(instance: string): Promise<void>;
+  onCancelDrain?(instance: string): Promise<void>;
+  onOpenDrain?(profile: ExecutionProfile): void;
   onProject(project: ExecutionState): void;
   onDetails?(failure: PublicFailure): void;
 }) {
@@ -139,32 +144,48 @@ export function ProgramExecutionSettings(props: {
     })),
     { scope: otherExecutionScope, name: "Other" },
   ];
+  const hasCurrentContainer = (profile: ExecutionProfile) => {
+    const state = profile.scope.kind === "project"
+      ? props.programs.effective(profile.scope.id)
+      : props.programs.execution(profile.scope);
+    return state?.desired.mode === "container";
+  };
   const actions = (profile?: ExecutionProfile) => (
     <Show when={profile}>
       {(row) => (
         <ProfileActions
           profile={row()}
           connected={props.connected}
+          hasCurrentTarget={hasCurrentContainer(row())}
           control={props.onAction}
+          drain={props.onDrain}
+          cancelDrain={props.onCancelDrain}
+          onOpenDrain={props.onOpenDrain}
           details={props.onDetails}
         />
       )}
     </Show>
   );
-  function templateChanges(profile?: ExecutionProfile) {
+  function templateChanges(profile?: ExecutionProfile, isCurrent = false) {
     return profile && (profile.templateChanged || profile.templateError)
       ? (
         <ProfileTemplateChanges
           profile={profile}
           connected={props.connected}
+          isCurrent={isCurrent}
           apply={props.onApplyTemplate}
+          upgrade={props.onUpgrade}
         />
       )
       : undefined;
   }
   const status = (profile?: ExecutionProfile, name = true) => (
     <Show when={props.showStatus}>
-      <ProfileStatus profile={profile} name={name} />
+      <ProfileStatus
+        profile={profile}
+        name={name}
+        onOpenDrain={props.onOpenDrain}
+      />
       <For
         each={profile?.instance ? props.instances(profile.instance) : []}
         keyed={(row) =>
@@ -174,17 +195,28 @@ export function ProgramExecutionSettings(props: {
       </For>
     </Show>
   );
-  function followup(profile?: ExecutionProfile) {
-    if (profile?.effectivePaths === undefined) return templateChanges(profile);
+  function followup(profile?: ExecutionProfile, isCurrent = false) {
+    if (!profile) return undefined;
+    const drain = profile.drain &&
+      (profile.drain.state === "starting" || profile.drain.state === "active" ||
+        profile.drain.state === "failed");
+    const changes = templateChanges(profile, isCurrent);
+    const hasPaths = profile.effectivePaths !== undefined;
+    if (!drain && !changes && !hasPaths) return undefined;
     return (
       <>
-        {templateChanges(profile)}
-        <ProfilePaths
-          profile={profile}
-          connected={props.connected}
-          editor={profilePathsEditor(props.programs, profile)}
-          placement="programs"
-        />
+        {drain ? <ProfileDrainStatus profile={profile} /> : undefined}
+        {changes}
+        {hasPaths
+          ? (
+            <ProfilePaths
+              profile={profile}
+              connected={props.connected}
+              editor={profilePathsEditor(props.programs, profile)}
+              placement="programs"
+            />
+          )
+          : undefined}
       </>
     );
   }
@@ -193,9 +225,13 @@ export function ProgramExecutionSettings(props: {
     projects: readonly ExecutionState[],
   ) =>
     props.programs.profiles().filter((profile) => {
+      const keepDrain = profile.drain?.state === "starting" ||
+        profile.drain?.state === "active" ||
+        profile.drain?.state === "failed";
       if (
         profile.scopes.length ||
-        profile.status === "stopped" && !profile.sessions
+        profile.status === "stopped" && !profile.sessions && !profile.staged &&
+          !keepDrain
       ) return false;
       if (
         profile.scope.kind === scope.kind && profile.scope.id === scope.id
@@ -253,7 +289,7 @@ export function ProgramExecutionSettings(props: {
                   }
                   status={status(profile())}
                   actions={actions(profile())}
-                  followup={followup(profile())}
+                  followup={followup(profile(), true)}
                 />
                 <For
                   each={retained(scope(), projects())}
@@ -265,12 +301,16 @@ export function ProgramExecutionSettings(props: {
                       subordinate
                       target={
                         <span class="otk-control-label">
-                          Existing sessions only
+                          {profile().staged
+                            ? (profile().drain?.state === "failed"
+                              ? "Upgrade failed"
+                              : "Starting upgrade...")
+                            : "Existing sessions only"}
                         </span>
                       }
                       status={status(profile(), false)}
                       actions={actions(profile())}
-                      followup={followup(profile())}
+                      followup={followup(profile(), false)}
                     />
                   )}
                 </For>
@@ -297,7 +337,7 @@ export function ProgramExecutionSettings(props: {
                           </>
                         }
                         status={status(profile())}
-                        followup={followup(profile())}
+                        followup={followup(profile(), true)}
                         actions={
                           <>
                             {actions(profile())}
@@ -318,8 +358,8 @@ export function ProgramExecutionSettings(props: {
         </For>
       </ExecutionList>
       <p class="otk-execution-meta">
-        Changes apply to new sessions. Existing sessions stay where they run; a
-        container is never stopped for you.
+        Changes apply to new sessions. Existing sessions stay until Upgrade
+        &amp; drain moves them as they idle.
       </p>
     </section>
   );

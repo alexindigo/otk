@@ -71,6 +71,7 @@ export interface ProjectSessionsProps {
       "directory" | "owner" | "ownerKind" | "ownerSource"
     >,
   ): import("@otk/client").ExecutionIndicator | undefined;
+  onOpenOwnerDrain?(owner: import("@otk/client").ExecutionIndicator): void;
   entry?(id: string): IndexEntry | undefined;
   query: string;
   onSearch(value: string): void;
@@ -403,7 +404,11 @@ export default function ProjectSessions(
                           <Show when={props.executionOwner?.(session())}>
                             {(owner) => (
                               <MetaItem rank={1}>
-                                <OwnerIndicator small owner={owner()} />
+                                <OwnerIndicator
+                                  small
+                                  owner={owner()}
+                                  onOpenDrain={props.onOpenOwnerDrain}
+                                />
                               </MetaItem>
                             )}
                           </Show>
