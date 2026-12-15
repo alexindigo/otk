@@ -5,13 +5,14 @@ import { DatabaseSync } from "node:sqlite";
 import { OtkDb, seenMigrations } from "@otk/store";
 import { openApplicationStore } from "../../../core/application-store.ts";
 import { parseMigrationArgs } from "../../../tools/migrations/cli.ts";
+import { nativeCommand } from "../../support/native-environment.ts";
 import { tempDir, test } from "../../support/resources.ts";
 import scenario from "../../fixtures/reference-migration.json" with {
   type: "json",
 };
 
 async function run(state: string, tool: string, ...args: string[]) {
-  const output = await new Deno.Command(Deno.execPath(), {
+  const output = await nativeCommand(Deno.execPath(), {
     args: [
       "run",
       "-A",
@@ -22,7 +23,6 @@ async function run(state: string, tool: string, ...args: string[]) {
       state,
       ...args,
     ],
-    clearEnv: true,
     env: {
       HOME: state,
       TMPDIR: Deno.env.get("TMPDIR")!,

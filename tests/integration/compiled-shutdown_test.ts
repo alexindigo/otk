@@ -15,14 +15,8 @@ import { nativeAdapterEnv } from "../support/config.ts";
 
 async function launch(oc: TestNative, port: number, level = "info") {
   const binary = await preparedBinary();
-  const env = Object.fromEntries(
-    Object.entries(Deno.env.toObject()).filter(([key]) =>
-      !key.startsWith("OTK_")
-    ),
-  );
   const owner = ownedProcess(binary, [], {
     env: {
-      ...env,
       ...nativeAdapterEnv,
       OTK_AUTH_TYPE: "none",
       OTK_LOG_LEVEL: level,

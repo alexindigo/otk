@@ -54,7 +54,6 @@ export class OpencodeV2Test implements NativeFixture {
       test.root = await tempDir("oc-v2-");
       test.directory = join(test.root, "project");
       const env: Record<string, string> = {
-        ...Deno.env.toObject(),
         OPENCODE_CONFIG_PROJECT_DISABLE: "1",
         OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1",
         OPENCODE_DISABLE_EXTERNAL_SKILLS: "1",
@@ -80,6 +79,7 @@ export class OpencodeV2Test implements NativeFixture {
       await Deno.mkdir(test.directory);
       const git = await new Deno.Command("git", {
         args: ["init", "-b", "master", test.directory],
+        clearEnv: true,
         env,
         stdout: "null",
         stderr: "piped",

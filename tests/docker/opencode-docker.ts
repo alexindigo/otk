@@ -2106,11 +2106,6 @@ Deno.test("Docker V2 reattach retries temporary registration failure after OTK r
         log: { level: "info" },
       }),
     );
-    const env = Object.fromEntries(
-      Object.entries(Deno.env.toObject()).filter(([key]) =>
-        !key.startsWith("OTK_")
-      ),
-    );
     const { child, stop } = ownedProcess(
       Deno.execPath(),
       [
@@ -2122,7 +2117,12 @@ Deno.test("Docker V2 reattach retries temporary registration failure after OTK r
       ],
       {
         cwd: fromFileUrl(new URL("../../", import.meta.url)),
-        env: { ...env, OTK_CONFIG: overlay, TMPDIR: root },
+        env: {
+          OTK_CONFIG: overlay,
+          TMPDIR: root,
+          XDG_RUNTIME_DIR: Deno.env.get("XDG_RUNTIME_DIR"),
+          DBUS_SESSION_BUS_ADDRESS: Deno.env.get("DBUS_SESSION_BUS_ADDRESS"),
+        },
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
@@ -2731,6 +2731,7 @@ Deno.test("Other starts on explicit use with live shared config and private reta
           directory: project,
           db: "",
           url: "http://127.0.0.1:1",
+          discoveryEnv: a.discoveryEnv,
         },
         {},
         { container: true },

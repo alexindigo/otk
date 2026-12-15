@@ -2,6 +2,7 @@
 import { assertEquals, assertStringIncludes } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { nativeAdapterEnv } from "../../support/config.ts";
+import { nativeCommand } from "../../support/native-environment.ts";
 import { bounded, resources, tempDir, test } from "../../support/resources.ts";
 
 test("the OTK process refuses the same state and its lock is released after a crash", async () => {
@@ -26,13 +27,12 @@ test("the OTK process refuses the same state and its lock is released after a cr
   });
 
   function launch(): Deno.ChildProcess {
-    const child = new Deno.Command(Deno.execPath(), {
+    const child = nativeCommand(Deno.execPath(), {
       args: [
         "run",
         "-A",
         fromFileUrl(new URL("../../../main.ts", import.meta.url)),
       ],
-      clearEnv: true,
       env: {
         ...nativeAdapterEnv,
         HOME: root,

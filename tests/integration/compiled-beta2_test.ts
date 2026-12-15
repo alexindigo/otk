@@ -3,6 +3,7 @@ import { derivedValue } from "@otk/protocol";
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { preparedBinary } from "../support/prepared-binaries.ts";
+import { nativeCommand } from "../support/native-environment.ts";
 import { createDirectoryCatalogs } from "@otk/client";
 import {
   createCatalogCodecs,
@@ -85,7 +86,7 @@ test("compiled beta.2 contracts upgrade beta.1 off-source and publish real catal
   await native.restart();
   const state = join(root, "state");
   const original = await beta1State(state, session.nativeID);
-  const migration = await new Deno.Command(binary, {
+  const migration = await nativeCommand(binary, {
     args: ["migrate", migrationFixture.legacy, "--state", state, "--apply"],
     cwd: root,
   }).output();
@@ -106,18 +107,13 @@ test("compiled beta.2 contracts upgrade beta.1 off-source and publish real catal
   );
   const operatorText = await Deno.readTextFile(overlay);
   const run = async () => {
-    const env = Object.fromEntries(
-      Object.entries(Deno.env.toObject()).filter(([key]) =>
-        !key.startsWith("OTK_")
-      ),
-    );
-    Object.assign(env, {
+    const env = {
       ...nativeAdapterEnv,
       OTK_CONFIG: overlay,
       DENO_DIR: join(root, `empty-${crypto.randomUUID()}`),
       DENO_NO_REMOTE: "1",
       TMPDIR: Deno.env.get("TMPDIR")!,
-    });
+    };
     let log = "";
     const logPath = join(root, `runtime-${crypto.randomUUID()}.log`);
     resources().evidence(
