@@ -73,6 +73,10 @@ export function isProviderAuthError(error: unknown): boolean {
     (error instanceof AdapterFailure && error.code === "provider-auth");
 }
 
+export function isSessionNotFoundError(error: unknown): boolean {
+  return error instanceof AcpError && error.code === -32002;
+}
+
 export function nativeFailure(
   error: unknown,
   dispatched: boolean,
