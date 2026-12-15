@@ -1,20 +1,44 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  MAX_SESSION_LIST_SIZE,
-  SESSION_LIST_SIZE,
-  type SessionListInput,
-  sessionListKey,
-} from "@otk/protocol";
-import {
-  HarnessError,
-  type SessionListResult,
-  settleSessionListRead,
-} from "@otk/harness";
+import type { SessionsListInput } from "@otk/contract";
+import { HarnessError } from "@otk/harness";
+import { settleSessionListRead } from "./generation-read.ts";
 import type { Client } from "./client.ts";
 import type { DigestNativeDb } from "./digest-db.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { mapIndex } from "./map.ts";
 import type { Session } from "./types.ts";
+
+const DEFAULT_LIST_LIMIT = 20;
+const MAX_LIST_LIMIT = 200;
+
+export interface SessionListInput {
+  directory: string;
+  parentID?: string | null;
+  query?: SessionsListInput["query"];
+  before?: SessionsListInput["cursor"];
+  limit?: SessionsListInput["limit"];
+}
+
+export interface SessionListResult {
+  items: ReturnType<typeof mapIndex>[];
+  older: string | null;
+  generation: string;
+}
+
+/** The scope includes the native parent selection, search and page boundary. */
+function sessionListKey(input: SessionListInput): string {
+  return JSON.stringify([
+    input.directory,
+    input.parentID === undefined
+      ? ["all"]
+      : input.parentID === null
+      ? ["roots"]
+      : ["parent", input.parentID],
+    input.query ?? "",
+    input.limit ?? DEFAULT_LIST_LIMIT,
+    input.before ?? null,
+  ]);
+}
 
 /** Coverage belongs to source pages, never to hydrated index membership. */
 export class SessionLists {
@@ -58,9 +82,9 @@ export class SessionLists {
     wait: <T>(value: Promise<T>) => Promise<T>,
     generation: string,
   ): Promise<SessionListResult> {
-    const limit = input.limit ?? SESSION_LIST_SIZE;
+    const limit = input.limit ?? DEFAULT_LIST_LIMIT;
     if (
-      !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_SESSION_LIST_SIZE
+      !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT
     ) {
       throw new HarnessError("params", "Invalid session list size");
     }

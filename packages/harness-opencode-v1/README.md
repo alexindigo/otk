@@ -23,17 +23,17 @@ unacknowledged. The private digest index stores receipt scalars and resumable
 coverage only, never legacy envelope bodies. Source/revision-fenced backfill
 shares the existing SQLite owner, read admission and credited publication.
 
-`V1RecordRetention` owns the versioned V1 request/outcome and retry schema.
-Application composition injects an isolated `PluginStorage` through
-`storage(storage)` before startup; values persist through OTK restarts in the
-existing OTK database, never in the native database. Other plugins cannot read
-or overwrite this namespace. Standalone adapters without injection retain only
-process-local records. Timeline reads are bounded and merge with native pages
-without changing native continuation semantics. Active retry status remains
-separate from historical retry records and their provider action links. Request
-observations from native inventories and live asks share retention; richer raw
-asks and terminal outcomes cannot be downgraded by later inventories. Outcome
-summaries use the requested tool/target or question header/text, not IDs.
+`V1RecordRetention` owns the versioned V1 request/outcome and retry schema. The
+contract host supplies instance-scoped `Context.storage` before startup. Values
+persist through OTK restarts in OTK's storage for the adapter, separate from the
+native database. Other adapters cannot read or overwrite this namespace.
+Standalone adapters without storage retain only process-local records. Timeline
+reads are bounded and merge with native pages without changing native
+continuation semantics. Active retry status remains separate from historical
+retry records and their provider action links. Request observations from native
+inventories and live asks share retention; richer raw asks and terminal outcomes
+cannot be downgraded by later inventories. Outcome summaries use the requested
+tool/target or question header/text, not IDs.
 
 `request-failure.ts` selects public native error facts and constructs retained
 failure records. Prompt rejection and asynchronous `session.error` use the same

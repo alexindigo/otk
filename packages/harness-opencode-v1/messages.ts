@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError, imageEncodedLimit } from "@otk/harness";
+import { HarnessError } from "@otk/harness";
+import { imageEncodedLimit } from "./image-reads.ts";
 import type { NativeReadLane } from "./readiness.ts";
 import type { Client } from "./client.ts";
 import type { Info, RawPart } from "./types.ts";

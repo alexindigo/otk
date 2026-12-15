@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { DiagnosticSink } from "@otk/protocol";
-import type { AgentsCapability } from "@otk/harness";
-import type { AgentColor, CatalogAgent } from "@otk/protocol";
+import type { CatalogSnapshotValues } from "@otk/contract";
 import type { DirectoryCatalogs } from "./catalogs.ts";
 import type { Client } from "./client.ts";
 import type { Directory } from "./directory.ts";
+type CatalogAgent = CatalogSnapshotValues["agents"][number];
+type AgentColor = NonNullable<CatalogAgent["color"]>;
 export interface Agent {
   name: string;
   description?: string | null;
@@ -33,12 +33,7 @@ export function agents(
   client: Client,
   directory: Directory,
   catalogs?: DirectoryCatalogs,
-): AgentsCapability & {
-  catalogAgents(
-    id: string,
-    signal?: AbortSignal,
-  ): Promise<readonly CatalogAgent[]>;
-} {
+) {
   async function catalogAgents(
     sessionID: string,
     signal?: AbortSignal,
@@ -58,7 +53,11 @@ export function agents(
   }
   return {
     catalogAgents,
-    async listAgents(sessionID, primary = false, signal) {
+    async listAgents(
+      sessionID: string,
+      primary = false,
+      signal?: AbortSignal,
+    ) {
       const values = await catalogAgents(sessionID, signal);
       return values.filter((agent) => primary ? agent.primary : agent.mention)
         .map(({ primary: _primary, mention: _mention, ...agent }) => agent);
@@ -120,7 +119,11 @@ export class AgentColors {
     ) => void = () => {},
     readonly scope: () => object | undefined = () => undefined,
     readonly catalogs?: DirectoryCatalogs,
-    readonly diagnostic: DiagnosticSink = () => {},
+    readonly diagnostic: (
+      level: "warn",
+      message: string,
+      cause?: unknown,
+    ) => void = () => {},
   ) {}
   get(directory?: string): Promise<Map<string, AgentColor>> {
     if (this.catalogs && directory === undefined) {

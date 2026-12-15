@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { SessionListResult } from "@otk/harness";
-import type { ContentSession, SessionListInput } from "@otk/protocol";
+import type { ContentSession } from "@otk/protocol";
+import type { SessionListInput, SessionListResult } from "./session-lists.ts";
 import type {
   ContractFailure,
   SessionID,

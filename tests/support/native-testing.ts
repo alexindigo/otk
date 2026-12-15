@@ -4,9 +4,9 @@ import { testPublication, withTestReports } from "./transcript-publication.ts";
 import type { Harness } from "@otk/harness";
 import {
   indexBackground,
-  opencodeV1ReadCodecs,
   registration as v1Registration,
 } from "@otk/harness-opencode-v1";
+import { v1ReadCodecs } from "../../core/digest/v1-read-codecs.ts";
 import {
   opencodeV2ReadCodecs,
   OpencodeV2ServerAdapter,
@@ -110,7 +110,7 @@ export function nativeDigest(
     }
     : {
       provider: native.kind,
-      reads: opencodeV1ReadCodecs,
+      reads: v1ReadCodecs,
       native: config,
       ...(withReader && { background: indexBackground(config) }),
     };

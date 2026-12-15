@@ -1002,7 +1002,7 @@ for (const target of [undefined, "/shared"]) {
         worktree: "/two",
         sandboxes: ["/shared"],
       }]);
-      const emitted: import("@otk/harness").ProjectSeed[] = [];
+      const emitted: import("../project-facts.ts").ProjectSeed[] = [];
       const result = await f.sink.projects(
         new AbortController().signal,
         (page) => {

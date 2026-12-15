@@ -1,25 +1,37 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { nativeCommandModel, nativeVariant } from "./selection.ts";
-import { type CommandsCapability, HarnessError } from "@otk/harness";
-import type { CommandOption } from "@otk/protocol";
+import { HarnessError } from "@otk/harness";
+import type { CommandsRunInput } from "@otk/contract";
 import type { AttachmentPolicy } from "./native-policies.ts";
-import type { Client } from "./client.ts";
+import type { Client, NativeOperation } from "./client.ts";
+import type { HistoryPart } from "./history-types.ts";
 import type { Directory } from "./directory.ts";
 import { awaitLaunch, type Launch } from "./shell.ts";
 import { mapPromptParts } from "./prompt.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import type { DirectoryCatalogs } from "./catalogs.ts";
-import { nativeCommands } from "./command-vocabulary.ts";
+import { type NativeCommand, nativeCommands } from "./command-vocabulary.ts";
 import { submissionID } from "./submission-id.ts";
+import type { NativeSelection, NativeSubmissionReceipt } from "./submission.ts";
+
+interface NativeCommandInput
+  extends
+    Pick<CommandsRunInput, "arguments" | "command" | "skill">,
+    NativeSelection {
+  sessionID: string;
+  messageID?: string;
+  parts?: Extract<HistoryPart, { kind: "file" }>[];
+}
+
 export function commands(
   client: Client,
   directory: Directory,
   launch: Launch,
   catalogs?: DirectoryCatalogs,
   policy?: AttachmentPolicy,
-): import("./client.ts").NativeActions<CommandsCapability> {
+) {
   return {
-    async listCommands(sessionID, signal) {
+    async listCommands(sessionID: string, signal?: AbortSignal) {
       const dir = await directory.resolve(sessionID, signal);
       if (catalogs) {
         const [commands, skills] = await Promise.all([
@@ -41,7 +53,10 @@ export function commands(
       ]);
       return mergeCommands(mapCommands(commands), skills);
     },
-    async command(input, operation) {
+    async command(
+      input: NativeCommandInput,
+      operation?: NativeOperation,
+    ): Promise<NativeSubmissionReceipt> {
       const messageID = input.messageID ?? submissionID();
       const dir = await directory.resolve(input.sessionID);
       if (input.skill) {
@@ -98,11 +113,11 @@ export function commands(
 }
 export function mapCommands(
   commands: { name: string; description?: string; source?: string }[],
-): CommandOption[] {
+): NativeCommand[] {
   return [
     ...commands.filter((command) => command.source !== "skill").map((
       command,
-    ): CommandOption => ({
+    ): NativeCommand => ({
       name: command.name,
       description: command.description,
       aliases: [],
@@ -117,12 +132,12 @@ function skillConflict(name: string): string {
   return `Shadowed by the server command /${name} in opencode 1.x`;
 }
 export function mergeCommands(
-  commands: CommandOption[],
+  commands: NativeCommand[],
   skills: { name: string; description?: string }[],
-): CommandOption[] {
+): NativeCommand[] {
   return [
     ...commands,
-    ...skills.map((skill): CommandOption => ({
+    ...skills.map((skill): NativeCommand => ({
       name: skill.name,
       description: skill.description,
       aliases: [],

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ModelsCapability } from "@otk/harness";
-import { type ModelCatalog, OperationFailure } from "@otk/protocol";
+import type { CatalogSnapshotValues } from "@otk/contract";
+import { OperationFailure } from "@otk/protocol";
 import { Client } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import type { DirectoryCatalogs } from "./catalogs.ts";
+type ModelCatalog = CatalogSnapshotValues["models"];
 
 /** Connected metadata from GET /config/providers on supported stock 1.x natives. */
 export interface Providers {
@@ -30,9 +31,12 @@ export function models(
   client: Client,
   directory: Directory,
   catalogs?: DirectoryCatalogs,
-): ModelsCapability {
+) {
   return {
-    async listModels(sessionID, signal) {
+    async listModels(
+      sessionID: string,
+      signal?: AbortSignal,
+    ): Promise<ModelCatalog> {
       signal?.throwIfAborted();
       const path = await directory.resolve(sessionID, signal);
       signal?.throwIfAborted();

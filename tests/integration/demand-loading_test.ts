@@ -16,7 +16,8 @@ import { providerAreaPath } from "../../core/digest/provider-area.ts";
 import { sessionListReadCodec } from "@otk/harness";
 import { coreBackendFixture } from "../support/core-backend.ts";
 import { startWithManualWorkerClock } from "../fixtures/core/manual-worker-clock.ts";
-import { opencodeV1ReadCodecs, registration } from "@otk/harness-opencode-v1";
+import { registration } from "@otk/harness-opencode-v1";
+import { v1ReadCodecs } from "../../core/digest/v1-read-codecs.ts";
 
 // The native's project directory exists: a missing one has no known repository.
 const idle = Deno.makeTempDirSync({ prefix: "demand-project-" });
@@ -41,7 +42,7 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
   const bridge = new DigestBridge({
     statePath: join(native.root, "prefetch-state"),
     provider: "opencode-v1",
-    reads: opencodeV1ReadCodecs,
+    reads: v1ReadCodecs,
     native: {
       harness: native.settings.harness,
       index: native.settings.index,

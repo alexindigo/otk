@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { QuestionRequest, SessionLookup } from "@otk/protocol";
-import { HarnessError, type QuestionsCapability } from "@otk/harness";
+import type { QuestionRequest, SessionLookup } from "./pending-facts.ts";
+import { HarnessError } from "@otk/harness";
 import type { QuestionsCapability as ContractQuestions } from "@otk/contract";
 import type { Client, NativeRequestOptions } from "./client.ts";
 import type { Directory } from "./directory.ts";
@@ -15,7 +15,7 @@ export function questions(
   entry: SessionLookup,
   pending: PendingQuestions,
   inventory?: (directory: string, signal?: AbortSignal) => Promise<unknown>,
-): QuestionsCapability & { contract: ContractQuestions } {
+) {
   const ensure = async (dir: string, signal?: AbortSignal) => {
     if (pending.known(dir)) return;
     if (inventory) {
@@ -113,7 +113,7 @@ export function questions(
         );
         return {};
       },
-    },
+    } satisfies ContractQuestions,
   };
 }
 export function mapQuestion(raw: RawQuestion): QuestionRequest {

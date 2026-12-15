@@ -50,7 +50,7 @@ import type {
 import { harnessDb, type OpencodeV1AdapterConfig } from "./config.ts";
 import { indexBackground } from "./digest.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
-import { parseDiff } from "@otk/content";
+import { nativeDiff } from "./native-diff.ts";
 import { type Capabilities, type DigestPort, HarnessError } from "@otk/harness";
 import {
   Client,
@@ -145,6 +145,7 @@ import { CatalogExecutor } from "./catalog-executor.ts";
 import { contractReads, directoryCatalog } from "./contract-reads.ts";
 import { contractActions, type NativePorts } from "./contract-actions.ts";
 import { type PendingQuestion, PendingQuestions } from "./pending-questions.ts";
+import type { QuestionRequest } from "./pending-facts.ts";
 const BOOTSTRAP_EVENT_LIMIT = 128;
 const BOOTSTRAP_TEXT_BUDGET = 4 * 1024 * 1024;
 type ObservedExecution = { key: string; generation: number; startedAt: number };
@@ -1633,7 +1634,7 @@ export class OpencodeV1Adapter implements Adapter {
     const previous = this.#revertRecords.get(id);
     if (previous?.boundaryID === session.revert.messageID) {
       const files = session.revert.diff
-        ? parseDiff(session.revert.diff)
+        ? nativeDiff(session.revert.diff)
         : mapDiffs(session.summary?.diffs || []);
       return {
         ...await previous.record,
@@ -1724,7 +1725,7 @@ export class OpencodeV1Adapter implements Adapter {
       }
     }
     const files = session.revert!.diff
-      ? parseDiff(session.revert!.diff)
+      ? nativeDiff(session.revert!.diff)
       : mapDiffs(session.summary?.diffs || []);
     return {
       boundaryID,
@@ -2738,7 +2739,7 @@ export class OpencodeV1Adapter implements Adapter {
   }
   #question(
     id: string,
-    request?: import("@otk/protocol").QuestionRequest,
+    request?: QuestionRequest,
     directory?: string,
   ): void {
     if (request) {

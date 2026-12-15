@@ -33,3 +33,8 @@ export interface DigestPolicy {
   retryms: number;
   busyms: number;
 }
+
+/** Retain amortized SQL reads when a configured batch must yield mid-scan. */
+export function digestRowFloor(policy: Pick<DigestPolicy, "batch">): number {
+  return Math.max(1, Math.ceil(policy.batch / 8));
+}

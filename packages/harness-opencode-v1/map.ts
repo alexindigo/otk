@@ -4,11 +4,11 @@ import type {
   FileDiff,
   Message,
   Part,
-  PermissionRequest,
   RunStatus,
 } from "@otk/protocol";
 import type { SessionMetadata } from "@otk/protocol";
-import { markdown, parseDiff } from "@otk/content";
+import { markdown } from "@otk/content";
+import { nativeDiff } from "./native-diff.ts";
 import { mapTool } from "./map-tools.ts";
 import {
   activityBody,
@@ -18,14 +18,12 @@ import {
   recordPart,
   sourceRef,
 } from "./records.ts";
-import {
-  fileImagePartID,
-  promptTextBlocks,
-  referenceSources,
-} from "@otk/protocol";
+import { promptTextBlocks, referenceSources } from "@otk/protocol";
+import { fileImagePartID } from "./image-reads.ts";
 import { outcomeTime } from "./native-outcome-time.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { permissionOptions } from "./permissions.ts";
+import type { PermissionRequest } from "./pending-facts.ts";
 import type {
   Info,
   RawDiff,
@@ -447,7 +445,7 @@ export function textCheckpoint(
 export function mapDiffs(diffs: RawDiff[]): FileDiff[] {
   return diffs.flatMap((diff) => {
     if (diff.patch) {
-      return parseDiff(diff.patch).map((file) => ({
+      return nativeDiff(diff.patch).map((file) => ({
         ...file,
         path: diff.file || file.path,
         status: diff.status || file.status,
@@ -486,7 +484,7 @@ export function mapPermission(
         cwd: text("cwd"),
       }
       : request.permission === "edit" && text("diff")
-      ? { kind: "edit", files: parseDiff(text("diff")!) }
+      ? { kind: "edit", files: nativeDiff(text("diff")!) }
       : { kind: "generic", summary: request.patterns.join(", ") },
   };
 }

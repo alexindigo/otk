@@ -10,17 +10,17 @@ import type {
   SessionGetResult,
 } from "@otk/contract";
 import { NATIVE_SCAN_ROWS } from "./messages.ts";
-import {
-  type DigestBoundary,
-  HarnessError,
-  QuestionTurnWatch,
-  type TranscriptMetadata,
-} from "@otk/harness";
+import { HarnessError } from "@otk/harness";
+import { QuestionTurnWatch } from "./question-turns.ts";
+import type {
+  DigestBoundary,
+  LatestPrompt,
+  TranscriptMetadata,
+} from "./transcript-metadata.ts";
 import {
   type ContentSession,
   type ContextMessage,
   isRealPrompt,
-  type LatestPrompt,
   MAX_MESSAGE_CURSOR_LENGTH,
   type Message,
   MESSAGE_PAGE_SIZE,

@@ -5,8 +5,8 @@ import {
   Client,
   DirectoryCatalogs,
   type OpencodeV1Config,
-  opencodeV1ReadCodecs,
 } from "@otk/harness-opencode-v1";
+import { v1ReadCodecs } from "../../../core/digest/v1-read-codecs.ts";
 import { OperationFailure } from "@otk/protocol";
 import { DigestBridge } from "../../../core/digest/bridge.ts";
 import type { ToWorker } from "../../../core/digest/protocol.ts";
@@ -259,7 +259,7 @@ async function isolatedCatalog(
     provider: "opencode-v1",
     native,
     policy: { ...settings.digest, cpu: 1, memoryreserve: 0 },
-    reads: opencodeV1ReadCodecs,
+    reads: v1ReadCodecs,
     publish: () => {},
   });
   resources().defer("digest bridge", () => bridge.stop());

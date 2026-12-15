@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DatabaseSync } from "node:sqlite";
-import type { ProjectIdentityFact, ProjectSeed } from "@otk/harness";
-import type { ProjectTopology } from "@otk/protocol";
+import type {
+  ProjectIdentityFact,
+  ProjectSeed,
+  ProjectTopology,
+} from "./project-facts.ts";
 import { runningDirectories } from "./db-hints.ts";
 import {
   nativeProjectMetadata,

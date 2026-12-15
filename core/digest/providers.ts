@@ -14,9 +14,9 @@ import {
   type OpencodeV1DigestReadiness,
   OpencodeV1DigestSink,
   type OpencodeV1DigestStorage,
-  opencodeV1IsolatedReads,
-  opencodeV1ReadCodecs,
+  opencodeV1IsolatedModelRead,
 } from "@otk/harness-opencode-v1";
+import { v1ReadCodecs } from "./v1-read-codecs.ts";
 import {
   opencodeV2DigestMigrations,
   OpencodeV2DigestSink,
@@ -76,8 +76,8 @@ export function selectDigestProvider(
     }
   >([["opencode-v1", {
     migrations: opencodeV1DigestMigrations,
-    reads: opencodeV1ReadCodecs as ProviderReadCodecs,
-    isolatedReads: opencodeV1IsolatedReads,
+    reads: v1ReadCodecs,
+    isolatedReads: new Set([opencodeV1IsolatedModelRead]),
     helperOnMessages: true,
     create: (
       policy: DigestPolicy,

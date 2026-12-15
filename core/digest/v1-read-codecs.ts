@@ -8,16 +8,11 @@ import {
   imageAttachmentCodec,
   imageListCodec,
   type ProviderReadCodecs,
-  type ProviderReadKinds,
   sessionListReadCodec,
 } from "@otk/harness";
 
-/** These reads have separate native capacity and never borrow digest idle slots. */
-export const opencodeV1IsolatedReads: ReadonlySet<keyof ProviderReadKinds> =
-  new Set(["catalog.models"]);
-
-/** Codecs matching this native sink's selected transient readers. */
-export const opencodeV1ReadCodecs: ProviderReadCodecs = {
+/** Compatibility codecs for V1 transient results on the OTK worker transport. */
+export const v1ReadCodecs: ProviderReadCodecs = {
   "catalog.project": arrayReadCodec(),
   "catalog.repository": arrayReadCodec(),
   "identity.batch": identityReadCodec,

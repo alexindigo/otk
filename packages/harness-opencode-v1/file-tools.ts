@@ -6,7 +6,7 @@ import type {
   FileToolCall,
   ToolBase,
 } from "@otk/protocol";
-import { parseDiff } from "@otk/content";
+import { nativeDiff } from "./native-diff.ts";
 import type { RawPart } from "./types.ts";
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value)
@@ -52,7 +52,7 @@ export function mapFileTool(
       tool: "edit",
       path,
       files: text(metadata.diff)
-        ? parseDiff(text(metadata.diff)).map((file) => ({
+        ? nativeDiff(text(metadata.diff)).map((file) => ({
           ...file,
           path: path || file.path,
         }))
@@ -89,7 +89,7 @@ export function mapFileTool(
             ? "modified"
             : "unknown";
           return text(file.patch)
-            ? parseDiff(text(file.patch)).map((diff) => ({
+            ? nativeDiff(text(file.patch)).map((diff) => ({
               ...diff,
               path: destination || diff.path,
               oldPath: status === "moved"

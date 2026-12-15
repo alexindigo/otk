@@ -2,7 +2,6 @@
 import type { OpencodeV1Config } from "./config.ts";
 import type { Call, ContractFailure } from "@otk/contract";
 import {
-  boundImageResponse,
   HarnessError,
   isSessionNotFound,
   markSessionNotFound,
@@ -42,6 +41,28 @@ export function refuseAction(code: string, reason: string): never {
 
 export function unknownAction(code: string): never {
   throw new OperationFailure("unknown", code, undefined);
+}
+
+export function imageTooLarge(): never {
+  throw new OperationFailure("rejected", "image-too-large", undefined);
+}
+
+/** Stop an oversized native image response before collecting its JSON. */
+function boundImageResponse(response: Response, limit: number): Response {
+  if (!response.body) return response;
+  let bytes = 0;
+  const bounded = response.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, output) {
+        if ((bytes += chunk.length) > limit) imageTooLarge();
+        output.enqueue(chunk);
+      },
+    }),
+  );
+  return new Response(bounded, {
+    status: response.status,
+    headers: response.headers,
+  });
 }
 
 export function promptEffect(

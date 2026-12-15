@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { DigestImages } from "@otk/harness";
+import { DigestImages } from "./digest-images.ts";
 import {
   readV1ImageAttachment,
   v1ImageFacts,
@@ -7,9 +7,10 @@ import {
   v1SqlImageFacts,
 } from "./task-images.ts";
 import { projectFileMatches, readProvenProjectSeeds } from "./project-seeds.ts";
+import type { ProjectSeed } from "./project-facts.ts";
 import { catalogReaders } from "./catalog-reads.ts";
 import { HistoryReader } from "./history.ts";
-import { sessionDirectory } from "./directory.ts";
+import { sessionDirectory, type SessionIdentity } from "./directory.ts";
 import { newest, readNativeScalars } from "./native-scalars.ts";
 import type { DatabaseSync } from "node:sqlite";
 import {
@@ -24,18 +25,12 @@ import {
   type UsageMessage,
   type UsageSummary,
 } from "@otk/protocol";
+import { type DigestPolicy, digestRowFloor } from "./native-policies.ts";
+import { TurnTimingAccumulator } from "./native-turn-timing.ts";
 import type {
-  DeliveryPage,
-  DeliveryWitness,
   DigestBoundary,
-  DigestBudget,
-  DigestExecution,
-  DigestJob,
-  DigestPublication,
-  DigestSink,
-} from "@otk/harness";
-import type { DigestPolicy } from "./native-policies.ts";
-import { digestRowFloor, TurnTimingAccumulator } from "@otk/harness";
+  TranscriptMetadata,
+} from "./transcript-metadata.ts";
 import { partClocks, timingEvidence } from "./turn-timing.ts";
 import type { OpencodeV1Config } from "./config.ts";
 import type {
@@ -66,10 +61,43 @@ import {
   NativeReadiness,
   type WaitForNativeRead,
 } from "./readiness.ts";
-import { SessionLists } from "./session-lists.ts";
+import { type SessionListInput, SessionLists } from "./session-lists.ts";
 import { hydratedFacts } from "./hydrated-facts.ts";
-import { DeliveryIndex } from "@otk/harness";
-import { scanDeliveries } from "./delivery.ts";
+import {
+  DeliveryIndex,
+  type DeliveryPage,
+  type DeliveryScalar,
+} from "./delivery-index.ts";
+import { type DeliveryWitness, scanDeliveries } from "./delivery.ts";
+
+/** One native work identity and its bounded scan allowance. */
+interface DigestJob {
+  provider: string;
+  sessionID: string;
+  updated: number;
+  revision: number;
+  directory?: string;
+  backfill?: "high";
+  projection?: "helper";
+  interruptible?: boolean;
+  boundary?: DigestBoundary;
+  cursor?: string;
+  messages?: string[];
+}
+interface DigestBudget {
+  rows: number;
+  until: number;
+}
+interface DigestExecution {
+  rows?(examined: number): void;
+}
+interface DigestPublication {
+  sessionID: string;
+  revision: number;
+  delta: DigestDelta;
+  metadata?: SessionMetadata;
+  replay?: boolean;
+}
 
 export interface DigestSnapshot {
   helper?: HelperSummary;
@@ -136,7 +164,7 @@ export interface OpencodeV1DigestReadiness {
     signal: AbortSignal,
   ): Promise<void>;
   prefetchList?(
-    input: import("@otk/protocol").SessionListInput,
+    input: SessionListInput,
     read: (signal: AbortSignal) => Promise<void>,
   ): void;
   demanded?(metadata: SessionMetadata): void;
@@ -259,7 +287,7 @@ type DeliveryWork = {
 };
 
 /** Provider-owned, restartable scalar sink; never parses Markdown or stores bodies. */
-export class OpencodeV1DigestSink implements DigestSink {
+export class OpencodeV1DigestSink {
   readonly #hydratedFacts: ReturnType<typeof hydratedFacts>;
   readonly readers: import("@otk/harness").ProviderReaders;
   readonly #images: DigestImages;
@@ -486,7 +514,7 @@ export class OpencodeV1DigestSink implements DigestSink {
   delivered(
     keys: readonly string[],
     targets?: Record<string, { parentID: string; runID: string }>,
-  ): import("@otk/harness").DeliveryScalar[] {
+  ): DeliveryScalar[] {
     return this.#deliveryIndex(this.policy.publishrows).facts(keys, targets);
   }
   #deliveryIndex(limit: number): DeliveryIndex {
@@ -636,7 +664,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     signal: AbortSignal,
     cutoff?: string,
     boundary?: DigestBoundary,
-  ): Promise<import("@otk/harness").TranscriptMetadata> {
+  ): Promise<TranscriptMetadata> {
     signal.throwIfAborted();
     const native = await this.#metadataSource(signal);
     if (boundary) await this.#coverThrough(sessionID, boundary, signal);
@@ -690,7 +718,7 @@ export class OpencodeV1DigestSink implements DigestSink {
   }
   covered(
     id: string,
-    boundary: import("@otk/harness").DigestBoundary,
+    boundary: DigestBoundary,
   ): boolean {
     const scan = this.storage.sql.prepare(
       "SELECT * FROM opcv1_scan WHERE session_id=?",
@@ -755,7 +783,7 @@ export class OpencodeV1DigestSink implements DigestSink {
   async identities(
     wanted: readonly string[],
     signal: AbortSignal,
-  ): Promise<import("@otk/harness").SessionIdentity[]> {
+  ): Promise<SessionIdentity[]> {
     signal.throwIfAborted();
     const unique = [...new Set(wanted)];
     unique.forEach(ids.decode);
@@ -789,7 +817,7 @@ export class OpencodeV1DigestSink implements DigestSink {
       throw new Error("Native identity generation changed");
     }
     if (native) {
-      const result: import("@otk/harness").SessionIdentity[] = [];
+      const result: SessionIdentity[] = [];
       for (
         let offset = 0;
         offset < unique.length;
@@ -930,10 +958,10 @@ export class OpencodeV1DigestSink implements DigestSink {
   }
   async projects(
     signal: AbortSignal,
-    publish?: (projects: import("@otk/harness").ProjectSeed[]) => Promise<void>,
+    publish?: (projects: ProjectSeed[]) => Promise<void>,
     directory?: string,
   ): Promise<
-    { projects: import("@otk/harness").ProjectSeed[]; hints?: string[] }
+    { projects: ProjectSeed[]; hints?: string[] }
   > {
     const connection = this.#connection;
     const native = this.#native;

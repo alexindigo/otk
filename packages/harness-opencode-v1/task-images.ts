@@ -1,21 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DatabaseSync } from "node:sqlite";
-import { fileImagePartID, toolImagePartID } from "@otk/protocol";
 import {
-  type DigestImageFact,
-  type HistoryAttachment,
+  fileImagePartID,
   type ImageAttachmentInput,
   imageAttachmentKey,
   imageEncodedLimit,
   imageMime,
-  imageName,
-  imagePath,
-  imageTooLarge,
   inlineImageAttachment,
-} from "@otk/harness";
+  toolImagePartID,
+} from "./image-reads.ts";
+import type { HistoryAttachment } from "./history.ts";
+import { type DigestImageFact, imageName, imagePath } from "./digest-images.ts";
 import type { Info, RawPart } from "./types.ts";
 import type { Messages, NativeMessage } from "./messages.ts";
-import { NativeRequestFailure } from "./client.ts";
+import { imageTooLarge, NativeRequestFailure } from "./client.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 
 function fact(
