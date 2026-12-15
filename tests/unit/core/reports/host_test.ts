@@ -8,11 +8,12 @@ import type {
   ReportPort,
   SessionID,
 } from "@otk/contract";
-import type { Harness, HarnessSink } from "@otk/harness";
+import { type Harness, HarnessError, type HarnessSink } from "@otk/harness";
 import { type OperationContext, OperationFailure } from "@otk/protocol";
 import { decideDelivery } from "../../../../core/features/prompt-ledger/scheduler.ts";
 import { IndexStore } from "../../../../core/index/store.ts";
 import { hostContractAdapter } from "../../../../core/reports/host.ts";
+import { declaredMembers } from "../../../../core/reports/legacy-capabilities.ts";
 import { reportedReads } from "../../../../core/reports/reads.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
 
@@ -1416,4 +1417,398 @@ Deno.test("host maps prompt, permissions, model and agent lists, creation and su
     idempotencyKey: '["client","intent-key"]',
   }]);
   await core.stop();
+});
+
+Deno.test("unsupported revert prompt mode does not fail session reads or mutations while explicit history replay rejects", async function testUnsupportedRevertPrompt() {
+  const unsupportedPrompt = {
+    input: "hi",
+    time: 1,
+    mode: "future" as const,
+    parts: [],
+  };
+  const revertedSession = {
+    ...session,
+    revert: {
+      boundaryID: "m1",
+      messageIDs: ["m1"],
+      files: [],
+      prompt: unsupportedPrompt,
+    },
+  };
+  const harness = hostContractAdapter({
+    adapter(report) {
+      return {
+        start() {
+          report.status({
+            capabilities: [
+              "sessions.actions.rename",
+              "sessions.actions.remove",
+              "sessions.actions.fork",
+              "sessions.actions.compact",
+              "history.entry",
+              "history.list",
+              "history.attachment",
+              "history.attachments",
+            ],
+          });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session: revertedSession }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: {
+          "sessions.actions": {
+            rename: () => Promise.resolve({ session: revertedSession }),
+            remove: () => Promise.resolve({}),
+            fork: () => Promise.resolve({ session: revertedSession }),
+            compact: () => Promise.resolve({}),
+          },
+          history: {
+            entry: () => Promise.resolve({ entry: unsupportedPrompt }),
+            list: () => Promise.resolve({ items: [unsupportedPrompt] }),
+            attachment: () =>
+              Promise.resolve({
+                attachment: { name: "a", mime: "text/plain", dataBase64: "" },
+              }),
+            attachments: () => Promise.resolve({ items: [] }),
+          },
+        },
+      };
+    },
+    registration: { kind: "test" },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert() {},
+    });
+    const read = await harness.core.getSession(id);
+    assertEquals(read.revert?.boundaryID, "m1");
+    assertEquals(read.revert?.prompt, undefined);
+    const page = await harness.core.listMessages(id, {});
+    assertEquals(page.session.revert?.boundaryID, "m1");
+    const renamed = await harness.capabilities.sessionActions!.rename(
+      id,
+      "Renamed",
+    );
+    assertEquals(renamed.revert?.boundaryID, "m1");
+    assertEquals(renamed.revert?.prompt, undefined);
+    const err = await assertRejects(
+      () => harness.capabilities.history!.entry(id, "m1"),
+      HarnessError,
+    );
+    assertEquals(err.code, "unsupported");
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("cancelling the first permission pull caller does not abort or suppress a live second caller", async function testSharedPermissionPullCancellation() {
+  const index = new IndexStore();
+  const deferred = Promise.withResolvers<{
+    items: readonly { id: string; kind: "permission" }[];
+  }>();
+  let listCalls = 0;
+  let observedSignal: AbortSignal | undefined;
+  let reportPort!: ReportPort;
+  let stream!: string;
+  const harness = hostContractAdapter({
+    adapter(report) {
+      reportPort = report;
+      return {
+        start() {
+          report.status({
+            capabilities: ["permissions.list", "permissions.reply"],
+          });
+          stream = report.open({}).stream;
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: {
+          permissions: {
+            list(_input, call) {
+              listCalls++;
+              observedSignal = call.signal;
+              return new Promise((resolve, reject) => {
+                call.signal.addEventListener(
+                  "abort",
+                  () => reject(call.signal.reason),
+                  { once: true },
+                );
+                deferred.promise.then(resolve, reject);
+              });
+            },
+            reply: () => Promise.resolve({}),
+          },
+        },
+      };
+    },
+    registration: { kind: "test" },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      index,
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert: (row) => index.upsertMetadata(row),
+    });
+    reportPort.sessions({ stream, upsert: [session] });
+    const controllerA = new AbortController();
+    const controllerB = new AbortController();
+    const first = harness.capabilities.permissions!.listPermissions(
+      id,
+      controllerA.signal,
+    );
+    const second = harness.capabilities.permissions!.listPermissions(
+      id,
+      controllerB.signal,
+    );
+    assertEquals(listCalls, 1);
+    controllerA.abort(new Error("caller A cancelled"));
+    await assertRejects(() => first);
+    assertEquals(observedSignal?.aborted, false);
+    deferred.resolve({ items: [{ id: "per_live", kind: "permission" }] });
+    const rows = await second;
+    assertEquals(rows.map((row) => row.id), ["per_live"]);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("legacyCapabilitiesFor invalidates cache when prompt.delivery values change and reuses when unchanged", async function testPromptDeliveryCacheInvalidation() {
+  const delivery: { queue: "native" | "after-idle" } = { queue: "native" };
+  const harness = hostContractAdapter({
+    adapter(report) {
+      return {
+        start() {
+          report.status({
+            capabilities: ["prompt.send", "prompt.abort", "prompt.delivery"],
+          });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: {
+          prompt: {
+            send: ({ correlation }) =>
+              Promise.resolve({ correlation, state: "accepted" }),
+            abort: () => Promise.resolve({}),
+          },
+          "prompt.delivery": delivery,
+        },
+      };
+    },
+    registration: { kind: "test" },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert() {},
+    });
+    const first = harness.capabilities;
+    const second = harness.capabilities;
+    assertEquals(first, second);
+    assertEquals(first.prompt?.delivery?.queue, "native");
+    delivery.queue = "after-idle";
+    const third = harness.capabilities;
+    assert(third !== first);
+    assertEquals(third.prompt?.delivery?.queue, "after-idle");
+    assertEquals(harness.capabilities, third);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("prompt port remains available when prompt.send is declared without prompt.abort", async function testPromptWithoutAbort() {
+  let abortCalls = 0;
+  const harness = hostContractAdapter({
+    adapter(report) {
+      return {
+        start() {
+          report.status({ capabilities: ["prompt.send"] });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: {
+          prompt: {
+            send: ({ correlation }) =>
+              Promise.resolve({ correlation, state: "accepted" }),
+            abort() {
+              abortCalls++;
+              return Promise.resolve({});
+            },
+          },
+        },
+      };
+    },
+    registration: { kind: "test" },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert() {},
+    });
+    const prompt = harness.capabilities.prompt;
+    assert(prompt);
+    assertEquals(
+      await prompt.prompt({
+        sessionID: id,
+        messageID: "c1",
+        mode: "normal",
+        parts: [{ kind: "text", text: "Hi" }],
+      }),
+      { messageID: "c1", state: "accepted" },
+    );
+    const err = await assertRejects(() => prompt.abort(id), HarnessError);
+    assertEquals(err.code, "unsupported");
+    assertEquals(err.message, "Interrupt is not offered");
+    assertEquals(abortCalls, 0);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("declaredMembers and host capabilities discover non-enumerable class prototype methods", async function testClassPrototypeCapabilities() {
+  class ClassFiles {
+    find({ query }: { id: SessionID; query: string }) {
+      return Promise.resolve({ items: [{ path: query, directory: false }] });
+    }
+  }
+  const files = new ClassFiles();
+  assertEquals(
+    declaredMembers({ files }, new Set(["files.find"])),
+    ["files.find"],
+  );
+  const harness = hostContractAdapter({
+    adapter(report) {
+      return {
+        start() {
+          report.status({ capabilities: ["files.find"] });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: { files },
+      };
+    },
+    registration: { kind: "test" },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert() {},
+    });
+    assert(harness.capabilities.files);
+    assertEquals(
+      await harness.capabilities.files.findFiles(id, "src/app.ts"),
+      [{ path: "src/app.ts", directory: false }],
+    );
+  } finally {
+    await harness.core.stop();
+  }
 });

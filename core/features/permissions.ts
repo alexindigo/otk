@@ -34,7 +34,15 @@ export function register(
     params: (p) => sessionID(p)!,
     handler: async (ctx, id) => {
       const target = ctx.sessionTarget(id);
-      const retained = reportedReads(target.harness.core)?.requestViews(id);
+      const reads = reportedReads(target.harness.core);
+      if (reads) {
+        await reads.ensureRequestCoverage?.(
+          id,
+          "permission",
+          ctx.execution?.signal,
+        );
+      }
+      const retained = reads?.requestViews(id);
       const rows = retained
         ? retained.flatMap(function permission(op) {
           return op.op === "permission.upsert" ? [op.request] : [];

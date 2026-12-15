@@ -30,7 +30,15 @@ export function register(
     params: (p) => sessionID(p)!,
     handler: async (ctx, id) => {
       const target = ctx.sessionTarget(id);
-      const retained = reportedReads(target.harness.core)?.requestViews(id);
+      const reads = reportedReads(target.harness.core);
+      if (reads) {
+        await reads.ensureRequestCoverage?.(
+          id,
+          "question",
+          ctx.execution?.signal,
+        );
+      }
+      const retained = reads?.requestViews(id);
       const rows = retained
         ? retained.flatMap(function question(op) {
           return op.op === "question.upsert" ? [op.request] : [];

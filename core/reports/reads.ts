@@ -2,17 +2,25 @@
 import type { HarnessCore } from "@otk/harness";
 import type { ReportBridge } from "./bridge.ts";
 
+export interface ReportedReads extends ReportBridge {
+  ensureRequestCoverage?(
+    session: string,
+    kind: "permission" | "question",
+    signal?: AbortSignal,
+  ): Promise<void>;
+}
+
 /** The composition host associates OTK read projections with its hosted core. */
-const reporting = new WeakMap<HarnessCore, () => ReportBridge | undefined>();
+const reporting = new WeakMap<HarnessCore, () => ReportedReads | undefined>();
 
 export function bindReportedReads(
   core: HarnessCore,
-  active: () => ReportBridge | undefined,
+  active: () => ReportedReads | undefined,
 ): void {
   reporting.set(core, active);
 }
 
-export function reportedReads(core: HarnessCore): ReportBridge | undefined {
+export function reportedReads(core: HarnessCore): ReportedReads | undefined {
   return reporting.get(core)?.();
 }
 

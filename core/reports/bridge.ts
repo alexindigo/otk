@@ -108,7 +108,8 @@ export interface ReportBridge extends ReportPort {
   deliveryFor(
     input: { session: SessionID; correlation: string },
   ): Delivery | undefined;
-  requestViews(session: string): RequestUpsert[];
+  requestViews(session?: string): RequestUpsert[];
+  uncoveredRequestSessions(session: string, kind: RequestView): SessionID[];
   mergeListed(items: readonly SessionMetadata[]): SessionMetadata[];
 }
 
@@ -1399,14 +1400,29 @@ export function createReportBridge(
     });
   }
 
-  function listRequestViews(session: string): RequestUpsert[] {
-    synchronizeStart();
+  function requestViewSessions(session?: string): string[] {
     const index = sink.index;
+    if (session === undefined) {
+      return [...pending.keys()].filter(function activeSession(id) {
+        return !index?.snapshotEntry(id)?.deleted;
+      });
+    }
+    const ids = index
+      ? new Set([session, ...index.descendants(session)])
+      : [session];
+    const result: string[] = [];
+    for (const id of ids) {
+      if (index?.snapshotEntry(id)?.deleted) continue;
+      if (index && id !== session && !index.getMetadata(id)) continue;
+      result.push(id);
+    }
+    return result;
+  }
+
+  function listRequestViews(session?: string): RequestUpsert[] {
+    synchronizeStart();
     const result: RequestUpsert[] = [];
-    for (const id of index ? index.descendants(session) : [session]) {
-      if (
-        index && (!index.getMetadata(id) || index.snapshotEntry(id)?.deleted)
-      ) continue;
+    for (const id of requestViewSessions(session)) {
       for (
         const operation of pending.get(id as SessionID)?.present.values() ?? []
       ) {
@@ -1414,6 +1430,22 @@ export function createReportBridge(
       }
     }
     return result;
+  }
+
+  function uncoveredRequestSessions(
+    session: string,
+    kind: RequestView,
+  ): SessionID[] {
+    synchronizeStart();
+    const uncovered: SessionID[] = [];
+    for (const id of requestViewSessions(session)) {
+      const state = pending.get(id as SessionID);
+      const covered = state
+        ? requestIsCurrent(state, kind)
+        : initialRequestCoverage(declaredRequestKinds.has(kind)) === "current";
+      if (!covered) uncovered.push(id as SessionID);
+    }
+    return uncovered;
   }
   function putRequest(
     session: SessionID,
@@ -1791,6 +1823,7 @@ export function createReportBridge(
     applyPulledRequests,
     deliveryFor,
     requestViews: listRequestViews,
+    uncoveredRequestSessions,
     mergeListed,
   };
 }

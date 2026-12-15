@@ -32,29 +32,76 @@ interface CallServices {
   now(): number;
 }
 
+const capabilityMembers: {
+  readonly [
+    K in Exclude<keyof Contract.AdapterCapabilities, "prompt.delivery">
+  ]: readonly (keyof NonNullable<Contract.AdapterCapabilities[K]> & string)[];
+} = {
+  "sessions.create": ["create", "idempotency", "find"],
+  "sessions.live": ["hold", "release"],
+  prompt: ["send", "abort", "findSubmission", "checkSubmission", "withdraw"],
+  permissions: ["list", "reply"],
+  "catalogs.session": ["models", "agents"],
+  commands: ["run", "list"],
+  files: ["find"],
+  history: ["entry", "list", "attachment", "attachments"],
+  questions: ["list", "answer"],
+  "sessions.actions": ["rename", "remove", "fork", "compact", "archive"],
+  revert: ["revert"],
+  "revert.code": ["revert"],
+  restore: ["restore", "settle"],
+  shell: ["run"],
+  "shell.terminate": ["terminate"],
+  images: ["list", "attachment"],
+  source: ["read"],
+  "projects.native": ["read", "edit", "list"],
+  activity: ["activeSessions"],
+  "models.warm": ["warm", "release"],
+};
+
+function hasDeclaredMember(
+  group: string,
+  member: string,
+  implementation: unknown,
+): boolean {
+  return typeof implementation === "function" ||
+    (group === "sessions.create" && member === "idempotency" &&
+      implementation === "witness");
+}
+
 export function declaredMembers(
   capabilities: Contract.AdapterCapabilities,
   status?: ReadonlySet<string>,
 ): string[] {
-  const names: string[] = [];
-  for (const [group, value] of Object.entries(capabilities)) {
-    if (value === undefined) continue;
-    if (group === "prompt.delivery") {
-      if (statusIncludes(status, group)) names.push(group);
+  const names = new Set<string>();
+  if (
+    capabilities["prompt.delivery"] !== undefined &&
+    statusIncludes(status, "prompt.delivery")
+  ) {
+    names.add("prompt.delivery");
+  }
+  const groups = new Set<string>([
+    ...Object.keys(capabilityMembers),
+    ...Object.keys(capabilities),
+  ]);
+  for (const group of groups) {
+    if (group === "prompt.delivery") continue;
+    const value = Reflect.get(capabilities, group);
+    if (value === undefined || value === null || typeof value !== "object") {
       continue;
     }
-    for (const member in value) {
+    const members = new Set<string>(
+      Reflect.get(capabilityMembers, group) as readonly string[] ?? [],
+    );
+    for (const member in value) members.add(member);
+    for (const member of members) {
       const implementation = Reflect.get(value, member);
-      if (
-        typeof implementation !== "function" &&
-        !(group === "sessions.create" && member === "idempotency" &&
-          implementation === "witness")
-      ) continue;
+      if (!hasDeclaredMember(group, member, implementation)) continue;
       const name = `${group}.${member}`;
-      if (statusIncludes(status, name)) names.push(name);
+      if (statusIncludes(status, name)) names.add(name);
     }
   }
-  return names.sort();
+  return [...names].sort();
 }
 
 function statusIncludes(

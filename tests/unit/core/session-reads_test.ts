@@ -5,6 +5,8 @@ import { type Harness, HarnessError, type HarnessSink } from "@otk/harness";
 import type { IndexMetadata, RpcResult, SessionListPage } from "@otk/protocol";
 import { startApplication } from "../../../application.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
+import { bindReportedReads } from "../../../core/reports/reads.ts";
+import type { ReportBridge } from "../../../core/reports/bridge.ts";
 import { startInstance } from "../../../core/service.ts";
 import { fixturePage } from "../../support/message-pages.ts";
 import { test } from "../../support/resources.ts";
@@ -491,6 +493,57 @@ test("sole host serves a read during restart indexing and publishes diagnosed fa
     assertEquals(app.ownership.get(id("absent")), undefined);
   } finally {
     known.resolve();
+    await app.stop();
+  }
+});
+
+test("aggregate pagination keeps native cursor order when mergeListed advances timeUpdated", async () => {
+  const config = await settings();
+  const a = backend("a", [row("a1", 10), row("a2", 9)]);
+  const b = backend("b", [row("b1", 8)]);
+  let mergedA2 = false;
+  bindReportedReads(a.harness.core, () =>
+    ({
+      mergeListed(items: readonly IndexMetadata[]) {
+        return items.map((item: IndexMetadata) => {
+          if (item.id === id("a2")) {
+            mergedA2 = true;
+            return { ...item, timeUpdated: 20 };
+          }
+          return item;
+        });
+      },
+    }) as unknown as ReportBridge);
+  const instances = new InstanceRegistry(
+    { id: "a", kind: "fixture" },
+    a.harness,
+  );
+  const second = instances.add({ id: "b", kind: "fixture" }, b.harness);
+  const app = await startApplication(config, instances, config.state.path);
+  try {
+    await startInstance(second, app.index, app.ownership, app.connections);
+    const ws = await socket(app.server.addr.port);
+    const p1 = await ws.rpc<SessionListPage>("sessions.list", {
+      directory,
+      limit: 1,
+    });
+    assertEquals(p1.items.map((item) => item.id), [id("a1")]);
+    assert(p1.older);
+    const p2 = await ws.rpc<SessionListPage>("sessions.list", {
+      directory,
+      limit: 1,
+      before: p1.older,
+    });
+    assert(mergedA2);
+    assertEquals(p2.items.map((item) => item.id), [id("a2")]);
+    assert(p2.older);
+    const p3 = await ws.rpc<SessionListPage>("sessions.list", {
+      directory,
+      limit: 1,
+      before: p2.older,
+    });
+    assertEquals(p3.items.map((item) => item.id), [id("b1")]);
+  } finally {
     await app.stop();
   }
 });
