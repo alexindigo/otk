@@ -464,6 +464,12 @@ export class PromptLedger implements FrameSource {
   start(lane: RequestCoordinator, principal: string): void {
     this.#lane = lane;
     this.#principal = principal;
+    const onSessionEffectSettled = (owner: string, sessionID: string) => {
+      if (owner === this.#principal) this.#pulse(sessionID);
+    };
+    this.#unlisten.push(
+      lane.listenSessionEffectSettled(onSessionEffectSettled),
+    );
     for (const id of this.#sessions) this.#pulse(id);
   }
   storageRecovered(): void {

@@ -203,6 +203,7 @@ export default function ProjectTabs(props: {
     target: import("@otk/client").Selection,
   ): ReturnType<import("@otk/client").SessionActions["taskEdit"]>;
   createOffer: import("@otk/client").ShellNavigation["createOffer"];
+  openAdapterSettings?: import("@otk/client").ActionControl;
   onCreateSession: import("@otk/client").ShellNavigation["dispatchCreate"];
   actions:
     & Pick<TaskActions, "create" | "rename" | "reorder" | "close" | "add">
@@ -663,6 +664,24 @@ export default function ProjectTabs(props: {
         ref={(node) => pickerAnchor = node}
       >
         <div class="otk-crumb-primary">
+          <Show when={!discoveredSelected() && props.openAdapterSettings}>
+            {(control) => (
+              <Menu
+                label="New session"
+                title="New session"
+                triggerLabel="New session"
+                triggerClass="otk-icon-button otk-new-session"
+                trigger={<PlusIcon />}
+                dismissOnAction
+              >
+                <MenuItem
+                  kind="plain"
+                  label="Turn on an adapter in Settings"
+                  action={control()}
+                />
+              </Menu>
+            )}
+          </Show>
           <Show when={!discoveredSelected() && props.createOffer()}>
             {(offer) => (
               <Show

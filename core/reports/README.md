@@ -5,9 +5,11 @@ transcript publication. `hostContractAdapter` uses the bridge to run Antigravity
 in existing container profiles. It detaches when the container stops and checks
 dependencies again on the next start. OpenCode remains the default.
 
-The `[adapters]` configuration has a `disabled` list of registered adapter
-kinds. It is empty by default. Set `adapters.disabled = ["antigravity-acp"]` to
-skip registration of Antigravity in all profiles.
+Adapter choices are saved in Settings and take effect when OTK restarts. Fresh
+installs have every adapter off. Set `[adapters] override = true` and provide an
+`enabled` list of registered kinds to lock the choices in configuration. An
+explicit empty list with override enabled forces all adapters off. The matching
+environment variables are `OTK_ADAPTERS_OVERRIDE` and `OTK_ADAPTERS_ENABLED`.
 
 - The caller supplies the current start generation. Stream IDs are scoped to
   this bridge and prior-generation reports are ignored with a diagnostic.

@@ -36,7 +36,7 @@ const test = v1NativeTests(
     "tests/integration/v2-actions_test.ts#OC2P3",
   ],
 );
-import { cfg } from "../support/config.ts";
+import { cfg, nativeAdapterEnv } from "../support/config.ts";
 import { AuthState } from "../../core/auth/state.ts";
 import { WsClient } from "../support/ws-client.ts";
 import { RemainingMeasurements } from "../support/remaining-measurements.ts";
@@ -104,6 +104,7 @@ test("compiled beta.2 contracts upgrade beta.1 off-source and publish real catal
       ),
     );
     Object.assign(env, {
+      ...nativeAdapterEnv,
       OTK_CONFIG: overlay,
       DENO_DIR: join(root, `empty-${crypto.randomUUID()}`),
       DENO_NO_REMOTE: "1",

@@ -50,6 +50,7 @@ export interface Registration {
   core: number;
   kind: string;
   displayName: string;
+  description?: string;
   sessionCodes: SessionCodes;
   /** When absent, no adapter-specific fields or validation. */
   settings?: {

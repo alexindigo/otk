@@ -35,3 +35,11 @@ label.otk-preference-toggle {
   margin: var(--space-3) 0 0;
   line-height: 1.5;
 }
+label.otk-preference-toggle:has(> .otk-preference-toggle-note) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  row-gap: var(--space-1);
+}
+.otk-preference-toggle-note {
+  grid-column: 2;
+}

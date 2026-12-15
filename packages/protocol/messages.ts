@@ -62,6 +62,7 @@ export interface HarnessInstance {
   displayName?: string;
   profileID?: string;
   place?: string;
+  adapterKind?: string;
   status: HarnessState;
   problem?: HarnessProblem;
   container?: import("./programs.ts").ContainerTemplateStatus & {
@@ -117,6 +118,7 @@ type ServerMessage =
   | import("./session-list.ts").LoadChunk
   | { t: "sessions.changed"; directory: string }
   | { t: "providers.changed"; instance?: string }
+  | ({ t: "adapters" } & import("./adapters.ts").AdapterSettingsSnapshot)
   | {
     t: "welcome";
     protocol: number;

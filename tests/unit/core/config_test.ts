@@ -5,6 +5,19 @@ import { join } from "@std/path";
 import { config, ConfigError, loadServiceConfig } from "../../../core/mod.ts";
 import { cfg, defaultsPath, fixture } from "./support.ts";
 
+test("adapter override defaults off and preserves an explicit empty list", function adapterOverrideConfig() {
+  const defaults = loadServiceConfig({ defaultsPath, env: {} }).config;
+  assertEquals(defaults.adapters, { override: false, enabled: [] });
+  const override = loadServiceConfig({
+    defaultsPath,
+    env: { OTK_ADAPTERS_OVERRIDE: "true", OTK_ADAPTERS_ENABLED: "" },
+  });
+  assertEquals(override.config.adapters, { override: true, enabled: [] });
+  assertEquals(override.envOverridden, [
+    "adapters.enabled",
+    "adapters.override",
+  ]);
+});
 test("inline-image roots and limits are strictly layered", () => {
   const load = (env: Record<string, string>) =>
     loadServiceConfig({ defaultsPath, env }).config;

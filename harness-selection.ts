@@ -9,7 +9,7 @@ import {
   serviceFile,
   serviceRegistrationPath,
 } from "@otk/harness-opencode-v2-server";
-import { HarnessError } from "@otk/harness";
+import { type Harness, HarnessError, type HarnessSink } from "@otk/harness";
 import {
   type DockerConfig,
   dockerConfig,
@@ -24,6 +24,46 @@ import {
   recordedDockerConfig,
 } from "@otk/containers";
 import { OTHER_CONTAINER_PROGRAM } from "@otk/protocol";
+
+function notAvailable(): Promise<never> {
+  return Promise.reject(
+    new HarnessError("unavailable", "No adapter is available here."),
+  );
+}
+
+function noEffect(): Promise<void> {
+  return Promise.resolve();
+}
+
+function startWithoutAdapter(sink: HarnessSink): Promise<void> {
+  sink.connection("unavailable");
+  sink.bootstrapComplete();
+  return Promise.resolve();
+}
+
+function noSubscriptions(): void {}
+
+function emptySessionList(): ReturnType<Harness["core"]["listSessions"]> {
+  return Promise.resolve({ items: [], older: null, generation: "none" });
+}
+
+/** Compatibility for consumers of the old default-harness port, not an instance. */
+export const noHarness: Harness = Object.freeze({
+  core: Object.freeze({
+    kind: "none",
+    version: "",
+    start: startWithoutAdapter,
+    stop: noEffect,
+    subscriptions: noSubscriptions,
+    identities: notAvailable,
+    getSession: notAvailable,
+    listSessions: emptySessionList,
+    listChildren: notAvailable,
+    listMessages: notAvailable,
+    createSession: notAvailable,
+  }),
+  capabilities: Object.freeze({}),
+});
 
 type StockHarnessSelection =
   | { kind: "opencode-v1"; version: string }
@@ -185,11 +225,25 @@ export async function selectStartupHarness(
 }
 
 /** Application boundary owns paths/config; no adapter reads process env. */
+type HostAdmission = { registered: boolean; fallback: boolean };
+
 export async function selectHarness(
   config: ServiceConfig["harness"],
   env: Record<string, string | undefined>,
   signal?: AbortSignal,
-): Promise<StockHarnessSelection> {
+): Promise<StockHarnessSelection>;
+export async function selectHarness(
+  config: ServiceConfig["harness"],
+  env: Record<string, string | undefined>,
+  signal: AbortSignal | undefined,
+  enabled: HostAdmission,
+): Promise<StockHarnessSelection | undefined>;
+export async function selectHarness(
+  config: ServiceConfig["harness"],
+  env: Record<string, string | undefined>,
+  signal?: AbortSignal,
+  enabled?: HostAdmission,
+): Promise<StockHarnessSelection | undefined> {
   const type = config.type === "opencode1" ? "opencode-v1" : config.type;
   let missingRegistration: string | undefined;
   if (!["auto", "opencode-v1", "opencode-v2-server"].includes(type)) {
@@ -199,26 +253,31 @@ export async function selectHarness(
     );
   }
   if (type !== "opencode-v1") {
-    const file = serviceFile(env);
-    let missing = false;
-    try {
-      await Deno.stat(file);
-    } catch (error) {
-      if (error instanceof Deno.errors.NotFound) missing = true;
-      else {throw new HarnessError(
-          "discovery",
-          `Cannot read the opencode service registration ${file}.`,
-        );}
+    if (enabled?.registered === false) {
+      if (type !== "auto") return undefined;
+    } else {
+      const file = serviceFile(env);
+      let missing = false;
+      try {
+        await Deno.stat(file);
+      } catch (error) {
+        if (error instanceof Deno.errors.NotFound) missing = true;
+        else {throw new HarnessError(
+            "discovery",
+            `Cannot read the opencode service registration ${file}.`,
+          );}
+      }
+      if (!missing || type === "opencode-v2-server") {
+        return {
+          kind: "opencode-v2-server",
+          service: await discoverV2(file, signal),
+          file,
+        };
+      }
+      missingRegistration = file;
     }
-    if (!missing || type === "opencode-v2-server") {
-      return {
-        kind: "opencode-v2-server",
-        service: await discoverV2(file, signal),
-        file,
-      };
-    }
-    missingRegistration = file;
   }
+  if (enabled?.fallback === false) return undefined;
   const headers: HeadersInit = config.password
     ? {
       authorization: "Basic " +

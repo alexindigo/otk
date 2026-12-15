@@ -1911,6 +1911,11 @@ export function createShellNavigation(o: {
       if (store.state.pendingSelection) return;
       const intent = taskNavigation.creation();
       if (!intent || !resources.connected(intent.sidecarId)) return;
+      if (
+        resources.adapterSettings(intent.sidecarId)?.every(function off(item) {
+          return !item.applied;
+        })
+      ) return;
       const execution = resources.projectExecutionTarget(intent);
       const profile = resources.programs(intent.sidecarId).profile(
         execution?.targetProfile,

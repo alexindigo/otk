@@ -2,6 +2,8 @@
 import { RequestHandles } from "./core/features/request-handles.ts";
 import { registerTaskImages } from "./core/features/task-images.ts";
 import {
+  adapterSettingsMigrations,
+  AdapterSettingsStore,
   CatalogSnapshots,
   catalogSnapshotsMigrations,
   Checkouts,
@@ -126,8 +128,47 @@ import { digestProgressSource } from "./core/features/digest-progress.ts";
 import { PlacementResolver, selectCreateInstance } from "./core/placement.ts";
 import { unavailableContainer } from "./core/features/program-container-runtime.ts";
 import type { StartupPhase } from "./core/startup-phases.ts";
+import {
+  type AdapterRegistration,
+  registerAdapterSettings,
+} from "./core/features/adapters.ts";
 
-export type { PlaceEpochsStore, ProfileInstancesStore };
+export { AdapterSettingsStore, ProfileInstancesStore, SessionOwners };
+export type { OtkDb, PlaceEpochsStore };
+
+export function openApplicationStore(
+  cfg: ServiceConfig,
+  diagnostic: DiagnosticSink,
+): OtkDb {
+  return new OtkDb(cfg.state.path, [
+    adapterSettingsMigrations,
+    prefsMigrations,
+    frecencyMigrations,
+    projectsMigrations,
+    programsMigrations,
+    profileInstancesMigrations,
+    placeEpochsMigrations,
+    checkoutsMigrations,
+    signingMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+    providerSignInsMigrations,
+    permissionMigrations,
+    sessionReferenceMigrations,
+    sessionOwnersMigrations,
+    requestsMigrations,
+    promptLedgerMigrations,
+    pluginStorageMigrations,
+    savedBranchesMigrations,
+    catalogSnapshotsMigrations,
+    heldTranscriptsMigrations,
+  ], {
+    ...cfg.storage,
+    diagnostic: (message) => diagnostic("info", message),
+  });
+}
 
 /** Read startup policy before selecting a backend; release before serving opens storage. */
 export function readProgramContainer(cfg: ServiceConfig, program: string) {
@@ -145,6 +186,12 @@ export async function startApplication(
   instances: InstanceRegistry,
   staticRoot: string,
   options: {
+    store?: OtkDb;
+    adapterSettings?: {
+      store: AdapterSettingsStore;
+      registrations: readonly AdapterRegistration[];
+      applied: ReadonlySet<string>;
+    };
     upgrades?: readonly SessionReferenceUpgrade[];
     index?: IndexStore;
     diagnostics?: SectionObserver;
@@ -180,34 +227,9 @@ export async function startApplication(
       await attempt(() => preparedStore?.close());
     };
   try {
-    const store = preparedStore = new OtkDb(cfg.state.path, [
-      prefsMigrations,
-      frecencyMigrations,
-      projectsMigrations,
-      programsMigrations,
-      profileInstancesMigrations,
-      placeEpochsMigrations,
-      checkoutsMigrations,
-      signingMigrations,
-      tasksMigrations,
-      seenMigrations,
-      finishesMigrations,
-      projectTemplatesMigrations,
-      providerSignInsMigrations,
-      permissionMigrations,
-      sessionReferenceMigrations,
-      sessionOwnersMigrations,
-      requestsMigrations,
-      promptLedgerMigrations,
-      pluginStorageMigrations,
-      savedBranchesMigrations,
-      catalogSnapshotsMigrations,
-      heldTranscriptsMigrations,
-    ], {
-      ...cfg.storage,
-      diagnostic: (message) => diagnostic("info", message),
-    });
-    options.phase?.("otk-store-open-migrated");
+    const store = preparedStore = options.store ??
+      openApplicationStore(cfg, diagnostic);
+    if (!options.store) options.phase?.("otk-store-open-migrated");
     options.bindPlaceEpochs?.(new PlaceEpochsStore(store));
     options.bindProfileInstances?.(new ProfileInstancesStore(store));
     const index = options.index ?? new IndexStore();
@@ -289,6 +311,18 @@ export async function startApplication(
       digests.interactive,
       (id) => index.getMetadata(id),
     );
+    const adapterSettings = options.adapterSettings;
+    if (adapterSettings) {
+      sources.push(
+        registerAdapterSettings(
+          rpc,
+          adapterSettings.store,
+          cfg.adapters,
+          adapterSettings.registrations,
+          adapterSettings.applied,
+        ),
+      );
+    }
     const principal = () => cfg.auth.username.toLowerCase() || "local";
     const tasks = new Tasks(store);
     const seen = new Seen(store);

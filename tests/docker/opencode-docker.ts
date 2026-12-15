@@ -14,6 +14,7 @@ import {
   type ProgramContainerStatus,
   type ProgramsFrame,
   type ServerFrame,
+  type SessionListPage,
   type SigningFrame,
   type SigningKeyRef,
   type TaskRecord,
@@ -55,6 +56,11 @@ import { ownedProcess } from "../support/process.ts";
 import { encodeBase64 } from "@std/encoding/base64";
 import { WebSocketPeerTransport } from "../../core/peers/websocket.ts";
 import { fakeAcp } from "./fake-acp.ts";
+import {
+  adapterSettingsMigrations,
+  AdapterSettingsStore,
+  OtkDb,
+} from "@otk/store";
 import composition from "../fixtures/adapter-composition.json" with {
   type: "json",
 };
@@ -527,7 +533,7 @@ async function restartWithStoredHandle(input: {
 function mixedCheckout(
   remembered: boolean,
   test: Deno.TestContext,
-  adapterCase?: "present" | "missing" | "disabled",
+  adapterCase?: "present" | "missing" | "disabled" | "toggle",
 ): Promise<void> {
   return withResources("multi-harness docker lifetime", async () => {
     assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
@@ -591,7 +597,10 @@ function mixedCheckout(
     );
     const { claude: _claude, ...template } = SHIPPED_TEMPLATE;
     let image: string = template.image;
-    if (adapterCase === "present" || adapterCase === "disabled") {
+    if (
+      adapterCase === "present" || adapterCase === "disabled" ||
+      adapterCase === "toggle"
+    ) {
       image = `localhost/otk-acp-test:${crypto.randomUUID()}`;
       const root = await tempDir("otk-acp-test-image-");
       const entry = composition.secondary.executable;
@@ -631,10 +640,34 @@ function mixedCheckout(
     );
     const app = await SidecarTest.start(
       native,
-      adapterCase === "disabled"
-        ? { adapters: { disabled: [composition.secondary.kind] } }
-        : {},
-      { container: true },
+      {
+        adapters: {
+          override: adapterCase !== "toggle",
+          enabled: [
+            ...composition.hostKinds,
+            ...(adapterCase === "disabled" ? [] : [composition.secondary.kind]),
+          ],
+        },
+      },
+      {
+        container: true,
+        beforeStart(statePath) {
+          if (adapterCase !== "toggle") return;
+          const db = new OtkDb(statePath, [adapterSettingsMigrations], {
+            busyms: 5000,
+          });
+          try {
+            new AdapterSettingsStore(db).initialize(
+              new Map(composition.hostKinds.map(function hostKind(kind) {
+                return [kind, true];
+              })),
+              1,
+            );
+          } finally {
+            db.close();
+          }
+        },
+      },
     );
     const install = createHash("sha256").update(app.statePath).digest("hex");
     const podman = dockerPodman;
@@ -846,6 +879,74 @@ function mixedCheckout(
           });
       });
       await ws.close();
+      return;
+    }
+    if (adapterCase === "toggle") {
+      const kind = composition.secondary.kind;
+      const list = () =>
+        ws.rpc<SessionListPage>("sessions.list", {
+          directory: project,
+          parentID: null,
+        });
+      const restart = async function restart() {
+        await ws.close();
+        await app.restart();
+        ws = await connect();
+      };
+      const expectAdapterAbsent = async function expectAdapterAbsent() {
+        const welcome = await ws.wait(function roster(frame) {
+          return frame.t === "welcome";
+        });
+        assert(welcome.t === "welcome");
+        assert(
+          !welcome.roster?.instances.some(function secondary(row) {
+            return row.kind === kind;
+          }),
+        );
+      };
+      await expectAdapterAbsent();
+      await ws.rpc("adapters.set", { kind, enabled: true });
+      await restart();
+      const adapter = await adapterReady(ws, one.owner);
+      const { session } = await ws.rpc<{ session: ContentSession }>(
+        "tasks.createSession",
+        {
+          directory: project,
+          instance: adapter.id,
+        },
+      );
+      await ws.rpc("session.prompt", {
+        sessionID: session.id,
+        mode: "normal",
+        parts: [{ kind: "text", text: "Persistent ACP session" }],
+      });
+      await waitFor(
+        readPrompt.bind(undefined, ws, session.id),
+        answered,
+        10_000,
+      );
+      await ws.rpc("adapters.set", { kind, enabled: false });
+      await restart();
+      await expectAdapterAbsent();
+      await waitFor(list, function primaryListed(page) {
+        return page.items.some(function matches(row) {
+          return row.id === one.id;
+        });
+      });
+      assert(
+        !(await list()).items.some(function matches(row) {
+          return row.id === session.id;
+        }),
+      );
+      await ws.rpc("adapters.set", { kind, enabled: true });
+      await restart();
+      assertEquals((await adapterReady(ws, one.owner)).id, adapter.id);
+      const restored = await waitFor(
+        readPrompt.bind(undefined, ws, session.id),
+        answered,
+        10_000,
+      );
+      assertEquals(restored.session.id, session.id);
       return;
     }
     if (adapterCase === "present") {
@@ -1407,6 +1508,13 @@ Deno.test(
   "one running profile hosts the default and a fake ACP adapter across restart",
   function adapterRoundTrip(test) {
     return mixedCheckout(false, test, "present");
+  },
+);
+
+Deno.test(
+  "the container adapter returns the same session after off and on restarts",
+  function adapterToggle(test) {
+    return mixedCheckout(false, test, "toggle");
   },
 );
 

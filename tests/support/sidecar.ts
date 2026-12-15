@@ -8,6 +8,9 @@ import {
   type ServiceConfig,
   type Tree,
 } from "../../core/mod.ts";
+import composition from "../fixtures/adapter-composition.json" with {
+  type: "json",
+};
 import { waitFor } from "./opencode.ts";
 import { otkEndpoint } from "./bound-endpoint.ts";
 import { FreezeProxy } from "./freeze-proxy.ts";
@@ -85,6 +88,10 @@ export class SidecarTest {
       const root = fromFileUrl(new URL("../../", import.meta.url));
       const overlay: Tree = {
         server: { port: 0 },
+        adapters: {
+          override: true,
+          enabled: composition.hostKinds,
+        },
         auth: {
           type: "none",
           ...(instance.#proxy

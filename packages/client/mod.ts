@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+export { adaptersNeedRestart, noAppliedAdapters } from "./adapter-settings.ts";
+export { adapterInstanceStatuses } from "./harnesses.ts";
 export {
   type PlaceInstanceStatus,
   placeInstanceStatuses,

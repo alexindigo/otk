@@ -1,11 +1,96 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
+import { dirname, join } from "@std/path";
+import composition from "../fixtures/adapter-composition.json" with {
+  type: "json",
+};
 import {
   selectHarness,
   selectStartupHarness,
 } from "../../harness-selection.ts";
+import {
+  configuredHostKind,
+  hostAdapterKinds,
+  usedAdapterKinds,
+} from "../../main.ts";
 import { cfg } from "../support/config.ts";
 import { loadContainerTemplates, SHIPPED_TEMPLATE } from "@otk/containers";
+
+Deno.test("startup selects only enabled host kinds, without probing disabled targets", async function enabledSelection() {
+  const root = await Deno.makeTempDir();
+  const config = cfg().harness;
+  const env = { HOME: root, XDG_STATE_HOME: root };
+  const off = { registered: false, fallback: false };
+  const onlyV2 = { registered: true, fallback: false };
+  try {
+    const record = join(root, composition.hostServiceRecord);
+    await Deno.mkdir(dirname(record));
+    await Deno.writeTextFile(record, "malformed");
+    assertEquals(
+      await selectHarness({ ...config, type: "auto" }, env, undefined, off),
+      undefined,
+    );
+    assertEquals(
+      await selectHarness(
+        { ...config, type: hostAdapterKinds.first.kind },
+        env,
+        undefined,
+        onlyV2,
+      ),
+      undefined,
+    );
+    await assertRejects(
+      () => selectHarness({ ...config, type: "auto" }, env, undefined, onlyV2),
+      Error,
+      "Malformed",
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("upgrade enables used kinds and probes auto only for a used host", async function upgradeSelection() {
+  const { first, second } = hostAdapterKinds;
+  assertEquals(configuredHostKind(first.runtimeKinds[0]), first.kind);
+  assertEquals(configuredHostKind(second.runtimeKinds[0]), second.kind);
+  assertEquals(configuredHostKind("auto"), undefined);
+  function unexpectedProbe(): Promise<never> {
+    return Promise.reject(new Error("No host auto detection expected"));
+  }
+  function foundSecond() {
+    return Promise.resolve(second.kind);
+  }
+  function noServer() {
+    return Promise.resolve(undefined);
+  }
+  const host = new Set(["host"]);
+  const empty = new Set<string>();
+  assertEquals(
+    await usedAdapterKinds(empty, empty, first.kind, unexpectedProbe),
+    empty,
+  );
+  assertEquals(
+    await usedAdapterKinds(host, empty, first.kind, unexpectedProbe),
+    new Set([first.kind]),
+  );
+  assertEquals(
+    await usedAdapterKinds(host, empty, "auto", foundSecond),
+    new Set([second.kind]),
+  );
+  assertEquals(
+    await usedAdapterKinds(host, empty, "auto", noServer),
+    new Set([first.kind, second.kind]),
+  );
+  assertEquals(
+    await usedAdapterKinds(
+      new Set(["profile-key"]),
+      new Set(["secondary"]),
+      "auto",
+      unexpectedProbe,
+    ),
+    new Set(["secondary", second.kind]),
+  );
+});
 
 Deno.test("auto falls back only for an absent registration; bad registrations never probe V1", async () => {
   const root = await Deno.makeTempDir();

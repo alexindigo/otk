@@ -9,6 +9,7 @@ export default function PaneHero(props: {
   title: string;
   signal: "loading" | "rest";
   readout: string;
+  action?: Element;
 }): Element {
   return (
     <div class="otk-pane-hero" data-signal={props.signal}>
@@ -32,6 +33,9 @@ export default function PaneHero(props: {
       >
         {props.readout}
       </p>
+      <Show when={props.action}>
+        <div class="otk-pane-hero-action">{props.action}</div>
+      </Show>
     </div>
   );
 }

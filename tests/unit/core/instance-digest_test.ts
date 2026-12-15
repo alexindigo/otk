@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import { join } from "@std/path";
-import type { Harness } from "@otk/harness";
+import { type Harness, type HarnessSink, ReadAdmission } from "@otk/harness";
 import { opencodeV2DigestMigrations } from "@otk/harness-opencode-v2-server";
 import {
   derivedValue,
   knownDerived,
+  PROTOCOL_VERSION,
+  type ServerFrame,
   type SessionMetadata,
 } from "@otk/protocol";
 import {
@@ -16,6 +18,9 @@ import {
   SessionOwners,
   sessionOwnersMigrations,
 } from "@otk/store";
+// @deno-types="npm:@types/ws@8.18.1"
+import WebSocket, { type RawData } from "ws";
+import { startApplication } from "../../../application.ts";
 import {
   bindInstanceDigests,
   InstanceDigest,
@@ -282,5 +287,149 @@ test("legacy digest files reopen through owner lanes; a same-codec worker crash 
   } finally {
     releaseHost();
     releaseOther();
+  }
+});
+
+test("socket baseline is ready before a cold inbox row gets background I/O", async function socketBaseline() {
+  const root = await tempDir("instance-digest-");
+  const config = cfg();
+  config.state.path = join(root, "state");
+  config.server.port = 0;
+  config.auth.type = "none";
+  const host = {
+    id: "host",
+    kind: provider,
+    digestStatePath: config.state.path,
+  };
+  const cold = entry(hostKey, "Deferred inbox row");
+  const admission = new ReadAdmission();
+  const firstPath = Promise.withResolvers<"retained" | "live">();
+  const appSignal = new AbortController().signal;
+  const liveReads: Promise<void>[] = [];
+  let sink: HarnessSink;
+  const backend = harness(function hydrateCold(ids, signal = appSignal) {
+    if (!ids.includes(cold.id)) return Promise.resolve();
+    firstPath.resolve("live");
+    const read = readCold(signal);
+    liveReads.push(read);
+    return read;
+  });
+  backend.core.start = function startWithInventory(target) {
+    sink = target;
+    sink.bootstrapComplete();
+    return Promise.resolve();
+  };
+  async function readCold(signal: AbortSignal) {
+    const release = await admission.acquire(
+      signal,
+      false,
+      undefined,
+      "background",
+    );
+    try {
+      signal.throwIfAborted();
+      sink.indexUpsert(cold);
+    } finally {
+      release();
+    }
+  }
+  function diagnostic() {}
+  const digest = new InstanceDigest(host, {
+    provider,
+    native: {
+      serviceFile: join(root, "missing.json"),
+      db: join(root, "missing.db"),
+      requestms: 100,
+      attachments: config.attachments,
+    },
+    policy: config.digest,
+  }, diagnostic);
+  const hydrate = digest.bridge.hydrate.bind(digest.bridge);
+  digest.bridge.hydrate = function witnessRetained(ids, signal, retained) {
+    // Selection already leases retained turn detail with the app signal.
+    // Only the inbox baseline's view-scoped acquisition is the witness.
+    if (retained && signal !== appSignal && ids.includes(cold.id)) {
+      firstPath.resolve("retained");
+    }
+    return hydrate(ids, signal, retained);
+  };
+  const instances = new InstanceRegistry(host, backend, digest);
+  const app = await startApplication(config, instances, root, {
+    signal: appSignal,
+    diagnostic,
+  });
+  const closed = Promise.withResolvers<void>();
+  let socket: WebSocket | undefined;
+  let held: (() => void) | undefined;
+  function releaseBackground() {
+    const release = held;
+    held = undefined;
+    release?.();
+  }
+  try {
+    assertEquals(instances.default.initialInventoryPending, false);
+    held = await admission.acquire(appSignal, false, undefined, "background");
+    const base = `http://127.0.0.1:${app.server.addr.port}`;
+    const ws = socket = new WebSocket(base.replace(/^http/, "ws") + "/api/ws", {
+      headers: { Origin: base },
+    });
+    const opened = Promise.withResolvers<void>();
+    const lost = Promise.withResolvers<never>();
+    const ready = Promise.withResolvers<boolean>();
+    const published = Promise.withResolvers<string>();
+    const epoch = 1;
+    ws.once("open", opened.resolve);
+    ws.on("error", lost.reject);
+    ws.once("close", function finishSocket(code, reason) {
+      closed.resolve();
+      lost.reject(new Error(`Socket closed (${code}): ${reason.toString()}`));
+    });
+    ws.on("message", function receiveFrame(data: RawData) {
+      const frame: ServerFrame = JSON.parse(data.toString());
+      if (frame.epoch !== epoch) return;
+      if (frame.t === "view.ready") ready.resolve(held !== undefined);
+      if (frame.t === "index.snapshot" || frame.t === "index.patch") {
+        ws.send(JSON.stringify({ t: "index.applied", epoch, rev: frame.rev }));
+      }
+      if (frame.t === "index.patch") {
+        for (const op of frame.ops) {
+          if (op.op === "upsert" && op.entry.id === cold.id) {
+            published.resolve(op.entry.title);
+          }
+        }
+      }
+    });
+    await Promise.race([opened.promise, lost.promise]);
+    ws.send(JSON.stringify({
+      t: "hello",
+      protocol: PROTOCOL_VERSION,
+      view: { epoch, selected: cold.id, crumbs: [], rows: [] },
+    }));
+    assertEquals(
+      await Promise.race([firstPath.promise, lost.promise]),
+      "retained",
+      "Socket baseline entered live hydration while background I/O was held",
+    );
+    assert(
+      await Promise.race([ready.promise, lost.promise]),
+      "view.ready must arrive before the background permit is released",
+    );
+    assertEquals(app.index.getMetadata(cold.id), undefined);
+    releaseBackground();
+    assertEquals(
+      await Promise.race([published.promise, lost.promise]),
+      cold.title,
+    );
+  } finally {
+    releaseBackground();
+    try {
+      await Promise.allSettled(liveReads);
+      if (socket) {
+        socket.terminate();
+        await closed.promise;
+      }
+    } finally {
+      await app.stop();
+    }
   }
 });

@@ -48,6 +48,7 @@ type InstanceIdentity = Readonly<{
   label?: string;
   displayName?: string;
   profileID?: string;
+  adapterKind?: string;
   pluginNamespace?: string;
   upgradeOwner?: string | null;
   protectedLocalPaths?: readonly string[];
