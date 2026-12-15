@@ -21,6 +21,7 @@ import {
   sessionOwnersMigrations,
 } from "@otk/store";
 import {
+  deriveProgram,
   effectiveProgram,
   ProjectPrograms,
 } from "../../../core/features/programs.ts";
@@ -772,4 +773,28 @@ test("program and Other entities follow D78 project evidence through moves", () 
   } finally {
     states.close();
   }
+});
+test("deriveProgram uses only a project's field, owner evidence and settings", () => {
+  const settings = {
+    auto: true,
+    owners: new Map([["alexindigo", "program-a"]]),
+  };
+  const owner = () => "alexindigo";
+  assertEquals(deriveProgram({}, owner, settings), {
+    program: "program-a",
+    by: "auto",
+  });
+  assertEquals(deriveProgram({ chosen: "manual" }, owner, settings), {
+    program: "manual",
+    by: "user",
+  });
+  assertEquals(
+    deriveProgram({}, owner, { ...settings, auto: false }),
+    undefined,
+  );
+  assertEquals(
+    deriveProgram({}, owner, { ...settings, owners: new Map() }),
+    undefined,
+  );
+  assertEquals(deriveProgram({}, () => undefined, settings), undefined);
 });

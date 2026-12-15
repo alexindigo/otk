@@ -2,6 +2,8 @@
 import type { FormAnswer, FormField } from "./forms.ts";
 import type { OperationContext } from "./requests.ts";
 import type { RequestMetadata } from "./request-metadata.ts";
+import type { AgentOption } from "./rpc.ts";
+import type { ModelCatalog } from "./models.ts";
 import type { SignInTerminal, SignInTerminalLaunch } from "./terminals.ts";
 
 export interface ExternalProviderSource {
@@ -33,6 +35,7 @@ export type ProviderConnection =
     id: string;
     label: string;
     method: string;
+    recordedMethod?: string;
     needsAuth: boolean;
   }
   | { kind: "environment"; label: string; needsAuth: boolean };
@@ -43,7 +46,12 @@ export interface ProviderIntegration {
   mcpNeedsAuth?: boolean;
   methods: ProviderMethod[];
   connections: ProviderConnection[];
+  /** Core's projection of a settled, actionable mismatch for this instance. */
+  mismatch?: { agent: string; model: string; method: ProviderOAuthMethod };
 }
+export type ProviderOAuthMethod = Extract<ProviderMethod, { id: string }> & {
+  kind: "oauth";
+};
 export interface ProviderLocation {
   directory?: string;
 }
@@ -116,6 +124,11 @@ export interface ProvidersCapability {
     operation?: OperationContext,
   ): Promise<void>;
   observe(listener: () => void): () => void;
+  /** Active native model and effective agent metadata; no credential data. */
+  readAgentModels?(target: ProviderLocation, signal?: AbortSignal): Promise<{
+    agents: readonly AgentOption[];
+    catalog: ModelCatalog;
+  }>;
 }
 export type ProviderStartResult =
   | { id: string; info: ProviderAttemptInfo }

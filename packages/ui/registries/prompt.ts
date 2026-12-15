@@ -45,6 +45,8 @@ export interface PromptProps {
   onStop(): Promise<void>;
   /** Operation progress, read from the session feedback owner. */
   progress?(): string | undefined;
+  /** Only retained composer submissions can drive the primary action. */
+  submitProgress?(): string | undefined;
   /** The composer command's own progress, not unrelated view feedback. */
   commandProgress?(): string | undefined;
 }

@@ -16,6 +16,7 @@ export { V2Client } from "./client.ts";
 /** The prompt port, for composition with a scripted native API. */
 export { V2Prompt } from "./prompt.ts";
 export { V2NativeDb } from "./native-db.ts";
+export { V2ProjectTopology } from "./project-topology.ts";
 export type { OpenCodeClient } from "./client.ts";
 export { opencodeV2SessionID } from "./ids.ts";
 export { decodeEvent, V2_SILENCE_MS, V2Stream } from "./stream.ts";

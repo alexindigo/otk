@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { PromptPart } from "@otk/protocol";
 import { assertEquals } from "@std/assert";
+import { retainedActionConnectionFeedback } from "../failures.ts";
 import * as primary from "../primary-action.ts";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
 
@@ -59,6 +60,78 @@ Deno.test("composerSubmitMode follows the D68 Stop lifetime", () => {
     primary.composerSubmitMode({ ...idle, stopping: true }, true),
     "stop",
   );
+});
+
+Deno.test("the composer action projects retained progress on both faces without changing admission", () => {
+  let content = true;
+  let connected = true;
+  let progress: string | undefined;
+  const owner = primary.createComposerAction({
+    facts: () => ({ ...ready, running: true, content, connected }),
+    progress: () => progress,
+    draft: () => "draft",
+    prepare: () => Promise.resolve(),
+    send: () => Promise.resolve(),
+    stop: () => Promise.resolve(),
+    refuse: () => {},
+    begin: () => {},
+  });
+  assertEquals(owner.state.pending, false);
+  progress = "Sending response";
+  assertEquals(owner.state.mode, "send");
+  assertEquals(owner.state.pending, true);
+  assertEquals(owner.state.progress, progress);
+  assertEquals(owner.state.available, true);
+
+  connected = false;
+  progress = "Reconnecting. Your pending action is kept.";
+  assertEquals(owner.state.pending, true);
+  assertEquals(owner.state.progress, progress);
+  assertEquals(owner.state.reason, "Reconnecting - message kept");
+  assertEquals(owner.state.available, false);
+
+  content = false;
+  assertEquals(owner.state.mode, "stop");
+  assertEquals(owner.state.pending, true);
+  assertEquals(owner.state.progress, progress);
+  assertEquals(owner.state.reason, "Reconnect to stop");
+
+  connected = true;
+  progress = undefined;
+  assertEquals(owner.state.pending, false);
+  assertEquals(owner.state.progress, undefined);
+  assertEquals(owner.state.available, true);
+});
+
+Deno.test("an in-flight send describes its retained action when the connection drops", async () => {
+  const receipt = Promise.withResolvers<void>();
+  const delivered = Promise.withResolvers<void>();
+  let connected = true;
+  const owner = primary.createComposerAction({
+    facts: () => ({ ...ready, connected }),
+    draft: () => "draft",
+    prepare: () => Promise.resolve(),
+    send: () => {
+      delivered.resolve();
+      return receipt.promise;
+    },
+    stop: () => Promise.resolve(),
+    refuse: () => {},
+    begin: () => {},
+  });
+  const submitted = owner.activate("button");
+  await delivered.promise;
+  connected = false;
+  assertEquals(owner.state.pending, true);
+  assertEquals(owner.state.progress, retainedActionConnectionFeedback().text);
+  assertEquals(
+    retainedActionConnectionFeedback(true).text,
+    "OTK was updated. Your pending action is kept.",
+  );
+  receipt.resolve();
+  await submitted;
+  assertEquals(owner.state.pending, false);
+  assertEquals(owner.state.progress, undefined);
 });
 
 const uploadedImage = {

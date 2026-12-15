@@ -26,6 +26,8 @@ import {
   ProjectTemplates,
   projectTemplatesMigrations,
   promptLedgerMigrations,
+  ProviderSignIns,
+  providerSignInsMigrations,
   readRetiredPreference,
   Requests,
   requestsMigrations,
@@ -180,6 +182,7 @@ export async function startApplication(
       seenMigrations,
       finishesMigrations,
       projectTemplatesMigrations,
+      providerSignInsMigrations,
       permissionMigrations,
       sessionReferenceMigrations,
       sessionOwnersMigrations,
@@ -305,6 +308,11 @@ export async function startApplication(
       undefined,
       options.programContainers,
       new Requests(store),
+      digests.projectEvidence && {
+        read: digests.projectEvidence,
+        diagnostic: (error) =>
+          diagnostic("warn", "project Git evidence", error),
+      },
     );
     const containers = options.programContainers;
     const desiredFor = (scope: import("./core/placement.ts").PlacementScope) =>
@@ -548,7 +556,9 @@ export async function startApplication(
     });
     options.phase?.("pty-handoff-complete");
     registerTerminals(rpc, terminals);
-    registerProviders(rpc, backend, terminals);
+    sources.push(
+      registerProviders(rpc, backend, terminals, new ProviderSignIns(store)),
+    );
     const home = environment.HOME ?? "";
     const files = new LocalFiles({
       home,

@@ -23,6 +23,38 @@ type NativeIntegration = Awaited<
 const finite = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
 
+function oauthMethodLabel(method: string, name?: string): string {
+  return `otk:${encodeURIComponent(method)}${name ? ` ${name}` : ""}`;
+}
+
+function oauthLabel(
+  integration: NativeIntegration,
+  connection: Extract<
+    NativeIntegration["connections"][number],
+    { type: "credential" }
+  >,
+): { recordedMethod?: string; label: string } {
+  if (connection.method === "oauth") {
+    const match = /^otk:([^ ]+)(?: (.*))?$/.exec(connection.label);
+    if (match) {
+      try {
+        const recordedMethod = decodeURIComponent(match[1]);
+        const label = match[2];
+        // An account's recorded method survives a change in offered methods.
+        if (oauthMethodLabel(recordedMethod, label) === connection.label) {
+          return {
+            recordedMethod,
+            label: label || integration.name,
+          };
+        }
+      } catch {
+        return { label: connection.label };
+      }
+    }
+  }
+  return { label: connection.label };
+}
+
 function method(
   value: NativeIntegration["methods"][number],
 ): ProviderMethod | undefined {
@@ -79,7 +111,7 @@ async function summary(
         ? {
           kind: "credential",
           id: row.id,
-          label: row.label,
+          ...oauthLabel(value, row),
           method: row.method,
           needsAuth: row.method === "external"
             ? external.length === 1
@@ -132,6 +164,7 @@ export class V2Providers implements ProvidersCapability {
   constructor(
     readonly client: () => V2Client,
     readonly claude: ClaudeExternalRuntime = { status: noClaudeStatus },
+    readonly readAgentModels?: ProvidersCapability["readAgentModels"],
   ) {}
   signIn: NonNullable<ProvidersCapability["signIn"]> = (input) =>
     isClaudeExternal(input.integrationID, input.methodID)
@@ -240,7 +273,11 @@ export class V2Providers implements ProvidersCapability {
       }
       const { data } = await client.effect(
         (api) =>
-          api.integration.oauth.connect({ ...args, answer: input.answer }),
+          api.integration.oauth.connect({
+            ...args,
+            answer: input.answer,
+            label: oauthMethodLabel(input.methodID),
+          }),
         operation,
       );
       const attempt = { ...target, attemptID: data.attemptID };
@@ -334,11 +371,10 @@ export class V2Providers implements ProvidersCapability {
         operation?.signal,
         "interactive",
       );
-      if (
-        !data.connections.some((row) =>
-          row.type === "credential" && row.id === input.connectionID
-        )
-      ) {
+      const connection = data.connections.find((row) =>
+        row.type === "credential" && row.id === input.connectionID
+      );
+      if (!connection || connection.type !== "credential") {
         throw new Error("Unknown connection");
       }
       const target = { credentialID: input.connectionID };
@@ -346,7 +382,13 @@ export class V2Providers implements ProvidersCapability {
         if (input.kind === "remove") return api.credential.remove(target);
         if (input.kind === "activate") return api.credential.activate(target);
         if (input.kind === "rename") {
-          return api.credential.update({ ...target, label: input.label });
+          const { recordedMethod } = oauthLabel(data, connection);
+          return api.credential.update({
+            ...target,
+            label: recordedMethod
+              ? oauthMethodLabel(recordedMethod, input.label)
+              : input.label,
+          });
         }
         throw new Error("Unknown account action");
       }, operation);

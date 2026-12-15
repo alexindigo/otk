@@ -253,6 +253,7 @@ export interface Commands {
       | "seed-visual-discovered"
       | "template-changed"
       | "seed-visual-compaction"
+      | "select-visual-provider-oauth"
       | "seed-visual-worktrees"
       | "disconnect"
       | "fail"
@@ -594,6 +595,7 @@ export function request(value: unknown): ControlRequest {
           "seed-visual-discovered",
           "template-changed",
           "seed-visual-compaction",
+          "select-visual-provider-oauth",
           "seed-visual-worktrees",
           "disconnect",
           "fail",

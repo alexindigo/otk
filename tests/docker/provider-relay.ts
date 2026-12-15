@@ -104,6 +104,7 @@ export async function verifyProviderRelay() {
     }
   });
   let rawCredentialReads = 0;
+  let offered: "browser" | "device" | "key" = "browser";
   const fetcher: typeof fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     const method = init?.method ??
@@ -112,6 +113,20 @@ export async function verifyProviderRelay() {
       rawCredentialReads++;
     }
     const response = await fetch(input, init);
+    if (
+      method === "GET" && url.pathname === "/api/integration" && response.ok
+    ) {
+      const body = await response.json();
+      for (const integration of body.data) {
+        if (integration.id === "otk-fixture") {
+          integration.methods = integration.methods.filter(
+            (item: { type: string; id?: string }) =>
+              offered === "key" ? item.type === "key" : item.id === offered,
+          );
+        }
+      }
+      return Response.json(body);
+    }
     if (method !== "GET" || url.pathname !== "/api/mcp" || !response.ok) {
       return response;
     }
@@ -203,7 +218,16 @@ export async function verifyProviderRelay() {
   const host = await build("oauth-host", "host");
   const check = Deno.serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
-    () => {
+    (request) => {
+      const url = new URL(request.url);
+      if (request.method === "POST" && url.pathname === "/method") {
+        const method = url.searchParams.get("value");
+        if (method !== "browser" && method !== "device" && method !== "key") {
+          return new Response(null, { status: 400 });
+        }
+        offered = method;
+        return new Response(null, { status: 204 });
+      }
       try {
         const verify = Deno.listen({
           hostname: "127.0.0.1",

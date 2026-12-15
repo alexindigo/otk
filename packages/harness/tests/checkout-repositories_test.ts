@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
-import { CheckoutRepositories } from "../checkout-repositories.ts";
+import {
+  CheckoutRepositories,
+  reconcileProjectEvidence,
+} from "../checkout-repositories.ts";
 import type { ProjectSeed } from "../types.ts";
 
 /** A repository with one registered worktree, laid out as Git writes it. */
@@ -336,8 +339,45 @@ Deno.test("checkout evidence keeps only the chosen effective remote and distingu
       assertEquals(args[1]?.env?.GIT_TERMINAL_PROMPT, "0");
       assertEquals(args[1]?.env?.GIT_OPTIONAL_LOCKS, "0");
     }
+    const linked = await owner.reconcileProjectEvidence({
+      directory: at("linked"),
+    }, signal);
+    assertEquals(linked.common, join(at("clone"), ".git"));
+    assertEquals(linked.repository?.remote, shared);
   } finally {
     Deno.Command = Command;
     await Deno.remove(base, { recursive: true });
+  }
+});
+
+Deno.test("reconcileProjectEvidence reads an admitted unscoped checkout directly", async () => {
+  const directory = await Deno.makeTempDir();
+  const signal = AbortSignal.timeout(10_000);
+  try {
+    assertEquals(
+      (await reconcileProjectEvidence({ directory }, signal)).repository,
+      null,
+    );
+    for (
+      const args of [["init", "--quiet"], [
+        "remote",
+        "add",
+        "origin",
+        "git@github.com:alexindigo/glassqml.git",
+      ]]
+    ) {
+      assertEquals(
+        (await new Deno.Command("git", { cwd: directory, args }).output()).code,
+        0,
+      );
+    }
+    const known = await reconcileProjectEvidence({ directory }, signal);
+    assertEquals(known.repository?.remote, {
+      key: "github.com/alexindigo/glassqml",
+      owner: "alexindigo",
+    });
+    assertEquals(known.common, join(directory, ".git"));
+  } finally {
+    await Deno.remove(directory, { recursive: true });
   }
 });

@@ -112,6 +112,18 @@ export function effectiveProgram(
   return program === undefined ? undefined : { program, by: "auto" };
 }
 
+/** The optional field is the only override; the live owner is evidence. */
+export function deriveProgram(
+  project: { chosen?: string },
+  evidence: () => string | undefined,
+  settings: { auto: boolean; owners: ReadonlyMap<string, string> },
+): ProgramMembership | undefined {
+  return effectiveProgram(project.chosen, settings.auto, () => {
+    const owner = evidence();
+    return owner === undefined ? undefined : settings.owners.get(owner);
+  });
+}
+
 /** The sole programs and membership owner. Orders and remote identity are inputs. */
 export class ProjectPrograms {
   #frames = new Map<string, ProgramsFrame>();
@@ -130,7 +142,7 @@ export class ProjectPrograms {
     readonly order: ProjectOrderStore,
     readonly identity:
       & Pick<ProjectIdentity, "owner">
-      & Partial<Pick<ProjectIdentity, "topology">>,
+      & Partial<Pick<ProjectIdentity, "topology" | "listen">>,
     readonly runtime?: ProgramContainerRuntime,
     readonly counts: (
       id: string,
@@ -155,6 +167,17 @@ export class ProjectPrograms {
         this.#reconcile(user, removed);
       }),
     ];
+    if (identity.listen) {
+      this.#stops.push(identity.listen((directories) => {
+        for (const user of this.#frames.keys()) {
+          if (
+            [...directories].some((directory) => order.alias(user, directory))
+          ) {
+            this.#reconcile(user);
+          }
+        }
+      }));
+    }
     if (runtime) {
       this.#containerPolicy();
       this.#stops.push(runtime.listen(() => this.#publishAll()));
@@ -358,10 +381,10 @@ export class ProjectPrograms {
       a.id.localeCompare(b.id)
     );
     for (const { id, root } of projects) {
-      const member = effectiveProgram(
-        chosen.get(id),
-        auto,
-        () => automatic.get(this.identity.owner(root) ?? ""),
+      const member = deriveProgram(
+        { chosen: chosen.get(id) },
+        () => this.identity.owner(root),
+        { auto, owners: automatic },
       );
       if (member) {
         members[id] = member;

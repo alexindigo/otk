@@ -60,6 +60,7 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
       ? undefined
       : {
         kind: mode,
+        method: "session.prompt",
         text: mode === "pending"
           ? "Sending response"
           : mode === "connection"
@@ -113,6 +114,7 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
       state.pending = undefined;
       state.phase = "failed";
       state.error = error;
+      state.retryMutation = rollback.restore;
     });
     reportOperation?.(operationFailure(error));
   };
@@ -139,6 +141,7 @@ export default function NoticeLifetime(props: { structured?: boolean } = {}) {
     operation.update((state) => {
       state.pending = "undo";
       state.phase = "staging";
+      state.retryMutation = undefined;
     });
     value = undefined;
     listeners.forEach((listener) => listener());

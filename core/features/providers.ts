@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Harness, HarnessError } from "@otk/harness";
+import type { ProviderSignIns } from "@otk/store";
 import {
   formAnswer,
   OperationFailure,
@@ -7,6 +8,7 @@ import {
   type ProviderAttemptHandle,
   type ProviderDialogTarget,
   type ProviderInstanceSelector,
+  type ProviderIntegration,
   type ProviderLocation,
   type ProviderStart,
   randomID,
@@ -17,6 +19,7 @@ import { readExecution } from "../requests/policies.ts";
 import type { RpcExecutionPolicy } from "../requests/types.ts";
 import { text } from "../ws/params.ts";
 import type { RpcContext, RpcRegistry, SessionTarget } from "../ws/registry.ts";
+import type { FrameSource } from "../ws/connections.ts";
 import { projectPath } from "./project-scan.ts";
 import { capability } from "./session-capability.ts";
 import { pinTarget } from "./placed-target.ts";
@@ -25,6 +28,12 @@ import {
   TerminalRejected,
   TerminalUnavailable,
 } from "../terminals/host.ts";
+import {
+  agentModelMismatches,
+  chooseSignInMethod,
+  otherSignInMethod,
+  providerMethodID,
+} from "./provider-signin-method.ts";
 
 function instanceSelector(
   p: Record<string, unknown>,
@@ -111,6 +120,7 @@ interface Attempt {
   owner: string | undefined;
   target: SessionTarget;
   current(): boolean;
+  record(): void;
   retire(): void;
 }
 
@@ -172,8 +182,90 @@ export function registerProviders(
   rpc: RpcRegistry,
   _harness?: Harness,
   terminals?: TerminalHost,
-): void {
+  history?: ProviderSignIns,
+): FrameSource {
   const attempts = new Map<string, Attempt>();
+  const starts = new Map<string, AbortController>();
+  async function hostInventory(
+    location: ProviderLocation,
+    signal?: AbortSignal,
+  ): Promise<ProviderIntegration[] | undefined> {
+    try {
+      return await providerTarget(rpc.context, "host").harness.capabilities
+        .providers?.list(location, signal);
+    } catch {
+      signal?.throwIfAborted();
+      return undefined;
+    }
+  }
+  async function inventory(
+    target: SessionTarget,
+    instance: string,
+    location: ProviderLocation,
+    signal?: AbortSignal,
+  ): Promise<ProviderIntegration[]> {
+    const port = capability(target, "providers");
+    const generation = target.providerGeneration;
+    const rows = await port.list(location, signal);
+    const connected = rows.some((row) =>
+      row.connections.length > 0 && !row.connections[0].needsAuth
+    );
+    const [facts, host] = await Promise.all([
+      connected && port.readAgentModels
+        ? port.readAgentModels(location, signal).catch(() => undefined)
+        : undefined,
+      instance === "host"
+        ? rows
+        : history && rows.some((row) => row.methods.length > 1)
+        ? hostInventory(location, signal)
+        : undefined,
+    ]);
+    signal?.throwIfAborted();
+    if (
+      target.sessionAdmission?.active() === false ||
+      target.providerGeneration !== generation
+    ) {
+      unavailable();
+    }
+    const mismatches = facts
+      ? agentModelMismatches(facts.agents, facts.catalog)
+      : [];
+    return rows.map((row) => {
+      const activeHost = host?.find(({ id }) => id === row.id)?.connections[0];
+      const recorded = history?.methods("host", row.id)[0];
+      const hostMethod = activeHost?.kind === "credential"
+        ? activeHost.recordedMethod ??
+          (activeHost.method === "key" && recorded === "key"
+            ? recorded
+            : undefined)
+        : host === undefined
+        ? recorded
+        : undefined;
+      const method = chooseSignInMethod(hostMethod, row.methods);
+      const tried = new Set(history?.methods(instance, row.id));
+      for (const connection of row.connections) {
+        if (connection.kind === "credential" && connection.recordedMethod) {
+          tried.add(connection.recordedMethod);
+        }
+      }
+      // Native summaries only say "oauth". Don't claim a method for a sign-in
+      // OTK didn't perform; the default is not presented as the other way.
+      if (!tried.size && method) tried.add(providerMethodID(method));
+      const other = otherSignInMethod(row.methods, tried);
+      const issue = row.connections.length && !row.connections[0].needsAuth
+        ? mismatches.find((entry) => entry.provider === row.id)
+        : undefined;
+      return {
+        ...row,
+        methods: method ? [method] : [],
+        ...(other && issue
+          ? {
+            mismatch: { agent: issue.agent, model: issue.model, method: other },
+          }
+          : {}),
+      };
+    });
+  }
   function owned(ctx: RpcContext, id: string): Attempt {
     const entry = attempts.get(id);
     if (
@@ -187,11 +279,11 @@ export function registerProviders(
     legacyCapability: "providers",
     params: (p) => ({ ...location(p), ...instanceSelector(p) }),
     execution: read(),
-    handler: (ctx, { instance, ...p }) =>
-      capability(providerTarget(ctx, instance), "providers").list(
-        p,
-        ctx.execution?.signal,
-      ),
+    async handler(ctx, { instance, ...p }) {
+      const target = providerTarget(ctx, instance);
+      const id = target.sessionAdmission?.instanceID ?? instance ?? "host";
+      return await inventory(target, id, p, ctx.execution?.signal);
+    },
   });
   rpc.register("providers.watch", {
     legacyCapability: "providers",
@@ -267,6 +359,11 @@ export function registerProviders(
         generation,
         principal,
       });
+      const instanceID = target.sessionAdmission?.instanceID ?? instance ??
+        "host";
+      const integrationID = input.integrationID;
+      const methodID = input.kind === "key" ? "key" : input.methodID;
+      const record = () => history?.record(instanceID, integrationID, methodID);
       const port = capability(target, "providers");
       const terminal = input.kind === "external" && input.signIn
         ? await prepareSignInTerminal(
@@ -287,7 +384,10 @@ export function registerProviders(
         const start = terminal();
         handle = await (ctx.execution?.wait?.(start) ?? start);
       }
-      if (!handle) return null;
+      if (!handle) {
+        record();
+        return null;
+      }
       const request = ctx.request;
       const remaining = handle.info.kind === "terminal"
         ? undefined
@@ -321,6 +421,7 @@ export function registerProviders(
         handle,
         target,
         current,
+        record,
         owner: ctx.execution?.principal,
         retire,
       });
@@ -335,6 +436,7 @@ export function registerProviders(
       const entry = owned(ctx, p.id);
       const status = await entry.handle.status(ctx.execution?.signal);
       if (!entry.current()) unavailable();
+      if (status === "complete") entry.record();
       if (status !== "pending") entry.retire();
       return status;
     },
@@ -412,4 +514,28 @@ export function registerProviders(
       return null;
     },
   });
+  return {
+    instanceConnection(instance, state) {
+      starts.get(instance)?.abort();
+      if (state !== "connected") return;
+      const controller = new AbortController();
+      starts.set(instance, controller);
+      // Don't block readiness or wait for a Settings client to check the
+      // default location. A user's location still owns its own read.
+      void Promise.resolve().then(async () => {
+        if (controller.signal.aborted) return;
+        const target = providerTarget(rpc.context, instance);
+        const port = target.harness.capabilities.providers;
+        if (!port?.readAgentModels) return;
+        await inventory(target, instance, {}, controller.signal);
+      }).catch(() => {}).finally(() => {
+        if (starts.get(instance) === controller) starts.delete(instance);
+      });
+    },
+    listen: () => () => {},
+    close() {
+      for (const controller of starts.values()) controller.abort();
+      starts.clear();
+    },
+  };
 }

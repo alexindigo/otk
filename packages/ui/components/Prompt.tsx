@@ -300,6 +300,7 @@ export default function Composer(
   };
   const primary = createComposerAction({
     facts,
+    progress: () => props.submitProgress?.(),
     delivery: props.deliveryVerdict,
     draft: () => props.value,
     local: (draft) => {

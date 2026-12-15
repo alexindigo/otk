@@ -2,6 +2,7 @@
 import { type PromptPart, randomID } from "@otk/protocol";
 import type { CommandAvailability } from "./commands.ts";
 import { sendDiagnostic } from "./diagnostics.ts";
+import { retainedActionConnectionFeedback } from "./failures.ts";
 import type {
   DeliveryComposerInput,
   DeliveryVerdict,
@@ -13,6 +14,8 @@ export interface PrimaryActionState<M = unknown> {
   readonly available: boolean;
   readonly pending: boolean;
   readonly reason?: string;
+  /** A retained operation's progress, independent of activation availability. */
+  readonly progress?: string;
 }
 export interface PrimaryAction<T = void, M = unknown> {
   readonly state: PrimaryActionState<M>;
@@ -203,6 +206,7 @@ type ComposerClock = {
 
 export function createComposerAction<T>(options: {
   facts(draft: T): Omit<ComposerFacts, "sending" | "local">;
+  progress?(): string | undefined;
   delivery?(input: DeliveryComposerInput): DeliveryVerdict;
   draft(): T;
   local?(draft: T): (() => Promise<void>) | undefined;
@@ -312,7 +316,12 @@ export function createComposerAction<T>(options: {
           hidden: true,
           reason: steer?.reason ?? "Steering is not available here",
         };
-      const pending = sending && !local;
+      const sendingHere = sending && !local;
+      const progress = options.progress?.() ??
+        (sendingHere && !facts.connected
+          ? retainedActionConnectionFeedback().text
+          : undefined);
+      const pending = !!progress || sendingHere;
       if (composerSubmitMode(facts, facts.content) === "stop") {
         return {
           ...composerAction({ ...facts, sending }, "interrupt"),
@@ -322,6 +331,7 @@ export function createComposerAction<T>(options: {
           sending,
           steerOffer,
           pending: pending || !!facts.stopping,
+          progress,
         };
       }
       return {
@@ -332,6 +342,7 @@ export function createComposerAction<T>(options: {
         sending,
         steerOffer,
         pending,
+        progress,
         sendHint: delivery?.queueHint
           ? "Send - queued until the reply finishes"
           : undefined,

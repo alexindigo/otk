@@ -9,7 +9,7 @@ import { nativeKind, nativeVersion } from "../support/native.ts";
 import { OpencodeTest, waitFor } from "../support/opencode.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
 import { inboxProjects, projectHierarchy } from "@otk/client";
-import type { ProjectSeed } from "@otk/harness";
+import { ProjectEvidenceReconciler } from "../../core/index/project-evidence.ts";
 import { ProjectSummaries } from "../../core/index/project-summaries.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
 import { cfg } from "../support/config.ts";
@@ -20,7 +20,7 @@ import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 async function seeds(
   oc: OpencodeTest | OpencodeV2Test,
   stage: string,
-): Promise<ProjectSeed[]> {
+) {
   const settings = cfg();
   const bridge = new DigestBridge({
     statePath: oc.root + "/identity-" + stage,
@@ -41,7 +41,41 @@ async function seeds(
     publish() {},
   });
   try {
-    return (await bridge.projects(1, new AbortController().signal)).projects;
+    const projects =
+      (await bridge.projects(1, AbortSignal.timeout(10_000))).projects;
+    const owner = new ProjectSummaries(
+      () => ({ seen: 0, finish: 0 }),
+      () => {},
+    );
+    owner.seed(projects);
+    const settled = Promise.withResolvers<void>();
+    const roster = [
+      ...new Set([
+        ...owner.values.keys(),
+        ...projects.map(({ directory }) => owner.leaf(directory)),
+      ]),
+    ];
+    const evidence = new ProjectEvidenceReconciler(
+      {
+        evidenceRequest: (directory, directories) =>
+          owner.identity.evidenceRequest(directory, directories),
+        reconcileEvidence: (facts) => {
+          const change = owner.identity.reconcileEvidence(facts);
+          owner.evidence(change);
+          return change;
+        },
+      },
+      (request, signal) => bridge.projectEvidence(request, signal),
+      () => {},
+      settled.resolve,
+    );
+    try {
+      evidence.roster(roster);
+      if (roster.length) await settled.promise;
+      return owner;
+    } finally {
+      await evidence.close();
+    }
   } finally {
     await bridge.stop();
   }
@@ -241,9 +275,7 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
   });
 });
 
-function projection(seeds: ProjectSeed[]) {
-  const owner = new ProjectSummaries(() => ({ seen: 0, finish: 0 }), () => {});
-  owner.seed(seeds);
+function projection(owner: ProjectSummaries) {
   const summaries = Object.fromEntries(owner.values);
   return projectHierarchy(inboxProjects([], {
     projects: [],

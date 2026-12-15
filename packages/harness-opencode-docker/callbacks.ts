@@ -229,6 +229,7 @@ export function relayProviders(
     signIn: inner.signIn?.bind(inner),
     observe: inner.observe.bind(inner),
     account: inner.account.bind(inner),
+    readAgentModels: inner.readAgentModels?.bind(inner),
     async start(input, operation) {
       const attempt = await inner.start(input, operation);
       return attempt ? wrap(attempt) : null;

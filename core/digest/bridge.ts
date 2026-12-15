@@ -499,6 +499,18 @@ export class DigestBridge implements DigestPort {
     );
   }
   #catalogRequested = false;
+  async projectEvidence(
+    input: import("@otk/harness").ProjectEvidenceRequest,
+    signal: AbortSignal,
+  ): Promise<import("@otk/harness").ProjectEvidence> {
+    await this.start();
+    return await this.#request(
+      { t: "projects.evidence", input },
+      signal,
+      (reply) =>
+        reply.t === "projects.evidence" ? { value: reply.evidence } : undefined,
+    );
+  }
   async projects(
     connection: number,
     signal: AbortSignal,

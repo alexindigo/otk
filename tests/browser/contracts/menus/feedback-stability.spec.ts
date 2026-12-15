@@ -184,14 +184,16 @@ for (const theme of themes) {
           ? 'styleTest.feedback("error")'
           : 'styleTest.fieldFailure("")',
       );
-      const { card } = await expectedFailure(
-        page,
-        surface === "rollback"
-          ? "Restoring prompts failed"
-          : surface === "standalone"
-          ? "Saving task failed"
-          : "Sending prompt failed",
-      );
+      const { card } = surface === "standalone"
+        ? await expectedFailure(page, "Saving task failed")
+        : await expectOtkNotice(page, {
+          title: surface === "rollback"
+            ? "Restoring prompts failed"
+            : "Sending prompt failed",
+          summaryOnlyReason: /END OF REASON$/,
+          kind: "error",
+          lifetime: "sticky",
+        });
       await expect(card.getByRole("alert")).toHaveCount(1);
       await expect(card.locator(".otk-popover-panel:popover-open")).toHaveCount(
         0,
