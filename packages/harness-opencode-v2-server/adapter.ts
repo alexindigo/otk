@@ -21,7 +21,6 @@ import type { ClaudeExternalRuntime } from "./claude-external.ts";
 import {
   nativeProjectMetadata,
   reportedProject,
-  reportedProjects,
   V2ProjectInventory,
 } from "./project-presentation.ts";
 import type {
@@ -807,20 +806,17 @@ export class OpencodeV2ServerAdapter implements Adapter {
     directory?: string,
   ): Promise<NativeProjectListResult> {
     const path = this.config.nativeDbPath;
-    if (path) {
-      const native = this.#nativeTranscript(signal);
-      return await readLocalProjects(
-        this.#projectSeeds,
-        this.stream.readClient,
-        path,
-        native?.source,
-        signal,
-        this.config.digest?.batch ?? 64,
-        this.diagnostic,
-        directory,
-      );
-    }
-    return reportedProjects([]);
+    const native = path ? this.#nativeTranscript(signal) : undefined;
+    return await readLocalProjects(
+      this.#projectSeeds,
+      this.stream.readClient,
+      path ?? this.config.serviceFile,
+      native?.source,
+      signal,
+      this.config.digest?.batch ?? 64,
+      this.diagnostic,
+      directory,
+    );
   }
 
   async readReportedSession(
@@ -1557,7 +1553,13 @@ export class OpencodeV2ServerAdapter implements Adapter {
     const directories = new Set(
       locations.map((location) => location.directory),
     );
-    const projects = await this.#readProjectScope(signal);
+    let projects: NativeProjectListResult | undefined;
+    try {
+      projects = await this.#readProjectScope(signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      this.diagnostic(error);
+    }
     this.phase?.("v2-projects-and-shells-read");
     const inventories: (() => void)[] = [];
     const coverage = new Set<string>();
@@ -1709,7 +1711,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         await transcriptCommit?.();
       }
       this.phase?.("v2-transcript-resync-committed");
-      this.#reportProjects(projects);
+      if (projects) this.#reportProjects(projects);
       this.phase?.("v2-project-seeds-published");
       await applyStartupChunks(
         sessions,
@@ -1976,8 +1978,14 @@ export class OpencodeV2ServerAdapter implements Adapter {
   ): void {
     for (const directory of new Set(directories)) {
       this.#refresh?.request(`project:${directory}`, async (current) => {
-        if (!this.config.nativeDbPath) return;
-        const result = await this.#readProjectScope(signal, directory);
+        let result: NativeProjectListResult;
+        try {
+          result = await this.#readProjectScope(signal, directory);
+        } catch (error) {
+          signal.throwIfAborted();
+          this.diagnostic(error);
+          return;
+        }
         if (current() && generation === this.#generation) {
           this.#reportProjects(result, directory);
         }

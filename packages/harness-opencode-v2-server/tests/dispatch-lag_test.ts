@@ -62,8 +62,12 @@ async function fixture(options?: {
         return Response.json({ version: "2.2.6", pid: 42 });
       }
       if (path === "/api/session/active") return Response.json({ data: {} });
-      if (path === "/api/project" && options?.terminalHistory) {
-        return Response.json([{ id: "project", canonical: "/repo" }]);
+      if (path === "/api/project") {
+        return Response.json(
+          options?.terminalHistory
+            ? [{ id: "project", canonical: "/repo" }]
+            : [],
+        );
       }
       if (path === "/api/debug/location") return Response.json(locations);
       if (path === "/api/permission/request") {
