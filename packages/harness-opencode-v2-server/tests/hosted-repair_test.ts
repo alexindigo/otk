@@ -178,3 +178,105 @@ test("hosted V2 preserves a failed native point repair across page reads and acq
   assert(JSON.stringify(replacement).includes("repaired point"));
   assertEquals(keys, Array(2).fill(`${sessionPath}/message/${messageID}`));
 });
+
+test("Transcript.readRepair preserves native sourceOrder from options.facts", async function repairUsesNativeFacts() {
+  const { harness, messages } = cfg();
+  const id = "opcv2-ses_repair_order", messageID = "msg_ten";
+  const sessionPath = "/api/session/ses_repair_order";
+  const raw = {
+    id: "ses_repair_order",
+    title: "Order",
+    projectID: "project",
+    location: { directory: "/repo" },
+    time: { created: 1, updated: 3 },
+  };
+  const reply = {
+    id: messageID,
+    type: "assistant",
+    agent: "build",
+    model: { id: "fake", providerID: "test" },
+    time: { created: 2 },
+    content: [{ type: "text", text: "native sequenced" }],
+  };
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === "/api/info") {
+        return Response.json({ version: "2.2.6", pid: 42 });
+      }
+      if (path === "/api/debug/location") return Response.json([]);
+      if (path === "/api/session/active") return Response.json({ data: {} });
+      if (path === "/api/shell") return Response.json({ data: [] });
+      if (path === sessionPath) return Response.json({ data: raw });
+      if (path === `${sessionPath}/message/${messageID}`) {
+        return Response.json({ data: reply });
+      }
+      if (path === `${sessionPath}/message`) {
+        return Response.json({ data: [reply], cursor: {} });
+      }
+      if (path === "/api/event") {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  'data: {"type":"server.connected","data":{}}\n\n',
+                ),
+              );
+              request.signal.addEventListener("abort", () => {
+                try {
+                  controller.close();
+                } catch { /* closed */ }
+              }, { once: true });
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    },
+  );
+  resources().defer("repair order server", () => server.shutdown());
+  const serviceFile = `${await tempDir("v2-repair-order-")}/service.json`;
+  await Deno.writeTextFile(
+    serviceFile,
+    JSON.stringify({
+      url: `http://127.0.0.1:${server.addr.port}`,
+      version: "2.2.6",
+      pid: 42,
+    }),
+  );
+  const connected = Promise.withResolvers<void>();
+  const { core, native } = hostedFixture(
+    registration,
+    { serviceFile, harness, messages },
+    {},
+    testPublication(messages),
+  );
+  await core.start({
+    connection(state) {
+      if (state === "connected") connected.resolve();
+    },
+    indexReset() {},
+    indexUpsert() {},
+    indexRemove() {},
+    content() {},
+    invalidate() {},
+    bootstrapComplete() {},
+  });
+  resources().defer("repair order adapter", () => core.stop());
+  await bounded("connected", connected.promise);
+  native.transcript.options.facts = () =>
+    Promise.resolve({
+      source: "sql:fixture",
+      metadata: { boundaries: [] },
+      contexts: { [messageID]: { order: 10, replyTo: "msg_user" } },
+    });
+  const fact = await native.transcript.readRepair(
+    id,
+    messageID,
+    new AbortController().signal,
+  );
+  assertEquals(fact?.sourceOrder, 10);
+});

@@ -12,6 +12,10 @@ import {
   questionTurnBoundaries,
   TurnTimingAccumulator,
 } from "@otk/harness";
+import {
+  type NativeTranscriptSource,
+  withNativeTranscriptDb,
+} from "./native-transcript-position.ts";
 import "./read-kinds.ts";
 import {
   type HelperProgress,
@@ -19,6 +23,7 @@ import {
   knownDerived,
   type LatestPrompt,
   type Message,
+  UsageLedger,
   type UsageMessage,
   type UsageTool,
 } from "@otk/protocol";
@@ -982,4 +987,146 @@ export class TranscriptReads {
     );
     return result;
   }
+}
+
+export async function readNativeUsage(
+  source: NativeTranscriptSource,
+  messages: Messages,
+  id: string,
+  turnID: string,
+  signal: AbortSignal,
+): Promise<ReturnType<UsageLedger["detail"]>> {
+  return await withNativeTranscriptDb(source, signal, function read(sql) {
+    const reads = new TranscriptReads(messages, () => sql);
+    const ledger = new UsageLedger(id, [], "reported");
+    const all: ScalarMessage[] = [];
+    let before: number | undefined;
+    for (;;) {
+      signal.throwIfAborted();
+      const batch = reads.sqlHeaders(id, before, SCAN_ROWS);
+      if (!batch?.length) break;
+      all.push(...batch);
+      if (batch.length < SCAN_ROWS) break;
+      before = batch.at(-1)!.seq;
+    }
+    all.reverse();
+    const turnRows: ScalarMessage[] = [];
+    let currentTurn: string | undefined;
+    let settled = false;
+    for (const row of all) {
+      if (row.type === "user") {
+        if (currentTurn === turnID) settled = true;
+        currentTurn = row.id;
+      } else if (currentTurn === turnID) {
+        if (row.type === "idle") settled = true;
+        else if (row.usage) turnRows.push(row);
+      }
+    }
+    const turnTiming = new TurnTimingAccumulator();
+    for (const row of turnRows) {
+      if (row.timing) {
+        turnTiming.add(
+          settled ? { ...row.timing, terminal: true } : row.timing,
+        );
+      }
+    }
+    const timing = turnTiming.result();
+    for (const row of turnRows) {
+      if (!row.usage) continue;
+      let usage = { ...row.usage, replyTo: turnID };
+      if (settled && row.timing) {
+        const callTiming = new TurnTimingAccumulator();
+        callTiming.add({ ...row.timing, terminal: true });
+        usage = { ...usage, completed: true, timing: callTiming.result() };
+      }
+      ledger.upsert(usage);
+    }
+    const initial = ledger.detail(turnID);
+    const labels = reads.tools(id, initial.calls.map((c) => c.id));
+    if (labels) {
+      for (const row of labels) ledger.tool(row.messageID, row.tool);
+    }
+    const detail = ledger.detail(turnID);
+    if (timing) detail.summary = { ...detail.summary, timing };
+    return detail;
+  });
+}
+
+export async function readNativeImages(
+  source: NativeTranscriptSource,
+  messages: Messages,
+  input: {
+    id: string;
+    source: "attached" | "tool";
+    before?: [number, string, string];
+    filter?: string;
+    limit: number;
+  },
+  signal: AbortSignal,
+): Promise<{
+  items: (DigestImageFact & { messageID: string; created: number })[];
+  count: number;
+  complete: boolean;
+  next?: [number, string, string];
+}> {
+  return await withNativeTranscriptDb(source, signal, function read(sql) {
+    const reads = new TranscriptReads(messages, () => sql);
+    const needle = input.filter?.toLowerCase();
+    const matched: (DigestImageFact & {
+      messageID: string;
+      created: number;
+      seq: number;
+    })[] = [];
+    let before: number | undefined;
+    for (;;) {
+      signal.throwIfAborted();
+      const batch = reads.sqlHeaders(input.id, before, SCAN_ROWS);
+      if (!batch?.length) break;
+      for (const row of batch) {
+        for (const image of row.images ?? []) {
+          if (image.source !== input.source) continue;
+          if (needle && !image.name.toLowerCase().includes(needle)) continue;
+          matched.push({
+            ...image,
+            messageID: row.id,
+            created: row.created,
+            seq: row.seq,
+          });
+        }
+      }
+      if (batch.length < SCAN_ROWS) break;
+      before = batch.at(-1)!.seq;
+    }
+    matched.sort((a, b) =>
+      b.seq - a.seq ||
+      (a.messageID < b.messageID ? 1 : a.messageID > b.messageID ? -1 : 0) ||
+      (a.partID < b.partID ? 1 : a.partID > b.partID ? -1 : 0)
+    );
+    const count = matched.length;
+    const filtered = input.before
+      ? matched.filter((row) => {
+        const [seq, msg, part] = input.before!;
+        if (row.seq !== seq) return row.seq < seq;
+        if (row.messageID !== msg) return row.messageID < msg;
+        return row.partID < part;
+      })
+      : matched;
+    const more = filtered.length > input.limit;
+    const page = filtered.slice(0, input.limit);
+    const last = page.at(-1);
+    return {
+      items: page.map(({ seq: _, ...item }) => item),
+      count,
+      complete: true,
+      ...(more && last
+        ? {
+          next: [last.seq, last.messageID, last.partID] as [
+            number,
+            string,
+            string,
+          ],
+        }
+        : {}),
+    };
+  });
 }

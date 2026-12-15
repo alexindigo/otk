@@ -86,7 +86,12 @@ import {
   readNativeTranscriptPosition,
 } from "./native-transcript-position.ts";
 import { readNativeTranscriptFacts } from "./native-transcript-facts.ts";
-import { type TranscriptInput, TranscriptReads } from "./transcript-reads.ts";
+import {
+  readNativeImages,
+  readNativeUsage,
+  type TranscriptInput,
+  TranscriptReads,
+} from "./transcript-reads.ts";
 import { errorText } from "./classify.ts";
 import { revertSession, sessionActions } from "./session-actions.ts";
 import { readSessionActivity, withSessionActivity } from "./recency.ts";
@@ -529,8 +534,51 @@ export class OpencodeV2ServerAdapter implements Adapter {
     );
     const stream = this.stream;
     const nativeReads = !!(config.nativeDbPath || digest);
+    const usage: Parameters<typeof contractReads>[2] = nativeReads
+      ? {
+        detail: async (id, turnID, signal) => {
+          if (digest) return await digest.detail(id, turnID, signal);
+          const native = this.#nativeTranscript(signal);
+          if (!native) {
+            throw new HarnessError(
+              "unavailable",
+              "The native usage index is unavailable.",
+            );
+          }
+          return await readNativeUsage(
+            native.source,
+            new Messages(() => stream.readClient),
+            id,
+            turnID,
+            native.signal,
+          );
+        },
+      }
+      : undefined;
     const images: Parameters<typeof contractReads>[3] = nativeReads
       ? {
+        list: async (input, signal) => {
+          if (digest) {
+            return await digest.read("images.list", input, {
+              owner: `images:${input.id}:${input.source}`,
+              priority: "user",
+              signal,
+            });
+          }
+          const native = this.#nativeTranscript(signal);
+          if (!native) {
+            throw new HarnessError(
+              "unavailable",
+              "The native image index is unavailable.",
+            );
+          }
+          return await readNativeImages(
+            native.source,
+            new Messages(() => stream.readClient),
+            input,
+            native.signal,
+          );
+        },
         async attachment(input, signal) {
           const client = stream.readClient;
           const [item] = await apiImageAttachment(
@@ -673,7 +721,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         ...contractReads(
           this.transcript,
           this.catalogs,
-          nativeReads,
+          usage,
           images,
           config.nativeDbPath && config.attachments
             ? localHistory(

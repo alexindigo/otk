@@ -904,12 +904,19 @@ export class Transcript {
       signal.throwIfAborted();
       return message && nativeMessageFact(message);
     }
-    const reads = new TranscriptReads(this.reader, () => undefined);
-    const message = await reads.readRepair(id, messageID, signal, async () => {
-      const baseline = await this.#baseline(id, signal);
-      return baseline.raw.revert?.messageID;
-    });
-    return message && nativeMessageFact(message);
+    const point = await this.reader.exact(id, messageID, signal);
+    signal.throwIfAborted();
+    if (point.state === "absent") return;
+    const baseline = await this.#baseline(id, signal);
+    signal.throwIfAborted();
+    const { contexts } = await this.#facts({
+      sessionID: id,
+      messages: [messageID],
+      cutoff: baseline.raw.revert?.messageID,
+    }, signal);
+    signal.throwIfAborted();
+    const context = contexts[messageID];
+    return context && nativeMessageFact(mapMessage(point.message, id, context));
   }
 
   #sourcePart<T extends { text: string }>(

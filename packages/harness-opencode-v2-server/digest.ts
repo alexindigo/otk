@@ -466,14 +466,16 @@ export class OpencodeV2DigestSink implements DigestSink {
         registration: this.#registration!,
       };
     }
-    return await this.#scanDeliveryWork(cut.native, limit, signal);
+    return await this.#scanDeliveryWork(cut, limit, signal, sourceChanged);
   }
 
   async #scanDeliveryWork(
-    native: V2NativeDb,
+    cut: ReaderSource,
     limit: number,
     signal: AbortSignal,
+    sourceChanged: () => void,
   ): Promise<{ report?: ReaderReportInput; done: boolean }> {
+    const { native } = cut;
     const next = this.#deliveryWork.entries().next();
     if (next.done) return { done: true };
     const [parentID, work] = next.value;
@@ -504,8 +506,18 @@ export class OpencodeV2DigestSink implements DigestSink {
       work.refresh;
     if (pending) {
       this.#deliveryWork.set(parentID, work);
-    } else {
-      await this.#deliveryObservations.retire(work.observations ?? [], signal);
+    } else if (work.observations?.length) {
+      const affected = [
+        ...new Set([
+          ...page.updates.map(({ id }) => id),
+          ...(page.invalidated ?? []),
+        ]),
+      ];
+      if (affected.length) {
+        this.storage.transaction(() => this.#rememberRevocations(affected));
+      }
+      await this.#deliveryObservations.retire(work.observations, signal);
+      await this.#proveReaderSource(cut, signal, sourceChanged);
     }
     return {
       done: this.#deliveryWork.size === 0 && !work.observations?.length,
@@ -558,12 +570,12 @@ export class OpencodeV2DigestSink implements DigestSink {
     let rows: SessionMetadata[];
     if (cut.preferDelivery && !cut.ancestors.size) {
       await this.#loadDeliveryObservations(limit, signal);
-      this.#check(signal, cut.connection);
+      await this.#proveReaderSource(cut, signal, sourceChanged);
     }
     if (cut.preferDelivery && this.#deliveryWork.size && !cut.ancestors.size) {
       cut.preferDelivery = false;
       return {
-        ...await this.#scanDeliveryWork(native, limit, signal),
+        ...await this.#scanDeliveryWork(cut, limit, signal, sourceChanged),
         done: false,
       };
     }
