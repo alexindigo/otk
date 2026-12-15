@@ -2,11 +2,12 @@
 import { runPodman, SHIPPED_TEMPLATE } from "@otk/harness-opencode-docker";
 import { OTHER_CONTAINER_PROGRAM } from "@otk/protocol";
 import { OtkDb, programsMigrations, ProgramStore } from "@otk/store";
-import { isAbsolute, join } from "@std/path";
+import { join } from "@std/path";
 import type { FakeLlm } from "./fake-llm.ts";
 import { resources, tempDir } from "./resources.ts";
 import { SidecarTest, sourceSidecarArgs } from "./sidecar.ts";
 import { nativeCommand } from "./native-environment.ts";
+import { dockerFixtureLaunch } from "./docker-fixture-env.ts";
 import { WsClient } from "./ws-client.ts";
 
 export async function dockerPodman(...args: string[]): Promise<string> {
@@ -77,16 +78,9 @@ export async function dockerSidecar(
     );
   }
   const root = await tempDir("opencode-docker-");
-  const home = Deno.env.get("HOME")!;
-  // Keep the real XDG roots so Podman in the child and fixture resolve the
-  // same store and configuration. Only the OTK state DB stays test-private.
-  const xdg = Deno.env.get("XDG_DATA_HOME") || join(home, ".local/share");
-  if (!isAbsolute(home) || !isAbsolute(xdg)) {
-    throw new Error("Expected absolute HOME and XDG data paths");
-  }
+  const { home, xdg, data, discoveryEnv, bindEnv } = dockerFixtureLaunch();
   const uid = (await Deno.stat(home)).uid!;
   const config = join(home, ".config/opencode");
-  const data = join(xdg, "otk/instances", OTHER_CONTAINER_PROGRAM);
   const privateHome = join(data, "home");
   const db = join(privateHome, ".local/share/opencode/opencode.db");
   const cache = join(
@@ -175,6 +169,7 @@ export async function dockerSidecar(
       directory,
       db: "",
       url: "http://127.0.0.1:1",
+      discoveryEnv,
     },
     {},
     {
@@ -192,10 +187,7 @@ export async function dockerSidecar(
         "bind-legacy-other",
         state,
       ],
-      env: {
-        XDG_RUNTIME_DIR: Deno.env.get("XDG_RUNTIME_DIR"),
-        DBUS_SESSION_BUS_ADDRESS: Deno.env.get("DBUS_SESSION_BUS_ADDRESS"),
-      },
+      env: bindEnv,
     }).output();
   };
   if (startLegacy && enabled) {
@@ -220,6 +212,7 @@ export async function dockerSidecar(
     config,
     privateHome,
     uid,
+    discoveryEnv,
     bind,
   };
 }

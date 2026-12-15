@@ -2459,6 +2459,7 @@ Deno.test("Other starts on explicit use with live shared config and private reta
           directory: project,
           db: "",
           url: "http://127.0.0.1:1",
+          discoveryEnv: a.discoveryEnv,
         },
         {},
         { container: true },
