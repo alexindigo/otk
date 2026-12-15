@@ -30,6 +30,7 @@ interface ContainerLifecycle {
   stopContainer(): Promise<void>;
   applyContainerTemplate?(): Promise<void>;
   currentTemplateChanges?(): Promise<ContainerTemplateStatus>;
+  activeMounts?(): readonly string[] | undefined;
 }
 
 export interface ContainerPathsPort {
@@ -214,6 +215,14 @@ export class ProgramContainerRuntime {
   }
 
   #effectiveMountPaths(id: string, profile: Managed): string[] {
+    if (profile.lifecycle.activeMounts) {
+      const live = profile.lifecycle.activeMounts();
+      if (!live) return [];
+      return live.flatMap((mount) => {
+        const resolved = normalizePathValue(mount, this.pathPort);
+        return resolved ? [resolved] : [];
+      });
+    }
     const projected = this.#pathFacts(profile.template, { instance: id });
     if (projected) {
       return projected.flatMap((row) => {

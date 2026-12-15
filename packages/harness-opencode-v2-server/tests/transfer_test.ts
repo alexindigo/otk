@@ -2,6 +2,7 @@
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { discoverV2 } from "@otk/harness-opencode-v2-server";
 import { V2Client, V2MissingSession } from "../client.ts";
+import { Messages } from "../messages.ts";
 import { V2Shells } from "../shells.ts";
 import {
   availableModelsFromCatalog,
@@ -604,6 +605,67 @@ Deno.test("readSessionQuiescence checks active, clocks, revert, messages, inbox,
     assertEquals(deadShell.blocked, true);
   } finally {
     await close();
+  }
+});
+
+Deno.test("readSessionQuiescence treats unsupported inbox route as blocked in both reader and direct paths", async () => {
+  for (const status of [404, 405, 501]) {
+    const { client, close } = makeClient((url) => {
+      if (url.pathname === "/api/session/active") {
+        return Response.json({ data: {} });
+      }
+      if (url.pathname === "/api/session/ses_1") {
+        return Response.json({ data: makeSession("ses_1") });
+      }
+      if (url.pathname === "/api/session/ses_1/message") {
+        return Response.json({ data: [], cursor: {} });
+      }
+      if (url.pathname === "/api/session") {
+        return Response.json({ data: [], cursor: {} });
+      }
+      if (url.pathname === "/api/session/ses_1/inbox") {
+        return new Response("Not Found", { status });
+      }
+      if (url.pathname === "/api/experimental/job") {
+        return Response.json({ data: [] });
+      }
+      if (url.pathname === "/api/experimental/schedule") {
+        return Response.json({ data: [] });
+      }
+      if (url.pathname === "/api/agent") {
+        return Response.json({
+          location: { directory: "/repo/a" },
+          data: [],
+        });
+      }
+      if (url.pathname === "/api/model/default") {
+        return Response.json({
+          location: { directory: "/repo/a" },
+          data: { providerID: "openai", modelID: "gpt-6.1-sol" },
+        });
+      }
+      return new Response(null, { status: 404 });
+    });
+    try {
+      const directResult = await readSessionQuiescence(
+        { client: () => client },
+        {
+          sessionID: "opcv2-ses_1",
+        },
+      );
+      assertEquals(directResult.idle, false);
+      assertEquals(directResult.blocked, true);
+
+      const reader = new Messages(() => client);
+      const readerResult = await readSessionQuiescence({
+        client: () => client,
+        messages: () => reader,
+      }, { sessionID: "opcv2-ses_1" });
+      assertEquals(readerResult.idle, false);
+      assertEquals(readerResult.blocked, true);
+    } finally {
+      await close();
+    }
   }
 });
 

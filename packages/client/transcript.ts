@@ -1336,9 +1336,18 @@ export function createTranscript(
             ) ?? 0) < 0)
       ) {
         fetching = false;
-        if (ownerMismatch && !ownerMismatchRetried) {
-          ownerMismatchRetried = true;
-          requestedWitness = undefined;
+        if (ownerMismatch) {
+          if (!ownerMismatchRetried) {
+            ownerMismatchRetried = true;
+            requestedWitness = undefined;
+            reconcileSuperseded(
+              supersededTranscript({ owner: minimumOwner, version: minimum }),
+            );
+            return;
+          }
+          throw new Error(
+            `Transcript page returned stale session owner ${pageOwner.instanceID}; expected ${minimumOwner.instanceID}`,
+          );
         }
         reconcileSuperseded(
           supersededTranscript({ owner: minimumOwner, version: minimum }),
@@ -1543,6 +1552,7 @@ export function createTranscript(
     resuming = false;
     authority = minimum = undefined;
     minimumOwner = undefined;
+    ownerMismatchRetried = false;
     requestedWitness = scheduledWitness = undefined;
     acquired.clear();
     // Body acquisition can reset without retiring the tab's interaction scope.
@@ -2127,7 +2137,7 @@ export function createTranscript(
       if (frame.t === "transcript.invalidated") {
         const key = transcriptInvalidationOwner(
           frame,
-          readOwner(state.info?.owner),
+          readOwner(minimumOwner?.instanceID ?? state.info?.owner),
         );
         if (!key) return;
         const ownerChanged = frame.reason === "owner-changed" &&
@@ -2189,6 +2199,7 @@ export function createTranscript(
         uninterruptedLive = false;
         minimum = undefined;
         minimumOwner = undefined;
+        ownerMismatchRetried = false;
         requestedWitness = scheduledWitness = undefined;
         resuming =
           connection(sidecarId).resumingTranscript?.(target.sessionID) ?? false;

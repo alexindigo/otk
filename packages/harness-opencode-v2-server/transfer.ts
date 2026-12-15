@@ -107,6 +107,7 @@ export interface QuiescenceFacts {
   runningLiveJobCount: number;
   unconsumedJobCount: number;
   activeScheduleCount: number;
+  inboxUnsupported?: boolean;
 }
 
 export type ImportResponseClassification =
@@ -428,8 +429,19 @@ export function classifyQuiescence(
       reason: "Session has an active native schedule",
     };
   }
+  if (facts.inboxUnsupported) {
+    return {
+      idle: false,
+      blocked: true,
+      reason: "Cannot verify native session inbox (unsupported route)",
+    };
+  }
   return { idle: true, blocked: false };
 }
+
+type TransferInboxRead =
+  | { state: "available"; items: readonly unknown[] }
+  | { state: "unsupported" };
 
 async function readInboxItems(
   deps: SessionTransferDeps,
@@ -437,21 +449,24 @@ async function readInboxItems(
   sessionID: string,
   nativeID: string,
   signal?: AbortSignal,
-): Promise<readonly unknown[]> {
+): Promise<TransferInboxRead> {
   const reader = deps.messages?.();
   if (reader) {
     const inbox = await reader.inbox(sessionID, signal ?? client.signal);
-    return inbox.state === "available" ? inbox.items : [];
+    return inbox.state === "available"
+      ? { state: "available", items: inbox.items }
+      : { state: "unsupported" };
   }
   try {
-    return await client.read(
+    const items = await client.read(
       (api) => api.session.inbox.list({ sessionID: nativeID }, { signal }),
       signal,
       "background",
     );
+    return { state: "available", items };
   } catch (error) {
     if (signal?.aborted) throw error;
-    if (isUnsupportedRouteError(error)) return [];
+    if (isUnsupportedRouteError(error)) return { state: "unsupported" };
     throw error;
   }
 }
@@ -558,9 +573,11 @@ export async function readSessionQuiescence(
   );
   let activeInboxCount = 0;
   let parkedInboxCount = 0;
-  for (const item of inboxItems) {
-    if (parkedShellResult(item)) parkedInboxCount++;
-    else activeInboxCount++;
+  if (inboxItems.state === "available") {
+    for (const item of inboxItems.items) {
+      if (parkedShellResult(item)) parkedInboxCount++;
+      else activeInboxCount++;
+    }
   }
   const isLiveRunningJob = (job: JobEntry): boolean =>
     job.status === "running" && (
@@ -589,6 +606,7 @@ export async function readSessionQuiescence(
     runningLiveJobCount,
     unconsumedJobCount,
     activeScheduleCount: activeSchedules.length,
+    inboxUnsupported: inboxItems.state === "unsupported",
   });
   return {
     ...verdict,

@@ -541,3 +541,94 @@ test("directoryInTargetMounts falls back to template mounts without a pathPort a
     false,
   );
 });
+
+test("directoryInTargetMounts uses running container activeMounts instead of pending path edits", async () => {
+  const path = await fixture();
+  const db = new OtkDb(path, [programsMigrations], { busyms: 5_000 });
+  try {
+    const store = new ProgramStore(db);
+    const registry = new InstanceRegistry({ id: "host", kind: "stub" }, stub());
+    const scope: ExecutionScope = { kind: "program", id: "work" };
+    const home = "/home/user";
+    const templates = [templateFixture("debian", [`${home}/Projects`])];
+    const port = testPathPort(home, templates, {
+      debian: {
+        mounts: ["~/Projects"],
+        shared: [],
+        readonly: [],
+      },
+    });
+    const runtime = new ProgramContainerRuntime(
+      "debian",
+      templates,
+      undefined,
+      () => Promise.reject(new Error("unused")),
+      undefined,
+      port,
+    );
+    runtime.bindPaths(store.paths);
+    const src = registry.add({ id: "p-src", kind: "stub" }, stub());
+    const dst = registry.add({ id: "p-dst", kind: "stub" }, stub());
+    const runningMounts = [`${home}/Projects`, `${home}/LiveOnly`];
+    runtime.add({
+      instance: src,
+      lifecycle: { startContainer: idle, stopContainer: idle },
+      scope,
+      template: "debian",
+      generation: 1,
+    }, true);
+    runtime.add({
+      instance: dst,
+      lifecycle: {
+        startContainer: idle,
+        stopContainer: idle,
+        activeMounts: () => runningMounts,
+      },
+      scope,
+      template: "debian",
+      generation: 2,
+    }, true);
+    // Save pending unapplied edits: remove ~/Projects, add ~/PendingOnly.
+    store.paths.replace({ instance: "p-dst" }, [
+      { field: "mounts", path: "~/Projects", op: "remove" },
+      { field: "mounts", path: "~/PendingOnly", op: "add" },
+    ]);
+
+    // Running container STILL has /Projects and /LiveOnly mounted, and does NOT have /PendingOnly yet!
+    assertEquals(
+      runtime.directoryInTargetMounts("p-dst", `${home}/Projects/otk`, "p-src"),
+      true,
+    );
+    assertEquals(
+      runtime.directoryInTargetMounts("p-dst", `${home}/LiveOnly/app`, "p-src"),
+      true,
+    );
+    assertEquals(
+      runtime.directoryInTargetMounts(
+        "p-dst",
+        `${home}/PendingOnly/app`,
+        "p-src",
+      ),
+      false,
+    );
+
+    // Editable projection for Settings still reflects the pending path edits.
+    const row = runtime.profiles(
+      [{ mode: "container", scope, template: "debian" }],
+      () => "Work",
+      () => ({ sessions: 0 }),
+    ).find((entry) => entry.instance === "p-dst");
+    assert(
+      row?.effectivePaths?.some((p) =>
+        p.path === "~/PendingOnly" && !p.removedFromTemplate
+      ),
+    );
+    assert(
+      row?.effectivePaths?.some((p) =>
+        p.path === "~/Projects" && p.removedFromTemplate === true
+      ),
+    );
+  } finally {
+    db.close();
+  }
+});

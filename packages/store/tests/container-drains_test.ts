@@ -686,3 +686,52 @@ test("atomic handoff transaction commits or rolls back owners, directory, held t
     db.close();
   }
 });
+
+test("listPendingImportSessions retains uncleaned imports of cancelled drains across reopen", async () => {
+  const dir = await fixture();
+  let clock = 800;
+  const db = new OtkDb(dir, [containerDrainsMigrations], { busyms: 5000 });
+  try {
+    const drains = new ContainerDrainsStore(db, () => ++clock);
+    const drain = drains.createStarting({
+      id: "drain-cancel-persist",
+      sourceInstance: "inst-old",
+      targetInstance: "inst-new",
+      scopeKind: "program",
+      scopeID: "prog-1",
+    });
+    drains.activate(drain.id);
+    drains.setSessionState(drain.id, "ses-unremoved", "imported");
+    drains.cancel(drain.id);
+  } finally {
+    db.close();
+  }
+
+  const reopened = new OtkDb(dir, [containerDrainsMigrations], {
+    busyms: 5000,
+  });
+  try {
+    const drains = new ContainerDrainsStore(reopened);
+    assertEquals(drains.listPendingImportSessions(), [{
+      targetInstance: "inst-new",
+      sessionID: "ses-unremoved",
+    }]);
+    assertEquals(drains.listPendingImportCleanups(), [{
+      drainID: "drain-cancel-persist",
+      targetInstance: "inst-new",
+      sessionID: "ses-unremoved",
+    }]);
+    assertEquals(
+      drains.clearImportedSession("drain-cancel-persist", "ses-unremoved"),
+      true,
+    );
+    assertEquals(
+      drains.clearImportedSession("drain-cancel-persist", "ses-unremoved"),
+      false,
+    );
+    assertEquals(drains.listPendingImportSessions(), []);
+    assertEquals(drains.listPendingImportCleanups(), []);
+  } finally {
+    reopened.close();
+  }
+});

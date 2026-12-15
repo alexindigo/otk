@@ -275,8 +275,12 @@ export class ContainerDrainCoordinator {
   readonly #globalStops: (() => void)[] = [];
   readonly #drainAborts = new Map<string, AbortController>();
   readonly #drainWatchers = new Map<string, (() => void)[]>();
-  readonly #deferredCleanup = new Map<string, Set<string>>();
+  readonly #deferredCleanup = new Map<string, Map<string, Set<string>>>();
   readonly #deferredCleanupStops = new Map<string, () => void>();
+  readonly #sessionLocks = new Map<string, Promise<void>>();
+  readonly #promoting = new Map<string, Promise<void>>();
+  readonly #pendingCancels = new Set<string>();
+  readonly #retireInventoryAttempts = new Map<string, number>();
   readonly #cleanedImports = new Set<string>();
   readonly #runningPasses = new Map<string, Promise<void>>();
   readonly #dirtyPasses = new Set<string>();
@@ -546,8 +550,8 @@ export class ContainerDrainCoordinator {
         "Only an older existing-sessions-only container can be drained; use upgrade for the current container.",
       );
     }
-    const targetID = explicitTargetID ??
-      this.deps.runtime.currentForScope(scope);
+    const currentTarget = this.deps.runtime.currentForScope(scope);
+    const targetID = explicitTargetID ?? currentTarget;
     if (!targetID || !this.deps.runtime.knows(targetID)) {
       throw drainRejection(
         "unknown-container",
@@ -564,6 +568,12 @@ export class ContainerDrainCoordinator {
       throw drainRejection(
         "container-staged",
         "Cannot drain into a staged container profile.",
+      );
+    }
+    if (targetID !== currentTarget) {
+      throw drainRejection(
+        "invalid-drain-target",
+        "Drain target must be the current container generation for this scope.",
       );
     }
     if (
@@ -611,13 +621,41 @@ export class ContainerDrainCoordinator {
 
   /** Cancel an active or starting drain, aborting any pre-commit transfer and cleaning up imported copies. */
   async cancelDrain(instanceID: string): Promise<true> {
-    const drain = this.deps.store.activeForInstance(instanceID);
+    let drain = this.deps.store.activeForInstance(instanceID);
     if (!drain) {
       throw drainRejection(
         "no-active-drain",
         "No active container upgrade or drain for this container.",
       );
     }
+    // Serialize cancellation with any in-flight promotion commit:
+    // if promotion has already started, let it complete and activate first so
+    // cancellation proceeds as an active-drain cancel and boot recovery stays intact.
+    const promoting = this.#promoting.get(drain.id);
+    if (promoting) {
+      this.#pendingCancels.add(drain.id);
+      try {
+        await promoting.catch(() => {});
+      } finally {
+        this.#pendingCancels.delete(drain.id);
+      }
+      const refreshed = this.deps.store.get(drain.id);
+      if (
+        !refreshed ||
+        (refreshed.state !== "starting" && refreshed.state !== "active")
+      ) {
+        if (
+          refreshed?.targetInstance &&
+          this.deps.runtime.isStaged(refreshed.targetInstance)
+        ) {
+          await this.#stopStagedIfNeeded(refreshed.targetInstance);
+        }
+        this.#notify();
+        return true;
+      }
+      drain = refreshed;
+    }
+
     const wasStarting = drain.state === "starting";
     this.#drainAborts.get(drain.id)?.abort(
       new DOMException("Container drain cancelled", "AbortError"),
@@ -647,12 +685,29 @@ export class ContainerDrainCoordinator {
             }
           });
       }
-      const imported = this.deps.store.sessionStates(drain.id)
-        .filter((row) =>
-          row.state === "imported" &&
-          !this.#cleanedImports.has(`${drain.id}\n${row.sessionID}`)
-        )
-        .map((row) => row.sessionID);
+      const importedSet = new Set<string>(
+        this.deps.store.sessionStates(drain.id)
+          .filter((row) =>
+            row.state === "imported" &&
+            !this.#cleanedImports.has(`${drain.id}\n${row.sessionID}`)
+          )
+          .map((row) => row.sessionID),
+      );
+      const deferredForTarget = this.#deferredCleanup.get(targetID);
+      if (deferredForTarget) {
+        for (const [sessionID, drainIDs] of deferredForTarget) {
+          if (
+            drainIDs.has(drain.id) &&
+            this.deps.ownership.store.get(sessionID) !== targetID &&
+            this.deps.ownership.get(sessionID) !== targetID
+          ) {
+            importedSet.add(sessionID);
+            // Re-persist durable 'imported' record so unremoved copies survive restart.
+            this.deps.store.setSessionState(drain.id, sessionID, "imported");
+          }
+        }
+      }
+      const imported = [...importedSet];
       if (imported.length) {
         await this.#cleanupUnownedTargetCopies(
           drain.id,
@@ -742,6 +797,33 @@ export class ContainerDrainCoordinator {
         await this.#stopStagedIfNeeded(staged.id);
       }
     }
+
+    // 4. Retry durable pending target-copy cleanups from cancelled/failed drains.
+    const pendingCleanups = new Map<
+      string,
+      { drainID: string; targetInstance: string; ids: string[] }
+    >();
+    for (
+      const { drainID, targetInstance, sessionID } of this.deps.store
+        .listPendingImportCleanups()
+    ) {
+      const key = `${drainID}\n${targetInstance}`;
+      let entry = pendingCleanups.get(key);
+      if (!entry) {
+        entry = { drainID, targetInstance, ids: [] };
+        pendingCleanups.set(key, entry);
+      }
+      entry.ids.push(sessionID);
+    }
+    for (const { drainID, targetInstance, ids } of pendingCleanups.values()) {
+      await this.#cleanupUnownedTargetCopies(
+        drainID,
+        targetInstance,
+        ids,
+        true,
+      );
+    }
+
     this.#notify();
   }
 
@@ -821,6 +903,7 @@ export class ContainerDrainCoordinator {
       }
     }
     this.#drainAborts.delete(drainID);
+    this.#retireInventoryAttempts.delete(drainID);
     this.#maybeStopPeriodicTimer();
   }
 
@@ -960,27 +1043,45 @@ export class ContainerDrainCoordinator {
 
         this.#copyProjectPermissions(sourceID, targetID);
         if (
-          signal.aborted || this.deps.store.get(drainID)?.state !== "starting"
+          signal.aborted || this.#pendingCancels.has(drainID) ||
+          this.deps.store.get(drainID)?.state !== "starting"
         ) {
           await this.#stopStagedIfNeeded(targetID);
           return;
         }
 
-        await this.deps.runtime.promoteStagedProfile(targetID);
-        // Once promoted, target may immediately accept new sessions; transition to active
-        // unless the drain was explicitly cancelled concurrently.
-        if (this.deps.store.get(drainID)?.state === "starting") {
-          this.deps.store.activate(drainID);
-          this.#attachDrainWatchers(drainID, sourceID, targetID);
-          this.#ensurePeriodicTimer();
-          this.#notify();
-          this.schedulePass(drainID);
+        const promoteWork = (async () => {
+          await this.deps.runtime.promoteStagedProfile(targetID!);
+          // Once promoted, target may immediately accept new sessions; transition to active
+          // before releasing #promoting so any concurrent cancel handles it as an active-drain cancel.
+          if (this.deps.store.get(drainID)?.state === "starting") {
+            this.deps.store.activate(drainID);
+            if (!this.#pendingCancels.has(drainID)) {
+              this.#attachDrainWatchers(drainID, sourceID, targetID!);
+              this.#ensurePeriodicTimer();
+              this.#notify();
+              this.schedulePass(drainID);
+            } else {
+              this.#notify();
+            }
+          }
+        })();
+        this.#promoting.set(drainID, promoteWork);
+        try {
+          await promoteWork;
+        } finally {
+          if (this.#promoting.get(drainID) === promoteWork) {
+            this.#promoting.delete(drainID);
+          }
         }
       } catch (cause) {
         // On process shutdown, leave the starting row intact for boot recovery.
         if (this.#closed) return;
         const current = this.deps.store.get(drainID);
-        if (controller.signal.aborted || current?.state === "cancelled") {
+        if (
+          controller.signal.aborted || this.#pendingCancels.has(drainID) ||
+          current?.state === "cancelled"
+        ) {
           if (targetID && this.deps.runtime.isStaged(targetID)) {
             await this.#stopStagedIfNeeded(targetID);
           }
@@ -1134,53 +1235,144 @@ export class ContainerDrainCoordinator {
     this.#retryTimers.set(key, timer);
   }
 
+  async #withSessionLock<T>(
+    ids: readonly string[],
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const ordered = [...new Set(ids)].filter(Boolean).sort();
+    if (!ordered.length) return await fn();
+    const releases: (() => void)[] = [];
+    for (const id of ordered) {
+      const prev = this.#sessionLocks.get(id) ?? Promise.resolve();
+      const { promise, resolve } = Promise.withResolvers<void>();
+      const tail = prev.then(() => promise);
+      this.#sessionLocks.set(id, tail);
+      releases.push(() => {
+        resolve();
+        if (this.#sessionLocks.get(id) === tail) {
+          this.#sessionLocks.delete(id);
+        }
+      });
+      await prev;
+    }
+    try {
+      return await fn();
+    } finally {
+      for (const release of releases.reverse()) release();
+    }
+  }
+
+  #pruneDeferredCleanup(
+    targetID: string,
+    sessionIDs: readonly string[],
+    drainID?: string,
+  ): void {
+    const deferred = this.#deferredCleanup.get(targetID);
+    if (!deferred) return;
+    for (const sessionID of sessionIDs) {
+      if (drainID) {
+        const drains = deferred.get(sessionID);
+        if (drains) {
+          drains.delete(drainID);
+          if (!drains.size) deferred.delete(sessionID);
+        }
+      } else {
+        deferred.delete(sessionID);
+      }
+    }
+    if (!deferred.size) {
+      this.#deferredCleanup.delete(targetID);
+      const stop = this.#deferredCleanupStops.get(targetID);
+      if (stop) {
+        stop();
+        this.#deferredCleanupStops.delete(targetID);
+      }
+    }
+  }
+
   async #cleanupUnownedTargetCopies(
     drainID: string,
     targetID: string,
     sessionIDs: readonly string[],
     deferIfUnavailable: boolean,
+    options: { acquireLock?: boolean } = {},
   ): Promise<void> {
     const unique = [...new Set(sessionIDs)].reverse();
     if (!unique.length) return;
+    const acquireLock = options.acquireLock ?? true;
     const targetRuntime = this.deps.instances.get(targetID);
     const transfer = targetRuntime?.harness.capabilities.sessionTransfer;
     const remaining: string[] = [];
-    if (targetRuntime?.serving && transfer) {
-      for (const sessionID of unique) {
-        try {
-          await transfer.removeUnownedCopy({ sessionID }, this.#stop.signal);
+
+    for (const sessionID of unique) {
+      const cleanOne = async () => {
+        // Confirm against current durable ownership before deleting any copy on target.
+        const ownedByTarget =
+          this.deps.ownership.store.get(sessionID) === targetID ||
+          this.deps.ownership.get(sessionID) === targetID;
+        if (ownedByTarget) {
+          this.deps.store.clearImportedSession(drainID, sessionID);
           this.#cleanedImports.add(`${drainID}\n${sessionID}`);
           this.deps.ownership.clearQuietPendingImport(targetID, [sessionID]);
-        } catch (cause) {
-          if (this.#closed) return;
-          remaining.push(sessionID);
-          this.deps.diagnostic(
-            "warn",
-            `cleanup imported copy (${targetID}/${sessionID})`,
-            cause,
-          );
+          this.#pruneDeferredCleanup(targetID, [sessionID]);
+          return;
         }
-      }
-    } else {
-      remaining.push(...unique);
+        if (targetRuntime?.serving && transfer) {
+          try {
+            await transfer.removeUnownedCopy({ sessionID }, this.#stop.signal);
+            this.deps.store.clearImportedSession(drainID, sessionID);
+            this.#cleanedImports.add(`${drainID}\n${sessionID}`);
+            this.deps.ownership.clearQuietPendingImport(targetID, [sessionID]);
+            this.#pruneDeferredCleanup(targetID, [sessionID], drainID);
+          } catch (cause) {
+            if (this.#closed) return;
+            remaining.push(sessionID);
+            this.deps.diagnostic(
+              "warn",
+              `cleanup imported copy (${targetID}/${sessionID})`,
+              cause,
+            );
+          }
+        } else {
+          remaining.push(sessionID);
+        }
+      };
+      if (acquireLock) await this.#withSessionLock([sessionID], cleanOne);
+      else await cleanOne();
+      if (this.#closed) return;
     }
+
     if (!remaining.length || !deferIfUnavailable) return;
     let deferred = this.#deferredCleanup.get(targetID);
-    if (!deferred) this.#deferredCleanup.set(targetID, deferred = new Set());
-    for (const id of remaining) deferred.add(id);
+    if (!deferred) this.#deferredCleanup.set(targetID, deferred = new Map());
+    for (const id of remaining) {
+      let drains = deferred.get(id);
+      if (!drains) deferred.set(id, drains = new Set());
+      drains.add(drainID);
+    }
     if (targetRuntime && !this.#deferredCleanupStops.has(targetID)) {
       const stop = targetRuntime.onServingChange((serving) => {
         if (!serving || this.#closed) return;
-        const ids = [...(this.#deferredCleanup.get(targetID) ?? [])];
-        if (!ids.length) {
+        const current = this.#deferredCleanup.get(targetID);
+        if (!current || !current.size) {
           stop();
           this.#deferredCleanupStops.delete(targetID);
           return;
         }
+        const byDrain = new Map<string, string[]>();
+        for (const [sessionID, drainIDs] of current) {
+          for (const dID of drainIDs) {
+            let list = byDrain.get(dID);
+            if (!list) byDrain.set(dID, list = []);
+            list.push(sessionID);
+          }
+        }
         this.#deferredCleanup.delete(targetID);
         stop();
         this.#deferredCleanupStops.delete(targetID);
-        void this.#cleanupUnownedTargetCopies(drainID, targetID, ids, true);
+        for (const [dID, ids] of byDrain) {
+          void this.#cleanupUnownedTargetCopies(dID, targetID, ids, true);
+        }
       });
       this.#deferredCleanupStops.set(targetID, stop);
     }
@@ -1599,6 +1791,8 @@ export class ContainerDrainCoordinator {
         }
 
         // 3f. Export and import parent-before-child with 409 recovery, backoff & witness re-check.
+        // Hold per-session lock across export/import/recheck/commit so deferred cleanup
+        // can never interleave its ownership check or deletion with a commit.
         const witnessMap = new Map<string, SessionTransferWitness>(
           treeIDs.map((id) => [id, quiescenceByID.get(id)!.witness]),
         );
@@ -1614,6 +1808,7 @@ export class ContainerDrainCoordinator {
               targetID,
               importedIDs,
               true,
+              { acquireLock: false },
             );
           }
         };
@@ -1641,139 +1836,244 @@ export class ContainerDrainCoordinator {
           }
         };
 
-        this.deps.ownership.markQuietPendingImport(targetID, treeIDs);
-        const importedIDs: string[] = [];
-        let transferFailedReason: string | undefined;
+        const stepOutcome = await this.#withSessionLock(treeIDs, async () => {
+          const treeSet = new Set(treeIDs);
+          let sourceActivityReason: string | undefined;
+          const stopIndexWatch = this.deps.index.observe(
+            (entry, previous, delta) => {
+              if (delta || sourceActivityReason) return;
+              const inTree = treeSet.has(entry.id) ||
+                (entry.parentID !== undefined && treeSet.has(entry.parentID));
+              if (!inTree) return;
+              const owner = entry.owner ?? this.deps.ownership.get(entry.id);
+              if (owner !== sourceID) return;
+              if (
+                !treeSet.has(entry.id) ||
+                entry.status !== "idle" ||
+                entry.attention.permissions > 0 ||
+                entry.attention.questions > 0 ||
+                !!entry.deleted ||
+                (previous !== undefined &&
+                  entry.timeUpdated !== previous.timeUpdated)
+              ) {
+                sourceActivityReason =
+                  "Source session activity observed before handoff";
+              }
+            },
+          );
 
-        try {
-          for (const id of treeIDs) {
-            signal.throwIfAborted();
-            if (this.deps.store.get(drainID)?.state !== "active") {
-              await cleanupAbortedTree(importedIDs);
-              return;
-            }
-            const exported = await sourceTransfer.exportSession(
-              { sessionID: id },
-              signal,
-            );
-            if (!witnessMatches(exported.witness, witnessMap.get(id)!)) {
-              transferFailedReason =
-                "Session changed on source container during export";
-              break;
-            }
-            let result = await targetTransfer.importSession({
-              sessionID: id,
-              payload: exported.payload,
-              directory: exported.directory,
-            }, signal);
+          try {
+            this.deps.ownership.markQuietPendingImport(targetID, treeIDs);
+            const importedIDs: string[] = [];
+            let transferFailedReason: string | undefined;
 
-            if (result.outcome === "conflict-existing") {
-              // Stale unowned copy on target while ownership is still on source:
-              // delete target copy and re-import once from a fresh export.
-              await targetTransfer.removeUnownedCopy({ sessionID: id }, signal);
-              const fresh = await sourceTransfer.exportSession(
-                { sessionID: id },
-                signal,
+            try {
+              for (const id of treeIDs) {
+                signal.throwIfAborted();
+                if (this.deps.store.get(drainID)?.state !== "active") {
+                  await cleanupAbortedTree(importedIDs);
+                  return "return" as const;
+                }
+                const exported = await sourceTransfer.exportSession(
+                  { sessionID: id },
+                  signal,
+                );
+                if (!witnessMatches(exported.witness, witnessMap.get(id)!)) {
+                  transferFailedReason =
+                    "Session changed on source container during export";
+                  break;
+                }
+                let result = await targetTransfer.importSession({
+                  sessionID: id,
+                  payload: exported.payload,
+                  directory: exported.directory,
+                }, signal);
+
+                if (result.outcome === "conflict-existing") {
+                  // Stale unowned copy on target while ownership is still on source:
+                  // delete target copy and re-import once from a fresh export.
+                  await targetTransfer.removeUnownedCopy(
+                    { sessionID: id },
+                    signal,
+                  );
+                  const fresh = await sourceTransfer.exportSession(
+                    { sessionID: id },
+                    signal,
+                  );
+                  if (!witnessMatches(fresh.witness, witnessMap.get(id)!)) {
+                    transferFailedReason =
+                      "Session changed on source container during re-export";
+                    break;
+                  }
+                  result = await targetTransfer.importSession({
+                    sessionID: id,
+                    payload: fresh.payload,
+                    directory: fresh.directory,
+                  }, signal);
+                }
+
+                if (result.outcome !== "imported") {
+                  transferFailedReason = result.reason ??
+                    `Import failed (${result.outcome})`;
+                  break;
+                }
+                importedIDs.push(id);
+                this.#cleanedImports.delete(`${drainID}\n${id}`);
+                this.deps.store.setSessionState(drainID, id, "imported", {
+                  witness: witnessMap.get(id),
+                });
+              }
+            } catch (cause) {
+              if (signal.aborted || isCancellation(cause)) {
+                await cleanupAbortedTree(importedIDs);
+                throw cause;
+              }
+              transferFailedReason = errorMessage(cause);
+            }
+
+            if (transferFailedReason) {
+              await recordTreeFailure(importedIDs, transferFailedReason);
+              return "continue" as const;
+            }
+
+            // 3g. Re-verify source quiescence AND exact witness match concurrently right before commit.
+            let preCommitMismatch: string | undefined;
+            let rechecks: SessionQuiescenceResult[] = [];
+            try {
+              signal.throwIfAborted();
+              rechecks = await Promise.all(
+                treeIDs.map((id) =>
+                  sourceTransfer.quiescence({ sessionID: id }, signal)
+                ),
               );
-              if (!witnessMatches(fresh.witness, witnessMap.get(id)!)) {
-                transferFailedReason =
-                  "Session changed on source container during re-export";
+              for (let i = 0; i < treeIDs.length; i++) {
+                const id = treeIDs[i];
+                const recheck = rechecks[i];
+                if (!recheck.idle || recheck.blocked) {
+                  preCommitMismatch = recheck.reason ??
+                    "Session became active before handoff";
+                  break;
+                }
+                if (!witnessMatches(recheck.witness, witnessMap.get(id)!)) {
+                  preCommitMismatch =
+                    "Session transcript or children changed before handoff";
+                  break;
+                }
+              }
+            } catch (cause) {
+              if (signal.aborted || isCancellation(cause)) {
+                await cleanupAbortedTree(importedIDs);
+                throw cause;
+              }
+              preCommitMismatch = errorMessage(cause);
+            }
+
+            if (!preCommitMismatch && sourceActivityReason) {
+              preCommitMismatch = sourceActivityReason;
+            }
+
+            if (preCommitMismatch) {
+              await recordTreeFailure(importedIDs, preCommitMismatch);
+              return "continue" as const;
+            }
+
+            if (
+              signal.aborted ||
+              this.deps.store.get(drainID)?.state !== "active"
+            ) {
+              await cleanupAbortedTree(importedIDs);
+              return "return" as const;
+            }
+
+            // Synchronous OTK quiescence scan across EVERY tree member immediately before commit
+            // (no await between this scan and ownership.transfer, catching local outbox enqueues).
+            let otkBusy = false;
+            let otkBlockedReason: string | undefined;
+            for (let i = 0; i < treeIDs.length; i++) {
+              const id = treeIDs[i];
+              const otk = this.#otkQuiescence(
+                sourceRuntime,
+                sourceID,
+                id,
+                rechecks[i].directory,
+              );
+              if (otk.state === "busy") {
+                otkBusy = true;
                 break;
               }
-              result = await targetTransfer.importSession({
-                sessionID: id,
-                payload: fresh.payload,
-                directory: fresh.directory,
-              }, signal);
+              if (otk.state === "blocked") {
+                otkBlockedReason ??= otk.reason;
+              }
+            }
+            if (otkBusy || otkBlockedReason) {
+              await cleanupAbortedTree(importedIDs);
+              if (otkBusy) {
+                busySessions += treeIDs.length;
+              } else {
+                this.deps.store.setSessionStates(drainID, treeIDs, "blocked", {
+                  reason: otkBlockedReason,
+                });
+                blockedSessions += treeIDs.length;
+                addReason(otkBlockedReason);
+              }
+              return "continue" as const;
             }
 
-            if (result.outcome !== "imported") {
-              transferFailedReason = result.reason ??
-                `Import failed (${result.outcome})`;
-              break;
+            // 3h. ONE atomic SQLite write transaction + synchronous live handoff!
+            // ownership.transfer commits SessionOwners.transfer + onWrite in a single tx,
+            // then synchronously updates caches, quiet sets, IndexStore.transferOwner,
+            // digest lease repartition, and Connections.transferSessionOwner.
+            let committed = false;
+            try {
+              this.deps.ownership.transfer(
+                treeIDs,
+                sourceID,
+                targetID,
+                (tx) => {
+                  this.deps.directory.bumpGeneration(treeIDs, sourceID, tx);
+                  this.deps.heldTranscripts.deleteSessions(
+                    treeIDs,
+                    sourceID,
+                    tx,
+                  );
+                  this.deps.store.setSessionStates(
+                    drainID,
+                    treeIDs,
+                    "transferred",
+                    { witness: witnessMap },
+                    tx,
+                  );
+                  this.deps.store.db.afterCommit(tx, () => {
+                    committed = true;
+                  });
+                },
+              );
+            } catch (cause) {
+              const moved = committed ||
+                treeIDs.some((id) =>
+                  this.deps.ownership.store.get(id) === targetID
+                );
+              if (!moved) {
+                await recordTreeFailure(importedIDs, errorMessage(cause));
+                return "continue" as const;
+              }
+              this.deps.diagnostic(
+                "warn",
+                `post-commit ownership observer failed (${drainID})`,
+                cause,
+              );
             }
-            importedIDs.push(id);
-            this.#cleanedImports.delete(`${drainID}\n${id}`);
-            this.deps.store.setSessionState(drainID, id, "imported", {
-              witness: witnessMap.get(id),
-            });
-          }
-        } catch (cause) {
-          if (signal.aborted) {
-            await cleanupAbortedTree(importedIDs);
-            throw cause;
-          }
-          transferFailedReason = errorMessage(cause);
-        }
 
-        if (transferFailedReason) {
-          await recordTreeFailure(importedIDs, transferFailedReason);
-          continue;
-        }
-
-        // 3g. Re-verify source quiescence AND exact witness match right before ownership commit.
-        let preCommitMismatch: string | undefined;
-        for (const id of treeIDs) {
-          signal.throwIfAborted();
-          const recheck = await sourceTransfer.quiescence(
-            { sessionID: id },
-            signal,
-          );
-          if (!recheck.idle || recheck.blocked) {
-            preCommitMismatch = recheck.reason ??
-              "Session became active before handoff";
-            break;
+            // Target now durably owns treeIDs; drop any stale deferred cleanup entries.
+            this.#pruneDeferredCleanup(targetID, treeIDs);
+            return "committed" as const;
+          } finally {
+            stopIndexWatch();
           }
-          if (!witnessMatches(recheck.witness, witnessMap.get(id)!)) {
-            preCommitMismatch =
-              "Session transcript or children changed before handoff";
-            break;
-          }
-          const otk = this.#otkQuiescence(
-            sourceRuntime,
-            sourceID,
-            id,
-            recheck.directory,
-          );
-          if (otk.state !== "idle") {
-            preCommitMismatch = otk.reason ??
-              "Session became active in OTK before handoff";
-            break;
-          }
-        }
+        });
 
-        if (preCommitMismatch) {
-          await recordTreeFailure(importedIDs, preCommitMismatch);
-          continue;
-        }
-
-        if (
-          signal.aborted || this.deps.store.get(drainID)?.state !== "active"
-        ) {
-          await cleanupAbortedTree(importedIDs);
-          return;
-        }
-
-        // 3h. ONE atomic SQLite write transaction + synchronous live handoff!
-        // ownership.transfer commits SessionOwners.transfer + onWrite in a single tx,
-        // then synchronously updates caches, quiet sets, IndexStore.transferOwner,
-        // digest lease repartition, and Connections.transferSessionOwner.
-        this.deps.ownership.transfer(
-          treeIDs,
-          sourceID,
-          targetID,
-          (tx) => {
-            this.deps.directory.bumpGeneration(treeIDs, sourceID, tx);
-            this.deps.heldTranscripts.deleteSessions(treeIDs, sourceID, tx);
-            this.deps.store.setSessionStates(
-              drainID,
-              treeIDs,
-              "transferred",
-              { witness: witnessMap },
-              tx,
-            );
-          },
-        );
+        if (stepOutcome === "return") return;
+        if (stepOutcome === "continue") continue;
 
         // Post-CAS target hydration (non-blocking).
         const hydrate = this.deps.hydrateTarget
@@ -1840,6 +2140,7 @@ export class ContainerDrainCoordinator {
     }
 
     let unclaimedRemaining = false;
+    let finalInventoryUnknown = false;
     if (
       totalRemaining === 0 && !slotHasActiveEffect && !slotHasNonIdle &&
       openPtys.length === 0
@@ -1847,9 +2148,24 @@ export class ContainerDrainCoordinator {
       // Re-verify no unclaimed native sessions appeared on any slot before retiring source.
       for (const slot of effectiveSourceSlots) {
         const transfer = slot.harness.capabilities.sessionTransfer;
-        if (!transfer || !slot.serving) continue;
-        const latestNative = await transfer.listNativeSessions({}, signal)
-          .catch(() => ({ items: [] as readonly NativeSessionSummary[] }));
+        if (!transfer) continue;
+        if (!slot.serving) {
+          finalInventoryUnknown = true;
+          break;
+        }
+        let latestNative: { items: readonly NativeSessionSummary[] };
+        try {
+          latestNative = await transfer.listNativeSessions({}, signal);
+        } catch (cause) {
+          if (signal.aborted || this.#closed) return;
+          this.deps.diagnostic(
+            "warn",
+            `final native inventory failed (${slot.descriptor.id})`,
+            cause,
+          );
+          finalInventoryUnknown = true;
+          break;
+        }
         const slotAdmission = this.deps.ownership.scope(slot.publication());
         for (const item of latestNative.items) {
           if (this.deps.ownership.get(item.id) === undefined) {
@@ -1861,7 +2177,22 @@ export class ContainerDrainCoordinator {
       }
     }
 
+    if (finalInventoryUnknown) {
+      const attempt = (this.#retireInventoryAttempts.get(drainID) ?? 0) + 1;
+      this.#retireInventoryAttempts.set(drainID, attempt);
+      this.#scheduleTreeRetry(drainID, "__retire__", attempt);
+      this.#publishMetrics(drainID, {
+        moved: countMoved(),
+        busy: 0,
+        blocked: 0,
+        remaining: 0,
+        missingModels: [],
+      });
+      return;
+    }
+
     if (unclaimedRemaining) {
+      this.#retireInventoryAttempts.delete(drainID);
       this.#dirtyPasses.add(drainID);
       return;
     }
@@ -1873,6 +2204,7 @@ export class ContainerDrainCoordinator {
       !slotHasNonIdle &&
       openPtys.length === 0
     ) {
+      this.#retireInventoryAttempts.delete(drainID);
       if (this.deps.store.get(drainID)?.state !== "active" || signal.aborted) {
         return;
       }

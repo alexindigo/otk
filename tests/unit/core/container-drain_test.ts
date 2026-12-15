@@ -103,6 +103,14 @@ interface FakeTransferControl {
   sessions: Map<string, NativeSessionSummary>;
   quiescence: Map<string, SessionQuiescenceResult>;
   models: AvailableModelEntry[] | Error;
+  listHandler?: (
+    input: Record<string, never>,
+    signal?: AbortSignal,
+  ) => Promise<{ items: readonly NativeSessionSummary[] }>;
+  quiescenceHandler?: (
+    input: { sessionID: string },
+    signal?: AbortSignal,
+  ) => Promise<SessionQuiescenceResult>;
   importHandler?: (
     input: { sessionID: string; payload: unknown; directory: string },
     signal?: AbortSignal,
@@ -142,15 +150,19 @@ function createFakeTransfer(
     },
   };
   const capability: SessionTransferCapability = {
-    listNativeSessions(_input, signal) {
+    listNativeSessions(input, signal) {
       signal?.throwIfAborted();
+      if (control.listHandler) return control.listHandler(input, signal);
       return Promise.resolve({ items: [...control.sessions.values()] });
     },
-    quiescence({ sessionID }, signal) {
+    quiescence(input, signal) {
       signal?.throwIfAborted();
-      const row = control.quiescence.get(sessionID);
+      if (control.quiescenceHandler) {
+        return control.quiescenceHandler(input, signal);
+      }
+      const row = control.quiescence.get(input.sessionID);
       if (!row) {
-        return Promise.reject(new Error(`Missing session ${sessionID}`));
+        return Promise.reject(new Error(`Missing session ${input.sessionID}`));
       }
       return Promise.resolve(structuredClone(row));
     },
@@ -220,6 +232,7 @@ async function createTestEnv(options: {
   maxAttempts?: number;
   withSecondarySlot?: boolean;
   startContainerHook?: (id: string) => Promise<void>;
+  promoteProfileHook?: (id: string) => Promise<void>;
 } = {}) {
   const dir = await tempDir("container-drain-");
   const db = new OtkDb(dir, [
@@ -298,9 +311,11 @@ async function createTestEnv(options: {
         generation,
         staged: createOptions?.staged,
         privateHome: `/private/${id}`,
-        promoteProfile: () => {
+        promoteProfile: async () => {
+          if (options.promoteProfileHook) {
+            await options.promoteProfileHook(id);
+          }
           promoted.push(id);
-          return Promise.resolve();
         },
       }));
     },
@@ -1574,6 +1589,582 @@ test("ProjectPrograms RPC wiring: upgrade, cancelDrain, drain, template-switch r
     assertEquals(restarted.targetInstance, targetID);
     programs.close();
   } finally {
+    await env.cleanup();
+  }
+});
+
+test("startDrain rejects explicit target that is not the current profile for source scope", async () => {
+  const env = await createTestEnv();
+  try {
+    const gen1 = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    const gen2 = await env.runtime.createStagedUpgradeProfile(gen1);
+    await env.runtime.start(gen2);
+    await env.runtime.promoteStagedProfile(gen2);
+    const gen3 = await env.runtime.createStagedUpgradeProfile(gen2);
+    await env.runtime.start(gen3);
+    await env.runtime.promoteStagedProfile(gen3);
+    assertEquals(env.runtime.currentForScope(env.scope), gen3);
+
+    // Non-current generation B must be rejected as an explicit target.
+    const err = assertThrows(() => env.coordinator.startDrain(gen1, gen2)) as {
+      code?: string;
+      facts?: { reason?: string };
+    };
+    assertEquals(err.code, "invalid-drain-target");
+    assert(err.facts?.reason?.includes("current"));
+
+    // Explicit current target C succeeds.
+    const explicit = env.coordinator.startDrain(gen1, gen3);
+    assertEquals(explicit.targetInstance, gen3);
+    await env.coordinator.cancelDrain(gen1);
+
+    // Omitted target still defaults to current target C.
+    const defaulted = env.coordinator.startDrain(gen1);
+    assertEquals(defaulted.targetInstance, gen3);
+    await env.coordinator.cancelDrain(gen1);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("deferred cleanup skips sessions now durably owned by target after later commit", async () => {
+  const env = await createTestEnv({ backoffMs: [5, 5, 5], maxAttempts: 3 });
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "sess-def", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+
+    const sourceControl = env.transfers.get(sourceID)!;
+    let quiescenceCalls = 0;
+    sourceControl.quiescenceHandler = ({ sessionID }) => {
+      quiescenceCalls++;
+      const row = structuredClone(sourceControl.quiescence.get(sessionID)!);
+      if (quiescenceCalls === 2) {
+        // Trigger pre-commit witness mismatch on pass 1 so cleanup runs and fails.
+        row.witness = { ...row.witness, messageCount: 99, timeUpdated: 9_999 };
+        sourceControl.quiescence.get(sessionID)!.witness = row.witness;
+      }
+      return Promise.resolve(row);
+    };
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    // Fail the first removeUnownedCopy so sess-def is queued in #deferredCleanup!
+    let failedCleanupOnce = false;
+    await env.coordinator.waitForIdle(drainID);
+    // Attach removeHandler on target as soon as target exists? Wait: let's fail via startContainerHook!
+    await env.coordinator.cancelDrain(sourceID);
+
+    // Restart with explicit target handler configured before drain starts.
+    const targetID = env.drainsStore.get(drainID)!.targetInstance!;
+    const targetControl = env.transfers.get(targetID)!;
+    const removedAfterCommit: string[] = [];
+    let committed = false;
+    quiescenceCalls = 0;
+    env.registerSession(sourceID, "sess-def2", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    sourceControl.quiescenceHandler = ({ sessionID }) => {
+      if (sessionID === "sess-def2") {
+        quiescenceCalls++;
+        const row = structuredClone(sourceControl.quiescence.get(sessionID)!);
+        if (quiescenceCalls === 2) {
+          row.witness = {
+            ...row.witness,
+            messageCount: 55,
+            timeUpdated: 5_555,
+          };
+          sourceControl.quiescence.get(sessionID)!.witness = row.witness;
+        }
+        return Promise.resolve(row);
+      }
+      return Promise.resolve(
+        structuredClone(sourceControl.quiescence.get(sessionID)!),
+      );
+    };
+    targetControl.removeHandler = ({ sessionID }) => {
+      if (sessionID === "sess-def2" && !failedCleanupOnce) {
+        failedCleanupOnce = true;
+        return Promise.reject(new Error("transient target delete failure"));
+      }
+      if (committed && sessionID === "sess-def2") {
+        removedAfterCommit.push(sessionID);
+      }
+      return Promise.resolve({ removed: true });
+    };
+
+    const second = env.coordinator.startDrain(sourceID, targetID);
+    const deadline = Date.now() + 2_000;
+    while (
+      env.ownership.get("sess-def2") !== targetID && Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await env.coordinator.waitForIdle(second.drainID);
+    assertEquals(env.ownership.get("sess-def2"), targetID);
+    committed = true;
+
+    // Simulate target restart (serving: false -> true) firing deferred cleanup observer.
+    const targetRuntime = env.instances.get(targetID)!;
+    targetRuntime.connectionState = "reconnecting";
+    targetRuntime.connectionState = "connected";
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Deferred cleanup MUST NOT delete a session that target now durably owns!
+    assertEquals(removedAfterCommit, []);
+    assertEquals(env.ownership.get("sess-def2"), targetID);
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("pre-commit check aborts commit when source index activity lands on an earlier tree member during later await", async () => {
+  const env = await createTestEnv({ backoffMs: [500, 500], maxAttempts: 3 });
+  const childRecheckStarted = Promise.withResolvers<void>();
+  const releaseChildRecheck = Promise.withResolvers<void>();
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "parent-race", {
+      childIDs: ["child-race"],
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "child-race", {
+      parentID: "parent-race",
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+
+    const sourceControl = env.transfers.get(sourceID)!;
+    let childCalls = 0;
+    sourceControl.quiescenceHandler = async ({ sessionID }) => {
+      const row = structuredClone(sourceControl.quiescence.get(sessionID)!);
+      if (sessionID === "child-race") {
+        childCalls++;
+        if (childCalls === 2) {
+          // Pre-commit check of child-race: pause while a native write updates parent-race!
+          childRecheckStarted.resolve();
+          await releaseChildRecheck.promise;
+        }
+      }
+      return row;
+    };
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await childRecheckStarted.promise;
+
+    // Simulate a native write arriving on parent-race via live source index update
+    // after parent-race's quiescence already returned.
+    const currentParent = env.index.getMetadata("parent-race")!;
+    env.index.upsertMetadata({
+      ...currentParent,
+      timeUpdated: currentParent.timeUpdated + 100,
+    });
+    releaseChildRecheck.resolve();
+    await env.coordinator.waitForIdle(drainID);
+
+    const targetID = env.drainsStore.get(drainID)!.targetInstance!;
+    // Ownership must NOT commit after parent-race changed during pre-commit check!
+    assertEquals(env.ownership.get("parent-race"), sourceID);
+    assertEquals(env.ownership.get("child-race"), sourceID);
+    assertEquals(
+      [...env.transfers.get(targetID)!.removed].sort(),
+      ["child-race", "parent-race"],
+    );
+  } finally {
+    releaseChildRecheck.resolve();
+    await env.cleanup();
+  }
+});
+
+test("pre-commit quiescence read rejection cleans up imported copies and records retry attempt", async () => {
+  const env = await createTestEnv({ backoffMs: [500, 500], maxAttempts: 3 });
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "sess-qerr", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+
+    const sourceControl = env.transfers.get(sourceID)!;
+    let calls = 0;
+    sourceControl.quiescenceHandler = ({ sessionID }) => {
+      calls++;
+      if (calls === 2) {
+        return Promise.reject(
+          new Error("transient source quiescence read error"),
+        );
+      }
+      return Promise.resolve(
+        structuredClone(sourceControl.quiescence.get(sessionID)!),
+      );
+    };
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+
+    const targetID = env.drainsStore.get(drainID)!.targetInstance!;
+    assertEquals(env.ownership.get("sess-qerr"), sourceID);
+    assertEquals(env.transfers.get(targetID)!.removed, ["sess-qerr"]);
+    assertEquals(
+      env.ownership.isQuietPendingImport(targetID, "sess-qerr"),
+      false,
+    );
+    const state = env.drainsStore.sessionStates(drainID).find((row) =>
+      row.sessionID === "sess-qerr"
+    );
+    assertEquals(state?.attempts, 1);
+    assertEquals(state?.state, "blocked");
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("synchronous pre-commit OTK recheck catches local prompt enqueued on root during child quiescence check", async () => {
+  const env = await createTestEnv({ backoffMs: [500, 500], maxAttempts: 3 });
+  const childRecheck = Promise.withResolvers<void>();
+  const releaseChild = Promise.withResolvers<void>();
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "parent-otk", {
+      childIDs: ["child-otk"],
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "child-otk", {
+      parentID: "parent-otk",
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+
+    const sourceControl = env.transfers.get(sourceID)!;
+    let childCalls = 0;
+    sourceControl.quiescenceHandler = async ({ sessionID }) => {
+      const row = structuredClone(sourceControl.quiescence.get(sessionID)!);
+      if (sessionID === "child-otk") {
+        childCalls++;
+        if (childCalls === 2) {
+          childRecheck.resolve();
+          await releaseChild.promise;
+        }
+      }
+      return row;
+    };
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await childRecheck.promise;
+
+    // Local outbox prompt arrives for root while child's pre-commit read is in flight.
+    env.pendingPrompts.add("parent-otk");
+    releaseChild.resolve();
+    await env.coordinator.waitForIdle(drainID);
+
+    const targetID = env.drainsStore.get(drainID)!.targetInstance!;
+    assertEquals(env.ownership.get("parent-otk"), sourceID);
+    assertEquals(env.ownership.get("child-otk"), sourceID);
+    assertEquals(
+      [...env.transfers.get(targetID)!.removed].sort(),
+      ["child-otk", "parent-otk"],
+    );
+
+    // Settling the queued prompt drains the tree cleanly on the next pass.
+    env.promptLedger.settle("parent-otk");
+    await env.coordinator.waitForIdle(drainID);
+    assertEquals(env.ownership.get("parent-otk"), targetID);
+    assertEquals(env.ownership.get("child-otk"), targetID);
+    assertEquals(env.drainsStore.get(drainID)!.state, "completed");
+  } finally {
+    releaseChild.resolve();
+    await env.cleanup();
+  }
+});
+
+test("rolled-back ownership transfer cleans up tentative imports while post-commit observer throw preserves target copies", async () => {
+  const env = await createTestEnv({ backoffMs: [500, 500], maxAttempts: 3 });
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "sess-rb", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+
+    // Subcase A: throw inside tx callback (directory.bumpGeneration) -> confirmed rollback!
+    const origBump = env.heldStore.directory.bumpGeneration.bind(
+      env.heldStore.directory,
+    );
+    let failBumpOnce = true;
+    env.heldStore.directory.bumpGeneration = (ids, instanceID, tx) => {
+      if (failBumpOnce) {
+        failBumpOnce = false;
+        throw new Error("simulated directory bump rollback");
+      }
+      return origBump(ids, instanceID, tx);
+    };
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await env.coordinator.waitForIdle(drainID);
+    const targetID = env.drainsStore.get(drainID)!.targetInstance!;
+
+    assertEquals(env.ownership.get("sess-rb"), sourceID);
+    assertEquals(env.transfers.get(targetID)!.removed, ["sess-rb"]);
+    const state = env.drainsStore.sessionStates(drainID).find((row) =>
+      row.sessionID === "sess-rb"
+    );
+    assertEquals(state?.attempts, 1);
+
+    // Subcase B: post-commit transfer observer throws -> ownership committed, target copy MUST stay intact!
+    env.transfers.get(targetID)!.removed.length = 0;
+    const unsub = env.ownership.observeTransfer(() => {
+      throw new Error("post-commit observer failure");
+    });
+    try {
+      env.coordinator.schedulePass(drainID);
+      // Clear backoff window by starting a fresh pass after small wait or cancel+restart.
+      await env.coordinator.cancelDrain(sourceID);
+      const second = env.coordinator.startDrain(sourceID, targetID);
+      await env.coordinator.waitForIdle(second.drainID);
+      assertEquals(env.ownership.get("sess-rb"), targetID);
+      assertEquals(env.transfers.get(targetID)!.removed, []);
+    } finally {
+      unsub();
+    }
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test("failed final native inventory does not retire source container and retries until verified empty", async () => {
+  const env = await createTestEnv({ backoffMs: [10, 10, 10], maxAttempts: 3 });
+  const allowRetryPass = Promise.withResolvers<void>();
+  const failedFinalInventory = Promise.withResolvers<void>();
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    env.registerSession(sourceID, "sess-retire", {
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+
+    const sourceControl = env.transfers.get(sourceID)!;
+    let listCalls = 0;
+    sourceControl.listHandler = async () => {
+      listCalls++;
+      if (listCalls === 2) {
+        // 2nd call is the final pre-retirement inventory after sess-retire transferred.
+        failedFinalInventory.resolve();
+        throw new Error("transient final inventory failure");
+      }
+      if (listCalls >= 3) {
+        await allowRetryPass.promise;
+      }
+      return { items: [...sourceControl.sessions.values()] };
+    };
+
+    const { drainID } = env.coordinator.startUpgrade(sourceID);
+    await failedFinalInventory.promise;
+    await env.coordinator.waitForIdle(drainID);
+
+    // Must NOT have stopped source or completed drain when final inventory failed!
+    assertEquals(env.drainsStore.get(drainID)!.state, "active");
+    assertEquals(env.stopped, []);
+
+    // Allow the retry pass to succeed with empty inventory -> now retires cleanly!
+    allowRetryPass.resolve();
+    const deadline = Date.now() + 2_000;
+    while (
+      env.drainsStore.get(drainID)!.state !== "completed" &&
+      Date.now() < deadline
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await env.coordinator.waitForIdle(drainID);
+    assertEquals(env.drainsStore.get(drainID)!.state, "completed");
+    assertEquals(env.stopped, [sourceID]);
+  } finally {
+    allowRetryPass.resolve();
+    await env.cleanup();
+  }
+});
+
+test("cancelDrain serializes with promoteStagedProfile across both cancel-first and promote-first orderings", async () => {
+  // Ordering A: promotion already in flight when cancel arrives -> promotion finishes and activates before cancel.
+  const promoteStarted = Promise.withResolvers<void>();
+  const releasePromote = Promise.withResolvers<void>();
+  const envA = await createTestEnv({
+    promoteProfileHook: async () => {
+      promoteStarted.resolve();
+      await releasePromote.promise;
+    },
+  });
+  try {
+    const gen1 = await envA.runtime.start({
+      mode: "container",
+      scope: envA.scope,
+      template: "debian",
+    });
+    envA.registerSession(gen1, "sess-prom", {
+      idle: false,
+      status: "busy",
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    const { drainID } = envA.coordinator.startUpgrade(gen1);
+    await promoteStarted.promise;
+
+    const cancelWork = envA.coordinator.cancelDrain(gen1);
+    await Promise.resolve();
+    // While promoteProfile is still running, the drain must NOT be marked cancelled yet
+    // (preserving boot recovery if process crashes after profile write).
+    assertEquals(envA.drainsStore.get(drainID)!.state, "starting");
+
+    releasePromote.resolve();
+    await cancelWork;
+    const gen2 = envA.drainsStore.get(drainID)!.targetInstance!;
+    assertEquals(envA.runtime.isStaged(gen2), false);
+    assertEquals(envA.runtime.currentForScope(envA.scope), gen2);
+    assertEquals(envA.drainsStore.get(drainID)!.state, "cancelled");
+  } finally {
+    releasePromote.resolve();
+    await envA.cleanup();
+  }
+
+  // Ordering B: cancel arrives before promotion starts -> target stays staged and stopped, gen1 stays current.
+  const startPaused = Promise.withResolvers<void>();
+  const releaseStart = Promise.withResolvers<void>();
+  let genCount = 0;
+  const envB = await createTestEnv({
+    startContainerHook: async () => {
+      genCount++;
+      if (genCount === 2) {
+        startPaused.resolve();
+        await releaseStart.promise;
+      }
+    },
+  });
+  try {
+    const gen1 = await envB.runtime.start({
+      mode: "container",
+      scope: envB.scope,
+      template: "debian",
+    });
+    const { drainID } = envB.coordinator.startUpgrade(gen1);
+    await startPaused.promise;
+
+    const cancelWork = envB.coordinator.cancelDrain(gen1);
+    releaseStart.resolve();
+    await cancelWork;
+
+    const gen2 = envB.drainsStore.get(drainID)!.targetInstance!;
+    assertEquals(envB.promoted, []);
+    assertEquals(envB.runtime.isStaged(gen2), true);
+    assertEquals(envB.runtime.currentForScope(envB.scope), gen1);
+    assertEquals(envB.stopped.includes(gen2), true);
+  } finally {
+    releaseStart.resolve();
+    await envB.cleanup();
+  }
+});
+
+test("cancelled drain with unremoved target copy retries cleanup durably across coordinator restart", async () => {
+  const env = await createTestEnv();
+  const importStarted = Promise.withResolvers<void>();
+  const releaseImport = Promise.withResolvers<void>();
+  try {
+    const sourceID = await env.runtime.start({
+      mode: "container",
+      scope: env.scope,
+      template: "debian",
+    });
+    const targetID = await env.runtime.createStagedUpgradeProfile(sourceID);
+    await env.runtime.start(targetID);
+    await env.runtime.promoteStagedProfile(targetID);
+
+    // Stage a mid-tree cancel scenario: source owns sess-dup + sess-dup-child,
+    // drain imports sess-dup to target, then cancel runs while target is NOT serving.
+    env.registerSession(sourceID, "sess-dup", {
+      childIDs: ["sess-dup-child"],
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    env.registerSession(sourceID, "sess-dup-child", {
+      parentID: "sess-dup",
+      model: { provider: "openai", model: "gpt-6.1-sol" },
+    });
+    const targetControl = env.transfers.get(targetID)!;
+    let allowCancel = false;
+    targetControl.importHandler = async ({ sessionID }) => {
+      if (sessionID === "sess-dup") {
+        // After recording import of sess-dup, stall on child so we cancel mid-tree.
+        return { outcome: "imported" };
+      }
+      allowCancel = true;
+      importStarted.resolve();
+      await releaseImport.promise;
+      return { outcome: "imported" };
+    };
+
+    const started = env.coordinator.startDrain(sourceID, targetID);
+    await importStarted.promise;
+    assert(allowCancel);
+
+    // Target drops offline before cancelDrain can remove sess-dup.
+    const targetRuntime = env.instances.get(targetID)!;
+    targetRuntime.connectionState = "reconnecting";
+    releaseImport.resolve();
+    await env.coordinator.cancelDrain(sourceID);
+    assertEquals(env.drainsStore.get(started.drainID)!.state, "cancelled");
+    assertEquals(targetControl.removed.includes("sess-dup"), false);
+
+    // Simulate process restart: close old coordinator, boot fresh coordinator on same DB!
+    await env.coordinator.close();
+    const restarted = new ContainerDrainCoordinator({
+      ...env.coordinator.deps,
+      ownership: new OwnershipMap(
+        env.ownersStore,
+        env.coordinator.deps.diagnostic,
+      ),
+    });
+    try {
+      await restarted.resume();
+      // Pending import quiet-set must protect ownership after restart too.
+      assertEquals(
+        restarted.deps.ownership.isQuietPendingImport(targetID, "sess-dup"),
+        true,
+      );
+
+      // Once target serves again after restart, deferred cleanup removes sess-dup!
+      targetRuntime.connectionState = "connected";
+      const deadline = Date.now() + 2_000;
+      while (
+        !targetControl.removed.includes("sess-dup") && Date.now() < deadline
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assertEquals(targetControl.removed.includes("sess-dup"), true);
+      assertEquals(env.drainsStore.listPendingImportSessions(), []);
+    } finally {
+      await restarted.close();
+    }
+  } finally {
+    releaseImport.resolve();
     await env.cleanup();
   }
 });

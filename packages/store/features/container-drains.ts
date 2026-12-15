@@ -327,13 +327,49 @@ export class ContainerDrainsStore {
        FROM container_drain_sessions s
        JOIN container_drains d ON d.id = s.drain_id
        WHERE s.state = 'imported'
-         AND d.state = 'active'
+         AND d.state IN ('active', 'cancelled', 'failed')
          AND d.target_instance IS NOT NULL
        ORDER BY d.created ASC, s.session_id ASC`,
     ).all().map((row) => ({
       targetInstance: String(row.target_instance),
       sessionID: String(row.session_id),
     }));
+  }
+
+  /** Unremoved target-side imported copies belonging to cancelled or failed drains. */
+  listPendingImportCleanups(): Array<
+    { drainID: string; targetInstance: string; sessionID: string }
+  > {
+    return this.db.connection.prepare(
+      `SELECT s.drain_id, d.target_instance, s.session_id
+       FROM container_drain_sessions s
+       JOIN container_drains d ON d.id = s.drain_id
+       WHERE s.state = 'imported'
+         AND d.state IN ('cancelled', 'failed')
+         AND d.target_instance IS NOT NULL
+       ORDER BY d.created ASC, s.session_id ASC`,
+    ).all().map((row) => ({
+      drainID: String(row.drain_id),
+      targetInstance: String(row.target_instance),
+      sessionID: String(row.session_id),
+    }));
+  }
+
+  /** Remove a durable pending-import record once its target copy is cleaned up or owned. */
+  clearImportedSession(
+    drainID: string,
+    sessionID: string,
+    tx?: StoreWrite,
+  ): boolean {
+    const id = key(drainID);
+    const session = key(sessionID);
+    return this.db.write(() => {
+      const result = this.db.connection.prepare(
+        `DELETE FROM container_drain_sessions
+         WHERE drain_id = ? AND session_id = ? AND state = 'imported'`,
+      ).run(id, session);
+      return result.changes > 0;
+    }, tx);
   }
 
   listIncomplete(): ContainerDrainRecord[] {

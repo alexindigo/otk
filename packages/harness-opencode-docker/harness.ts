@@ -30,6 +30,7 @@ export interface DockerLifecycle {
   currentTemplateChanges(): Promise<
     import("@otk/protocol").ContainerTemplateStatus
   >;
+  activeMounts(): readonly string[] | undefined;
 }
 
 export const dockerDisplayName = "OpenCode";
@@ -468,6 +469,7 @@ export function createDockerHarness(
     stopContainer: () => change("stop"),
     applyContainerTemplate: () => change("apply"),
     currentTemplateChanges,
+    activeMounts: () => instance.activeMounts,
     storage: inner.storage?.bind(inner),
     catalogSnapshots: inner.catalogSnapshots?.bind(inner),
     capabilities: Object.freeze({ ...inherited, ...registry.capabilities }),
