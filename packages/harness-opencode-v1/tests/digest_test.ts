@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { derivedValue, OperationFailure } from "@otk/protocol";
+import { derivedValue, type DigestDelta } from "../digest-values.ts";
+import { usageDetail } from "../../../tests/support/usage-summary.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { assertAlmostEquals, assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
@@ -10,9 +11,13 @@ import {
   opencodeV1DigestMigrations,
   OpencodeV1DigestSink,
 } from "@otk/harness-opencode-v1";
-import type { DigestDelta, SessionMetadata } from "@otk/protocol";
-import type { DigestBoundary, DigestPublication } from "@otk/harness";
+import type { NativeSessionMetadata as SessionMetadata } from "../session-metadata.ts";
+import type { DigestPublication } from "../digest.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
+import type { SessionID, Storage } from "@otk/contract";
+import { hydratedFacts } from "../hydrated-facts.ts";
+import { DeliveryObservations } from "../delivery-observations.ts";
+import { openReaderStorage } from "../../../core/digest/reader-storage.ts";
 
 const policy = {
   batch: 2,
@@ -27,6 +32,75 @@ const policy = {
   retryms: 10,
   busyms: 100,
 };
+
+test("V1 reader persists native hydration and removes a deleted witness", async function testNativeHydratedFacts() {
+  const records = new Map<string, unknown>();
+  const storage: Storage = {
+    get({ key }) {
+      return Promise.resolve({ value: records.get(key) });
+    },
+    put({ key, value }) {
+      records.set(key, structuredClone(value));
+      return Promise.resolve({});
+    },
+    delete({ key }) {
+      records.delete(key);
+      return Promise.resolve({});
+    },
+    scan() {
+      throw new Error("Hydration must not scan the instance store");
+    },
+    batch({ writes }) {
+      for (const write of writes) {
+        if (write.kind === "delete") records.delete(write.key);
+        else records.set(write.key, structuredClone(write.value));
+      }
+      return Promise.resolve({});
+    },
+  };
+  const f = await fixture(undefined, undefined, storage);
+  const signal = new AbortController().signal;
+  const id = "opcv1-ses_one";
+  try {
+    await f.sink.hydrate([id], signal);
+    f.restart();
+    const adapter = hydratedFacts(storage);
+    const row = await adapter.read(id, signal);
+    assertEquals([row?.directory, row?.title, row?.timeUpdated], [
+      "/p",
+      "One",
+      2,
+    ]);
+    await f.sink.deleted(0, id, 1);
+    assertEquals(await adapter.read(id, signal), undefined);
+  } finally {
+    f.close();
+  }
+});
+
+test("V1 A10 bootstrap proves project discovery without a serving-process project read", async function testReaderProjectProof() {
+  const f = await fixture();
+  const signal = new AbortController().signal;
+  function unexpectedRotation() {
+    throw new Error("Native reader rotated without a source change");
+  }
+  try {
+    f.reportProjects([{ id: "other", worktree: "/p" }]);
+    await f.sink.readerInitialScan(2, signal, unexpectedRotation);
+    assertEquals(await f.sink.discover(signal), {
+      entries: [],
+      complete: false,
+    });
+
+    f.sink.connection(1);
+    f.reportProjects([{ id: "p", worktree: "/p" }]);
+    await f.sink.readerInitialScan(2, signal, unexpectedRotation);
+    const result = await f.sink.discover(signal);
+    assertEquals(result.entries.map(({ id }) => id), ["opcv1-ses_one"]);
+  } finally {
+    f.close();
+  }
+});
 
 for (const authority of ["sql", "api"] as const) {
   const admit = async (
@@ -143,150 +217,187 @@ test("terminal inventory accepts native session identity verification without pr
       id: "opcv1-ses_one",
       directory: "/p",
     }]);
-    const rows = await f.sink.readers["supervision.terminals"]!(
-      { after: "" },
+    const page = await f.sink.readerInitialScan(
+      2,
       signal,
+      function unexpectedReplacement() {
+        throw new Error("The fixture file was never replaced");
+      },
     );
+    const rows = page.report!.sessions!;
     assertEquals(
       rows.map((row) => ({
         id: row.id,
-        terminal: row.activity?.terminal,
+        terminal: row.activity?.terminal?.terminal,
       })),
-      [{ id: "opcv1-ses_one", terminal: 20 }],
+      [{ id: "opcv1-ses_one" as SessionID, terminal: 20 }],
     );
     assertEquals(f.queries.scans, 0);
   } finally {
     f.close();
   }
 });
-test("terminal inventory distinguishes missing authority from verified empty", async () => {
+test("V1 A10 scan and keyed outcomes preserve source-proven terminal evidence", async function testA10TerminalEvidence() {
   const f = await fixture();
+  const signal = new AbortController().signal;
   try {
-    const signal = new AbortController().signal;
-    const terminals = f.sink.readers["supervision.terminals"]!;
-    const error = await assertRejects(
-      async () => await terminals({ after: "" }, signal),
-      OperationFailure,
-    );
-    assertEquals(error.code, "native.unavailable");
-    await f.sink.projects(signal);
-    assertEquals(await terminals({ after: "" }, signal), []);
-  } finally {
-    f.close();
-  }
-});
-test("V1 keyed terminal history uses the scan's eligibility and source proof", async () => {
-  const f = await fixture();
-  try {
-    const signal = new AbortController().signal;
-    const keyed = f.sink.readers["supervision.terminalsByID"]!;
-    const ids = ["opcv1-ses_one", "opcv1-ses_idle", "opcv1-ses_missing"];
-    await assertRejects(() => keyed({ ids }, signal), OperationFailure);
     f.seed("answer", .25, 10);
-    await f.sink.catalog(signal);
-    f.native.exec(
-      `INSERT INTO session (id,directory,project_id,title,time_created,time_updated)
-      VALUES ('ses_idle','/p','p','Idle',1,2)`,
-    );
-    const page = await f.sink.readers["supervision.terminals"]!(
-      { after: "" },
-      signal,
-    );
-    assertEquals(page.map(({ id }) => id), [ids[0]]);
-    assertEquals(await keyed({ ids }, signal), page);
-    assertEquals(await keyed({ ids: ids.slice(1) }, signal), []);
+    const changed = function unexpectedReplacement() {
+      throw new Error("The fixture file was never replaced");
+    };
+    const scan = await f.sink.readerInitialScan(2, signal, changed);
+    const [fact] = scan.report!.sessions!;
+    assertEquals(fact.id, "opcv1-ses_one");
+    assertEquals(fact.activity?.terminal?.terminal, 20);
+    assertEquals((await f.sink.readerInitialScan(2, signal, changed)).report, {
+      complete: {
+        scope: { kind: "terminals" },
+        ids: ["opcv1-ses_one" as SessionID],
+        authority: "current",
+      },
+    });
+    const { items } = await f.sink.readTerminalOutcomes({
+      ids: ["opcv1-ses_one", "opcv1-missing"] as SessionID[],
+    }, signal);
+    assertEquals(items.map(({ id, terminal }) => ({ id, terminal })), [{
+      id: "opcv1-ses_one" as SessionID,
+      terminal: fact.activity?.terminal,
+    }]);
+    assertEquals(f.queries.scans, 0);
   } finally {
     f.close();
   }
 });
-
-test("V1 foreground metadata preserves handoff, question and turn facts without cold digest publication", async () => {
-  const demanded: unknown[] = [];
-  const f = await fixture(undefined, undefined, (id, priority) => {
-    demanded.push([id, priority]);
-  });
+test("V1 keyed outcomes prove a cold reader by the requested identity", async function testKeyedOutcomeSource() {
+  const f = await fixture();
+  const signal = new AbortController().signal;
+  const id = "opcv1-ses_one" as SessionID;
+  function noPopulation() {
+    throw new Error("Keyed outcomes must not request the native catalog");
+  }
   try {
-    const id = "opcv1-ses_one";
-    const signal = new AbortController().signal;
-    const boundary = { messageID: "user", created: 1 };
-    const user = f.native.prepare(
-      "INSERT INTO message VALUES(?,'ses_one',?)",
+    f.seed("answer", .25, 10);
+    f.duringCatalog(noPopulation);
+    const { items } = await f.sink.readTerminalOutcomes({ ids: [id] }, signal);
+    assertEquals(items.map(({ id, terminal }) => [id, terminal?.terminal]), [
+      [id, 20],
+    ]);
+    f.restart();
+    f.native.exec("UPDATE session SET directory='/foreign'");
+    f.duringCatalog(noPopulation);
+    assertEquals(
+      await f.sink.readTerminalOutcomes({ ids: [id] }, signal),
+      { items: [] },
     );
-    for (
-      const [key, created, agent, variant] of [
-        ["user", 1, "plan", "low"],
-        ["handoff", 30, "build", "high"],
-      ] as const
-    ) {
-      user.run(
-        key,
-        JSON.stringify({
-          role: "user",
-          agent,
-          model: { providerID: "fake", modelID: "scripted", variant },
-          time: { created },
-        }),
-      );
-    }
-    f.seed("reply", .25, 10);
-    const part = f.native.prepare("INSERT INTO part VALUES(?,?,'ses_one',?)");
-    part.run("prompt", "user", JSON.stringify({ type: "text", text: "Plan" }));
-    part.run(
-      "handoff-part",
-      "handoff",
+    assertEquals(f.queries.scans, 0);
+  } finally {
+    f.close();
+  }
+});
+test("V1 A10 terminal inventory rejects a replaced native file before certifying the cut", async function testTerminalSourceReplacement() {
+  const f = await fixture();
+  const signal = new AbortController().signal;
+  let replaced = 0;
+  function sourceChanged() {
+    replaced++;
+  }
+  try {
+    f.seed("answer", .25, 10);
+    const first = await f.sink.readerInitialScan(1, signal, sourceChanged);
+    assertEquals(first.done, false);
+    assertEquals(first.report?.sessions?.length, 1);
+    await Deno.rename(f.nativePath, f.nativePath + ".retired");
+    await assertRejects(() =>
+      f.sink.readerInitialScan(1, signal, sourceChanged)
+    );
+    assertEquals(replaced, 1);
+  } finally {
+    f.close();
+  }
+});
+test("V1 A10 reader joins a durable native delivery hint to the exact terminal run", async function testNativeDeliveryObservation() {
+  const area = openReaderStorage(await tempDir("native-delivery-"));
+  const f = await fixture(undefined, undefined, area.storage);
+  const signal = new AbortController().signal;
+  const parentID = "opcv1-ses_one" as SessionID;
+  const childID = "opcv1-ses_child" as SessionID;
+  const hints = new DeliveryObservations(() => area.storage);
+  try {
+    f.native.exec(
+      "INSERT INTO session VALUES('ses_child','ses_one','/p','p','Child',1,20,NULL)",
+    );
+    const addMessage = f.native.prepare(
+      "INSERT INTO message(id,session_id,data) VALUES(?,?,?)",
+    );
+    addMessage.run(
+      "child-msg",
+      "ses_child",
+      JSON.stringify({
+        role: "assistant",
+        finish: "stop",
+        time: { created: 10, completed: 20 },
+      }),
+    );
+    addMessage.run(
+      "parent-msg",
+      "ses_one",
+      JSON.stringify({
+        role: "user",
+        time: { created: 30 },
+      }),
+    );
+    f.native.prepare("INSERT INTO part VALUES(?,?,?,?)").run(
+      "receipt",
+      "parent-msg",
+      "ses_one",
       JSON.stringify({
         type: "text",
-        text: "Build",
         synthetic: true,
+        text:
+          '<task id="ses_child" state="completed">\n<task_result>\nresult\n</task_result>\n</task>',
       }),
     );
-    part.run(
-      "question-part",
-      "reply",
-      JSON.stringify({
-        type: "tool",
-        tool: "question",
-        callID: "ask",
-        state: { status: "completed", time: { start: 12, end: 18 } },
-      }),
-    );
-    f.failNextPublication();
-    const facts = await f.sink.transcriptMetadata(
-      id,
-      ["user"],
+    await hints.remember({ parentID, witness: { id: "receipt" } }, signal);
+    await hints.remember({ parentID, witness: { id: "receipt" } }, signal);
+    const outcome = await f.sink.readerDeliveryScan(
+      2,
       signal,
-      undefined,
-      boundary,
-      true,
+      function unexpectedReplacement() {
+        throw new Error("The fixture file was never replaced");
+      },
     );
-    assertEquals(facts.prompt, {
-      id: "user",
-      agent: "build",
-      model: { provider: "fake", model: "scripted" },
-      variant: "high",
+    const items = outcome.report?.sessions ?? [];
+    assertEquals(items.map(({ id }) => id), [childID]);
+    assertEquals(items[0].activity?.delivered, {
+      parentID,
+      receipt: "receipt",
+      terminal: 20,
+      runID: "child-msg",
     });
-    assertEquals(facts.boundaries, [{
-      turnID: "user",
-      firstID: "reply",
-      lastID: "reply",
-      complete: true,
-    }]);
-    assertEquals(facts.questionTurns?.map((turn) => turn.calls), [["ask"]]);
-    assertEquals(f.values.size, 0, "the coverage owner hydrates the cold row");
+    assertEquals(await hints.pending(1, signal), []);
     assertEquals(f.queries.scans, 0);
-    assertEquals(demanded, [], "the facts read does not request coverage");
-    await assertRejects(
-      () => f.sink.hydrate([id], signal),
-      Error,
-      "injected publication failure",
+
+    await f.sink.deleted(0, parentID, 1);
+    const retired = await f.sink.readerDeliveryScan(
+      2,
+      signal,
+      function unexpectedReplacement() {
+        throw new Error("The fixture file was never replaced");
+      },
     );
-    await f.cover(boundary, signal);
-    assertEquals(derivedValue(f.values.get(id)!.summary.total)?.cost, .25);
+    assertEquals(
+      retired.report?.sessions?.map(({ id, activity }) => ({
+        id,
+        delivered: activity?.delivered,
+        withdrawn: activity?.withdrawn,
+      })),
+      [{ id: childID, delivered: undefined, withdrawn: ["delivered"] }],
+    );
   } finally {
     f.close();
+    area.close();
   }
 });
-
 test("requested metadata coverage is descending, inclusive and extensible without sweeping old baselines", async () => {
   const f = await fixture();
   try {
@@ -303,17 +414,16 @@ test("requested metadata coverage is descending, inclusive and extensible withou
       ).run(created, id);
     }
     await f.sink.catalog(signal);
-    const id = "opcv1-ses_one";
-    const newest = { messageID: "b", created: 4 };
-    const older = { messageID: "a", created: 2 };
-    const rows = () =>
+    await f.sink.transcriptMetadata("opcv1-ses_one", [], signal, undefined, {
+      messageID: "b",
+      created: 4,
+    });
+    assertEquals(
       f.derived.prepare(
         "SELECT message_id FROM opcv1_messages ORDER BY time_created DESC,message_id DESC",
-      ).all().map((r) => r.message_id);
-    await f.sink.transcriptMetadata(id, [], signal, undefined, newest);
-    assertEquals(rows(), [], "metadata settles before the first scan");
-    await f.cover(newest, signal);
-    assertEquals(rows(), ["x", "b"]);
+      ).all().map((r) => r.message_id),
+      ["x", "b"],
+    );
     assertEquals(f.values.get("opcv1-ses_one")!.summary.state, "digesting");
     assertEquals(
       derivedValue(f.values.get("opcv1-ses_one")!.summary.total)?.cost,
@@ -324,10 +434,16 @@ test("requested metadata coverage is descending, inclusive and extensible withou
         ?.complete_revision,
       null,
     );
-    await f.sink.transcriptMetadata(id, [], signal, undefined, older);
-    assertEquals(rows(), ["x", "b"], "metadata does not extend coverage");
-    await f.cover(older, signal);
-    assertEquals(rows(), ["x", "b", "y", "a"]);
+    await f.sink.transcriptMetadata("opcv1-ses_one", [], signal, undefined, {
+      messageID: "a",
+      created: 2,
+    });
+    assertEquals(
+      f.derived.prepare(
+        "SELECT message_id FROM opcv1_messages ORDER BY time_created DESC,message_id DESC",
+      ).all().map((r) => r.message_id),
+      ["x", "b", "y", "a"],
+    );
     assertEquals(
       f.derived.prepare("SELECT requested_message FROM opcv1_scan").get()
         ?.requested_message,
@@ -341,9 +457,10 @@ test("requested metadata coverage is descending, inclusive and extensible withou
     assertEquals(f.values.get("opcv1-ses_one")!.summary.state, "ready");
     f.native.prepare("DELETE FROM message WHERE id='z'").run();
     f.sink.invalidate("opcv1-ses_one", 2);
-    await f.sink.transcriptMetadata(id, [], signal, undefined, newest);
-    assertEquals(f.sink.covered(id, newest), false);
-    await f.cover(newest, signal);
+    await f.sink.transcriptMetadata("opcv1-ses_one", [], signal, undefined, {
+      messageID: "b",
+      created: 4,
+    });
     assertEquals(
       derivedValue(f.values.get("opcv1-ses_one")!.summary.total)?.cost,
       1.25,
@@ -354,33 +471,6 @@ test("requested metadata coverage is descending, inclusive and extensible withou
       derivedValue(f.values.get("opcv1-ses_one")!.summary.total)?.cost,
       1,
     );
-  } finally {
-    f.close();
-  }
-});
-
-test("V1 warm transcript facts are independent of digest publication and scan writes", async () => {
-  const f = await fixture();
-  const signal = new AbortController().signal;
-  const id = "opcv1-ses_one";
-  try {
-    f.seed("reply", .25, 10);
-    f.failNextPublication();
-    const facts = await f.sink.transcriptMetadata(
-      id,
-      ["user"],
-      signal,
-      undefined,
-      { messageID: "reply", created: 10 },
-    );
-    assertEquals(facts.boundaries, [{
-      turnID: "user",
-      firstID: "reply",
-      lastID: "reply",
-      complete: true,
-    }]);
-    assertEquals(f.values.size, 0);
-    assertEquals(f.queries.scans, 0);
   } finally {
     f.close();
   }
@@ -404,13 +494,12 @@ test("a time-budget subdivision cannot complete a short SQL boundary range befor
   try {
     for (const id of ["a", "b", "c", "d", "e"]) f.seed(id, .25, 10);
     const signal = new AbortController().signal,
-      boundary = { messageID: "b", created: 10 },
-      id = "opcv1-ses_one";
+      boundary = { messageID: "b", created: 10 };
     await f.sink.catalog(signal);
     await f.sink.step(
       {
         provider: f.sink.identity,
-        sessionID: id,
+        sessionID: "opcv1-ses_one",
         updated: 2,
         revision: 1,
         boundary,
@@ -424,15 +513,13 @@ test("a time-budget subdivision cannot complete a short SQL boundary range befor
       ),
       ["e"],
     );
-    assertEquals(f.sink.covered(id, boundary), false);
-    await f.sink.transcriptMetadata(id, [], signal, undefined, boundary);
-    assertEquals(f.sink.covered(id, boundary), false);
-    await f.cover(boundary, signal);
-    assertEquals(
-      f.derived.prepare(
-        "SELECT message_id FROM opcv1_messages ORDER BY time_created DESC,message_id DESC",
-      ).all().map((row) => row.message_id),
-      ["e", "d", "c", "b"],
+    assertEquals(f.sink.covered("opcv1-ses_one", boundary), false);
+    await f.sink.transcriptMetadata(
+      "opcv1-ses_one",
+      [],
+      signal,
+      undefined,
+      boundary,
     );
     assertEquals(
       derivedValue(f.values.get("opcv1-ses_one")!.summary.total)?.cost,
@@ -570,7 +657,7 @@ test("accepted deletion is durable without inventory, idempotent, generation-fen
 async function fixture(
   wait?: <T>(readiness: Promise<T>) => Promise<T>,
   admission?: (signal: AbortSignal) => Promise<() => void>,
-  requestTranscript?: (id: string, priority?: "attention") => void,
+  records?: Storage,
 ) {
   const root = await tempDir("native-digest-");
   const path = join(root, "native.db");
@@ -798,7 +885,7 @@ async function fixture(
         throw new Error(`Unexpected native request ${path}`);
       }) as typeof fetch,
       (path) => new CountedDb(path),
-      { wait, admission, requestTranscript },
+      { wait, admission, records },
     );
   let sink = create();
   const seed = (
@@ -844,28 +931,6 @@ async function fixture(
     } while (cursor);
     return values.get(job.sessionID)!;
   };
-  const cover = async (boundary: DigestBoundary, signal: AbortSignal) => {
-    const sessionID = "opcv1-ses_one";
-    const saved = values.get(sessionID)!;
-    sink.noteTranscriptCoverage(sessionID, boundary);
-    let cursor: string | undefined;
-    let slices = 0;
-    while (!sink.covered(sessionID, boundary)) {
-      cursor = await sink.step(
-        {
-          provider: sink.identity,
-          sessionID,
-          updated: saved.metadata.timeUpdated,
-          revision: saved.summary.revision,
-          boundary,
-          cursor,
-        },
-        { rows: policy.batch, until: Infinity },
-        signal,
-      );
-      if (++slices > 50) throw new Error("Unbounded transcript coverage scan");
-    }
-  };
   return {
     get sink() {
       return sink;
@@ -889,9 +954,11 @@ async function fixture(
     },
     seed,
     scan,
-    cover,
     queries,
     apiPages,
+    reportProjects(value: typeof projectInventory) {
+      projectInventory = value;
+    },
     projects(value: typeof projectInventory) {
       projectInventory = value;
       native.exec(
@@ -936,7 +1003,7 @@ for (const target of [undefined, "/shared"]) {
         worktree: "/two",
         sandboxes: ["/shared"],
       }]);
-      const emitted: import("@otk/harness").ProjectSeed[] = [];
+      const emitted: import("../project-facts.ts").ProjectSeed[] = [];
       const result = await f.sink.projects(
         new AbortController().signal,
         (page) => {
@@ -1037,31 +1104,22 @@ test("API demand stops inside a page and resumes through the native cursor owner
       { rows: 2, until: Infinity },
       signal,
     );
-    const id = "opcv1-ses_one";
-    const boundary = { messageID: "e", created: 10 };
-    const facts = await f.sink.transcriptMetadata(
-      id,
-      [],
-      signal,
-      undefined,
-      boundary,
-    );
-    assertEquals(facts.prompt?.id, "e");
-    assertEquals(f.sink.covered(id, boundary), false);
-    assertEquals(f.apiPages, [null], "only the bounded prompt projection ran");
-    await f.cover(boundary, signal);
+    await f.sink.transcriptMetadata("opcv1-ses_one", [], signal, undefined, {
+      messageID: "e",
+      created: 10,
+    });
     assertEquals(
       f.derived.prepare("SELECT message_id FROM opcv1_messages").all().map(
         (row) => row.message_id,
       ),
       ["e"],
     );
-    assertEquals(f.apiPages, [null, null], "one additional coverage page");
-    const cursor = f.derived.prepare("SELECT api_cursor FROM opcv1_scan").get()
-      ?.api_cursor;
-    assertEquals(typeof cursor, "string");
+    assertEquals(
+      f.apiPages.length,
+      2,
+      "one bounded metadata page plus the bounded prompt projection",
+    );
     await f.scan();
-    assertEquals(f.apiPages[2], cursor, "resume with the stored native cursor");
     assertEquals(
       derivedValue(f.values.get("opcv1-ses_one")!.summary.total)?.cost,
       1,
@@ -1130,11 +1188,10 @@ test("API boundary ties follow the source's binary message identity order", asyn
       { rows: 2, until: Infinity },
       signal,
     );
-    const id = "opcv1-ses_one";
-    const boundary = { messageID: "a", created: 10 };
-    await f.sink.transcriptMetadata(id, [], signal, undefined, boundary);
-    assertEquals(f.sink.covered(id, boundary), false);
-    await f.cover(boundary, signal);
+    await f.sink.transcriptMetadata("opcv1-ses_one", [], signal, undefined, {
+      messageID: "a",
+      created: 10,
+    });
     assertEquals(
       f.derived.prepare("SELECT message_id FROM opcv1_messages").all().map(
         (row) => row.message_id,
@@ -1473,7 +1530,12 @@ test("deleted usage detail rejects before native reads while retaining last repo
     const before = f.queries.scans;
     await assertRejects(
       () =>
-        f.sink.detail("opcv1-ses_one", "user", new AbortController().signal),
+        usageDetail(
+          f.sink,
+          "opcv1-ses_one",
+          "user",
+          new AbortController().signal,
+        ),
       Error,
       "deleted",
     );
@@ -1500,7 +1562,8 @@ test("native scalar digest replacement, unknown accounting, sweep removal and ho
     assertEquals(derivedValue(value.summary.total)?.tokens.input, null);
     assertEquals(derivedValue(value.summary.total)?.tokens.output, 4);
     assertEquals(derivedValue(value.summary.total)?.time?.end, undefined);
-    const unknown = await f.sink.detail(
+    const unknown = await usageDetail(
+      f.sink,
       value.metadata.id,
       "user",
       new AbortController().signal,
@@ -1529,7 +1592,8 @@ test("native scalar digest replacement, unknown accounting, sweep removal and ho
     assertEquals(value.summary.messageCount, 1);
     assertAlmostEquals(derivedValue(value.summary.total)!.cost!, 0.2, 1e-12);
     assertEquals(
-      (await f.sink.detail(
+      (await usageDetail(
+        f.sink,
         value.metadata.id,
         "user",
         new AbortController().signal,
@@ -1552,7 +1616,8 @@ test("an explicit unready turn detail digests its scalar baseline and reads no u
     ).run();
     await f.sink.catalog(new AbortController().signal);
     assertEquals(f.values.get("opcv1-ses_one")?.summary.state, "digesting");
-    const detail = await f.sink.detail(
+    const detail = await usageDetail(
+      f.sink,
       "opcv1-ses_one",
       "user",
       new AbortController().signal,
@@ -1579,7 +1644,8 @@ test("detail reconciles a dirty scalar baseline even while its last published di
     f.seed("a", 7, 7);
     f.sink.invalidate("opcv1-ses_one", 2);
     assertEquals(f.values.get("opcv1-ses_one")?.summary.state, "ready");
-    const value = await f.sink.detail(
+    const value = await usageDetail(
+      f.sink,
       "opcv1-ses_one",
       "user",
       new AbortController().signal,

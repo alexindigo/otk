@@ -20,6 +20,7 @@ import {
   type NativeReader,
   providerReaderMembers,
 } from "./provider-reader.ts";
+import { hostEnvironmentFiles } from "../files/environment.ts";
 import {
   DigestNativeDb,
   type OpencodeV1Config,
@@ -27,9 +28,9 @@ import {
   type OpencodeV1DigestReadiness,
   OpencodeV1DigestSink,
   type OpencodeV1DigestStorage,
-  opencodeV1IsolatedReads,
-  opencodeV1ReadCodecs,
+  opencodeV1IsolatedModelRead,
 } from "@otk/harness-opencode-v1";
+import { v1ReadCodecs } from "./v1-read-codecs.ts";
 import {
   indexBackground as v2BackgroundIndex,
   opencodeV2DigestMigrations,
@@ -80,7 +81,13 @@ export type DigestNativeConfig =
   DigestProviderConfigs[keyof DigestProviderConfigs];
 export type WorkerDigestSink =
   & Omit<DigestSink, "detail">
-  & Partial<Pick<OpencodeV1DigestSink, "coverTranscript">>
+  & {
+    coverTranscript?(
+      id: string,
+      boundary: import("@otk/harness").DigestBoundary,
+      signal: AbortSignal,
+    ): Promise<void>;
+  }
   & Pick<
     NativeReader,
     | "readerInventory"
@@ -90,10 +97,10 @@ export type WorkerDigestSink =
     | "getMessage"
     | "readContract"
     | "detail"
+    | "readers"
   >
   & Pick<
     OpencodeV1DigestSink,
-    | "readers"
     | "connection"
     | "projects"
     | "hydrate"
@@ -122,14 +129,17 @@ export function selectDigestProvider(
       create: (
         policy: DigestPolicy,
         storage: OpencodeV1DigestStorage,
-        readiness: OpencodeV1DigestReadiness,
+        readiness:
+          & OpencodeV1DigestReadiness
+          & ConstructorParameters<typeof OpencodeV2DigestSink>[3],
         observe?: ConstructorParameters<typeof DigestNativeDb>[1],
       ) => { sink: WorkerDigestSink; legacyReaders: ProviderReaders };
     }
   >([["opencode-v1", {
     migrations: opencodeV1DigestMigrations,
-    reads: opencodeV1ReadCodecs as ProviderReadCodecs,
-    isolatedReads: opencodeV1IsolatedReads,
+    reads: v1ReadCodecs,
+    isolatedReads: new Set([opencodeV1IsolatedModelRead]),
+    helperOnMessages: true,
     create: (policy, storage, readiness, observe) => {
       const sink = new OpencodeV1DigestSink(
         native as OpencodeV1Config,
@@ -138,6 +148,7 @@ export function selectDigestProvider(
         fetch,
         (file) => new DigestNativeDb(file, observe),
         readiness,
+        hostEnvironmentFiles(),
       );
       return { sink, legacyReaders: sink.readers };
     },

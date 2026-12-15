@@ -35,7 +35,7 @@ Deno.test("fork translates inclusive boundaries with scalar DB and bounded API f
     heartbeattimeout: 25,
     reconnectmax: 30,
     requestms: 60000,
-  }, (input, options) => {
+  }, async (input, options) => {
     const url = new URL(String(input));
     if (url.pathname.endsWith("/message")) {
       assertEquals(url.searchParams.get("limit"), "100");
@@ -51,7 +51,7 @@ Deno.test("fork translates inclusive boundaries with scalar DB and bounded API f
       url.pathname,
       url.searchParams.get("directory"),
       options?.method,
-      JSON.parse(String(options?.body)),
+      await new Response(options?.body).json(),
     ]);
     return Promise.resolve(Response.json(native));
   });

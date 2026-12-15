@@ -965,7 +965,7 @@ export class DigestBridge implements DigestPort {
       return { served: true, value: usageReadFacts(detail) };
     }
 
-    if (member === "history.entry") {
+    if (member === "history.entry" && this.options.reads?.["history.entries"]) {
       const { id, message } = input as HistoryEntryInput;
       const [entry] = await this.read("history.entries", {
         keys: [{ sessionID: id, messageID: message }],
@@ -977,7 +977,7 @@ export class DigestBridge implements DigestPort {
       return { served: true, value };
     }
 
-    if (member === "history.list") {
+    if (member === "history.list" && this.options.reads?.["history.list"]) {
       const { workspace } = input as HistoryListInput;
       const items = await this.read(member, {
         directory: historyDirectory(workspace),
@@ -987,14 +987,20 @@ export class DigestBridge implements DigestPort {
       return { served: true, value };
     }
 
-    if (member === "history.attachments") {
+    if (
+      member === "history.attachments" &&
+      this.options.reads?.["history.attachments"]
+    ) {
       const { refs } = input as HistoryAttachmentsInput;
       const items = await this.#readHistoryAttachments(refs, signal);
       const value: HistoryAttachmentsResult = { items };
       return { served: true, value };
     }
 
-    if (member === "history.attachment") {
+    if (
+      member === "history.attachment" &&
+      this.options.reads?.["history.attachments"]
+    ) {
       const { ref } = input as HistoryAttachmentInput;
       const [{ attachment }] = await this.#readHistoryAttachments(
         [ref],

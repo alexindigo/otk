@@ -1,21 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals, assertRejects } from "@std/assert";
-import { OpencodeV1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { Transcript } from "../transcript.ts";
 import { Messages } from "../messages.ts";
 import { Client } from "../client.ts";
-import { mapMessage, mapPart, mapSession } from "../map.ts";
+import { mapSession } from "../map.ts";
+import { mapMessage, mapPart } from "./hosted-transcript.ts";
 import type { Session } from "../types.ts";
 import type { PrefetchPage } from "../message-prefetch.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
-import { bounded } from "../../../tests/support/resources.ts";
-import type { SessionErrorState } from "@otk/protocol";
-import { sessionErrorMessage } from "@otk/protocol";
+import { sessionErrorMessage } from "../errors.ts";
+import type { HostedMessagePage } from "../../../tests/support/hosted-registration.ts";
+import type { SessionFailureFact, SessionID } from "@otk/contract";
+import { hostedNativePages } from "./hosted-native-pages.ts";
+import { createReportBridge } from "../../../core/reports/bridge.ts";
+import { sessionReadFact } from "../report-facts.ts";
 
 Deno.test("V1 warm point and page metadata borrow current errors without reacquiring cached native info", async () => {
   const settings = cfg();
@@ -35,10 +37,9 @@ Deno.test("V1 warm point and page metadata borrow current errors without reacqui
     () => "/p",
   );
   reader.page = () => Promise.resolve({ items: [] });
-  let state: SessionErrorState = { revision: 0, observations: [] },
+  let state: SessionFailureFact = { revision: 0, observations: [] },
     infoReads = 0;
   const transcript = new Transcript({
-    publication,
     reader,
     raw: () => Promise.resolve(raw),
     info: (raw) => {
@@ -51,10 +52,13 @@ Deno.test("V1 warm point and page metadata borrow current errors without reacqui
     },
     ...{ errorState: () => state },
     decorate: (message) => message,
-    summaries: () => ({}),
   });
+  const { core } = hostedNativePages(transcript, settings, publication);
   try {
-    assertEquals((await transcript.page("opcv1-s")).session?.errorState, state);
+    assertEquals(
+      (await core.listMessages("opcv1-s", {})).session?.errorState,
+      state,
+    );
     state = {
       revision: 1,
       currentRequestID: "request",
@@ -65,15 +69,18 @@ Deno.test("V1 warm point and page metadata borrow current errors without reacqui
         message: "Rejected prompt",
       }],
     };
-    assertEquals((await transcript.page("opcv1-s")).session?.errorState, state);
     assertEquals(
-      (await transcript.page("opcv1-s")).session?.error,
+      (await core.listMessages("opcv1-s", {})).session?.errorState,
+      state,
+    );
+    assertEquals(
+      (await core.listMessages("opcv1-s", {})).session?.error,
       "Rejected prompt",
     );
     assertEquals(infoReads, 1);
     assertEquals((await transcript.session("opcv1-s")).errorState, state);
     state = { revision: 2, observations: [] };
-    const cleared = (await transcript.page("opcv1-s")).session;
+    const cleared = (await core.listMessages("opcv1-s", {})).session;
     assertEquals(cleared?.errorState, state);
     assertEquals(cleared?.error, undefined);
     assertEquals(
@@ -82,11 +89,12 @@ Deno.test("V1 warm point and page metadata borrow current errors without reacqui
       "Point refresh keeps its existing native metadata acquisition",
     );
     assertEquals(
-      (await transcript.snapshot("opcv1-s")).session?.errorState,
+      (await core.snapshotMessages!("opcv1-s", {})).session?.errorState,
       undefined,
     );
   } finally {
     transcript.release();
+    await core.stop();
   }
 });
 
@@ -94,7 +102,7 @@ for (
   const change of ["text", "reasoning", "remove", "tool", "restart"] as const
 ) {
   Deno.test(`V1 terminal page capture admits ${change} only through its owning authority`, async () => {
-    const settings = cfg(), id = "opcv1-s";
+    const settings = cfg(), id = "opcv1-s" as SessionID;
     const held = Promise.withResolvers<void>(),
       entered = Promise.withResolvers<void>();
     const publication = testPublication(settings.messages);
@@ -118,7 +126,6 @@ for (
       finish: "stop",
     };
     const transcript = new Transcript({
-      publication,
       reader: new Messages(
         new Client(settings.harness, () =>
           Promise.resolve(Response.json([{
@@ -142,80 +149,92 @@ for (
         return mapSession(value);
       },
       decorate: (message) => message,
-      summaries: () => ({}),
     });
-    const pending = transcript.page(id);
-    await entered.promise;
-    if (change === "remove") {
-      replay.publish(id, { op: "part.remove", messageID: "m", partID: "text" });
-    } else if (change === "tool") {
-      replay.publish(id, {
-        op: "part.upsert",
-        messageID: "m",
-        part: mapPart({
-          id: "tool",
+    const host = hostedNativePages(transcript, settings, publication);
+    await host.start(id);
+    const pending = host.core.listMessages(id, {});
+    try {
+      await Promise.race([entered.promise, pending]);
+      if (change === "remove") {
+        replay.publish(id, {
+          op: "part.remove",
+          messageID: "m",
+          partID: "text",
+        });
+      } else if (change === "tool") {
+        replay.publish(id, {
+          op: "part.upsert",
+          messageID: "m",
+          part: mapPart({
+            id: "tool",
+            sessionID: "s",
+            messageID: "m",
+            type: "tool",
+            tool: "read",
+            callID: "c",
+            state: {
+              status: "completed",
+              input: { filePath: "a" },
+              time: { start: 1, end: 2 },
+            },
+          }),
+        });
+      } else {
+        if (change === "restart") {
+          replay.publish(id, {
+            op: "message.upsert",
+            restart: true,
+            message: mapMessage({
+              ...info,
+              time: { created: 3 },
+              finish: undefined,
+            }, []),
+          });
+        }
+        const part = mapPart({
+          id: change === "reasoning" ? "reasoning" : "text",
           sessionID: "s",
           messageID: "m",
-          type: "tool",
-          tool: "read",
-          callID: "c",
-          state: {
-            status: "completed",
-            input: { filePath: "a" },
-            time: { start: 1, end: 2 },
-          },
-        }),
-      });
-    } else {
-      if (change === "restart") {
-        replay.publish(id, {
-          op: "message.upsert",
-          restart: true,
-          message: mapMessage({
-            ...info,
-            time: { created: 3 },
-            finish: undefined,
-          }, []),
+          type: change === "reasoning" ? "reasoning" : "text",
+          text: "Stale stream.",
+          time: { start: 1 },
         });
+        if (part.kind === "text" || part.kind === "reasoning") {
+          part.stream = publication.replacement(id, 13);
+        }
+        replay.publish(id, { op: "part.upsert", messageID: "m", part });
       }
-      const part = mapPart({
-        id: change === "reasoning" ? "reasoning" : "text",
-        sessionID: "s",
-        messageID: "m",
-        type: change === "reasoning" ? "reasoning" : "text",
-        text: "Stale stream.",
-        time: { start: 1 },
-      });
-      if (part.kind === "text" || part.kind === "reasoning") {
-        part.stream = publication.replacement(id, 13);
+      held.resolve();
+      const page = await pending, message = page.items[0];
+      if (change === "remove") {
+        assertEquals(message.parts.some((p) => p.id === "text"), false);
+      } else if (change === "tool") {
+        assertEquals(message.parts.some((p) => p.id === "tool"), true);
+      } else {
+        const part = message.parts.find((p) =>
+          p.id === (change === "reasoning" ? "reasoning" : "text")
+        );
+        assertEquals(
+          part && "stream" in part ? part.stream !== undefined : false,
+          change === "restart",
+        );
+        assertEquals(
+          JSON.stringify(part).includes("Stale stream."),
+          change === "restart",
+        );
       }
-      replay.publish(id, { op: "part.upsert", messageID: "m", part });
-    }
-    held.resolve();
-    const page = await pending, message = page.items[0];
-    if (change === "remove") {
-      assertEquals(message.parts.some((p) => p.id === "text"), false);
-    } else if (change === "tool") {
-      assertEquals(message.parts.some((p) => p.id === "tool"), true);
-    } else {
-      const part = message.parts.find((p) =>
-        p.id === (change === "reasoning" ? "reasoning" : "text")
-      );
-      assertEquals(
-        part && "stream" in part ? part.stream !== undefined : false,
-        change === "restart",
-      );
-      assertEquals(
-        JSON.stringify(part).includes("Stale stream."),
-        change === "restart",
-      );
+    } finally {
+      held.resolve();
+      await pending.catch(function failed() {});
+      transcript.release();
+      await host.core.stop();
     }
   });
 }
 
 for (const update of ["body", "selection"] as const) {
   Deno.test(`V1 cached prompt ${update} catchup retains worker selection authority`, async () => {
-    const settings = cfg(), id = "opcv1-s";
+    const settings = cfg(), id = "opcv1-s" as SessionID;
     const publication = testPublication(settings.messages);
     const { replay } = publication;
     const raw: Session = {
@@ -263,7 +282,6 @@ for (const update of ["body", "selection"] as const) {
       return Promise.resolve({ items: [row], next: "older" });
     };
     const transcript = new Transcript({
-      publication,
       reader,
       policy: settings.messages,
       raw: () => Promise.resolve(raw),
@@ -271,6 +289,7 @@ for (const update of ["body", "selection"] as const) {
       decorate: (message, native) => {
         if (armed && native.info.id === "anchor") {
           armed = false;
+          transcript.changed(id);
           replay.publish(id, {
             op: "message.upsert",
             message: mapMessage(info, [{
@@ -281,7 +300,6 @@ for (const update of ["body", "selection"] as const) {
         }
         return message;
       },
-      summaries: () => ({}),
       metadata: () => {
         metadata++;
         return Promise.resolve({ boundaries: [], prompt: selection() });
@@ -292,23 +310,23 @@ for (const update of ["body", "selection"] as const) {
           metadata: { boundaries: [], prompt: selection() },
         }),
     });
+    const host = hostedNativePages(transcript, settings, publication);
+    await host.start(id);
     try {
-      const first = await transcript.page(id);
+      const first = await host.core.listMessages(id, {});
       for (let i = 0; i < 5; i++) await Promise.resolve();
       if (update === "selection") selected = "review";
       armed = true;
-      let published: import("@otk/protocol").MessagePage | undefined;
-      const page = await transcript.page(
-        id,
-        first.older!,
-        undefined,
-        (value) => published = structuredClone(value),
-      );
+      let published: HostedMessagePage | undefined;
+      const page = await host.core.listMessages(id, {
+        before: first.older!,
+        publish: (value) => published = structuredClone(value),
+      });
       assertEquals(page.prompt, selection());
       assertEquals(
         published?.prompt,
-        selection(),
-        "body publication already carries the read-owned worker selection",
+        { ...selection(), agent: "build" },
+        "body publication retains last-good worker selection until coverage settles",
       );
       assertEquals(
         JSON.stringify(page.items[0].parts).includes("Refreshed prompt"),
@@ -321,6 +339,7 @@ for (const update of ["body", "selection"] as const) {
       );
     } finally {
       transcript.release();
+      await host.core.stop();
     }
   });
 }
@@ -333,10 +352,8 @@ Deno.test("@load @messages standalone demanded miss joins canceled speculative I
     aborted = Promise.withResolvers<void>(),
     settle = Promise.withResolvers<void>();
   let reads = 0, active = 0, maximum = 0;
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
+  const declared = registration(
     settings,
-    testPublication(settings.messages),
     async (input, init) => {
       const url = new URL(String(input));
       if (url.pathname === "/session/s") {
@@ -380,6 +397,7 @@ Deno.test("@load @messages standalone demanded miss joins canceled speculative I
       }
     },
   );
+  const adapter = hostedRegistration(declared, settings.messages);
   try {
     const first = await adapter.core.listMessages("opcv1-s", {});
     await started.promise;
@@ -403,7 +421,7 @@ Deno.test("@load @messages standalone demanded miss joins canceled speculative I
 });
 
 Deno.test("@load @messages standalone successor prefetch waits for idle and serves a native-free hit", async () => {
-  const f = fixture();
+  const f = hostedFixture();
   f.settings.digest.idlems = 25;
   try {
     const first = await f.adapter.core.listMessages("opcv1-s", {});
@@ -469,13 +487,11 @@ Deno.test("@load @messages prefetched bodies and scalar metadata reuse current r
     metadata: { boundaries: [], prompt: { id: "new" } },
   };
   const transcript = new Transcript({
-    publication,
     reader,
     policy: settings.messages,
     raw: () => Promise.resolve(raw),
     info: (raw) => Promise.resolve(mapSession(raw)),
     decorate: (m) => m,
-    summaries: () => ({}),
     metadata: () => {
       metadata++;
       return Promise.resolve({ boundaries: [], prompt: { id: "new" } });
@@ -485,36 +501,40 @@ Deno.test("@load @messages prefetched bodies and scalar metadata reuse current r
       return held?.promise ?? Promise.resolve(value);
     },
   });
+  const { core } = hostedNativePages(transcript, settings, publication);
+  function page(before?: string) {
+    return core.listMessages("opcv1-s", { before });
+  }
   const flush = async () => {
     for (let i = 0; i < 5; i++) await Promise.resolve();
   };
   try {
-    const first = await transcript.page("opcv1-s");
+    const first = await page();
     await flush();
     assertEquals(speculative, 1);
     replay.publish("opcv1-s", { op: "message.remove", messageID: "unrelated" });
     const current = replay.clock("opcv1-s");
-    const hit = await transcript.page("opcv1-s", first.older!);
+    const hit = await page(first.older!);
     assertEquals(hit.items.map((m) => m.id), ["cached"]);
     assertEquals([bodies, metadata], [1, 1]);
     assertEquals(hit.from, current);
     assertEquals(hit.clock, current);
     transcript.changed("opcv1-s");
-    await transcript.page("opcv1-s", first.older!);
+    await page(first.older!);
     assertEquals([bodies, metadata], [2, 2]);
     // A retired in-flight speculative result cannot repopulate the cache.
     held = Promise.withResolvers<PrefetchPage>();
-    const newest = await transcript.page("opcv1-s");
+    const newest = await page();
     transcript.changed("opcv1-s");
     held.resolve(value);
     await flush();
-    await transcript.page("opcv1-s", newest.older!);
+    await page(newest.older!);
     assertEquals([bodies, metadata], [4, 4]);
     held = undefined;
-    await transcript.page("opcv1-s");
+    await page();
     await flush();
     transcript.observe({ ...raw, title: "Changed" });
-    await transcript.page("opcv1-s", first.older!);
+    await page(first.older!);
     assertEquals(
       bodies,
       6,
@@ -522,13 +542,12 @@ Deno.test("@load @messages prefetched bodies and scalar metadata reuse current r
     );
   } finally {
     transcript.release();
+    await core.stop();
   }
 });
 
-Deno.test("@load @messages native page publishes atomic bodies and completes before held coverage without another native read", async () => {
+Deno.test("@load @messages native page publishes atomic bodies before held metadata without another native read", async () => {
   const settings = cfg(), held = Promise.withResolvers<void>();
-  const edges: string[] = [];
-  let coverage: Promise<void> | undefined;
   let reads = 0;
   const raw: Session = {
     id: "s",
@@ -538,10 +557,9 @@ Deno.test("@load @messages native page publishes atomic bodies and completes bef
     time: { created: 1, updated: 1 },
   };
   const published = Promise.withResolvers<
-    import("@otk/protocol").MessagePage
+    HostedMessagePage
   >();
   const transcript = new Transcript({
-    publication: testPublication(settings.messages),
     reader: new Messages(
       new Client(settings.harness, () => {
         reads++;
@@ -562,59 +580,39 @@ Deno.test("@load @messages native page publishes atomic bodies and completes bef
     raw: () => Promise.resolve(raw),
     info: (value) => Promise.resolve(mapSession(value)),
     decorate: (message) => message,
-    summaries: () => ({}),
-    metadata: () => Promise.resolve({ prompt: { id: "m" }, boundaries: [] }),
-    requestCoverage: (id, priority, boundary) => {
-      assertEquals([id, priority, boundary], [
-        "opcv1-s",
-        "background",
-        { messageID: "m", created: 1 },
-      ]);
-      edges.push("coverage-requested");
-      return coverage = held.promise.then(() => {
-        edges.push("coverage-settled");
-      });
+    metadata: async () => {
+      await held.promise;
+      return { prompt: { id: "m" }, boundaries: [] };
     },
   });
-  const result = transcript.page(
-    "opcv1-s",
-    undefined,
-    undefined,
-    (page) => {
-      edges.push("body");
-      published.resolve(page);
-    },
-  )
+  const { core } = hostedNativePages(
+    transcript,
+    settings,
+    testPublication(settings.messages),
+  );
+  let settled = false;
+  const result = core.listMessages("opcv1-s", { publish: published.resolve })
     .then((page) => {
-      edges.push("terminal");
+      settled = true;
       return page;
     });
   try {
-    const [page, terminal] = await bounded(
-      "native body publication and read-owned terminal page",
-      Promise.all([published.promise, result]),
-    );
+    const page = await Promise.race([published.promise, result]);
     assertEquals(page.items.map((item) => item.id), ["m"]);
+    assertEquals(settled, false);
     assertEquals(reads, 1);
-    assertEquals(terminal.prompt?.id, "m");
-    assertEquals(edges, ["body", "coverage-requested", "terminal"]);
     held.resolve();
-    await coverage;
-    assertEquals(edges, [
-      "body",
-      "coverage-requested",
-      "terminal",
-      "coverage-settled",
-    ]);
+    assertEquals((await result).prompt?.id, "m");
     assertEquals(reads, 1);
   } finally {
     held.resolve();
     await result;
-    await coverage;
+    transcript.release();
+    await core.stop();
   }
 });
 
-function fixture() {
+function fixtureData() {
   const reads: URL[] = [];
   let cutoff: string | undefined;
   const native = "ZXhhY3QrcGFkZGluZw==";
@@ -679,15 +677,9 @@ function fixture() {
     }
     throw new Error(`Unexpected native read ${url}`);
   };
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
-    settings,
-    testPublication(settings.messages),
-    fetcher,
-  );
   return {
-    adapter,
     settings,
+    fetcher,
     reads,
     native,
     cutoff(value?: string) {
@@ -696,8 +688,295 @@ function fixture() {
   };
 }
 
+function hostedFixture() {
+  const { settings, fetcher, ...data } = fixtureData();
+  const adapter = hostedRegistration(
+    registration(settings, fetcher),
+    settings.messages,
+  );
+  return { adapter, settings, ...data };
+}
+
+function hostedWithHeldScalars(
+  settings: ReturnType<typeof cfg>,
+  fetcher: ReturnType<typeof fixtureData>["fetcher"],
+  messageID: string,
+) {
+  const entered = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const declared = registration(settings, fetcher);
+  const { core } = hostedRegistration({
+    ...declared,
+    create(context) {
+      const adapter = declared.create({
+        ...context,
+        admission: {
+          acquire({ lane }, { signal }) {
+            signal.throwIfAborted();
+            if (lane === "background") {
+              return Promise.reject(
+                new Error("Speculative reads are unavailable in this fixture"),
+              );
+            }
+            return Promise.resolve({ release() {} });
+          },
+        },
+      });
+      adapter.messages.scalars = async function holdScalars() {
+        entered.resolve();
+        await held.promise;
+        return { page: { activePrompt: { messageID } } };
+      };
+      return adapter;
+    },
+  }, settings.messages);
+  return { core, entered: entered.promise, release: held.resolve };
+}
+
+Deno.test("V1 hosted page publishes its bodies while native scalar metadata is held", async function testHostedPageBeforeScalars() {
+  const { settings, fetcher, reads } = fixtureData();
+  const { core, entered, release } = hostedWithHeldScalars(
+    settings,
+    fetcher,
+    "m19",
+  );
+  let published: readonly string[] | undefined, settled = false;
+  const result = core.listMessages("opcv1-s", {
+    publish(page) {
+      published = page.items.map(function id(item) {
+        return item.id;
+      });
+    },
+  }).then(function completed(page) {
+    settled = true;
+    return page;
+  });
+  try {
+    await Promise.race([entered, result]);
+    await waitFor(() => published, Boolean);
+    assertEquals(published?.at(-1), "m19");
+    assertEquals(settled, false);
+    assertEquals(
+      reads.filter(({ pathname }) => pathname.endsWith("/message")).length,
+      1,
+    );
+    release();
+    assertEquals((await result).prompt?.id, "m19");
+    assertEquals(
+      reads.filter(({ pathname }) => pathname.endsWith("/message")).length,
+      1,
+    );
+  } finally {
+    release();
+    await result;
+    await core.stop();
+  }
+});
+
+Deno.test("V1 contract page retains the active prompt outside the older page", async function testContractPagePrompt() {
+  const { adapter } = hostedFixture();
+  const call = { signal: new AbortController().signal };
+  const id = "opcv1-s" as SessionID;
+  const head = await adapter.contract.messages.list({ id }, call);
+  assertEquals(head.page?.session?.id, id);
+  assertEquals(head.items[0].parts[0].text, "Real prompt");
+  assertEquals(head.page?.activePrompt?.messageID, "m19");
+  const tail = await adapter.contract.messages.list(
+    { id, before: head.older },
+    call,
+  );
+  assertEquals(
+    tail.items.map(function idOf(item) {
+      return item.id;
+    }),
+    [
+      "m00",
+      "m01",
+      "m02",
+      "m03",
+      "m04",
+      "m05",
+      "m06",
+      "m07",
+      "m08",
+      "m09",
+    ],
+  );
+  assertEquals(tail.older, undefined);
+  assertEquals(tail.page?.activePrompt?.messageID, "m19");
+});
+
+Deno.test("V1 reverted pages publish bodies before waiting for page scalars", async function testRevertedPageBeforeScalars() {
+  const { settings, fetcher, cutoff, reads } = fixtureData();
+  cutoff("m10");
+  const { core, entered, release } = hostedWithHeldScalars(
+    settings,
+    fetcher,
+    "m09",
+  );
+  let last: string | undefined;
+  const result = core.listMessages("opcv1-s", {
+    publish(page) {
+      last = page.items.at(-1)?.id;
+    },
+  });
+  try {
+    await Promise.race([entered, result]);
+    assertEquals(last, "m09");
+    assertEquals(
+      reads.find((url) => url.pathname.endsWith("/message/m10"))?.searchParams
+        .get("directory"),
+      "/project",
+    );
+    release();
+    assertEquals((await result).prompt?.id, "m09");
+  } finally {
+    release();
+    await result;
+    await core.stop();
+  }
+});
+
+Deno.test("V1 scalar witnesses reuse prefetched selection until its evidence changes", async function testPrefetchedPageScalars() {
+  const settings = cfg();
+  const id = "opcv1-s" as SessionID;
+  const signal = new AbortController().signal;
+  const raw: Session = {
+    id: "s",
+    directory: "/p",
+    projectID: "p",
+    title: "S",
+    time: { created: 1, updated: 1 },
+  };
+  let bodies = 0, scalars = 0, agent = "build";
+  const reader = new Messages(
+    new Client(settings.harness, function unexpected() {
+      return Promise.reject(new Error("Unexpected HTTP request"));
+    }),
+    () => "/p",
+  );
+  reader.page = function page() {
+    bodies++;
+    return Promise.resolve({ items: [], next: "older" });
+  };
+  const transcript = new Transcript({
+    reader,
+    policy: settings.messages,
+    raw: () => Promise.resolve(raw),
+    info: (raw) => Promise.resolve(mapSession(raw)),
+    decorate: (message) => message,
+    metadata: function metadata() {
+      scalars++;
+      return Promise.resolve({ boundaries: [], prompt: { id: "new", agent } });
+    },
+    prefetch: function prefetch() {
+      return Promise.resolve({
+        page: { items: [] },
+        metadata: { boundaries: [], prompt: { id: "new", agent } },
+      });
+    },
+  });
+  try {
+    const first = await transcript.readPageFacts(id, undefined, signal);
+    await transcript.readPageScalars(
+      { id, witness: first.scalarWitness! },
+      signal,
+    );
+    const hit = await transcript.readPageFacts(id, first.older, signal);
+    const cached = await transcript.readPageScalars({
+      id,
+      witness: hit.scalarWitness!,
+    }, signal);
+    assertEquals(cached.page?.activePrompt?.agent, "build");
+    assertEquals([bodies, scalars], [1, 1]);
+
+    const changed = await transcript.readPageFacts(id, first.older, signal);
+    agent = "review";
+    transcript.changed(id);
+    assertEquals(changed.page?.activePrompt?.agent, "build");
+    const refreshed = await transcript.readPageScalars({
+      id,
+      witness: changed.scalarWitness!,
+    }, signal);
+    assertEquals(refreshed.page?.activePrompt?.agent, "review");
+    assertEquals([bodies, scalars], [1, 2]);
+  } finally {
+    transcript.release();
+  }
+});
+
+Deno.test("V1 older scalar read settling late cannot overwrite a newer prompt on the same baseline", async function testOutOfOrderScalarReads() {
+  const settings = cfg();
+  const id = "opcv1-s" as SessionID;
+  const signal = new AbortController().signal;
+  const raw: Session = {
+    id: "s",
+    directory: "/p",
+    projectID: "p",
+    title: "S",
+    time: { created: 1, updated: 1 },
+  };
+  const gateA = Promise.withResolvers<
+    { boundaries: []; prompt: { id: string; agent: string } }
+  >();
+  const gateB = Promise.withResolvers<
+    { boundaries: []; prompt: { id: string; agent: string } }
+  >();
+  let calls = 0;
+  const reader = new Messages(
+    new Client(settings.harness, function unexpected() {
+      return Promise.reject(new Error("Unexpected HTTP request"));
+    }),
+    () => "/p",
+  );
+  reader.page = function page() {
+    return Promise.resolve({ items: [], next: "older" });
+  };
+  const transcript = new Transcript({
+    reader,
+    policy: settings.messages,
+    raw: () => Promise.resolve(raw),
+    info: (raw) => Promise.resolve(mapSession(raw)),
+    decorate: (message) => message,
+    metadata: function metadata() {
+      calls++;
+      return calls === 1 ? gateA.promise : gateB.promise;
+    },
+    prefetch: function prefetch() {
+      return Promise.resolve({ page: { items: [] } });
+    },
+  });
+  try {
+    const pageA = await transcript.readPageFacts(id, undefined, signal);
+    const pageB = await transcript.readPageFacts(id, undefined, signal);
+    const readA = transcript.readPageScalars(
+      { id, witness: pageA.scalarWitness! },
+      signal,
+    );
+    const readB = transcript.readPageScalars(
+      { id, witness: pageB.scalarWitness! },
+      signal,
+    );
+    // Newer read B commits p2 first, then older read A settles with p1.
+    gateB.resolve({ boundaries: [], prompt: { id: "p2", agent: "review" } });
+    await readB;
+    gateA.resolve({ boundaries: [], prompt: { id: "p1", agent: "build" } });
+    await readA;
+    // Standalone continuation (without deferred metadata) reuses baseline.prompt;
+    // it must keep p2, not stale p1.
+    await Promise.resolve();
+    await Promise.resolve();
+    delete (transcript.options as { metadata?: unknown }).metadata;
+    const prefetched = await transcript.readPageFacts(id, pageB.older, signal);
+    assertEquals(prefetched.page?.activePrompt?.messageID, "p2");
+    assertEquals(prefetched.page?.activePrompt?.agent, "review");
+  } finally {
+    transcript.release();
+  }
+});
+
 Deno.test("transcript pages retain exact native continuation and reuse initial session metadata", async () => {
-  const f = fixture();
+  const f = hostedFixture();
   const page = await f.adapter.core.listMessages("opcv1-s", {});
   assertEquals(page.items.length, 10);
   assertEquals(page.session.id, "opcv1-s");
@@ -734,7 +1013,8 @@ Deno.test("transcript pages retain exact native continuation and reuse initial s
 });
 
 Deno.test("transcript cursors reject malformed, foreign-session and retired-epoch tokens before I/O", async () => {
-  const f = fixture();
+  const f = hostedFixture();
+  f.adapter.core.subscriptions("opcv1-s", 1);
   const page = await f.adapter.core.listMessages("opcv1-s", {});
   // Settle the independent initial directory read before counting invalid-cursor I/O.
   await f.adapter.capabilities.agents!.listAgents("opcv1-s");
@@ -759,7 +1039,7 @@ Deno.test("transcript cursors reject malformed, foreign-session and retired-epoc
 });
 
 Deno.test("rollback boundary resolution uses the authoritative page directory and returns only the visible history", async () => {
-  const f = fixture();
+  const f = hostedFixture();
   f.cutoff("m10");
   const page = await f.adapter.core.listMessages("opcv1-s", {});
   assertEquals(page.items.length, 10);
@@ -774,7 +1054,7 @@ Deno.test("rollback boundary resolution uses the authoritative page directory an
 });
 
 Deno.test("retained archive pages include staged V1 history without moving live prompt or cursor authority", async () => {
-  const f = fixture();
+  const f = hostedFixture();
   f.cutoff("m10");
   try {
     const live = await f.adapter.core.listMessages("opcv1-s", {});
@@ -816,13 +1096,16 @@ Deno.test("retained archive pages include staged V1 history without moving live 
 });
 
 Deno.test("V1 single-body history skips cold revert reconstruction", async () => {
-  const f = fixture();
+  const f = hostedFixture();
   f.cutoff("m11");
   try {
     const reply = await f.adapter.core.snapshotMessages!("opcv1-s", {
       scope: { messageIDs: ["m10"], bodyOnly: true },
     });
     assertEquals(reply.items.map((item) => item.id), ["m10"]);
+    assertEquals(reply.turns, {
+      m10: { boundary: { turnID: "m10", complete: true } },
+    });
     assertEquals(f.reads.map((url) => url.pathname), [
       "/session/s",
       "/session/s/message/m10",
@@ -844,7 +1127,6 @@ Deno.test("concurrent initial viewers share one raw session read and one caller 
     time: { created: 1, updated: 1 },
   };
   const transcript = new Transcript({
-    publication: testPublication(settings.messages),
     reader: new Messages(
       new Client(settings.harness, () => Promise.resolve(Response.json([]))),
       () => "/p",
@@ -855,18 +1137,27 @@ Deno.test("concurrent initial viewers share one raw session read and one caller 
     },
     info: (value) => Promise.resolve(mapSession(value)),
     decorate: (message) => message,
-    summaries: () => ({}),
   });
+  const { core } = hostedNativePages(
+    transcript,
+    settings,
+    testPublication(settings.messages),
+  );
   const abort = new AbortController();
-  const first = transcript.page("opcv1-s", undefined, abort.signal).catch((
+  const first = core.listMessages("opcv1-s", {}, abort.signal).catch((
     error,
   ) => error);
-  const second = transcript.page("opcv1-s");
+  const second = core.listMessages("opcv1-s", {});
   abort.abort();
   held.resolve(raw);
-  assertEquals((await first).name, "AbortError");
-  assertEquals((await second).session.id, "opcv1-s");
-  assertEquals(rawReads, 1);
+  try {
+    assertEquals((await first).name, "AbortError");
+    assertEquals((await second).session.id, "opcv1-s");
+    assertEquals(rawReads, 1);
+  } finally {
+    transcript.release();
+    await core.stop();
+  }
 });
 
 Deno.test("a rollback observed while initial session metadata is held retires that page authority", async () => {
@@ -879,7 +1170,6 @@ Deno.test("a rollback observed while initial session metadata is held retires th
     time: { created: 1, updated: 1 },
   };
   const transcript = new Transcript({
-    publication: testPublication(settings.messages),
     reader: new Messages(
       new Client(settings.harness, () => Promise.resolve(Response.json([]))),
       () => "/p",
@@ -887,12 +1177,21 @@ Deno.test("a rollback observed while initial session metadata is held retires th
     raw: () => held.promise,
     info: (value) => Promise.resolve(mapSession(value)),
     decorate: (message) => message,
-    summaries: () => ({}),
   });
-  const reading = transcript.page("opcv1-s");
+  const { core } = hostedNativePages(
+    transcript,
+    settings,
+    testPublication(settings.messages),
+  );
+  const reading = core.listMessages("opcv1-s", {});
   transcript.observe({ ...raw, revert: { messageID: "cutoff" } });
   held.resolve(raw);
-  await assertRejects(() => reading);
+  try {
+    await assertRejects(() => reading);
+  } finally {
+    transcript.release();
+    await core.stop();
+  }
 });
 
 Deno.test("ordinary observations during initial metadata acquisition preserve page authority and current metadata", async () => {
@@ -907,7 +1206,6 @@ Deno.test("ordinary observations during initial metadata acquisition preserve pa
   const publication = testPublication(settings.messages);
   let reads = 0;
   const transcript = new Transcript({
-    publication,
     reader: new Messages(
       new Client(settings.harness, () => Promise.resolve(Response.json([]))),
       () => "/p",
@@ -918,20 +1216,25 @@ Deno.test("ordinary observations during initial metadata acquisition preserve pa
     },
     info: (value) => Promise.resolve(mapSession(value)),
     decorate: (message) => message,
-    summaries: () => ({}),
   });
-  const reading = transcript.page("opcv1-s");
+  const { core } = hostedNativePages(transcript, settings, publication);
+  const reading = core.listMessages("opcv1-s", {});
   transcript.observe({
     ...raw,
     title: "Renamed",
     time: { created: 1, updated: 2 },
   });
   held.resolve(raw);
-  const page = await reading;
-  assertEquals(page.session.title, "Renamed");
-  assertEquals(page.clock.epoch, page.from.epoch);
-  assertEquals(page.version, { generation: 0, revision: 0 });
-  assertEquals(reads, 1);
+  try {
+    const page = await reading;
+    assertEquals(page.session.title, "Renamed");
+    assertEquals(page.clock.epoch, page.from.epoch);
+    assertEquals(page.version, { generation: 0, revision: 0 });
+    assertEquals(reads, 1);
+  } finally {
+    transcript.release();
+    await core.stop();
+  }
 });
 
 Deno.test("cold session observations do not become a second native session index", async () => {
@@ -945,7 +1248,6 @@ Deno.test("cold session observations do not become a second native session index
   };
   let rawReads = 0;
   const transcript = new Transcript({
-    publication: testPublication(settings.messages),
     reader: new Messages(
       new Client(settings.harness, () => Promise.resolve(Response.json([]))),
       () => "/p",
@@ -956,10 +1258,9 @@ Deno.test("cold session observations do not become a second native session index
     },
     info: (value) => Promise.resolve(mapSession(value)),
     decorate: (message) => message,
-    summaries: () => ({}),
   });
   transcript.observe(raw);
-  await transcript.page("opcv1-s");
+  await transcript.readPageFacts("opcv1-s");
   assertEquals(
     rawReads,
     1,
@@ -978,7 +1279,6 @@ Deno.test("an independent session lookup joins newer rollback authority instead 
   };
   let reads = 0;
   const transcript = new Transcript({
-    publication: testPublication(settings.messages),
     reader: new Messages(
       new Client(settings.harness, () => Promise.resolve(Response.json([]))),
       () => "/p",
@@ -995,9 +1295,8 @@ Deno.test("an independent session lookup joins newer rollback authority instead 
           },
       }),
     decorate: (message) => message,
-    summaries: () => ({}),
   });
-  await transcript.page("opcv1-s");
+  await transcript.readPageFacts("opcv1-s");
   const reading = transcript.session("opcv1-s");
   transcript.observe({ ...raw, revert: { messageID: "cutoff" } });
   held.resolve(raw);
@@ -1006,6 +1305,7 @@ Deno.test("an independent session lookup joins newer rollback authority instead 
 
 Deno.test("native transcript authority versions change for rollback/restore and producer resets, never ordinary metadata or demand release", async () => {
   const settings = cfg();
+  const id = "opcv1-s" as SessionID;
   const publication = testPublication(settings.messages);
   const { replay } = publication;
   const raw: Session = {
@@ -1017,7 +1317,6 @@ Deno.test("native transcript authority versions change for rollback/restore and 
   };
   const invalidations: unknown[] = [];
   const transcript = new Transcript({
-    publication,
     reader: new Messages(
       new Client(settings.harness, () => Promise.resolve(Response.json([]))),
       () => "/p",
@@ -1025,36 +1324,81 @@ Deno.test("native transcript authority versions change for rollback/restore and 
     raw: () => Promise.resolve(raw),
     info: (value) => Promise.resolve(mapSession(value)),
     decorate: (message) => message,
-    summaries: () => ({}),
-    invalidated: (value) => invalidations.push(value),
   });
-  const first = await transcript.page("opcv1-s");
-  transcript.observe({
-    ...raw,
-    title: "Renamed",
-    time: { created: 1, updated: 2 },
+  const host = hostedNativePages(transcript, settings, publication);
+  function invalidate(value: unknown) {
+    invalidations.push(value);
+  }
+  const bridge = createReportBridge({
+    publication,
+    sink: {
+      invalidate,
+      connection() {},
+      indexReset() {},
+      indexUpsert() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+    },
+    now: Date.now,
+    diagnostic() {},
+    startGeneration: () => 0,
   });
-  assertEquals(invalidations, []);
-  assertEquals(replay.version("opcv1-s"), first.version);
-  const reverted = { ...raw, revert: { messageID: "cutoff" } };
-  transcript.observe(reverted);
-  transcript.observe(reverted);
-  assertEquals(invalidations, [{
-    sessionID: "opcv1-s",
-    version: { generation: 0, revision: 1 },
-  }]);
-  assertEquals(replay.version("opcv1-other"), first.version);
-  transcript.observe(raw);
-  assertEquals(invalidations.at(-1), {
-    sessionID: "opcv1-s",
-    version: { generation: 0, revision: 2 },
-  });
-  transcript.release("opcv1-s");
-  assertEquals(invalidations.length, 2);
-  assertEquals(replay.version("opcv1-s"), { generation: 0, revision: 2 });
-  transcript.invalidate();
-  assertEquals(invalidations.at(-1), {
-    version: { generation: 1, revision: 0 },
-  });
-  assertEquals(replay.version("opcv1-other"), { generation: 1, revision: 0 });
+  const { stream } = bridge.open({});
+  function observe(value: Session) {
+    transcript.observe(value);
+    bridge.sessions({ stream, upsert: [sessionReadFact(mapSession(value))] });
+    bridge.transcript({
+      stream,
+      session: id,
+      state: value.revert
+        ? {
+          revert: {
+            boundaryID: value.revert.messageID,
+            messageIDs: [],
+            files: [],
+          },
+        }
+        : { cleared: ["revert"] },
+    });
+  }
+  try {
+    const first = await host.core.listMessages("opcv1-s", {});
+    bridge.observeSessionRevert(sessionReadFact(mapSession(raw)), false);
+    observe({
+      ...raw,
+      title: "Renamed",
+      time: { created: 1, updated: 2 },
+    });
+    assertEquals(invalidations, []);
+    assertEquals(replay.version("opcv1-s"), first.version);
+    const reverted = { ...raw, revert: { messageID: "cutoff" } };
+    observe(reverted);
+    observe(reverted);
+    assertEquals(invalidations, [{
+      sessionID: "opcv1-s",
+      version: { generation: 0, revision: 1 },
+    }]);
+    assertEquals(replay.version("opcv1-other"), first.version);
+    observe(raw);
+    assertEquals(invalidations.at(-1), {
+      sessionID: "opcv1-s",
+      version: { generation: 0, revision: 2 },
+    });
+    transcript.release("opcv1-s");
+    publication.release("opcv1-s");
+    assertEquals(invalidations.length, 2);
+    assertEquals(replay.version("opcv1-s"), { generation: 0, revision: 2 });
+    bridge.close({ stream });
+    transcript.invalidate();
+    await host.start(id, invalidate);
+    assertEquals(invalidations.at(-1), {
+      version: { generation: 1, revision: 0 },
+    });
+    assertEquals(replay.version("opcv1-other"), { generation: 1, revision: 0 });
+  } finally {
+    bridge.dispose();
+    transcript.release();
+    await host.core.stop();
+  }
 });

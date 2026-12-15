@@ -1104,6 +1104,7 @@ export function hostContractAdapter(
             ...new Set([
               ...(bound.retainedSessions ?? []),
               ...inventoryReferences(bound.index),
+              ...terminalOnly,
             ]),
           ]
           : isDeclared("sessions.live.hold")
@@ -1788,7 +1789,7 @@ export function hostContractAdapter(
               },
             );
           },
-          async replyPermission(input, operation) {
+          async replyPermission(input, operation, verifySettlement) {
             const { requestID, optionId, message: note, sessionID } = input;
             await contractResult(
               permissions.reply!(
@@ -1797,6 +1798,7 @@ export function hostContractAdapter(
                   optionId,
                   note,
                   ownerSessionID: sessionID as SessionID,
+                  ...(verifySettlement ? { verifySettlement: true } : {}),
                 }),
                 call(undefined, operation),
               ),

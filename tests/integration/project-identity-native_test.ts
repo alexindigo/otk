@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { OperationFailure } from "@otk/protocol";
 import { DatabaseSync } from "node:sqlite";
@@ -15,10 +12,14 @@ import { inboxProjects, projectHierarchy } from "@otk/client";
 import { ProjectEvidenceReconciler } from "../../core/index/project-evidence.ts";
 import { ProjectSummaries } from "../../core/index/project-summaries.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
+import { hostedAdmission } from "../../core/reports/admission.ts";
 import { cfg } from "../support/config.ts";
 import { nativeDigest } from "../support/native-testing.ts";
-import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
-import { hostedFixture } from "../support/hosted-registration.ts";
+import { registration as v1Registration } from "@otk/harness-opencode-v1";
+import {
+  hostedFixture,
+  hostedRegistration,
+} from "../support/hosted-registration.ts";
 import { registration } from "@otk/harness-opencode-v2-server";
 
 async function seeds(
@@ -139,7 +140,9 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
   async function withAdapter(
     stage: string,
     run: (
-      edit: NonNullable<OpencodeV1Adapter["capabilities"]["projectEdit"]>,
+      edit: NonNullable<
+        ReturnType<typeof hostedRegistration>["capabilities"]["projectEdit"]
+      >,
       name: () => string | undefined,
       trace: string[],
     ) => Promise<void>,
@@ -178,15 +181,19 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
         () => {},
         fetcher,
       )
-      : withTestReports(
-        OpencodeV1Adapter,
-        {
-          ...settings,
-          harness: { ...settings.harness, db: oc.db, url: oc.url },
-        },
-        testPublication(),
-        fetcher,
-        bridge,
+      : hostedRegistration(
+        v1Registration(
+          {
+            ...settings,
+            harness: { ...settings.harness, db: oc.db, url: oc.url },
+          },
+          fetcher,
+        ),
+        settings.messages,
+        undefined,
+        undefined,
+        undefined,
+        hostedAdmission(bridge.admission.bind(bridge)),
       );
     const summaries = new ProjectSummaries(
       () => ({ seen: 0, finish: 0 }),

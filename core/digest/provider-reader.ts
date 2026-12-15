@@ -482,12 +482,28 @@ export function createProviderReader(
           case "messages.get":
             if (!native.getMessage) break;
             return await native.getMessage(input as MessagesGetInput, signal);
-          case "sessions.identities":
-            if (!native.identities) break;
-            return await native.identities(
-              input as SessionIdentitiesInput,
-              signal,
-            );
+          case "sessions.identities": {
+            if (native.identities) {
+              return await native.identities(
+                input as SessionIdentitiesInput,
+                signal,
+              );
+            }
+            const { ids } = input as SessionIdentitiesInput;
+            const identities = native.readers["identity.batch"];
+            if (!identities) break;
+            const rows = await identities({ ids: [...ids] }, signal);
+            return {
+              items: rows.map(function identity({ id, directory, parentID }) {
+                return {
+                  id: id as SessionID,
+                  workspace: { kind: "directory", path: directory },
+                  ...(parentID !== undefined &&
+                    { parentID: parentID as SessionID }),
+                };
+              }),
+            } satisfies SessionIdentitiesResult;
+          }
           case "sessions.list":
             if (!native.listSessions) break;
             return await native.listSessions(

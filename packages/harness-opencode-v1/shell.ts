@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { nativeModel } from "./selection.ts";
-import { HarnessError, type ShellCapability } from "@otk/harness";
-import type { Client } from "./client.ts";
+import { NativeError as HarnessError } from "./native-failures.ts";
+import type { Client, NativeOperation } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import type { ErrorRequest } from "./errors.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
-import { submissionID } from "./submission-id.ts";
+import type { NativeSelection, NativeSubmissionReceipt } from "./submission.ts";
 export interface NativeLaunch {
   admitted: Promise<void>;
   settled: Promise<void>;
@@ -14,7 +14,9 @@ export type Launch = (
   sessionID: string,
   operation: NonNullable<ErrorRequest["operation"]>,
   path: string,
-  options: Parameters<Client["request"]>[1],
+  options: Parameters<Client["request"]>[1] & {
+    operation?: import("./client.ts").NativeOperation;
+  },
 ) => NativeLaunch | void;
 
 /** Every successful receipt requires native admission, even without a request owner. */
@@ -30,10 +32,17 @@ export function shell(
   client: Client,
   directory: Directory,
   launch: Launch,
-): ShellCapability {
+) {
   return {
-    async shell(input, operation) {
-      const messageID = input.messageID ?? submissionID();
+    async shell(
+      input: Pick<NativeSelection, "agent" | "model"> & {
+        sessionID: string;
+        messageID: string;
+        command: string;
+      },
+      operation?: NativeOperation,
+    ): Promise<NativeSubmissionReceipt> {
+      const { messageID } = input;
       const dir = await directory.resolve(input.sessionID);
       const agent = input.agent ??
         (await client.json<{ name: string; hidden?: boolean; mode: string }[]>(

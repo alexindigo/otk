@@ -28,17 +28,19 @@ import {
   agyArgv as standaloneSignInCommand,
   registration as containerAdapter,
 } from "@otk/harness-antigravity-acp";
-import type { EnvironmentView, InstanceID } from "@otk/contract";
+import type {
+  BackgroundIndexCapability,
+  EnvironmentView,
+  InstanceID,
+} from "@otk/contract";
 import { hostEnvironmentFiles } from "./core/files/environment.ts";
 import { hostContractAdapter } from "./core/reports/host.ts";
 import { hostedAdmission } from "./core/reports/admission.ts";
-import { legacyReportBinding } from "./core/reports/legacy-binding.ts";
 import {
-  indexBackground as v1BackgroundIndex,
-  OpencodeV1Adapter,
-  opencodeV1ReadCodecs,
+  registration as v1Registration,
   settingsIdentity as v1SettingsIdentity,
 } from "@otk/harness-opencode-v1";
+import { v1ReadCodecs } from "./core/digest/v1-read-codecs.ts";
 import { TranscriptPublication } from "./core/transcript-publication.ts";
 import { IndexStore } from "./core/index/store.ts";
 import { InstanceDigest } from "./core/digest/runtime.ts";
@@ -735,70 +737,86 @@ async function compose(
       AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
     >({ id: "host", kind: "none" }, noHarness, undefined, true);
   } else if (instance.kind === "opencode-v1") {
+    let background: BackgroundIndexCapability;
     const digest = new InstanceDigest(
       instance,
       {
-        reads: opencodeV1ReadCodecs,
+        reads: v1ReadCodecs,
         provider: "opencode-v1",
-        background: v1BackgroundIndex({
-          harness: instance.native,
-          index: cfg.index,
-          attachments: cfg.attachments,
-        }),
+        managedReader: true,
+        background: {
+          setup(input, call) {
+            return background.setup(input, call);
+          },
+          get reads() {
+            return background.reads;
+          },
+        },
         policy: cfg.digest,
-        deletionChanged: (id, deleted) => {
-          if (deleted) backend.retireSession(id);
-          else backend.restoreSession(id);
+        deletionChanged: (id, deleted): void => {
+          if (deleted) hosted.observeDurableRemoval(id);
         },
       },
       diagnostic,
       diagnostics,
     );
     const transcript = new TranscriptPublication(cfg.messages);
-    const binding = legacyReportBinding({
-      publication: transcript,
-      now: Date.now,
-      diagnostic: function reportDiagnostic(value) {
-        diagnostic("warn", `adapter reports (${instance.id})`, value);
-      },
-      readSession: function readSession(id, signal) {
-        return backend.readReportedSession(id, signal);
-      },
-      readProjects: function readProjects(signal) {
-        return backend.readProjects(signal);
-      },
-      readQuestions: function readQuestions(id, signal) {
-        return backend.refreshReportedQuestions(id, signal);
-      },
-      readOutcomes: function readOutcomes(input, call) {
-        return backend.liveOutcomes(input, call);
-      },
-      readRepair: function readRepair(id, message, signal) {
-        return backend.readReportedMessage(id, message, signal);
-      },
-      agentColor: function agentColor(id, agent) {
-        return backend.reportedAgentColor(id, agent);
-      },
-      recoveryPolicy: cfg.messages,
-    });
-    const backend = new OpencodeV1Adapter(
-      {
-        ...cfg,
-        harness: instance.native,
-        report: binding.report,
-        digestReadback: binding.digestReadback,
-      },
-      transcript,
+    const registration = v1Registration(
+      { ...cfg, harness: instance.native },
       fetch,
-      digest.bridge,
       diagnostic,
     );
-    binding.bind(backend.core);
+    const hosted = hostContractAdapter({
+      registration,
+      environment: {
+        id: instance.id,
+        epoch: 0,
+        facets: {
+          ...(home && isAbsolute(home) && { home: { path: home } }),
+          files: hostEnvironmentFiles(),
+        },
+      },
+      settings: {},
+      publication: transcript,
+      digest: digest.bridge,
+      async startDigest() {
+        await digest.bridge.start();
+        descriptorPhase(instance.id)?.("digest-worker-online");
+      },
+      adapterStorage: () => digest.bridge.adapterStorage,
+      adapter(report, ports) {
+        const adapter = registration.create({
+          instanceID: instance.id as InstanceID,
+          report,
+          get storage() {
+            return ports.storage;
+          },
+          get catalogSnapshots() {
+            return ports.catalogSnapshots;
+          },
+          admission: hostedAdmission(
+            digest.bridge.admission.bind(digest.bridge),
+          ),
+          log({ text }) {
+            diagnostic("info", text);
+          },
+        });
+        background = adapter.capabilities!["index.background"]!;
+        return adapter;
+      },
+      bridgeDeps: {
+        recoveryPolicy: cfg.messages,
+        now: Date.now,
+        diagnostic(value) {
+          diagnostic("warn", `adapter reports (${instance.id})`, value);
+        },
+      },
+    });
     instances = new InstanceRegistry<
       AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
     >(
       { ...instance, adapterKind: hostAdapterKinds.first.kind },
-      backend,
+      hosted,
       digest,
       true,
       transcript,

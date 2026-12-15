@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { hostedRegistration } from "../support/hosted-registration.ts";
 import { assert, assertEquals, assertObjectMatch } from "@std/assert";
 import { join } from "@std/path";
 import { start } from "../../main.ts";
@@ -17,17 +14,12 @@ import type { DigestPressure } from "../../core/digest/protocol.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
 import { InboxFeature } from "../../core/features/inbox.ts";
 import { providerAreaPath } from "../../core/digest/provider-area.ts";
-import {
-  type ProviderReadKinds,
-  type ProviderReadOptions,
-  sessionListReadCodec,
-} from "@otk/harness";
+import { sessionListReadCodec } from "@otk/harness";
 import { coreBackendFixture } from "../support/core-backend.ts";
 import { startWithManualWorkerClock } from "../fixtures/core/manual-worker-clock.ts";
-import {
-  OpencodeV1Adapter,
-  opencodeV1ReadCodecs,
-} from "@otk/harness-opencode-v1";
+import { BootstrapDb, registration } from "@otk/harness-opencode-v1";
+import { hostedAdmission } from "../../core/reports/admission.ts";
+import { v1ReadCodecs } from "../../core/digest/v1-read-codecs.ts";
 
 // The native's project directory exists: a missing one has no known repository.
 const idle = Deno.makeTempDirSync({ prefix: "demand-project-" });
@@ -36,6 +28,7 @@ globalThis.addEventListener("unload", () => Deno.removeSync(idle));
 test("@load @messages @transport idle prefetch serves the next older batch with zero native HTTP or SQL reads", async () => {
   const native = await nativeFixture(1, true, 30);
   native.settings.messages.prefetchms = 1000;
+  native.settings.digest.idlems = 100;
   native.release();
   const insert = native.db!.prepare(
     "INSERT INTO message(id,session_id,data) VALUES(?,?,?)",
@@ -51,7 +44,7 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
   const bridge = new DigestBridge({
     statePath: join(native.root, "prefetch-state"),
     provider: "opencode-v1",
-    reads: opencodeV1ReadCodecs,
+    reads: v1ReadCodecs,
     native: {
       harness: native.settings.harness,
       index: native.settings.index,
@@ -59,7 +52,6 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
     },
     policy: {
       ...native.settings.digest,
-      idlems: 100,
       batch: 100,
       slicems: 1000,
     },
@@ -67,25 +59,30 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
     pressure: (value) => samples.push(value),
     diagnostic: (error) => errors.push(String(error)),
   });
-  let metadataReads = 0;
-  const observed = new Proxy(bridge, {
-    get(target, key) {
-      const value = Reflect.get(target, key, target);
-      if (key === "transcriptMetadata") {
-        return (...args: Parameters<typeof bridge.transcriptMetadata>) => {
-          metadataReads++;
-          return bridge.transcriptMetadata(...args);
-        };
-      }
-      return typeof value === "function" ? value.bind(target) : value;
+  let metadataReads = 0, prefetched = false;
+  const readMetadata = BootstrapDb.prototype.transcriptMetadata;
+  BootstrapDb.prototype.transcriptMetadata = function observeMetadata(
+    ...args
+  ) {
+    const value = readMetadata.apply(this, args);
+    if (this.file === native.settings.harness.db) {
+      metadataReads++;
+      if (args[3]?.messageID === "msg_010" && value) prefetched = true;
+    }
+    return value;
+  };
+  const declared = registration(native.settings, fetch);
+  const adapter = hostedRegistration(
+    {
+      ...declared,
+      create(context) {
+        return declared.create({
+          ...context,
+          admission: hostedAdmission(bridge.admission.bind(bridge)),
+        });
+      },
     },
-  });
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
-    native.settings,
-    testPublication(native.settings.messages),
-    fetch,
-    observed,
+    native.settings.messages,
   );
   try {
     bridge.scope("prefetch-viewer", { sessions: [] });
@@ -102,6 +99,7 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
       ),
     );
     await waitFor(() => native.reads(), (n) => n === 2);
+    await waitFor(() => prefetched, Boolean);
     // A following essential read joins all prior bounded native/metadata work.
     await bridge.transcriptMetadata(
       "opcv1-ses_idle0",
@@ -129,7 +127,7 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
     assertEquals(
       metadataReads,
       metadataBefore,
-      "cached scalar metadata must skip the worker SQL read",
+      "cached scalar metadata must skip the native SQL read",
     );
     assertEquals(JSON.stringify(samples.at(-1)?.nativeReads), sqlBefore);
     assertEquals(second.prompt, first.prompt);
@@ -148,6 +146,7 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
       "expired entries require a fresh native batch",
     );
   } finally {
+    BootstrapDb.prototype.transcriptMetadata = readMetadata;
     await adapter.core.stop();
     await bridge.stop();
   }
@@ -396,7 +395,7 @@ async function nativeFixture(
 }
 
 /** Substitute only the digest module during this bridge's Worker construction. */
-function startWithDigestCoverageHold(
+async function startWithDigestCoverageHold(
   bridge: DigestBridge,
   owner: string,
   sessionID: string,
@@ -415,7 +414,7 @@ function startWithDigestCoverageHold(
     }
   };
   try {
-    return bridge.start();
+    return await bridge.start();
   } finally {
     globalThis.Worker = NativeWorker;
   }
@@ -824,27 +823,21 @@ test("@load @sessions @transport project demand completes its native page while 
   const native = await nativeFixture(500, true);
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  const original = DigestBridge.prototype.read;
-  DigestBridge.prototype.read = async function holdTerminalHistory<
-    K extends keyof ProviderReadKinds,
-  >(
-    kind: K,
-    input: ProviderReadKinds[K]["input"],
-    options: ProviderReadOptions,
-  ): Promise<ProviderReadKinds[K]["result"]> {
+  const original = DigestBridge.prototype.readerStatus;
+  DigestBridge.prototype.readerStatus = function holdTerminalHistory(
+    ready: boolean,
+    replace?: boolean,
+  ): void {
     if (
-      kind === "supervision.terminals" &&
-      this.options.statePath === native.settings.state.path
+      ready && this.options.statePath === native.settings.state.path
     ) {
       entered.resolve();
-      await release.promise;
+      void release.promise.then(() => {
+        original.call(this, ready, replace);
+      });
+      return;
     }
-    return await original.call(
-      this,
-      kind,
-      input,
-      options,
-    ) as ProviderReadKinds[K]["result"];
+    original.call(this, ready, replace);
   };
   let app: Awaited<ReturnType<typeof start>> | undefined;
   let client: WsClient | undefined;
@@ -865,7 +858,7 @@ test("@load @sessions @transport project demand completes its native page while 
     assert(app.instances.default.historyPending);
   } finally {
     release.resolve();
-    DigestBridge.prototype.read = original;
+    DigestBridge.prototype.readerStatus = original;
     await client?.close();
     await app?.stop();
   }

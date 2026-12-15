@@ -242,7 +242,7 @@ Deno.test("saved branches hide provisional bytes and retire exact scoped identit
   }
 });
 
-Deno.test("saved branch storage reopens 50 MiB of distinct bounded chunks", () => {
+Deno.test("saved branch storage reopens 50 MiB of distinct bounded chunks", async () => {
   const path = Deno.makeTempDirSync({ prefix: "saved-branch-large-" });
   const open = () =>
     new store.OtkDb(path, [store.savedBranchesMigrations], { busyms: 0 });
@@ -267,7 +267,7 @@ Deno.test("saved branch storage reopens 50 MiB of distinct bounded chunks", () =
       saved.append(scope, id, 0, "message", i * size, body, i === count - 1);
     }
     assertEquals(saved.finalize(scope, id, 1).bytes, 50 * 1024 * 1024);
-    db.close();
+    await db.closeAsync();
     db = open();
     saved = new store.SavedBranches(db);
     for (const i of [0, 7, 256, count - 1]) {
@@ -282,7 +282,7 @@ Deno.test("saved branch storage reopens 50 MiB of distinct bounded chunks", () =
       assertEquals(chunk.last, i === count - 1);
     }
   } finally {
-    db.close();
+    await db.closeAsync();
     Deno.removeSync(path, { recursive: true });
   }
 });

@@ -74,6 +74,12 @@ test("inline image HTTP and RPC admit only authenticated, same-policy image read
   } finally {
     await http.stop();
   }
+  // HTTP health admits login before native session identities are authoritative.
+  const client = new WsClient(server.url, cookie);
+  await client.connect(f.oc.directory, session);
+  await client.wait((frame) =>
+    frame.t === "harness" && frame.state === "connected"
+  );
   const get = (path: string, headers: HeadersInit = {}, id = session) => {
     const sending = new Headers(headers);
     sending.set("Cookie", cookie);
@@ -192,8 +198,6 @@ test("inline image HTTP and RPC admit only authenticated, same-policy image read
   });
 
   await t.step("RPC agrees with HTTP on refusal reasons", async () => {
-    const client = new WsClient(server.url, cookie);
-    await client.connect(f.oc.directory, session);
     const facts = await client.rpc<{ status: string; reason: string }[]>(
       "file.images",
       { sessionID: session, paths },

@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { CommandOption } from "@otk/protocol";
+import type { CommandOptionFact } from "@otk/contract";
+
+export type NativeCommand = Omit<CommandOptionFact, "aliases" | "source"> & {
+  aliases: string[];
+  source: "server" | "mcp" | "skill" | "builtin" | "unknown";
+};
 
 /** Native 1.19.3 TUI autocomplete puts local slash registrations first. */
-export function nativeCommands(): CommandOption[] {
+export function nativeCommands(): NativeCommand[] {
   const bound = (
     name: string,
     action: string,
     aliases: string[] = [],
-  ): CommandOption => ({
+  ): NativeCommand => ({
     name,
     action,
     aliases,
@@ -18,7 +23,7 @@ export function nativeCommands(): CommandOption[] {
     name: string,
     description: string,
     aliases: string[] = [],
-  ): CommandOption => ({
+  ): NativeCommand => ({
     name,
     description,
     aliases,

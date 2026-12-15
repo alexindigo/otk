@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
-import { requireCapability } from "@otk/harness";
-import { OperationFailure, type PromptPart } from "@otk/protocol";
+import { assert, assertEquals } from "@std/assert";
+import {
+  assertHostedFailure,
+  type HostedPromptPart as PromptPart,
+  requireHostedCapability as requireCapability,
+} from "../../../tests/support/hosted-registration.ts";
 import { join } from "@std/path";
 import { observationFixture } from "../../../tests/support/error-observations.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
@@ -42,7 +45,7 @@ for (const method of ["prompt", "command"] as const) {
             arguments: "",
             parts,
           }, operation);
-      await assertRejects(send, OperationFailure);
+      await assertHostedFailure(send);
       const { state } = await f.coherent();
       assertEquals(
         f.requests.length,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import { derivePart, mapPart } from "../map.ts";
+import { derivePart } from "../map.ts";
+import { mapPart } from "./hosted-transcript.ts";
 import { reachable } from "./source-support.ts";
 
 Deno.test("native bookkeeping declares folded categories without losing source", () => {

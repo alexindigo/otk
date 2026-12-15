@@ -1,9 +1,29 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ToolResult } from "@otk/protocol";
 import type { RawPart } from "./types.ts";
-import { markdown } from "@otk/content";
-import { fileLanguage } from "@otk/content";
+import type { ToolResultFact } from "@otk/contract";
+import { resultFileLanguage } from "./result-file-language.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
+
+type NativeToolResult =
+  | (
+    & Required<Pick<ToolResultFact, "paths" | "truncated">>
+    & Pick<ToolResultFact, "offset" | "total">
+    & { kind: "paths" }
+  )
+  | (Required<Pick<ToolResultFact, "matches" | "truncated">> & {
+    kind: "matches";
+  })
+  | (
+    & Required<
+      Pick<ToolResultFact, "text" | "startLine" | "endLine" | "truncated">
+    >
+    & Pick<ToolResultFact, "lang" | "totalLines">
+    & { kind: "file" }
+  )
+  | (Required<Pick<ToolResultFact, "text" | "directory" | "paths">> & {
+    kind: "skill";
+  })
+  | { kind: "text"; text: string };
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value)
@@ -13,7 +33,7 @@ const record = (value: unknown): Record<string, unknown> =>
 function readResult(
   output: string,
   display: Record<string, unknown>,
-): ToolResult | undefined {
+) {
   if (display.type === "directory") {
     const match =
       /^<path>([^\n]+)<\/path>\n<type>directory<\/type>\n<entries>\n([\s\S]*)\n\n\((?:\d+ entries|Showing \d+ of \d+ entries\.[^\n]*)\)\n<\/entries>$/
@@ -29,7 +49,7 @@ function readResult(
       typeof display.truncated !== "boolean"
     ) return;
     return {
-      kind: "paths",
+      kind: "paths" as const,
       paths: entries.map((entry: string) =>
         `${path.replace(/\/$/, "")}/${entry}`
       ),
@@ -75,9 +95,9 @@ function readResult(
     (Number(match[8]) !== startLine || Number(match[9]) !== endLine)
   ) return;
   return {
-    kind: "file",
+    kind: "file" as const,
     text,
-    lang: fileLanguage(match[1]),
+    lang: resultFileLanguage(match[1]),
     startLine,
     endLine,
     totalLines,
@@ -85,9 +105,9 @@ function readResult(
   };
 }
 
-function grepResult(output: string): ToolResult | undefined {
+function grepResult(output: string) {
   if (output === "No files found") {
-    return { kind: "matches", matches: [], truncated: false };
+    return { kind: "matches" as const, matches: [], truncated: false };
   }
   const lines = output.replace(/\n$/, "").split("\n");
   const header = /^Found (\d+) matches( \(more matches available\))?$/.exec(
@@ -120,7 +140,7 @@ function grepResult(output: string): ToolResult | undefined {
     return;
   }
   if (matches.length !== Number(header[1]) || (path && !matched)) return;
-  return { kind: "matches", matches, truncated };
+  return { kind: "matches" as const, matches, truncated };
 }
 
 /** Exact V1 task producer envelope, shared by tool results and synthetic deliveries. */
@@ -147,7 +167,7 @@ export function taskEnvelope(
   };
 }
 /** Stock 1.18.34 output formats. Unrecognized output is deliberately not decoded. */
-export function toolResult(part: RawPart): ToolResult | undefined {
+export function toolResult(part: RawPart): NativeToolResult | undefined {
   const output = part.state?.output;
   if (output === undefined) return;
   const metadata = part.state?.metadata ?? {};
@@ -155,7 +175,7 @@ export function toolResult(part: RawPart): ToolResult | undefined {
   if (part.tool === "grep") return grepResult(output);
   if (part.tool === "glob" || part.tool === "list") {
     if (output === "No files found") {
-      return { kind: "paths", paths: [], truncated: false };
+      return { kind: "paths" as const, paths: [], truncated: false };
     }
     const parts = output.split("\n\n");
     if (parts.length > 2) return;
@@ -168,13 +188,7 @@ export function toolResult(part: RawPart): ToolResult | undefined {
           note,
         ))
     ) return;
-    return { kind: "paths", paths, truncated: note !== undefined };
-  }
-  if (part.tool === "task") {
-    const result = taskEnvelope(output);
-    return result
-      ? { kind: "blocks", blocks: markdown(result.text) }
-      : undefined;
+    return { kind: "paths" as const, paths, truncated: note !== undefined };
   }
   if (part.tool === "skill") {
     const match =
@@ -185,13 +199,13 @@ export function toolResult(part: RawPart): ToolResult | undefined {
     const paths = rows.map((row) => /^<file>([^\n]+)<\/file>$/.exec(row));
     if (paths.some((path) => !path)) return;
     return {
-      kind: "skill",
+      kind: "skill" as const,
       text: match[2],
       directory: match[3],
       paths: paths.map((path) => path![1]),
     };
   }
   if (part.tool === "webfetch" || part.tool === "websearch") {
-    return { kind: "text", text: output };
+    return { kind: "text" as const, text: output };
   }
 }

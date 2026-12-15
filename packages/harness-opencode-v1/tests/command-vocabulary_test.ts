@@ -5,12 +5,7 @@ import { commands, mapCommands, mergeCommands } from "../commands.ts";
 import type { Client } from "../client.ts";
 import type { Directory } from "../directory.ts";
 import { opencodeV1SessionID } from "../ids.ts";
-import {
-  CommandHub,
-  createHarnessCommands,
-  registerPreferenceCommands,
-} from "@otk/client";
-import { DEFAULT_PREFS } from "@otk/protocol";
+import { checkReasoningCommands } from "../../../tests/support/wire-consumers.ts";
 
 Deno.test("V1 1.19.3 contributes its complete native client vocabulary and aliases", () => {
   const commands = nativeCommands();
@@ -117,6 +112,7 @@ Deno.test("V1 rechecks skill shadowing before dispatch, including stale picker c
   });
   const input = {
     sessionID: opencodeV1SessionID.encode("native"),
+    messageID: "msg_123456789abcdef01234567890",
     command: "same",
     skill: { name: "same" },
     arguments: "",
@@ -132,30 +128,8 @@ Deno.test("V1 rechecks skill shadowing before dispatch, including stale picker c
   assertEquals(launched, 1);
 });
 
-Deno.test("V1 thinking invokes the real reasoning preference owner", async () => {
-  const hub = new CommandHub();
-  let prefs = { ...DEFAULT_PREFS };
-  const release = registerPreferenceCommands(hub, {
-    ready: () => true,
-    prefs: () => prefs,
-    set: (key, value) => {
-      prefs = { ...prefs, [key]: value };
-      return Promise.resolve();
-    },
-  });
-  const owner = createHarnessCommands(hub, {
-    available: () => true,
-    execute: () => {
-      throw new Error("not a native submission");
-    },
-  });
-  owner.update(nativeCommands());
-  await hub.run(hub.resolveSlash("thinking")!);
-  assertEquals(prefs.thinking, "show");
-  await hub.run(hub.resolveSlash("toggle-thinking")!);
-  assertEquals(prefs.thinking, "hide");
-  owner.dispose();
-  release();
+Deno.test("V1 thinking invokes the real reasoning preference owner", () => {
+  return checkReasoningCommands(nativeCommands());
 });
 
 Deno.test("V1 fallback skill metadata never exposes native skill bodies", () => {

@@ -3,7 +3,7 @@ import {
   belongsToSession,
   type QuestionRequest,
   type SessionLookup,
-} from "@otk/protocol";
+} from "./pending-facts.ts";
 export interface PendingQuestion {
   request: QuestionRequest;
   directory?: string;

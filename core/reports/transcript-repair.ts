@@ -251,7 +251,7 @@ export class TranscriptRepair {
       if (acquired === "pending") work.awaitingEvidence = true;
       else if (!acquired) this.#state(work, "unavailable");
       else if (
-        work.terminal || work.keyedParts ||
+        work.terminal ||
         (this.options.settled ? this.options.settled(fact) : true)
       ) {
         this.#state(work, "ready");

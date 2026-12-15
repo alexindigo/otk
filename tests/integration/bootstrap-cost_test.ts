@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { hostedRegistration } from "../support/hosted-registration.ts";
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
-import { OpencodeV1Adapter as Opencode1Adapter } from "@otk/harness-opencode-v1";
+import { registration } from "@otk/harness-opencode-v1";
 import { SessionIndex } from "@otk/harness";
 import { cfg } from "../support/config.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
@@ -32,7 +29,7 @@ test("idle project bootstrap leaves native instances and project visit clocks un
   const directories: string[] = [];
   const sessions: string[] = [];
   const index = new SessionIndex();
-  let adapter: Opencode1Adapter | undefined;
+  let adapter: ReturnType<typeof hostedRegistration> | undefined;
   try {
     // Separate root commits give stock opencode genuinely distinct projects.
     for (let i = 0; i < 8; i++) {
@@ -106,15 +103,14 @@ test("idle project bootstrap leaves native instances and project visit clocks un
     settings.harness.url = oc.url;
     settings.harness.db = oc.db;
     const requests: string[] = [];
-    adapter = withTestReports(
-      Opencode1Adapter,
+    const declared = registration(
       settings,
-      testPublication(settings.messages),
       (input, options) => {
         requests.push(new URL(String(input)).pathname);
         return fetch(input, options);
       },
     );
+    adapter = hostedRegistration(declared, settings.messages);
     let ready = false;
     await adapter.core.start({
       index,
@@ -175,7 +171,7 @@ test("deleted project metadata does not prevent healthy sessions connecting and 
   const index = new SessionIndex();
   const states: string[] = [];
   const held = fake.queueHeld({ chunks: ["Healthy work continues"] });
-  let adapter: Opencode1Adapter | undefined;
+  let adapter: ReturnType<typeof hostedRegistration> | undefined;
   try {
     await Deno.mkdir(deleted);
     await oc.session<{ id: string }>("/session", {
@@ -199,10 +195,9 @@ test("deleted project metadata does not prevent healthy sessions connecting and 
     const settings = cfg();
     settings.harness.url = oc.url;
     settings.harness.db = join(oc.root, "missing.db");
-    adapter = withTestReports(
-      Opencode1Adapter,
-      settings,
-      testPublication(settings.messages),
+    adapter = hostedRegistration(
+      registration(settings),
+      settings.messages,
     );
     await adapter.core.start({
       index,

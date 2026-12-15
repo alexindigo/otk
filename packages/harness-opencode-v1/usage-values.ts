@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ReportedTokens } from "@otk/protocol";
+import type { TokenFact } from "@otk/contract";
 export function reportedNumber(value: unknown, integral = true): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 &&
       value <= Number.MAX_SAFE_INTEGER &&
@@ -14,7 +14,7 @@ export function reportedTokens(
     reasoning?: number;
     cache?: { read?: number; write?: number };
   },
-): ReportedTokens {
+): TokenFact {
   return {
     input: reportedNumber(value?.input),
     output: reportedNumber(value?.output),

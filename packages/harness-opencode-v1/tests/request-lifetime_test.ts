@@ -2,7 +2,6 @@
 import { PendingQuestions } from "../pending-questions.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { Client, NativeRequestFailure } from "../client.ts";
-import type { OperationContext } from "@otk/protocol";
 import { prompt } from "../prompt.ts";
 import { shell } from "../shell.ts";
 import { commands } from "../commands.ts";
@@ -10,8 +9,40 @@ import { files } from "../files.ts";
 import { resources } from "../resources.ts";
 import { questions } from "../questions.ts";
 import { sessionDirectory } from "../directory.ts";
-import { ReadAdmission } from "@otk/harness";
+import { ReadAdmission } from "../read-admission.ts";
 import { bounded } from "../../../tests/support/resources.ts";
+
+Deno.test("V1 effects give the HTTP runtime a single-use body", async function testSingleUseEffectBody() {
+  const bodies: unknown[] = [];
+  const client = new Client({
+    url: "http://fixture",
+    username: "",
+    password: "",
+    db: "",
+    heartbeattimeout: 25,
+    reconnectmax: 30,
+    requestms: 1000,
+  }, async function observeEffect(_input, options) {
+    const body = options?.body;
+    bodies.push({
+      stream: body instanceof ReadableStream,
+      text: await new Response(body).text(),
+    });
+    return new Response(null, { status: 204 });
+  });
+  const body = { instruction: "re\u00e7u" };
+  const text = JSON.stringify(body);
+  await client.request("/submit", {
+    lane: "interactive",
+    method: "POST",
+    body,
+  });
+  await client.request("/remove", { lane: "interactive", method: "DELETE" });
+  assertEquals(bodies, [
+    { stream: true, text },
+    { stream: true, text: "" },
+  ]);
+});
 
 Deno.test("native effects do not capture read admission while their response is held", async () => {
   const held = Promise.withResolvers<Response>(),
@@ -59,7 +90,7 @@ Deno.test("native effects do not capture read admission while their response is 
 
 Deno.test("classified native effect fences before I/O and reports ambiguous abort separately from rejection", async () => {
   const calls: string[] = [];
-  const context: OperationContext = {
+  const context = {
     key: { clientID: "client", key: "intent", window: "window" },
     signal: new AbortController().signal,
     progress() {},
@@ -198,7 +229,7 @@ Deno.test("V1 generation abort during a response body keeps reads unavailable an
 
 Deno.test("mutating native ports forward the context and scoped launches join actual settlement", async () => {
   let fences = 0;
-  const context: OperationContext = {
+  const context = {
     key: { clientID: "client", key: "intent", window: "window" },
     signal: new AbortController().signal,
     progress() {},
@@ -224,18 +255,21 @@ Deno.test("mutating native ports forward the context and scoped launches join ac
   };
   await prompt(client, directory, () => {}).prompt({
     sessionID: "opcv1-ses_test",
+    messageID: "msg_123456789abcdef01234567890",
     mode: "normal",
     parts: [{ kind: "text", text: "input" }],
   }, context);
   assertEquals(fences, 1);
   const held = Promise.withResolvers<void>();
-  let received: OperationContext | undefined, completed = false;
+  let received: Parameters<Parameters<typeof shell>[2]>[3]["operation"];
+  let completed = false;
   const port = shell(client, directory, (_id, _operation, _path, options) => {
     received = options?.operation;
     return { admitted: held.promise, settled: held.promise };
   });
   const work = port.shell({
     sessionID: "opcv1-ses_test",
+    messageID: "msg_123456789abcdef01234567890",
     command: "pwd",
     agent: "build",
   }, context).then(() => {
@@ -274,7 +308,12 @@ for (const mode of ["command", "shell"] as const) {
       cached: () => "/p",
       resolve: () => Promise.resolve("/p"),
     };
-    const input = { sessionID: "opcv1-s", command: "work", agent: "build" };
+    const input = {
+      sessionID: "opcv1-s",
+      messageID: "msg_123456789abcdef01234567890",
+      command: "work",
+      agent: "build",
+    };
     const outcome = mode === "command"
       ? commands(client, directory, launch).command({ ...input, arguments: "" })
       : shell(client, directory, launch).shell(input);

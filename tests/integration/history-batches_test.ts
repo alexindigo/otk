@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
-import { History, opencodeV1ReadCodecs } from "@otk/harness-opencode-v1";
+import { History } from "@otk/harness-opencode-v1";
+import { v1ReadCodecs } from "../../core/digest/v1-read-codecs.ts";
 import { OperationFailure } from "@otk/protocol";
 import { DigestBridge } from "../../core/digest/bridge.ts";
 import { cfg } from "../support/config.ts";
@@ -47,7 +48,7 @@ test("real provider history batches cross the existing worker without durable co
     provider: "opencode-v1",
     native: settings,
     policy: { ...settings.digest, cpu: 1, publishrows: 1 },
-    reads: opencodeV1ReadCodecs,
+    reads: v1ReadCodecs,
     publish() {},
   });
   const history = new History(bridge, settings.attachments);

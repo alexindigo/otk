@@ -302,7 +302,7 @@ function activityEvidence(
           : undefined,
         terminalObservedLive: terminal.observedLive,
         legacyAcknowledgement: terminal.acknowledgement,
-        terminalFailure: terminal.failure,
+        terminalFailure: omitUndefined(terminal.failure),
       })
       : {}),
   };
@@ -337,7 +337,7 @@ export function sessionFactToMetadata(fact: SessionFact): SessionMetadata {
   const errorState = fact.failure &&
     (fact.cleared?.includes("failure")
       ? { revision: fact.failure.revision, observations: [] }
-      : structuredClone(fact.failure));
+      : omitUndefined(fact.failure));
   return {
     id: fact.id,
     parentID: fact.parentID,
@@ -560,7 +560,7 @@ function runStatusFor(
       at,
       state: "failed",
       cause,
-      ...(failure ? { failure } : {}),
+      ...(failure ? { failure: omitUndefined(failure) } : {}),
     };
   }
   if (state === "retrying" && attempt !== undefined && cause !== undefined) {
@@ -2455,31 +2455,26 @@ export function createReportBridge(
     // An offscreen edit is normally retention-only, but this exact body was
     // acquired by a page and must be numbered into that page's capture.
     if (replacing) publication.publish(session, upsert);
-    else if (repairedParts && message.role === "assistant") {
-      const replacement = message.parts.filter((part) =>
-        repairedParts.has(part.id)
-      );
-      publishTranscript(session, {
-        op: "message.upsert",
-        message: {
-          ...message,
-          parts: message.parts.filter((part) => !repairedParts.has(part.id)),
-        },
-        ...(restart ? { restart: true } : {}),
-      });
-      for (const part of replacement) {
-        publishTranscript(session, {
-          op: "part.upsert",
-          messageID: message.id,
-          part,
-        });
-      }
-    } else {
+    else {
       publishTranscript(
         session,
         upsert,
         fromSnapshot || !isCompactionDelta(message, known.has(message.id)),
       );
+      if (repairedParts && message.role === "assistant") {
+        for (const part of message.parts) {
+          if (
+            repairedParts.has(part.id) &&
+            (part.kind === "text" || part.kind === "reasoning")
+          ) {
+            publishTranscript(session, {
+              op: "part.upsert",
+              messageID: message.id,
+              part,
+            });
+          }
+        }
+      }
     }
     if (message.parts.length || replacing) {
       const { id, sourceOrder, time: { created } } = message;
@@ -2816,7 +2811,7 @@ export function createReportBridge(
     if (failure) {
       publication.publish(session, {
         op: "session.error",
-        errorState: structuredClone(failure),
+        errorState: omitUndefined(failure),
         error: sessionErrorMessage(failure),
       });
     }

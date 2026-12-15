@@ -37,7 +37,7 @@ const directory = {
 function makeOperation(signal: AbortSignal): RevertOperation {
   return {
     signal,
-    key: { key: "k", clientID: "c", window: "w" },
+    key: { key: "k" },
     progress() {},
     beforeEffect: () => Promise.resolve(),
     checkpoint: () => Promise.resolve(),

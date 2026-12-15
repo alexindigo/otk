@@ -353,6 +353,8 @@ export interface PermissionReplyInput {
   ownerSessionID?: SessionID;
   optionId: string;
   note?: string;
+  /** Confirm the native inventory no longer offers the request after replying. */
+  verifySettlement?: boolean;
 }
 
 /** Draft 9 A6 row 6. @implementedBy adapter */

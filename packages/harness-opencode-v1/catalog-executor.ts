@@ -1,37 +1,55 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  type DigestPolicy,
-  DigestScheduler,
-  type NativeReadLane,
-  type ProviderReaders,
-  type ProviderReadKinds,
-  type ProviderReadOptions,
-  type ProviderReadPort,
-  ReadAdmission,
-} from "@otk/harness";
+import { DigestScheduler } from "./digest-scheduler.ts";
+import type { ServingReaders, ServingReads } from "./native-reads.ts";
+import type { Files } from "@otk/contract";
+import type { DigestPolicy } from "./native-policies.ts";
+import type { NativeReadLane, NativeReadPriority } from "./readiness.ts";
+import { ReadAdmission } from "./read-admission.ts";
 import { Client } from "./client.ts";
-import { harnessDb, type OpencodeV1Config } from "./config.ts";
+import {
+  harnessDb,
+  type OpencodeV1AdapterConfig,
+  type OpencodeV1Config,
+} from "./config.ts";
 import { HistoryDatabase } from "./history.ts";
 import { catalogReaders } from "./catalog-reads.ts";
 import { Messages } from "./messages.ts";
+import type { PrefetchPage } from "./message-prefetch.ts";
 import { messageOutput } from "./message-clock.ts";
 import { SessionLists } from "./session-lists.ts";
-import { opencodeV1IsolatedReads } from "./provider-reads.ts";
+import type { Session } from "./types.ts";
+
+/** Models have separate native capacity and never borrow digest idle slots. */
+export const opencodeV1IsolatedModelRead = "catalog.models";
+
+export interface CatalogReadOptions {
+  owner: string;
+  priority: NativeReadPriority;
+  signal?: AbortSignal;
+  optional?: boolean;
+  /** A consumer can promote an already parked speculative read. */
+  warm?: AbortSignal;
+}
 
 /** Standalone integrations inject the same scheduler policy; no derived DB is needed. */
-export class CatalogExecutor implements ProviderReadPort {
-  readonly reportsAdmission = true;
+export class CatalogExecutor {
   #scheduler?: DigestScheduler;
   #owners = new Map<string, Set<AbortController>>();
   #pump?: Promise<void>;
   #wake = false;
   constructor(
-    readonly cfg: OpencodeV1Config,
+    readonly cfg: OpencodeV1Config & Pick<OpencodeV1AdapterConfig, "context">,
     readonly policy: DigestPolicy,
     readonly concurrency: number,
     readonly statconcurrency: number,
     readonly fetcher = fetch,
     readonly directory: (id: string) => string | undefined = () => undefined,
+    readonly nativeClock?: (
+      session: string,
+      message: string,
+      directory: string,
+    ) => { lastOutput: number | null } | undefined,
+    readonly files?: () => Files | undefined,
   ) {}
   #start(): DigestScheduler {
     if (!this.#scheduler) {
@@ -78,6 +96,60 @@ export class CatalogExecutor implements ProviderReadPort {
   requested(): void {
     this.#start().requested();
   }
+  async #readClock(
+    client: Client,
+    session: string,
+    message: string,
+    signal: AbortSignal,
+  ): Promise<{ lastOutput: number | null }> {
+    const directory = this.directory(session);
+    const read = this.nativeClock;
+    if (directory && read) {
+      const known = await client.readiness.run(
+        signal,
+        () => Promise.resolve(read(session, message, directory)),
+        "interactive",
+      );
+      if (known) return known;
+    }
+    const value = await new Messages(client, this.directory).get(
+      session,
+      message,
+      signal,
+    );
+    return messageOutput(value.parts);
+  }
+  clock(
+    sessionID: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<{ lastOutput: number | null }> {
+    return this.read("message.clock", { sessionID, messageID }, {
+      owner: JSON.stringify([
+        "message.clock",
+        sessionID,
+        messageID,
+        crypto.randomUUID(),
+      ]),
+      priority: "visible",
+      signal,
+    });
+  }
+  prefetch(
+    signal: AbortSignal,
+    read: (signal: AbortSignal) => Promise<PrefetchPage>,
+  ): Promise<PrefetchPage> {
+    return this.#start().execute(
+      function speculativePage(owned, turn) {
+        return turn.join(read(owned));
+      },
+      signal,
+      "background",
+      false,
+      false,
+      true,
+    );
+  }
   #readAdmission(): ReadAdmission {
     return this.#admission ??= new ReadAdmission(
       undefined,
@@ -85,14 +157,26 @@ export class CatalogExecutor implements ProviderReadPort {
     );
   }
   /** Serving reads borrow the same permission and joined preemption owner. */
-  admission(signal: AbortSignal, lane: NativeReadLane): Promise<() => void> {
-    return this.#readAdmission().acquire(signal, true, undefined, lane);
+  async admission(
+    signal: AbortSignal,
+    lane: NativeReadLane,
+  ): Promise<() => void> {
+    const hosted = this.cfg.context?.admission;
+    if (!hosted) {
+      return await this.#readAdmission().acquire(signal, true, undefined, lane);
+    }
+    const permit = await hosted.acquire({
+      lane: lane === "interactive" ? "foreground" : lane,
+    }, { signal });
+    return function releaseHostedPermit() {
+      permit.release();
+    };
   }
-  async read<K extends keyof ProviderReadKinds>(
+  async read<K extends keyof ServingReads>(
     kind: K,
-    input: ProviderReadKinds[K]["input"],
-    options: ProviderReadOptions,
-  ): Promise<ProviderReadKinds[K]["result"]> {
+    input: ServingReads[K]["input"],
+    options: CatalogReadOptions,
+  ): Promise<ServingReads[K]["result"]> {
     const scheduler = this.#start();
     if (!options.optional) scheduler.requested();
     const controller = new AbortController();
@@ -102,25 +186,20 @@ export class CatalogExecutor implements ProviderReadPort {
     let owned = this.#owners.get(options.owner);
     if (!owned) this.#owners.set(options.owner, owned = new Set());
     owned.add(controller);
-    const admission = this.#readAdmission();
+    const admission = this.cfg.context?.admission
+      ? undefined
+      : this.#readAdmission();
     try {
       return await scheduler.execute(
         async (signal, execution) => {
-          const acquire = async (signal: AbortSignal, lane: NativeReadLane) => {
-            const interactive = execution.priority === "interactive";
-            const release = await admission.acquire(
+          const acquire = (signal: AbortSignal, lane: NativeReadLane) =>
+            admission?.acquire(
               signal,
-              interactive,
+              execution.priority === "interactive",
               () => scheduler.interruptIO(signal),
-              options.catalog && lane !== "isolated"
-                ? interactive ? "catalog" : "background"
-                : lane,
+              lane,
               options.warm,
-              options.catalog && lane !== "isolated" ? "catalog" : lane,
-            );
-            if (!signal.aborted) options.onAdmitted?.();
-            return release;
-          };
+            ) ?? this.admission(signal, lane);
           const client = new Client(
             this.cfg.harness,
             this.fetcher,
@@ -135,16 +214,36 @@ export class CatalogExecutor implements ProviderReadPort {
           const history = this.#history ??= new HistoryDatabase(
             harnessDb(this.cfg),
           );
-          const readers: ProviderReaders = {
-            "opcv1.message.prefetch": async (input, signal) => ({
-              page: await new Messages(client, this.directory).page(
-                input.sessionID,
-                input.limit,
-                input.before,
-                input.directory,
+          const yieldHistory = () =>
+            execution.wait(
+              new Promise<void>((resolve) => setTimeout(resolve, 0)),
+            );
+          function admitHistory<T>(work: () => T): Promise<T> {
+            return client.readiness.run(
+              signal,
+              () => Promise.resolve(work()),
+              options.priority === "background" ? "background" : "interactive",
+            );
+          }
+          let historyReader = history.reader(
+            this.cfg.attachments,
+            yieldHistory,
+          );
+          if (kind.startsWith("history.")) {
+            const sample = await client.json<Session[]>(
+              "/experimental/session",
+              {
+                query: { limit: 1 },
+                lane: "background",
                 signal,
-              ),
-            }),
+              },
+            );
+            const policy = this.cfg.attachments;
+            historyReader = await admitHistory(function proveHistoryFile() {
+              return history.provenReader(sample, policy, yieldHistory);
+            });
+          }
+          const readers: ServingReaders = {
             "sessions.list": (input, signal) => {
               const lists = this.#lists ??= new SessionLists(
                 client,
@@ -157,14 +256,8 @@ export class CatalogExecutor implements ProviderReadPort {
                 (value) => execution.wait(value),
               );
             },
-            "message.clock": async (input, signal) =>
-              messageOutput(
-                (await new Messages(client, this.directory).get(
-                  input.sessionID,
-                  input.messageID,
-                  signal,
-                )).parts,
-              ),
+            "message.clock": (input, signal) =>
+              this.#readClock(client, input.sessionID, input.messageID, signal),
             ...catalogReaders(
               client,
               acquire,
@@ -175,14 +268,9 @@ export class CatalogExecutor implements ProviderReadPort {
                   undefined,
                   lane,
                 ),
+              this.files?.(),
             ),
-            ...history.reader(
-              this.cfg.attachments,
-              () =>
-                execution.wait(
-                  new Promise((resolve) => setTimeout(resolve, 0)),
-                ),
-            ).readers(),
+            ...historyReader.readers(admitHistory),
           };
           const reader = readers[kind];
           if (!reader) throw new Error("Provider read not selected");
@@ -192,7 +280,7 @@ export class CatalogExecutor implements ProviderReadPort {
         options.priority === "user" ? "interactive" : options.priority,
         true,
         false,
-        options.optional === true && !opencodeV1IsolatedReads.has(kind),
+        options.optional === true && kind !== opencodeV1IsolatedModelRead,
         options.warm,
       );
     } finally {
@@ -221,3 +309,5 @@ export class CatalogExecutor implements ProviderReadPort {
     this.#lists = undefined;
   }
 }
+
+export type ScheduledCatalogReads = Pick<CatalogExecutor, "read" | "release">;

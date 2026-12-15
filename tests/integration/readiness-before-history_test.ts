@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
-import type { ProviderReadKinds, ProviderReadOptions } from "@otk/harness";
 import { OtkDb, permissionMigrations, PermissionStore } from "@otk/store";
 import type { StorageReconcileState } from "@otk/protocol";
 import { DigestBridge } from "../../core/digest/bridge.ts";
@@ -73,24 +72,19 @@ test("native ready serves Send, an approval and two historical sessions while hi
   const complete = Promise.withResolvers<void>();
   const phases: string[] = [];
   const log: string[] = [];
-  const read = DigestBridge.prototype.read;
-  DigestBridge.prototype.read = async function readWithHistoryHeld<
-    K extends keyof ProviderReadKinds,
-  >(
-    kind: K,
-    input: ProviderReadKinds[K]["input"],
-    options: ProviderReadOptions,
-  ): Promise<ProviderReadKinds[K]["result"]> {
-    if (kind === "supervision.terminals") {
+  const readerStatus = DigestBridge.prototype.readerStatus;
+  DigestBridge.prototype.readerStatus = function readerStatusWithHistoryHeld(
+    ready: boolean,
+    replace?: boolean,
+  ): void {
+    if (ready) {
       startedHistory.resolve();
-      await releaseHistory.promise;
+      void releaseHistory.promise.then(() => {
+        readerStatus.call(this, ready, replace);
+      });
+      return;
     }
-    return await read.call(
-      this,
-      kind,
-      input,
-      options,
-    ) as ProviderReadKinds[K]["result"];
+    readerStatus.call(this, ready, replace);
   };
   const mark = startupPhases((_, name, data) =>
     log.push(`${name} ${JSON.stringify(data)}`)
@@ -155,7 +149,7 @@ test("native ready serves Send, an approval and two historical sessions while hi
     console.info(native.kind, milestones.join("\n"));
   } finally {
     releaseHistory.resolve();
-    DigestBridge.prototype.read = read;
+    DigestBridge.prototype.readerStatus = readerStatus;
     await socket?.close();
     await (await app).stop();
   }

@@ -16,7 +16,10 @@ import {
 } from "@otk/store";
 import { selectDigestProvider, type WorkerDigestSink } from "./providers.ts";
 import { helperObservation } from "./helper-observation.ts";
-import { reconcileProjectEvidence } from "@otk/harness";
+import {
+  persistedProjectIdentities,
+  reconcileProjectEvidence,
+} from "@otk/harness";
 import type {
   NativeReadLane,
   ProviderReadCodec,
@@ -279,9 +282,9 @@ async function publishRead<K extends keyof ProviderReadKinds>(
   if (!codec || message.kind !== "reader.foreground" && !hosted && !reader) {
     throw new Error("Provider read not selected");
   }
-  function legacy() {
+  function legacy(input = message.input) {
     if (!reader) throw new Error("Legacy provider read not selected");
-    return reader(message.input, signal);
+    return reader(input, signal);
   }
   const turn = execution.getStore()!.turn;
   async function readMember(input: ReaderReadInput) {
@@ -290,22 +293,43 @@ async function publishRead<K extends keyof ProviderReadKinds>(
     }
     return await contractReader.read(input, signal, turn);
   }
+  async function readProvider(input: ProviderReadKinds[K]["input"]) {
+    return hosted
+      ? await readProviderMember(
+        message.kind,
+        input,
+        async function read(request) {
+          const value = await contractReader!.read(request, signal, turn);
+          if (!value.served) {
+            throw new Error("Reader did not serve declared member");
+          }
+          return value.value;
+        },
+        () => legacy(input),
+      )
+      : await legacy(input);
+  }
   const value = message.kind === "reader.foreground"
     ? await readMember(message.input as ReaderReadInput)
-    : hosted
-    ? await readProviderMember(
-      message.kind,
-      message.input,
-      async function read(input) {
-        const value = await contractReader!.read(input, signal, turn);
-        if (!value.served) {
-          throw new Error("Reader did not serve declared member");
-        }
-        return value.value;
-      },
-      legacy,
+    : message.kind === "identity.batch" &&
+        (message.input as ProviderReadKinds["identity.batch"]["input"])
+          .persistedFirst
+    ? await persistedProjectIdentities(
+      db!.connection,
+      (message.input as ProviderReadKinds["identity.batch"]["input"]).ids,
+      policy.batch,
+      (missing) =>
+        readProvider(
+          {
+            ...(message.input as ProviderReadKinds["identity.batch"]["input"]),
+            ids: [...missing],
+            persistedFirst: false,
+          } as ProviderReadKinds[K]["input"],
+        ) as Promise<
+          ProviderReadKinds["identity.batch"]["result"]
+        >,
     )
-    : await legacy();
+    : await readProvider(message.input);
   signal.throwIfAborted();
   execution.getStore()?.publishing?.();
   const chunks = codec.chunks(

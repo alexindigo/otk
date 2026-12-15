@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { hostedRegistration } from "../support/hosted-registration.ts";
 import { cfg } from "../support/config.ts";
 import { fixtureMessagePolicy } from "../support/message-pages.ts";
 import { v1NativeTests } from "../support/native-contract.ts";
@@ -14,8 +11,8 @@ import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import {
   type Info,
-  OpencodeV1Adapter as Opencode1Adapter,
   type RawPart,
+  registration,
   type Session,
 } from "@otk/harness-opencode-v1";
 import { Frecency, frecencyMigrations, OtkDb } from "@otk/store";
@@ -30,7 +27,7 @@ import { OpencodeTest } from "../support/opencode.ts";
 test("stock WAL metadata and bounded API fallback reach revert, task cards and authoritative @ ranking", async () => {
   const fake = new FakeLlm();
   const oc = await OpencodeTest.start(fake);
-  const adapters: Opencode1Adapter[] = [];
+  const adapters: ReturnType<typeof hostedRegistration>[] = [];
   const store = new OtkDb(join(oc.root, "otk"), [frecencyMigrations], {
     busyms: 5000,
   });
@@ -120,8 +117,7 @@ test("stock WAL metadata and bounded API fallback reach revert, task cards and a
     });
     const reads: URL[] = [];
     for (const mode of ["SQL", "API"]) {
-      const adapter = withTestReports(
-        Opencode1Adapter,
+      const declared = registration(
         {
           ...cfg(),
           harness: {
@@ -136,7 +132,6 @@ test("stock WAL metadata and bounded API fallback reach revert, task cards and a
           index: { days: 30 },
           messages: fixtureMessagePolicy,
         },
-        testPublication(fixtureMessagePolicy),
         (input, options) => {
           const url = new URL(String(input));
           if (
@@ -150,6 +145,7 @@ test("stock WAL metadata and bounded API fallback reach revert, task cards and a
           return fetch(input, options);
         },
       );
+      const adapter = hostedRegistration(declared, fixtureMessagePolicy);
       adapters.push(adapter);
       // Membership includes prompts, synthetic rows and replies by native identity.
       const revert = (await adapter.core.getSession(parent.id)).revert;
