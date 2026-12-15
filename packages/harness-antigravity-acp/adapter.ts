@@ -29,8 +29,10 @@ import {
   expectObject,
   expectText,
   initialize,
+  isProviderAuthError,
   nativeFailure,
   object,
+  PROVIDER_AUTH_PROBLEM,
   text,
 } from "./acp.ts";
 import { antigravitySessionID as ids } from "./ids.ts";
@@ -76,6 +78,8 @@ export class AntigravityAdapter implements Adapter {
   #environment?: EnvironmentView;
   #models = false;
   #agents = false;
+  #availability: "connecting" | "connected" | "auth-unavailable" = "connecting";
+  #bootstrapped = false;
 
   constructor(readonly context: Context, readonly requestms = 15000) {}
 
@@ -197,18 +201,59 @@ export class AntigravityAdapter implements Adapter {
         await this.#read(peer, "initialize", initialize, call.signal),
       );
       life.signal.throwIfAborted();
-      report.status({
-        state: "connected",
-        runtimeVersion: this.#native.version,
-      });
-      report.projects({ stream: this.#stream, authority: "unknown" });
-      report.sessions({ stream: this.#stream, bootstrapped: true });
+      if (this.#native.list) {
+        try {
+          await peer.call("session/list", {}, this.#signal(call.signal));
+          life.signal.throwIfAborted();
+          this.#reportConnected();
+        } catch (probeError) {
+          call.signal.throwIfAborted();
+          life.signal.throwIfAborted();
+          if (isProviderAuthError(probeError)) {
+            this.#reportAuthUnavailable();
+          } else {
+            throw probeError;
+          }
+        }
+      } else {
+        this.#reportConnected();
+      }
       void peer.done.then(() => this.#disconnect(life));
       return {};
     } catch (cause) {
       await this.stop();
       throw nativeFailure(cause, false);
     }
+  }
+
+  #reportConnected() {
+    if (this.#availability === "connected") return;
+    this.#availability = "connected";
+    this.context.report.status({
+      state: "connected",
+      problem: null,
+      runtimeVersion: this.#native?.version,
+    });
+    if (!this.#bootstrapped && this.#stream) {
+      this.#bootstrapped = true;
+      this.context.report.projects({
+        stream: this.#stream,
+        authority: "unknown",
+      });
+      this.context.report.sessions({
+        stream: this.#stream,
+        bootstrapped: true,
+      });
+    }
+  }
+
+  #reportAuthUnavailable() {
+    if (this.#availability === "auth-unavailable") return;
+    this.#availability = "auth-unavailable";
+    this.context.report.status({
+      state: "unavailable",
+      problem: PROVIDER_AUTH_PROBLEM,
+    });
   }
 
   #disconnect(life: AbortController) {
@@ -226,6 +271,8 @@ export class AntigravityAdapter implements Adapter {
       this.#stream = undefined;
     }
     life.abort();
+    this.#availability = "connecting";
+    this.#bootstrapped = false;
     this.#generation = crypto.randomUUID();
     this.context.report.status({ state: "reconnecting" });
   }
@@ -235,6 +282,8 @@ export class AntigravityAdapter implements Adapter {
     this.#life = undefined;
     this.#peer = undefined;
     this.#native = undefined;
+    this.#availability = "connecting";
+    this.#bootstrapped = false;
     this.#retirePermissions();
     if (this.#stream) this.context.report.close({ stream: this.#stream });
     this.#stream = undefined;
@@ -281,9 +330,16 @@ export class AntigravityAdapter implements Adapter {
     signal?: AbortSignal,
   ) {
     try {
-      return await peer.call(method, params, this.#signal(signal));
+      const result = await peer.call(method, params, this.#signal(signal));
+      if (
+        method !== "initialize" && this.#availability === "auth-unavailable"
+      ) {
+        this.#reportConnected();
+      }
+      return result;
     } catch (error) {
       signal?.throwIfAborted();
+      if (isProviderAuthError(error)) this.#reportAuthUnavailable();
       throw nativeFailure(error, false);
     }
   }
@@ -305,11 +361,21 @@ export class AntigravityAdapter implements Adapter {
 
   async #listSessions(input: SessionsListInput, signal: AbortSignal) {
     const generation = this.#generation;
-    const result = await sessionPage(
-      input,
-      generation,
-      this.#list(input.workspace?.path, signal),
-    );
+    let result;
+    try {
+      result = await sessionPage(
+        input,
+        generation,
+        this.#list(input.workspace?.path, signal),
+      );
+    } catch (error) {
+      signal.throwIfAborted();
+      if (isProviderAuthError(error)) {
+        this.#reportAuthUnavailable();
+        return { items: [] };
+      }
+      throw error;
+    }
     if (generation !== this.#generation) {
       throw new AdapterFailure(
         "native.unavailable",
@@ -324,11 +390,20 @@ export class AntigravityAdapter implements Adapter {
     const keys = new Set(idsToFind.filter((id) => ids.is(id)));
     const items: SessionIdentityFact[] = [];
     if (!keys.size) return { items };
-    for await (const value of this.#list(undefined, signal)) {
-      if (keys.delete(value.id)) {
-        items.push({ id: value.id, workspace: value.workspace });
+    try {
+      for await (const value of this.#list(undefined, signal)) {
+        if (keys.delete(value.id)) {
+          items.push({ id: value.id, workspace: value.workspace });
+        }
+        if (!keys.size) break;
       }
-      if (!keys.size) break;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (isProviderAuthError(error)) {
+        this.#reportAuthUnavailable();
+        return { items: [] };
+      }
+      throw error;
     }
     return { items };
   }
@@ -377,7 +452,9 @@ export class AntigravityAdapter implements Adapter {
           this.#signal(signal),
         ),
       );
+      if (this.#availability === "auth-unavailable") this.#reportConnected();
     } catch (error) {
+      if (isProviderAuthError(error)) this.#reportAuthUnavailable();
       throw nativeFailure(error, true);
     }
     const value = session({
@@ -543,6 +620,7 @@ export class AntigravityAdapter implements Adapter {
       };
     } catch (error) {
       interrupted = true;
+      if (isProviderAuthError(error)) this.#reportAuthUnavailable();
       throw nativeFailure(error, dispatched);
     } finally {
       if (this.#peer === peer && !this.#life?.signal.aborted) {

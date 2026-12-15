@@ -589,18 +589,21 @@ export function createServerResources(o: {
         historyPending: isHistoryPending(id),
         rpc: {
           taskSessions: (taskID, signal) =>
-            conn.rpc.call("tasks.sessionsList", { taskID }, signal),
+            conn.rpc.call("tasks.sessionsList", { taskID }, {
+              signal,
+              presentation: "background",
+            }),
           projectSessions: (directory, limit, signal) =>
             conn.rpc.call(
               "sessions.list",
               { directory, parentID: null, limit },
-              signal,
+              { signal, presentation: "background" },
             ),
           projectTasks: (directory, cursor, limit, signal) =>
             conn.rpc.call(
               "tasks.list",
               { directory, ...(cursor !== undefined ? { cursor } : {}), limit },
-              signal,
+              { signal, presentation: "background" },
             ),
         },
         onProjectTasks: (directory, tasks) =>
@@ -1443,7 +1446,13 @@ export function createServerResources(o: {
       projections.get(id)?.reset();
       inbox(id).entities.stale(true);
     }
-    if (frame.t === "harness") updateHistoryPending(id, frame);
+    if (frame.t === "harness") {
+      updateHistoryPending(id, frame);
+      if (frame.target?.status === "connected") {
+        hydrators.get(id)?.clearAuthBlock();
+        listOwners.get(id)?.clearAuthBlock();
+      }
+    }
     if (frame.t === "approvals" || frame.t === "harness") projection(id);
     replica.receive(frame);
     if (frame.t === "inbox.snapshot") {
@@ -1473,7 +1482,7 @@ export function createServerResources(o: {
       ) listOwners.get(id)?.receive({ ...frame, directory });
     } else listOwners.get(id)?.receive(frame);
     if (frame.t === "welcome" || frame.t === "bootstrap.complete") {
-      listOwners.get(id)?.refresh();
+      listOwners.get(id)?.refresh(frame.t === "welcome");
     }
     if (frame.t === "welcome" && visible?.project.sidecarId === id) {
       sendScope(id, {
