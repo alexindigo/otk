@@ -120,6 +120,7 @@ export class TranscriptRepair {
       if (signal.aborted || this.#work.get(key) !== work) return;
       if (fact?.id === work.messageID && this.options.apply(work, fact)) {
         this.#state(work, "ready");
+        if (this.#work.get(key) === work) this.#work.delete(key);
       } else this.#state(work, "unavailable");
     } catch (error) {
       if (signal.aborted || this.#work.get(key) !== work) return;

@@ -44,3 +44,27 @@ Deno.test("a complete reader census retires only missing cached revisions", func
     ["test-old"],
   );
 });
+
+Deno.test("retirement skips sessions observed live during the scan even when revision is unchanged", function observedDuringScan() {
+  const present = "test-present" as SessionID;
+  const complete = currentInstanceInventory({
+    scope: { kind: "instance" },
+    ids: [present],
+    authority: "current",
+  })!;
+  const cut = new Map([["test-old", 1], ["test-observed", 1], [present, 1]]);
+  const observed = new Set(["test-observed"]);
+  assertEquals(
+    missingReaderSessions(
+      complete,
+      cut,
+      [
+        { id: "test-old", revision: 1, deleted_at: null },
+        { id: "test-observed", revision: 1, deleted_at: null },
+        { id: present, revision: 1, deleted_at: null },
+      ],
+      observed,
+    ),
+    ["test-old"],
+  );
+});

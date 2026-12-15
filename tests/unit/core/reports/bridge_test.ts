@@ -1372,3 +1372,98 @@ Deno.test("stream snapshot publishes removals before the checkpoint and replacem
     ["checkpoint", session],
   ]);
 });
+
+Deno.test("reconnect snapshot with unchanged message revision rebuilds tracked parts for subsequent appends", function testReconnectSameRevisionTracksParts() {
+  const { bridge, publication, stream } = liveFixture();
+  const key = { message: "reply", part: "text" };
+  const part = { kind: "text", id: key.part, text: "hello" };
+  const snapshotMessage = {
+    id: key.message,
+    role: "assistant" as const,
+    revision: "rev-1",
+    time: { created: 1 },
+    parts: [part],
+  };
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({
+      session,
+      stream,
+      snapshot: { messages: [snapshotMessage] },
+    });
+    bridge.transcript({
+      session,
+      stream,
+      append: [{ ...key, offset: 5, text: " world" }],
+    });
+    bridge.status({ state: "reconnecting" });
+    const replacement = bridge.open({}).stream;
+    bridge.transcript({
+      session,
+      stream: replacement,
+      snapshot: { messages: [snapshotMessage] },
+    });
+    bridge.transcript({
+      session,
+      stream: replacement,
+      append: [{ ...key, offset: 5, text: " again" }],
+    });
+    assertEquals(bridge.hasTranscriptSnapshot(session), true);
+    assertEquals(
+      publication.source(key.part, session, key.message),
+      "hello again",
+    );
+  } finally {
+    publication.stop();
+  }
+});
+
+Deno.test("keyed repair accepts continuing non-zero append offsets from the repaired text length", async function testRepairContinuingAppendOffset() {
+  const key = { message: "reply", part: "text" };
+  const repaired: MessageFact = {
+    id: key.message,
+    role: "assistant",
+    revision: "rev-repaired",
+    time: { created: 1 },
+    parts: [{ kind: "text", id: key.part, text: "hello" }],
+  };
+  const gate = Promise.withResolvers<MessageFact>();
+  const { bridge, publication, stream } = liveFixture(() => gate.promise);
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({
+      session,
+      stream,
+      upsert: {
+        parts: [{ message: key.message, part: { kind: "text", id: key.part } }],
+      },
+    });
+    // Gap triggers keyed repair.
+    bridge.transcript({
+      session,
+      stream,
+      append: [{ ...key, offset: 3, text: "lo" }],
+    });
+    gate.resolve(repaired);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(bridge.hasTranscriptSnapshot(session), false);
+    // Producer continues appending from repaired text length 5, then 11.
+    bridge.transcript({
+      session,
+      stream,
+      append: [{ ...key, offset: 5, text: " world" }],
+    });
+    bridge.transcript({
+      session,
+      stream,
+      append: [{ ...key, offset: 11, text: "!" }],
+    });
+    assertEquals(
+      publication.source(key.part, session, key.message),
+      "hello world!",
+    );
+  } finally {
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});

@@ -36,6 +36,7 @@ import {
   type PromptBlocked,
   type PromptInput,
   type PromptReceipt,
+  StoppedError,
 } from "@otk/protocol";
 import { ReaderGenerations } from "../digest/reader-generations.ts";
 import {
@@ -295,6 +296,7 @@ export function hostContractAdapter(
   let generation = crypto.randomUUID(), epoch = 0, runtimeVersion = "unknown";
   let life = new AbortController();
   let bridge: ReportBridge | undefined;
+  let bridgeSink: HarnessSink | undefined;
   let started = false;
   let reader: ReaderGenerations | undefined;
   let sink = options.sink;
@@ -445,6 +447,11 @@ export function hostContractAdapter(
     bridgeDeps.diagnostic({ report: "reader", error });
   }
 
+  function isReaderReplacementInterruption(error: unknown): boolean {
+    return error instanceof StoppedError ||
+      (error instanceof DOMException && error.name === "AbortError");
+  }
+
   async function read<T>(
     member: string,
     input: unknown,
@@ -453,8 +460,16 @@ export function hostContractAdapter(
   ): Promise<T> {
     const active = reader;
     if (!active) return await fallback();
-    const result = await active.read({ member, input }, context.signal);
-    return result.served ? result.value as T : await fallback();
+    try {
+      const result = await active.read({ member, input }, context.signal);
+      if (result.served) return result.value as T;
+    } catch (error) {
+      if (
+        context.signal.aborted || life.signal.aborted ||
+        !isReaderReplacementInterruption(error)
+      ) throw error;
+    }
+    return await fallback();
   }
 
   async function detach() {
@@ -490,28 +505,80 @@ export function hostContractAdapter(
 
   const captures = new Map<string, { count: number; retire: boolean }>();
   const directHolds = new Set<string>(), childHolds = new Set<string>();
-  const nativeHolds = new Set<string>();
+  const nativeHolds = new Map<
+    string,
+    { status: "holding" | "held" | "releasing"; seq: number }
+  >();
+  let liveHoldSeq = 0;
+
+  function desiredLiveDemand(id: string): boolean {
+    return directHolds.has(id) || childHolds.has(id);
+  }
+
+  function reconcileLiveDemand(id: string): void {
+    if (life.signal.aborted || !started) return;
+    const want = desiredLiveDemand(id);
+    const current = nativeHolds.get(id)?.status ?? "released";
+    const live = adapter.capabilities?.["sessions.live"];
+    const request = { ids: [id as SessionID] };
+    const ownerEpoch = epoch;
+    const signal = life.signal;
+    if (want) {
+      if (current === "held" || current === "holding") return;
+      if (!isDeclared("sessions.live.hold") || !live?.hold) return;
+      const seq = ++liveHoldSeq;
+      nativeHolds.set(id, { status: "holding", seq });
+      void live.hold(request, call(signal)).then(
+        function holdSucceeded() {
+          if (
+            signal.aborted || ownerEpoch !== epoch ||
+            nativeHolds.get(id)?.seq !== seq
+          ) return;
+          nativeHolds.set(id, { status: "held", seq });
+          if (!desiredLiveDemand(id)) reconcileLiveDemand(id);
+        },
+        function holdFailed(error) {
+          if (
+            signal.aborted || ownerEpoch !== epoch ||
+            nativeHolds.get(id)?.seq !== seq
+          ) return;
+          nativeHolds.delete(id);
+          bridgeDeps.diagnostic({ report: "subscriptions", error });
+        },
+      );
+      return;
+    }
+    if (current === "released" || current === "releasing") return;
+    if (!isDeclared("sessions.live.release") || !live?.release) {
+      nativeHolds.delete(id);
+      return;
+    }
+    const seq = ++liveHoldSeq;
+    nativeHolds.set(id, { status: "releasing", seq });
+    void live.release(request, call(signal)).then(
+      function releaseSucceeded() {
+        if (
+          signal.aborted || ownerEpoch !== epoch ||
+          nativeHolds.get(id)?.seq !== seq
+        ) return;
+        nativeHolds.delete(id);
+        if (desiredLiveDemand(id)) reconcileLiveDemand(id);
+      },
+      function releaseFailed(error) {
+        if (
+          signal.aborted || ownerEpoch !== epoch ||
+          nativeHolds.get(id)?.seq !== seq
+        ) return;
+        nativeHolds.set(id, { status: "held", seq });
+        bridgeDeps.diagnostic({ report: "subscriptions", error });
+      },
+    );
+  }
 
   function changeLiveDemand(id: string, held: boolean, owner: Set<string>) {
     if (held) owner.add(id);
     else owner.delete(id);
-    const after = directHolds.has(id) || childHolds.has(id);
-    if (nativeHolds.has(id) === after || life.signal.aborted) return;
-    const live = adapter.capabilities?.["sessions.live"];
-    const request = { ids: [id as SessionID] };
-    if (after && isDeclared("sessions.live.hold") && live?.hold) {
-      nativeHolds.add(id);
-    } else if (!after) nativeHolds.delete(id);
-    const result = after
-      ? isDeclared("sessions.live.hold")
-        ? live?.hold?.(request, call())
-        : undefined
-      : isDeclared("sessions.live.release")
-      ? live?.release?.(request, call())
-      : undefined;
-    void result?.catch(function subscriptionFailed(error) {
-      bridgeDeps.diagnostic({ report: "subscriptions", error });
-    });
+    reconcileLiveDemand(id);
   }
 
   function borrowPage(id: string) {
@@ -580,46 +647,52 @@ export function hostContractAdapter(
       catalogRevisions = new HostedRevisions();
       generation = crypto.randomUUID();
       epoch++;
-      bridge ??= createReportBridge({
-        ...bridgeDeps,
-        sink: bound,
-        publication,
-        declaredMembers: currentDeclaredMembers,
-        startGeneration: function startGeneration() {
-          return epoch;
-        },
-        async readSession(id, signal) {
-          return (await contractResult(
-            adapter.sessions.get({ id }, call(signal)),
-          )).session;
-        },
-        async readRepair(id, messageID, signal) {
-          if (adapter.messages.get) {
-            return (await contractResult(
-              adapter.messages.get({ id, messageID }, call(signal)),
-            )).message;
-          }
-          const { items } = await contractResult(
-            adapter.messages.list({ id }, call(signal)),
-          );
-          return items.find(function byMessage(item) {
-            return item.id === messageID;
-          });
-        },
-        holdChild: function holdChild(id, held) {
-          changeLiveDemand(id, held, childHolds);
-        },
-        refreshRequests,
-        formsChanged: function formsChanged() {
-          if (!life.signal.aborted) notify(formListeners, "forms");
-        },
-        readProjects: adapter.capabilities?.["projects.native"]?.list &&
-          function readProjects(signal) {
-            return contractResult(
-              adapter.capabilities!["projects.native"]!.list!({}, call(signal)),
-            );
+      if (!bridge || bridgeSink !== bound) {
+        bridgeSink = bound;
+        bridge = createReportBridge({
+          ...bridgeDeps,
+          sink: bound,
+          publication,
+          declaredMembers: currentDeclaredMembers,
+          startGeneration: function startGeneration() {
+            return epoch;
           },
-      });
+          async readSession(id, signal) {
+            return (await contractResult(
+              adapter.sessions.get({ id }, call(signal)),
+            )).session;
+          },
+          async readRepair(id, messageID, signal) {
+            if (adapter.messages.get) {
+              return (await contractResult(
+                adapter.messages.get({ id, messageID }, call(signal)),
+              )).message;
+            }
+            const { items } = await contractResult(
+              adapter.messages.list({ id }, call(signal)),
+            );
+            return items.find(function byMessage(item) {
+              return item.id === messageID;
+            });
+          },
+          holdChild: function holdChild(id, held) {
+            changeLiveDemand(id, held, childHolds);
+          },
+          refreshRequests,
+          formsChanged: function formsChanged() {
+            if (!life.signal.aborted) notify(formListeners, "forms");
+          },
+          readProjects: adapter.capabilities?.["projects.native"]?.list &&
+            function readProjects(signal) {
+              return contractResult(
+                adapter.capabilities!["projects.native"]!.list!(
+                  {},
+                  call(signal),
+                ),
+              );
+            },
+        });
+      }
       const input = { environment: next, settings };
       placed = next;
       const outcome = await registration.check?.(input, call());
@@ -652,13 +725,35 @@ export function hostContractAdapter(
         for (const id of bound.retainedSessions ?? []) directHolds.add(id);
         const ids = [...new Set([...directHolds, ...childHolds])].filter(
           function notHeld(id) {
-            return !nativeHolds.has(id);
+            const status = nativeHolds.get(id)?.status;
+            return status !== "held" && status !== "holding";
           },
         );
-        for (const id of ids) nativeHolds.add(id);
-        await adapter.capabilities?.["sessions.live"]?.hold?.({
-          ids: ids as SessionID[],
-        }, call());
+        const hold = adapter.capabilities?.["sessions.live"]?.hold;
+        if (ids.length && hold) {
+          const batchEpoch = epoch;
+          const signal = life.signal;
+          const seq = ++liveHoldSeq;
+          for (const id of ids) nativeHolds.set(id, { status: "holding", seq });
+          try {
+            await hold({ ids: ids as SessionID[] }, call(signal));
+          } catch (error) {
+            if (!signal.aborted && batchEpoch === epoch) {
+              for (const id of ids) {
+                if (nativeHolds.get(id)?.seq === seq) nativeHolds.delete(id);
+              }
+            }
+            throw error;
+          }
+          if (!signal.aborted && batchEpoch === epoch) {
+            for (const id of ids) {
+              if (nativeHolds.get(id)?.seq === seq) {
+                nativeHolds.set(id, { status: "held", seq });
+                if (!desiredLiveDemand(id)) reconcileLiveDemand(id);
+              }
+            }
+          }
+        }
       }
       if (bound.index) {
         refreshRequests([

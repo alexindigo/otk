@@ -167,13 +167,15 @@ function watchCatalog(
     try {
       while (dirty && !owned.aborted) {
         dirty = false;
-        const value = await pull();
-        if (dirty || shown === value.revision) continue;
-        shown = value.revision;
-        listener(value);
+        try {
+          const value = await pull();
+          if (dirty || shown === value.revision) continue;
+          shown = value.revision;
+          listener(value);
+        } catch (error) {
+          if (!owned.aborted) host.failed(error);
+        }
       }
-    } catch (error) {
-      if (!owned.aborted) host.failed(error);
     } finally {
       pending = false;
     }

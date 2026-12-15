@@ -645,8 +645,21 @@ interface TrackedPart {
   identity: TextPartIdentity;
   text: string;
   open: boolean;
+  repaired?: boolean;
   applied: Map<number, string>;
   settled?: StreamingTextPart;
+}
+
+function admitAppendOffset(
+  part: TrackedPart,
+  offset: number,
+): "append" | "continue" | "restart" | undefined {
+  if (part.open) {
+    return offset === part.text.length ? "append" : undefined;
+  }
+  if (offset === part.text.length) return "continue";
+  if (offset === 0 && !part.repaired) return "restart";
+  return undefined;
 }
 type FinalParts = NonNullable<TranscriptReport["final"]>;
 type FinalPart = FinalParts[number];
@@ -1269,9 +1282,26 @@ export function createReportBridge(
       identity,
       text: fact.text ?? "",
       open: false,
+      repaired: mode === "full-point" && !ended,
       applied: new Map(),
     });
     return projectedPart;
+  }
+  function ensureTrackedParts(
+    session: SessionID,
+    fact: MessageFact,
+    view: Transcript,
+  ): void {
+    const message = messageFactToMessage(session, fact);
+    const terminal = isAssistantTerminal(message);
+    const mode = terminal ? "terminal" : "live";
+    for (let i = 0; i < fact.parts.length; i++) {
+      const part = message.parts[i];
+      if (part.kind !== "text" && part.kind !== "reasoning") continue;
+      const id = key(fact.id, fact.parts[i].id);
+      if (view.parts.has(id)) continue;
+      track(session, view, fact.id, fact.parts[i], part, mode);
+    }
   }
   function knownMessages(session: SessionID): Map<string, KnownMessage> {
     let known = messages.get(session);
@@ -1405,7 +1435,10 @@ export function createReportBridge(
     if (
       fact.revision !== undefined &&
       fact.revision === known.get(fact.id)?.revision
-    ) return false;
+    ) {
+      if (!repairing) ensureTrackedParts(session, fact, view);
+      return false;
+    }
     const message = messageFactToMessage(session, fact);
     const terminal = isAssistantTerminal(message);
     if (message.role === "assistant") {
@@ -1616,18 +1649,20 @@ export function createReportBridge(
       const partKey = key(append.message, append.part);
       const part = view.parts.get(partKey);
       if (part?.applied.get(append.offset) === append.text) continue;
-      if (
-        part && !endedParts.get(session)?.has(partKey) &&
-        append.offset === (part.open ? part.text.length : 0)
-      ) {
-        if (!part.open) {
+      const admission = part && !endedParts.get(session)?.has(partKey)
+        ? admitAppendOffset(part, append.offset)
+        : undefined;
+      if (part && admission) {
+        if (admission !== "append") {
+          const base = admission === "continue" ? part.text : "";
+          const combined = base + append.text;
           const seed = publication.open(
             session,
             append.message,
             part.identity,
-            append.text,
+            combined,
           );
-          part.text = "";
+          part.text = base;
           publishTranscript(session, {
             op: "part.upsert",
             messageID: append.message,
@@ -1640,6 +1675,7 @@ export function createReportBridge(
         }
         if (!view.invalid) {
           part.open = true;
+          part.repaired = false;
           part.applied.set(append.offset, append.text);
           part.text += append.text;
           continue;

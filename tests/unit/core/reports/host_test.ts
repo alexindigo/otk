@@ -2988,3 +2988,257 @@ Deno.test("host maps prompt, permissions, model and agent lists, creation and su
   }]);
   await core.stop();
 });
+
+Deno.test("in-flight reader-backed history.entry falls back when reader generation is replaced", async function testReaderReplaceFallback() {
+  const reading = Promise.withResolvers<void>();
+  const never = Promise.withResolvers<{ served: false }>();
+  let fallbackCalls = 0;
+  let triggerSourceChanged: (() => void) | undefined;
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "index.background": {
+        setup: () => Promise.resolve({ setup: null }),
+        reads: ["history.entry"],
+      },
+      history: {
+        entry() {
+          fallbackCalls++;
+          return Promise.resolve({
+            entry: {
+              input: "fallback-text",
+              time: 5,
+              mode: "normal",
+              parts: [],
+            },
+          });
+        },
+        list: () => Promise.resolve({ items: [] }),
+        attachment: () =>
+          Promise.resolve({
+            attachment: { name: "a", mime: "text/plain", dataBase64: "" },
+          }),
+        attachments: () => Promise.resolve({ items: [] }),
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    {
+      spawn({ sourceChanged }) {
+        triggerSourceChanged = sourceChanged;
+        return {
+          read(_input, signal) {
+            reading.resolve();
+            return new Promise((resolve, reject) => {
+              signal.addEventListener("abort", () => reject(signal.reason), {
+                once: true,
+              });
+              never.promise.then(resolve, reject);
+            });
+          },
+          close: () => Promise.resolve(),
+          terminate() {},
+        };
+      },
+      report() {},
+    },
+  );
+  try {
+    await f.harness.core.start(f.sink);
+    const history = f.harness.capabilities.history!;
+    const controller = new AbortController();
+    const pending = history.entry(id, "m1", controller.signal);
+    await reading.promise;
+    triggerSourceChanged!();
+    const entry = await pending;
+    assertEquals(entry?.input, "fallback-text");
+    assertEquals(fallbackCalls, 1);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("native live demand reconciles and retries after failed hold or release", async function testLiveDemandRetry() {
+  let holdAttempts = 0;
+  let releaseAttempts = 0;
+  const f = fixture(undefined, true, environment, {
+    "sessions.live": {
+      hold() {
+        holdAttempts++;
+        if (holdAttempts === 1) {
+          return Promise.reject(new Error("transient hold failure"));
+        }
+        return Promise.resolve({});
+      },
+      release() {
+        releaseAttempts++;
+        if (releaseAttempts === 1) {
+          return Promise.reject(new Error("transient release failure"));
+        }
+        return Promise.resolve({});
+      },
+    },
+  });
+  try {
+    await f.harness.core.start({ ...f.sink, retainedSessions: [] });
+    f.declare(["sessions.live.hold", "sessions.live.release"]);
+    f.harness.core.subscriptions(id, 1);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(holdAttempts, 1);
+    // Failed hold must not block a subsequent hold attempt.
+    f.harness.core.subscriptions(id, 1);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(holdAttempts, 2);
+    // Successful hold still deduplicates repeated positive demand.
+    f.harness.core.subscriptions(id, 2);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(holdAttempts, 2);
+    // Failed release must not block a subsequent release attempt.
+    f.harness.core.subscriptions(id, 0);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(releaseAttempts, 1);
+    f.harness.core.subscriptions(id, 0);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(releaseAttempts, 2);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("stop and start with a new sink routes connection and session reports to the new sink", async function testRestartNewSink() {
+  const f = fixture();
+  const sinkACalls: string[] = [];
+  const sinkBCalls: string[] = [];
+  const sinkA: HarnessSink = {
+    ...f.sink,
+    connection(state) {
+      sinkACalls.push(`connection:${state}`);
+    },
+    indexUpsert(row) {
+      sinkACalls.push(`upsert:${row.id}`);
+    },
+  };
+  const sinkB: HarnessSink = {
+    ...f.sink,
+    connection(state) {
+      sinkBCalls.push(`connection:${state}`);
+    },
+    indexUpsert(row) {
+      sinkBCalls.push(`upsert:${row.id}`);
+    },
+  };
+  try {
+    await f.harness.core.start(sinkA);
+    await f.harness.core.stop();
+    sinkACalls.length = 0;
+    await f.harness.core.start(sinkB);
+    f.reporter.status({ state: "connected" });
+    const stream = f.liveStream();
+    f.reporter.sessions({ stream, upsert: [session] });
+    assertEquals(sinkACalls, []);
+    assert(sinkBCalls.includes("connection:connected"));
+    assert(sinkBCalls.includes(`upsert:${id}`));
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("hosted directory catalog processes changes queued while an earlier pull rejects", async function testCatalogDirtyDuringFailedPull() {
+  let pulls = 0;
+  const secondPull = Promise.withResolvers<{
+    paths: { style: "posix"; separator: "/" };
+    values: {
+      agents: {
+        state: "ready";
+        value: {
+          id: string;
+          name: string;
+          primary: boolean;
+          mention: boolean;
+        }[];
+      };
+    };
+  }>();
+  const delivered: string[] = [];
+  const done = Promise.withResolvers<void>();
+  const f = fixture(undefined, true, environment, {
+    "catalogs.directory": {
+      watch() {
+        pulls++;
+        if (pulls === 1) {
+          return Promise.resolve({
+            paths: { style: "posix", separator: "/" },
+            values: {
+              agents: {
+                state: "ready",
+                value: [{ id: "a", name: "v1", primary: true, mention: false }],
+              },
+            },
+          });
+        }
+        if (pulls === 2) {
+          return secondPull.promise;
+        }
+        return Promise.resolve({
+          paths: { style: "posix", separator: "/" },
+          values: {
+            agents: {
+              state: "ready",
+              value: [{ id: "a", name: "v3", primary: true, mention: false }],
+            },
+          },
+        });
+      },
+      demand: () => Promise.resolve({}),
+      refresh: () => Promise.resolve({}),
+    },
+  });
+  const abort = new AbortController();
+  try {
+    await f.harness.core.start(f.sink);
+    f.declare([
+      "catalogs.directory.watch",
+      "catalogs.directory.demand",
+      "catalogs.directory.refresh",
+    ]);
+    const watch = await f.harness.capabilities.catalogs!.watch(
+      "/work",
+      (value) => {
+        const name = value.values.agents?.value?.[0]?.name ?? "";
+        delivered.push(name);
+        if (name === "v3") done.resolve();
+      },
+      abort.signal,
+    );
+    assertEquals(watch.values.agents?.value?.[0]?.name, "v1");
+    // Notification #1 starts pull #2.
+    f.reporter.status({ changed: ["catalogs.directory"] });
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(pulls, 2);
+    // Notification #2 arrives while pull #2 is pending; then pull #2 rejects.
+    f.reporter.status({ changed: ["catalogs.directory"] });
+    secondPull.reject(new Error("transient catalog read failure"));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        done.promise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("queued catalog update never ran")),
+            200,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    assertEquals(pulls, 3);
+    assertEquals(delivered, ["v3"]);
+  } finally {
+    abort.abort();
+    await f.harness.core.stop();
+  }
+});

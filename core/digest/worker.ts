@@ -54,6 +54,7 @@ import {
   currentInstanceInventory,
   missingReaderSessions,
 } from "./reader-inventory.ts";
+import { ReaderCommitCoordinator } from "./reader-commit.ts";
 
 let progress: DigestProgress | undefined;
 let diagnostics = false;
@@ -145,6 +146,8 @@ function nativeWait<T>(
     : readiness;
 }
 let inventoryRevision = 0, inventoryComplete = 0;
+let observedDuringScan: Set<string> | undefined;
+let commitCoordinator: ReaderCommitCoordinator | undefined;
 let starting: Promise<void> | undefined;
 let batches: DigestBatch | undefined;
 let cachedReplay:
@@ -502,6 +505,7 @@ async function admitCatalog(
       ) => [row.id, row]),
     );
     for (const entry of chunk) {
+      observedDuringScan?.add(entry.id);
       const row = saved.get(entry.id);
       progress?.row(
         entry.id,
@@ -633,9 +637,12 @@ async function start(
         {
           sql: providerDb!.connection,
           transaction: function transactReader(callback) {
-            return db!.transaction(function lockProjection() {
-              return providerDb!.transaction(callback);
-            });
+            return commitCoordinator!.transact(
+              callback,
+              function invalidateUncommitted(sessionID) {
+                sink!.invalidate(sessionID, 0);
+              },
+            );
           },
           read: (id) => {
             const row = store!.summary([id])[0];
@@ -663,8 +670,11 @@ async function start(
               after = rows.at(-1)!.id;
             }
           },
-          write: (metadata, delta, checkpoint) =>
-            write(store!, selected.key, metadata, delta, checkpoint),
+          write: (metadata, delta, checkpoint) => {
+            observedDuringScan?.add(metadata.id);
+            commitCoordinator?.recordWrite(metadata.id);
+            return write(store!, selected.key, metadata, delta, checkpoint);
+          },
           publish,
           publishAll,
           diagnostic: (sessionID, error) =>
@@ -769,6 +779,11 @@ async function start(
       wait,
     );
     store = new DigestStore(db);
+    commitCoordinator = new ReaderCommitCoordinator(
+      db,
+      providerDb,
+      selected.key,
+    );
     // A prior owner reported failed storage. Opening an existing database is a
     // read, so do not publish healthy until this replacement commits a probe.
     if (message.storageRecovery) {
@@ -782,6 +797,9 @@ async function start(
     sink = create();
     connection = message.connection ?? 0;
     sink.connection(connection);
+    commitCoordinator.reconcile(function reconcileUncommitted(sessionID) {
+      sink!.invalidate(sessionID, 0);
+    });
     const selectedSink = sink;
     const dataDir = providerAreaPath(message.statePath, selected.key);
     readerStorage = openReaderStorage(dataDir);
@@ -829,6 +847,7 @@ async function start(
     const commitCompleteInventory = async function commitCompleteInventory(
       present: ReadonlySet<string>,
       cut: Map<string, number>,
+      observed: ReadonlySet<string> | undefined,
       signal: AbortSignal,
     ): Promise<void> {
       const ids = [...cut.keys()];
@@ -838,6 +857,7 @@ async function start(
           present,
           cut,
           store!.summary(ids.slice(offset, offset + policy.batch)),
+          observed,
         );
         if (missing.length) {
           store!.markDeleted(missing, Date.now(), "provider");
@@ -858,6 +878,7 @@ async function start(
           discovered = [];
           completeInventory = undefined;
           if (reconcileRetained && scanCursor === undefined) {
+            observedDuringScan = new Set();
             inventoryCut = await captureInventoryCut(signal);
           }
           const { cursor, done: complete } = await contractReader!.scan(
@@ -873,9 +894,11 @@ async function start(
             await commitCompleteInventory(
               completeInventory,
               inventoryCut,
+              observedDuringScan,
               signal,
             );
             inventoryCut = undefined;
+            observedDuringScan = undefined;
           }
           const entries = discovered;
           await admitCatalog(entries, signal, {
@@ -1218,6 +1241,7 @@ function handle(message: ToWorker): void {
               }
               db!.transaction(() => {
                 for (const dirty of message.sessions) {
+                  observedDuringScan?.add(dirty.sessionID);
                   let row = store!.summary([dirty.sessionID])[0];
                   if (!row && dirty.metadata?.id === dirty.sessionID) {
                     write(store!, sink!.identity, dirty.metadata, {
