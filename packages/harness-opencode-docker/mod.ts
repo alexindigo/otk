@@ -8,6 +8,7 @@ export {
   legacyDockerProfile,
   loadContainerTemplates,
   loadDockerProfile,
+  promoteDockerProfile,
   protectedContainerPaths,
   recordedDockerProfiles,
   resolveDockerConfig,
