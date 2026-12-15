@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { cfg, fixture } from "../../../tests/support/config.ts";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../mod.ts";
+import { registration } from "../registration.ts";
 import { HarnessError, requireCapability } from "@otk/harness";
 import { mapPromptParts } from "../mod.ts";
 
@@ -21,10 +18,8 @@ function adapterFor(root: string) {
     title: "Files",
     time: { created: 1, updated: 1 },
   };
-  return withTestReports(
-    Opencode1Adapter,
+  const declared = registration(
     settings,
-    testPublication(settings.messages),
     (input) => {
       const url = new URL(String(input));
       if (url.pathname === "/session/ses_files") {
@@ -47,6 +42,7 @@ function adapterFor(root: string) {
       })();
     },
   );
+  return hostedRegistration(declared, settings.messages);
 }
 
 test("unreadable discovery subtrees make the catalog unavailable and explicit prompt files reject", async () => {

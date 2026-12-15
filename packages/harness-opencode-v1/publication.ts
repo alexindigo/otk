@@ -2,104 +2,24 @@
 import type {
   ActivityFact,
   ReportPort,
+  RequestsReport,
   SessionID,
   StreamID,
   TranscriptReport,
 } from "@otk/contract";
-import type { HarnessSink } from "@otk/harness";
-import { permissionFact, projectFacts, questionFact } from "./report-facts.ts";
-import { historyEntryFact } from "./history-mapping.ts";
-import {
-  transcriptMessageFact,
-  transcriptPartFact,
-} from "./transcript-facts.ts";
-import type { RawPart } from "./types.ts";
+import { projectFacts } from "./report-facts.ts";
+import type { nativeProjectMetadata } from "./project-presentation.ts";
 
-type ContentOp = Parameters<HarnessSink["content"]>[1];
 type SessionMetadata = Parameters<
   typeof import("./report-facts.ts").sessionFact
 >[0];
 
 type TranscriptChange = Omit<TranscriptReport, "stream" | "session">;
 
-/** Translate legacy native mappings while page reads still consume them. */
-export function transcriptChange(
-  event: ContentOp,
-  native?: readonly RawPart[],
-): TranscriptChange | undefined {
-  switch (event.op) {
-    case "message.upsert":
-      return {
-        upsert: { messages: [transcriptMessageFact(event.message, native)] },
-      };
-    case "message.remove":
-      return { remove: { messages: [event.messageID] } };
-    case "message.clock":
-      return {
-        clocks: [{ message: event.messageID, lastOutput: event.lastOutput }],
-      };
-    case "stream.reconcile":
-      return { metadataIncomplete: true };
-    case "part.upsert": {
-      const raw = native?.[0];
-      const part = transcriptPartFact(event.part, raw);
-      const message = event.messageID;
-      return {
-        upsert: { parts: [{ message, part }] },
-        ...(event.lastOutput !== undefined && {
-          clocks: [{ message, lastOutput: event.lastOutput }],
-        }),
-        ...((part.kind === "text" || part.kind === "reasoning") && raw &&
-            raw.time?.start === undefined && raw.text !== undefined
-          ? {
-            final: [{
-              key: { message, part: part.id },
-              text: raw.text,
-              kind: part.kind,
-            }],
-          }
-          : {}),
-      };
-    }
-    case "part.remove":
-      return {
-        remove: { parts: [{ message: event.messageID, part: event.partID }] },
-      };
-    case "session.selection":
-      return { state: { selection: event.selection } };
-    case "session.revert":
-      return {
-        state: event.boundaryID
-          ? {
-            revert: {
-              boundaryID: event.boundaryID,
-              messageIDs: event.messageIDs,
-              files: event.files,
-              prompt: event.prompt && historyEntryFact(event.prompt),
-            },
-          }
-          : { cleared: ["revert"] },
-      };
-    case "session.revert.committed":
-      return {
-        state: {
-          revertCommitted: { boundaryID: event.boundaryID, at: event.at },
-        },
-      };
-    case "todo.set":
-      return { state: { todos: event.items } };
-    case "diff.set":
-      return { state: { diff: event.files } };
-  }
+interface Observations {
+  session(entry: SessionMetadata): void;
+  packet(entries: SessionMetadata[]): void;
 }
-
-type Observations =
-  & Partial<Pick<HarnessSink, "invalidate">>
-  & {
-    content(id: string, event: ContentOp): void;
-    session(entry: SessionMetadata): void;
-    packet(entries: SessionMetadata[]): void;
-  };
 
 /** Async work captures this connection's port, never a replacement's sink. */
 export function connectionPublication(
@@ -164,7 +84,7 @@ export function connectionPublication(
       });
     },
     projectMetadata(
-      project: Parameters<NonNullable<HarnessSink["projectMetadata"]>>[0],
+      project: NonNullable<ReturnType<typeof nativeProjectMetadata>>,
       origin: "event" | "edit",
     ) {
       const active = stream();
@@ -198,66 +118,19 @@ export function connectionPublication(
         report.sessions({ stream: active, remove: [id as SessionID] });
       }
     },
-    content(id: string, event: ContentOp, native?: readonly RawPart[]) {
+    requests(id: string, change: Omit<RequestsReport, "stream" | "session">) {
       const active = stream();
-      if (!active) return;
-      const session = id as SessionID;
-      switch (event.op) {
-        case "permission.upsert":
-          report.requests({
-            stream: active,
-            session,
-            upsert: [permissionFact(event.request, true)],
-          });
-          break;
-        case "question.upsert":
-          report.requests({
-            stream: active,
-            session,
-            upsert: [questionFact(event.request, true)],
-          });
-          break;
-        case "permission.remove":
-        case "question.remove":
-          report.requests({
-            stream: active,
-            session,
-            remove: [event.requestID],
-            ...(event.op === "question.remove" ? { view: "question" } : {}),
-          });
-          break;
-        default: {
-          const change = transcriptChange(event, native);
-          if (change) transcript(id, change);
-          else target.content(id, event);
-        }
+      if (active) {
+        report.requests({
+          stream: active,
+          session: id as SessionID,
+          ...change,
+        });
       }
-    },
-    heldRepair(
-      id: string,
-      repair: Parameters<NonNullable<HarnessSink["heldRepair"]>>[1],
-    ) {
-      if (repair.kind === "compaction") {
-        transcript(id, { invalid: { kind: "compaction" } });
-      } else if (repair.kind === "revert") {
-        transcript(id, { invalid: { kind: "tail", from: repair.boundaryID } });
-      } else {
-        transcript(id, { invalid: { kind: "edit", from: repair.messageID } });
-      }
-    },
-    heldContent(
-      id: string,
-      event: Parameters<NonNullable<HarnessSink["heldContent"]>>[1],
-    ) {
-      const change = transcriptChange(event);
-      if (change) transcript(id, change);
     },
     bootstrapComplete() {
       const active = stream();
       if (active) report.sessions({ stream: active, bootstrapped: true });
-    },
-    invalidate(value: Parameters<HarnessSink["invalidate"]>[0]) {
-      if (!signal.aborted) target.invalidate?.(value);
     },
   };
 }

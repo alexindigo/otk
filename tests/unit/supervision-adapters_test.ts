@@ -3,10 +3,11 @@ import {
   testPublication,
   withTestReports,
 } from "../support/transcript-publication.ts";
+import { hostedRegistration } from "../support/hosted-registration.ts";
 import { assertEquals } from "@std/assert";
 import { type DigestPort, SessionIndex } from "@otk/harness";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
-import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
+import { registration as v1Registration } from "@otk/harness-opencode-v1";
 import { DatabaseSync } from "node:sqlite";
 import { SessionSupervision } from "../../core/index/supervision.ts";
 import { cfg } from "../support/config.ts";
@@ -275,10 +276,9 @@ test("V1 native status owns work; disconnect and candidate absence cannot refres
     },
   );
   settings.harness.url = `http://127.0.0.1:${server.addr.port}`;
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
-    settings,
-    testPublication(settings.messages),
+  const adapter = hostedRegistration(
+    v1Registration(settings),
+    settings.messages,
   );
   const owner = new SessionSupervision();
   const lamp = () => owner.session(index.getMetadata(id)!, 50).state;

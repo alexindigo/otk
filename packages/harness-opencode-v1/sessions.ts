@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { HarnessCore } from "@otk/harness";
-import type { ContentSession } from "@otk/protocol";
+import type { SessionListResult } from "@otk/harness";
+import type { ContentSession, SessionListInput } from "@otk/protocol";
 import type { ContractFailure, SessionID, SessionReads } from "@otk/contract";
 import type { Client } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import type { Session } from "./types.ts";
 import { mapSession } from "./map.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
-import { createNativeSession, markedSessions } from "./session-creation.ts";
 import type { Transcript } from "./transcript.ts";
 import { sessionFact, sessionReadFact } from "./report-facts.ts";
+
+export type SessionListReader = (
+  input: SessionListInput,
+  signal?: AbortSignal,
+) => Promise<SessionListResult>;
 
 async function nativeChildren(
   client: Client,
@@ -31,7 +35,7 @@ export function sessionReads(
   client: Client,
   directory: Directory,
   transcript: Pick<Transcript, "session">,
-  lists: HarnessCore["listSessions"],
+  lists: SessionListReader,
 ): SessionReads {
   return {
     async identities({ ids: wanted }, { signal }) {
@@ -82,71 +86,6 @@ export function sessionReads(
         cursor: older ?? undefined,
         sourceGeneration: generation,
       };
-    },
-  };
-}
-
-export function sessions(
-  client: Client,
-  directory: Directory,
-  lifecycle: Pick<
-    HarnessCore,
-    "kind" | "version" | "start" | "stop" | "subscriptions" | "resumeTranscript"
-  >,
-  transcript: Transcript,
-  lists: HarnessCore["listSessions"],
-): HarnessCore {
-  return {
-    get kind() {
-      return lifecycle.kind;
-    },
-    get version() {
-      return lifecycle.version;
-    },
-    start: (sink) => lifecycle.start(sink),
-    stop: () => lifecycle.stop(),
-    subscriptions: (id, count, resumed) => {
-      ids.decode(id);
-      lifecycle.subscriptions(id, count, resumed);
-    },
-    resumeTranscript: lifecycle.resumeTranscript,
-    identities: (ids, signal) => directory.validate(ids, signal),
-    async findTaskCreateMarker(directory, marker, signal) {
-      const matches = await markedSessions(
-        client,
-        directory,
-        marker,
-        signal,
-        true,
-      );
-      return matches.length === 1 ? ids.encode(matches[0].id) : undefined;
-    },
-    getSession: (id, signal) => transcript.session(id, signal),
-    listSessions: lists,
-    listMessages: (id, opts, signal) =>
-      transcript.page(id, opts.before, signal, opts.publish),
-    retainArchiveWitness: (id, messageIDs) =>
-      transcript.retainArchiveWitness(id, messageIDs),
-    snapshotMessages: (id, opts, signal) =>
-      transcript.snapshot(id, opts.before, signal, opts.scope),
-    listChildren: (id, signal) => nativeChildren(client, directory, id, signal),
-    async createSession(input, operation): Promise<ContentSession> {
-      const { directory, title, parentID, correlation } = input;
-      return mapSession(
-        await createNativeSession(
-          client,
-          {
-            directory,
-            title,
-            parentID,
-            marker: correlation?.kind === "marker"
-              ? correlation.key
-              : undefined,
-          },
-          undefined,
-          operation,
-        ),
-      );
     },
   };
 }

@@ -2,8 +2,6 @@
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { createIndex, createTranscripts, SidecarConnection } from "@otk/client";
-import type { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
-import type { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 import { start } from "../../../main.ts";
 import { cfg } from "../../support/config.ts";
 import { FakeLlm } from "../../support/fake-llm.ts";
@@ -206,8 +204,7 @@ test("real scale reports cursor reserve at 75ms collection latency across 1525 m
       row.end = performance.now();
     });
   };
-  const digest = (app.backend as OpencodeV1Adapter | OpencodeV2ServerAdapter)
-    .digest!;
+  const digest = app.instances.default.digest!.bridge;
   const metadata = digest.transcriptMetadata.bind(digest);
   digest.transcriptMetadata = (...args) => {
     const row = {

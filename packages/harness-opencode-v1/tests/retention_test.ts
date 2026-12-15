@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assertEquals } from "@std/assert";
 import { SessionErrors } from "../errors.ts";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import { resources, test } from "../../../tests/support/resources.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import type { SessionErrorState } from "@otk/protocol";
@@ -74,10 +71,8 @@ test("native errors outside the index window remain queryable and subscribed cle
         `data: ${JSON.stringify({ payload: { type, properties } })}\n\n`,
       ),
     );
-  const adapter = withTestReports(
-    Opencode1Adapter,
+  const declared = registration(
     settings,
-    testPublication(settings.messages),
     (input, init) => {
       const path = new URL(String(input)).pathname;
       if (path === "/global/health") {
@@ -113,6 +108,7 @@ test("native errors outside the index window remain queryable and subscribed cle
       );
     },
   );
+  const adapter = hostedRegistration(declared, settings.messages);
   const drain = async () => {
     barrier = Promise.withResolvers<void>();
     send("session.status", {

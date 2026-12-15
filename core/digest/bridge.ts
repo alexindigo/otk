@@ -9,6 +9,7 @@ import type {
   ProviderReadKinds,
   ProviderReadOptions,
 } from "@otk/harness";
+import { exactHistoryAttachments } from "@otk/harness";
 import type { SessionMetadata, TurnUsageSnapshot } from "@otk/protocol";
 import { OperationFailure, StoppedError } from "@otk/protocol";
 import { processStorage, type StorageAvailability } from "@otk/store";
@@ -22,7 +23,36 @@ import type {
 import type { SectionObserver } from "../diagnostics.ts";
 import { joinReaderWorker } from "./reader-join.ts";
 import { prepareReaderSetup } from "./reader-setup.ts";
-import type { BackgroundIndexCapability } from "@otk/contract";
+import type {
+  AttachmentReference,
+  BackgroundIndexCapability,
+  HistoryAttachmentFact,
+  HistoryAttachmentInput,
+  HistoryAttachmentResult,
+  HistoryAttachmentsInput,
+  HistoryAttachmentsResult,
+  HistoryEntryInput,
+  HistoryEntryResult,
+  HistoryListInput,
+  HistoryListResult,
+  ImagesAttachmentInput,
+  ImagesAttachmentResult,
+  ImagesListInput,
+  ImagesListResult,
+  ReaderReadInput,
+  SessionID,
+  SessionIdentitiesInput,
+  SessionIdentitiesResult,
+  UsageReadInput,
+} from "@otk/contract";
+import { usageReadFacts } from "../reports/hosted-reads.ts";
+import {
+  historyAttachmentFact,
+  historyAttachmentRef,
+  historyDirectory,
+  historyEntryFact,
+} from "./provider-reader.ts";
+import type { ReaderReadResult } from "./reader-generations.ts";
 
 export interface DigestBridgeOptions {
   /** Runtime identity for tracing, never a provider or cache key. */
@@ -722,6 +752,147 @@ export class DigestBridge implements DigestPort {
       (message) =>
         message.t === "retained.list" ? { value: message.items } : undefined,
     );
+  }
+  async readMember(
+    { member, input }: ReaderReadInput,
+    signal: AbortSignal,
+  ): Promise<ReaderReadResult> {
+    signal.throwIfAborted();
+    if (!this.options.background?.reads?.includes(member)) {
+      return { served: false };
+    }
+
+    if (member === "usage.get") {
+      const { id, turnID } = input as UsageReadInput;
+      const detail = await this.detail(id, turnID, signal);
+      signal.throwIfAborted();
+      return { served: true, value: usageReadFacts(detail) };
+    }
+
+    if (member === "history.entry") {
+      const { id, message } = input as HistoryEntryInput;
+      const [entry] = await this.read("history.entries", {
+        keys: [{ sessionID: id, messageID: message }],
+      }, { owner: crypto.randomUUID(), priority: "user", signal });
+      signal.throwIfAborted();
+      const value: HistoryEntryResult = entry
+        ? { entry: historyEntryFact(entry) }
+        : {};
+      return { served: true, value };
+    }
+
+    if (member === "history.list") {
+      const { workspace } = input as HistoryListInput;
+      const items = await this.read(member, {
+        directory: historyDirectory(workspace),
+      }, { owner: crypto.randomUUID(), priority: "user", signal });
+      signal.throwIfAborted();
+      const value: HistoryListResult = { items: items.map(historyEntryFact) };
+      return { served: true, value };
+    }
+
+    if (member === "history.attachments") {
+      const { refs } = input as HistoryAttachmentsInput;
+      const items = await this.#readHistoryAttachments(refs, signal);
+      const value: HistoryAttachmentsResult = { items };
+      return { served: true, value };
+    }
+
+    if (member === "history.attachment") {
+      const { ref } = input as HistoryAttachmentInput;
+      const [{ attachment }] = await this.#readHistoryAttachments(
+        [ref],
+        signal,
+      );
+      const value: HistoryAttachmentResult = { attachment };
+      return { served: true, value };
+    }
+
+    if (member === "images.list") {
+      const { id, source, before, limit, filter } = input as ImagesListInput;
+      if (source !== "attached" && source !== "tool") {
+        const value: ImagesListResult = {
+          items: [],
+          count: 0,
+          complete: false,
+          unsupported: true,
+        };
+        return { served: true, value };
+      }
+      const { id: _id, items, next, ...summary } = await this.read(
+        member,
+        {
+          id,
+          source: source === "tool" ? "tool" : "attached",
+          before: before && [before.sequence, before.message, before.part],
+          limit,
+          filter,
+        },
+        { owner: crypto.randomUUID(), priority: "user", signal },
+      );
+      signal.throwIfAborted();
+      const value: ImagesListResult = {
+        ...summary,
+        items: items.map(function imageFact({ messageID, partID, ...item }) {
+          return { ...item, message: messageID, part: partID };
+        }),
+        ...(next && {
+          cursor: { sequence: next[0], message: next[1], part: next[2] },
+        }),
+      };
+      return { served: true, value };
+    }
+
+    if (member === "images.attachment") {
+      const { id, ref, maxBytes } = input as ImagesAttachmentInput;
+      const [item] = await this.read(member, {
+        sessionID: id,
+        messageID: ref.message,
+        partID: ref.part,
+        maxBytes,
+      }, { owner: crypto.randomUUID(), priority: "user", signal });
+      signal.throwIfAborted();
+      if (!item) return { served: true, value: {} };
+      const { name, mime, dataBase64 } = item.part;
+      const value: ImagesAttachmentResult = {
+        attachment: { name, mime, dataBase64 },
+      };
+      return { served: true, value };
+    }
+
+    if (member !== "sessions.identities") return { served: false };
+
+    const { ids } = input as SessionIdentitiesInput;
+    const rows = await this.read("identity.batch", { ids: [...ids] }, {
+      owner: `identity:${crypto.randomUUID()}`,
+      priority: "user",
+      signal,
+    });
+    signal.throwIfAborted();
+    const value: SessionIdentitiesResult = {
+      items: rows.map(function identityFact({ id, directory, parentID }) {
+        return {
+          id: id as SessionID,
+          workspace: { kind: "directory", path: directory },
+          ...(parentID !== undefined && { parentID: parentID as SessionID }),
+        };
+      }),
+    };
+    return { served: true, value };
+  }
+  async #readHistoryAttachments(
+    references: readonly AttachmentReference[],
+    signal: AbortSignal,
+  ): Promise<HistoryAttachmentFact[]> {
+    if (!references.length) return [];
+    const refs = references.map(historyAttachmentRef);
+    const items = await this.read("history.attachments", { refs }, {
+      owner: crypto.randomUUID(),
+      priority: "user",
+      signal,
+    });
+    signal.throwIfAborted();
+    return exactHistoryAttachments(refs, items).map(historyAttachmentFact);
   }
   async read<K extends keyof ProviderReadKinds>(
     kind: K,

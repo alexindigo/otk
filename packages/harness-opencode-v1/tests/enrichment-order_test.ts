@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assert, assertEquals } from "@std/assert";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
-import { OpencodeV1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import type { Envelope } from "../types.ts";
 import type { ContentOp } from "@otk/protocol";
 import type { DigestPort, ProviderReadPort } from "@otk/harness";
@@ -75,10 +72,8 @@ test("accepted deletion retires optional reads before its digest acknowledgement
   let feed!: ReadableStreamDefaultController<Uint8Array>;
   const config = cfg();
   config.harness.db = `${await fixture()}/missing.db`;
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
+  const declared = registration(
     config,
-    testPublication(config.messages),
     (input, init) => {
       const path = new URL(String(input)).pathname;
       if (path === "/global/health") {
@@ -104,6 +99,7 @@ test("accepted deletion retires optional reads before its digest acknowledgement
     },
     digest,
   );
+  const adapter = hostedRegistration(declared, config.messages);
   const ops: ContentOp[] = [];
   const emit = (type: string, properties: Record<string, unknown>) =>
     feed.enqueue(
@@ -202,11 +198,9 @@ test("held optional completion read cannot hold another session's ordered author
   };
   const config = cfg();
   config.harness.db = `${await fixture()}/missing.db`;
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
-    config,
-    testPublication(config.messages),
-    fetcher,
+  const adapter = hostedRegistration(
+    registration(config, fetcher),
+    config.messages,
   );
   const ops: { session: string; event: ContentOp }[] = [];
   let busy = false;

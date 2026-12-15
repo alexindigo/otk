@@ -13,7 +13,11 @@ Deno.test("V1 reports text positions only after an explicit native start", funct
   owner.start("session", key.message, part, "a😀");
   owner.start("session", key.message, part, "a😀");
   assertEquals(owner.append("session", key.message, part.id, "\n"), true);
+  assertEquals(owner.openSource("session", key.message, part.id), "a😀\n");
+  owner.disconnect();
+  assertEquals(owner.openSource("session", key.message, part.id), undefined);
   owner.end("session", key.message, part, "corrected\n");
+  assertEquals(owner.openSource("session", key.message, part.id), undefined);
   assertEquals(owner.source("session", key.message, part.id), "corrected\n");
   assertEquals(owner.append("session", key.message, part.id, "orphan"), false);
   assertEquals(reports, [{

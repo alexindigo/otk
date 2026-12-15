@@ -376,6 +376,9 @@ test("OC2A4 shell stays non-LLM; commands prepare inputs before checkpointed sel
     sessionID: target.id,
     command: "fixture",
     arguments: "args",
+    // The configured native default already equals fake/scripted. Exercise a
+    // real selection effect so there is a checkpoint to inspect.
+    agent: "plan",
     model: { provider: "fake", model: "scripted" },
   }, op.context);
   assertEquals((commandReceipt as { state?: string })?.state, "unconfirmed");

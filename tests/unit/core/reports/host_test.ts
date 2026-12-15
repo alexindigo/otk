@@ -7,24 +7,33 @@ import type {
   CheckResult,
   MessageFact,
   ReportPort,
+  SessionFact,
   SessionID,
+  SessionIdentitiesResult,
 } from "@otk/contract";
-import type { Harness, HarnessSink } from "@otk/harness";
+import type { DigestPort, Harness, HarnessSink } from "@otk/harness";
 import {
   type ContentOp,
   derivedValue,
+  type HistoryEntry,
+  type ImageSource,
   knownDerived,
   type Message,
   type MessagePage,
   type OperationContext,
   OperationFailure,
   reduceMessage,
+  type TaskImagePage,
+  type TaskImagePageInput,
 } from "@otk/protocol";
+import { DigestBridge } from "../../../../core/digest/bridge.ts";
+import type { ReaderReadResult } from "../../../../core/digest/reader-generations.ts";
 import { decideDelivery } from "../../../../core/features/prompt-ledger/scheduler.ts";
 import { IndexStore } from "../../../../core/index/store.ts";
 import { hostContractAdapter } from "../../../../core/reports/host.ts";
 import { reportedReads } from "../../../../core/reports/reads.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
+import { cfg } from "../../../support/config.ts";
 
 const id = "tstv1-a" as SessionID;
 const child = "tstv1-b" as SessionID;
@@ -40,6 +49,110 @@ const session = {
 const environment = { id: "place", epoch: 1, facets: {} };
 const settings = { option: true };
 
+Deno.test("a hosted page uses its session fact without opening a separate session read", async function testPageSessionAuthority() {
+  let pointReads = 0;
+  const { harness, sink } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function readPage() {
+      return Promise.resolve({ items: [], page: { session } });
+    },
+    {
+      session() {
+        pointReads++;
+        return Promise.resolve({ session });
+      },
+    },
+  );
+  await harness.core.start(sink);
+  try {
+    const page = await harness.core.listMessages(id, {});
+    assertEquals(page.session.title, session.title);
+    assertEquals(pointReads, 0);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("a coherent cold page can advance its own rollback observation", async function testColdPageRollback() {
+  let current: SessionFact = {
+    ...session,
+    revert: { boundaryID: "cut", messageIDs: ["cut"], files: [] },
+  };
+  const { harness, sink, publication } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function readPage() {
+      return Promise.resolve({ items: [], page: { session: current } });
+    },
+  );
+  await harness.core.start(sink);
+  try {
+    const first = await harness.core.listMessages(id, {});
+    assertEquals(first.session.revert?.boundaryID, "cut");
+    current = session;
+    const restored = await harness.core.listMessages(id, {});
+    assertEquals(restored.session.revert, undefined);
+    assertEquals(restored.version.revision, first.version.revision + 1);
+    assertEquals(restored.version, publication.replay.version(id));
+    assertEquals(restored.from.epoch, restored.clock.epoch);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("live and queried session failures have the same presentation", async function testHostedFailureCoherence() {
+  const failure = {
+    revision: 1,
+    currentRequestID: "request",
+    observations: [{
+      id: "request",
+      source: "http" as const,
+      message: "Not admitted",
+      operation: undefined,
+    }],
+  };
+  const { harness, sink, calls, reporter, liveStream } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    {
+      session() {
+        return Promise.resolve({ session: { ...session, failure } });
+      },
+    },
+  );
+  await harness.core.start(sink);
+  try {
+    const stream = liveStream();
+    harness.core.subscriptions(id, 1);
+    reporter.sessions({ stream, upsert: [{ ...session, failure }] });
+    reporter.transcript({ stream, session: id, state: { failure } });
+    const state = (await harness.core.getSession(id)).errorState;
+    const row = calls.findLast(function upsert([kind]) {
+      return kind === "upsert";
+    })?.[1] as import("@otk/protocol").SessionMetadata;
+    assertEquals(state, row.attention.errorState);
+    const report = calls.findLast(function errorState([kind, , op]) {
+      return kind === "content" &&
+        (op as ContentOp | undefined)?.op === "session.error";
+    })?.[2] as Extract<ContentOp, { op: "session.error" }> | undefined;
+    assertEquals(state, report?.errorState);
+    assertEquals(state?.observations[0]?.message, "Not admitted");
+  } finally {
+    await harness.core.stop();
+  }
+});
+
 function fixture(
   check?: CheckResult,
   includeCapabilities = true,
@@ -52,6 +165,7 @@ function fixture(
   reads?: {
     session?: Adapter["sessions"]["get"];
     message?: Adapter["messages"]["get"];
+    scalars?: Adapter["messages"]["scalars"];
   },
   reader?: Parameters<typeof hostContractAdapter>[0]["reader"],
   digest?: Parameters<typeof hostContractAdapter>[0]["digest"],
@@ -146,6 +260,7 @@ function fixture(
       },
       messages: {
         get: reads?.message,
+        scalars: reads?.scalars,
         async list(input, call) {
           calls.push(["messages", input]);
           if (beforeMessages) await beforeMessages();
@@ -479,8 +594,9 @@ Deno.test("Hosted V2 an already-observed API revert is not invalidated again by 
   );
   const { core } = harness;
   function invalidations() {
-    return calls.filter(function invalidation([name]) {
-      return name === "invalidate";
+    return calls.filter(function invalidation([name, value]) {
+      return name === "invalidate" &&
+        (value as { sessionID?: string }).sessionID === id;
     }).length;
   }
   function revertOps() {
@@ -2091,7 +2207,7 @@ const recalled = {
   mode: "normal",
   parts: [{ kind: "text", text: "text" }],
   time: 3,
-};
+} satisfies HistoryEntry;
 const receipt = {
   state: "queued",
   message: "native",
@@ -2735,6 +2851,78 @@ Deno.test("contract hosting: restore settlement is separately declared", async f
   await f.harness.core.stop();
 });
 
+Deno.test("local prompt queue policy does not advertise a native inbox", async function testLocalPromptDelivery() {
+  const { harness, sink } = fixture(undefined, true, environment, {
+    "prompt.delivery": {
+      queue: "after-idle",
+      steer: false,
+      recall: "before-handoff",
+      interruptScope: "session-and-task-jobs",
+    },
+  });
+  await harness.core.start(sink);
+  try {
+    assertEquals(harness.capabilities.prompt?.delivery, {
+      queue: "after-idle",
+      steer: false,
+      recall: "before-handoff",
+      interruptScope: "session-and-task-jobs",
+      commandIdentity: true,
+      shellPrompt: true,
+    });
+    assertEquals(harness.capabilities.promptDelivery, undefined);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("contract hosting lists a child's live question from its parent's request scope", async function testHostedQuestionFamily() {
+  const index = new IndexStore();
+  const pulls: SessionID[] = [];
+  const { harness, sink, reporter, liveStream } = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      questions: {
+        list({ id }) {
+          pulls.push(id);
+          return Promise.resolve({ items: [] });
+        },
+        answer() {
+          return Promise.resolve({});
+        },
+      },
+    },
+  );
+  await harness.core.start({
+    ...sink,
+    retainedSessions: [],
+    index,
+    indexUpsert: index.upsertMetadata.bind(index),
+  });
+  try {
+    const stream = liveStream();
+    reporter.sessions({
+      stream,
+      upsert: [session, { ...session, id: child, parentID: id }],
+    });
+    reporter.requests({
+      stream,
+      session: child,
+      upsert: [{ kind: "question", id: "ask" }],
+    });
+    const questions = harness.capabilities.questions!;
+    const rows = await questions.listQuestions(id);
+    assertEquals(rows.map((row) => [row.id, row.sessionID]), [["ask", child]]);
+    reporter.requests({ stream, session: child, remove: ["ask"] });
+    assertEquals(await questions.listQuestions(id), []);
+    assertEquals(pulls, [id, id]);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
 Deno.test("contract hosting: project preparation checks before effect and preserves expected values", async function testProjectEdit() {
   const f = maximal(), op = operation(), { signal } = new AbortController();
   await f.harness.core.start(f.sink);
@@ -2761,6 +2949,29 @@ Deno.test("contract hosting: project preparation checks before effect and preser
     signal: op.signal,
   });
   await f.harness.core.stop();
+});
+
+Deno.test("contract hosting: project edits without expected values do not read a snapshot", async function testUnconditionalProjectEdit() {
+  const f = maximal(), op = operation();
+  await f.harness.core.start(f.sink);
+  try {
+    f.declare(["projects.native.read", "projects.native.edit"]);
+    const target = { projectID: "native-project", directory: "/work" };
+    const patch = { name: "after" };
+    const edit = await f.harness.capabilities.projectEdit!.prepare(
+      target,
+      patch,
+    );
+    assertEquals(f.captured, []);
+    assertEquals((await edit(op)).values.name, "after");
+    assertEquals(f.captured, [{
+      name: "projects.native.edit",
+      input: { workspace, projectID: target.projectID, patch },
+      signal: op.signal,
+    }]);
+  } finally {
+    await f.harness.core.stop();
+  }
 });
 
 Deno.test("contract hosting: creation and marker witness use the same task key", async function testCreateWitness() {
@@ -2855,12 +3066,114 @@ Deno.test("host checks before start, holds retained sessions and detaches", asyn
   assertEquals(harness.core.version, "42");
   assertEquals(calls, [
     ["check", { environment, settings }],
+    ["invalidate", { version: { generation: 1, revision: 0 } }],
     ["start", { environment, settings }],
     ["connection", "connected"],
     ["hold", { ids: [id] }],
   ]);
   await harness.core.stop();
   assertEquals(calls.at(-1), ["stop", { intent: "detach" }]);
+});
+
+Deno.test("a hosted start cannot replace a live sink or overlap teardown", async function testHostedStartOwnership() {
+  const { harness: { core }, sink, calls } = fixture();
+  const received: string[] = [];
+  const replacement = {
+    ...sink,
+    connection(state: Parameters<HarnessSink["connection"]>[0]) {
+      received.push(state);
+    },
+  };
+  await core.start(sink);
+  try {
+    await assertRejects(
+      () => core.start(replacement),
+      Error,
+      "already started",
+    );
+    const stop = core.stop();
+    assert(core.stop() === stop);
+    await assertRejects(
+      () => core.start(replacement),
+      Error,
+      "already started",
+    );
+    await stop;
+    assertEquals(received, []);
+    await core.start(replacement);
+    assertEquals(received, ["connected"]);
+    assertEquals(calls.filter(([name]) => name === "start").length, 2);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("retained terminal inventory does not hold the body transcript", async function testRetainedTerminalOnly() {
+  const { harness, sink, calls } = fixture();
+  await harness.core.start({
+    ...sink,
+    retainedSessions: [id, child],
+    retainedTerminalSessions: [child],
+  });
+  try {
+    assertEquals(
+      calls.find(function started([name]) {
+        return name === "start";
+      }),
+      ["start", { environment, settings, retainedSessions: [child] }],
+    );
+    assertEquals(
+      calls.find(function held([name]) {
+        return name === "hold";
+      }),
+      ["hold", { ids: [id] }],
+    );
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("a hosted start invalidates only its own transcript epoch before bootstrap", async function testHostStartEpoch() {
+  const first = fixture(), other = fixture();
+  const { harness, sink, publication, calls } = first;
+  const otherVersion = other.publication.replay.version(id);
+  const invalidate = sink.invalidate;
+  const cut = sink.bootstrapComplete;
+  const observed: string[] = [];
+  const target: HarnessSink = {
+    ...sink,
+    invalidate(value) {
+      invalidate(value);
+      observed.push("invalidate");
+    },
+    bootstrapComplete() {
+      cut();
+      observed.push("bootstrap");
+    },
+  };
+  try {
+    for (let generation = 1; generation <= 2; generation++) {
+      await harness.core.start(target);
+      first.reporter.sessions({
+        stream: first.liveStream(),
+        bootstrapped: true,
+      });
+      assertEquals(observed.splice(0), ["invalidate", "bootstrap"]);
+      assertEquals(publication.replay.version(id), { generation, revision: 0 });
+      assertEquals(other.publication.replay.version(id), otherVersion);
+      first.reporter.close({ stream: first.liveStream() });
+      assertEquals(observed, []);
+      await harness.core.stop();
+    }
+    assertEquals(
+      calls.filter(function isInvalidation([event]) {
+        return event === "invalidate";
+      }).length,
+      2,
+    );
+  } finally {
+    await harness.core.stop();
+  }
 });
 
 Deno.test("host start binds numbered content and the next start rebinds it", async function testLiveDeliveryBinding() {
@@ -2932,7 +3245,12 @@ Deno.test("a hosted adapter detaches and checks again when the place epoch chang
 Deno.test("host treats absent checks as present but refuses missing and unknown dependencies", async function testDependencyOutcomes() {
   const absent = fixture(undefined, false);
   await absent.harness.core.start(absent.sink);
-  assertEquals(absent.calls[0]?.[0], "start");
+  assertEquals(
+    absent.calls.slice(0, 2).map(function event([name]) {
+      return name;
+    }),
+    ["invalidate", "start"],
+  );
   assertEquals(absent.harness.capabilities, {});
   await absent.harness.core.stop();
   for (const state of ["missing", "unknown", "example.future"]) {
@@ -2951,6 +3269,191 @@ Deno.test("host treats absent checks as present but refuses missing and unknown 
           message: "Proof missing",
         }]]),
     ]);
+  }
+});
+
+Deno.test("host publishes page bodies before the scalar witness resolves", async function testPageScalarWitness() {
+  const held = Promise.withResolvers<void>();
+  const published = Promise.withResolvers<void>();
+  const order: string[] = [];
+  const boundary = {
+    turnID: "outside",
+    firstID: "previous-reply",
+    lastID: "reply",
+    complete: true,
+  };
+  const { harness, sink } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function list() {
+      order.push("list");
+      return Promise.resolve({
+        items: [{
+          id: "reply",
+          role: "assistant",
+          replyTo: "outside",
+          time: { created: 2 },
+          parts: [],
+        }],
+        page: { session },
+        scalarWitness: "native-page-cut",
+      });
+    },
+    {
+      async scalars(input) {
+        order.push("scalars");
+        assertEquals(input, { id, witness: "native-page-cut" });
+        await held.promise;
+        return {
+          page: {
+            activePrompt: { messageID: "outside", agent: "review" },
+            replyRanges: [boundary],
+            questionSteps: [{
+              messageID: "reply",
+              turnID: "outside",
+              timing: {
+                start: 2,
+                end: 4,
+                terminal: true,
+                source: "native",
+                busy: [],
+                waits: [],
+              },
+              questions: [{ callID: "ask" }],
+            }],
+          },
+        };
+      },
+    },
+  );
+  await harness.core.start(sink);
+  let resolved = false;
+  const reading = harness.core.listMessages(id, {
+    publish(page) {
+      order.push("publish");
+      assertEquals(page.items.map((row) => row.id), ["reply"]);
+      assertEquals(page.prompt, undefined);
+      published.resolve();
+    },
+  }).then(function resolve(page) {
+    resolved = true;
+    return page;
+  });
+  try {
+    await Promise.race([published.promise, reading]);
+    assertEquals(order, ["list", "publish", "scalars"]);
+    assertEquals(resolved, false);
+    held.resolve();
+    const page = await reading;
+    assertEquals(page.items.map((row) => row.id), ["reply"]);
+    assertEquals(page.prompt, { id: "outside", agent: "review" });
+    assertEquals(page.turns.outside.boundary, boundary);
+    assertEquals(page.questionTurns?.[0].calls, ["ask"]);
+    assertEquals(order, ["list", "publish", "scalars"]);
+  } finally {
+    held.resolve();
+    await reading.catch(function failed() {});
+    await harness.core.stop();
+  }
+});
+
+Deno.test("host rejects page scalars when their published capture is replaced", async function testRetiredPageScalars() {
+  const published = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const { harness, sink, publication } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function list() {
+      return Promise.resolve({
+        items: [],
+        page: { session },
+        scalarWitness: "retiring-cut",
+      });
+    },
+    {
+      async scalars() {
+        await held.promise;
+        return { page: { activePrompt: { messageID: "retired-prompt" } } };
+      },
+    },
+  );
+  await harness.core.start(sink);
+  const reading = harness.core.listMessages(id, {
+    publish() {
+      published.resolve();
+    },
+  });
+  try {
+    await Promise.race([published.promise, reading]);
+    publication.invalidate(id);
+    held.resolve();
+    await assertRejects(
+      () => reading,
+      DOMException,
+      "Transcript read superseded",
+    );
+  } finally {
+    held.resolve();
+    await reading.catch(function failed() {});
+    await harness.core.stop();
+  }
+});
+
+Deno.test("last viewer release keeps an admitted scalar read on its native baseline", async function testPageBorrowKeepsNativeBaseline() {
+  const held = Promise.withResolvers<void>();
+  const published = Promise.withResolvers<void>();
+  const { harness, calls, sink } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function list() {
+      return Promise.resolve({
+        items: [],
+        page: { session },
+        scalarWitness: "held-native-cut",
+      });
+    },
+    {
+      async scalars() {
+        await held.promise;
+        return { page: { activePrompt: { messageID: "native-prompt" } } };
+      },
+    },
+  );
+  const { core } = harness;
+  await core.start(sink);
+  core.subscriptions(id, 1);
+  const reading = core.listMessages(id, {
+    publish() {
+      core.subscriptions(id, 0);
+      published.resolve();
+    },
+  });
+  function nativeDemand() {
+    return calls.filter(function changesDemand([event]) {
+      return event === "hold" || event === "release";
+    });
+  }
+  try {
+    await Promise.race([published.promise, reading]);
+    assertEquals(nativeDemand(), [["hold", { ids: [id] }]]);
+    held.resolve();
+    assertEquals((await reading).prompt?.id, "native-prompt");
+    assertEquals(nativeDemand(), [["hold", { ids: [id] }], ["release", {
+      ids: [id],
+    }]]);
+  } finally {
+    held.resolve();
+    await reading.catch(function failed() {});
+    await core.stop();
   }
 });
 
@@ -3052,6 +3555,370 @@ Deno.test("host keeps terminal-only retention scalar and owns digest demand", as
     ], ["release", "view"]]);
   } finally {
     await core.stop();
+  }
+});
+
+Deno.test("host uses the declared digest identities and falls back only when unsupported", async function testHostedDigestIdentities() {
+  const ids = [child, id];
+  const value: SessionIdentitiesResult = {
+    items: [{
+      id: child,
+      workspace: { kind: "directory", path: "/worker" },
+      parentID: id,
+    }, { id, workspace }],
+  };
+  let response: ReaderReadResult | Error = { served: true, value };
+  const late = Promise.withResolvers<ReaderReadResult>();
+  const canceled = new AbortController();
+  const { signal } = new AbortController();
+  let workerReads = 0;
+  const { harness, sink, calls } = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "index.background": {
+        reads: ["sessions.identities"],
+        setup() {
+          return Promise.resolve({ setup: {} });
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      scope() {},
+      release() {},
+      readMember(request, owned) {
+        assertEquals(request, {
+          member: "sessions.identities",
+          input: { ids },
+        });
+        workerReads++;
+        if (owned === canceled.signal) return late.promise;
+        assert(owned === signal);
+        return response instanceof Error
+          ? Promise.reject(response)
+          : Promise.resolve(response);
+      },
+    },
+  );
+  const { core } = harness;
+  function foregroundCalls() {
+    return calls.filter(function identities([name]) {
+      return name === "identities";
+    });
+  }
+  await core.start(sink);
+  try {
+    assertEquals(await core.identities(ids, signal), [
+      { id: child, directory: "/worker", parentID: id },
+      { id, directory: "/work" },
+    ]);
+    assertEquals(foregroundCalls(), []);
+
+    response = { served: true, value: { items: [] } };
+    assertEquals(await core.identities(ids, signal), []);
+    assertEquals(foregroundCalls(), []);
+
+    response = { served: false };
+    assertEquals(await core.identities(ids, signal), [
+      { id, directory: "/work" },
+      { id: child, directory: "", parentID: id },
+    ]);
+    assertEquals(foregroundCalls(), [["identities", { ids }, signal]]);
+
+    const failure = new Error("Identity source unavailable");
+    response = failure;
+    assert(await assertRejects(() => core.identities(ids, signal)) === failure);
+
+    const pending = core.identities(ids, canceled.signal);
+    assertEquals(workerReads, 5);
+    canceled.abort();
+    late.resolve({ served: false });
+    assert(await assertRejects(() => pending) === canceled.signal.reason);
+    assert(
+      await assertRejects(() => core.identities(ids, canceled.signal)) ===
+        canceled.signal.reason,
+    );
+    assertEquals(workerReads, 5);
+    assertEquals(foregroundCalls(), [["identities", { ids }, signal]]);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("host dispatches keyed digest image reads without retrying empty or failed attachments", async function testHostedDigestImages() {
+  const background = {
+    reads: ["images.list", "images.attachment"],
+    setup() {
+      return Promise.resolve({ setup: {} });
+    },
+  };
+  const digest = new DigestBridge({
+    provider: "fixture",
+    statePath: "unused",
+    policy: cfg().digest,
+    background,
+    publish() {},
+  });
+  const { signal } = new AbortController();
+  const pageInput: TaskImagePageInput = {
+    id,
+    source: "tool",
+    before: [8, "prior", "tool:tool1:0"],
+    limit: 2,
+    filter: "screen",
+  };
+  const gallery: TaskImagePage = {
+    id,
+    count: 5,
+    complete: false,
+    next: [7, "current", "tool:tool2:0"],
+    items: [1, 0].map(function item(ordinal): TaskImagePage["items"][number] {
+      return {
+        messageID: "current",
+        partID: `tool:tool2:${ordinal}`,
+        source: "tool",
+        name: `screen-${ordinal}.png`,
+        mime: "image/png",
+        created: 42,
+        path: `/work/screen-${ordinal}.png`,
+        size: 4,
+        tool: "read",
+        agent: "build",
+        text: "screen evidence",
+      };
+    }),
+  };
+  const request = { sessionID: id, ...oldRef, maxBytes: 8 };
+  const part = { ...uploaded, kind: "file", source: "upload" } as const;
+  const workerFailure = new OperationFailure(
+    "unavailable",
+    "worker",
+    undefined,
+  );
+  const workerReads: unknown[][] = [];
+  digest.read = (function read(kind, input, options) {
+    workerReads.push([kind, input]);
+    assert(options.signal === signal);
+    assertEquals(options.priority, "user");
+    if (kind === "images.list") return Promise.resolve(gallery);
+    if (kind !== "images.attachment") throw new Error("Unexpected worker read");
+    const { partID } = input as typeof request;
+    if (partID === "missing") return Promise.resolve([]);
+    if (partID === "failed") return Promise.reject(workerFailure);
+    return Promise.resolve([{ ref: oldRef, part }]);
+  }) as DigestPort["read"];
+  const foreground: string[] = [];
+  const { harness, sink } = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "index.background": background,
+      images: {
+        list() {
+          foreground.push("images.list");
+          return Promise.resolve({ items: [], count: 0, complete: true });
+        },
+        attachment() {
+          foreground.push("images.attachment");
+          return Promise.resolve({ attachment: uploaded });
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    digest,
+  );
+  await harness.core.start(sink);
+  try {
+    const images = harness.capabilities.images!;
+    assertEquals(await images.list(pageInput, signal), gallery);
+    assertEquals(
+      await images.list(
+        { ...pageInput, source: "other" as ImageSource },
+        signal,
+      ),
+      { id, count: 0, complete: false, items: [], unsupported: true },
+    );
+    assertEquals(await images.attachment(request, signal), oldUpload);
+    const missing = { ...request, partID: "missing" };
+    const failed = { ...request, partID: "failed" };
+    assertEquals(await images.attachment(missing, signal), null);
+    assert(
+      await assertRejects(() => images.attachment(failed, signal)) ===
+        workerFailure,
+    );
+    assertEquals(
+      await digest.readMember({ member: "history.list", input: {} }, signal),
+      { served: false },
+    );
+    assertEquals(workerReads, [
+      ["images.list", pageInput],
+      ["images.attachment", request],
+      ["images.attachment", missing],
+      ["images.attachment", failed],
+    ]);
+    assertEquals(foreground, []);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("host uses digest history, validates entire attachment batches, and falls back only on decline", async function testHostedDigestHistory() {
+  const background = {
+    reads: [
+      "history.entry",
+      "history.list",
+      "history.attachment",
+      "history.attachments",
+    ],
+    setup() {
+      return Promise.resolve({ setup: {} });
+    },
+  };
+  const digest = new DigestBridge({
+    provider: "fixture",
+    statePath: "unused",
+    policy: cfg().digest,
+    background,
+    publish() {},
+  });
+  const path = { kind: "file", source: "path", path: "notes.txt" } as const;
+  const entry: HistoryEntry = {
+    input: "read notes",
+    mode: "normal",
+    time: 1,
+    parts: [
+      path,
+      { ...path, range: { start: 3 } },
+      { ...path, range: { start: 3, end: 3 } },
+    ],
+  };
+  const part = { ...uploaded, kind: "file", source: "upload" } as const;
+  const first = {
+    ref: { messageID: "first-message", partID: "first-part" },
+    part: { ...part, name: "first.png", dataBase64: "Yg==" },
+  };
+  const second = { ref: oldRef, part };
+  const refs = [first.ref, second.ref];
+  const workerFailure = new OperationFailure(
+    "unavailable",
+    "history.worker",
+    undefined,
+  );
+  const { signal } = new AbortController();
+  const workerReads: unknown[][] = [];
+  let items = [first, second];
+  digest.read = (function read(kind, input, options) {
+    workerReads.push([kind, input]);
+    assert(options.signal === signal);
+    assertEquals(options.priority, "user");
+    switch (kind) {
+      case "history.entries": {
+        const { keys } = input as { keys: { messageID: string }[] };
+        switch (keys[0].messageID) {
+          case "found":
+            return Promise.resolve([entry]);
+          case "missing":
+            return Promise.resolve([]);
+          case "failed":
+            return Promise.reject(workerFailure);
+        }
+        break;
+      }
+      case "history.list":
+        return Promise.resolve([entry]);
+      case "history.attachments":
+        return Promise.resolve(items);
+    }
+    throw new Error("Unexpected history worker read");
+  }) as DigestPort["read"];
+  const foreground: string[] = [];
+  const { harness, sink } = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "index.background": background,
+      history: {
+        entry() {
+          foreground.push("history.entry");
+          return Promise.resolve({ entry: recalled });
+        },
+        list() {
+          throw new Error("History list fell back");
+        },
+        attachment() {
+          throw new Error("Exact history attachment fell back");
+        },
+        attachments() {
+          throw new Error("History attachment batch fell back");
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    digest,
+  );
+  await harness.core.start(sink);
+  try {
+    const history = harness.capabilities.history!;
+    assertEquals(await history.entry(id, "found", signal), entry);
+    assertEquals(await history.entry(id, "missing", signal), undefined);
+    assertEquals(await history.listHistory(signal, "/work"), [entry]);
+    assertEquals(await history.attachments([], signal), []);
+    assertEquals(await history.attachments(refs, signal), [first, second]);
+    items = [second];
+    assertEquals(await history.attachment(second.ref, signal), part);
+
+    for (const invalid of [[first], [second, first], [first, second, second]]) {
+      items = invalid;
+      await assertRejects(
+        () => history.attachments(refs, signal),
+        Error,
+        "Recalled attachment identities changed",
+      );
+    }
+    items = [first];
+    await assertRejects(
+      () => history.attachment(second.ref, signal),
+      Error,
+      "Recalled attachment identities changed",
+    );
+    assert(
+      await assertRejects(() => history.entry(id, "failed", signal)) ===
+        workerFailure,
+    );
+    assertEquals(foreground, []);
+
+    background.reads = background.reads.filter(
+      (name) => name !== "history.entry",
+    );
+    assertEquals(await history.entry(id, "fallback", signal), recalled);
+    assertEquals(foreground, ["history.entry"]);
+    assertEquals(workerReads, [
+      ["history.entries", { keys: [{ sessionID: id, messageID: "found" }] }],
+      ["history.entries", { keys: [{ sessionID: id, messageID: "missing" }] }],
+      ["history.list", { directory: "/work" }],
+      ["history.attachments", { refs }],
+      ["history.attachments", { refs: [second.ref] }],
+      ["history.attachments", { refs }],
+      ["history.attachments", { refs }],
+      ["history.attachments", { refs }],
+      ["history.attachments", { refs: [second.ref] }],
+      ["history.entries", { keys: [{ sessionID: id, messageID: "failed" }] }],
+    ]);
+  } finally {
+    await harness.core.stop();
   }
 });
 
@@ -3298,4 +4165,96 @@ Deno.test("host maps prompt, permissions, model and agent lists, creation and su
     idempotencyKey: '["client","intent-key"]',
   }]);
   await core.stop();
+});
+
+Deno.test("unscoped snapshotMessages succeeds with catchup when seq advances on same version and epoch", async function testUnscopedSnapshotSeqAdvance() {
+  const f = fixture(undefined, true, environment, {
+    "messages.snapshot": {
+      snapshot() {
+        // Advance seq via a live part update while snapshot is in flight.
+        f.reporter.transcript({
+          stream: f.liveStream(),
+          session: id,
+          upsert: {
+            parts: [{
+              message: "record",
+              part: { id: "p1", kind: "text", text: "live update" },
+            }],
+          },
+        });
+        return Promise.resolve({
+          items: [{
+            id: "record",
+            role: "assistant",
+            time: { created: 1 },
+            parts: [{ id: "p1", kind: "text", text: "old" }],
+          }],
+          page: { session },
+        });
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  try {
+    const liveStream = f.liveStream();
+    f.harness.core.subscriptions(id, 1);
+    f.reporter.transcript({
+      stream: liveStream,
+      session: id,
+      snapshot: {
+        messages: [{
+          id: "record",
+          role: "assistant",
+          time: { created: 1 },
+          parts: [{ id: "p1", kind: "text", text: "old" }],
+        }],
+      },
+    });
+    const page = await f.harness.core.snapshotMessages!(id, {});
+    assertEquals(page.items.map((m) => m.id), ["record"]);
+    assert(page.clock.seq > page.from.seq);
+    assert(page.catchup.length > 0);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("reportedPageRead keeps already-published body page when scalar enrichment fails", async function testScalarFailureAfterPublish() {
+  const published = Promise.withResolvers<void>();
+  const { harness, sink } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function list() {
+      return Promise.resolve({
+        items: [{
+          id: "reply",
+          role: "assistant" as const,
+          time: { created: 1 },
+          parts: [{ id: "p", kind: "text" as const, text: "body" }],
+        }],
+        page: { session },
+        scalarWitness: "failing-scalars",
+      });
+    },
+    {
+      scalars() {
+        return Promise.reject(new Error("scalar backend failed"));
+      },
+    },
+  );
+  await harness.core.start(sink);
+  try {
+    const page = await harness.core.listMessages(id, {
+      publish() {
+        published.resolve();
+      },
+    });
+    await published.promise;
+    assertEquals(page.items.map((row) => row.id), ["reply"]);
+  } finally {
+    await harness.core.stop();
+  }
 });

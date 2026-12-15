@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { DatabaseSync } from "node:sqlite";
-import { cachedStatements } from "@otk/harness";
+import { cachedStatements, exactHistoryAttachments } from "@otk/harness";
 import {
   type AttachmentPolicy,
   type DiagnosticSink,
@@ -364,14 +364,7 @@ export class History implements HistoryCapability {
     const items = refs.length
       ? await this.#read("history.attachments", { refs }, signal)
       : [];
-    if (
-      items.length !== refs.length ||
-      items.some((item, i) =>
-        item.ref.messageID !== refs[i].messageID ||
-        item.ref.partID !== refs[i].partID
-      )
-    ) throw new Error("Recalled attachment identities changed");
-    return items;
+    return exactHistoryAttachments(refs, items);
   }
   async attachment(
     ref: HistoryAttachmentRef,

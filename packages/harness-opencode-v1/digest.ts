@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { DigestImages } from "@otk/harness";
 import {
-  v1ApiImageAttachment,
+  readV1ImageAttachment,
   v1ImageFacts,
   v1SqlImageAttachment,
   v1SqlImageFacts,
@@ -87,9 +87,12 @@ export function indexBackground(
     reads: [
       "sessions.identities",
       "history.list",
+      "history.entry",
+      "history.attachment",
       "history.attachments",
       "images.list",
       "images.attachment",
+      "usage.get",
     ],
   };
 }
@@ -352,22 +355,14 @@ export class OpencodeV1DigestSink implements DigestSink {
           return v1SqlImageAttachment(native.db, input);
         }
         try {
-          const message = await this.#messages.get(
-            input.sessionID,
-            input.messageID,
-            signal,
-            undefined,
+          return await readV1ImageAttachment(
+            this.#messages,
+            input,
             this.cfg.attachments.maxbytes,
+            signal,
           );
+        } finally {
           check();
-          return v1ApiImageAttachment(message, input);
-        } catch (error) {
-          check();
-          if (
-            error instanceof NativeRequestFailure &&
-            error.code === "resource.missing"
-          ) return [];
-          throw error;
         }
       },
       "supervision.delivered": ({ ids, targets }, signal) => {

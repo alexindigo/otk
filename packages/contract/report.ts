@@ -31,6 +31,8 @@ export type ReportedCapabilityName = string & {
 /** Design section 2: optional diagnostic label. @implementedBy adapter */
 export interface ReportOpenInput {
   label?: string;
+  /** This opens a new native instance epoch within the current adapter start. */
+  instanceRestarted?: true;
 }
 
 /** Design section 2: the only result returned by the port. @implementedBy otk */

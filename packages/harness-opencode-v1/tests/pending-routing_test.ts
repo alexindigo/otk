@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { type DigestPort, SessionIndex } from "@otk/harness";
 import type { ContentOp, SessionMetadata } from "@otk/protocol";
-import { OpencodeV1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import { sourceRef } from "../records.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
@@ -16,25 +13,9 @@ import { hydratedFacts } from "../hydrated-facts.ts";
 
 /** One adapter whose routing metadata is current or unavailable. */
 test("V1 storage failure cannot veto permission or question retirement", async () => {
-  const f = await routedAdapter(false);
-  const saved = new Map<string, string>();
   let full = false;
-  f.adapter.storage({
-    get: (key) => saved.get(key),
-    set: (key, value) => {
-      if (full) throw new Error("disk full");
-      saved.set(key, value);
-    },
-    delete: (key) => {
-      saved.delete(key);
-    },
-    scan: ({ prefix, after, limit }) =>
-      [...saved].filter(([key]) =>
-        key.startsWith(prefix) && (!after || key > after)
-      ).sort(([a], [b]) => a.localeCompare(b)).slice(0, limit).map((
-        [key, value],
-      ) => ({ key, value })),
-    transaction: (run) => run(),
+  const f = await routedAdapter(false, function checkWrite(key) {
+    if (full && key.startsWith("records/")) throw new Error("disk full");
   });
   try {
     f.emit("permission.asked", {
@@ -84,7 +65,7 @@ test("V1 storage failure cannot veto permission or question retirement", async (
     // This fixture deliberately supplies no transcript read; local retry precedes that read.
     await assertRejects(() => f.adapter.core.listMessages(f.child.id, {}));
     assertEquals(
-      [...saved.keys()].filter((key) => key.startsWith("records/timeline/"))
+      [...f.records.keys()].filter((key) => key.startsWith("records/timeline/"))
         .length,
       2,
     );
@@ -147,7 +128,10 @@ test("digest child deletion publishes retirement to the parent's pending project
     await f.adapter.core.stop();
   }
 });
-async function routedAdapter(unavailable: boolean) {
+async function routedAdapter(
+  unavailable: boolean,
+  checkWrite?: (key: string) => void,
+) {
   const index = new SessionIndex();
   const parent: SessionMetadata = {
     id: "opcv1-parent",
@@ -180,6 +164,7 @@ async function routedAdapter(unavailable: boolean) {
       return Promise.resolve({ value: records.get(key) });
     },
     put({ key, value }) {
+      checkWrite?.(key);
       records.set(key, structuredClone(value));
       return Promise.resolve({});
     },
@@ -187,10 +172,21 @@ async function routedAdapter(unavailable: boolean) {
       records.delete(key);
       return Promise.resolve({});
     },
-    scan() {
-      throw new Error("Routing metadata is hydrated by exact key");
+    scan({ prefix, cursor, limit }) {
+      if (!prefix?.startsWith("records/")) {
+        throw new Error("Routing metadata is hydrated by exact key");
+      }
+      const keys = [...records.keys()].filter((key) =>
+        key.startsWith(prefix) && (!cursor || key > cursor)
+      ).sort();
+      const page = keys.slice(0, limit ?? keys.length);
+      return Promise.resolve({
+        items: page.map((key) => ({ key, value: records.get(key) })),
+        cursor: keys.length > page.length ? page.at(-1) : undefined,
+      });
     },
     batch({ writes }) {
+      for (const { key } of writes) checkWrite?.(key);
       for (const write of writes) {
         if (write.kind === "delete") records.delete(write.key);
         else records.set(write.key, structuredClone(write.value));
@@ -242,10 +238,9 @@ async function routedAdapter(unavailable: boolean) {
     deleteIntent: () => Promise.resolve(),
   };
   let stream!: ReadableStreamDefaultController<Uint8Array>, ready = false;
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
-    { ...cfg(), context: { storage: factStorage } },
-    testPublication(cfg().messages),
+  const config = cfg();
+  const declared = registration(
+    config,
     (input, init) => {
       const path = new URL(String(input)).pathname;
       if (path === "/global/health") {
@@ -277,6 +272,12 @@ async function routedAdapter(unavailable: boolean) {
     digest,
     (_level, message) => diagnostics.push(message),
   );
+  const adapter = hostedRegistration(
+    declared,
+    config.messages,
+    undefined,
+    factStorage,
+  );
   const emit = (type: string, properties: Record<string, unknown>) =>
     stream.enqueue(
       new TextEncoder().encode(
@@ -306,7 +307,17 @@ async function routedAdapter(unavailable: boolean) {
     await adapter.core.stop();
     throw error;
   }
-  return { adapter, emit, ops, index, parent, child, hydrated, diagnostics };
+  return {
+    adapter,
+    emit,
+    ops,
+    index,
+    parent,
+    child,
+    hydrated,
+    diagnostics,
+    records,
+  };
 }
 
 for (const unavailable of [false, true]) {

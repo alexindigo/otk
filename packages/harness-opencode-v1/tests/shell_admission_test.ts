@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { loadServiceConfig } from "../../../core/config/loader.ts";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import { requireCapability } from "@otk/harness";
 import type { Session } from "../types.ts";
 import type { ContentOp } from "@otk/protocol";
@@ -85,11 +82,9 @@ for (const method of ["shell", "command"] as const) {
         release = resolve;
       });
     };
-    const adapter = withTestReports(
-      Opencode1Adapter,
-      cfg,
-      testPublication(cfg.messages),
-      fetcher,
+    const adapter = hostedRegistration(
+      registration(cfg, fetcher),
+      cfg.messages,
     );
     try {
       await adapter.core.start({
@@ -211,11 +206,9 @@ for (const method of ["shell", "command"] as const) {
           }, { once: true });
         });
       };
-      const adapter = withTestReports(
-        Opencode1Adapter,
-        cfg,
-        testPublication(cfg.messages),
-        fetcher,
+      const adapter = hostedRegistration(
+        registration(cfg, fetcher),
+        cfg.messages,
       );
       const ops: ContentOp[] = [];
       try {

@@ -109,10 +109,9 @@ here. Depends only on `@otk/protocol`, `@otk/content` and `@otk/harness` plus
 the existing pinned standard path library and Node SQLite.
 
 ```ts
-import type { Harness } from "@otk/harness";
-import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
+import { registration } from "@otk/harness-opencode-v1";
 
-const harness: Harness = new OpencodeV1Adapter({
+const adapter = registration({
   harness: {
     url: "http://127.0.0.1:4097",
     username: "opencode",
@@ -148,21 +147,8 @@ const harness: Harness = new OpencodeV1Adapter({
     recoverypending: 128,
   },
 });
-try {
-  await harness.core.start({
-    connection: (state) => console.log(state),
-    indexReset: (sessions) => console.table(sessions),
-    indexUpsert: (session) => console.log(session),
-    indexRemove: (id) => console.log("removed", id),
-    content: () => {},
-    bootstrapComplete: () => {},
-    invalidate: () => {},
-  });
-  // Keep the consumer alive while observing the index stream.
-  await new Promise((resolve) => setTimeout(resolve, 5000));
-} finally {
-  await harness.core.stop();
-}
+// Pass the registration to a contract host, or call adapter.create(context)
+// with your own Context and a ReportPort that consumes the adapter's reports.
 ```
 
 Run a consumer with Deno's network/read/environment permissions and
@@ -170,11 +156,10 @@ Run a consumer with Deno's network/read/environment permissions and
 OTK sidecar is required; start a stock server separately. Empty `db` resolves
 through `XDG_DATA_HOME`/`HOME` using the native default. There are no sidecar
 auth/state inputs. Optional capabilities are implemented in feature-owned
-modules and share one session-directory resolver. Use `core` for
-lifecycle/session queries and `capabilities.<name>` for optional operations. The
-adapter exposes the same honest optional capability map as `Harness`; consumers
-check or `requireCapability` at their operation boundary. Augmenting the open
-protocol contract never promises that this stock adapter installs that port.
+modules and share one session-directory resolver. Use the instance's lifecycle,
+`sessions` and `messages` for required operations. Check `capabilities` before
+using optional operations. OTK hosts this registration via
+`hostContractAdapter`.
 
 `sessionActions.rename` resolves the target's directory and sends native
 `PATCH /session/{id}` with `{title}`, returning the neutral mapped session. The
@@ -508,29 +493,27 @@ it does not pretend that the provider changed. Already-current consumers can
 ignore a delayed or duplicate invalidation at the same version.
 
 The public entry also exposes native raw types, mapping utilities, `Client`,
-`HttpFailure`, `History`, `BootstrapDb`, SSE/watchdog utilities and
-`TaskProgress` for native integrations. Cross-package imports always use this
-entry.
+`HttpFailure`, `History`, `BootstrapDb` and SSE/watchdog utilities.
+Cross-package imports always use this entry.
 
-`TaskProgress` is a synchronous link/decorate owner with injected summary peek,
-priority-hint, subscription and narrow content-publication ports. It accepts no
-native reader and has no polling timer. Shipped progress comes from the existing
-worker's native digest feature v2: bounded set-oriented helper-tool projections,
-scalar private baselines/generations, authoritative stale-row sweep and atomic
-neutral helper publication. API fallback extracts the same scalar fields one
-bounded page at a time. Ordinary usage/header jobs project only scalar clocks,
-never part bodies. Helpers discovered outside OTK and explicit task references
-follow the same path. Without an injected digest, standalone adapters publish
-unavailable progress immediately rather than privately scan child history.
-`TaskCall` exposes `progress` instead of `currentTool`/`toolCount`;
-helper-derived time never rewrites its native completion clock.
-`requestHelper(id, changed)` owns provider-private hint admission and
-`invalidateHelper(id)` marks an authoritative sweep dirty. The worker
-composition does not inspect the sink's private checkpoint tables. After
-backfill, SQL helper jobs reconcile only the changed message identities,
-including authoritative tool removals; priority-only hints preserve those keys.
-Lost fine-grained keys fall back to a complete bounded generation, and API
-fallback continues through bounded native collection pages.
+OTK's report bridge owns helper links, demand and progress patches. It only
+publishes changes to visible progress. Native worker summaries come from bounded
+set-oriented helper-tool projections, scalar private baselines/generations,
+authoritative stale-row sweep and atomic neutral helper publication. API
+fallback extracts the same scalar fields one bounded page at a time. Ordinary
+usage/header jobs project only scalar clocks, never part bodies. Helpers
+discovered outside OTK and explicit task references follow the same path.
+Without an injected digest, standalone adapters publish unavailable progress
+immediately rather than privately scan child history. `TaskCall` exposes
+`progress` instead of `currentTool`/`toolCount`; helper-derived time never
+rewrites its native completion clock. `requestHelper(id, changed)` owns
+provider-private hint admission and `invalidateHelper(id)` marks an
+authoritative sweep dirty. The worker composition does not inspect the sink's
+private checkpoint tables. After backfill, SQL helper jobs reconcile only the
+changed message identities, including authoritative tool removals; priority-only
+hints preserve those keys. Lost fine-grained keys fall back to a complete
+bounded generation, and API fallback continues through bounded native collection
+pages.
 
 The standalone sessions consumer and stock-server test are in `tests/reuse/` at
 the workspace root. Run `deno task test:reuse` in the dedicated OTK guest.

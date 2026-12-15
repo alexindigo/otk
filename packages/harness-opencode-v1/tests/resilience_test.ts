@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { opencodeV1SessionID as ids } from "../ids.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
@@ -13,11 +11,11 @@ import { emptyContent, reduce } from "@otk/client";
 import { IndexStore } from "../../../core/index/store.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import { Attention } from "../attention.ts";
 import { consumeEvents } from "../events.ts";
 import { AgentColors } from "../agents.ts";
 import { Client, NativeRequestFailure } from "../client.ts";
-import { MessageRecovery } from "../recovery.ts";
 import { mapIndex } from "../map.ts";
 import { diagnosticsLog } from "../../../core/diagnostics-log.ts";
 import type { Info, Session } from "../types.ts";
@@ -63,6 +61,7 @@ async function recording(
   replaybytes?: number,
   retainedSessions: readonly string[] = [],
   retainedTerminalSessions: readonly string[] = [],
+  initialHold = true,
 ) {
   const settings = cfg();
   if (recoverypending !== undefined) {
@@ -101,6 +100,9 @@ async function recording(
     if (url.pathname === "/permission" || url.pathname === "/question") {
       return Promise.resolve(Response.json([]));
     }
+    if (resyncs.length < streams && url.pathname.endsWith("/message")) {
+      return Promise.resolve(Response.json([]));
+    }
     assertEquals(url.pathname, "/global/event");
     streams++;
     return Promise.resolve(
@@ -119,15 +121,29 @@ async function recording(
       ),
     );
   };
-  const adapter = withTestReports(
-    Opencode1Adapter,
-    settings,
+  let native!: Opencode1Adapter;
+  const hosted = hostedRegistration(
+    {
+      ...registration(settings, fetcher, undefined, diagnostic),
+      create(context) {
+        native = new Opencode1Adapter(
+          { ...settings, context, report: context.report },
+          fetcher,
+          undefined,
+          diagnostic,
+        );
+        return native;
+      },
+    },
+    settings.messages,
     buffers,
-    fetcher,
-    undefined,
-    diagnostic,
   );
-  adapter.core.subscriptions("opcv1-root", 1);
+  const adapter = Object.assign(hosted, {
+    live: hosted.contract.capabilities!["sessions.live"]!,
+    source: hosted.contract.capabilities!.source!,
+  });
+  if (initialHold) adapter.core.subscriptions("opcv1-root", 1);
+  else buffers.subscriptions("opcv1-root", 1);
   await adapter.core.start({
     index,
     retainedSessions,
@@ -153,7 +169,7 @@ async function recording(
       JSON.stringify({ directory: "/project", payload: { type, properties } }),
     );
   send("server.connected");
-  if (!delayed) await wait(() => resets === 1);
+  if (!delayed) await wait(() => resyncs.length === 1);
   let barrier = 0;
   const drain = async () => {
     const attempt = ++barrier;
@@ -165,6 +181,7 @@ async function recording(
   };
   return {
     adapter,
+    native,
     buffers,
     index,
     ops,
@@ -223,7 +240,7 @@ test("adapter reports ignored event types once and retains per-type counts", asy
         "harness event ignored: native.other",
       ],
     );
-    assertEquals([...record.adapter.ignoredEvents], [["native.unknown", 5], [
+    assertEquals([...record.native.ignoredEvents], [["native.unknown", 5], [
       "native.other",
       3,
     ]]);
@@ -434,13 +451,16 @@ test("optional color retries retain independent subscribers and cleared generati
 
 test("held agent decoration never gates live headers and late colors invalidate only their subscribed directory", async () => {
   const held = Promise.withResolvers<Response>();
+  let readingPage = false;
   const record = await recording((url) => {
     if (url.pathname === "/agent") return held.promise;
     if (url.pathname === "/session/root") {
       return Promise.resolve(Response.json(session("root")));
     }
     if (url.pathname === "/session/root/message") {
-      return Promise.resolve(Response.json([{ info: info(), parts: [] }]));
+      return Promise.resolve(
+        Response.json(readingPage ? [{ info: info(), parts: [] }] : []),
+      );
     }
   });
   try {
@@ -467,6 +487,7 @@ test("held agent decoration never gates live headers and late colors invalidate 
     const live = content.messages.find((message) => message.id === "msg_live");
     assert(live && live.role !== "context");
     assertEquals(live.agentColor, "#123456");
+    readingPage = true;
     const snapshot =
       (await record.adapter.core.listMessages("opcv1-root", {})).items[0];
     assert(snapshot.role !== "context");
@@ -474,45 +495,6 @@ test("held agent decoration never gates live headers and late colors invalidate 
   } finally {
     held.resolve(Response.json([]));
     await record.adapter.core.stop();
-  }
-});
-
-test("recovery coalesces parts within one message and cancels scheduled reads before they start", async () => {
-  let reads = 0, release!: () => void;
-  const held = new Promise<void>((resolve) => release = resolve);
-  const received: string[][] = [];
-  const recovery = new MessageRecovery({
-    concurrency: 2,
-    pending: 128,
-    wanted: () => true,
-    read: async () => {
-      reads++;
-      await held;
-      return { info: info(), parts: [] };
-    },
-    emit: (_id, _snapshot, parts) => received.push([...parts]),
-    state: () => {},
-    reconcile: () => {},
-    failed: (error) => {
-      throw error;
-    },
-  });
-  try {
-    recovery.touch("root", "cancelled", "first");
-    recovery.release("root");
-    await new Promise((resolve) => setTimeout(resolve, 75));
-    assertEquals(reads, 0);
-    recovery.touch("root", "msg_live", "first");
-    recovery.touch("root", "msg_live", "second");
-    await wait(() => reads === 1);
-    recovery.part("msg_live", "first", "root");
-    release();
-    await wait(() => received.length === 1);
-    assertEquals(received, [["second"]]);
-    assertEquals(reads, 1);
-  } finally {
-    release();
-    await recovery.stop();
   }
 });
 
@@ -701,13 +683,15 @@ test("unseeded record deltas acquire one authoritative replacement instead of dr
 
 test("reconnect takes one replacement checkpoint despite more deltas and authoritative updates end recovery", async () => {
   let reads = 0, collections = 0, inFlight = 0, maximum = 0;
+  let bootstraps = 0, recovery = false;
   let release!: () => void;
   const held = new Promise<void>((resolve) => release = resolve);
   const checkpoint = "Before reconnect\nHeld tail";
   let text = checkpoint;
   const record = await recording((url, options) => {
     if (/\/message$/.test(url.pathname)) {
-      collections++;
+      if (recovery) collections++;
+      else bootstraps++;
       return Promise.resolve(Response.json([]));
     }
     if (url.pathname.includes("/message/")) {
@@ -743,7 +727,9 @@ test("reconnect takes one replacement checkpoint despite more deltas and authori
     record.disconnect();
     await wait(() => record.streams() === 2);
     record.send("server.connected");
-    await wait(() => record.resets() === 2);
+    await wait(() => record.resyncs.length === 2);
+    assertEquals(bootstraps, 2, "Each held stream starts with its native cut");
+    recovery = true;
     for (let i = 0; i < 50; i++) delta();
     await wait(() => reads === 1);
     text = "Authoritative after fifty more deltas";
@@ -903,6 +889,7 @@ test("held V1 reply resumes from a snapshot before buffered reconnect appends", 
   const cut = "Before reconnect\n";
   const suffix = "After reconnect\n";
   const snapshot = Promise.withResolvers<Response>();
+  let reconnecting = false;
   const record = await recording(
     (url) => {
       if (url.pathname === "/session/root/message/msg_live") {
@@ -912,6 +899,7 @@ test("held V1 reply resumes from a snapshot before buffered reconnect appends", 
         }));
       }
       if (!url.pathname.endsWith("/message")) return;
+      if (!reconnecting) return Promise.resolve(Response.json([]));
       reads.push(url.pathname);
       return snapshot.promise;
     },
@@ -932,9 +920,12 @@ test("held V1 reply resumes from a snapshot before buffered reconnect appends", 
       cut,
     );
     held.push("opcv1-root", ...terminals);
+    reconnecting = true;
     record.disconnect();
     await wait(() => record.streams() === 2);
-    await record.adapter.live.hold!({ ids: ["opcv1-root" as SessionID] }, {
+    await record.adapter.contract.capabilities!["sessions.live"]!.hold!({
+      ids: ["opcv1-root" as SessionID],
+    }, {
       signal: new AbortController().signal,
     });
     record.send("server.connected");
@@ -988,15 +979,26 @@ test("V1 contract hold publishes the native cut before a queued delta", async fu
     type: "text",
     time: { start: 2 },
   };
-  const record = await recording(function native(url) {
-    if (url.pathname !== "/session/root/message") return;
-    reads++;
-    return snapshot.promise;
-  });
+  const record = await recording(
+    function native(url) {
+      if (url.pathname !== "/session/root/message") return;
+      reads++;
+      return snapshot.promise;
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    false,
+  );
   try {
     const call = { signal: new AbortController().signal };
     await record.drain();
-    const holding = record.adapter.live.hold!({ ids: [id] }, call);
+    const live = record.adapter.contract.capabilities!["sessions.live"]!;
+    const holding = live.hold!({ ids: [id] }, call);
     await wait(() => reads === 1);
     record.send("message.part.delta", {
       ...part,
@@ -1014,7 +1016,7 @@ test("V1 contract hold publishes the native cut before a queued delta", async fu
       record.buffers.source(part.id, id, part.messageID),
       "before\nafter\n",
     );
-    await record.adapter.live.release!({ ids: [id] }, call);
+    await live.release!({ ids: [id] }, call);
   } finally {
     snapshot.resolve(Response.json([]));
     await record.adapter.core.stop();
@@ -1197,6 +1199,8 @@ test("collapsed recovery keys reconcile terminal bodies without bypassing shared
 
 test("agent colours are shared per directory across sessions, pages, events and reconnect", async () => {
   const lookups = new Map<string, number>();
+  let readingPages = false;
+  const history = new Map<string, Info[]>();
   const record = await recording((url) => {
     if (url.pathname === "/agent") {
       const directory = url.searchParams.get("directory")!;
@@ -1214,11 +1218,12 @@ test("agent colours are shared per directory across sessions, pages, events and 
       );
     }
     if (/\/message$/.test(url.pathname)) {
+      const id = url.pathname.split("/")[2];
+      const messages = readingPages
+        ? [info("page", id)]
+        : history.get(id) ?? [];
       return Promise.resolve(
-        Response.json([{
-          info: info("page", url.pathname.split("/")[2]),
-          parts: [],
-        }]),
+        Response.json(messages.map((info) => ({ info, parts: [] }))),
       );
     }
   }, [
@@ -1227,12 +1232,16 @@ test("agent colours are shared per directory across sessions, pages, events and 
     session("third", undefined, "/second"),
   ]);
   try {
+    readingPages = true;
     await Promise.all(
       ["root", "other", "third"].map((id) =>
         record.adapter.core.listMessages(ids.encode(id), {})
       ),
     );
+    readingPages = false;
     record.adapter.core.subscriptions("opcv1-other", 1);
+    history.set("root", [info("event-root", "root")]);
+    history.set("other", [info("event-other", "other")]);
     record.send("message.updated", { info: info("event-root", "root") });
     record.send("message.updated", { info: info("event-other", "other") });
     await record.drain();

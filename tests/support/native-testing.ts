@@ -3,8 +3,8 @@
 import { testPublication, withTestReports } from "./transcript-publication.ts";
 import type { Harness } from "@otk/harness";
 import {
-  OpencodeV1Adapter,
   opencodeV1ReadCodecs,
+  registration as v1Registration,
 } from "@otk/harness-opencode-v1";
 import {
   opencodeV2ReadCodecs,
@@ -12,6 +12,7 @@ import {
 } from "@otk/harness-opencode-v2-server";
 import type { DigestBridgeOptions } from "../../core/digest/bridge.ts";
 import { cfg } from "./config.ts";
+import { hostedRegistration } from "./hosted-registration.ts";
 import { FakeLlm } from "./fake-llm.ts";
 import { startNative } from "./native-fixture.ts";
 import { OpencodeTest, waitFor } from "./opencode.ts";
@@ -118,10 +119,13 @@ export function nativeHarness(native: TestNative): Harness {
       harness: settings.harness,
       messages: settings.messages,
     }, testPublication(settings.messages))
-    : withTestReports(OpencodeV1Adapter, {
-      ...settings,
-      harness: { ...settings.harness, url: native.url, db: native.db },
-    }, testPublication());
+    : hostedRegistration(
+      v1Registration({
+        ...settings,
+        harness: { ...settings.harness, url: native.url, db: native.db },
+      }),
+      settings.messages,
+    );
 }
 export async function startHarness(harness: Harness): Promise<void> {
   await harness.core.start({

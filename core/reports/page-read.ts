@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { HarnessCore, TranscriptIngress } from "@otk/harness";
-import { HarnessError, readTranscriptPage } from "@otk/harness";
-import type { MessagesListResult, SessionFact, SessionID } from "@otk/contract";
+import {
+  HarnessError,
+  readTranscriptPage,
+  TranscriptReadRace,
+} from "@otk/harness";
+import type {
+  MessagesListResult,
+  MessagesScalarsInput,
+  MessagesScalarsResult,
+  SessionFact,
+  SessionID,
+} from "@otk/contract";
 import {
   compareTranscriptVersion,
   type ContentSession,
@@ -36,18 +46,23 @@ export type ReadNativePage = (
 
 export type PagePublication = Pick<
   TranscriptIngress,
-  "replay" | "checkpoint" | "overlay" | "pageCatchup"
+  "replay" | "checkpoint" | "overlay" | "pageCatchup" | "subscribed"
 >;
 
 interface PageReadOptions {
   publication: PagePublication;
   bridge(): ReportBridge | undefined;
   read: ReadNativePage;
+  scalars?(
+    input: MessagesScalarsInput,
+    signal?: AbortSignal,
+  ): Promise<MessagesScalarsResult>;
   session?(id: string, signal?: AbortSignal): Promise<ContentSession>;
   presentSession?(fact: SessionFact): ContentSession;
   borrow?(id: string): () => void;
-  colors?(page: MessagePage): void;
+  colors?(page: MessagePage): (() => void) | undefined;
   summaries?(id: string): Parameters<typeof enrichPageTurns>[1];
+  diagnostic?(error: unknown): void;
 }
 
 /** Both the contract host and the temporary legacy binding acquire the same cut. */
@@ -63,9 +78,23 @@ export function reportedPageRead(
       async function readPage() {
         const release = options.borrow?.(id);
         try {
-          const session = await options.session?.(id, signal);
-          const version = publication.replay.version(id);
-          const capture = publication.replay.capture(id);
+          let version = publication.replay.version(id);
+          let capture = publication.replay.capture(id);
+          const assertCurrentCapture = function assertCurrentCapture() {
+            signal?.throwIfAborted();
+            if (
+              compareTranscriptVersion(
+                  version,
+                  publication.replay.version(id),
+                ) !== 0 ||
+              publication.replay.clock(id).epoch !== capture.from.epoch
+            ) {
+              throw new HarnessError(
+                "capture-stale",
+                "Transcript capture was replaced",
+              );
+            }
+          };
           try {
             const key = id as SessionID;
             const bridge = options.bridge();
@@ -75,18 +104,23 @@ export function reportedPageRead(
               opts.before ?? undefined,
               signal,
             );
-            signal?.throwIfAborted();
-            if (
-              compareTranscriptVersion(
-                version,
-                publication.replay.version(id),
-              ) !== 0
-            ) {
-              throw new HarnessError(
-                "capture-stale",
-                "Transcript capture was replaced",
-              );
+            assertCurrentCapture();
+            const session = native.page?.session;
+            const observed = session && bridge?.observePageRevert(
+              session,
+              !!hadSnapshot || publication.subscribed(id),
+            );
+            if (observed) {
+              // This coherent cold page caused the boundary change; start its
+              // replay cut after the invalidation it just published.
+              capture.release();
+              version = observed;
+              capture = publication.replay.capture(id);
             }
+            const presentation =
+              (session && options.presentSession?.(session)) ??
+                native.session ?? await options.session?.(id, signal);
+            assertCurrentCapture();
             if (hadSnapshot) publication.checkpoint(id);
             const sealed = capture.seal();
             const recovering = bridge?.recovery(key, opts.retryRecovery) ?? [];
@@ -106,37 +140,58 @@ export function reportedPageRead(
             const cut = hadSnapshot
               ? foldCoveredCatchup(messages, catchup, questions)
               : { items: messages, prompt: pagePrompt(messages) };
-            const presentation = (native.page?.session &&
-              options.presentSession?.(native.page.session)) ??
-              native.session ?? session;
             if (!presentation) {
               throw new HarnessError(
                 "unavailable",
                 "Session presentation unavailable",
               );
             }
-            const page = omitUndefined(buildMessagePage({
-              session: presentation,
-              ...cut,
-              prompt: activePagePrompt(native.page) ?? native.prompt ??
-                cut.prompt,
-              older: native.older,
-              from: capture.from,
-              clock: sealed.clock,
-              version,
-              catchup,
-              recovering,
-              questionTurns: questions.turns(cut.items) ?? native.questionTurns,
-              turns: pageReplyRanges(native.page) ?? native.turns ??
-                pageTurnBoundaries(cut.items),
-            }));
+            const page = omitUndefined(
+              buildMessagePage({
+                session: presentation,
+                ...cut,
+                prompt: activePagePrompt(native.page) ?? native.prompt ??
+                  cut.prompt,
+                older: native.older,
+                from: capture.from,
+                clock: sealed.clock,
+                version,
+                catchup,
+                recovering,
+                questionTurns: questions.turns(cut.items) ??
+                  native.questionTurns,
+                turns: pageReplyRanges(native.page) ?? native.turns ??
+                  pageTurnBoundaries(cut.items),
+              }),
+              { preserveIdentity: true },
+            );
             if (bridge) bridge.attachHelpers(page);
-            else {pageHelperSummaries(page, function noObservation() {
+            else {
+              pageHelperSummaries(page, function noObservation() {
                 return undefined;
-              });}
+              });
+            }
+            const publishColors = options.colors?.(page);
             opts.publish?.(page);
-            options.colors?.(page);
-            return enrichPageTurns(page, options.summaries?.(id) ?? {});
+            publishColors?.();
+            let result = page;
+            if (native.scalarWitness !== undefined && options.scalars) {
+              assertCurrentCapture();
+              try {
+                const { page: facts } = await options.scalars(
+                  { id: key, witness: native.scalarWitness },
+                  signal,
+                );
+                assertCurrentCapture();
+                if (facts) result = applyPageScalars(page, facts, questions);
+              } catch (error) {
+                if (signal?.aborted) throw error;
+                assertCurrentCapture();
+                if (error instanceof TranscriptReadRace) throw error;
+                options.diagnostic?.(error);
+              }
+            }
+            return enrichPageTurns(result, options.summaries?.(id) ?? {});
           } finally {
             capture.release();
           }
@@ -145,5 +200,22 @@ export function reportedPageRead(
         }
       },
     );
+  };
+}
+
+function applyPageScalars(
+  { prompt, turns, questionTurns, ...page }: MessagePage,
+  facts: NonNullable<MessagesScalarsResult["page"]>,
+  questions: PageQuestionCut,
+): MessagePage {
+  return {
+    ...page,
+    ...omitUndefined({
+      prompt: activePagePrompt(facts) ?? prompt,
+      turns: { ...turns, ...pageReplyRanges(facts) },
+      questionTurns: facts.questionSteps === undefined
+        ? questionTurns
+        : questions.turns(page.items, facts.questionSteps),
+    }),
   };
 }

@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import { OpencodeV1Adapter, opencodeV1SessionID as ids } from "../mod.ts";
+import { opencodeV1SessionID as ids, registration } from "../mod.ts";
 import { isSessionID } from "@otk/protocol";
+import type { SessionID } from "@otk/contract";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { mapIndex, mapMessage, mapPermission, mapSession } from "../map.ts";
 import { mapQuestion } from "../questions.ts";
@@ -149,8 +147,7 @@ test("public adapter qualifies every capability boundary, including externally c
     JSON.stringify({ role: "user" }),
   );
   db.close();
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
+  const declared = registration(
     {
       ...cfg(),
       harness: {
@@ -166,7 +163,6 @@ test("public adapter qualifies every capability boundary, including externally c
       index: { days: 30 },
       messages: fixtureMessagePolicy,
     },
-    testPublication(fixtureMessagePolicy),
     (input, options) => {
       const path = new URL(String(input)).pathname;
       calls.push({
@@ -249,6 +245,7 @@ test("public adapter qualifies every capability boundary, including externally c
       );
     },
   );
+  const adapter = hostedRegistration(declared, fixtureMessagePolicy);
   const ready = Promise.withResolvers<void>();
   let entries: import("@otk/protocol").SessionMetadata[] = [];
   try {
@@ -283,6 +280,8 @@ test("public adapter qualifies every capability boundary, including externally c
       root.id,
     );
     const c = adapter.capabilities;
+    const usage = adapter.contract.capabilities!.usage!;
+    const call = { signal: new AbortController().signal };
     assertEquals(
       (await c.permissions!.listPermissions(id))[0].sessionID,
       helper,
@@ -299,7 +298,7 @@ test("public adapter qualifies every capability boundary, including externally c
     await c.commands!.listCommands(id);
     await c.resources!.listResources(id);
     await c.files!.findFiles(id, "file");
-    await c.usage!.getUsage(id, "user");
+    await usage.get!({ id: id as SessionID, turnID: "user" }, call);
     await c.prompt!.prompt({
       sessionID: id,
       mode: "normal",
@@ -341,7 +340,7 @@ test("public adapter qualifies every capability boundary, including externally c
         () => c.files!.findFiles(bad, ""),
         () => c.commands!.listCommands(bad),
         () => c.questions!.listQuestions(bad),
-        () => c.usage!.getUsage(bad, "user"),
+        () => usage.get!({ id: bad as SessionID, turnID: "user" }, call),
         () => c.prompt!.abort(bad),
         () => c.sessionActions!.rename(bad, "Title"),
         () => c.revert!.revert(bad, "msg_1"),
@@ -354,8 +353,18 @@ test("public adapter qualifies every capability boundary, including externally c
           }),
       ];
       for (const read of reads) await assertRejects(read);
-      assertThrows(() => c.permissions!.listPermissions(bad));
-      assertThrows(() => adapter.core.subscriptions(bad, 1));
+      assertThrows(() =>
+        adapter.contract.capabilities!.permissions!.list!(
+          { id: bad as SessionID },
+          call,
+        )
+      );
+      assertThrows(() =>
+        adapter.contract.capabilities!["sessions.live"]!.hold!(
+          { ids: [bad as SessionID] },
+          call,
+        )
+      );
     }
     assertEquals(calls.length, before, "Invalid identities reached native I/O");
   } finally {

@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
@@ -13,6 +10,7 @@ import { cfg, fixture } from "../../../tests/support/config.ts";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
 import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
 import { Client } from "../client.ts";
+import { registration } from "../registration.ts";
 import type { Session } from "../types.ts";
 import type { ContentOp } from "@otk/protocol";
 
@@ -188,15 +186,24 @@ async function recording(
       }),
     );
   };
-  const adapter = withTestReports(
-    Opencode1Adapter,
-    settings,
-    testPublication(settings.messages),
-    fetcher,
-    undefined,
-    undefined,
-    watchdogClock,
-  );
+  const declared = registration(settings, fetcher);
+  if (watchdogClock) {
+    declared.create = function create(context) {
+      return new Opencode1Adapter(
+        {
+          ...settings,
+          report: context.report,
+          admission: context.admission,
+          context,
+        },
+        fetcher,
+        undefined,
+        undefined,
+        watchdogClock,
+      );
+    };
+  }
+  const adapter = hostedRegistration(declared, settings.messages);
   const sink: HarnessSink = {
     index,
     connection: (state) => published.push(state),

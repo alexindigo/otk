@@ -4,7 +4,7 @@ import type { MessageFact, SessionID } from "@otk/contract";
 import { derivedValue, type HelperSummary } from "@otk/protocol";
 import { ReportedHelperProgress } from "../../../../core/reports/helper-progress.ts";
 
-Deno.test("V2 helper revalidation publishes only semantic changes, not scan generations", function testSemanticProgress() {
+Deno.test("helper revalidation patches visible progress, not revision-only updates", function testSemanticProgress() {
   const parent = "fake-parent" as SessionID, child = "fake-child" as SessionID;
   const demand: [SessionID, boolean][] = [], updates: HelperSummary[] = [];
   const owner = new ReportedHelperProgress({
@@ -36,8 +36,18 @@ Deno.test("V2 helper revalidation publishes only semantic changes, not scan gene
   assertEquals(demand, [[child, true]]);
   owner.message(child, { ...reply, revision: "irrelevant" });
   assertEquals(updates, []);
+  const initial = owner.summary(child)!.revision;
   owner.activity({ session: child, state: "ended", at: 4 });
+  assertEquals(
+    updates.map(function revision(summary) {
+      return summary.revision;
+    }),
+    [initial + 1],
+  );
   assertEquals(derivedValue(owner.summary(child)?.progress)?.toolCount, 1);
+  assertEquals(derivedValue(updates[0].progress)?.time?.end, 4);
+  owner.message(child, { ...reply, revision: "new-native-revision" });
+  assertEquals(updates.length, 1);
   owner.unavailable(child);
   assertEquals(owner.summary(child)?.state, "unavailable");
   assertEquals(derivedValue(owner.summary(child)?.progress)?.toolCount, 1);

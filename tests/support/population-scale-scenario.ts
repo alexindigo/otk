@@ -19,8 +19,6 @@ import { WsClient } from "./ws-client.ts";
 import { scaleReadiness } from "./scale-readiness.ts";
 import { scaleNativeEvidence } from "./scale-evidence.ts";
 import { sessionFamily, usageCost } from "@otk/client";
-import type { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
-import type { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 import type { ControlRequest, Profile, TestLease } from "./fixture-control.ts";
 
 /** One stock population per isolated qualification; no browser transport here. */
@@ -202,8 +200,7 @@ export async function populationScaleScenario(profile: Profile) {
       throw error;
     });
   };
-  const digest = (app.backend as OpencodeV1Adapter | OpencodeV2ServerAdapter)
-      .digest!,
+  const digest = app.instances.default.digest!.bridge,
     metadata = digest.transcriptMetadata.bind(digest);
   digest.transcriptMetadata = (...args) => {
     const row = {

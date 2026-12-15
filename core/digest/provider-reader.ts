@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
+  AttachmentReference,
   CreateReader,
+  HistoryAttachmentFact,
+  HistoryAttachmentInput,
+  HistoryAttachmentResult,
   HistoryAttachmentsInput,
   HistoryAttachmentsResult,
+  HistoryEntryInput,
+  HistoryEntryResult,
   HistoryListInput,
   HistoryListResult,
   ImagesAttachmentInput,
   ImagesAttachmentResult,
   ImagesListInput,
   ImagesListResult,
+  PromptHistoryFact,
   PromptPartFact,
   ReaderReadInput,
   SessionFact,
@@ -17,24 +24,33 @@ import type {
   SessionIdentitiesResult,
   UsageReadInput,
   UsageReadResult,
+  WorkspaceFact,
 } from "@otk/contract";
-import type {
-  DigestSink,
-  ProviderReaders,
-  ProviderReadKinds,
+import {
+  type DigestSink,
+  exactHistoryAttachments,
+  type HistoryAttachment,
+  type ProviderReaders,
+  type ProviderReadKinds,
 } from "@otk/harness";
 import type {
+  HistoryAttachmentRef,
+  HistoryEntry,
   PromptPart,
   SessionMetadata,
   TurnUsageSnapshot,
 } from "@otk/protocol";
 import {
+  attachmentReference,
   historyEntry,
   imageListInput,
   imagePage,
-  omitUndefined,
 } from "../reports/capability-data.ts";
-import { sessionIdentity, usageSnapshot } from "../reports/hosted-reads.ts";
+import {
+  sessionIdentity,
+  usageReadFacts,
+  usageSnapshot,
+} from "../reports/hosted-reads.ts";
 import type { ReaderReadResult } from "./reader-generations.ts";
 
 export interface NativeReader extends Pick<DigestSink, "detail"> {
@@ -63,23 +79,26 @@ export interface NativeReader extends Pick<DigestSink, "detail"> {
   close(): void | Promise<void>;
 }
 
-const providerReadKinds = [
+/** Compatibility defaults for workers without an explicit declaration. */
+export const providerReaderMembers = [
   "history.list",
   "history.attachments",
   "images.attachment",
   "images.list",
-] as const;
-
-export const providerReaderMembers = [
-  ...providerReadKinds,
   "usage.get",
 ] as const;
 
-type ReadKind = (typeof providerReadKinds)[number];
-type ReaderGateway = (input: ReaderReadInput) => Promise<unknown>;
+type ReaderGateway = (input: ReaderReadInput) => Promise<ReaderReadResult>;
 
-export function providerReadMember(kind: keyof ProviderReadKinds): string {
-  return kind === "identity.batch" ? "sessions.identities" : kind;
+function providerReadMember(kind: keyof ProviderReadKinds): string {
+  switch (kind) {
+    case "identity.batch":
+      return "sessions.identities";
+    case "history.entries":
+      return "history.entry";
+    default:
+      return kind;
+  }
 }
 
 export async function readProviderUsage(
@@ -109,51 +128,95 @@ function historyPartFact(part: PromptPart): PromptPartFact {
     : { ...file, range: { start, end } };
 }
 
+export function historyEntryFact(entry: HistoryEntry): PromptHistoryFact {
+  return { ...entry, parts: entry.parts.map(historyPartFact) };
+}
+
+export function historyDirectory(
+  workspace?: WorkspaceFact,
+): string | undefined {
+  return workspace?.kind === "directory" ? workspace.path : undefined;
+}
+
+export function historyAttachmentRef(
+  { message, part }: AttachmentReference,
+): HistoryAttachmentRef {
+  return { messageID: message, partID: part };
+}
+
+export function historyAttachmentFact(
+  { ref, part: { name, mime, dataBase64 } }: HistoryAttachment,
+): HistoryAttachmentFact {
+  return {
+    ref: attachmentReference(ref),
+    attachment: { name, mime, dataBase64 },
+  };
+}
+
 /** The old transport codecs still chunk the result after the A10 read. */
 export async function readProviderMember<K extends keyof ProviderReadKinds>(
   kind: K,
   input: ProviderReadKinds[K]["input"],
-  read: ReaderGateway,
+  readerMembers: ReadonlySet<string>,
+  gateway: ReaderGateway,
   legacy: () => Promise<ProviderReadKinds[K]["result"]>,
 ): Promise<ProviderReadKinds[K]["result"]> {
-  if (
-    kind !== "identity.batch" && !providerReadKinds.includes(kind as ReadKind)
-  ) return await legacy();
+  const member = providerReadMember(kind);
+  if (!readerMembers.has(member)) return await legacy();
+
+  async function read(input: unknown): Promise<unknown> {
+    const result = await gateway({ member, input });
+    if (!result.served) throw new Error("Reader did not serve declared member");
+    return result.value;
+  }
+
   let result: unknown;
   switch (kind) {
     case "identity.batch": {
       const { ids } = input as ProviderReadKinds["identity.batch"]["input"];
-      const value = await read({
-        member: providerReadMember(kind),
-        input: { ids: ids as SessionID[] } satisfies SessionIdentitiesInput,
-      }) as SessionIdentitiesResult;
+      const value = await read(
+        {
+          ids: ids as SessionID[],
+        } satisfies SessionIdentitiesInput,
+      ) as SessionIdentitiesResult;
       result = value.items.map(sessionIdentity);
+      break;
+    }
+    case "history.entries": {
+      const { keys } = input as ProviderReadKinds["history.entries"]["input"];
+      if (keys.length !== 1) return await legacy();
+      const [{ sessionID, messageID }] = keys;
+      const { entry } = await read(
+        {
+          id: sessionID as SessionID,
+          message: messageID,
+        } satisfies HistoryEntryInput,
+      ) as HistoryEntryResult;
+      result = entry ? [historyEntry(entry)] : [];
       break;
     }
     case "history.list": {
       const { directory } = input as ProviderReadKinds["history.list"]["input"];
-      const value = await read({
-        member: kind,
-        input: {
+      const value = await read(
+        {
           workspace: directory === undefined
             ? undefined
             : { kind: "directory", path: directory },
         } satisfies HistoryListInput,
-      }) as HistoryListResult;
+      ) as HistoryListResult;
       result = value.items.map(historyEntry);
       break;
     }
     case "history.attachments": {
       const { refs } =
         input as ProviderReadKinds["history.attachments"]["input"];
-      const value = await read({
-        member: kind,
-        input: {
+      const value = await read(
+        {
           refs: refs.map(function ref(item) {
             return { message: item.messageID, part: item.partID };
           }),
         } satisfies HistoryAttachmentsInput,
-      }) as HistoryAttachmentsResult;
+      ) as HistoryAttachmentsResult;
       result = value.items.map(function attachment({ ref, attachment }) {
         return {
           ref: { messageID: ref.message, partID: ref.part },
@@ -165,14 +228,13 @@ export async function readProviderMember<K extends keyof ProviderReadKinds>(
     case "images.attachment": {
       const { sessionID, messageID, partID, maxBytes } =
         input as ProviderReadKinds["images.attachment"]["input"];
-      const { attachment } = await read({
-        member: kind,
-        input: {
+      const { attachment } = await read(
+        {
           id: sessionID as SessionID,
           ref: { message: messageID, part: partID },
           maxBytes,
         } satisfies ImagesAttachmentInput,
-      }) as ImagesAttachmentResult;
+      ) as ImagesAttachmentResult;
       result = attachment
         ? [{
           ref: { messageID, partID },
@@ -185,13 +247,12 @@ export async function readProviderMember<K extends keyof ProviderReadKinds>(
       const page = input as ProviderReadKinds["images.list"]["input"];
       result = imagePage(
         page.id,
-        await read({
-          member: kind,
-          input: imageListInput(page),
-        }) as ImagesListResult,
+        await read(imageListInput(page)) as ImagesListResult,
       );
       break;
     }
+    default:
+      return await legacy();
   }
   return result as ProviderReadKinds[K]["result"];
 }
@@ -314,42 +375,42 @@ export function createProviderReader(
           }
           case "usage.get": {
             const { id, turnID } = input as UsageReadInput;
-            const { calls, summary, aggregation } = await native.detail(
-              id,
-              turnID,
-              signal,
-            );
-            return omitUndefined(
-              {
-                calls: calls.map(
-                  function usageFact({ turnID: _turnID, cost, ...fact }) {
-                    return { ...fact, cost: cost ?? undefined };
-                  },
-                ),
-                aggregation,
-                timing: summary.timing,
-              } satisfies UsageReadResult,
-            );
+            return usageReadFacts(await native.detail(id, turnID, signal));
+          }
+          case "history.entry": {
+            const { id, message } = input as HistoryEntryInput;
+            const [entry] = await native.readers["history.entries"]!({
+              keys: [{ sessionID: id, messageID: message }],
+            }, signal);
+            const value: HistoryEntryResult = entry
+              ? { entry: historyEntryFact(entry) }
+              : {};
+            return value;
           }
           case "history.list": {
             const { workspace } = input as HistoryListInput;
             const listed = await native.readers["history.list"]!({
-              directory: workspace?.kind === "directory"
-                ? workspace.path
-                : undefined,
+              directory: historyDirectory(workspace),
             }, signal);
             return {
-              items: listed.map(function asFact(entry) {
-                return { ...entry, parts: entry.parts.map(historyPartFact) };
-              }),
+              items: listed.map(historyEntryFact),
             } satisfies HistoryListResult;
+          }
+          case "history.attachment": {
+            const { ref } = input as HistoryAttachmentInput;
+            const refs = [historyAttachmentRef(ref)];
+            const items = await native.readers["history.attachments"]!({
+              refs,
+            }, signal);
+            const [item] = exactHistoryAttachments(refs, items);
+            return {
+              attachment: historyAttachmentFact(item).attachment,
+            } satisfies HistoryAttachmentResult;
           }
           case "history.attachments": {
             const { refs } = input as HistoryAttachmentsInput;
             const items = await native.readers["history.attachments"]!({
-              refs: refs.map(function ref({ message, part }) {
-                return { messageID: message, partID: part };
-              }),
+              refs: refs.map(historyAttachmentRef),
             }, signal);
             return {
               items: items.map(function attachment({ ref, part }) {

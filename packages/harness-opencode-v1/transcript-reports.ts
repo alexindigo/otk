@@ -28,6 +28,15 @@ export class NativeTextReports {
     return this.#sessions.get(session)?.get(message)?.get(part)?.text;
   }
 
+  openSource(
+    session: string,
+    message: string,
+    part: string,
+  ): string | undefined {
+    const value = this.#sessions.get(session)?.get(message)?.get(part);
+    return value?.state === "open" ? value.text : undefined;
+  }
+
   disconnect(): void {
     for (const messages of this.#sessions.values()) {
       for (const parts of messages.values()) {

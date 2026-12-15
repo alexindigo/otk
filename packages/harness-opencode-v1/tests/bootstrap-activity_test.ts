@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
@@ -11,7 +8,7 @@ import { requireCapability, SessionIndex } from "@otk/harness";
 import type { SessionMetadata as IndexEntry } from "@otk/protocol";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import type { DigestPort } from "@otk/harness";
 
 test("seed-only reconciliation clears previously observed busy activity using detached metadata on restart", async () => {
@@ -59,10 +56,8 @@ test("seed-only reconciliation clears previously observed busy activity using de
     deleteIntent: () => Promise.resolve(),
     stop: () => Promise.resolve(),
   };
-  const adapter = withTestReports(
-    Opencode1Adapter,
+  const declared = registration(
     cfg(),
-    testPublication(cfg().messages),
     (input, init) => {
       if (new URL(String(input)).pathname === "/global/health") {
         return Promise
@@ -95,6 +90,7 @@ test("seed-only reconciliation clears previously observed busy activity using de
       ) errors.push({ message, cause });
     },
   );
+  const adapter = hostedRegistration(declared, cfg().messages);
   try {
     await adapter.core.start({
       index,
@@ -281,11 +277,9 @@ for (
         ),
       );
     };
-    const adapter = withTestReports(
-      Opencode1Adapter,
-      settings,
-      testPublication(settings.messages),
-      fetcher,
+    const adapter = hostedRegistration(
+      registration(settings, fetcher),
+      settings.messages,
     );
     try {
       await adapter.core.start({
@@ -484,11 +478,9 @@ for (const failed of ["/session/status", "/permission", "/question"]) {
           : [],
       );
     };
-    const adapter = withTestReports(
-      Opencode1Adapter,
-      settings,
-      testPublication(settings.messages),
-      fetcher,
+    const adapter = hostedRegistration(
+      registration(settings, fetcher),
+      settings.messages,
     );
     try {
       await adapter.core.start({

@@ -10,9 +10,9 @@ type ObserveDeletion = (id: string, deleted: boolean) => void;
 
 export function registration(
   settings: Omit<Dependencies[0], "report" | "context" | "admission">,
-  fetcher?: Dependencies[2],
-  nativeReader?: Dependencies[3],
-  diagnostic?: Dependencies[4],
+  fetcher?: Dependencies[1],
+  nativeReader?: Dependencies[2],
+  diagnostic?: Dependencies[3],
   bindDeletion?: (observe: ObserveDeletion) => void,
 ): V1Registration {
   return {
@@ -29,7 +29,6 @@ export function registration(
           admission: context.admission,
           context,
         },
-        undefined,
         fetcher,
         nativeReader,
         diagnostic,
@@ -38,7 +37,7 @@ export function registration(
         if (deleted) backend.retireSession(id);
         else backend.restoreSession(id);
       });
-      return backend.contract();
+      return backend;
     },
   };
 }

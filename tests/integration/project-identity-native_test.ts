@@ -17,7 +17,8 @@ import { ProjectSummaries } from "../../core/index/project-summaries.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
 import { cfg } from "../support/config.ts";
 import { nativeDigest } from "../support/native-testing.ts";
-import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
+import { registration as v1Registration } from "@otk/harness-opencode-v1";
+import { hostedRegistration } from "../support/hosted-registration.ts";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 
 async function seeds(
@@ -138,7 +139,9 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
   async function withAdapter(
     stage: string,
     run: (
-      edit: NonNullable<OpencodeV1Adapter["capabilities"]["projectEdit"]>,
+      edit: NonNullable<
+        ReturnType<typeof hostedRegistration>["capabilities"]["projectEdit"]
+      >,
       name: () => string | undefined,
       trace: string[],
     ) => Promise<void>,
@@ -176,15 +179,16 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
         fetcher,
         bridge,
       )
-      : withTestReports(
-        OpencodeV1Adapter,
-        {
-          ...settings,
-          harness: { ...settings.harness, db: oc.db, url: oc.url },
-        },
-        testPublication(),
-        fetcher,
-        bridge,
+      : hostedRegistration(
+        v1Registration(
+          {
+            ...settings,
+            harness: { ...settings.harness, db: oc.db, url: oc.url },
+          },
+          fetcher,
+          bridge,
+        ),
+        settings.messages,
       );
     const summaries = new ProjectSummaries(
       () => ({ seen: 0, finish: 0 }),

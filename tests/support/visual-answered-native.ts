@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication, withTestReports } from "./transcript-publication.ts";
+import { hostedRegistration } from "./hosted-registration.ts";
+import { testPublication } from "./transcript-publication.ts";
 import type { MessagePage, ModelRef, QuestionRequest } from "@otk/protocol";
 import {
   type Info,
-  OpencodeV1Adapter,
   opencodeV1SessionID,
   type RawPart,
+  registration,
 } from "@otk/harness-opencode-v1";
 import {
   type NativeMessage as V2Message,
@@ -128,11 +129,10 @@ async function readV1(input: AnsweredInput): Promise<MessagePage> {
     }
     throw new Error(`Unexpected visual V1 native read: ${path}`);
   }
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
-    cfg(),
-    testPublication(cfg().messages),
-    fetchNative,
+  const settings = cfg();
+  const adapter = hostedRegistration(
+    registration(settings, fetchNative),
+    settings.messages,
   );
   try {
     return await adapter.core.snapshotMessages!(id, {});

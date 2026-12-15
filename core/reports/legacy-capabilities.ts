@@ -5,8 +5,8 @@ import {
   assertProjectEditBase,
   type ContentSession,
   type OperationContext,
+  type QuestionRequest,
 } from "@otk/protocol";
-import { requestFactToOp } from "./bridge.ts";
 import {
   attachmentReference,
   commandInput,
@@ -35,7 +35,7 @@ interface CallServices {
   ): Promise<T>;
   result<T>(result: Promise<T>): Promise<T>;
   session(fact: Contract.SessionFact): ContentSession;
-  now(): number;
+  listQuestions(id: string, signal?: AbortSignal): Promise<QuestionRequest[]>;
 }
 
 export function declaredMembers(
@@ -76,7 +76,7 @@ function statusIncludes(
 export function additionalCapabilities(
   capabilities: Contract.AdapterCapabilities,
   declared: Declare,
-  { call, read, result, session, now }: CallServices,
+  { call, read, result, session, listQuestions }: CallServices,
 ): Harness["capabilities"] {
   const {
     commands,
@@ -176,18 +176,7 @@ export function additionalCapabilities(
     ...(questions?.list && questions.answer && declared("questions.list") &&
       declared("questions.answer") && {
       questions: {
-        async listQuestions(id, signal) {
-          const sid = id as Contract.SessionID;
-          const { items } = await result(
-            questions.list!({ id: sid }, call(signal)),
-          );
-          return items.flatMap(function question(item) {
-            const op = requestFactToOp(sid, item, now());
-            return op?.op === "question.upsert"
-              ? [omitUndefined(op.request)]
-              : [];
-          });
-        },
+        listQuestions,
         async answerQuestion(requestID, answers, operation) {
           await result(
             questions.answer!(
@@ -334,9 +323,15 @@ export function additionalCapabilities(
       declared("images.attachment") && {
       images: {
         async list(input, signal) {
+          const request = imageListInput(input);
+          const context = call(signal);
           return imagePage(
             input.id,
-            await result(images.list!(imageListInput(input), call(signal))),
+            await result(
+              read("images.list", request, context, function mainRead() {
+                return images.list!(request, context);
+              }),
+            ),
           );
         },
         async attachment({ sessionID, maxBytes, ...ref }, signal) {
@@ -379,15 +374,19 @@ export function additionalCapabilities(
         },
         async prepare(target, patch, signal, expected) {
           const workspace = directoryWorkspace(target.directory);
-          const { settings } = await result(
-            projects.read!({ workspace }, call(signal)),
-          );
-          assertProjectEditBase(
-            target,
-            projectSettings(settings),
-            patch,
-            expected,
-          );
+          // Only a compare-and-set needs a value snapshot here. The adapter
+          // validates the target and writable fields before its effect fence.
+          if (expected !== undefined) {
+            const { settings } = await result(
+              projects.read!({ workspace }, call(signal)),
+            );
+            assertProjectEditBase(
+              target,
+              projectSettings(settings),
+              patch,
+              expected,
+            );
+          }
           const input = omitUndefined({
             workspace,
             projectID: target.projectID,

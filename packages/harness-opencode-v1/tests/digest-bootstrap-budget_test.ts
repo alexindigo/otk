@@ -1,12 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assertEquals } from "@std/assert";
 import { type DigestPort, SessionIndex } from "@otk/harness";
 import type { SessionMetadata } from "@otk/protocol";
-import { OpencodeV1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { bounded, tempDir, test } from "../../../tests/support/resources.ts";
 
@@ -83,10 +80,8 @@ test("selected digest bootstrap prepares attention and publishes metadata within
     release() {},
     stop: () => Promise.resolve(),
   };
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
+  const declared = registration(
     settings,
-    testPublication(settings.messages),
     (input, init) => {
       const path = new URL(String(input)).pathname;
       if (path === "/global/health") {
@@ -129,6 +124,28 @@ test("selected digest bootstrap prepares attention and publishes metadata within
   );
   const rows = new Map<number, number>(), ready = Promise.withResolvers<void>();
   const packets: number[] = [];
+  const adapter = hostedRegistration({
+    ...declared,
+    create(context) {
+      const report = context.report;
+      return declared.create({
+        ...context,
+        get storage() {
+          return context.storage;
+        },
+        get catalogSnapshots() {
+          return context.catalogSnapshots;
+        },
+        report: {
+          ...report,
+          sessions(packet) {
+            if (packet.upsert?.length) packets.push(packet.upsert.length);
+            report.sessions(packet);
+          },
+        },
+      });
+    },
+  }, settings.messages);
   const pulse = setInterval(() => tick++, 0);
   const record = (count: number) =>
     rows.set(tick, (rows.get(tick) ?? 0) + count);
@@ -138,7 +155,6 @@ test("selected digest bootstrap prepares attention and publishes metadata within
       connection() {},
       indexReset: (entries) => {
         preparing = false;
-        packets.push(entries.length);
         record(entries.length);
         index.resetMetadata(entries);
       },
