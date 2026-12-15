@@ -61,6 +61,7 @@ import {
   activePagePrompt,
   buildMessagePage,
   enrichPageTurns,
+  foldCoveredCatchup,
   pagePrompt,
   PageQuestionCut,
   pageReplyRanges,
@@ -1112,6 +1113,7 @@ export function hostContractAdapter(
       summaries: function summaries(id) {
         return sink?.index?.snapshotEntry(id)?.digest.turns ?? {};
       },
+      diagnostic: options.bridgeDeps.diagnostic,
     }),
     get retainArchiveWitness() {
       return isDeclared("messages.snapshot.snapshot") &&
@@ -1135,80 +1137,95 @@ export function hostContractAdapter(
         const initial = replay.clock(id);
         const version = replay.version(id);
         const revisions = scope && replay.revisions(id, scope.messageIDs);
+        const capture = scope ? undefined : replay.capture(id);
         const key = id as SessionID;
-        const result: MessagesSnapshotResult = scope?.validate
-          ? { items: [] }
-          : await contractResult(port.snapshot!(
-            omitUndefined({
-              id: key,
-              before,
-              scope: scope &&
-                { messageIDs: scope.messageIDs, bodyOnly: scope.bodyOnly },
-            }),
-            call(owned),
-          ));
-        owned.throwIfAborted();
-        const fact = result.page?.session ??
-          (scope?.validate && port.metadata &&
-              isDeclared("messages.snapshot.metadata")
-            ? (await contractResult(port.metadata({ id: key }, call(owned))))
-              .session
-            : undefined);
-        const session = fact
-          ? sessionWithRevert(fact)
-          : await core.getSession(id, owned);
-        owned.throwIfAborted();
-        const latest = replay.clock(id);
-        const current = scope && replay.revisions(id, scope.messageIDs);
-        const changed = scope?.messageIDs.some(
-          function changedRevision(message) {
-            return revisions?.[message] !== current?.[message];
-          },
-        );
-        if (
-          start !== generation || initial.epoch !== latest.epoch ||
-          compareTranscriptVersion(version, replay.version(id)) !== 0 ||
-          changed || (!scope && latest.seq !== initial.seq)
-        ) {
-          throw new HarnessError(
-            "capture-stale",
-            "Transcript capture was replaced",
+        try {
+          const result: MessagesSnapshotResult = scope?.validate
+            ? { items: [] }
+            : await contractResult(port.snapshot!(
+              omitUndefined({
+                id: key,
+                before,
+                scope: scope &&
+                  { messageIDs: scope.messageIDs, bodyOnly: scope.bodyOnly },
+              }),
+              call(owned),
+            ));
+          owned.throwIfAborted();
+          const fact = result.page?.session ??
+            (scope?.validate && port.metadata &&
+                isDeclared("messages.snapshot.metadata")
+              ? (await contractResult(port.metadata({ id: key }, call(owned))))
+                .session
+              : undefined);
+          const session = fact
+            ? sessionWithRevert(fact)
+            : await core.getSession(id, owned);
+          owned.throwIfAborted();
+          const latest = replay.clock(id);
+          const current = scope && replay.revisions(id, scope.messageIDs);
+          const changed = scope?.messageIDs.some(
+            function changedRevision(message) {
+              return revisions?.[message] !== current?.[message];
+            },
           );
+          if (
+            start !== generation || initial.epoch !== latest.epoch ||
+            compareTranscriptVersion(version, replay.version(id)) !== 0 ||
+            changed
+          ) {
+            throw new HarnessError(
+              "capture-stale",
+              "Transcript capture was replaced",
+            );
+          }
+          const sealed = capture?.seal();
+          const clock = {
+            epoch: start,
+            seq: sealed ? sealed.clock.seq : latest.seq,
+          };
+          const items = result.items.map(function message(fact) {
+            return messageFactToMessage(key, fact);
+          });
+          const bare = scope?.validate || scope?.bodyOnly;
+          const questions = bare ? undefined : new PageQuestionCut(
+            result.items,
+            function noObservation() {
+              return undefined;
+            },
+            result.page?.questionSteps,
+          );
+          const catchup = sealed
+            ? publication.pageCatchup(sealed.events, [])
+            : [];
+          const cut = sealed && questions
+            ? foldCoveredCatchup(items, catchup, questions)
+            : { items, prompt: pagePrompt(items) };
+          const page: MessagePage = omitUndefined({
+            ...buildMessagePage({
+              session,
+              items: cut.items,
+              older: result.older,
+              from: { epoch: start, seq: capture?.from.seq ?? initial.seq },
+              clock,
+              version,
+              catchup,
+              prompt: bare
+                ? undefined
+                : result.page
+                ? activePagePrompt(result.page)
+                : cut.prompt,
+              questionTurns: questions?.turns(cut.items),
+              turns: pageReplyRanges(result.page) ??
+                (bare ? undefined : pageTurnBoundaries(cut.items)),
+            }),
+            revisions,
+          });
+          const entry = bare ? undefined : sink?.index?.snapshotEntry(id);
+          return entry ? enrichPageTurns(page, entry.digest.turns) : page;
+        } finally {
+          capture?.release();
         }
-        const clock = { epoch: start, seq: latest.seq };
-        const items = result.items.map(function message(fact) {
-          return messageFactToMessage(key, fact);
-        });
-        const bare = scope?.validate || scope?.bodyOnly;
-        const questions = bare ? undefined : new PageQuestionCut(
-          result.items,
-          function noObservation() {
-            return undefined;
-          },
-          result.page?.questionSteps,
-        );
-        const page: MessagePage = omitUndefined({
-          ...buildMessagePage({
-            session,
-            items,
-            older: result.older,
-            from: { epoch: start, seq: initial.seq },
-            clock,
-            version,
-            catchup: [],
-            prompt: bare
-              ? undefined
-              : result.page
-              ? activePagePrompt(result.page)
-              : pagePrompt(items),
-            questionTurns: questions?.turns(items),
-            turns: pageReplyRanges(result.page) ??
-              (bare ? undefined : pageTurnBoundaries(items)),
-          }),
-          revisions,
-        });
-        const entry = bare ? undefined : sink?.index?.snapshotEntry(id);
-        return entry ? enrichPageTurns(page, entry.digest.turns) : page;
       } satisfies NonNullable<HarnessCore["snapshotMessages"]>;
     },
     async createSession(

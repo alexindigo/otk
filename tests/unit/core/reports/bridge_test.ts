@@ -2099,3 +2099,70 @@ Deno.test("stream snapshot publishes removals before the checkpoint and replacem
     ["checkpoint", session],
   ]);
 });
+
+Deno.test("live part upsert resolving a pending repair gap restores append admission", async function testLivePartResolvesPendingGap() {
+  const repaired = Promise.withResolvers<void>();
+  const { bridge, publication, stream, ops } = liveFixture(
+    function readRepair() {
+      return Promise.resolve({
+        id: "reply",
+        role: "assistant" as const,
+        time: { created: 1 },
+        parts: [],
+      }).finally(() => repaired.resolve());
+    },
+  );
+  try {
+    publication.subscriptions(session, 1);
+    bridge.transcript({
+      stream,
+      session,
+      snapshot: {
+        messages: [{
+          id: "reply",
+          role: "assistant",
+          time: { created: 1 },
+          parts: [],
+        }],
+      },
+    });
+    // Append for unknown part "p" sets view.invalid and triggers keyed repair.
+    bridge.transcript({
+      stream,
+      session,
+      append: [{ message: "reply", part: "p", offset: 0, text: "lost" }],
+      repair: [{ message: "reply", part: "p" }],
+    });
+    await repaired.promise;
+    await Promise.resolve();
+    await Promise.resolve();
+    // Live upsert supplies missing part "p" and resolves the gap.
+    bridge.transcript({
+      stream,
+      session,
+      upsert: {
+        parts: [{
+          message: "reply",
+          part: { id: "p", kind: "text", text: "" },
+        }],
+      },
+    });
+    ops.length = 0;
+    // Next append on "p" must be admitted instead of silently dropped.
+    bridge.transcript({
+      stream,
+      session,
+      append: [{ message: "reply", part: "p", offset: 0, text: "hello" }],
+    });
+    assertEquals(
+      ops.some((op) =>
+        op.op === "part.upsert" && op.messageID === "reply" &&
+        op.part.id === "p"
+      ),
+      true,
+    );
+  } finally {
+    bridge.close({ stream });
+    publication.stop();
+  }
+});

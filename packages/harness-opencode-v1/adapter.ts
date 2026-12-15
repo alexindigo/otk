@@ -246,6 +246,9 @@ export class OpencodeV1Adapter implements Adapter {
     { signal }: Call,
   ): Promise<StartResult> {
     signal.throwIfAborted();
+    if (this.#run || this.#stopping) {
+      throw new HarnessError("started", "Harness is already started");
+    }
     const opening = this.#start(retainedSessions);
     const stop = this.#stop.bind(this);
     let closing: Promise<void> | undefined;

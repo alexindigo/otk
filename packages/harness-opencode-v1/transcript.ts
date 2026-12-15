@@ -65,6 +65,8 @@ interface Baseline {
   prompt?: LatestPrompt;
   promptReady?: boolean;
   questionWatch?: QuestionTurnWatch;
+  scalarSequence?: number;
+  scalarCommitted?: number;
 }
 
 interface ScalarPage {
@@ -74,6 +76,7 @@ interface ScalarPage {
   oldest?: DigestBoundary;
   next?: string;
   cachedBefore?: string;
+  order?: number;
 }
 
 function decodeScalarPage(witness: string): ScalarPage {
@@ -88,7 +91,9 @@ function decodeScalarPage(witness: string): ScalarPage {
           !Number.isFinite(value.oldest.created))) ||
       (value.next !== undefined && typeof value.next !== "string") ||
       (value.cachedBefore !== undefined &&
-        typeof value.cachedBefore !== "string")
+        typeof value.cachedBefore !== "string") ||
+      (value.order !== undefined &&
+        (!Number.isSafeInteger(value.order) || value.order < 0))
     ) throw new Error("Invalid scalar page");
     return value;
   } catch {
@@ -531,6 +536,8 @@ export class Transcript {
     const metadata = this.options.metadata;
     if (!metadata) return {};
     const owned = AbortSignal.any([signal, owner.controller.signal]);
+    const order = page.order ??
+      (owner.scalarSequence = (owner.scalarSequence ?? 0) + 1);
     const cached = page.cachedBefore === undefined
       ? undefined
       : this.#cache?.get(this.#key(id, owner, page.cachedBefore))?.metadata;
@@ -542,7 +549,7 @@ export class Transcript {
       page.oldest,
     );
     owned.throwIfAborted();
-    this.#rememberPageScalars(id, owner, facts, page.next);
+    this.#rememberPageScalars(id, owner, facts, page.next, order);
     return { page: scalarFacts(facts) };
   }
 
@@ -550,15 +557,19 @@ export class Transcript {
     id: string,
     owner: Baseline,
     metadata: TranscriptMetadata | undefined,
-    next?: string,
+    next: string | undefined,
+    order: number,
   ): void {
-    owner.prompt = metadata?.prompt;
-    owner.promptReady = true;
-    if (metadata?.questionTurns?.length) {
-      (owner.questionWatch ??= new QuestionTurnWatch()).seed(
-        owner.prompt?.id,
-        metadata.questionTurns,
-      );
+    if (order >= (owner.scalarCommitted ?? 0)) {
+      owner.scalarCommitted = order;
+      owner.prompt = metadata?.prompt;
+      owner.promptReady = true;
+      if (metadata?.questionTurns?.length) {
+        (owner.questionWatch ??= new QuestionTurnWatch()).seed(
+          owner.prompt?.id,
+          metadata.questionTurns,
+        );
+      }
     }
     this.#next(id, owner, next);
   }
@@ -782,6 +793,7 @@ export class Transcript {
     // A complete clocked body page can paint while scalar coverage advances.
     // Standalone callers retain their single fully coordinated response.
     const deferScalars = !snapshot && !!this.options.metadata;
+    const scalarOrder = owner.scalarSequence = (owner.scalarSequence ?? 0) + 1;
     if (!deferScalars) await acquireMetadata();
     const session = snapshot ? mapSession(owner.raw) : await this.#info(owner);
     signal.throwIfAborted();
@@ -816,7 +828,7 @@ export class Transcript {
       return [row.info.id, row] as const;
     }));
     if (!snapshot && !deferScalars) {
-      this.#rememberPageScalars(id, owner, metadata, page.next);
+      this.#rememberPageScalars(id, owner, metadata, page.next, scalarOrder);
     }
     return {
       items: items.map(function facts(message) {
@@ -845,6 +857,7 @@ export class Transcript {
             oldest,
             next: page.next,
             cachedBefore: cached?.metadata ? native : undefined,
+            order: scalarOrder,
           } satisfies ScalarPage,
         ),
       }),

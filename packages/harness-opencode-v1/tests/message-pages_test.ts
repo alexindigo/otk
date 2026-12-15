@@ -860,6 +860,74 @@ Deno.test("V1 scalar witnesses reuse prefetched selection until its evidence cha
   }
 });
 
+Deno.test("V1 older scalar read settling late cannot overwrite a newer prompt on the same baseline", async function testOutOfOrderScalarReads() {
+  const settings = cfg();
+  const id = "opcv1-s" as SessionID;
+  const signal = new AbortController().signal;
+  const raw: Session = {
+    id: "s",
+    directory: "/p",
+    projectID: "p",
+    title: "S",
+    time: { created: 1, updated: 1 },
+  };
+  const gateA = Promise.withResolvers<
+    { boundaries: []; prompt: { id: string; agent: string } }
+  >();
+  const gateB = Promise.withResolvers<
+    { boundaries: []; prompt: { id: string; agent: string } }
+  >();
+  let calls = 0;
+  const reader = new Messages(
+    new Client(settings.harness, function unexpected() {
+      return Promise.reject(new Error("Unexpected HTTP request"));
+    }),
+    () => "/p",
+  );
+  reader.page = function page() {
+    return Promise.resolve({ items: [], next: "older" });
+  };
+  const transcript = new Transcript({
+    reader,
+    policy: settings.messages,
+    raw: () => Promise.resolve(raw),
+    info: (raw) => Promise.resolve(mapSession(raw)),
+    decorate: (message) => message,
+    metadata: function metadata() {
+      calls++;
+      return calls === 1 ? gateA.promise : gateB.promise;
+    },
+    prefetch: function prefetch() {
+      return Promise.resolve({ page: { items: [] } });
+    },
+  });
+  try {
+    const pageA = await transcript.readPageFacts(id, undefined, signal);
+    const pageB = await transcript.readPageFacts(id, undefined, signal);
+    const readA = transcript.readPageScalars(
+      { id, witness: pageA.scalarWitness! },
+      signal,
+    );
+    const readB = transcript.readPageScalars(
+      { id, witness: pageB.scalarWitness! },
+      signal,
+    );
+    // Newer read B commits p2 first, then older read A settles with p1.
+    gateB.resolve({ boundaries: [], prompt: { id: "p2", agent: "review" } });
+    await readB;
+    gateA.resolve({ boundaries: [], prompt: { id: "p1", agent: "build" } });
+    await readA;
+    // Prefetch (with no metadata) copies baseline.prompt; it must keep p2, not stale p1.
+    await Promise.resolve();
+    await Promise.resolve();
+    const prefetched = await transcript.readPageFacts(id, pageB.older, signal);
+    assertEquals(prefetched.page?.activePrompt?.messageID, "p2");
+    assertEquals(prefetched.page?.activePrompt?.agent, "review");
+  } finally {
+    transcript.release();
+  }
+});
+
 Deno.test("transcript pages retain exact native continuation and reuse initial session metadata", async () => {
   const f = hostedFixture();
   const page = await f.adapter.core.listMessages("opcv1-s", {});

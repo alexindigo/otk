@@ -798,6 +798,8 @@ interface Transcript {
   parts: Map<string, TrackedPart>;
   settling: Map<string, FinalPart | undefined>;
   invalid: boolean;
+  unkeyedInvalid: boolean;
+  blockedGaps: Set<string>;
   snapshot: boolean;
 }
 type RequestMark = { position: number; stream: StreamID };
@@ -1771,6 +1773,25 @@ export function createReportBridge(
     );
   }
 
+  function resolveGap(view: Transcript, message: string, part?: string): void {
+    if (part !== undefined) {
+      if (!view.blockedGaps.delete(key(message, part))) return;
+    } else {
+      let removed = false;
+      const prefix = `[${JSON.stringify(message)},`;
+      for (const id of view.blockedGaps) {
+        if (id.startsWith(prefix)) {
+          view.blockedGaps.delete(id);
+          removed = true;
+        }
+      }
+      if (!removed) return;
+    }
+    if (!view.unkeyedInvalid && view.blockedGaps.size === 0) {
+      view.invalid = false;
+    }
+  }
+
   function applyRepair(
     session: SessionID,
     fact: MessageFact,
@@ -1789,13 +1810,19 @@ export function createReportBridge(
       const covered = new Set(fact.parts.map(function identity(part) {
         return part.id;
       }));
-      if (
-        [...parts].some(function missing(id) {
-          return !covered.has(id);
-        })
-      ) return "pending";
+      const missing: string[] = [];
+      for (const id of parts) {
+        if (covered.has(id)) view.blockedGaps.delete(key(fact.id, id));
+        else missing.push(id);
+      }
+      if (missing.length) {
+        for (const id of missing) view.blockedGaps.add(key(fact.id, id));
+        return "pending";
+      }
     }
     view.invalid = false;
+    view.unkeyedInvalid = false;
+    view.blockedGaps.clear();
     return true;
   }
   function publishMessage(
@@ -1916,6 +1943,8 @@ export function createReportBridge(
     resumeTranscript(input.session, view);
     repair?.release(input.session);
     view.invalid = false;
+    view.unkeyedInvalid = false;
+    view.blockedGaps.clear();
     view.snapshot = true;
     const range = snapshotRange(input.snapshot);
     const included = new Map(input.snapshot.messages.map(function parts(fact) {
@@ -1959,10 +1988,13 @@ export function createReportBridge(
           (fact.terminal === true || fact.time.completed !== undefined);
         if (terminal && !fact.parts.length) {
           repair?.terminal(input.session, fact.id);
-        } else if (terminal) repair?.supersede(input.session, fact.id);
-        else {
+        } else if (terminal) {
+          repair?.supersede(input.session, fact.id);
+          resolveGap(view, fact.id);
+        } else {
           for (const part of fact.parts) {
             repair?.supersede(input.session, fact.id, part.id);
+            resolveGap(view, fact.id, part.id);
           }
           repair?.checkpoint(input.session, fact);
         }
@@ -2001,6 +2033,7 @@ export function createReportBridge(
       );
       settleTrackedPart(input.session, view, message, part.id);
       repair?.supersede(input.session, message, part.id);
+      resolveGap(view, message, part.id);
       helpers.part(input.session, message, part, part.id);
       const known = knownMessages(input.session);
       const owner = known.get(message) ??
@@ -2012,6 +2045,7 @@ export function createReportBridge(
     }
     for (const { message, part } of input.remove?.parts ?? []) {
       repair?.supersede(input.session, message, part);
+      resolveGap(view, message, part);
       view.parts.delete(key(message, part));
       view.settling.delete(key(message, part));
       publishTranscript(input.session, {
@@ -2026,6 +2060,7 @@ export function createReportBridge(
     }
     for (const message of input.remove?.messages ?? []) {
       repair?.supersede(input.session, message);
+      resolveGap(view, message);
       for (const id of view.parts.keys()) {
         if (id.startsWith(`[${JSON.stringify(message)},`)) {
           view.parts.delete(id);
@@ -2096,6 +2131,7 @@ export function createReportBridge(
           !publication.append(session, append.message, append.part, append.text)
         ) {
           view.invalid = true;
+          view.unkeyedInvalid = true;
         }
         if (!view.invalid) {
           part.open = true;
@@ -2107,6 +2143,7 @@ export function createReportBridge(
       // No previous identity is an unknown transcript change (G4). Match
       // existing recovery rather than assuming a text/reasoning kind from an ID.
       view.invalid = true;
+      view.blockedGaps.add(partKey);
       transcriptInvalid(session);
       repair?.request(session, append.message, append.part);
       log({ report: "transcript.append", stream: view.stream, session });
@@ -2174,6 +2211,10 @@ export function createReportBridge(
         messageID: message,
         part: finished,
       });
+      if (canonical) {
+        repair?.supersede(session, message, part);
+        resolveGap(view, message, part);
+      }
       view.settling.delete(id);
       tracked.open = false;
     }
@@ -2323,6 +2364,8 @@ export function createReportBridge(
           parts: new Map(),
           settling: new Map(),
           invalid: false,
+          unkeyedInvalid: false,
+          blockedGaps: new Set(),
           snapshot: false,
         };
         transcripts.set(session, view);
@@ -2351,6 +2394,7 @@ export function createReportBridge(
       transcriptState(input);
       if (input.invalid) {
         view.invalid = true;
+        view.unkeyedInvalid = true;
         transcriptInvalid(session, input.invalid);
       }
       transcriptDelivered(session, input.delivered ?? []);

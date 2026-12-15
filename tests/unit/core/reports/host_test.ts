@@ -4166,3 +4166,95 @@ Deno.test("host maps prompt, permissions, model and agent lists, creation and su
   }]);
   await core.stop();
 });
+
+Deno.test("unscoped snapshotMessages succeeds with catchup when seq advances on same version and epoch", async function testUnscopedSnapshotSeqAdvance() {
+  const f = fixture(undefined, true, environment, {
+    "messages.snapshot": {
+      snapshot() {
+        // Advance seq via a live part update while snapshot is in flight.
+        f.reporter.transcript({
+          stream: f.liveStream(),
+          session: id,
+          upsert: {
+            parts: [{
+              message: "record",
+              part: { id: "p1", kind: "text", text: "live update" },
+            }],
+          },
+        });
+        return Promise.resolve({
+          items: [{
+            id: "record",
+            role: "assistant",
+            time: { created: 1 },
+            parts: [{ id: "p1", kind: "text", text: "old" }],
+          }],
+          page: { session },
+        });
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  try {
+    const liveStream = f.liveStream();
+    f.harness.core.subscriptions(id, 1);
+    f.reporter.transcript({
+      stream: liveStream,
+      session: id,
+      snapshot: {
+        messages: [{
+          id: "record",
+          role: "assistant",
+          time: { created: 1 },
+          parts: [{ id: "p1", kind: "text", text: "old" }],
+        }],
+      },
+    });
+    const page = await f.harness.core.snapshotMessages!(id, {});
+    assertEquals(page.items.map((m) => m.id), ["record"]);
+    assert(page.clock.seq > page.from.seq);
+    assert(page.catchup.length > 0);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("reportedPageRead keeps already-published body page when scalar enrichment fails", async function testScalarFailureAfterPublish() {
+  const published = Promise.withResolvers<void>();
+  const { harness, sink } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function list() {
+      return Promise.resolve({
+        items: [{
+          id: "reply",
+          role: "assistant" as const,
+          time: { created: 1 },
+          parts: [{ id: "p", kind: "text" as const, text: "body" }],
+        }],
+        page: { session },
+        scalarWitness: "failing-scalars",
+      });
+    },
+    {
+      scalars() {
+        return Promise.reject(new Error("scalar backend failed"));
+      },
+    },
+  );
+  await harness.core.start(sink);
+  try {
+    const page = await harness.core.listMessages(id, {
+      publish() {
+        published.resolve();
+      },
+    });
+    await published.promise;
+    assertEquals(page.items.map((row) => row.id), ["reply"]);
+  } finally {
+    await harness.core.stop();
+  }
+});

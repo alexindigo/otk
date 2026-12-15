@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { HarnessCore, TranscriptIngress } from "@otk/harness";
-import { HarnessError, readTranscriptPage } from "@otk/harness";
+import {
+  HarnessError,
+  readTranscriptPage,
+  TranscriptReadRace,
+} from "@otk/harness";
 import type {
   MessagesListResult,
   MessagesScalarsInput,
@@ -58,6 +62,7 @@ interface PageReadOptions {
   borrow?(id: string): () => void;
   colors?(page: MessagePage): (() => void) | undefined;
   summaries?(id: string): Parameters<typeof enrichPageTurns>[1];
+  diagnostic?(error: unknown): void;
 }
 
 /** Both the contract host and the temporary legacy binding acquire the same cut. */
@@ -172,12 +177,19 @@ export function reportedPageRead(
             let result = page;
             if (native.scalarWitness !== undefined && options.scalars) {
               assertCurrentCapture();
-              const { page: facts } = await options.scalars(
-                { id: key, witness: native.scalarWitness },
-                signal,
-              );
-              assertCurrentCapture();
-              if (facts) result = applyPageScalars(page, facts, questions);
+              try {
+                const { page: facts } = await options.scalars(
+                  { id: key, witness: native.scalarWitness },
+                  signal,
+                );
+                assertCurrentCapture();
+                if (facts) result = applyPageScalars(page, facts, questions);
+              } catch (error) {
+                if (signal?.aborted) throw error;
+                assertCurrentCapture();
+                if (error instanceof TranscriptReadRace) throw error;
+                options.diagnostic?.(error);
+              }
             }
             return enrichPageTurns(result, options.summaries?.(id) ?? {});
           } finally {
