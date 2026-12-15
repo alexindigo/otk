@@ -155,7 +155,7 @@ test(
         session: { id: string; directory: string; projectID: string };
       }
     >("auxiliary", { lease: state.lease.lease, kind: "remote-password" });
-    if (info.project.name === "oc-2.2.6") {
+    if (info.project.name.startsWith("oc-2.")) {
       expect(local.projectID).toBe("global");
       expect(remote.session.projectID).toBe("global");
     }

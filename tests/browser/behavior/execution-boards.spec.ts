@@ -210,7 +210,7 @@ test("settings.execution-boards-across-themes", {
       target: {
         id,
         kind: "opencode-v2",
-        version: "2.2.6",
+        version: "2.5.1",
         label: id,
         status: "connecting",
         capabilities: [],

@@ -14,7 +14,7 @@
     "npm:@babel/types@7.29.8": "7.29.8",
     "npm:@fontsource/ibm-plex-mono@5.3.0": "5.3.0",
     "npm:@fontsource/ibm-plex-sans@5.3.0": "5.3.0",
-    "npm:@opencode/client@2.2.6": "2.2.6_solid-js@2.0.0-rc.13",
+    "npm:@opencode/client@2.5.1": "2.5.1_solid-js@2.0.0-rc.13",
     "npm:@shikijs/stream@4.5.0": "4.5.0_solid-js@2.0.0-rc.13",
     "npm:@solidjs/compiler@2.0.0-rc.13": "2.0.0-rc.13",
     "npm:@solidjs/signals@2.0.0-rc.13": "2.0.0-rc.13",
@@ -273,8 +273,8 @@
         "@tybys/wasm-util"
       ]
     },
-    "@opencode/client@2.2.6_solid-js@2.0.0-rc.13": {
-      "integrity": "sha512-o90b8Z6tk62U3MiRK1g6r7WmNWLzHzIHme75/MCWa9/XmOREMzY4W1N01wAuHwU3J6UH/PlUDNKvLkeX5qCyeA==",
+    "@opencode/client@2.5.1_solid-js@2.0.0-rc.13": {
+      "integrity": "sha512-BjRH9kN2Tazqr0Vr/dJE4NWzkxJTWodoBaBwLdfUC7AOn3NyMocRaQggEFrDyWHdXBpwg/1Uywt0d6JSVFKZ1w==",
       "dependencies": [
         "@opencode/protocol",
         "@opencode/schema",
@@ -284,15 +284,15 @@
         "solid-js"
       ]
     },
-    "@opencode/protocol@2.2.6": {
-      "integrity": "sha512-XBAgz2qnhFS/EI4P3pgC9A6HJTHnFiaQXkqux3liXwE7hZh5wEzRZ551nQZD95rkrH00EnryUSaKI2y/O2Bt6w==",
+    "@opencode/protocol@2.5.1": {
+      "integrity": "sha512-r6DUVq/WBs4JgldGWiOBpjs1/cMrKzfXtUjkevtsDvYzG9XURJahYu7f4rDd1Tl4j+YE6x/H9EgQG35ZM2EcXw==",
       "dependencies": [
         "@opencode/schema",
         "effect"
       ]
     },
-    "@opencode/schema@2.2.6": {
-      "integrity": "sha512-TaLr30ktFFVsuReorFNbqYvybTVxV/4M44qm5XzRjUqq6deR0jH4h4Wt1gB0NTkXDFL0LMH+Ul1oVBnp5w9TRg==",
+    "@opencode/schema@2.5.1": {
+      "integrity": "sha512-kiyhL+hGlK6gH1Tq7hSgGo+CYibDKUPVEHAr6tsQOAuzWppLC5BNVlxbr2RsXO8lXD2EykgGrcWtAOCcz5HSfA==",
       "dependencies": [
         "@standard-schema/spec",
         "effect"
@@ -1166,7 +1166,7 @@
       "npm:@babel/types@7.29.8",
       "npm:@fontsource/ibm-plex-mono@5.3.0",
       "npm:@fontsource/ibm-plex-sans@5.3.0",
-      "npm:@opencode/client@2.2.6",
+      "npm:@opencode/client@2.5.1",
       "npm:@shikijs/stream@4.5.0",
       "npm:@solidjs/compiler@2.0.0-rc.13",
       "npm:@solidjs/signals@2.0.0-rc.13",
@@ -1210,7 +1210,7 @@
         "dependencies": [
           "jsr:@std/encoding@1.0.10",
           "jsr:@std/path@1.1.5",
-          "npm:@opencode/client@2.2.6"
+          "npm:@opencode/client@2.5.1"
         ]
       },
       "packages/store": {

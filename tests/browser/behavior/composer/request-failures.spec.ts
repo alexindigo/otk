@@ -64,7 +64,7 @@ test.describe("pre-message rejection", () => {
     await expect(link).toBeInViewport({ ratio: 1 });
     await expect(notice.getByText("Sending prompt failed", { exact: true }))
       .toBeVisible();
-    if (state.controller.info!.version === "2.2.6") {
+    if (state.controller.info!.version.startsWith("2.")) {
       await page.screenshot({
         path: info.outputPath("send-rejection-narrow.png"),
       });

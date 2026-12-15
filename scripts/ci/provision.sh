@@ -3,10 +3,11 @@
 # Shared by hosted runners and the stock-Ubuntu rehearsal. No credentials.
 set -euo pipefail
 umask 022
-version=${1:?usage: provision.sh 1.19.3|2.2.6}
+version=${1:?usage: provision.sh 1.19.3|2.2.6|2.5.1}
 case "$version" in
   1.19.3) native_sha=179ca421d61eefeadfa0c50e084a6e79c1623734732f0f4593f81ccfd3ab7ee9 ;;
   2.2.6) native_sha=50503d24577fa4117a7c95ee85b2cd679606a87eacf20ca54ed5db5c9e1cf895 ;;
+  2.5.1) native_sha=68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b ;;
   *) echo "Unsupported opencode version: $version" >&2; exit 1 ;;
 esac
 export TMPDIR=${TMPDIR:-$PWD/.test-state/tmp}
@@ -57,9 +58,10 @@ if ! command -v deno >/dev/null || ! verify "$(command -v deno)" bceb5b6a6239b0b
 fi
 if ! [[ -x "$OTK_TEST_OPENCODE" ]] || ! verify "$OTK_TEST_OPENCODE" "$native_sha"; then
   download "$p/downloads/$version/native.tar.gz" "https://github.com/anomalyco/opencode/releases/download/v$version/opencode-linux-x64.tar.gz"
-  if [[ $version == 2.2.6 ]]; then
-    verify "$p/downloads/$version/native.tar.gz" 08bb21d6326ce740d91cce7ebe88a6536933f6e1e30353b91a06b01f25da306c
-  fi
+  case "$version" in
+    2.2.6) verify "$p/downloads/$version/native.tar.gz" 08bb21d6326ce740d91cce7ebe88a6536933f6e1e30353b91a06b01f25da306c ;;
+    2.5.1) verify "$p/downloads/$version/native.tar.gz" 44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def ;;
+  esac
   tar -xzf "$p/downloads/$version/native.tar.gz" -C "$p/downloads/$version"
   verify "$p/downloads/$version/opencode" "$native_sha"
   install -m 755 "$p/downloads/$version/opencode" "$OTK_TEST_OPENCODE"

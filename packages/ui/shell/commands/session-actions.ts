@@ -10,6 +10,9 @@ import { countLabel } from "@otk/client";
 import type { SessionContextTarget } from "../../features/session-context.ts";
 import type { ContentTarget } from "../../features/transcript-context.tsx";
 
+// Locally owned typed spellings take precedence over catalog rows.
+const sessionSlashGuardPriority = 30;
+
 /** Feature command contributions; target state and operations are injected. */
 export function registerSessionActionCommands(commands: CommandHub, ports: {
   available(target: Selection): boolean;
@@ -163,6 +166,8 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
   });
   const fork = commands.register({
     id: "session.fork",
+    name: "fork",
+    priority: sessionSlashGuardPriority,
     arguments: { type: "object", optional: true },
     title: "Fork session",
     category: "Session",
@@ -178,6 +183,16 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
     },
     run: (_ctx, input?: SessionContextTarget) =>
       ports.confirmFork((input ?? ports.current())!),
+  });
+  const exportGuard = commands.register({
+    id: "session.export",
+    name: "export",
+    priority: sessionSlashGuardPriority,
+    title: "Export the transcript",
+    category: "Session",
+    userFacing: false,
+    availability: () => ({ available: false, reason: "not supported yet" }),
+    run() {},
   });
   const reply = commands.register({
     id: "reply.fork",
@@ -306,6 +321,7 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
     saved();
     remove();
     fork();
+    exportGuard();
     reply();
     rollback();
     code();

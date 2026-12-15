@@ -111,7 +111,7 @@ Deno.test({
       };
       await adapter.core.start(sink);
       assertEquals(adapter.core.kind, "opencode-v2-server");
-      assertEquals(adapter.core.version, "2.2.6");
+      assertEquals(adapter.core.version, native.version);
       assertEquals(
         await adapter.core.identities([
           opencodeV2SessionID.encode("ses_missing"),
@@ -221,7 +221,7 @@ Deno.test({
       const health = await (await fetch(app.url + "/api/health")).json();
       assertEquals(health.harness, {
         kind: "opencode-v2-server",
-        version: "2.2.6",
+        version: native.version,
       });
       const ws = new WsClient(app.url);
       await ws.connect();

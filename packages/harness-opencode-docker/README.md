@@ -26,8 +26,9 @@ the Settings row's total history count. This read is advisory: Apply checks
 again, including OTK work still being admitted, and rejects with
 `container-busy` and `Busy: N active sessions` before stopping anything.
 
-The shipped `opencode-debian` template pins the Debian image, OpenCode 2.2.6 and
-Claude Code 2.1.323. Additional templates live in
+The shipped `opencode-debian` template pins the Debian image, OpenCode 2.5.1 and
+Claude Code 2.1.323. Existing 2.2.6 launches keep their saved version until
+their template is applied. Additional templates live in
 `$XDG_CONFIG_HOME/otk/templates/*.toml` (default `~/.config/otk/templates/`).
 Keep the top-level settings above the release tables in TOML:
 
@@ -43,9 +44,9 @@ opencode_config = "~/.local/state/opencode-v2/overlay.json"
 env = []
 
 [opencode]
-version = "2.2.6"
-url = "https://github.com/anomalyco/opencode/releases/download/v2.2.6/opencode-linux-x64.tar.gz"
-sha256 = "08bb21d6326ce740d91cce7ebe88a6536933f6e1e30353b91a06b01f25da306c"
+version = "2.5.1"
+url = "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz"
+sha256 = "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def"
 
 # Optional
 [claude]

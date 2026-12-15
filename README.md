@@ -162,7 +162,7 @@ existing profile keeps its launch snapshot; edits to its template do not change
 recovery. If a running container cannot be verified, Settings shows **Needs
 recovery** and OTK leaves it untouched.
 
-The shipped Docker template uses Debian, OpenCode 2.2.6 and Claude Code.
+The shipped Docker template uses Debian, OpenCode 2.5.1 and Claude Code.
 Settings lists templates without editing them. Add TOML files to
 `$XDG_CONFIG_HOME/otk/templates/` (or `~/.config/otk/templates/`). See the
 [template example and fields](packages/harness-opencode-docker/README.md).
@@ -220,9 +220,9 @@ A missing registration permits fallback to the configured V1 URL; a broken
 registration or bad credentials does not. Explicit `opencode-v1` keeps the
 existing V1 adapter and URL/auth settings. Explicit `opencode-v2-server`
 requires local service discovery, with no remote URL/password settings. The V2
-client is pinned to 2.2.6; other 2.x versions warn. This branch's V2 foundation
-is qualified separately from parity areas as they are added; see
-`packages/harness-opencode-v2-server/README.md`.
+client is pinned to 2.5.1, and the adapter supports the OpenCode 2.x API line.
+This branch's V2 foundation is qualified separately from parity areas as they
+are added; see `packages/harness-opencode-v2-server/README.md`.
 
 The adapter/package is now `opencode-v1` / `@otk/harness-opencode-v1`.
 `harness.type = "opencode1"` remains a deprecated config alias and logs a

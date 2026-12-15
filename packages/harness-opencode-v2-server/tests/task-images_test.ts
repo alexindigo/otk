@@ -255,18 +255,27 @@ test("V2 API image reads use a scoped point request without SQL", async () => {
     padding = "x".repeat(2048);
     await assertRejects(() => read(input), OperationFailure);
     media = new Uint8Array(3);
+    version = "2.5.1";
+    await register();
+    sessionID = undefined;
+    assertEquals((await read(toolInput))[0]?.part.dataBase64, "AAAA");
+    sessionID = "ses_other";
+    assertEquals(await read(toolInput), []);
     version = "2.2.7";
     await register();
     sessionID = undefined;
     const beforeUnproven = requests.length;
     assertEquals(
-      await read(toolInput),
-      [],
-      "unverified native version must prove ownership",
+      (await read(toolInput))[0]?.part.dataBase64,
+      "AAAA",
+      "the scoped GET and matching ID prove ownership without a version pin",
     );
     assertEquals(requests.slice(beforeUnproven), [
       "/api/session/ses_one/message/msg_reply",
+      `/api/experimental/media/${hash}`,
     ]);
+    sessionID = "ses_other";
+    assertEquals(await read(toolInput), []);
     sessionID = "ses_one";
     assertEquals((await read(toolInput))[0]?.part.dataBase64, "AAAA");
   } finally {

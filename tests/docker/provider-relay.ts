@@ -200,10 +200,12 @@ export async function verifyProviderRelay() {
     resources().defer(`stop provider harness ${key}`, () => app.stop());
     const base = `http://127.0.0.1:${(app.server.addr as Deno.NetAddr).port}`;
     const providers = backend.capabilities.providers!;
+    // Settings reads the default location. Plugin activation at the project
+    // location does not imply that the default location is ready.
     await waitFor(
       async () =>
-        (await providers.list({ directory }).catch(() => [])).some((r) =>
-          r.id === "otk-fixture"
+        (await providers.list({}).catch(() => [])).some((r) =>
+          r.id === "otk-fixture-mcp" && r.mcp === true
         ),
       Boolean,
       12_000,

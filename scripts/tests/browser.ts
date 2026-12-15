@@ -81,6 +81,10 @@ const guest = Deno.env.get("OTK_TEST_GUEST") ??
       nativeLane(version, Deno.env.get("OTK_TEST_LANE"))
         .toLowerCase()
     }`,
+    "2.5.1": `otk-tests-${
+      nativeLane(version, Deno.env.get("OTK_TEST_LANE"))
+        .toLowerCase()
+    }`,
   } as Record<string, string>)[version];
 const shard =
   (Deno.args.find((arg) => arg.startsWith("--shard="))?.slice(8) ?? "all")

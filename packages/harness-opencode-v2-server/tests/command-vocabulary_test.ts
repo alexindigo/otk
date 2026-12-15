@@ -1,12 +1,39 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { nativeCommands } from "../command-vocabulary.ts";
-import { mapCommands, mergeCommands } from "../catalog-readers.ts";
+import {
+  mapCommands,
+  mergeCommands,
+  readCommands,
+} from "../catalog-readers.ts";
 import { commands } from "../commands.ts";
-import type { V2Client } from "../client.ts";
+import { V2Client } from "../client.ts";
 import { opencodeV2SessionID } from "../ids.ts";
 
-Deno.test("V2 2.2.6 contributes its complete native client vocabulary and aliases", () => {
+Deno.test("V2 command reads use fallback only when the list route is unavailable", async () => {
+  const service = {
+    endpoint: { url: "http://fixture.test" },
+    version: "2.42.0",
+    pid: 1,
+  };
+  const input = { location: { directory: "/project" } };
+  let response = () => Response.json({ data: [{ name: "server-only" }] });
+  const client = new V2Client(
+    service,
+    1000,
+    new AbortController().signal,
+    () => Promise.resolve(response()),
+  );
+  assertEquals((await readCommands(client, input)).map(({ name }) => name), [
+    "server-only",
+  ]);
+  response = () => new Response(null, { status: 404 });
+  assertEquals(await readCommands(client, input), nativeCommands());
+  response = () => Response.json({ error: "offline" }, { status: 503 });
+  await assertRejects(() => readCommands(client, input));
+});
+
+Deno.test("V2 fallback preserves the union of known native client vocabulary and aliases", () => {
   const commands = nativeCommands();
   assertEquals(
     commands.flatMap((command) => [command.name, ...command.aliases]).sort(),
@@ -19,6 +46,7 @@ Deno.test("V2 2.2.6 contributes its complete native client vocabulary and aliase
       "fork",
       "rename",
       "timeline",
+      "find",
       "export",
       "copy",
       "model",
@@ -29,6 +57,11 @@ Deno.test("V2 2.2.6 contributes its complete native client vocabulary and aliase
       "thinking",
       "effort",
       "connect",
+      "login",
+      "auth",
+      "secret",
+      "fast",
+      "speed",
       "reload",
       "mcp",
       "mcps",
@@ -48,6 +81,7 @@ Deno.test("V2 2.2.6 contributes its complete native client vocabulary and aliase
       "editor",
       "skills",
       "worktrees",
+      "automations",
       "cd",
       "terminal",
       "btw",
@@ -77,7 +111,7 @@ Deno.test("V2 2.2.6 contributes its complete native client vocabulary and aliase
   );
 });
 
-Deno.test("V2 server names win local names and same-named skills keep independent identities", () => {
+Deno.test("V2 server names are authoritative and same-named skills keep independent identities", () => {
   const commands = mapCommands([{
     name: "compact",
     description: "Server override",
@@ -88,13 +122,11 @@ Deno.test("V2 server names win local names and same-named skills keep independen
   }]);
   assertEquals(
     commands.filter((command) => command.name === "compact").length,
-    2,
+    1,
   );
-  assertEquals(
-    commands.find((command) => command.source !== "builtin")!.priority! >
-      commands.find((command) => command.source === "builtin")!.priority!,
-    true,
-  );
+  assertEquals(commands[0].source, "unknown");
+  assertEquals(mapCommands([]), []);
+  assertEquals(mapCommands(), nativeCommands());
   assertEquals(
     merged.find((command) => command.source === "skill")?.skillID,
     "skill-compact",

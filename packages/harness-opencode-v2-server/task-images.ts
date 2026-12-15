@@ -162,7 +162,6 @@ export function sqlImageFacts(
 
 export async function apiImageAttachment(
   messages: Pick<Messages, "imageMessage" | "imageMedia" | "inbox">,
-  nativeVersion: string,
   input: ImageAttachmentInput,
   budget: number,
   signal: AbortSignal,
@@ -192,7 +191,7 @@ export async function apiImageAttachment(
     }
   }
   signal.throwIfAborted();
-  if (message && !ownsImageMessage(message, nativeVersion, input)) return [];
+  if (message && !ownsImageMessage(message, input)) return [];
   let item: Record<string, unknown>;
   if (key.tool === undefined && (queued || message?.type === "user")) {
     item = record(
@@ -220,14 +219,13 @@ export async function apiImageAttachment(
 
 function ownsImageMessage(
   message: NativeMessage,
-  version: string,
   input: ImageAttachmentInput,
 ): boolean {
   if (message.id !== input.messageID) return false;
-  // Only the pinned stock GET proves ownership without returning sessionID.
-  return "sessionID" in message
-    ? message.sessionID === ids.decode(input.sessionID)
-    : version === "2.2.6";
+  // This response comes from the session-scoped point GET, not a global lookup.
+  // Stock omits sessionID. If present, it must also agree with the path.
+  return !("sessionID" in message) ||
+    message.sessionID === ids.decode(input.sessionID);
 }
 
 function attachmentUserSelection(db: Pick<DatabaseSync, "prepare">): string {

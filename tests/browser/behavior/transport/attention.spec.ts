@@ -141,7 +141,7 @@ test.describe("independent enrichment", () => {
       action: "hold",
       sessionID: a.nativeID,
     });
-    const v2 = info.project.name === "oc-2.2.6";
+    const v2 = info.project.name.startsWith("oc-2.");
     await state.queue(["A terminal source stays complete."]);
     await promptBox(page).fill(
       "Complete A before its optional clock",

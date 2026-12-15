@@ -45,8 +45,8 @@ export class OpencodeV2Test implements NativeFixture {
     hostname?: "127.0.0.1" | "0.0.0.0";
     prepare?(fixture: OpencodeV2Test): Promise<void>;
   } = {}): Promise<OpencodeV2Test> {
-    if (nativeVersion !== "2.2.6") {
-      throw new Error(`V2 fixture requires 2.2.6, selected ${nativeVersion}`);
+    if (!nativeVersion.startsWith("2.")) {
+      throw new Error(`V2 fixture requires 2.x, selected ${nativeVersion}`);
     }
     return await acquire("V2 native fixture", async () => {
       const test = new OpencodeV2Test();

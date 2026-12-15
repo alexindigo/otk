@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { join } from "@std/path";
 
-export const versions = ["1.19.3", "2.2.6"] as const;
+export const versions = ["1.19.3", "2.5.1"] as const;
 export type Plan = { version: string; tiers: { id: string }[] };
 type Tier = { id: string; exit: number; command: string[] };
 type Lane = {
@@ -62,8 +62,8 @@ export function jobs(): Job[] {
         shard: `${i + 1}/2`,
       }),
     ),
-    ...(version === "2.2.6"
-      ? [{ id: "themes-2.2.6", version, tiers: ["prepare", "themes"] }]
+    ...(version === "2.5.1"
+      ? [{ id: "themes-2.5.1", version, tiers: ["prepare", "themes"] }]
       : []),
   ]);
 }

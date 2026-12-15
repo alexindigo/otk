@@ -391,7 +391,7 @@ isolatedTest.describe("native sends with held receipts", () => {
       const ours = (frame?: import("../../fixtures/wire.ts").Frame) =>
         frame?.method === "session.outbox.enqueue" &&
         (frame.params as { kind?: string } | undefined)?.kind === kind;
-      const v2 = state.controller.info!.version === "2.2.6";
+      const v2 = state.controller.info!.version.startsWith("2.");
       const held = mode === "slash"
         ? await state.queue(["Probe response"], "held")
         : undefined;

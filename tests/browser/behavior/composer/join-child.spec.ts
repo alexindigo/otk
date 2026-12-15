@@ -10,7 +10,7 @@ test("composer.join-delivered-child-and-send", {
   await page.setViewportSize({ width: 1440, height: 900 });
   await state.product("prefs.set", { key: "theme", value: "otk-dark" });
   await state.product("prefs.set", { key: "notify.toast", value: false });
-  const v2 = info.project.metadata.nativeVersion === "2.2.6";
+  const v2 = state.controller.info!.version.startsWith("2.");
   const parent = await state.native<{ id: string }>("/session", "POST", {
     title: "Project planning",
   });

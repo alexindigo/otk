@@ -28,7 +28,8 @@ const newID = "a".repeat(64);
 const oldID = "b".repeat(64);
 const ok = (stdout = "") => ({ code: 0, stdout, stderr: "" });
 const failed = (stderr = "", code = 125) => ({ code, stdout: "", stderr });
-const info = (version = "2.2.6", pid = 1) => Response.json({ version, pid });
+const info = (version: string = SHIPPED_TEMPLATE.opencode.version, pid = 1) =>
+  Response.json({ version, pid });
 const sink = {} as HarnessSink;
 const binaries = { opencode: "/verified/opencode", claude: "/verified/claude" };
 const releases = () => Promise.resolve(binaries);
@@ -209,7 +210,7 @@ Deno.test("legacy Other reattaches to its original single-port launch without Po
       JSON.stringify({
         id: crypto.randomUUID(),
         url,
-        version: "2.2.6",
+        version: config.opencode.version,
         password: snapshot.password,
         pid: 1,
       }),
@@ -387,7 +388,7 @@ function inner(core: Partial<Harness["core"]> = {}): Harness {
     storage() {},
     core: {
       kind: "stock",
-      version: "2.2.6",
+      version: SHIPPED_TEMPLATE.opencode.version,
       start: () => Promise.resolve(),
       stop: () => Promise.resolve(),
       ...core,
@@ -673,7 +674,7 @@ for (const network of ["host", "pasta"] as const) {
           trace.push("inner.start");
           const record = JSON.parse(await Deno.readTextFile(paths.serviceFile));
           assertEquals(record.url, "http://127.0.0.1:41414");
-          assertEquals(record.version, "2.2.6");
+          assertEquals(record.version, SHIPPED_TEMPLATE.opencode.version);
           assertEquals(record.pid, 1);
           assertEquals(record.password, password);
           assert(record.id.length > 20);
