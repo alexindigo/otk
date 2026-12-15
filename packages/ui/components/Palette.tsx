@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { commandHints } from "../keyboard/context.tsx";
 import { tooltip } from "./tooltip.ts";
-import "./Palette.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
+import "./Palette.css" with { type: "text" };
 import PaneState from "./PaneState.tsx";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import { type CatalogOwner, catalogReadFeedback } from "@otk/client";
@@ -76,7 +76,11 @@ export default function Palette(
           }
         }}
       />
-      <ScrollRegion as="ul" class="otk-palette-list">
+      <ScrollRegion
+        as="ul"
+        frameClass="otk-palette-list-frame"
+        class="otk-palette-list"
+      >
         <For each={rows()} keyed={(row) => row.id}>
           {(row) => (
             <li>

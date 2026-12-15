@@ -60,7 +60,13 @@ import type { ProgramContainerRuntime } from "./program-container-runtime.ts";
 import type { FrameSource } from "../ws/connections.ts";
 import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
-import { pathTemplate, projectPath, scanProjects } from "./project-scan.ts";
+import {
+  assertProjectDirectory,
+  pathTemplate,
+  projectDirectoryParam,
+  projectPath,
+  scanProjects,
+} from "./project-scan.ts";
 import {
   localExecution,
   localResultExecution,
@@ -2039,11 +2045,9 @@ export class InboxFeature implements FrameSource {
           };
         },
       },
-      params: (p) => projectPath(text(p, "directory")!),
+      params: (p) => projectDirectoryParam(p.directory),
       handler: async (ctx, directory) => {
-        if (!(await Deno.stat(directory)).isDirectory) {
-          throw new HarnessError("params", "Expected a project directory");
-        }
+        await assertProjectDirectory(directory);
         return await this.#addTrackedProject(ctx, directory);
       },
     });

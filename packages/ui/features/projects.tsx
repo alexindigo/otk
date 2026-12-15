@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "../components/tooltip.ts";
-import "./projects.css" with { type: "text" };
 import ScrollRegion from "../components/ScrollRegion.tsx";
+import "./projects.css" with { type: "text" };
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { createProjectPicker, type ServerResources } from "@otk/client";
 import type { DialogProps, DialogRegistry } from "../registries/shell.ts";
@@ -110,6 +110,7 @@ function AddProject(props: DialogProps) {
       </Form>
       <ScrollRegion
         as="section"
+        frameClass="otk-template-paths-frame"
         class="otk-template-paths"
         aria-label="Scanned projects"
       >
