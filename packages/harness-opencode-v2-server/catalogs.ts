@@ -10,18 +10,19 @@ import {
   type ProviderReadPort,
   ReadAdmission,
 } from "@otk/harness";
-import type {
-  AgentOption,
-  AgentsCapability,
-  CatalogDemand,
-  CommandOption,
-  DirectoryCatalog,
-  DirectoryCatalogKinds,
-  FilesCapability,
-  ModelCatalog,
-  ModelsCapability,
+import {
+  type AgentOption,
+  type AgentsCapability,
+  type CatalogDemand,
+  type CommandOption,
+  type DirectoryCatalog,
+  type DirectoryCatalogKinds,
+  type FilesCapability,
+  type ModelCatalog,
+  type ModelsCapability,
+  OperationFailure,
 } from "@otk/protocol";
-import type { V2Client } from "./client.ts";
+import { errorTag, type V2Client } from "./client.ts";
 import type { V2Event } from "./stream.ts";
 import {
   catalogReaders,
@@ -157,6 +158,54 @@ const invalidations: Record<string, readonly (keyof DirectoryCatalogKinds)[]> =
     "project.updated": ["project"],
     "vcs.branch.updated": ["repository"],
   };
+const NATIVE_FILE_FIND_LIMIT = 500;
+
+export function mapNativeFoundFiles(
+  dir: string,
+  entries: readonly { path: string; type: string }[],
+): { path: string; canonicalPath: string; directory: boolean }[] {
+  const mapped: { path: string; canonicalPath: string; directory: boolean }[] =
+    [];
+  for (const entry of entries) {
+    const raw = entry.path.replaceAll("\\", "/").replace(/\/+$/, "");
+    if (!raw) continue;
+    const absolute = resolve(dir, raw);
+    const normalized = relative(dir, absolute).replaceAll("\\", "/");
+    if (
+      !normalized || normalized === ".." || normalized.startsWith("../") ||
+      isAbsolute(normalized) || normalized.split("/").includes(".git")
+    ) continue;
+    mapped.push({
+      path: normalized,
+      canonicalPath: absolute,
+      directory: entry.type === "directory",
+    });
+  }
+  return mapped;
+}
+
+export function filterFileMatches(
+  dir: string,
+  query: string,
+  values: readonly {
+    path: string;
+    canonicalPath: string;
+    directory: boolean;
+  }[],
+): { path: string; directory: boolean }[] {
+  const search = (isAbsolute(query) ? relative(dir, query) : query)
+    .toLowerCase();
+  const exact = query
+    ? values.find((item) => item.canonicalPath === resolve(dir, query))
+    : undefined;
+  return [
+    ...(exact ? [{ path: query, directory: exact.directory }] : []),
+    ...values.filter((item) =>
+      item !== exact && item.path.toLowerCase().includes(search)
+    ).map(({ path, directory }) => ({ path, directory })),
+  ];
+}
+
 export class V2Catalogs {
   readonly catalogs: DirectoryCatalogs;
   readonly history?: ProviderHistory;
@@ -233,19 +282,43 @@ export class V2Catalogs {
     };
     this.files = {
       findFiles: async (id, query, signal) => {
-        const dir = await directory(id, signal),
-          values = await this.catalogs.get(dir, "files", signal);
-        const search = (isAbsolute(query) ? relative(dir, query) : query)
-          .toLowerCase();
-        const exact = query
-          ? values.find((item) => item.canonicalPath === resolve(dir, query))
-          : undefined;
-        return [
-          ...(exact ? [{ path: query, directory: exact.directory }] : []),
-          ...values.filter((item) =>
-            item !== exact && item.path.toLowerCase().includes(search)
-          ).map(({ path, directory }) => ({ path, directory })),
-        ];
+        const dir = await directory(id, signal);
+        const cached = this.catalogs.peek(dir, "files");
+        if (cached) return filterFileMatches(dir, query, cached);
+        const nativeQuery = isAbsolute(query) ? relative(dir, query) : query;
+        if (
+          isAbsolute(query) &&
+          (nativeQuery === ".." || nativeQuery.startsWith("../") ||
+            isAbsolute(nativeQuery))
+        ) return [];
+        if (nativeQuery.trim().length > 0) {
+          try {
+            const found = await client().read(
+              (api) =>
+                api.file.find({
+                  location: { directory: dir },
+                  query: nativeQuery,
+                  limit: NATIVE_FILE_FIND_LIMIT,
+                }, { signal }),
+              signal,
+              "interactive",
+            );
+            return filterFileMatches(
+              dir,
+              query,
+              mapNativeFoundFiles(dir, found.data),
+            );
+          } catch (cause) {
+            signal?.throwIfAborted();
+            if (
+              !(cause instanceof OperationFailure &&
+                [404, 405, 501].includes(cause.facts?.status ?? 0) &&
+                !errorTag(cause))
+            ) throw cause;
+          }
+        }
+        const values = await this.catalogs.get(dir, "files", signal);
+        return filterFileMatches(dir, query, values);
       },
     };
   }
