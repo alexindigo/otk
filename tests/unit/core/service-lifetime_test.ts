@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { fixturePage } from "../../support/message-pages.ts";
-import {
-  assert,
-  assertEquals,
-  assertRejects,
-  assertStrictEquals,
-  assertThrows,
-} from "@std/assert";
-import type { DigestPort, Harness } from "@otk/harness";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import type { Harness } from "@otk/harness";
 import {
   OtkDb,
   Prefs,
@@ -27,8 +21,6 @@ import { bounded } from "../../support/resources.ts";
 import { StoppedError } from "@otk/protocol";
 import { cfg, fixture } from "./support.ts";
 import { startApplication } from "../../../application.ts";
-import type { InstanceRuntime } from "../../../core/instances.ts";
-import { createOpencodeV2Upgrade } from "../../../core/features/opencode-v2-upgrade.ts";
 // @deno-types="npm:@types/ws@8.18.1"
 import WebSocket from "ws";
 import { ownSocket } from "../../support/ws-client.ts";
@@ -116,223 +108,25 @@ test("current plugin schema reopens in the legacy scope and isolates new same-ki
   }
 });
 
-test("application awaits upgrades in order only for the registered transition owner and kind", async () => {
+test("normal startup records the harness resource as attempted then started", async () => {
   const root = await fixture(), settings = cfg();
   settings.state.path = root;
   settings.server.port = 0;
   settings.auth.type = "none";
-  const kind = "opencode-v1";
-  const events: string[] = [];
-  const backend = harness({
-    kind,
-    start() {
-      events.push("start");
+  const instances = InstanceRegistry.standalone(harness({
+    start(): Promise<void> {
+      assertEquals(instances.default.resourceStatus("harness"), "attempted");
       return Promise.resolve();
     },
-  });
-  backend.storage = () => events.push("storage");
-  const instances = new InstanceRegistry({
-    id: "host",
-    kind,
-    upgradeOwner: "host",
-  }, backend);
-  const options = {
-    signal: new AbortController().signal,
-    upgrades: [
-      {
-        owner: "host",
-        kind,
-        async run(_store: OtkDb, owner: InstanceRuntime) {
-          assertStrictEquals(owner, instances.default);
-          await Promise.resolve();
-          events.push("first");
-        },
-      },
-      {
-        owner: "secondary",
-        kind,
-        run() {
-          throw new Error("foreign owner");
-        },
-      },
-      {
-        owner: "host",
-        kind: "opencode-v2-server",
-        run() {
-          throw new Error("wrong transition");
-        },
-      },
-      {
-        owner: "host",
-        kind,
-        run() {
-          events.push("second");
-        },
-      },
-    ],
-  };
-  const app = await startApplication(settings, instances, root, options);
+  }));
+  assertEquals(instances.default.resourceStatus("harness"), undefined);
+  const app = await startApplication(settings, instances, root);
   try {
-    assertEquals(events, ["first", "second", "storage", "start"]);
+    assertEquals(instances.default.resourceStatus("harness"), "started");
   } finally {
     await app.stop();
   }
 });
-
-for (
-  const phase of [
-    "composition",
-    "upgrade",
-    "abort",
-    "bind",
-    "backend",
-    "stop",
-  ] as const
-) {
-  test(`host V2 upgrade worker is joined on ${phase}`, async () => {
-    const root = await fixture(), settings = cfg();
-    settings.state.path = root;
-    settings.server.port = 0;
-    settings.auth.type = "none";
-    const events: string[] = [];
-    const lifetime = new AbortController();
-    const failure = new Error(`${phase} failed`);
-    let db: OtkDb | undefined;
-    let workerStop: Promise<void> | undefined;
-    const digest = {
-      start() {
-        events.push("worker:start");
-        if (phase === "upgrade") throw failure;
-        return Promise.resolve();
-      },
-      read(name: string, input: unknown) {
-        assertEquals([name, input], ["opcv2.upgrade", { ids: ["ses_one"] }]);
-        events.push("worker:proof");
-        return Promise.resolve(["ses_one"]);
-      },
-      stop() {
-        return workerStop ??= Promise.resolve().then(() => {
-          assert(
-            db?.connection.isOpen,
-            "shared store closed before worker join",
-          );
-          events.push("worker:stopped");
-        });
-      },
-    };
-    const backend = harness({
-      kind: "opencode-v2-server",
-      start: () => {
-        events.push("backend:start");
-        assertEquals(runtime.resourceStatus("harness"), "attempted");
-        assertEquals(runtime.resourceStatus("digest"), "started");
-        return phase === "backend"
-          ? Promise.reject(failure)
-          : Promise.resolve();
-      },
-      stop: () => {
-        events.push("backend:stop");
-        // A failed adapter stop must not prevent the early worker's cleanup.
-        return phase === "backend"
-          ? Promise.reject(new Error("adapter cleanup failed"))
-          : digest.stop();
-      },
-    });
-    const instances = new InstanceRegistry({
-      id: "host",
-      kind: "opencode-v2-server",
-      upgradeOwner: "host",
-    }, backend);
-    const runtime = instances.default;
-    backend.storage = () => {
-      assertEquals(
-        db?.connection.prepare("SELECT session FROM session_seen").get()
-          ?.session,
-        "opcv2-ses_one",
-      );
-      events.push("composition:storage");
-      if (phase === "composition") throw failure;
-      if (phase === "abort") lifetime.abort(failure);
-    };
-    const occupied = phase === "bind"
-      ? Deno.listen({ hostname: "127.0.0.1", port: 0 })
-      : undefined;
-    if (occupied) settings.server.port = (occupied.addr as Deno.NetAddr).port;
-    try {
-      const starting = startApplication(settings, instances, root, {
-        signal: lifetime.signal,
-        upgrades: [
-          {
-            owner: "host",
-            kind: "opencode-v2-server",
-            run(store) {
-              db = store;
-              db.connection.exec(
-                "INSERT INTO session_seen(user, session, time) VALUES('local','opcv1-ses_one',1)",
-              );
-            },
-          },
-          createOpencodeV2Upgrade({
-            ...digest,
-            read: digest.read as DigestPort["read"],
-          }, {
-            source: (id) => id.startsWith("opcv1-") ? id.slice(6) : undefined,
-            target: (id) => `opcv2-${id}`,
-          }),
-        ],
-      });
-      if (phase === "stop") {
-        const app = await starting;
-        try {
-          assertStrictEquals(app.instances, instances);
-          assertStrictEquals(app.backend, backend);
-          assertStrictEquals(instances.get("host"), runtime);
-          assertEquals(runtime.status, "started");
-          assertEquals(runtime.resourceStatus("harness"), "started");
-        } finally {
-          const stopping = app.stop();
-          assertStrictEquals(app.stop(), stopping);
-          await stopping;
-        }
-      } else if (phase === "bind") {
-        await assertRejects(() => starting, Error, "is in use");
-      } else if (phase === "backend") {
-        const error = await assertRejects(() => starting, AggregateError);
-        assertStrictEquals(error.cause, failure);
-        assertEquals(
-          error.errors[1].errors[0].message,
-          "adapter cleanup failed",
-        );
-      } else {
-        assertStrictEquals(await assertRejects(() => starting), failure);
-      }
-    } finally {
-      occupied?.close();
-    }
-    assert(!db?.connection.isOpen);
-    const backendAttempted = phase === "backend" || phase === "stop";
-    assertEquals(runtime.generation, backendAttempted ? 1 : 0);
-    assertEquals(runtime.status, "stopped");
-    assertEquals(
-      runtime.resourceStatus("digest"),
-      phase === "upgrade" ? "attempted" : "started",
-    );
-    assertEquals(
-      runtime.resourceStatus("harness"),
-      phase === "stop"
-        ? "started"
-        : phase === "backend"
-        ? "attempted"
-        : undefined,
-    );
-    assertEquals(events, [
-      "worker:start",
-      ...(phase === "upgrade" ? [] : ["worker:proof", "composition:storage"]),
-      ...(backendAttempted ? ["backend:start", "backend:stop"] : []),
-      "worker:stopped",
-    ]);
-  });
-}
 
 test("single harness application RPC methods and welcome wire", async () => {
   const root = await fixture(), settings = cfg();

@@ -4,6 +4,7 @@ import type { Capabilities, Harness, HarnessSink } from "@otk/harness";
 import type { ContentSession, IndexEntry, Message } from "@otk/protocol";
 import type { OtkDb } from "@otk/store";
 import { startApplication } from "../../application.ts";
+import { openApplicationStore } from "../../core/application-store.ts";
 import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg } from "./config.ts";
 import { resources } from "./resources.ts";
@@ -255,12 +256,19 @@ export async function inboxBrowserFixture(
     const harness = backend();
     const id = "standalone", kind = harness.core.kind;
     return new InstanceRegistry(
-      { id, kind, pluginNamespace: kind, upgradeOwner: id },
+      { id, kind, pluginNamespace: kind },
       harness,
     );
   };
   const instances = setup?.instances?.(backend) ?? standalone();
-  const { id, kind } = instances.default.descriptor;
+  if (initialize) {
+    const store = openApplicationStore(settings.state.path, settings.storage);
+    try {
+      initialize(store, entries);
+    } finally {
+      store.close();
+    }
+  }
   const app = await startApplication(
     settings,
     instances,
@@ -268,11 +276,6 @@ export async function inboxBrowserFixture(
     {
       environment: setup?.environment,
       programContainers: setup?.programContainers,
-      upgrades: [{
-        owner: id,
-        kind,
-        run: (store) => initialize?.(store, entries),
-      }],
     },
   );
   const stop = app.stop.bind(app);

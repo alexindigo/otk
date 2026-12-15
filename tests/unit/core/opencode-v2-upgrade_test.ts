@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals } from "@std/assert";
+import { join } from "@std/path";
+import { DatabaseSync } from "node:sqlite";
 import {
   finishesMigrations,
   OtkDb,
@@ -10,21 +12,7 @@ import {
   sessionReferenceMigrations,
   tasksMigrations,
 } from "@otk/store";
-import type { DigestPort, Harness } from "@otk/harness";
-import { InstanceRuntime } from "../../../core/instances.ts";
-import { createOpencodeV2Upgrade } from "../../../core/features/opencode-v2-upgrade.ts";
-import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
-import { opencodeV2SessionID } from "@otk/harness-opencode-v2-server";
-const codec = {
-  source(value: string) {
-    try {
-      return opencodeV1SessionID.decode(value);
-    } catch {
-      return undefined;
-    }
-  },
-  target: opencodeV2SessionID.encode,
-};
+import { migrateV1ToV2 } from "../../../tools/migrations/opencode-v1-to-v2.ts";
 const migrations = [
   tasksMigrations,
   seenMigrations,
@@ -37,7 +25,8 @@ const migrations = [
 function fixture() {
   const root = Deno.makeTempDirSync({ prefix: "v2-upgrade-" }),
     store = new OtkDb(root, migrations, { busyms: 0 }),
-    db = store.connection;
+    db = store.connection,
+    nativePath = join(root, "native.db");
   db.exec(
     `INSERT INTO tasks VALUES('task','/repo','Keep order',7); INSERT INTO task_sessions VALUES('task','opcv1-ses_one',3),('task','opcv1-ses_unproven',9); INSERT INTO session_seen(user,session,time) VALUES('alice','opcv1-ses_one',12),('bob','opcv1-ses_one',14); INSERT INTO session_finishes(session,time) VALUES('opcv1-ses_one',15); INSERT INTO permission_auto VALUES('opcv1-ses_one'); INSERT INTO permission_activity(id,session,request_id,request,reply,source,owner,message,time,outcome,error) VALUES(1,'opcv1-ses_one','per_one','{"sessionID":"opcv1-ses_one","patterns":["opcv1-ses_one"]}','once','auto','opcv1-ses_one',NULL,11,'confirmed',NULL); INSERT INTO permission_activity_family VALUES('opcv1-ses_one',1); INSERT INTO prefs VALUES('shellLayout','{"projectLocations":[{"sidecarId":"foreign","directory":"/repo","sessionID":"opcv1-ses_one"},{"sidecarId":"local","directory":"/repo","sessionID":"opcv1-ses_one"}]}',19)`,
   );
@@ -81,42 +70,26 @@ function fixture() {
   return {
     store,
     db,
+    nativePath,
+    prove() {
+      using native = new DatabaseSync(nativePath);
+      native.exec(`CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT);
+        INSERT INTO project VALUES('p','/repo');
+        CREATE TABLE session_v2 (id TEXT PRIMARY KEY, project_id TEXT, directory TEXT,
+          parent_id TEXT, time_created INTEGER, time_updated INTEGER);
+        CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, time_created INTEGER);
+        INSERT INTO session_v2 VALUES('ses_one','p','/repo',NULL,1,1);
+        INSERT INTO session VALUES('ses_one','/repo',1);`);
+    },
     close() {
       store.close();
       Deno.removeSync(root, { recursive: true });
     },
   };
 }
-function reader(
-  read: () => Promise<string[]>,
-): DigestPort {
-  return {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
-    read: () => read(),
-  } as unknown as DigestPort;
-}
-const host = () =>
-  new InstanceRuntime(
-    { id: "host", kind: "opencode-v2-server" },
-    {} as Harness,
-  );
-
-Deno.test("V2 proven reference upgrade awaits proof, preserves all allowlisted receipts and foreign locations", async () => {
-  const f = fixture(),
-    proof = Promise.withResolvers<string[]>(),
-    owner = host();
+Deno.test("V2 proven reference upgrade preserves all allowlisted receipts and foreign locations", () => {
+  const f = fixture();
   try {
-    let calls = 0;
-    const upgrade = createOpencodeV2Upgrade(
-      reader(() => {
-        calls++;
-        return proof.promise;
-      }),
-      codec,
-    );
-    const pending = upgrade.run(f.store, owner);
-    await Promise.resolve();
     assertEquals(
       f.db.prepare("SELECT session FROM task_sessions ORDER BY position")
         .all()[0].session,
@@ -125,8 +98,8 @@ Deno.test("V2 proven reference upgrade awaits proof, preserves all allowlisted r
     const before = f.db.prepare(
       "SELECT * FROM request_receipts ORDER BY intent_key",
     ).all();
-    proof.resolve(["ses_one"]);
-    await pending;
+    f.prove();
+    assertEquals(migrateV1ToV2(f.store, f.nativePath).proven, 1);
     assertEquals(
       f.db.prepare(
         "SELECT session,position FROM task_sessions ORDER BY position",
@@ -206,30 +179,22 @@ Deno.test("V2 proven reference upgrade awaits proof, preserves all allowlisted r
       ).projectLocations[1].sessionID,
       "opcv2-ses_one",
     );
-    await upgrade.run(f.store, owner);
-    assertEquals(calls, 1);
+    Deno.removeSync(f.nativePath);
+    assertEquals(migrateV1ToV2(f.store, f.nativePath).rewritten, 0);
   } finally {
-    await owner.stop();
     f.close();
   }
 });
-Deno.test("V2 reference collision rolls back every owner and the marker", async () => {
-  const f = fixture(), owner = host();
+Deno.test("V2 reference collision rolls back every owner and the marker", () => {
+  const f = fixture();
   try {
     f.db.exec(
       "INSERT INTO session_seen(user,session,time) VALUES('alice','opcv2-ses_one',99)",
     );
     const before = f.db.prepare("SELECT * FROM task_sessions ORDER BY position")
       .all();
-    await assertRejects(
-      async () =>
-        await createOpencodeV2Upgrade(
-          reader(() => Promise.resolve(["ses_one"])),
-          codec,
-        ).run(f.store, owner),
-      Error,
-      "collision",
-    );
+    f.prove();
+    assertEquals(migrateV1ToV2(f.store, f.nativePath).collisionsRejected, 1);
     assertEquals(
       f.db.prepare("SELECT * FROM task_sessions ORDER BY position").all(),
       before,
@@ -244,7 +209,6 @@ Deno.test("V2 reference collision rolls back every owner and the marker", async 
       "opcv1-ses_one",
     );
   } finally {
-    await owner.stop();
     f.close();
   }
 });

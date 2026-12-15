@@ -3,46 +3,28 @@ import { RequestHandles } from "./core/features/request-handles.ts";
 import { registerTaskImages } from "./core/features/task-images.ts";
 import {
   CatalogSnapshots,
-  catalogSnapshotsMigrations,
   Checkouts,
-  checkoutsMigrations,
   Finishes,
-  finishesMigrations,
   Frecency,
-  frecencyMigrations,
   HeldTranscripts,
-  heldTranscriptsMigrations,
   OtkDb,
-  permissionMigrations,
   PermissionStore,
-  pluginStorageMigrations,
   PluginStore,
   Prefs,
-  prefsMigrations,
   programsMigrations,
   ProgramStore,
   Projects,
-  projectsMigrations,
   ProjectTemplates,
-  projectTemplatesMigrations,
-  promptLedgerMigrations,
   ProviderSignIns,
-  providerSignInsMigrations,
   readRetiredPreference,
   Requests,
-  requestsMigrations,
   SavedBranches,
-  savedBranchesMigrations,
   Seen,
-  seenMigrations,
   SessionOwners,
-  sessionOwnersMigrations,
-  sessionReferenceMigrations,
-  signingMigrations,
   SigningStore,
   Tasks,
-  tasksMigrations,
 } from "@otk/store";
+import { openApplicationStore } from "./core/application-store.ts";
 import {
   type CoreServer,
   type DiagnosticSink,
@@ -115,7 +97,6 @@ import {
   terminalTransportFailure,
 } from "./core/features/terminals.ts";
 import { operationDiagnostic } from "./core/requests/failures.ts";
-import type { SessionReferenceUpgrade } from "./core/features/session-ids.ts";
 import { OwnershipMap } from "./core/index/ownership.ts";
 import { bindInstanceDigests } from "./core/digest/runtime.ts";
 import { digestProgressSource } from "./core/features/digest-progress.ts";
@@ -139,7 +120,6 @@ export async function startApplication(
   instances: InstanceRegistry,
   staticRoot: string,
   options: {
-    upgrades?: readonly SessionReferenceUpgrade[];
     index?: IndexStore;
     diagnostics?: SectionObserver;
     diagnostic?: DiagnosticSink;
@@ -172,28 +152,7 @@ export async function startApplication(
       await attempt(() => preparedStore?.close());
     };
   try {
-    const store = preparedStore = new OtkDb(cfg.state.path, [
-      prefsMigrations,
-      frecencyMigrations,
-      projectsMigrations,
-      programsMigrations,
-      checkoutsMigrations,
-      signingMigrations,
-      tasksMigrations,
-      seenMigrations,
-      finishesMigrations,
-      projectTemplatesMigrations,
-      providerSignInsMigrations,
-      permissionMigrations,
-      sessionReferenceMigrations,
-      sessionOwnersMigrations,
-      requestsMigrations,
-      promptLedgerMigrations,
-      pluginStorageMigrations,
-      savedBranchesMigrations,
-      catalogSnapshotsMigrations,
-      heldTranscriptsMigrations,
-    ], {
+    const store = preparedStore = openApplicationStore(cfg.state.path, {
       ...cfg.storage,
       diagnostic: (message) => diagnostic("info", message),
     });
@@ -222,16 +181,6 @@ export async function startApplication(
     index.requestID = (session, kind, id) =>
       requestHandles.observedID(index.sessionInstance(session), kind, id);
     options.signal?.throwIfAborted();
-    for (const upgrade of options.upgrades ?? []) {
-      const owner = instances.get(upgrade.owner);
-      if (
-        owner?.descriptor.upgradeOwner !== upgrade.owner ||
-        owner.descriptor.kind !== upgrade.kind
-      ) continue;
-      await upgrade.run(store, owner);
-      options.signal?.throwIfAborted();
-    }
-    options.phase?.("reference-upgrades-complete");
     const pluginStorage = new PluginStore(store);
     const catalogSnapshots = new CatalogSnapshots(store);
     const helperStartLabels = new HelperStartLabels(

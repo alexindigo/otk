@@ -1,0 +1,9 @@
+{
+  "legacy": "opencode-v1-legacy-ids",
+  "transition": "opencode-v1-to-v2",
+  "nativeOption": "--opencode-db",
+  "nativeID": "ses_copy",
+  "sourceID": "opcv1-ses_copy",
+  "unprovenID": "opcv1-ses_unproven",
+  "targetID": "opcv2-ses_copy"
+}

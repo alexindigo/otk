@@ -12,10 +12,7 @@ import { readProgramContainer, startApplication } from "./application.ts";
 import {
   OpencodeV1Adapter,
   opencodeV1ReadCodecs,
-  opencodeV1SessionID,
 } from "@otk/harness-opencode-v1";
-import { createOpencodeV1Upgrade } from "./core/features/session-ids.ts";
-import { createOpencodeV2Upgrade } from "./core/features/opencode-v2-upgrade.ts";
 import { TranscriptPublication } from "./core/transcript-publication.ts";
 import { IndexStore } from "./core/index/store.ts";
 import { InstanceDigest } from "./core/digest/runtime.ts";
@@ -24,7 +21,6 @@ import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import {
   opencodeV2ReadCodecs,
   OpencodeV2ServerAdapter,
-  opencodeV2SessionID,
 } from "@otk/harness-opencode-v2-server";
 import { hostExternalTools } from "./core/features/host-claude-status.ts";
 import {
@@ -76,6 +72,7 @@ import {
   ProgramContainerRuntime,
 } from "./core/features/program-container-runtime.ts";
 import { operationDiagnostic } from "./core/requests/failures.ts";
+import { tryStateLock } from "./core/state-lock.ts";
 import {
   startupDigestIdle,
   type StartupPhase,
@@ -401,64 +398,51 @@ export async function start(
   function descriptorPhase(id: string): StartupPhase | undefined {
     return id === "host" ? phase : undefined;
   }
-  const upgrades = instance.kind === "opencode-v1"
-    ? (() => {
-      const digest = new InstanceDigest(
-        instance,
-        {
-          reads: opencodeV1ReadCodecs,
-          provider: "opencode-v1",
-          native: {
-            harness: instance.native,
-            index: cfg.index,
-            attachments: cfg.attachments,
-          },
-          policy: cfg.digest,
-          deletionChanged: (id, deleted) => {
-            if (deleted) backend.retireSession(id);
-            else backend.restoreSession(id);
-          },
+  if (instance.kind === "opencode-v1") {
+    const digest = new InstanceDigest(
+      instance,
+      {
+        reads: opencodeV1ReadCodecs,
+        provider: "opencode-v1",
+        native: {
+          harness: instance.native,
+          index: cfg.index,
+          attachments: cfg.attachments,
         },
-        diagnostic,
-        diagnostics,
-      );
-      const transcript = new TranscriptPublication(cfg.messages);
-      const backend = new OpencodeV1Adapter(
-        { ...cfg, harness: instance.native },
-        transcript,
-        fetch,
-        digest.bridge,
-        diagnostic,
-      );
-      instances = new InstanceRegistry<InstanceDescriptor>(
-        instance,
-        backend,
-        digest,
-        true,
-        transcript,
-      );
-      return [createOpencodeV1Upgrade(opencodeV1SessionID.legacy)];
-    })()
-    : (() => {
-      const { digest, makeInner, transcript } = v2(instance);
-      instances = new InstanceRegistry<InstanceDescriptor>(
-        instance,
-        makeInner(),
-        digest,
-        true,
-        transcript,
-      );
-      return [createOpencodeV2Upgrade(digest.bridge, {
-        source: (value) => {
-          try {
-            return opencodeV1SessionID.decode(value);
-          } catch {
-            return undefined;
-          }
+        policy: cfg.digest,
+        deletionChanged: (id, deleted) => {
+          if (deleted) backend.retireSession(id);
+          else backend.restoreSession(id);
         },
-        target: opencodeV2SessionID.encode,
-      }, signal)];
-    })();
+      },
+      diagnostic,
+      diagnostics,
+    );
+    const transcript = new TranscriptPublication(cfg.messages);
+    const backend = new OpencodeV1Adapter(
+      { ...cfg, harness: instance.native },
+      transcript,
+      fetch,
+      digest.bridge,
+      diagnostic,
+    );
+    instances = new InstanceRegistry<InstanceDescriptor>(
+      instance,
+      backend,
+      digest,
+      true,
+      transcript,
+    );
+  } else {
+    const { digest, makeInner, transcript } = v2(instance);
+    instances = new InstanceRegistry<InstanceDescriptor>(
+      instance,
+      makeInner(),
+      digest,
+      true,
+      transcript,
+    );
+  }
   const invalid = (id: string, cause: unknown) =>
     operationDiagnostic(
       diagnostic,
@@ -525,7 +509,6 @@ export async function start(
     fromFileUrl(new URL("./web/dist/", import.meta.url)),
     {
       programContainers,
-      upgrades,
       index,
       diagnostics: diagnostics?.section,
       diagnostic,
@@ -539,7 +522,15 @@ export async function start(
     },
   );
 }
-if (import.meta.main && Deno.args[0] === "bind-legacy-other") {
+if (import.meta.main && Deno.args[0] === "migrate") {
+  try {
+    const { runMigrationCommand } = await import("./tools/migrations/cli.ts");
+    Deno.exitCode = await runMigrationCommand(Deno.args.slice(1));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    Deno.exitCode = 1;
+  }
+} else if (import.meta.main && Deno.args[0] === "bind-legacy-other") {
   try {
     if (Deno.args.length !== 2) {
       throw new Error("Usage: otk bind-legacy-other <absolute-state-dir>");
@@ -578,6 +569,11 @@ if (import.meta.main && Deno.args[0] === "bind-legacy-other") {
     const cfg = config();
     diagnostic = diagnosticsLog(cfg.log.level);
     phase("config-loaded");
+    await Deno.mkdir(cfg.state.path, { recursive: true, mode: 0o700 });
+    using stateLock = await tryStateLock(cfg.state.path);
+    if (!stateLock) {
+      throw new Error(`Another OTK is already using ${cfg.state.path}`);
+    }
     app = await start(cfg, undefined, lifetime.signal, diagnostic, phase);
     const roots = cfg.images.roots;
     diagnostic(

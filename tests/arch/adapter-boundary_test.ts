@@ -21,6 +21,8 @@ Deno.test("adapter boundary unit: classify repository paths", function testPaths
       ["packages/harness/x.ts", "shared"],
       ["harness-selection.ts", "shared"],
       ["scripts/run.js", "shared"],
+      ["tools/migrations/x.ts", "ignored"],
+      ["tests/unit/tools/x.ts", "shared"],
       ["web/vite.config.ts", "shared"],
       ["tests/arch/deps_test.ts", "shared"],
       ["tests/docker/run.mjs", "shared"],

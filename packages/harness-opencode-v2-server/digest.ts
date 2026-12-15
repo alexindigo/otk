@@ -51,7 +51,6 @@ import { V2SessionLists } from "./session-lists.ts";
 import { metadata } from "./metadata.ts";
 import { readSessionActivity, withSessionActivity } from "./recency.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
-import { upgradeReadCodec } from "./upgrade-read.ts";
 import { scalarSessionReadCodec } from "./index-reads.ts";
 import { catalogReadCodecs, catalogReaders } from "./catalog-readers.ts";
 import { HistoryReader } from "./history.ts";
@@ -128,7 +127,6 @@ export const opencodeV2ReadCodecs: import("@otk/harness").ProviderReadCodecs = {
   "images.list": imageListCodec,
   "images.attachment": imageAttachmentCodec,
   "opcv2.sessions": scalarSessionReadCodec,
-  "opcv2.upgrade": upgradeReadCodec,
   "identity.batch": identityReadCodec,
   "sessions.list": sessionListReadCodec,
 };
@@ -322,26 +320,6 @@ export class OpencodeV2DigestSink implements DigestSink {
                 if (!(error instanceof V2MissingSession)) throw error;
               }
             }}
-          await this.#yield(signal);
-        }
-        return result;
-      },
-      "opcv2.upgrade": async (input, signal) => {
-        await this.#prepare(signal);
-        if (!this.#native) {
-          throw new OperationFailure(
-            "unavailable",
-            "native.unavailable",
-            new Error("V2 upgrade source identity is unavailable"),
-          );
-        }
-        const result: string[] = [];
-        const keys = [...new Set(input.ids)];
-        for (let at = 0; at < keys.length; at += policy.batch) {
-          this.#check(signal);
-          result.push(
-            ...this.#native.upgrade(keys.slice(at, at + policy.batch)),
-          );
           await this.#yield(signal);
         }
         return result;
