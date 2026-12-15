@@ -10,6 +10,21 @@ export interface HistoryAttachment {
   ref: HistoryAttachmentRef;
   part: Extract<PromptPart, { source: "upload" }>;
 }
+
+export function exactHistoryAttachments(
+  refs: readonly HistoryAttachmentRef[],
+  items: HistoryAttachment[],
+): HistoryAttachment[] {
+  if (
+    items.length !== refs.length ||
+    items.some((item, i) =>
+      item.ref.messageID !== refs[i].messageID ||
+      item.ref.partID !== refs[i].partID
+    )
+  ) throw new Error("Recalled attachment identities changed");
+  return items;
+}
+
 export interface HistoryReadKinds {
   "history.list": {
     input: { directory?: string };

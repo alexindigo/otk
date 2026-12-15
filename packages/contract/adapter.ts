@@ -5,6 +5,8 @@ import type {
   CatalogModelCostTierFact,
   CatalogProvenanceFact,
   CatalogProviderFact,
+  DirectoryCatalogCapability,
+  DirectoryCatalogValues,
 } from "./catalogs.ts";
 import type {
   FormsCapability,
@@ -13,7 +15,6 @@ import type {
   RevertCommitCapability,
   UsageCapability,
 } from "./hosted-capabilities.ts";
-import type { DirectoryCatalogCapability } from "./catalogs.ts";
 import type {
   ActivityCapability,
   CommandsCapability,
@@ -136,6 +137,8 @@ export interface MessagesListResult {
   items: readonly MessageFact[];
   older?: string;
   page?: MessagePageFacts;
+  /** Opaque witness for the optional scalar read of this body page. */
+  scalarWitness?: string;
 }
 
 /** Native evidence acquired with the bodies, including evidence outside the page. @implementedBy adapter */
@@ -159,10 +162,25 @@ export interface MessagesGetResult {
   message?: MessageFact;
 }
 
+/** Draft 9 A5. @implementedBy otk */
+export interface MessagesScalarsInput {
+  id: SessionID;
+  witness: string;
+}
+
+/** Draft 9 A5. Native scalar evidence for an acquired body page. @implementedBy adapter */
+export interface MessagesScalarsResult {
+  page?: MessagePageFacts;
+}
+
 /** Draft 9 A5. @implementedBy adapter */
 export interface MessageReads {
   list(input: MessagesListInput, call: Call): Promise<MessagesListResult>;
   get?(input: MessagesGetInput, call: Call): Promise<MessagesGetResult>;
+  scalars?(
+    input: MessagesScalarsInput,
+    call: Call,
+  ): Promise<MessagesScalarsResult>;
 }
 
 /** Draft 9 A6 row 1. @implementedBy otk */
@@ -182,6 +200,7 @@ export interface SessionCreateResult {
 /** Draft 9 A6 row 1. @implementedBy otk */
 export interface SessionCreateFindInput {
   idempotencyKey: string;
+  workspace?: WorkspaceFact;
 }
 
 /** Draft 9 A6 row 1. @implementedBy adapter */
@@ -330,6 +349,8 @@ export interface PermissionsListResult {
 /** Draft 9 A13. @implementedBy otk */
 export interface PermissionReplyInput {
   requestID: string;
+  /** Original request owner, when known to the caller. */
+  ownerSessionID?: SessionID;
   optionId: string;
   note?: string;
 }
@@ -403,10 +424,19 @@ export interface SessionAgentsResult {
   items: readonly SessionAgentFact[];
 }
 
+/** Native resource offers for this session's directory. @implementedBy adapter */
+export interface SessionResourcesResult {
+  items: NonNullable<NonNullable<DirectoryCatalogValues["resources"]>["value"]>;
+}
+
 /** Draft 9 A6 row 9. An absent list is not offered. @implementedBy adapter */
 export interface SessionCatalogCapability {
   models?(input: SessionCatalogInput, call: Call): Promise<SessionModelsResult>;
   agents?(input: SessionCatalogInput, call: Call): Promise<SessionAgentsResult>;
+  resources?(
+    input: SessionCatalogInput,
+    call: Call,
+  ): Promise<SessionResourcesResult>;
 }
 
 /** Draft 9 A6. Optional; detect each member separately. @implementedBy adapter */

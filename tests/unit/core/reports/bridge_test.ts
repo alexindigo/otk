@@ -295,8 +295,11 @@ function fixture(members: string[] = []) {
 }
 
 Deno.test("reported session deletion settles, releases and resets before fencing late reports", function testSessionDeletion() {
-  const { bridge, stream, calls, advance, retirements } = fixture();
+  const { bridge, stream, calls, advance, retirements } = fixture([
+    "questions.list",
+  ]);
   bridge.sessions({ stream, upsert: [{ id: session }] });
+  const { token } = bridge.markRequests({ session });
   bridge.sessions({ stream, remove: [session] });
   assertEquals(retirements, [
     ["session-ended", session, "deleted"],
@@ -306,17 +309,30 @@ Deno.test("reported session deletion settles, releases and resets before fencing
   const count = calls.length;
   bridge.sessions({
     stream,
-    upsert: [{ id: session }],
     activity: [{ session, state: "busy", reply: "r" }],
   });
   bridge.transcript({ stream, session, snapshot: { messages: [] } });
+  const items = [{ id: "stale", kind: "question" }];
+  bridge.requests({ stream, session, upsert: items });
   assertEquals(calls.length, count);
+
+  bridge.sessions({ stream, upsert: [{ id: session }] });
+  assertEquals(calls.slice(count), [["upsert", session, "unknown"]]);
+  bridge.applyPulledRequests({ session, token, items });
+  assertEquals(bridge.requestViews(session), []);
+
+  bridge.sessions({ stream, remove: [session] });
   advance();
-  bridge.sessions({
-    stream: bridge.open({}).stream,
-    upsert: [{ id: session }],
-  });
-  assertEquals(calls.length, count + 1);
+  const next = bridge.open({}).stream;
+  const restarted = calls.length;
+  bridge.sessions({ stream, upsert: [{ id: session }] });
+  assertEquals(calls.slice(restarted), [["diagnostic", {
+    report: "sessions",
+    stream,
+    dropped: 1,
+  }]]);
+  bridge.sessions({ stream: next, upsert: [{ id: session }] });
+  assertEquals(calls.at(-1), ["upsert", session, "unknown"]);
 });
 
 Deno.test("unavailable reports publish problems without raising errors", function testStatus() {
@@ -2265,6 +2281,73 @@ Deno.test("attachHelpers prefers a ready live helper summary over an unavailable
     assert(taskPart.kind === "tool" && taskPart.call.tool === "task");
     assertEquals(taskPart.call.progress, page.helpers[child]);
   } finally {
+    publication.stop();
+  }
+});
+
+Deno.test("live part upsert resolving a pending repair gap restores append admission", async function testLivePartResolvesPendingGap() {
+  const repaired = Promise.withResolvers<void>();
+  const { bridge, publication, stream, ops } = liveFixture(
+    function readRepair() {
+      return Promise.resolve({
+        id: "reply",
+        role: "assistant" as const,
+        time: { created: 1 },
+        parts: [],
+      }).finally(() => repaired.resolve());
+    },
+  );
+  try {
+    publication.subscriptions(session, 1);
+    bridge.transcript({
+      stream,
+      session,
+      snapshot: {
+        messages: [{
+          id: "reply",
+          role: "assistant",
+          time: { created: 1 },
+          parts: [],
+        }],
+      },
+    });
+    // Append for unknown part "p" sets view.invalid and triggers keyed repair.
+    bridge.transcript({
+      stream,
+      session,
+      append: [{ message: "reply", part: "p", offset: 0, text: "lost" }],
+      repair: [{ message: "reply", part: "p" }],
+    });
+    await repaired.promise;
+    await Promise.resolve();
+    await Promise.resolve();
+    // Live upsert supplies missing part "p" and resolves the gap.
+    bridge.transcript({
+      stream,
+      session,
+      upsert: {
+        parts: [{
+          message: "reply",
+          part: { id: "p", kind: "text", text: "" },
+        }],
+      },
+    });
+    ops.length = 0;
+    // Next append on "p" must be admitted instead of silently dropped.
+    bridge.transcript({
+      stream,
+      session,
+      append: [{ message: "reply", part: "p", offset: 0, text: "hello" }],
+    });
+    assertEquals(
+      ops.some((op) =>
+        op.op === "part.upsert" && op.messageID === "reply" &&
+        op.part.id === "p"
+      ),
+      true,
+    );
+  } finally {
+    bridge.close({ stream });
     publication.stop();
   }
 });

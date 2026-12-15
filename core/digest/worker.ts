@@ -15,6 +15,7 @@ import {
   processStorage,
 } from "@otk/store";
 import { selectDigestProvider, type WorkerDigestSink } from "./providers.ts";
+import { helperObservation } from "./helper-observation.ts";
 import { reconcileProjectEvidence } from "@otk/harness";
 import type {
   NativeReadLane,
@@ -89,6 +90,7 @@ let contractReader: ReaderExecution | undefined;
 let startReaderInventory: ((readyEdge?: boolean) => void) | undefined;
 let readerInventoryLifetime: AbortController | undefined;
 let readerReady = false;
+let helperOnMessages = false;
 let readerMembers: ReadonlySet<string>;
 let readerStorage: ReturnType<typeof openInstanceStorage> | undefined;
 let readCodecs: ProviderReadCodecs = {};
@@ -680,6 +682,7 @@ async function start(
   }, 1000);
   try {
     const selected = selectDigestProvider(message.provider, message.native);
+    helperOnMessages = selected.helperOnMessages ?? false;
     readerMembers = new Set(message.readerMembers ?? selected.readerMembers);
     readCodecs = selected.reads;
     isolatedReads = selected.isolatedReads;
@@ -1297,9 +1300,15 @@ function handle(message: ToWorker): void {
     startReaderInventory?.(true);
     return;
   }
-  if (message.t === "reader.disconnected") {
+  if (
+    message.t === "reader.disconnected" || message.t === "reader.connecting"
+  ) {
     readerReady = false;
     readerInventoryLifetime?.abort();
+    if (message.t === "reader.connecting" && message.connection > connection) {
+      connection = message.connection;
+      sink.connection(connection);
+    }
     return;
   }
   if (message.t === "reader.storage.changed") {
@@ -1446,13 +1455,16 @@ function handle(message: ToWorker): void {
                     });
                     row = store!.summary([dirty.sessionID])[0];
                   }
-                  if (
-                    dirty.reason === "helper" || dirty.reason === "helper-hint"
-                  ) {
+                  const helper = helperObservation(
+                    helperOnMessages,
+                    dirty.reason,
+                    row,
+                  );
+                  if (helper) {
                     if (
                       sink!.requestHelper(
                         dirty.sessionID,
-                        dirty.reason === "helper",
+                        helper === "changed",
                       )
                     ) {
                       const identity = {
@@ -1464,16 +1476,20 @@ function handle(message: ToWorker): void {
                         interruptible: true,
                       };
                       if (
-                        dirty.reason !== "helper-hint" ||
+                        helper === "changed" ||
                         !scheduler!.promote(identity, "visible")
                       ) {
                         scheduler!.enqueue(
                           identity,
                           "visible",
-                          dirty.reason === "helper" ? dirty : undefined,
+                          helper === "changed" ? dirty : undefined,
                         );
                       }
                     }
+                  }
+                  if (
+                    dirty.reason === "helper" || dirty.reason === "helper-hint"
+                  ) {
                     if (!row) inventoryRevision++;
                     continue;
                   }

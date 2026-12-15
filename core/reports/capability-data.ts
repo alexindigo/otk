@@ -1,24 +1,49 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type * as Contract from "@otk/contract";
 import { HarnessError } from "@otk/harness";
-import { localPromptDelivery } from "@otk/protocol";
+import { ascendingID, localPromptDelivery } from "@otk/protocol";
 import type * as Legacy from "@otk/protocol";
 
 /** G11: an unknown optional field is absent from converted data. */
-export function omitUndefined<T>(value: T): T {
-  if (Array.isArray(value)) return value.map(omitUndefined) as T;
+export function omitUndefined<T>(
+  value: T,
+  options?: { preserveIdentity: true },
+): T {
+  if (Array.isArray(value)) {
+    const items = value.map(function normalize(item) {
+      return omitUndefined(item, options);
+    });
+    return options && items.every(function unchanged(item, index) {
+        return Object.is(item, value[index]);
+      })
+      ? value
+      : items as T;
+  }
   if (value === null || typeof value !== "object") return value;
   const prototype = Object.getPrototypeOf(value);
   if (prototype !== Object.prototype && prototype !== null) return value;
   const fields: [string, unknown][] = [];
+  let changed = false;
   for (const [key, field] of Object.entries(value)) {
-    if (field !== undefined) fields.push([key, omitUndefined(field)]);
+    if (field === undefined) {
+      changed = true;
+    } else {
+      const normalized = omitUndefined(field, options);
+      changed ||= !Object.is(field, normalized);
+      fields.push([key, normalized]);
+    }
   }
+  if (options && !changed) return value;
   return Object.fromEntries(fields) as T;
 }
 
 export function directoryWorkspace(path: string): Contract.WorkspaceFact {
   return { kind: "directory", path };
+}
+
+/** Native prompt, command and shell submissions share the message address. */
+export function submissionCorrelation(messageID?: string): string {
+  return messageID ?? ascendingID("msg");
 }
 
 export function promptPartInput(
@@ -36,7 +61,7 @@ export function commandInput(
 ): Contract.CommandsRunInput {
   return omitUndefined({
     id: input.sessionID as Contract.SessionID,
-    correlation: input.messageID ?? crypto.randomUUID(),
+    correlation: submissionCorrelation(input.messageID),
     command: input.command,
     arguments: input.arguments,
     skill: input.skill,
@@ -73,7 +98,7 @@ export function commandOption(
 export function shellInput(input: Legacy.ShellInput): Contract.ShellRunInput {
   return omitUndefined({
     id: input.sessionID as Contract.SessionID,
-    correlation: input.messageID ?? crypto.randomUUID(),
+    correlation: submissionCorrelation(input.messageID),
     command: input.command,
     selection: { agent: input.agent, model: input.model },
   });

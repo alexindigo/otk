@@ -32,17 +32,23 @@ export function hostedFailure(error: unknown): unknown {
   ) {
     return markSessionNotFound(new HarnessError("session", text, publicFacts));
   }
-  return new OperationFailure(
+  const failure = new OperationFailure(
     outcome === "unavailable" || outcome === "rejected" ? outcome : "unknown",
     code,
     undefined,
     publicFacts,
-    undefined,
+    "diagnosticID" in error && typeof error.diagnosticID === "string"
+      ? error.diagnosticID
+      : undefined,
     outcome === "rejected" && facts &&
       "providerLoginRequired" in facts && facts.providerLoginRequired === true
       ? true
       : undefined,
   );
+  return outcome === "rejected" && facts &&
+      "sessionAbsent" in facts && facts.sessionAbsent === true
+    ? markSessionNotFound(failure)
+    : failure;
 }
 
 /** Operation callbacks expose classified facts and retain their private cause. */

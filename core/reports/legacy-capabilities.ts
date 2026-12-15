@@ -5,8 +5,8 @@ import {
   assertProjectEditBase,
   type ContentSession,
   type OperationContext,
+  type QuestionRequest,
 } from "@otk/protocol";
-import { requestFactToOp } from "./bridge.ts";
 import { publicReadFailure } from "./read-failure.ts";
 import {
   attachmentReference,
@@ -36,7 +36,7 @@ interface CallServices {
   ): Promise<T>;
   result<T>(result: Promise<T>): Promise<T>;
   session(fact: Contract.SessionFact): ContentSession;
-  now(): number;
+  listQuestions(id: string, signal?: AbortSignal): Promise<QuestionRequest[]>;
   withRemovalIntent?(id: string, remove: () => Promise<void>): Promise<void>;
 }
 
@@ -78,7 +78,8 @@ function statusIncludes(
 export function additionalCapabilities(
   capabilities: Contract.AdapterCapabilities,
   declared: Declare,
-  { call, read, result, session, now, withRemovalIntent }: CallServices,
+  { call, read, result, session, listQuestions, withRemovalIntent }:
+    CallServices,
 ): Harness["capabilities"] {
   const {
     commands,
@@ -178,18 +179,7 @@ export function additionalCapabilities(
     ...(questions?.list && questions.answer && declared("questions.list") &&
       declared("questions.answer") && {
       questions: {
-        async listQuestions(id, signal) {
-          const sid = id as Contract.SessionID;
-          const { items } = await result(
-            questions.list!({ id: sid }, call(signal)),
-          );
-          return items.flatMap(function question(item) {
-            const op = requestFactToOp(sid, item, now());
-            return op?.op === "question.upsert"
-              ? [omitUndefined(op.request)]
-              : [];
-          });
-        },
+        listQuestions,
         async answerQuestion(requestID, answers, operation) {
           await result(
             questions.answer!(

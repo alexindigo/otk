@@ -78,6 +78,23 @@ Deno.test("accepted native metadata only schedules derived work after a changed 
   ]);
 });
 
+Deno.test("native population preserves the instance's explicit discovery exclusion", function testProjectDiscoveryPolicy() {
+  const owner = new DigestBridge({
+    statePath: "/unused",
+    provider: "test",
+    policy: cfg().digest,
+    publish() {},
+  });
+  owner.discoveryProject("/excluded", false);
+  const activated: string[] = [];
+  owner.discoveryProject = function discover(directory, active) {
+    if (active) activated.push(directory);
+  };
+  owner.observeProjectPopulation("/excluded");
+  owner.observeProjectPopulation("/new");
+  assertEquals(activated, ["/new"]);
+});
+
 Deno.test("native transcript reports schedule exact changed keys and invalidate unknown ranges", function reportTranscriptChanges() {
   const owner = new DigestBridge({
     statePath: "/unused",
