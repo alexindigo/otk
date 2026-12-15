@@ -297,7 +297,7 @@ test("V2 terminal history publishes eligible ancestors before the child across s
       time: { created: 1, updated: 2, idle: 2 },
       outcome: "succeeded",
     });
-  const child = row("b", "z"), parent = row("z", "a"), root = row("a");
+  const child = row("y", "a"), parent = row("a", "z"), root = row("z");
   const cursor: string[] = [], published: string[] = [];
   const f = await fixture({
     digest: {

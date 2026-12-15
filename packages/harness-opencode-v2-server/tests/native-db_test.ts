@@ -220,3 +220,74 @@ Deno.test("V2 historical terminal metadata retains the native quota cause and re
     Deno.removeSync(root, { recursive: true });
   }
 });
+
+Deno.test("V2 supervision terminals paginate parent-first DESC with guarded subqueries and scalar activity clocks", () => {
+  const root = Deno.makeTempDirSync({ prefix: "v2-terminals-desc-" });
+  const file = root + "/native.db";
+  const writer = new DatabaseSync(file);
+  try {
+    writer.exec(`
+      CREATE TABLE project(id TEXT,worktree TEXT);
+      INSERT INTO project VALUES('p','/repo');
+      CREATE TABLE session_v2(
+        id TEXT PRIMARY KEY,
+        project_id TEXT,
+        directory TEXT,
+        parent_id TEXT,
+        time_created INTEGER,
+        time_updated INTEGER,
+        time_busy INTEGER,
+        time_idle INTEGER,
+        idle_outcome TEXT,
+        title TEXT
+      );
+      CREATE TABLE session_message(
+        id TEXT,
+        session_id TEXT,
+        type TEXT,
+        seq INTEGER,
+        time_created INTEGER,
+        data TEXT
+      );
+      INSERT INTO session_v2 VALUES
+        ('ses_z_parent','p','/repo',NULL,10,100,20,100,'succeeded','Parent'),
+        ('ses_m_child','p','/repo','ses_z_parent',15,200,25,200,'failed','Failed child'),
+        ('ses_a_shell','p','/repo',NULL,30,300,NULL,NULL,NULL,'Shell root'),
+        ('ses_b_idle_only','p','/repo',NULL,40,400,NULL,NULL,NULL,'Non-terminal');
+      INSERT INTO session_message VALUES
+        ('m_bad','ses_z_parent','assistant',1,50,'{invalid-json'),
+        ('m_child_idle','ses_m_child','idle',1,200,'{"outcome":"failed","error":{"type":"provider.quota","message":"Quota hit"}}'),
+        ('m_shell','ses_a_shell','shell',1,300,'{"time":{"completed":350}}');
+    `);
+    const db = new V2NativeDb(file);
+    try {
+      const page1 = db.terminals("", 2);
+      assertEquals(
+        page1.map((row) => row.id),
+        ["opcv2-ses_z_parent", "opcv2-ses_m_child"],
+        "DESC scan must visit parent (higher inverted-timestamp ID) before child",
+      );
+      assertEquals(page1[0].timeUpdated, 100);
+      assertEquals(page1[1].activity?.runID, "m_child_idle");
+      assertEquals(page1[1].activity?.legacyAcknowledgement, {
+        terminal: 200,
+        runID: "m_child_idle",
+      });
+      assertEquals(
+        page1[1].activity?.terminalFailure?.facts?.reason,
+        "Quota hit",
+      );
+      const page2 = db.terminals(page1.at(-1)!.id, 2);
+      assertEquals(page2.map((row) => row.id), ["opcv2-ses_a_shell"]);
+      assertEquals(page2[0].activity?.terminal, 350);
+      assertEquals(page2[0].timeUpdated, 350);
+      const page3 = db.terminals(page2.at(-1)!.id, 2);
+      assertEquals(page3, []);
+    } finally {
+      db.close();
+    }
+  } finally {
+    writer.close();
+    Deno.removeSync(root, { recursive: true });
+  }
+});

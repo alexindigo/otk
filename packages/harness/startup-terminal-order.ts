@@ -5,6 +5,14 @@ import { runServingTurn } from "./serving-turn.ts";
 
 type CurrentRow = Pick<IndexMetadata, "parentID" | "deleted" | "activity">;
 
+export function isAheadInScan(
+  id: string,
+  tail: string,
+  order: "asc" | "desc" = "asc",
+): boolean {
+  return order === "desc" ? id < tail : id > tail;
+}
+
 /** Order a terminal keyset page without turning ancestry into catalog demand.
  * Only a row from the terminal scan or the equivalent keyed read can publish. */
 export class StartupTerminalOrder {
@@ -13,6 +21,7 @@ export class StartupTerminalOrder {
 
   constructor(
     readonly ports: {
+      order?: "asc" | "desc";
       current(): boolean;
       snapshot(id: string): CurrentRow | undefined;
       read?(keys: string[]): Promise<readonly SessionMetadata[]>;
@@ -22,7 +31,14 @@ export class StartupTerminalOrder {
   ) {}
 
   async page(rows: readonly SessionMetadata[]): Promise<SessionMetadata[]> {
-    const { current, snapshot, read, batch, signal } = this.ports;
+    const {
+      order: scanOrder = "asc",
+      current,
+      snapshot,
+      read,
+      batch,
+      signal,
+    } = this.ports;
     signal.throwIfAborted();
     if (!current() || !rows.length) return [];
     const tail = rows.at(-1)!.id;
@@ -68,8 +84,9 @@ export class StartupTerminalOrder {
             // Keys at/before the scan tail already had their chance (or are in
             // this page). An indexed parent already supplies its own topology.
             if (
-              id && id > tail && !candidates.has(id) && !snapshot(id) &&
-              !this.#advanced.has(id) && !this.#unavailable.has(id)
+              id && isAheadInScan(id, tail, scanOrder) && !candidates.has(id) &&
+              !snapshot(id) && !this.#advanced.has(id) &&
+              !this.#unavailable.has(id)
             ) keys.add(id);
           }
           return [...keys];

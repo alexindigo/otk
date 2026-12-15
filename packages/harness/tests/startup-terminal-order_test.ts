@@ -2,6 +2,7 @@
 import { assertEquals } from "@std/assert";
 import type { IndexMetadata, SessionMetadata } from "@otk/protocol";
 import { StartupTerminalOrder } from "../startup-terminal-order.ts";
+import { applyStartupChunks } from "../startup-chunks.ts";
 
 function terminal(id: string, parentID?: string): SessionMetadata {
   return {
@@ -91,4 +92,69 @@ Deno.test("terminal preparation uses current edges, ignores tombstones, and reti
   response.resolve([terminal("z-held")]);
   assertEquals(await held, []);
   assertEquals(requested, [["z-held"]]);
+});
+
+Deno.test("descending terminal order avoids keyed reads for already-visited parents and fetches only smaller unvisited ancestors", async () => {
+  const parent = terminal("z");
+  const childOfVisited = terminal("y", "z");
+  const childOfIdleVisited = terminal("x", "z-idle");
+  const childOfUnvisited = terminal("w", "a");
+  const unvisitedParent = terminal("a");
+  const requested: string[][] = [];
+  const live = new Map<string, IndexMetadata>([[parent.id, parent]]);
+  const order = new StartupTerminalOrder({
+    order: "desc",
+    current: () => true,
+    signal: new AbortController().signal,
+    batch: 4,
+    snapshot: (id) => live.get(id),
+    read(keys) {
+      requested.push(keys);
+      return Promise.resolve([unvisitedParent]);
+    },
+  });
+  const ordered = await order.page([
+    childOfVisited,
+    childOfIdleVisited,
+    childOfUnvisited,
+  ]);
+  assertEquals(requested, [["a"]]);
+  assertEquals(ordered.map((r) => r.id), ["y", "x", "a", "w"]);
+});
+
+Deno.test("applyStartupChunks preserves adaptive limit across pages when state is supplied", async () => {
+  const state = { limit: 1 };
+  const sizes: number[] = [];
+  const signal = new AbortController().signal;
+  const budget = { maxRows: 8, budgetMs: 8, cpu: 1 };
+  const page = [1, 2, 3, 4, 5, 6, 7, 8];
+  await applyStartupChunks(
+    page,
+    budget,
+    signal,
+    (rows) => {
+      sizes.push(rows.length);
+    },
+    () => Promise.resolve(),
+    () => 0,
+    state,
+  );
+  const firstPageCount = sizes.length;
+  assertEquals(state.limit > 1, true);
+  await applyStartupChunks(
+    page,
+    budget,
+    signal,
+    (rows) => {
+      sizes.push(rows.length);
+    },
+    () => Promise.resolve(),
+    () => 0,
+    state,
+  );
+  assertEquals(
+    sizes[firstPageCount] > 1,
+    true,
+    "second page must resume at preserved adaptive limit instead of resetting to 1",
+  );
 });

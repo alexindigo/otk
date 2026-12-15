@@ -1128,6 +1128,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     entry: SessionMetadata,
     errors = this.#errors.snapshot(entry.id),
     current?: () => boolean,
+    options?: { deliveryJoined?: boolean; deferBackfill?: Set<string> },
   ): void {
     if (!this.#sink) return;
     const terminal = latestTerminal(
@@ -1185,15 +1186,22 @@ export class OpencodeV2ServerAdapter implements Harness {
     }
     const delivered = entry.activity?.delivered;
     const covered = deliveryCoversTerminal(entry.parentID, terminal, delivered);
-    if (entry.parentID && terminal.terminal && !covered) {
+    if (
+      entry.parentID && terminal.terminal && !covered &&
+      !options?.deliveryJoined
+    ) {
       this.#deliveryJoin?.request([entry.id]);
     }
     if (
       entry.parentID && terminal.terminal && !covered &&
       !this.#deliveryParents.has(entry.parentID)
     ) {
-      this.#deliveryParents.add(entry.parentID);
-      this.#deliveries?.request(entry.parentID);
+      if (options?.deferBackfill) {
+        options.deferBackfill.add(entry.parentID);
+      } else {
+        this.#deliveryParents.add(entry.parentID);
+        this.#deliveries?.request(entry.parentID);
+      }
     }
   }
   #publishMetadata(
@@ -1350,7 +1358,11 @@ export class OpencodeV2ServerAdapter implements Harness {
       this.#errors.settled(token);
     }
   }
-  #merge(row: SessionMetadata, active?: () => boolean): void {
+  #merge(
+    row: SessionMetadata,
+    active?: () => boolean,
+    options?: { deliveryJoined?: boolean; deferBackfill?: Set<string> },
+  ): void {
     const current = this.#cache.row(row.id);
     if (current && current.timeUpdated > row.timeUpdated) {
       row = {
@@ -1383,6 +1395,7 @@ export class OpencodeV2ServerAdapter implements Harness {
       },
       undefined,
       active,
+      options,
     );
   }
   #execution(
@@ -2039,6 +2052,11 @@ export class OpencodeV2ServerAdapter implements Harness {
     const digest = this.digest;
     const budget = this.#startupBudget();
     const current = () => !signal.aborted && generation === this.#generation;
+    const deferredBackfill = new Set<string>();
+    const historyOptions = {
+      deliveryJoined: true,
+      deferBackfill: deferredBackfill,
+    };
     const apply = (rows: readonly SessionMetadata[]) => {
       if (!current()) return;
       this.phase?.("v2-historical-publication-start");
@@ -2048,7 +2066,7 @@ export class OpencodeV2ServerAdapter implements Harness {
           const live = this.#cache.row(row.id);
           if (this.#index.snapshotEntry(row.id)?.deleted) continue;
           if (!live) {
-            this.#merge(row);
+            this.#merge(row, undefined, historyOptions);
             continue;
           }
           const terminal = historicalTerminalDelta(
@@ -2061,14 +2079,18 @@ export class OpencodeV2ServerAdapter implements Harness {
             ? row.activity.delivered
             : undefined;
           if (terminal || delivered) {
-            this.#merge({
-              ...live,
-              activity: {
-                ...live.activity,
-                ...(terminal ?? {}),
-                ...(delivered ? { delivered } : {}),
+            this.#merge(
+              {
+                ...live,
+                activity: {
+                  ...live.activity,
+                  ...(terminal ?? {}),
+                  ...(delivered ? { delivered } : {}),
+                },
               },
-            });
+              undefined,
+              historyOptions,
+            );
           }
         }
       });
@@ -2080,6 +2102,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         signal,
       };
       const order = new StartupTerminalOrder({
+        order: "desc",
         current,
         signal,
         batch: budget.maxRows,
@@ -2087,6 +2110,7 @@ export class OpencodeV2ServerAdapter implements Harness {
         read: (ids) =>
           digest.read("supervision.terminalsByID", { ids }, readOptions),
       });
+      const chunkState = { limit: 1 };
       let after = "";
       while (current()) {
         const rows = await digest.read(
@@ -2099,7 +2123,15 @@ export class OpencodeV2ServerAdapter implements Harness {
         if (!rows.length) break;
         const ordered = await order.page(rows);
         if (!current()) return;
-        await applyStartupChunks(ordered, budget, signal, apply);
+        await applyStartupChunks(
+          ordered,
+          budget,
+          signal,
+          apply,
+          undefined,
+          undefined,
+          chunkState,
+        );
         after = rows.at(-1)!.id;
       }
     }
@@ -2112,6 +2144,12 @@ export class OpencodeV2ServerAdapter implements Harness {
         stream: this.#reportStream,
         bootstrapped: true,
       });
+    }
+    for (const parentID of deferredBackfill) {
+      if (!this.#deliveryParents.has(parentID)) {
+        this.#deliveryParents.add(parentID);
+        this.#deliveries?.request(parentID);
+      }
     }
     this.phase?.("v2-inventory-idle");
   }
