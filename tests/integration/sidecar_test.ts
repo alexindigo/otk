@@ -1044,7 +1044,7 @@ test("I10 total sidecar RSS stays within 1 GiB after a complete 2 MB reply", asy
       directory: f.oc.directory,
       title: "Footprint",
     });
-    f.fake.queue({ chunks: ["start", ...Array(20).fill("x")], delay: 50 });
+    f.fake.queue({ chunks: ["start\n", ...Array(20).fill("x\n")], delay: 50 });
     await prompt(client, session);
     await client.wait((frame) =>
       frame.t === "content" && frame.event.op === "part.blocks"

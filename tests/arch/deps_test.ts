@@ -15,12 +15,13 @@ dependencyBypasses((source) =>
 
 // Public library dependencies; each native adapter owns its protocol boundary.
 const allowed: Record<string, readonly string[]> = {
+  contract: [],
   protocol: [],
   content: ["protocol"],
   harness: ["protocol"],
-  "harness-opencode-v1": ["protocol", "content", "harness"],
-  "harness-opencode-v2-server": ["protocol", "content", "harness"],
-  "harness-opencode-docker": ["harness", "protocol"],
+  "harness-opencode-v1": ["protocol", "content", "harness", "contract"],
+  "harness-opencode-v2-server": ["protocol", "content", "harness", "contract"],
+  "harness-opencode-docker": ["harness", "protocol", "contract"],
   store: [],
   signing: [],
   client: ["protocol"],
