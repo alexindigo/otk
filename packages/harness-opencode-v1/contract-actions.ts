@@ -2,6 +2,7 @@
 import type {
   AdapterCapabilities,
   ModelFact,
+  PromptDeliveryFact,
   PromptPartInput,
   SelectionFact,
   SubmissionFact,
@@ -19,7 +20,7 @@ import type { sessionActions } from "./session-actions.ts";
 import type { restore, revert } from "./revert.ts";
 
 export type NativePorts = {
-  prompt: ReturnType<typeof prompt>;
+  prompt: ReturnType<typeof prompt> & { delivery?: PromptDeliveryFact };
   commands: ReturnType<typeof commands>;
   shell: ReturnType<typeof shell>;
   sessionActions: ReturnType<typeof sessionActions>;

@@ -1,17 +1,56 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertInstanceOf } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertInstanceOf,
+  assertThrows,
+} from "@std/assert";
 import { catalogModelCodec } from "@otk/harness";
 import {
   Client,
   DirectoryCatalogs,
   type OpencodeV1Config,
-  opencodeV1ReadCodecs,
 } from "@otk/harness-opencode-v1";
+import { v1ReadCodecs } from "../../../core/digest/v1-read-codecs.ts";
 import { OperationFailure } from "@otk/protocol";
 import { DigestBridge } from "../../../core/digest/bridge.ts";
 import type { ToWorker } from "../../../core/digest/protocol.ts";
 import { cfg } from "../../support/config.ts";
 import { bounded, resources, tempDir, test } from "../../support/resources.ts";
+
+Deno.test("model catalog codecs preserve complete metadata in one-row chunks and reject invalid identities", () => {
+  const value = {
+    default: { provider: "p", model: "m" },
+    defaultState: "configured" as const,
+    providers: [{
+      id: "p",
+      name: "Provider",
+      models: [{
+        id: "m",
+        name: "Model",
+        variants: ["high"],
+        status: "active" as const,
+        free: false,
+        contextLimit: 100,
+      }],
+    }],
+  };
+  const chunks = [...catalogModelCodec.chunks(value, 1)];
+  assert(chunks.every((items) => items.length === 1));
+  const builder = catalogModelCodec.create();
+  for (const items of chunks) builder.append(items);
+  assertEquals(builder.finish(), value);
+  assertThrows(() =>
+    builder.append([{ kind: "provider", id: "p", name: "Duplicate" }])
+  );
+  assertThrows(() =>
+    catalogModelCodec.create().append([{
+      kind: "model",
+      providerID: "missing",
+      model: value.providers[0].models[0],
+    }])
+  );
+});
 
 function origin(
   label: string,
@@ -259,7 +298,7 @@ async function isolatedCatalog(
     provider: "opencode-v1",
     native,
     policy: { ...settings.digest, cpu: 1, memoryreserve: 0 },
-    reads: opencodeV1ReadCodecs,
+    reads: v1ReadCodecs,
     publish: () => {},
   });
   resources().defer("digest bridge", () => bridge.stop());

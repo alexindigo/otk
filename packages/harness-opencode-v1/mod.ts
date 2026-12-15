@@ -12,17 +12,16 @@ export { opencodeV1SessionID } from "./ids.ts";
 /** The prompt port, for composition with a scripted native API. */
 export { prompt as opencodeV1Prompt } from "./prompt.ts";
 export { opencodeV1DigestMigrations } from "./digest-migrations.ts";
-export {
-  opencodeV1IsolatedReads,
-  opencodeV1ReadCodecs,
-} from "./provider-reads.ts";
 export { DirectoryCatalogs } from "./catalogs.ts";
 export type {
   CatalogContributions,
   CatalogLease,
   DirectoryCatalogOptions,
 } from "./catalogs.ts";
-export { CatalogExecutor } from "./catalog-executor.ts";
+export {
+  CatalogExecutor,
+  opencodeV1IsolatedModelRead,
+} from "./catalog-executor.ts";
 export { PendingQuestions } from "./pending-questions.ts";
 export { indexBackground, OpencodeV1DigestSink } from "./digest.ts";
 export type {

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { DigestBoundary, TranscriptMetadata } from "@otk/harness";
+import type {
+  DigestBoundary,
+  TranscriptMetadata,
+} from "./transcript-metadata.ts";
 import type { Messages } from "./messages.ts";
 
 export interface PrefetchInput {

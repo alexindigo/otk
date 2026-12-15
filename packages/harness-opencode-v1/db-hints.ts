@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DatabaseSync } from "node:sqlite";
-import type { SessionMetadata, TerminalEvidence } from "@otk/protocol";
+import type { NativeSessionMetadata as SessionMetadata } from "./session-metadata.ts";
+import type { TerminalEvidence } from "./terminal-evidence.ts";
 import type { Info, Session } from "./types.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 
@@ -156,7 +157,7 @@ function readTerminals(
             : null,
         }
         : {}),
-      outcome: row.terminal_outcome as import("@otk/protocol").TerminalOutcome,
+      outcome: row.terminal_outcome as TerminalEvidence["outcome"],
       terminalOrigin: "historical",
     },
   }));

@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { DatabaseSync } from "node:sqlite";
-import { type QuestionStep, questionTurnBoundaries } from "@otk/harness";
+import type { ReplyRangeFact } from "@otk/contract";
+import { type QuestionStep, questionTurnBoundaries } from "./question-turns.ts";
+import type {
+  DigestBoundary,
+  TranscriptMetadata,
+} from "./transcript-metadata.ts";
 import { cachedStatements } from "./sqlite-statements.ts";
-import type { SessionMetadata } from "@otk/protocol";
-import type { SessionIdentity } from "@otk/harness";
+import type { NativeSessionMetadata as SessionMetadata } from "./session-metadata.ts";
+import type { SessionIdentity } from "./directory.ts";
+import type { SessionListInput } from "./session-lists.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import {
   lookupNativeMetadata,
@@ -133,7 +139,7 @@ export class DigestNativeDb {
   }
   /** Ownership proofs read the API's current identities, not an older paged list. */
   listSessions(
-    input: import("@otk/protocol").SessionListInput,
+    input: SessionListInput,
     before: { updated: number; id: string } | undefined,
     limit: number,
   ): SessionMetadata[] {
@@ -215,8 +221,8 @@ export class DigestNativeDb {
     _afterSession: string,
     afterMessage: string,
     limit: number,
-    position?: import("@otk/harness").DigestBoundary,
-    boundary?: import("@otk/harness").DigestBoundary,
+    position?: DigestBoundary,
+    boundary?: DigestBoundary,
   ): DigestHeader[] {
     const filters = [
       sessions.length === 1
@@ -325,7 +331,7 @@ export class DigestNativeDb {
     sessionID: string,
     turns: readonly string[],
     cutoff?: string,
-  ): import("@otk/harness").TranscriptMetadata {
+  ): TranscriptMetadata {
     this.observe?.("transcript");
     const session = ids.decode(sessionID);
     // Prompt identity is content-proven; the next selection follows native's
@@ -354,7 +360,7 @@ export class DigestNativeDb {
     const rows = this.db.prepare(
       "WITH headers AS (SELECT m.id,coalesce(json_extract(m.data,'$.parentID'),m.id) AS turn,json_extract(m.data,'$.time.created') AS created,json_extract(m.data,'$.time.completed') AS completed FROM message m JOIN json_each(?) wanted ON wanted.value=coalesce(json_extract(m.data,'$.parentID'),m.id) WHERE m.session_id=? AND (? IS NULL OR m.id<?) AND json_valid(m.data) AND json_extract(m.data,'$.role')='assistant'), ranked AS (SELECT *,row_number() OVER(PARTITION BY turn ORDER BY created,id) AS first_rank,row_number() OVER(PARTITION BY turn ORDER BY created DESC,id DESC) AS last_rank FROM headers) SELECT turn,max(CASE WHEN first_rank=1 THEN id END) AS first_id,max(CASE WHEN last_rank=1 THEN id END) AS last_id,min(completed IS NOT NULL) AS complete FROM ranked GROUP BY turn",
     ).all(JSON.stringify(turns), session, cutoff ?? null, cutoff ?? null);
-    const boundaries = new Map<string, import("@otk/protocol").ReplyBoundary>();
+    const boundaries = new Map<string, ReplyRangeFact>();
     for (const row of rows) {
       const turnID = String(row.turn);
       boundaries.set(turnID, {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { SessionListResult } from "@otk/harness";
-import type { ContentSession, SessionListInput } from "@otk/protocol";
+import type { NativeSessionRead } from "./session-metadata.ts";
+import type { SessionListInput, SessionListResult } from "./session-lists.ts";
 import type {
   ContractFailure,
   SessionID,
@@ -55,7 +55,7 @@ async function nativeChildren(
   directory: Directory,
   id: string,
   signal?: AbortSignal,
-): Promise<ContentSession[]> {
+): Promise<NativeSessionRead[]> {
   const raw = await client.json<Session[]>(
     `/session/${encodeURIComponent(ids.decode(id))}/children`,
     { lane: "interactive", query: { directory: directory.cached(id) }, signal },

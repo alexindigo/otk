@@ -55,9 +55,8 @@ function toolFact(call: MappedToolCall): ToolCallFact {
     progress: _progress,
     ...native
   } = { progress: undefined, outputTruncated: undefined, ...call };
-  const blocks = outputContent?.kind === "blocks";
   // The structured task result omits the envelope; exact source retains it.
-  const task = blocks && call.output && tool === "task"
+  const task = call.output !== undefined && tool === "task"
     ? taskEnvelope(call.output)
     : undefined;
   return {
@@ -68,8 +67,13 @@ function toolFact(call: MappedToolCall): ToolCallFact {
       : undefined,
     childSessionID: childSessionID as SessionID | undefined,
     children: children?.map(toolFact),
-    outputContent: blocks
-      ? { kind: "blocks", text: task?.text ?? call.output }
+    outputContent: task
+      ? {
+        kind: "blocks",
+        items: [{ kind: "text", format: "markdown", text: task.text }],
+      }
+      : outputContent?.kind === "blocks"
+      ? { kind: "blocks", text: call.output }
       : outputContent,
   };
 }

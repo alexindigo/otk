@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OpencodeV1Config } from "./config.ts";
-import type { Call, ContractFailure } from "@otk/contract";
+import type { Call, ContractFailure, Operation } from "@otk/contract";
 import {
-  boundImageResponse,
   HarnessError,
   isSessionNotFound,
   markSessionNotFound,
@@ -19,22 +18,24 @@ import {
   type WaitForNativeRead,
 } from "./readiness.ts";
 import { requestFailureFacts } from "./request-failure.ts";
-import {
-  type OperationContext,
-  OperationFailure,
-  type PublicFailure,
-} from "@otk/protocol";
+import { OperationFailure, type PublicFailure } from "@otk/protocol";
 
-export type NativeOperation = Omit<OperationContext, "key"> & {
-  key?: Pick<OperationContext["key"], "key" | "origin">;
-};
-
-type NativeArgument<T> = T extends OperationContext ? NativeOperation : T;
-export type NativeActions<T> = {
-  [K in keyof T]: NonNullable<T[K]> extends (...args: infer A) => infer R
-    ? (...args: { [I in keyof A]: NativeArgument<A[I]> }) => R
-    : T[K];
-};
+/** Native writes borrow the host's cancellation, progress, and checkpoints. */
+export interface NativeOperation {
+  readonly signal: AbortSignal;
+  readonly key?: { key: string; origin?: Operation["origin"] };
+  progress(value: { phase: "running"; code: "prompt-attempted" }): void;
+  beforeEffect(): Promise<void>;
+  beforePrompt?(): Promise<void>;
+  checkpoint(
+    kind: string,
+    receipt: {
+      kind: "session-boundary";
+      value: { sessionID: string; messageID: string | null };
+    },
+  ): Promise<void>;
+  wait?<T>(readiness: Promise<T>): Promise<T>;
+}
 
 export function refuseAction(code: string, reason: string): never {
   throw new OperationFailure("rejected", code, undefined, { reason });
@@ -42,6 +43,28 @@ export function refuseAction(code: string, reason: string): never {
 
 export function unknownAction(code: string): never {
   throw new OperationFailure("unknown", code, undefined);
+}
+
+export function imageTooLarge(): never {
+  throw new OperationFailure("rejected", "image-too-large", undefined);
+}
+
+/** Stop an oversized native image response before collecting its JSON. */
+function boundImageResponse(response: Response, limit: number): Response {
+  if (!response.body) return response;
+  let bytes = 0;
+  const bounded = response.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, output) {
+        if ((bytes += chunk.length) > limit) imageTooLarge();
+        output.enqueue(chunk);
+      },
+    }),
+  );
+  return new Response(bounded, {
+    status: response.status,
+    headers: response.headers,
+  });
 }
 
 export function promptEffect(
@@ -127,7 +150,7 @@ export interface NativeRequestOptions {
   query?: Record<string, string | number | undefined>;
   signal?: AbortSignal;
   classification?: "read" | "effect" | "stream";
-  operation?: Pick<OperationContext, "signal" | "beforeEffect" | "wait">;
+  operation?: Pick<NativeOperation, "signal" | "beforeEffect" | "wait">;
   maxResponseBytes?: number;
 }
 export class NativeRequestFailure extends OperationFailure {

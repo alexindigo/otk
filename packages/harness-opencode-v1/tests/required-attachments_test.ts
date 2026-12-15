@@ -4,7 +4,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { OperationFailure } from "@otk/protocol";
 import { join, toFileUrl } from "@std/path";
 import { HarnessError } from "@otk/harness";
-import type { PromptPart } from "@otk/protocol";
+import type { HistoryPart } from "../history-types.ts";
 import { Client } from "../client.ts";
 import { commands } from "../commands.ts";
 import { prompt } from "../prompt.ts";
@@ -33,7 +33,7 @@ test("captured native sends classify known attachment preparation rejection afte
     beforeEffect: () => Promise.resolve(),
     checkpoint: () => Promise.resolve(),
   };
-  const parts: PromptPart[] = [{
+  const parts: HistoryPart[] = [{
     kind: "file",
     source: "path",
     path: "missing.txt",
@@ -53,7 +53,7 @@ test("captured native sends classify known attachment preparation rejection afte
           sessionID: "opcv1-session",
           command: "probe",
           arguments: "",
-          parts: parts as Extract<PromptPart, { kind: "file" }>[],
+          parts: parts as Extract<HistoryPart, { kind: "file" }>[],
         }, operation),
     ]
   ) {
@@ -93,7 +93,7 @@ for (const mode of ["prompt", "command"] as const) {
         await Deno.symlink(join(root, "absent.txt"), join(root, selected));
       }
       const path = fault === "directory denied" ? "blocked" : selected;
-      const parts: PromptPart[] = [
+      const parts: HistoryPart[] = [
         { kind: "text", text: "keep the whole draft" },
         { kind: "file", source: "path", path: "good.txt" },
         { kind: "file", source: "path", path },
@@ -173,7 +173,7 @@ test("required attachment mapping preserves every source, order, directory and r
     cached: () => root,
     resolve: () => Promise.resolve(root),
   };
-  const parts: PromptPart[] = [
+  const parts: HistoryPart[] = [
     { kind: "text", text: "all parts" },
     { kind: "agent", name: "explore" },
     {

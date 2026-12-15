@@ -5,7 +5,7 @@ import { SessionErrors } from "../errors.ts";
 import { registration } from "../registration.ts";
 import { resources, test } from "../../../tests/support/resources.ts";
 import { cfg } from "../../../tests/support/config.ts";
-import type { SessionErrorState } from "@otk/protocol";
+import type { SessionFailureFact } from "@otk/contract";
 Deno.test("empty error observations are not retained across busy traffic and repeated resets", () => {
   const published: string[] = [];
   const owner = new SessionErrors((id) => published.push(id));
@@ -25,7 +25,7 @@ Deno.test("empty error observations are not retained across busy traffic and rep
 });
 Deno.test("empty consumer clocks release and fresh generations retire deletion fences without reviving old HTTP tokens", () => {
   let retained = true;
-  const published: SessionErrorState[] = [];
+  const published: SessionFailureFact[] = [];
   const owner = new SessionErrors(
     (_id, state) => published.push(state),
     () => retained,
@@ -57,7 +57,7 @@ test("native errors outside the index window remain queryable and subscribed cle
   const ready = Promise.withResolvers<void>();
   let stream!: ReadableStreamDefaultController<Uint8Array>, marker = 0;
   let barrier = Promise.withResolvers<void>(),
-    last: SessionErrorState | undefined;
+    last: SessionFailureFact | undefined;
   const session = (id: string) => ({
     id,
     directory: "/project",

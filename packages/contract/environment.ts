@@ -239,6 +239,17 @@ export interface SharedResult {
   id?: string;
 }
 
+/** Draft 9 B2: query the ignore verdicts for entries under one directory. @implementedBy adapter */
+export interface IgnoredFilesInput {
+  path: string;
+  entries: readonly string[];
+}
+
+/** Draft 9 B2: exact input entries excluded by the directory's ignore rules. @implementedBy otk */
+export interface IgnoredFilesResult {
+  ignored: readonly string[];
+}
+
 /** Draft 9 B2 and B4: local bytes are untrusted; opens must not follow links.
  * @implementedBy otk
  */
@@ -246,6 +257,7 @@ export interface Files {
   local(input: LocalInput, call: Call): Promise<LocalResult>;
   /** Exact-directory storage identity. */
   shared(input: SharedInput, call: Call): Promise<SharedResult>;
+  ignored?(input: IgnoredFilesInput, call: Call): Promise<IgnoredFilesResult>;
 }
 
 /** Draft 9 B2: declared route selector. @implementedBy adapter */

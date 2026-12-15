@@ -4,6 +4,7 @@ import {
   type ProviderReaders,
   type ProviderReadKinds,
 } from "@otk/harness";
+import type { Files } from "@otk/contract";
 import type { DigestPolicy } from "./native-policies.ts";
 import type { NativeReadLane, NativeReadPriority } from "./readiness.ts";
 import { ReadAdmission } from "./read-admission.ts";
@@ -19,8 +20,10 @@ import { Messages } from "./messages.ts";
 import type { PrefetchPage } from "./message-prefetch.ts";
 import { messageOutput } from "./message-clock.ts";
 import { SessionLists } from "./session-lists.ts";
-import { opencodeV1IsolatedReads } from "./provider-reads.ts";
 import type { Session } from "./types.ts";
+
+/** Models have separate native capacity and never borrow digest idle slots. */
+export const opencodeV1IsolatedModelRead = "catalog.models";
 
 export interface CatalogReadOptions {
   owner: string;
@@ -49,6 +52,7 @@ export class CatalogExecutor {
       message: string,
       directory: string,
     ) => { lastOutput: number | null } | undefined,
+    readonly files?: () => Files | undefined,
   ) {}
   #start(): DigestScheduler {
     if (!this.#scheduler) {
@@ -265,6 +269,7 @@ export class CatalogExecutor {
                   undefined,
                   lane,
                 ),
+              this.files?.(),
             ),
             ...historyReader.readers(admitHistory),
           };
@@ -276,7 +281,7 @@ export class CatalogExecutor {
         options.priority === "user" ? "interactive" : options.priority,
         true,
         false,
-        options.optional === true && !opencodeV1IsolatedReads.has(kind),
+        options.optional === true && kind !== opencodeV1IsolatedModelRead,
         options.warm,
       );
     } finally {

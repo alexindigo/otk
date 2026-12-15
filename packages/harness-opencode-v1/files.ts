@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isAbsolute, relative, resolve } from "@std/path";
-import type { FilesCapability } from "@otk/harness";
-import type { FileMatch } from "@otk/protocol";
+import type { FileMatchFact } from "@otk/contract";
 import type { Client } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import type { DirectoryCatalogs } from "./catalogs.ts";
@@ -9,9 +8,13 @@ export function files(
   client: Client,
   directory: Directory,
   catalogs?: DirectoryCatalogs,
-): FilesCapability {
+) {
   return {
-    async findFiles(sessionID, query, signal) {
+    async findFiles(
+      sessionID: string,
+      query: string,
+      signal?: AbortSignal,
+    ): Promise<FileMatchFact[]> {
       const dir = await directory.resolve(sessionID, signal);
       if (catalogs) {
         const values = await catalogs.get(dir, "files", signal);
@@ -54,7 +57,7 @@ export function files(
         const info = await statMatch(resolve(dir, path));
         signal?.throwIfAborted();
         return info ? { path, directory: info.isDirectory } : undefined;
-      }))).filter((file): file is FileMatch => !!file);
+      }))).filter((file): file is FileMatchFact => !!file);
     },
   };
 }

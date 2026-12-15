@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { resultFileLanguage } from "./result-file-language.ts";
-import type {
-  Diagnostic,
-  FileDiff,
-  FileToolCall,
-  ToolBase,
-} from "@otk/protocol";
-import { parseDiff } from "@otk/content";
+import type { DiagnosticFact } from "@otk/contract";
+import { nativeDiff, type NativeFileDiff } from "./native-diff.ts";
 import type { RawPart } from "./types.ts";
+
+type NativeDiagnostic = Omit<DiagnosticFact, "severity"> & {
+  severity: "error" | "warning" | "info" | "hint";
+};
+
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
 const text = (value: unknown) => typeof value === "string" ? value : "";
-export function mapDiagnostics(value: unknown, path: string): Diagnostic[] {
+function mapDiagnostics(value: unknown, path: string): NativeDiagnostic[] {
   const dict = record(value),
     rows = dict[path] ?? dict[path.replaceAll("\\", "/")];
   if (!Array.isArray(rows)) return [];
@@ -24,7 +24,7 @@ export function mapDiagnostics(value: unknown, path: string): Diagnostic[] {
       typeof diagnostic.message !== "string" ||
       typeof start.line !== "number" || typeof start.character !== "number"
     ) return [];
-    const severity: Diagnostic["severity"] = diagnostic.severity === 1
+    const severity: NativeDiagnostic["severity"] = diagnostic.severity === 1
       ? "error"
       : diagnostic.severity === 2
       ? "warning"
@@ -39,20 +39,16 @@ export function mapDiagnostics(value: unknown, path: string): Diagnostic[] {
     }];
   });
 }
-export function mapFileTool(
-  part: RawPart,
-  base: ToolBase,
-): FileToolCall | undefined {
+export function mapFileTool(part: RawPart) {
   const input = part.state!.input,
     metadata = part.state!.metadata ?? {},
     path = text(input.filePath);
   if (part.tool === "edit") {
     return {
-      ...base,
-      tool: "edit",
+      tool: "edit" as const,
       path,
       files: text(metadata.diff)
-        ? parseDiff(text(metadata.diff)).map((file) => ({
+        ? nativeDiff(text(metadata.diff)).map((file) => ({
           ...file,
           path: path || file.path,
         }))
@@ -62,8 +58,7 @@ export function mapFileTool(
   }
   if (part.tool === "write") {
     return {
-      ...base,
-      tool: "write",
+      tool: "write" as const,
       path,
       content: text(input.content),
       lang: resultFileLanguage(path),
@@ -72,14 +67,13 @@ export function mapFileTool(
   }
   if (part.tool === "apply_patch") {
     return {
-      ...base,
-      tool: "patch",
+      tool: "patch" as const,
       files: Array.isArray(metadata.files)
         ? metadata.files.flatMap((value) => {
           const file = record(value),
             source = text(file.filePath),
             destination = text(file.movePath) || source;
-          const status: FileDiff["status"] = file.type === "add"
+          const status: NativeFileDiff["status"] = file.type === "add"
             ? "added"
             : file.type === "delete"
             ? "deleted"
@@ -89,7 +83,7 @@ export function mapFileTool(
             ? "modified"
             : "unknown";
           return text(file.patch)
-            ? parseDiff(text(file.patch)).map((diff) => ({
+            ? nativeDiff(text(file.patch)).map((diff) => ({
               ...diff,
               path: destination || diff.path,
               oldPath: status === "moved"

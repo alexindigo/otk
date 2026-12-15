@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { CatalogProject, CatalogRepository } from "@otk/protocol";
 import type { Client } from "./client.ts";
-import { HarnessError, projectMetadata } from "@otk/harness";
+import { HarnessError } from "@otk/harness";
+import {
+  type CatalogProject,
+  type CatalogRepository,
+  projectMetadata,
+} from "./project-facts.ts";
 
 export const projectColors: Readonly<Record<string, string>> = {
   orange: "#ee7330",
@@ -25,7 +29,7 @@ export interface NativeProject {
   commands?: { start?: string };
 }
 export function nativeProjectMetadata(project: Record<string, unknown>) {
-  return projectMetadata(project, "worktree", (value) => {
+  return projectMetadata(project, (value) => {
     const { id, name, color } = projectPresentation({
       ...value,
       worktree: "/",

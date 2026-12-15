@@ -7,26 +7,26 @@ import type {
   MessagesScalarsResult,
   MessagesSnapshotInput,
   MessagesSnapshotResult,
+  SessionFailureFact,
   SessionGetResult,
 } from "@otk/contract";
 import { NATIVE_SCAN_ROWS } from "./messages.ts";
+import { HarnessError } from "@otk/harness";
+import { QuestionTurnWatch } from "./question-turns.ts";
+import type {
+  DigestBoundary,
+  LatestPrompt,
+  TranscriptMetadata,
+} from "./transcript-metadata.ts";
 import {
-  type DigestBoundary,
-  HarnessError,
-  QuestionTurnWatch,
-  type TranscriptMetadata,
-} from "@otk/harness";
-import {
-  type ContentSession,
   type ContextMessage,
   isRealPrompt,
-  type LatestPrompt,
   MAX_MESSAGE_CURSOR_LENGTH,
   type Message,
   MESSAGE_PAGE_SIZE,
-  sessionErrorMessage,
-  type SessionErrorState,
 } from "@otk/protocol";
+import { sessionErrorMessage } from "./errors.ts";
+import type { NativeSessionRead } from "./session-metadata.ts";
 import type { Messages, NativeMessage } from "./messages.ts";
 import type { Info, RawPart, Session } from "./types.ts";
 import {
@@ -65,7 +65,7 @@ interface Cursor {
 interface Baseline {
   raw: Session;
   controller: AbortController;
-  info?: Promise<ContentSession>;
+  info?: Promise<NativeSessionRead>;
   nativeGeneration: string;
   prompt?: LatestPrompt;
   promptReady?: boolean;
@@ -166,7 +166,7 @@ function prompt(message: Message | undefined): LatestPrompt | undefined {
   };
 }
 
-function bareSnapshotSession(raw: Session): ContentSession {
+function bareSnapshotSession(raw: Session): NativeSessionRead {
   return {
     ...mapSession(raw),
     ...(raw.revert && {
@@ -212,9 +212,9 @@ export class Transcript {
         signal: AbortSignal,
       ): Promise<PrefetchPage>;
       raw(id: string, signal?: AbortSignal): Promise<Session>;
-      info(raw: Session, signal?: AbortSignal): Promise<ContentSession>;
+      info(raw: Session, signal?: AbortSignal): Promise<NativeSessionRead>;
       /** Current observations are not cached with the native/revert baseline. */
-      errorState?(id: string): SessionErrorState;
+      errorState?(id: string): SessionFailureFact;
       cutoffCreated?(
         raw: Session,
         boundary: string,
@@ -254,7 +254,7 @@ export class Transcript {
       question,
     );
   }
-  async #info(baseline: Baseline): Promise<ContentSession> {
+  async #info(baseline: Baseline): Promise<NativeSessionRead> {
     const info = await (baseline.info ??= this.options.info(
       baseline.raw,
       baseline.controller.signal,
@@ -440,7 +440,7 @@ export class Transcript {
       }
     }
   }
-  async session(id: string, signal?: AbortSignal): Promise<ContentSession> {
+  async session(id: string, signal?: AbortSignal): Promise<NativeSessionRead> {
     ids.decode(id);
     this.options.requested?.();
     // Point metadata has an independent caller lifetime. Body retirement must

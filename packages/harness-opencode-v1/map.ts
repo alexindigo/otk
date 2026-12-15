@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { Message, Part, RunStatus } from "@otk/protocol";
 import type {
-  ContentSession,
-  FileDiff,
-  Message,
-  Part,
-  PermissionRequest,
-  RunStatus,
-} from "@otk/protocol";
-import type { SessionMetadata } from "@otk/protocol";
-import { markdown, parseDiff } from "@otk/content";
+  NativeSessionMetadata as SessionMetadata,
+  NativeSessionRead,
+} from "./session-metadata.ts";
+import { markdown } from "@otk/content";
+import { nativeDiff, type NativeFileDiff } from "./native-diff.ts";
 import { mapTool } from "./map-tools.ts";
 import {
   activityBody,
@@ -18,14 +15,12 @@ import {
   recordPart,
   sourceRef,
 } from "./records.ts";
-import {
-  fileImagePartID,
-  promptTextBlocks,
-  referenceSources,
-} from "@otk/protocol";
+import { promptTextBlocks, referenceSources } from "@otk/protocol";
+import { fileImagePartID } from "./image-reads.ts";
 import { outcomeTime } from "./native-outcome-time.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { permissionOptions } from "./permissions.ts";
+import type { PermissionRequest } from "./pending-facts.ts";
 import type {
   Info,
   RawDiff,
@@ -33,7 +28,7 @@ import type {
   RawPermission,
   Session,
 } from "./types.ts";
-export function mapSession(session: Session): ContentSession {
+export function mapSession(session: Session): NativeSessionRead {
   return {
     id: ids.encode(session.id),
     parentID: session.parentID == null
@@ -444,10 +439,10 @@ export function textCheckpoint(
     }, part.messageID).source,
   };
 }
-export function mapDiffs(diffs: RawDiff[]): FileDiff[] {
+export function mapDiffs(diffs: RawDiff[]): NativeFileDiff[] {
   return diffs.flatMap((diff) => {
     if (diff.patch) {
-      return parseDiff(diff.patch).map((file) => ({
+      return nativeDiff(diff.patch).map((file) => ({
         ...file,
         path: diff.file || file.path,
         status: diff.status || file.status,
@@ -486,7 +481,7 @@ export function mapPermission(
         cwd: text("cwd"),
       }
       : request.permission === "edit" && text("diff")
-      ? { kind: "edit", files: parseDiff(text("diff")!) }
+      ? { kind: "edit", files: nativeDiff(text("diff")!) }
       : { kind: "generic", summary: request.patterns.join(", ") },
   };
 }

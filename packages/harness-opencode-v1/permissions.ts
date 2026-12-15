@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError, type PermissionsCapability } from "@otk/harness";
+import { HarnessError } from "@otk/harness";
 import {
   belongsToSession,
-  type PermissionOption,
   type PermissionRequest,
   type SessionLookup,
-} from "@otk/protocol";
+} from "./pending-facts.ts";
 import type { Client } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
-import type { PermissionsCapability as ContractPermissions } from "@otk/contract";
+import type {
+  ApprovalOptionFact,
+  PermissionReplyInput,
+  PermissionsCapability as ContractPermissions,
+} from "@otk/contract";
 import type { NativeRequestOptions } from "./client.ts";
 import { permissionFact } from "./report-facts.ts";
 
@@ -22,7 +25,7 @@ export const permissionOptions = Object.freeze(
       kind: "allow_always",
     }),
     Object.freeze({ id: "reject", label: "Reject", kind: "reject_once" }),
-  ] as const satisfies readonly PermissionOption[],
+  ] as const satisfies readonly ApprovalOptionFact[],
 );
 
 export function permissionDecision(optionId: string) {
@@ -41,9 +44,12 @@ export function permissions(
   directory: Directory,
   entry: SessionLookup,
   pending: () => Iterable<PendingPermission>,
-): PermissionsCapability & { contract: ContractPermissions } {
+) {
   async function replyPermission(
-    input: Parameters<PermissionsCapability["replyPermission"]>[0],
+    input: Pick<PermissionReplyInput, "requestID" | "optionId"> & {
+      sessionID: string;
+      message?: string;
+    },
     operation?: NativeRequestOptions["operation"],
     signal = operation?.signal,
   ): Promise<void> {
@@ -109,8 +115,11 @@ export function permissions(
         );
         return {};
       },
-    },
-    listPermissions(sessionID, signal) {
+    } satisfies ContractPermissions,
+    listPermissions(
+      sessionID: string,
+      signal?: AbortSignal,
+    ): Promise<PermissionRequest[]> {
       ids.decode(sessionID);
       return new Promise((resolve) => {
         signal?.throwIfAborted();

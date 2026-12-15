@@ -16,14 +16,15 @@ import {
 } from "./application.ts";
 import { registration as containerAdapter } from "@otk/harness-antigravity-acp";
 import type { BackgroundIndexCapability, InstanceID } from "@otk/contract";
+import { hostEnvironmentFiles } from "./core/files/environment.ts";
 import { hostContractAdapter } from "./core/reports/host.ts";
 import { hostedAdmission } from "./core/reports/admission.ts";
 import { legacyReportBinding } from "./core/reports/legacy-binding.ts";
 import {
-  opencodeV1ReadCodecs,
   opencodeV1SessionID,
   registration as v1Registration,
 } from "@otk/harness-opencode-v1";
+import { v1ReadCodecs } from "./core/digest/v1-read-codecs.ts";
 import { createOpencodeV1Upgrade } from "./core/features/session-ids.ts";
 import { createOpencodeV2Upgrade } from "./core/features/opencode-v2-upgrade.ts";
 import { TranscriptPublication } from "./core/transcript-publication.ts";
@@ -533,7 +534,7 @@ export async function start(
       const digest = new InstanceDigest(
         instance,
         {
-          reads: opencodeV1ReadCodecs,
+          reads: v1ReadCodecs,
           provider: "opencode-v1",
           managedReader: true,
           background: {
@@ -572,7 +573,10 @@ export async function start(
         environment: {
           id: instance.id,
           epoch: 0,
-          facets: home && isAbsolute(home) ? { home: { path: home } } : {},
+          facets: {
+            ...(home && isAbsolute(home) && { home: { path: home } }),
+            files: hostEnvironmentFiles(),
+          },
         },
         settings: {},
         publication: transcript,

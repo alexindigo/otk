@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assertEquals } from "@std/assert";
-import { TurnTimingAccumulator } from "@otk/harness";
+import { TurnTimingAccumulator } from "../native-turn-timing.ts";
 import { timingEvidence } from "../turn-timing.ts";
 import { mapMessage } from "../map.ts";
 import { registration } from "../registration.ts";

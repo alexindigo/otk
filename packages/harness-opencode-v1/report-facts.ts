@@ -9,16 +9,19 @@ import type {
   TerminalEvidenceFact,
 } from "@otk/contract";
 import type { terminalFacts } from "./db-hints.ts";
-import type { mapIndex, mapPermission, mapSession } from "./map.ts";
+import type { mapPermission } from "./map.ts";
 import type { mapQuestion } from "./questions.ts";
 import type { readLocalProjects } from "./local-projects.ts";
+import type { HistoryPart } from "./history-types.ts";
+import type {
+  NativeSessionMetadata,
+  NativeSessionRead,
+} from "./session-metadata.ts";
 
 type ProjectSeeds = NonNullable<
   Awaited<ReturnType<typeof readLocalProjects>>
 >["projects"];
 type TerminalEvidence = ReturnType<typeof terminalFacts>;
-type SessionMetadata = ReturnType<typeof mapIndex>;
-type ContentSession = ReturnType<typeof mapSession>;
 type PermissionRequest = ReturnType<typeof mapPermission>;
 type QuestionRequest = ReturnType<typeof mapQuestion>;
 
@@ -37,7 +40,7 @@ export function terminalFact(
   };
 }
 
-export function sessionFact(row: SessionMetadata): SessionFact {
+export function sessionFact(row: NativeSessionMetadata): SessionFact {
   const id = row.id as SessionID;
   const activityOnly = row.timeCreated === 0 && !row.title && !row.projectID;
   const evidence = row.activity;
@@ -103,7 +106,7 @@ export function sessionFact(row: SessionMetadata): SessionFact {
   };
 }
 
-export function sessionReadFact(row: ContentSession): SessionFact {
+export function sessionReadFact(row: NativeSessionRead): SessionFact {
   const revert = row.revert;
   return {
     id: row.id as SessionID,
@@ -128,11 +131,7 @@ export function sessionReadFact(row: ContentSession): SessionFact {
   };
 }
 
-function historyPartFact(
-  part: NonNullable<
-    NonNullable<ContentSession["revert"]>["prompt"]
-  >["parts"][number],
-): PromptPartFact {
+function historyPartFact(part: HistoryPart): PromptPartFact {
   if (part.kind !== "file" || part.source !== "path") return part;
   const { range, ...file } = part;
   if (!range) return file;

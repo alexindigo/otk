@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  type QuestionStep,
-  questionTurnBoundaries,
-  type TurnTimingEvidence,
-} from "@otk/harness";
+import { type QuestionStep, questionTurnBoundaries } from "./question-turns.ts";
+import type { TurnTimingEvidence } from "./native-turn-timing.ts";
 import type { Info, RawPart } from "./types.ts";
 import { assistantSettled } from "./map.ts";
 

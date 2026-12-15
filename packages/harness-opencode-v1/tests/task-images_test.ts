@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import { DigestImages } from "@otk/harness";
+import { DigestImages } from "../digest-images.ts";
 import { opencodeV1DigestMigrations } from "../digest-migrations.ts";
 import { OpencodeV1DigestSink } from "../digest.ts";
 import { OperationFailure } from "@otk/protocol";

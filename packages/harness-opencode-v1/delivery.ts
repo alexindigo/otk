@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DatabaseSync } from "node:sqlite";
-import type { DeliveryScan, DeliveryWitness } from "@otk/harness";
+import type { DeliveryScan } from "./delivery-index.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { taskEnvelope } from "./tool-results.ts";
 
@@ -9,6 +9,11 @@ export interface Receipt {
   receipt: string;
   received: number;
   started?: number;
+}
+/** An exact native receipt observation, with a call when the provider names one. */
+export interface DeliveryWitness {
+  id: string;
+  call?: string;
 }
 /** Legacy envelope payload is classified and discarded inside the worker. */
 export function deliveryReceipt(
