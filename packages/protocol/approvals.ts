@@ -16,12 +16,11 @@ export const approvalsRequestMetadata: Readonly<
   },
   "permission.activity": { kind: "read", pending: "Loading activity" },
 };
-import type { PermissionReply } from "./rpc.ts";
-import type { PermissionRequest } from "./content.ts";
+import type { PermissionOption, PermissionRequest } from "./content.ts";
 import type { PublicFailure } from "./requests.ts";
 import type { ProjectEditTarget } from "./project-edit.ts";
 
-/** OpenCode owns allow/block. This is the answer to a native ask. */
+/** The native adapter owns permission decisions. This allows automatic replies to its asks. */
 export type ApprovalDecision =
   & { enabled: boolean }
   & (
@@ -44,7 +43,10 @@ export interface ApprovalRequestReceipts {
 export interface PermissionActivity {
   id: number;
   request: PermissionRequest;
-  reply: PermissionReply["reply"];
+  /** Historical journal class, not an adapter option ID. */
+  reply: "once" | "always" | "reject" | "option";
+  /** Exact adapter choice for an option with no known journal class. */
+  optionId?: string;
   source: "manual" | "auto";
   owner?: string;
   rule?: ApprovalDecision;
@@ -54,6 +56,31 @@ export interface PermissionActivity {
   error?: string;
   /** Producer-selected public facts; error remains a legacy diagnostic field. */
   failure?: PublicFailure;
+}
+
+/** Journal rows retain the same durable classes, independent of native IDs. */
+export function permissionActivityReply(
+  kind: PermissionOption["kind"],
+): PermissionActivity["reply"] {
+  switch (kind) {
+    case "allow_once":
+      return "once";
+    case "allow_always":
+      return "always";
+    case "reject_once":
+    case "reject_always":
+      return "reject";
+    default:
+      return "option";
+  }
+}
+
+/** An automatic or one-click grant must be a single, unambiguous immediate choice. */
+export function allowOnceOption(
+  options: readonly PermissionOption[],
+): PermissionOption | undefined {
+  const grants = options.filter((option) => option.kind === "allow_once");
+  return grants.length === 1 ? grants[0] : undefined;
 }
 export interface PermissionActivityPage {
   entries: PermissionActivity[];

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../tests/fixtures/permission-options.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import {
   requestDisclosureIdentity,
@@ -536,6 +537,7 @@ const permission: PermissionRequest = {
   title: "Read",
   patterns: [],
   alwaysPatterns: [],
+  options: standardPermissionOptions,
   detail: { kind: "generic", summary: "Read" },
   time: 1,
 };

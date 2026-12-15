@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
 import { For, Show } from "solid-js";
-import type {
-  PermissionActivity as Activity,
-  PermissionActivityPage,
-} from "@otk/protocol";
+import type { PermissionActivityPage } from "@otk/protocol";
 import PermissionSummary from "./PermissionSummary.tsx";
 import "./PermissionActivity.css" with { type: "text" };
 import Clock from "./Clock.tsx";
@@ -12,13 +9,8 @@ import ScrollRegion from "./ScrollRegion.tsx";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import PaneState from "./PaneState.tsx";
 import { errorFeedback, presentFailure, type ReadState } from "@otk/client";
+import { permissionActivityAction } from "./permission-option.ts";
 
-const action = (entry: Activity) =>
-  entry.reply === "reject"
-    ? "Reject"
-    : entry.reply === "always"
-    ? "Allow always"
-    : "Allow once";
 export default function PermissionActivity(props: {
   server?: string;
   value: ReadState<PermissionActivityPage>;
@@ -55,7 +47,7 @@ export default function PermissionActivity(props: {
               <header>
                 <strong>
                   {entry().source === "auto" ? "Auto" : "Manual"} ·{" "}
-                  {action(entry())}
+                  {permissionActivityAction(entry())}
                 </strong>
                 <Clock at={entry().time} />
               </header>

@@ -246,7 +246,7 @@ test("every native feature fences its backend effect, checkpoints only metadata 
     ["permission.reply", {
       sessionID: base.id,
       requestID: "permission",
-      reply: "once",
+      optionId: "once",
       message: "private feedback",
     }],
     ["question.reply", {

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../fixtures/permission-options.ts";
 import { assertEquals } from "@std/assert";
 import { OtkDb, permissionMigrations, PermissionStore } from "@otk/store";
 import { PermissionFeature } from "../../../core/features/approvals.ts";
@@ -88,6 +89,7 @@ test("pending journal keys hydrate in one batch and uncertain starts are never r
       title: "bash",
       patterns: [`printf ${n}`],
       alwaysPatterns: [],
+      options: standardPermissionOptions,
       time: 1,
       detail: { kind: "bash", command: `printf ${n}` },
     }),

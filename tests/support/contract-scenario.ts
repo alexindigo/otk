@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  customPermissionOptions,
+  standardPermissionOptions,
+} from "../fixtures/permission-options.ts";
+import {
   coreBackendFixture,
   publishFixturePermissions,
 } from "./core-backend.ts";
@@ -95,11 +99,15 @@ export async function contractScenario(profile: Profile) {
   }
   const root = await fixture();
   const sessionID = "tstv1-core";
+  const customPermissions = profile === "contract-permission-options";
+  const permissionFeedback = customPermissions ||
+    profile === "contract-permission-feedback";
   let held = Promise.withResolvers<void>(),
     calls = 0,
     done = false,
     fail = true,
     stopped = false;
+  let chosenOption: string | undefined;
   const permission: PermissionRequest = {
     id: "permission-proof",
     sessionID,
@@ -107,6 +115,9 @@ export async function contractScenario(profile: Profile) {
     title: "Run the proof",
     patterns: ["echo proof"],
     alwaysPatterns: ["echo *"],
+    options: customPermissions
+      ? customPermissionOptions
+      : standardPermissionOptions,
     detail: { kind: "bash", command: "echo proof" },
     time: 1,
   };
@@ -137,22 +148,21 @@ export async function contractScenario(profile: Profile) {
       publishFixturePermissions(f.app, sessionID, pendingPermissions());
     }
     f.app.connections.content(sessionID, {
-      op: profile === "contract-permission-feedback"
-        ? "permission.remove"
-        : "question.remove",
+      op: permissionFeedback ? "permission.remove" : "question.remove",
       sessionID,
-      requestID: profile === "contract-permission-feedback"
-        ? permission.id
-        : question.id,
+      requestID: permissionFeedback ? permission.id : question.id,
     });
   };
   if (
     profile === "contract-reconnect" ||
-    profile === "contract-permission-feedback"
+    permissionFeedback
   ) {
     capabilities.permissions = {
       listPermissions: () => Promise.resolve(pendingPermissions()),
-      replyPermission: reply,
+      async replyPermission(input) {
+        await reply();
+        if (customPermissions) chosenOption = input.optionId;
+      },
     };
   }
   if (
@@ -269,6 +279,7 @@ export async function contractScenario(profile: Profile) {
             calls,
             done,
             stopped,
+            ...(customPermissions ? { chosenOption } : {}),
             frames: client.frames,
             entries: "entries" in f ? f.entries : [],
             requests: [],

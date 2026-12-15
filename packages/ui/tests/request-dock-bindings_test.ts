@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../tests/fixtures/permission-options.ts";
 import { assertEquals, assertStrictEquals } from "@std/assert";
 import { type QuestionResponse, RequestLifetimes } from "@otk/client";
 import type {
@@ -68,6 +69,7 @@ function permissionInputs() {
     title: "Access",
     patterns: [],
     alwaysPatterns: [],
+    options: standardPermissionOptions,
     detail: { kind: "generic", summary: "Access" },
     time: 1,
   };

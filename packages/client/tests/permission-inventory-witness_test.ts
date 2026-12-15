@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../tests/fixtures/permission-options.ts";
 import { assertEquals } from "@std/assert";
 import { RequestLifetimes } from "../request-lifetime.ts";
 import type { PermissionRequest } from "@otk/protocol";
@@ -12,6 +13,7 @@ Deno.test("inventory-proven children keep the newer live body across a stale sco
     title: "Old body",
     patterns: [],
     alwaysPatterns: [],
+    options: standardPermissionOptions,
     detail: { kind: "generic", summary: "Read" },
     time: 1,
   };

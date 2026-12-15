@@ -306,7 +306,7 @@ export const adapterBoundaryBaseline: readonly BaselineEntry[] = [
   { path: "scripts/fetch-opencode-pty.ts", rule: "name", count: 15 },
   { path: "scripts/tests/prepare.ts", rule: "name", count: 4 },
   { path: "scripts/tests/selection_test.ts", rule: "name", count: 1 },
-  { path: "tests/arch/deps_test.ts", rule: "name", count: 31 },
+  { path: "tests/arch/deps_test.ts", rule: "name", count: 32 },
   { path: "tests/arch/digest-wait_test.ts", rule: "name", count: 3 },
   { path: "tests/arch/digest_test.ts", rule: "name", count: 4 },
   { path: "tests/arch/handoff-outcomes_test.ts", rule: "name", count: 1 },

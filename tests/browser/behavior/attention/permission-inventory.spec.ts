@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../fixtures/permission-options.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -55,6 +56,7 @@ test("attention.busy-server-keeps-selected-permission", {
           title: "Unrelated request",
           patterns: [],
           alwaysPatterns: [],
+          options: standardPermissionOptions,
           detail: { kind: "bash", command: "printf unrelated" },
           time: 1,
         },

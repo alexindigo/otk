@@ -39,7 +39,7 @@ test("permission reply without pending instance resolves and always sends a dire
   await port.replyPermission({
     sessionID: "opcv1-missing-index-row",
     requestID: "request",
-    reply: "once",
+    optionId: "once",
   });
   assertEquals(resolved, 1);
 });
@@ -154,7 +154,7 @@ test("bootstrap permission reply retains its listing instance even when session 
     await port.replyPermission({
       sessionID: "opcv1-root",
       requestID: "ask",
-      reply: "once",
+      optionId: "once",
     });
     assertEquals(replies, 1);
   } finally {

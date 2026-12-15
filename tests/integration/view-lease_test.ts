@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../fixtures/permission-options.ts";
 import { assert, assertEquals } from "@std/assert";
 import { entityKey, type ServerFrame } from "@otk/protocol";
 import { test } from "../support/resources.ts";
@@ -16,6 +17,7 @@ test("@load @attention attention leases contain only pending user requests and r
     title: "Approve command",
     patterns: ["true"],
     alwaysPatterns: [],
+    options: standardPermissionOptions,
     time: 1,
     detail: { kind: "bash" as const, command: "true" },
   };

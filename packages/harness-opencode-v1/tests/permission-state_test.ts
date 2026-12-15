@@ -138,7 +138,7 @@ test("native pending permission events own normalized family reads and removal w
     await port.replyPermission({
       sessionID: "opcv1-child",
       requestID: "request",
-      reply: "once",
+      optionId: "once",
     });
     emit("permission.replied", {
       requestID: "request",

@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { antigravitySessionID } from "../ids.ts";
+import { AcpPeer, encodeFrame, readFrames } from "../rpc.ts";
+
+Deno.test("ACP frames survive split multibyte text, and separate batched lines", async () => {
+  const first = { jsonrpc: "2.0", method: "chunk", params: { text: "𝄞\n" } };
+  const second = { jsonrpc: "2.0", id: 1, result: {} };
+  const bytes = Uint8Array.from([
+    ...encodeFrame(first),
+    ...encodeFrame(second),
+  ]);
+  const split = bytes.indexOf(0xf0) + 1;
+  const stream = ReadableStream.from([
+    bytes.slice(0, split),
+    bytes.slice(split),
+  ]);
+  const decoded = [];
+  for await (const frame of readFrames(stream)) decoded.push(frame);
+  assertEquals(decoded, [first, second]);
+});
+
+Deno.test("ACP rejects truncated or over-budget frames", async () => {
+  const bytes = new TextEncoder().encode('{"jsonrpc":"2.0"}');
+  for (const limit of [64, 8]) {
+    await assertRejects(
+      async function consumeInvalid() {
+        for await (const _ of readFrames(ReadableStream.from([bytes]), limit)) {
+          throw new Error("Invalid frame delivered");
+        }
+      },
+      Error,
+      limit === 64 ? "Truncated" : "too large",
+    );
+  }
+});
+
+Deno.test("ACP request replies can arrive while a peer permission is pending", async () => {
+  const incoming = new TransformStream<Uint8Array, Uint8Array>();
+  const feed = incoming.writable.getWriter();
+  const output = new TransformStream<Uint8Array, Uint8Array>();
+  const sent = readFrames(output.readable);
+  const permission = Promise.withResolvers<unknown>();
+  const notifications: unknown[] = [];
+  const peer = new AcpPeer(incoming.readable, output.writable, {
+    request(method, params) {
+      assertEquals([method, params], ["permission", { token: 7 }]);
+      return permission.promise;
+    },
+    notification(method, params) {
+      notifications.push([method, params]);
+    },
+  });
+  const pending = peer.call("initialize", { protocolVersion: 1 });
+  const call = (await sent.next()).value;
+  await feed.write(
+    encodeFrame({
+      jsonrpc: "2.0",
+      id: "ask",
+      method: "permission",
+      params: { token: 7 },
+    }),
+  );
+  await feed.write(
+    encodeFrame({
+      jsonrpc: "2.0",
+      method: "update",
+      params: { text: "hello" },
+    }),
+  );
+  await feed.write(
+    encodeFrame({
+      jsonrpc: "2.0",
+      id: call?.id,
+      result: { protocolVersion: 1 },
+    }),
+  );
+  assertEquals(await pending, { protocolVersion: 1 });
+  assertEquals(notifications, [["update", { text: "hello" }]]);
+  permission.resolve({ selected: "once" });
+  assertEquals((await sent.next()).value, {
+    jsonrpc: "2.0",
+    id: "ask",
+    result: { selected: "once" },
+  });
+  const cancelled = new AbortController();
+  const late = peer.call("list", {}, cancelled.signal);
+  const request = (await sent.next()).value;
+  cancelled.abort();
+  await assertRejects(() => late, DOMException, "aborted");
+  await feed.write(
+    encodeFrame({ jsonrpc: "2.0", id: request?.id, result: "late" }),
+  );
+  await peer.close();
+  feed.releaseLock();
+  await sent.return(undefined);
+});
+
+Deno.test("agy session identifiers round trip opaque IDs without cross-provider admission", () => {
+  for (const native of ["e7d8c6b5", "session/-𐌰", "agyv1-already-qualified"]) {
+    const qualified = antigravitySessionID.encode(native);
+    assertEquals(qualified.startsWith("agyv1-"), true);
+    assertEquals(antigravitySessionID.decode(qualified), native);
+  }
+  assertThrows(() => antigravitySessionID.decode("opcv2-ses_id"));
+  assertThrows(() => antigravitySessionID.decode("agyv1-"));
+  assertThrows(() => antigravitySessionID.encode(""));
+});

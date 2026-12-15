@@ -61,6 +61,8 @@ type Diagnostic = {
   session?: SessionID;
   stream?: StreamID;
   dropped?: number;
+  requestID?: string;
+  message?: string;
 };
 export interface ReportBridgeOptions {
   sink: HarnessSink;
@@ -388,6 +390,7 @@ export function requestFactToOp(
           // Legacy V2 pending.ts:527-546 uses the action, optional save list and observation time.
           patterns: fact.patterns ?? [],
           alwaysPatterns: fact.alwaysPatterns ?? [],
+          options: fact.options ?? [],
           detail:
             (fact.detail ?? { kind: "generic", summary: title }) as Extract<
               RequestUpsert,
@@ -473,6 +476,7 @@ interface Transcript {
 interface RequestState {
   present: Map<string, RequestUpsert>;
   live: Map<string, { position: number; stream: StreamID }>;
+  missingOptions: Set<string>;
 }
 
 type MessageOrder = Pick<Message, "id" | "time" | "sourceOrder">;
@@ -980,7 +984,11 @@ export function createReportBridge(
   }
   function requestState(session: SessionID): RequestState {
     const state = pending.get(session) ??
-      { present: new Map(), live: new Map() };
+      {
+        present: new Map(),
+        live: new Map(),
+        missingOptions: new Set<string>(),
+      };
     pending.set(session, state);
     return state;
   }
@@ -991,6 +999,18 @@ export function createReportBridge(
   ): void {
     const op = requestFactToOp(session, fact, now());
     if (!op) return;
+    if (
+      op.op === "permission.upsert" && !op.request.options.length &&
+      !state.missingOptions.has(fact.id)
+    ) {
+      state.missingOptions.add(fact.id);
+      log({
+        report: "requests",
+        session,
+        requestID: fact.id,
+        message: "permission request without options",
+      });
+    }
     publication.publish(session, op);
     state.present.set(fact.id, op);
   }

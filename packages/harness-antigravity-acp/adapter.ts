@@ -1,0 +1,749 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import type {
+  Adapter,
+  AdapterCapabilities,
+  Call,
+  Context,
+  EnvironmentView,
+  MessageFact,
+  MessagesListInput,
+  PermissionReplyInput,
+  PromptSendInput,
+  Registration,
+  RequestFact,
+  RetireResult,
+  SessionCreateInput,
+  SessionFact,
+  SessionID,
+  SessionIdentityFact,
+  SessionsListInput,
+  StartInput,
+  StartResult,
+  StopResult,
+  StreamID,
+} from "@otk/contract";
+import { AcpError, AcpPeer } from "./rpc.ts";
+import {
+  AdapterFailure,
+  agentCapabilities,
+  expectObject,
+  expectText,
+  initialize,
+  nativeFailure,
+  object,
+  text,
+} from "./acp.ts";
+import { antigravitySessionID as ids } from "./ids.ts";
+import {
+  agentCatalog,
+  type ConfigCatalog,
+  configCatalog,
+  modelCatalog,
+  provider,
+  selection,
+} from "./catalogs.ts";
+import { nativeList, session, sessionPage } from "./sessions.ts";
+import { permissionRequest, permissionResponse } from "./permissions.ts";
+import { promptBlocks, Transcript } from "./transcript.ts";
+import { acpArgv, checkDependencies } from "./profile.ts";
+
+type SessionState = {
+  value: SessionFact;
+  config?: ConfigCatalog;
+  loaded?: AcpPeer;
+  turn?: Transcript;
+  activating?: Promise<void>;
+  snapshot?: Promise<void>;
+};
+type Pending = {
+  session: SessionID;
+  request: RequestFact;
+  response: PromiseWithResolvers<ReturnType<typeof permissionResponse>>;
+};
+
+/** The agent speaks only ACP; publication is a one-way port. */
+export class AntigravityAdapter implements Adapter {
+  readonly #records = new Map<SessionID, SessionState>();
+  readonly #held = new Set<SessionID>();
+  readonly #snapshotted = new Set<SessionID>();
+  readonly #permissions = new Map<string, Pending>();
+  #generation = crypto.randomUUID();
+  #count = 0;
+  #stream?: StreamID;
+  #peer?: AcpPeer;
+  #native?: ReturnType<typeof agentCapabilities>;
+  #life?: AbortController;
+  #environment?: EnvironmentView;
+  #models = false;
+  #agents = false;
+
+  constructor(readonly context: Context, readonly requestms = 15000) {}
+
+  readonly sessions: Adapter["sessions"] = {
+    identities: (input, call) => this.#identities(input.ids, call.signal),
+    get: async ({ id }, call) => {
+      const { value, config } = await this.#record(id, call.signal);
+      return { session: { ...value, selection: selection(config) } };
+    },
+    list: (input, call) => this.#listSessions(input, call.signal),
+    children: ({ id }, call) => {
+      ids.decode(id);
+      call.signal.throwIfAborted();
+      return Promise.resolve({ items: [] });
+    },
+  };
+  readonly messages: Adapter["messages"] = {
+    list: (input, call) => this.#listMessages(input, call.signal),
+  };
+
+  get capabilities(): AdapterCapabilities {
+    return {
+      "sessions.create": {
+        idempotency: "none",
+        create: (input, call) => this.#createSession(input, call),
+      },
+      "sessions.live": {
+        hold: async ({ ids }, call) => {
+          await this.#hold(ids, call.signal);
+          return {};
+        },
+        release: ({ ids }) => {
+          for (const id of ids) this.#held.delete(id);
+          return Promise.resolve({});
+        },
+      },
+      prompt: {
+        send: (input, call) => this.#prompt(input, call),
+        abort: ({ id }, call) => this.#abort(id, call),
+      },
+      permissions: {
+        list: ({ id }, call) => {
+          ids.decode(id);
+          call.signal.throwIfAborted();
+          return Promise.resolve({
+            items: [...this.#permissions.values()].filter(
+              function scoped(pending) {
+                return pending.session === id;
+              },
+            ).map(function request(pending) {
+              return pending.request;
+            }),
+          });
+        },
+        reply: (input, call) => this.#replyPermission(input, call),
+      },
+      "catalogs.session": {
+        models: this.#models
+          ? async ({ id }, call) =>
+            modelCatalog((await this.#record(id, call.signal)).config)
+          : undefined,
+        agents: this.#agents
+          ? async ({ id }, call) => ({
+            items: agentCatalog((await this.#record(id, call.signal)).config),
+          })
+          : undefined,
+      },
+    };
+  }
+
+  #now() {
+    return this.context.clock?.now({}, {
+      signal: this.#signal(undefined, false),
+    }).now ?? Date.now();
+  }
+
+  async #pipe(signal: AbortSignal) {
+    const { home, process } = this.#environment?.facets ?? {};
+    if (!home || !process?.pipe) {
+      throw new AdapterFailure(
+        "dependency-missing",
+        "The agent needs a private home and piped process execution.",
+        "unavailable",
+      );
+    }
+    const run = await process.pipe({ argv: acpArgv(home.path) }, { signal });
+    // Drain native diagnostics without exposing private agent output.
+    void run.stderr.pipeTo(new WritableStream()).catch(
+      function stderrClosed() {},
+    );
+    return run;
+  }
+
+  async start({ environment }: StartInput, call: Call): Promise<StartResult> {
+    if (this.#life) throw new Error("ACP adapter already started");
+    const life = this.#life = new AbortController();
+    this.#environment = environment;
+    const { report } = this.context;
+    report.status({ state: "connecting" });
+    try {
+      const run = await this.#pipe(AbortSignal.any([life.signal, call.signal]));
+      this.#stream = report.open({}).stream;
+      const peer = this.#peer = new AcpPeer(run.stdout, run.stdin, {
+        notification: (method, params) => {
+          if (
+            this.#life === life && !life.signal.aborted &&
+            method === "session/update"
+          ) this.#update(params);
+        },
+        request: (method, params) => {
+          if (
+            this.#life !== life || life.signal.aborted ||
+            method !== "session/request_permission"
+          ) return Promise.reject(new AcpError(-32601));
+          return this.#ask(params);
+        },
+      });
+      this.#native = agentCapabilities(
+        await this.#read(peer, "initialize", initialize, call.signal),
+      );
+      life.signal.throwIfAborted();
+      report.status({
+        state: "connected",
+        runtimeVersion: this.#native.version,
+      });
+      report.projects({ stream: this.#stream, authority: "unknown" });
+      report.sessions({ stream: this.#stream, bootstrapped: true });
+      void peer.done.then(() => this.#disconnect(life));
+      return {};
+    } catch (cause) {
+      await this.stop();
+      throw nativeFailure(cause, false);
+    }
+  }
+
+  #disconnect(life: AbortController) {
+    if (this.#life !== life || life.signal.aborted) return;
+    this.#retirePermissions();
+    if (this.#stream) {
+      for (const session of this.#records.keys()) {
+        this.context.report.transcript({
+          stream: this.#stream,
+          session,
+          invalid: {},
+        });
+      }
+      this.context.report.close({ stream: this.#stream });
+      this.#stream = undefined;
+    }
+    life.abort();
+    this.#generation = crypto.randomUUID();
+    this.context.report.status({ state: "reconnecting" });
+  }
+
+  async stop(): Promise<StopResult> {
+    const life = this.#life, peer = this.#peer;
+    this.#life = undefined;
+    this.#peer = undefined;
+    this.#native = undefined;
+    this.#retirePermissions();
+    if (this.#stream) this.context.report.close({ stream: this.#stream });
+    this.#stream = undefined;
+    this.#environment = undefined;
+    this.#records.clear();
+    this.#held.clear();
+    this.#snapshotted.clear();
+    this.#generation = crypto.randomUUID();
+    life?.abort();
+    await peer?.close();
+    return {};
+  }
+
+  retire(): Promise<RetireResult> {
+    return this.stop();
+  }
+
+  #active() {
+    if (!this.#peer || !this.#native || this.#life?.signal.aborted !== false) {
+      throw new AdapterFailure(
+        "native.unavailable",
+        "ACP peer unavailable",
+        "unavailable",
+      );
+    }
+    return this.#peer;
+  }
+
+  #signal(signal?: AbortSignal, finite = true) {
+    const sources = [
+      this.#life?.signal,
+      signal,
+      finite ? AbortSignal.timeout(this.requestms) : undefined,
+    ].filter(function present(value): value is AbortSignal {
+      return value !== undefined;
+    });
+    return AbortSignal.any(sources);
+  }
+
+  async #read(
+    peer: AcpPeer,
+    method: string,
+    params: unknown,
+    signal?: AbortSignal,
+  ) {
+    try {
+      return await peer.call(method, params, this.#signal(signal));
+    } catch (error) {
+      signal?.throwIfAborted();
+      throw nativeFailure(error, false);
+    }
+  }
+
+  #list(directory?: string, signal?: AbortSignal) {
+    const peer = this.#active();
+    if (!this.#native?.list) {
+      throw new AdapterFailure(
+        "unsupported",
+        "ACP session listing is unavailable",
+        "unavailable",
+      );
+    }
+    return nativeList(
+      (params) => this.#read(peer, "session/list", params, signal),
+      directory,
+    );
+  }
+
+  async #listSessions(input: SessionsListInput, signal: AbortSignal) {
+    const generation = this.#generation;
+    const result = await sessionPage(
+      input,
+      generation,
+      this.#list(input.workspace?.path, signal),
+    );
+    if (generation !== this.#generation) {
+      throw new AdapterFailure(
+        "native.unavailable",
+        "ACP session list changed generation",
+        "unavailable",
+      );
+    }
+    return result;
+  }
+
+  async #identities(idsToFind: readonly SessionID[], signal: AbortSignal) {
+    const keys = new Set(idsToFind.filter((id) => ids.is(id)));
+    const items: SessionIdentityFact[] = [];
+    if (!keys.size) return { items };
+    for await (const value of this.#list(undefined, signal)) {
+      if (keys.delete(value.id)) {
+        items.push({ id: value.id, workspace: value.workspace });
+      }
+      if (!keys.size) break;
+    }
+    return { items };
+  }
+
+  async #hold(keys: readonly SessionID[], signal: AbortSignal) {
+    for (const id of keys) {
+      if (!ids.is(id)) continue;
+      this.#held.add(id);
+      const record = await this.#record(id, signal);
+      this.#publish(record, record.turn ? "busy" : "idle");
+      await this.#ensureSnapshot(record, signal);
+    }
+  }
+
+  async #record(id: SessionID, signal: AbortSignal): Promise<SessionState> {
+    ids.decode(id);
+    const known = this.#records.get(id);
+    if (known) return known;
+    for await (const value of this.#list(undefined, signal)) {
+      if (value.id !== id) continue;
+      const prior = this.#records.get(id);
+      if (prior) return prior;
+      const record = { value };
+      this.#records.set(id, record);
+      return record;
+    }
+    throw new AdapterFailure("session", "That session is no longer available.");
+  }
+
+  async #createSession(input: SessionCreateInput, { signal, operation }: Call) {
+    if (input.parentID) {
+      throw new AdapterFailure("unsupported", "Child creation is unavailable");
+    }
+    const directory = input.workspace.path;
+    if (input.workspace.kind !== "directory" || !directory) {
+      throw new AdapterFailure("params", "A session directory is required.");
+    }
+    const peer = this.#active();
+    await operation?.beforeEffect();
+    let result: Record<string, unknown>;
+    try {
+      result = expectObject(
+        await peer.call(
+          "session/new",
+          { cwd: directory, mcpServers: [] },
+          this.#signal(signal),
+        ),
+      );
+    } catch (error) {
+      throw nativeFailure(error, true);
+    }
+    const value = session({
+      sessionId: result.sessionId,
+      cwd: directory,
+      title: input.title,
+      updatedAt: new Date(this.#now()).toISOString(),
+    });
+    value.created = value.updated;
+    const record = { value, loaded: peer, config: configCatalog(result) };
+    this.#records.set(value.id, record);
+    this.#catalogs(record.config);
+    this.#publish(record, "idle");
+    return { session: { ...value, selection: selection(record.config) } };
+  }
+
+  #catalogs(catalog: ConfigCatalog) {
+    const models = this.#models || !!catalog.model,
+      agents = this.#agents || !!catalog.mode;
+    if (models === this.#models && agents === this.#agents) return;
+    this.#models = models;
+    this.#agents = agents;
+    this.context.report.status({
+      capabilities: [
+        "sessions.create",
+        "sessions.live.hold",
+        "sessions.live.release",
+        "prompt.send",
+        "prompt.abort",
+        "permissions.list",
+        "permissions.reply",
+        ...(models ? ["catalogs.session.models"] : []),
+        ...(agents ? ["catalogs.session.agents"] : []),
+      ],
+    });
+  }
+
+  #setup(value: SessionFact) {
+    return {
+      sessionId: ids.decode(value.id),
+      cwd: value.workspace?.path,
+      mcpServers: [],
+    };
+  }
+
+  async #activate(peer: AcpPeer, record: SessionState, signal: AbortSignal) {
+    if (record.loaded === peer) return;
+    if (!record.activating) {
+      const method = this.#native?.resume ? "session/resume" : "session/load";
+      if (method === "session/load" && !this.#native?.load) {
+        throw new AdapterFailure(
+          "unsupported",
+          "ACP session reopening is unavailable",
+        );
+      }
+      record.activating = this.#read(
+        peer,
+        method,
+        this.#setup(record.value),
+        signal,
+      ).then((result) => {
+        record.loaded = peer;
+        this.#setCatalog(record, result);
+      }).finally(() => record.activating = undefined);
+    }
+    await record.activating;
+  }
+
+  #setCatalog(record: SessionState, raw: unknown) {
+    const catalog = record.config = configCatalog(raw);
+    this.#catalogs(catalog);
+    if (this.#stream) {
+      this.context.report.transcript({
+        stream: this.#stream,
+        session: record.value.id,
+        state: { selection: selection(catalog) },
+      });
+    }
+  }
+
+  async #applySelection(
+    peer: AcpPeer,
+    record: SessionState,
+    input: PromptSendInput,
+    signal: AbortSignal,
+  ) {
+    for (const category of ["model", "mode"] as const) {
+      const value = category === "model"
+        ? input.selection?.model?.model
+        : input.selection?.agent;
+      const field = category === "model" ? "model" : "agent";
+      if (
+        input.selectionEdits && !input.selectionEdits.includes(field) || !value
+      ) continue;
+      const option = record.config?.[category];
+      if (
+        !option?.values.some((choice) => choice.id === value) ||
+        category === "model" && input.selection?.model?.provider !== provider
+      ) throw new AdapterFailure("params", "That ACP selection is not offered");
+      if (value === option.selected) continue;
+      this.#setCatalog(
+        record,
+        await this.#read(peer, "session/set_config_option", {
+          sessionId: this.#setup(record.value).sessionId,
+          configId: option.configId,
+          value,
+        }, signal),
+      );
+    }
+  }
+
+  async #prompt(input: PromptSendInput, { signal, operation }: Call) {
+    const peer = this.#active(), id = input.id;
+    const record = await this.#record(id, signal);
+    if (record.turn) {
+      return {
+        state: "blocked" as const,
+        correlation: input.correlation,
+        blocker: "native-busy" as const,
+      };
+    }
+    if (
+      input.mode !== undefined && input.mode !== "normal" ||
+      input.delivery === "steer"
+    ) {
+      throw new AdapterFailure(
+        "unsupported",
+        "ACP only supports normal prompts when idle",
+      );
+    }
+    const blocks = promptBlocks(input.parts, !!this.#native?.image);
+    const turn = record.turn = new Transcript(
+      id,
+      this.context.report,
+      this.#stream,
+    );
+    let dispatched = false, interrupted = false;
+    try {
+      await this.#ensureSnapshot(record, signal);
+      await this.#activate(peer, record, signal);
+      await operation?.beforeEffect();
+      await this.#applySelection(peer, record, input, signal);
+      dispatched = true;
+      const pending = peer.call("session/prompt", {
+        sessionId: ids.decode(id),
+        prompt: blocks,
+      }, this.#signal(undefined, false));
+      turn.begin(
+        input.correlation,
+        blocks,
+        selection(record.config),
+        this.#now(),
+      );
+      this.#publish(record, "busy");
+      const result = expectObject(
+        await (operation?.wait({ until: pending }) ?? pending),
+      );
+      interrupted = result.stopReason === "cancelled";
+      return {
+        correlation: input.correlation,
+        message: input.correlation,
+        state: "started" as const,
+      };
+    } catch (error) {
+      interrupted = true;
+      throw nativeFailure(error, dispatched);
+    } finally {
+      if (this.#peer === peer && !this.#life?.signal.aborted) {
+        this.#retirePermissions(id);
+        turn.end(this.#now(), interrupted);
+        this.#publish(record, "idle");
+      }
+      if (record.turn === turn) record.turn = undefined;
+    }
+  }
+
+  async #abort(id: SessionID, { operation }: Call) {
+    const peer = this.#active(), sessionId = ids.decode(id);
+    if (!this.#records.get(id)?.turn) return {};
+    await operation?.beforeEffect();
+    await peer.notify("session/cancel", { sessionId });
+    this.#retirePermissions(id);
+    return {};
+  }
+
+  #publish(record: SessionState, state: "idle" | "busy") {
+    const stream = this.#stream, session = record.value.id;
+    if (!stream) return;
+    this.context.report.sessions({
+      stream,
+      upsert: [{
+        ...record.value,
+        activity: { session, state },
+        activityAuthority: "current",
+      }],
+    });
+  }
+
+  #update(raw: unknown) {
+    const params = expectObject(raw);
+    const id = ids.encode(expectText(params.sessionId));
+    const record = this.#records.get(id), update = object(params.update);
+    if (!record || !update) return;
+    if (update.sessionUpdate === "config_option_update") {
+      this.#setCatalog(record, update);
+    } else if (update.sessionUpdate === "session_info_update") {
+      const title = text(update.title);
+      if (title) record.value.title = title;
+      const at = Date.parse(text(update.updatedAt) ?? "");
+      if (Number.isFinite(at)) record.value.updated = at;
+      this.#publish(record, record.turn ? "busy" : "idle");
+    } else if (record.loaded) {
+      record.turn?.update(update, selection(record.config), this.#now());
+    }
+  }
+
+  #ask(raw: unknown) {
+    const params = expectObject(raw),
+      id = ids.encode(expectText(params.sessionId));
+    const record = this.#records.get(id), stream = this.#stream;
+    if (!record?.turn || !stream) return Promise.resolve(permissionResponse());
+    const request = permissionRequest(
+      `${this.#generation}:${++this.#count}`,
+      raw,
+      this.#now(),
+    );
+    const response = Promise.withResolvers<
+      ReturnType<typeof permissionResponse>
+    >();
+    this.#permissions.set(request.id, { request, response, session: id });
+    this.context.report.requests({ stream, session: id, upsert: [request] });
+    return response.promise;
+  }
+
+  async #replyPermission(input: PermissionReplyInput, { operation }: Call) {
+    const pending = this.#permissions.get(input.requestID);
+    if (
+      !pending?.request.options?.some((option) => option.id === input.optionId)
+    ) {
+      throw new AdapterFailure(
+        "permission",
+        "Permission option is no longer offered",
+      );
+    }
+    await operation?.beforeEffect();
+    if (this.#permissions.get(input.requestID) !== pending) {
+      throw new AdapterFailure("permission", "Permission is no longer pending");
+    }
+    this.#finishPermission(pending, input.optionId);
+    return {};
+  }
+
+  #finishPermission(pending: Pending, optionId?: string) {
+    const { id } = pending.request;
+    this.#permissions.delete(id);
+    pending.response.resolve(permissionResponse(optionId));
+    if (this.#stream) {
+      this.context.report.requests({
+        stream: this.#stream,
+        session: pending.session,
+        remove: [id],
+      });
+    }
+  }
+
+  #retirePermissions(session?: SessionID) {
+    for (const pending of this.#permissions.values()) {
+      if (!session || pending.session === session) {
+        this.#finishPermission(pending);
+      }
+    }
+  }
+
+  async #ensureSnapshot(record: SessionState, signal: AbortSignal) {
+    const { id } = record.value, stream = this.#stream;
+    if (!stream || this.#snapshotted.has(id) || !this.#native?.load) return;
+    record.snapshot ??= this.#history(record, signal).then((messages) => {
+      if (this.#stream !== stream) return;
+      this.context.report.transcript({
+        stream,
+        session: id,
+        snapshot: { messages, complete: true },
+      });
+      this.#snapshotted.add(id);
+    }).finally(() => record.snapshot = undefined);
+    await record.snapshot;
+  }
+
+  async #listMessages({ id, before }: MessagesListInput, signal: AbortSignal) {
+    this.#active();
+    const messages = await this.#history(
+      await this.#record(id, signal),
+      signal,
+    );
+    const end = before === undefined ? messages.length : Number(before);
+    if (!Number.isSafeInteger(end) || end < 0 || end > messages.length) {
+      throw new AdapterFailure("params", "Invalid ACP history cursor");
+    }
+    const start = Math.max(0, end - 10);
+    return {
+      items: messages.slice(start, end),
+      older: start ? String(start) : undefined,
+    };
+  }
+
+  async #history(
+    record: SessionState,
+    signal: AbortSignal,
+  ): Promise<MessageFact[]> {
+    if (!this.#native?.load) {
+      throw new AdapterFailure(
+        "unsupported",
+        "ACP history replay is unavailable",
+      );
+    }
+    const lifetime = new AbortController(),
+      channel = this.#signal(AbortSignal.any([signal, lifetime.signal]), false);
+    const generation = this.#generation;
+    const id = record.value.id, native = ids.decode(id);
+    const replay = new Transcript(id, this.context.report);
+    const run = await this.#pipe(channel);
+    const peer = new AcpPeer(run.stdout, run.stdin, {
+      notification(method, params) {
+        const row = object(params);
+        if (method === "session/update" && row?.sessionId === native) {
+          replay.update(row.update, selection(record.config), 0);
+        }
+      },
+      request() {
+        return Promise.reject(new AcpError(-32601));
+      },
+    });
+    try {
+      agentCapabilities(
+        await this.#read(peer, "initialize", initialize, signal),
+      );
+      const raw = await this.#read(
+        peer,
+        "session/load",
+        this.#setup(record.value),
+        signal,
+      );
+      if (!record.config) this.#setCatalog(record, raw);
+      replay.end();
+      if (generation !== this.#generation) {
+        throw new AdapterFailure(
+          "native.unavailable",
+          "ACP history changed generation",
+          "unavailable",
+        );
+      }
+      return replay.messages;
+    } finally {
+      lifetime.abort();
+      await peer.close();
+    }
+  }
+}
+
+export const registration = {
+  core: 1,
+  kind: "antigravity-acp",
+  displayName: "Antigravity",
+  sessionCodes: { mint: "agyv1", accept: ["agyv1"] },
+  check: checkDependencies,
+  create: function create(context: Context): Adapter {
+    return new AntigravityAdapter(context);
+  },
+} satisfies Registration;

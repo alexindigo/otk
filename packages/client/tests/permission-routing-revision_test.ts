@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../tests/fixtures/permission-options.ts";
 import { assertEquals } from "@std/assert";
 import { RequestLifetimes } from "../request-lifetime.ts";
 import type { IndexEntry, PermissionRequest } from "@otk/protocol";
@@ -12,6 +13,7 @@ Deno.test("a permission read replays an event admitted by routing that arrived w
     title: "Read",
     patterns: [],
     alwaysPatterns: [],
+    options: standardPermissionOptions,
     detail: { kind: "generic", summary: "Read" },
     time: 1,
   };

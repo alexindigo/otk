@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../../tests/fixtures/permission-options.ts";
 import { createSignal, onCleanup } from "solid-js";
 import { CommandHub, RequestLifetimes } from "@otk/client";
 import { useDisclosures } from "../../components/Disclosure.tsx";
@@ -60,6 +61,7 @@ export default function RequestLifetimeScene() {
       ? ["echo probe", "pwd"]
       : ["echo probe"],
     alwaysPatterns: [],
+    options: standardPermissionOptions,
     time: 1,
   };
   const f: FormRequest = {

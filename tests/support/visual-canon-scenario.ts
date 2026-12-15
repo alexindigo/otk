@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../fixtures/permission-options.ts";
 import { fixture } from "./config.ts";
 import { inboxBrowserFixture } from "./inbox-browser.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
@@ -226,6 +227,7 @@ export async function visualCanonScenario(
     title: "Run release checks",
     patterns: ["deno task check:release"],
     alwaysPatterns: ["deno task check:release"],
+    options: standardPermissionOptions,
     detail: { kind: "bash", command: "deno task check:release" },
     time: VISUAL_TIME - 3000,
   };

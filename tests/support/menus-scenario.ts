@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../fixtures/permission-options.ts";
 import type { Capabilities } from "@otk/harness";
 import type {
   PermissionReply,
@@ -52,6 +53,7 @@ export async function menusScenario(profile: Profile) {
     detail: { kind: "bash", command: "true" },
     patterns: ["true"],
     alwaysPatterns: ["true"],
+    options: standardPermissionOptions,
   };
   const pendingPermissions = () => replies.length ? [] : [permission];
   if (profile === "contract-menus-hints") {

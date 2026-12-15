@@ -313,7 +313,7 @@ export interface FrecencyEntry {
 export interface PermissionReply {
   requestID: string;
   sessionID: string;
-  reply: "once" | "always" | "reject";
+  optionId: string;
   message?: string;
 }
 export interface ShellInput {

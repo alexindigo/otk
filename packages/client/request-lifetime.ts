@@ -23,13 +23,8 @@ import { createQuestionForm, type QuestionForm } from "./question-form.ts";
 import type { StateFactory } from "./state.ts";
 
 export type RequestKind = "permission" | "question" | "form";
-export type RequestResponseAction =
-  | "once"
-  | "always"
-  | "reject"
-  | "answer"
-  | "dismiss"
-  | "decline";
+/** Permission actions are captured adapter option IDs; other requests use their local actions. */
+export type RequestResponseAction = string;
 export type RequestResponse =
   & { action: RequestResponseAction; answers?: string[][] }
   & (
@@ -779,7 +774,7 @@ export class RequestLifetimes {
       return this.respond(
         "permission",
         input.requestID,
-        input.reply,
+        input.optionId,
         () => admit(() => rpc.call("permission.reply", input, options)),
       );
     }

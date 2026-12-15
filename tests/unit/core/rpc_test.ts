@@ -533,7 +533,7 @@ test("feature validators retain limits, optional strings, model/attachment, ques
       await rpc.dispatch("permission.reply", {
         sessionID: "tstv1-s",
         requestID: "r",
-        reply: "always",
+        optionId: "always",
         message: "",
       }),
       null,
@@ -578,7 +578,7 @@ test("feature validators retain limits, optional strings, model/attachment, ques
       ["permission", {
         sessionID: "tstv1-s",
         requestID: "r",
-        reply: "always",
+        optionId: "always",
         message: "",
       }],
     ]);

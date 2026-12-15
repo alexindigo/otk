@@ -17,6 +17,9 @@ export const permissionMigrations: FeatureMigrations = {
   }, {
     version: 4,
     sql: new URL("./migrations/permissions/004.sql", import.meta.url),
+  }, {
+    version: 5,
+    sql: new URL("./migrations/permissions/005.sql", import.meta.url),
   }],
 };
 /** Scalars/JSON are injected by the application; storage knows no wire schema. */
@@ -25,7 +28,7 @@ export interface PermissionRecord {
   session: string;
   requestID: string;
   request: string;
-  reply: "once" | "always" | "reject";
+  reply: "once" | "always" | "reject" | "option";
   source: "manual" | "auto";
   owner?: string;
   /** Omitted when the journal did not capture a deciding rule. */

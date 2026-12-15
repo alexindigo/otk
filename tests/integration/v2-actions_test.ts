@@ -267,7 +267,7 @@ Deno.test({
       await user.rpc("permission.reply", {
         sessionID: rows[0].sessionID,
         requestID: rows[0].id,
-        reply: "once",
+        optionId: "once",
       });
       assertEquals("value" in await outcome, true);
       await waitFor(() =>

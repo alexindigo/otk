@@ -112,7 +112,7 @@ test(
     await state.product("permission.reply", {
       sessionID: background.id,
       requestID: permissions[0].id,
-      reply: "once",
+      optionId: "once",
     });
     await state.release(final.gate);
     await check("finished", 1);

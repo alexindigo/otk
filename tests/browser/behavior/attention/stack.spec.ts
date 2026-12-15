@@ -338,7 +338,7 @@ test(
         await state.product("permission.reply", {
           sessionID: session.id,
           requestID: first.id,
-          reply: "once",
+          optionId: "once",
         });
       } else {await state.product("question.reply", {
           requestID: first.id,
@@ -364,7 +364,7 @@ test(
         await state.product("permission.reply", {
           sessionID: session.id,
           requestID: second.id,
-          reply: "once",
+          optionId: "once",
         });
       } else {
         await state.product("question.reply", {

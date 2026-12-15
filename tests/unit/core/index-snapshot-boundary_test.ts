@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../fixtures/permission-options.ts";
 import {
   fixtureMessagePolicy,
   fixturePage,
@@ -186,6 +187,7 @@ test("ancestor-routed attention follows its newly leased child metadata", async 
         title: "Child permission",
         patterns: [],
         alwaysPatterns: [],
+        options: standardPermissionOptions,
         detail: { kind: "bash", command: "true" },
         time: 1,
       },

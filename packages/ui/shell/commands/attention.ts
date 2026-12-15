@@ -15,7 +15,7 @@ export function registerAttentionCommands(
         properties: {
           requestID: { type: "string" },
           sessionID: { type: "string" },
-          reply: { type: "string", enum: ["once", "always", "reject"] },
+          optionId: { type: "string" },
         },
       },
       run: (_ctx, input: PermissionReply & { sidecarId?: string }) =>

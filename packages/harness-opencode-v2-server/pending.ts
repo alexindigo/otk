@@ -9,10 +9,19 @@ import {
   type PermissionsCapability,
   type SessionLookup,
 } from "@otk/protocol";
-import { errorTag, type OpenCodeClient, type V2Client } from "./client.ts";
+import {
+  errorTag,
+  type OpenCodeClient,
+  permissionDecision,
+  permissionOptions,
+  type V2Client,
+} from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { mapFileDiffs, record } from "./map.ts";
 import { resolve } from "@std/path";
+
+export { permissionDecision, permissionOptions } from "./client.ts";
+
 type NativePermission = Awaited<
   ReturnType<OpenCodeClient["permission"]["request"]["list"]>
 >["data"][number];
@@ -101,6 +110,7 @@ export class V2Pending {
         }
         // The caller may display a root, but the request's asking identity is authoritative.
         const asking = pending.request.sessionID;
+        const decision = permissionDecision(input.optionId);
         // In native V2, feedback converts a decline into a model correction.
         const message = input.message?.trim();
         try {
@@ -109,7 +119,7 @@ export class V2Pending {
               api.permission.reply({
                 sessionID: ids.decode(asking),
                 requestID: input.requestID,
-                decision: input.reply,
+                decision,
                 ...(message ? { message } : {}),
               }),
             operation,
@@ -527,6 +537,7 @@ export class V2Pending {
       title: raw.message ?? (raw.action === "shell" ? "bash" : raw.action),
       patterns: [...raw.resources],
       alwaysPatterns: [...raw.save ?? []],
+      options: permissionOptions,
       detail:
         raw.action === "shell" && typeof raw.metadata?.command === "string"
           ? {

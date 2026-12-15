@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../tests/fixtures/permission-options.ts";
 import { assert, assertEquals } from "@std/assert";
 import { PROTOCOL_VERSION, type ServerFrame } from "@otk/protocol";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
@@ -101,6 +102,7 @@ Deno.test("target capability and readiness survive a sibling reconnect", async (
             title: "Read",
             patterns: [],
             alwaysPatterns: [],
+            options: standardPermissionOptions,
             detail: { kind: "generic", summary: "Read" },
             time: 1,
           }]);

@@ -36,11 +36,12 @@ import {
   storageFailureNote,
   trackedOperationReport,
 } from "@otk/client";
-import type {
-  FailureFacts,
-  IndexEntry,
-  Preferences,
-  ServerFrame,
+import {
+  allowOnceOption,
+  type FailureFacts,
+  type IndexEntry,
+  type Preferences,
+  type ServerFrame,
 } from "@otk/protocol";
 import { attentionBadge } from "../features/notify/badge.ts";
 import { registerOsChannel } from "../features/notify/os.ts";
@@ -502,25 +503,26 @@ export function applicationNotifications(input: {
           input.entry(ref.sidecar, request.sessionID)?.timeUpdated,
           Date.now(),
         );
-        const enriched: Note = request
-          ? {
-            ...incoming,
-            dismissalKey: `permission/${request.id}`,
-            context: idle.lead ? idle : undefined,
-            detail: permissionNoteDetail(request),
-            actions: [...incoming.actions, {
-              label: "Allow once",
+        const option = allowOnceOption(request.options);
+        const enriched: Note = {
+          ...incoming,
+          dismissalKey: `permission/${request.id}`,
+          context: idle.lead ? idle : undefined,
+          detail: permissionNoteDetail(request),
+          actions: option
+            ? [...incoming.actions, {
+              label: option.label,
               description: idle.resume,
               command: "permission.reply",
               args: {
                 sidecarId: ref.sidecar,
                 sessionID: request.sessionID,
                 requestID: request.id,
-                reply: "once",
+                optionId: option.id,
               },
-            }],
-          }
-          : incoming;
+            }]
+            : incoming.actions,
+        };
         candidates.set(incoming.id, enriched);
         publish(enriched, previous);
       }, (error) => {

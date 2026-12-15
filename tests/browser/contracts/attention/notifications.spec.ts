@@ -264,7 +264,7 @@ test(
     await state.product("permission.reply", {
       sessionID: b.id,
       requestID: pending[0].id,
-      reply: "reject",
+      optionId: "reject",
     });
     await page.reload();
     await focusNotifications(page);

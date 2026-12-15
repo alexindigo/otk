@@ -165,7 +165,7 @@ test("U9 stock session auto-approve executes bash and helpers with every OTK con
     await client.rpc("permission.reply", {
       sessionID: other.id,
       requestID: request.id,
-      reply: "reject",
+      optionId: "reject",
       message: "Unrelated scope stays manual",
     });
     await waitFor(
@@ -284,7 +284,7 @@ test("U9 stock session auto-approve executes bash and helpers with every OTK con
     await client.rpc("permission.reply", {
       sessionID: root.id,
       requestID: waiting.find((row) => row.sessionID === root.nativeID)!.id,
-      reply: "once",
+      optionId: "once",
     });
     await outcome(root.id, "off-waits");
     const deleted = await create("Delete explicit auto policy");

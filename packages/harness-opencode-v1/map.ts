@@ -24,6 +24,7 @@ import {
   referenceSources,
 } from "@otk/protocol";
 import { opencodeV1SessionID as ids } from "./ids.ts";
+import { permissionOptions } from "./permissions.ts";
 import type {
   Info,
   RawDiff,
@@ -475,6 +476,7 @@ export function mapPermission(
     patterns: [...request.patterns],
     toolCall: request.tool?.callID,
     alwaysPatterns: [...request.always],
+    options: permissionOptions,
     time: now,
     detail: request.permission === "bash"
       ? {

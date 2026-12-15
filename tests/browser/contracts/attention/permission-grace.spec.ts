@@ -120,7 +120,7 @@ for (const motion of ["on", "system", "preference"] as const) {
           state.product("permission.reply", {
             sessionID: session.id,
             requestID,
-            reply: "once",
+            optionId: "once",
           });
         if (settle) {
           await reply();

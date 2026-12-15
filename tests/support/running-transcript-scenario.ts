@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../fixtures/permission-options.ts";
 import { fromFileUrl } from "@std/path";
 import type { Harness, HarnessSink } from "@otk/harness";
 import { ContentReplay } from "@otk/harness";
@@ -446,6 +447,7 @@ export async function runningTranscriptScenario() {
                 title: "Runtime approval",
                 patterns: ["printf layout"],
                 alwaysPatterns: [],
+                options: standardPermissionOptions,
                 time: Date.now(),
                 detail: { kind: "bash", command: "printf layout" },
               };
