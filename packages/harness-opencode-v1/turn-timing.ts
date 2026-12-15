@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { TurnTimingEvidence } from "@otk/harness";
+import type { QuestionStep, TurnTimingEvidence } from "@otk/harness";
 import type { Info, RawPart } from "./types.ts";
 import { assistantSettled } from "./map.ts";
 
 export interface TimingPart {
   type: string;
   name?: string;
+  callID?: string;
   start?: number;
   end?: number;
 }
@@ -16,8 +17,25 @@ export function partClocks(parts: readonly RawPart[]): TimingPart[] {
     .map((p) => ({
       type: p.type,
       name: p.tool,
+      callID: p.callID,
       ...(p.type === "tool" ? p.state?.time : p.time),
     }));
+}
+export function questionStep(
+  info: Pick<Info, "id" | "parentID" | "time" | "error" | "finish">,
+  parts: readonly TimingPart[],
+): QuestionStep {
+  return {
+    messageID: info.id,
+    turnID: info.parentID ?? info.id,
+    timing: timingEvidence(info, parts),
+    questions: parts.flatMap((part) =>
+      part.type === "tool" && part.name === "question" && part.callID &&
+        part.start != null
+        ? [{ callID: part.callID, askedAt: part.start }]
+        : []
+    ),
+  };
 }
 /** V1 settles a call after its tools; output/dispatch clocks separate those phases. */
 export function timingEvidence(

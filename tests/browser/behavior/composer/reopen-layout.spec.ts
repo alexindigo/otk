@@ -43,10 +43,12 @@ test("composer.reopen-text-clears-toolbar", {
   });
   const dock = page.locator(".otk-composer-dock");
   const permission = page.locator(".otk-permission-dock");
-  const reopen = dock.getByRole("button", {
-    name: "Pending permission: reopen",
-  });
-  await permission.getByRole("button", { name: "Dismiss locally" }).click();
+  const reopen = dock.getByRole("region", {
+    name: "Pending permission",
+    exact: true,
+  })
+    .getByRole("button", { name: "Show", exact: true });
+  await permission.getByRole("button", { name: "Hide", exact: true }).click();
   await expect(reopen).toBeVisible();
   const sidebar = page.locator(".otk-right-panel");
   // The reported frame is narrower than the persisted resize minimum.

@@ -2,9 +2,11 @@
 import {
   belongsToSession,
   type ContentOp,
+  type FormAnswer,
   type FormRequest,
   type InputPhase,
   inputTransition,
+  type PermissionReply,
   type PermissionRequest,
   type QuestionRequest,
   type SessionLookup,
@@ -13,9 +15,41 @@ import { type EntryChanges, permissionRouting } from "./entry-observations.ts";
 import type { ParkDeletedInput } from "./input-guard.ts";
 import type { DisclosureIdentity } from "./disclosure.ts";
 import { formQuestionID } from "./forms.ts";
-import type { Feedback } from "./failures.ts";
+import { type Feedback, RequestFailure } from "./failures.ts";
+import { actionFeedback, errorFeedback } from "./failure-features.ts";
+import type { RequestOptions } from "./requests.ts";
+import type { QuestionResponse, Rpc } from "./rpc.ts";
+import { createQuestionForm, type QuestionForm } from "./question-form.ts";
+import type { StateFactory } from "./state.ts";
 
 export type RequestKind = "permission" | "question" | "form";
+export type RequestResponseAction =
+  | "once"
+  | "always"
+  | "reject"
+  | "answer"
+  | "dismiss"
+  | "decline";
+export type RequestResponse =
+  & { action: RequestResponseAction; answers?: string[][] }
+  & (
+    | { state: "sending" }
+    | { state: "refused"; feedback: Feedback; canResend: boolean }
+  );
+export type RequestReply =
+  | { kind: "permission"; input: PermissionReply }
+  | {
+    kind: "question";
+    input: { requestID: string; answers?: string[][] };
+    keepText?(text: readonly string[]): void;
+  }
+  | { kind: "form"; requestID: string; answer: FormAnswer }
+  | { kind: "form"; requestID: string; message?: string };
+export function requestRefusal(
+  response?: RequestResponse,
+): Feedback | undefined {
+  return response?.state === "refused" ? response.feedback : undefined;
+}
 export type AttentionRequest =
   | PermissionRequest
   | QuestionRequest
@@ -52,6 +86,7 @@ export interface RequestLifetime extends InputPhase {
   question?: QuestionRequest;
   form?: FormRequest;
   draft?: unknown;
+  response?: RequestResponse;
   scopes?: Set<string>;
   /** Client-local receipt clock of this identity; never a server timestamp. */
   arrivedAt?: number;
@@ -140,8 +175,8 @@ export class RequestLifetimes {
     this.#retireDisclosure("form", row.form);
   }
   snapshot(): unknown {
-    return [...this.#records].filter(([, row]) =>
-      row.draft !== undefined || row.dismissed
+    return [...this.#records].flatMap(([id, { response: _, ...row }]) =>
+      row.draft !== undefined || row.dismissed ? [[id, row]] : []
     );
   }
   restore(value: unknown): void {
@@ -669,6 +704,7 @@ export class RequestLifetimes {
         row,
         inputTransition(row, { type: "settle", state: "retired" }).phase,
       );
+      row.response = undefined;
       row.reason = "session deleted";
       this.#retireFolds(row);
     }
@@ -700,6 +736,123 @@ export class RequestLifetimes {
       });
     };
   }
+  /** Publish against the native request identity before admission or I/O. */
+  async respond(
+    kind: RequestKind,
+    id: string,
+    action: RequestResponseAction,
+    send: () => Promise<unknown>,
+    answers?: string[][],
+  ): Promise<void> {
+    const row = this.get(kind, id);
+    if (row?.state !== "pending" || row.response?.state === "sending") return;
+    const response: RequestResponse = { state: "sending", action, answers };
+    const settle = this.settlement(kind, id);
+    row.response = response;
+    this.#changed();
+    try {
+      await send();
+      settle();
+    } catch (cause) {
+      if (this.get(kind, id) !== row || row.response !== response) return;
+      row.response = {
+        state: "refused",
+        action,
+        answers,
+        canResend: cause instanceof RequestFailure &&
+          cause.failure.retry === "new-intent",
+        feedback: actionFeedback(cause) ?? errorFeedback("Response not sent")!,
+      };
+      this.#changed();
+      throw cause;
+    }
+  }
+  dispatch(
+    reply: RequestReply,
+    rpc: Pick<Rpc, "call">,
+    options?: RequestOptions,
+    admit: (send: () => Promise<unknown>) => Promise<unknown> = (send) =>
+      send(),
+  ): Promise<void> {
+    if (reply.kind === "permission") {
+      const { input } = reply;
+      return this.respond(
+        "permission",
+        input.requestID,
+        input.reply,
+        () => admit(() => rpc.call("permission.reply", input, options)),
+      );
+    }
+    if (reply.kind === "question") {
+      const requestID = reply.input.requestID;
+      const answers = reply.input.answers?.map((items) => [...items]);
+      const dismiss = async () => {
+        const request = this.get("question", requestID)?.question;
+        if (request && reply.keepText) {
+          this.questionForm(request).moveOwnAnswers(reply.keepText);
+        }
+        return await rpc.call("question.reject", { requestID }, options);
+      };
+      return this.respond(
+        "question",
+        requestID,
+        answers ? "answer" : "dismiss",
+        () =>
+          admit(() =>
+            answers
+              ? rpc.call("question.reply", { requestID, answers }, options)
+              : dismiss()
+          ),
+        answers,
+      );
+    }
+    if ("answer" in reply) {
+      const { requestID, answer } = reply;
+      return this.respond(
+        "form",
+        requestID,
+        "answer",
+        () =>
+          admit(() => rpc.call("form.reply", { requestID, answer }, options)),
+      );
+    }
+    const { requestID, message } = reply;
+    return this.respond(
+      "form",
+      requestID,
+      "decline",
+      () =>
+        admit(() => rpc.call("form.cancel", { requestID, message }, options)),
+    );
+  }
+  #questionModels = new WeakMap<RequestLifetime, QuestionForm>();
+  questionForm(request: QuestionRequest, factory?: StateFactory): QuestionForm {
+    const row = this.get("question", request.id);
+    if (!row) return createQuestionForm(request, factory, this);
+    let form = this.#questionModels.get(row);
+    if (!form) {
+      form = createQuestionForm(request, factory, this);
+      this.#questionModels.set(row, form);
+    }
+    return form;
+  }
+  questionResponse(id: string): QuestionResponse | undefined {
+    const response = this.get("question", id)?.response;
+    if (response?.state === "sending") {
+      return {
+        state: "sending",
+        answers: response.answers,
+      };
+    }
+    if (response?.state === "refused") {
+      return {
+        state: "failed",
+        answers: response.answers,
+        feedback: response.feedback,
+        canResend: response.canResend,
+      };
+    }
+  }
   #retire(
     kind: RequestKind,
     id: string,
@@ -713,6 +866,7 @@ export class RequestLifetimes {
       { id, kind: kind === "permission" ? "permission" : "input", ...phase };
     if (kind === "permission") this.#retirePermissionScopes(id);
     Object.assign(row, phase);
+    row.response = undefined;
     row.reason = reason;
     this.#records.set(key(kind, row.id), row);
     this.#retireFolds(row);
@@ -827,6 +981,7 @@ export class RequestLifetimes {
     for (const row of this.#records.values()) {
       if (row.state === "pending" && row.sessionID && deleted(row.sessionID)) {
         row.state = "retired";
+        row.response = undefined;
         row.reason = "session deleted";
         this.#retireFolds(row);
         changed = true;

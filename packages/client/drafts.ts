@@ -243,6 +243,7 @@ export interface Drafts {
   /** Invocation-current, non-creating read without framework publication tracking. */
   current(key: string): Draft;
   writer(key: string): (change: DraftChange) => Draft;
+  appendText(key: string, text: readonly string[]): void;
   /** Park local text and offered request values without starting a send. */
   parkDeleted(
     key: string,
@@ -631,6 +632,20 @@ export function createDrafts(
       run() {},
     };
   }
+  function appendText(key: string, text: readonly string[]) {
+    const suffix = text.join("\n\n");
+    if (!suffix) return;
+    function append(input: string) {
+      return input ? `${input}\n\n${suffix}` : suffix;
+    }
+    writer(key)((current) => ({
+      ...current,
+      input: append(current.input),
+      ...(current.editor && !current.editor.chipID
+        ? { editor: { text: append(current.editor.text) } }
+        : {}),
+    }));
+  }
   return {
     reloadFiles,
     prompts,
@@ -799,6 +814,7 @@ export function createDrafts(
     get,
     current,
     writer: (key) => writer(key),
+    appendText,
     parkDeleted(key, inputs = [], release) {
       const current = values.get(key);
       if (!current && !inputs.some(Boolean)) {

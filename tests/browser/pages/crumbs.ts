@@ -147,17 +147,18 @@ export async function openBlockedSubagents(page: Page) {
   // The permission takeover covers the input rail. Dismiss only its surface;
   // the still-pending native request must keep the helper's blocked lamp.
   await page.locator(".otk-permission-dock").getByRole("button", {
-    name: "Dismiss locally",
+    name: "Hide",
     exact: true,
   }).click();
   await subagents(page).click();
 }
 
 export async function restorePermissionDock(page: Page) {
-  const reopen = page.getByRole("button", {
-    name: "Pending permission: reopen",
+  const reopen = page.getByRole("region", {
+    name: "Pending permission",
     exact: true,
-  });
+  })
+    .getByRole("button", { name: "Show", exact: true });
   const dock = page.locator(".otk-permission-dock");
   await expect(dock.or(reopen)).toBeVisible();
   if (await reopen.isVisible()) await reopen.click();

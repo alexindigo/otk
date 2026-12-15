@@ -39,6 +39,7 @@ export interface QuestionForm {
   chooseOwn(question: number): void;
   /** Typing the own answer also chooses it. */
   typeOwn(question: number, text: string): void;
+  moveOwnAnswers(accept: (text: readonly string[]) => void): void;
   isPicked(question: number, option: number): boolean;
   isOwnChosen(question: number): boolean;
   answers(): string[][];
@@ -97,7 +98,22 @@ export function createQuestionForm(
   const goTo = (step: number) => {
     form.goTo(step, hasReview ? review : 0);
   };
+  function moveOwnAnswers(accept: (text: readonly string[]) => void) {
+    const typed = state.drafts.flatMap(({ own }, index) =>
+      own ? [{ own, index }] : []
+    );
+    if (!typed.length) return;
+    accept(typed.map(({ own }) => own));
+    for (const { index } of typed) {
+      edit(index, (draft) => {
+        draft.own = "";
+        draft.ownChosen = false;
+      });
+    }
+    form.retain();
+  }
   return {
+    moveOwnAnswers,
     questions,
     state,
     review,

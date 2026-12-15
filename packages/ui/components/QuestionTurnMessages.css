@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-question-record {
+  container: question-record / inline-size;
+}
+@container question-record (inline-size < 16em) {
+  .otk-question-record-entry {
+    display: grid;
+    gap: var(--space-1);
+    line-height: var(--line-ui);
+  }
+  .otk-question-record-entry > p,
+  .otk-question-record-entry > ul {
+    margin: 0;
+  }
+  .otk-question-record-entry > ul {
+    padding-inline-start: var(--space-4);
+  }
+}

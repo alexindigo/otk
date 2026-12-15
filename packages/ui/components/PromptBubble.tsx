@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { Show } from "solid-js";
+import { type Element, Show } from "solid-js";
 import type { PromptActionKey, PromptView } from "@otk/client";
 import { inlinePromptActions } from "../features/prompt-actions.ts";
 import type { ContentTarget } from "../features/content-target.ts";
@@ -28,6 +28,7 @@ export default function PromptBubble(props: {
   view: PromptView;
   target: ContentTarget;
   readOnly?: boolean;
+  metadata?: Element;
   run(action: PromptActionKey): void;
 }) {
   return (
@@ -40,6 +41,7 @@ export default function PromptBubble(props: {
           target: props.target,
         }}
       >
+        {props.metadata}
         <Show when={props.view.label}>
           <ChromeMeta
             class={props.view.waiting

@@ -30,7 +30,12 @@ import ActivityGroup from "./ActivityGroup.tsx";
 import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
 import { draftHasInput, recordKindDisclosure } from "@otk/client";
-import { activeProgressRecord, commandProgress } from "@otk/client";
+import {
+  activeProgressRecord,
+  commandProgress,
+  projectQuestionTranscript,
+} from "@otk/client";
+import QuestionTurnMessages from "./QuestionTurnMessages.tsx";
 import { PathProvider } from "./PathProvider.tsx";
 import Prompt from "./Prompt.tsx";
 import ComposerTakeovers from "./ComposerTakeovers.tsx";
@@ -647,6 +652,17 @@ export default function SessionView(props: {
     return target && props.work?.runs(target, turn);
   };
   const controls = new Map<string, MessageControl>();
+  function bindMessageControls(
+    ids: readonly string[],
+    control: MessageControl,
+  ) {
+    for (const id of ids) controls.set(id, control);
+    return function releaseMessageControls() {
+      for (const id of ids) {
+        if (controls.get(id) === control) controls.delete(id);
+      }
+    };
+  }
   const reveal = ownedCommand(useCommandPorts(), {
     id: "transcript.reveal",
     title: "Reveal message",
@@ -708,7 +724,8 @@ export default function SessionView(props: {
       const focus = () => {
         const boundary = boundaryControls.get(recordOwner ?? key);
         if (boundary) return boundary();
-        const control = controls.get(reply?.message.id ?? target.messageID);
+        const control = controls.get(target.messageID) ??
+          controls.get(reply?.message.id ?? target.messageID);
         if (!control) {
           throw new RequestFailure({
             code: "message.missing",
@@ -1131,6 +1148,19 @@ export default function SessionView(props: {
                                                 {(reply) => {
                                                   const message = () =>
                                                     reply().message;
+                                                  const questionTurns =
+                                                    createMemo(
+                                                      function questionReply() {
+                                                        return projectQuestionTranscript(
+                                                          reply(),
+                                                          props.transcript
+                                                            ?.state
+                                                            .questionTurns,
+                                                          projection()
+                                                            .messagesByID,
+                                                        );
+                                                      },
+                                                    );
                                                   const turnID = () =>
                                                     message().role ===
                                                         "assistant"
@@ -1181,145 +1211,190 @@ export default function SessionView(props: {
                                                       }
                                                       : undefined;
                                                   };
+                                                  function openRunWork() {
+                                                    const port = work();
+                                                    if (port) {
+                                                      reportAction(
+                                                        port.action(),
+                                                        port.onFeedback,
+                                                      )();
+                                                    }
+                                                  }
+                                                  // These controls address the native reply, not a visual subturn.
+                                                  const replyFooter = {
+                                                    get work() {
+                                                      return work();
+                                                    },
+                                                    get runStatus() {
+                                                      return reply().runStatus;
+                                                    },
+                                                    get openRunWork() {
+                                                      return work()
+                                                        ? openRunWork
+                                                        : undefined;
+                                                    },
+                                                    get usage() {
+                                                      return props.usageOwner
+                                                        ?.priced(
+                                                          target(),
+                                                          props.catalog,
+                                                        );
+                                                    },
+                                                    get summary() {
+                                                      return sessionResult(
+                                                        props.entry,
+                                                        message(),
+                                                      );
+                                                    },
+                                                    get openUsage() {
+                                                      return props.openUsage
+                                                        ? () =>
+                                                          props.openUsage!(
+                                                            turnID(),
+                                                          )
+                                                        : undefined;
+                                                    },
+                                                    usageError: () =>
+                                                      props.usageError?.(
+                                                        turnID(),
+                                                      ),
+                                                  };
                                                   return (
                                                     <>
-                                                      <Message
-                                                        sidecarId={props
-                                                          .sidecarId}
-                                                        sessionTitle={props
-                                                          .entry
-                                                          ?.title ??
-                                                          props.info?.title}
-                                                        ownerID={reply().key}
-                                                        segments={reply()
-                                                          .segments}
-                                                        message={message()}
-                                                        runStatus={reply()
-                                                          .runStatus}
-                                                        openRunWork={work()
-                                                          ? () => {
-                                                            const port = work();
-                                                            if (port) {
-                                                              reportAction(
-                                                                port.action(),
-                                                                port.onFeedback,
-                                                              )();
-                                                            }
-                                                          }
-                                                          : undefined}
-                                                        work={work()}
-                                                        send={reply().send}
-                                                        prompt={sessionPorts
-                                                          ?.ledger}
-                                                        sourceTime={(id) =>
-                                                          projection()
-                                                            .messagesByID[id]
-                                                            ?.time.created}
-                                                        sourceOutcomeTime={(
-                                                          id,
-                                                        ) => {
-                                                          const source =
-                                                            projection()
-                                                              .messagesByID[id];
-                                                          return source
-                                                              ?.role !==
-                                                              "user"
-                                                            ? source
-                                                              ?.outcomeTime
-                                                            : undefined;
-                                                        }}
-                                                        lastID={reply().lastID}
-                                                        pending={reply()
-                                                          .pending}
-                                                        completion={completionPort(
-                                                          key,
-                                                          renderReply,
-                                                        )}
-                                                        recovery={recovery(
-                                                          reply(),
-                                                        )}
-                                                        onRetryRecovery={() =>
-                                                          void retry()}
-                                                        usage={props.usageOwner
-                                                          ?.priced(
-                                                            target(),
-                                                            props.catalog,
-                                                          )}
-                                                        summary={sessionResult(
-                                                          props.entry,
-                                                          message(),
-                                                        )}
-                                                        openUsage={props
-                                                            .openUsage
-                                                          ? () =>
-                                                            props.openUsage!(
-                                                              turnID(),
-                                                            )
-                                                          : undefined}
-                                                        usageError={() =>
-                                                          props.usageError?.(
-                                                            turnID(),
-                                                          )}
-                                                        copySource={props
-                                                            .transcript
-                                                          ? (id, text) =>
-                                                            props.transcript!
-                                                              .prepareSource?.(
-                                                                id,
-                                                                text,
-                                                              )
-                                                          : undefined}
-                                                        activeRecord={progressRecord() ===
-                                                          message().id}
-                                                        residentCopySource={props
-                                                            .transcript
-                                                            ?.residentSource
-                                                          ? (id, text) =>
-                                                            props.transcript!
-                                                              .residentSource!(
-                                                                id,
-                                                                text,
-                                                              )
-                                                          : undefined}
-                                                        copyIncomplete={!!props
-                                                          .transcript &&
-                                                          replySourceIncomplete(
-                                                            props.transcript,
-                                                            reply(),
-                                                            props.exhausted,
-                                                          )}
-                                                        prefs={props.prefs}
-                                                        directory={props.info
-                                                          ?.directory}
-                                                        permissions={props
-                                                          .permissions}
-                                                        onOpenChild={props
-                                                          .onOpenChild}
-                                                        queued={projection()
-                                                          .queuedIDs
-                                                          .has(
-                                                            message().id,
-                                                          )}
-                                                        control={(control) => {
-                                                          const id =
-                                                            message().id;
-                                                          controls.set(
-                                                            id,
-                                                            control,
-                                                          );
-                                                          return () => {
-                                                            if (
-                                                              controls.get(
-                                                                id,
-                                                              ) ===
-                                                                control
-                                                            ) {
-                                                              controls
-                                                                .delete(id);
-                                                            }
-                                                          };
-                                                        }}
-                                                      />
+                                                      <Show
+                                                        when={questionTurns()
+                                                          .length >
+                                                          0}
+                                                        fallback={
+                                                          <Message
+                                                            sidecarId={props
+                                                              .sidecarId}
+                                                            sessionTitle={props
+                                                              .entry
+                                                              ?.title ??
+                                                              props.info?.title}
+                                                            ownerID={reply()
+                                                              .key}
+                                                            segments={reply()
+                                                              .segments}
+                                                            message={message()}
+                                                            {...replyFooter}
+                                                            send={reply().send}
+                                                            prompt={sessionPorts
+                                                              ?.ledger}
+                                                            sourceTime={(id) =>
+                                                              projection()
+                                                                .messagesByID[
+                                                                  id
+                                                                ]
+                                                                ?.time.created}
+                                                            sourceOutcomeTime={(
+                                                              id,
+                                                            ) => {
+                                                              const source =
+                                                                projection()
+                                                                  .messagesByID[
+                                                                    id
+                                                                  ];
+                                                              return source
+                                                                  ?.role !==
+                                                                  "user"
+                                                                ? source
+                                                                  ?.outcomeTime
+                                                                : undefined;
+                                                            }}
+                                                            lastID={reply()
+                                                              .lastID}
+                                                            pending={reply()
+                                                              .pending}
+                                                            completion={completionPort(
+                                                              key,
+                                                              renderReply,
+                                                            )}
+                                                            recovery={recovery(
+                                                              reply(),
+                                                            )}
+                                                            onRetryRecovery={() =>
+                                                              void retry()}
+                                                            copySource={props
+                                                                .transcript
+                                                              ? (id, text) =>
+                                                                props
+                                                                  .transcript!
+                                                                  .prepareSource?.(
+                                                                    id,
+                                                                    text,
+                                                                  )
+                                                              : undefined}
+                                                            activeRecord={progressRecord() ===
+                                                              message().id}
+                                                            residentCopySource={props
+                                                                .transcript
+                                                                ?.residentSource
+                                                              ? (id, text) =>
+                                                                props
+                                                                  .transcript!
+                                                                  .residentSource!(
+                                                                    id,
+                                                                    text,
+                                                                  )
+                                                              : undefined}
+                                                            copyIncomplete={!!props
+                                                              .transcript &&
+                                                              replySourceIncomplete(
+                                                                props
+                                                                  .transcript,
+                                                                reply(),
+                                                                props.exhausted,
+                                                              )}
+                                                            prefs={props.prefs}
+                                                            directory={props
+                                                              .info
+                                                              ?.directory}
+                                                            permissions={props
+                                                              .permissions}
+                                                            onOpenChild={props
+                                                              .onOpenChild}
+                                                            queued={projection()
+                                                              .queuedIDs
+                                                              .has(
+                                                                message().id,
+                                                              )}
+                                                            control={(
+                                                              control,
+                                                            ) =>
+                                                              bindMessageControls(
+                                                                [
+                                                                  message().id,
+                                                                ],
+                                                                control,
+                                                              )}
+                                                          />
+                                                        }
+                                                      >
+                                                        <QuestionTurnMessages
+                                                          turns={questionTurns()}
+                                                          replyFooter={replyFooter}
+                                                          bindControl={bindMessageControls}
+                                                          messageProps={{
+                                                            sidecarId:
+                                                              props.sidecarId,
+                                                            sessionTitle:
+                                                              props.entry
+                                                                ?.title ??
+                                                                props.info
+                                                                  ?.title,
+                                                            prefs: props.prefs,
+                                                            directory: props
+                                                              .info
+                                                              ?.directory,
+                                                            permissions:
+                                                              props.permissions,
+                                                            onOpenChild:
+                                                              props.onOpenChild,
+                                                          }}
+                                                        />
+                                                      </Show>
                                                       <Show
                                                         when={props.rollback &&
                                                           rollbackPresentation()

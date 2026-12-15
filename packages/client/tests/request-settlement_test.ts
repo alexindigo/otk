@@ -6,12 +6,17 @@ import {
   assertThrows,
 } from "@std/assert";
 import {
+  createDrafts,
   RequestFailure,
   RequestLifetimes,
   RequestTracker,
   Rpc,
 } from "../mod.ts";
-import type { RequestControl } from "@otk/protocol";
+import type {
+  FormRequest,
+  QuestionRequest,
+  RequestControl,
+} from "@otk/protocol";
 
 function connection(terminal?: "succeeded" | "failed") {
   const sent: RequestControl[] = [];
@@ -52,6 +57,95 @@ const permission = {
   sessionID: "s",
   reply: "once",
 } as const;
+
+Deno.test("native dismiss moves typed answers once before dispatch, even across a refusal", async function dismissWithTypedAnswer() {
+  const owner = new RequestLifetimes();
+  const drafts = createDrafts();
+  const request: QuestionRequest = {
+    id: "q-typed",
+    sessionID: "s",
+    questions: [{
+      header: "Choice",
+      text: "Choose",
+      options: [],
+      multiple: false,
+      custom: true,
+    }],
+  };
+  owner.receive({ op: "question.upsert", request });
+  drafts.appendText("s", ["Existing prompt"]);
+  const form = owner.questionForm(request);
+  form.typeOwn(0, "Unsent text\n  with spacing");
+  let calls = 0;
+  function keepText(text: readonly string[]) {
+    drafts.appendText("s", text);
+  }
+  function reply(method: string, params: unknown): Promise<never> {
+    calls++;
+    assertEquals(method, "question.reject");
+    assertEquals(params, { requestID: request.id });
+    assertEquals(
+      drafts.current("s").input,
+      "Existing prompt\n\nUnsent text\n  with spacing",
+    );
+    assertEquals(form.state.drafts[0].own, "");
+    assertEquals(owner.getFormDraft(request.id)?.drafts.q0.choice?.own, "");
+    return Promise.reject(new Error("Native refusal"));
+  }
+  function dismiss() {
+    return owner.dispatch({
+      kind: "question",
+      input: { requestID: request.id },
+      keepText,
+    }, { call: reply });
+  }
+  await assertRejects(dismiss, Error, "Native refusal");
+  await assertRejects(dismiss, Error, "Native refusal");
+  assertEquals(calls, 2);
+});
+
+Deno.test("request owner dispatches both form actions and settles each captured draft", async function dispatchFormActions() {
+  const { rpc, tracker, requests } = connection("succeeded");
+  const owner = new RequestLifetimes();
+  const answer: FormRequest = {
+    id: "answer-form",
+    owner: { kind: "session", sessionID: "s" },
+    title: "Answer",
+    directory: "/fixture",
+    fields: [],
+  };
+  const decline: FormRequest = {
+    ...answer,
+    id: "decline-form",
+    owner: { kind: "location", directory: "/fixture" },
+  };
+  try {
+    for (const request of [answer, decline]) {
+      owner.receive({ op: "form.upsert", request });
+      owner.draft("form", request.id, "Retained draft");
+    }
+    await owner.dispatch({
+      kind: "form",
+      requestID: answer.id,
+      answer: { choice: "A" },
+    }, rpc);
+    await owner.dispatch({
+      kind: "form",
+      requestID: decline.id,
+      message: "Not now",
+    }, rpc);
+    assertEquals(requests().map(({ method, params }) => [method, params]), [
+      ["form.reply", { requestID: answer.id, answer: { choice: "A" } }],
+      ["form.cancel", { requestID: decline.id, message: "Not now" }],
+    ]);
+    for (const request of [answer, decline]) {
+      assertEquals(owner.get("form", request.id)?.state, "settled-locally");
+      assertEquals(owner.draft("form", request.id), undefined);
+    }
+  } finally {
+    tracker.stop();
+  }
+});
 
 Deno.test("conflict feedback during reserved cleanup observes the captured target without admitting native work", async () => {
   const { rpc, tracker, requests } = connection();

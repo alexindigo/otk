@@ -31,6 +31,7 @@ export interface FormProjection {
 }
 export interface FormController {
   state: FormState;
+  retain(): void;
   edit(key: string, change: (draft: FormDraft) => void): void;
   goTo(step: number, limit: number): void;
   setDeclineFeedback(value: string): void;
@@ -209,7 +210,10 @@ export function createForm(
   const store = factory<FormState>(copy(initial));
   // Framework factories may commit after update() returns. Retain the committed
   // draft, not an earlier snapshot taken by the initiating event handler.
-  store.subscribe(() => drafts.saveFormDraft(request.id, copy(store.state)));
+  function retain() {
+    drafts.saveFormDraft(request.id, copy(store.state));
+  }
+  store.subscribe(retain);
   const edit = (key: string, change: (draft: FormDraft) => void) => {
     if (!request.fields.some((f) => f.key === key)) return;
     store.update((s) => {
@@ -220,6 +224,7 @@ export function createForm(
   };
   return {
     state: store.state,
+    retain,
     edit,
     goTo: (step: number, limit: number) => {
       store.update((s) => {

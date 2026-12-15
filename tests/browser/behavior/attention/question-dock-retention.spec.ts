@@ -40,7 +40,8 @@ test("attention.question-dock-collapse-and-input-survive-return", {
   await expect(toggle).toBeFocused();
   const region = await controlledRegion(toggle);
   await expect(region).toHaveAttribute("role", "group");
-  await expect(region.getByRole("button", { name: "Skip" })).toBeVisible();
+  await expect(region.getByRole("button", { name: "Dismiss", exact: true }))
+    .toBeVisible();
   await dock.getByRole("button", { name: /Typed/ }).click();
   await dock.getByRole("button", { name: "Hide the question" }).click();
   await expect(dock.getByRole("button", { name: "Show the question" }))

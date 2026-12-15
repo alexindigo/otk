@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import {
   requestDisclosureIdentity,
   RequestLifetimes,
+  requestRefusal,
 } from "../request-lifetime.ts";
 import {
   createDisclosures,
@@ -28,6 +29,80 @@ Deno.test("a restored question holds its draft without blocking until native con
   after.receive({ op: "question.upsert", request: question });
   assertEquals(after.questions(), [question]);
   assertEquals(after.get("question", question.id)?.draft, "Unsubmitted answer");
+});
+
+Deno.test("request owner publishes sending before dispatch and retains refusal by ID", async function requestResponseLifetime() {
+  const owner = new RequestLifetimes();
+  const held = Promise.withResolvers<never>();
+  const other = { ...permission, id: "other" };
+  owner.receive({ op: "permission.upsert", request: permission });
+  owner.receive({ op: "permission.upsert", request: other });
+  owner.draft("permission", permission.id, "Keep the reason");
+  let calls = 0;
+  const failure = new Error("Refused");
+  const response = owner.respond(
+    "permission",
+    permission.id,
+    "reject",
+    function dispatch() {
+      calls++;
+      assertEquals(
+        owner.get("permission", permission.id)?.response?.state,
+        "sending",
+      );
+      assertEquals(
+        requestRefusal(owner.get("permission", permission.id)?.response),
+        undefined,
+      );
+      assertEquals(owner.get("permission", other.id)?.response, undefined);
+      return held.promise;
+    },
+  );
+  await owner.respond(
+    "permission",
+    permission.id,
+    "reject",
+    function duplicate() {
+      calls++;
+      return Promise.resolve();
+    },
+  );
+  assertEquals(calls, 1);
+  held.reject(failure);
+  await assertRejects(() => response, Error, "Refused");
+  assertEquals(
+    owner.get("permission", permission.id)?.response?.state,
+    "refused",
+  );
+  assertEquals(
+    requestRefusal(owner.get("permission", permission.id)?.response)?.kind,
+    "error",
+  );
+  assertEquals(owner.get("permission", other.id)?.response, undefined);
+  assertEquals(owner.draft("permission", permission.id), "Keep the reason");
+});
+
+Deno.test("native retirement wins over a late refusal for the same request", async function staleResponse() {
+  const owner = new RequestLifetimes();
+  owner.receive({ op: "question.upsert", request: question });
+  const held = Promise.withResolvers<never>();
+  const response = owner.respond(
+    "question",
+    question.id,
+    "answer",
+    function dispatch() {
+      return held.promise;
+    },
+  );
+  owner.receive({
+    op: "question.remove",
+    requestID: question.id,
+    sessionID: question.sessionID,
+  });
+  held.reject(new Error("Late refusal"));
+  await response;
+  assertEquals(owner.get("question", question.id)?.state, "settled-remotely");
+  assertEquals(owner.get("question", question.id)?.response, undefined);
 });
 
 Deno.test("only explicit compatibility handles alias a form and question", () => {

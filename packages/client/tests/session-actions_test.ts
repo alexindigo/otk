@@ -986,6 +986,28 @@ Deno.test("session actions abort and replies use invocation-current act and neve
   ]);
   await actions.abort();
   f.session.state.selection = { sidecarId: "remote", sessionID: "selected" };
+  const { attention } = f.resources.sidecars.connection("remote");
+  for (const [id, sessionID] of [["p", "selected"], ["b", "background"]]) {
+    attention.receive({
+      op: "permission.upsert",
+      request: {
+        id,
+        sessionID,
+        title: "Run checks",
+        kind: "bash",
+        time: 0,
+        patterns: [],
+        alwaysPatterns: [],
+        detail: { kind: "bash", command: "deno task check" },
+      },
+    });
+  }
+  for (const id of ["q", "q-dismiss"]) {
+    attention.receive({
+      op: "question.upsert",
+      request: { id, sessionID: "selected", questions: [] },
+    });
+  }
   await actions.permission({
     sessionID: "selected",
     requestID: "p",
@@ -999,6 +1021,7 @@ Deno.test("session actions abort and replies use invocation-current act and neve
   });
   await actions.question({ requestID: "q", answers: [] });
   await actions.question({ requestID: "q" });
+  await actions.question({ requestID: "q-dismiss" });
   assertEquals(f.calls, [
     ["local", "session.abort", { sessionID: "selected" }],
     ["local", "projects.visit", { directory: "/p", active: true }],
@@ -1016,7 +1039,7 @@ Deno.test("session actions abort and replies use invocation-current act and neve
     ["remote", "projects.visit", { directory: "/background", active: true }],
     ["remote", "question.reply", { requestID: "q", answers: [] }],
     ["remote", "projects.visit", { directory: "/remote", active: true }],
-    ["remote", "question.reject", { requestID: "q" }],
+    ["remote", "question.reject", { requestID: "q-dismiss" }],
     ["remote", "projects.visit", { directory: "/remote", active: true }],
   ]);
   f.resources.stop();

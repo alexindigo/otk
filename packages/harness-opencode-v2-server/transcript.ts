@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { readTranscriptPage } from "@otk/harness";
-import { HarnessError } from "@otk/harness";
+import {
+  HarnessError,
+  QuestionTurnWatch,
+  readTranscriptPage,
+} from "@otk/harness";
 import type {
   DigestPort,
   TranscriptIngress,
@@ -93,6 +96,7 @@ interface Baseline {
   controller: AbortController;
   prompt?: LatestPrompt;
   contexts: Map<string, MessageContext>;
+  questionWatch?: QuestionTurnWatch;
   /** Monotone API presentation frontier; events never scan acquired history. */
   order?: number;
   source?: string;
@@ -432,6 +436,22 @@ export class Transcript {
     queueMicrotask(() => {
       void this.check(id).catch(this.options.diagnostic);
     });
+  }
+  #questionEdge(
+    id: string,
+    parent: string | undefined,
+    question = false,
+  ): void {
+    const baseline = this.#baselines.get(id);
+    if (!baseline || !this.#subscriptions.has(id)) return;
+    if (
+      (baseline.questionWatch ??= new QuestionTurnWatch()).edge(
+        parent,
+        question,
+      )
+    ) {
+      this.#publish(id, { op: "stream.reconcile" });
+    }
   }
   /** Compare native history, independently of native-event dispatch progress. */
   check(id: string): Promise<void> {
@@ -1969,6 +1989,7 @@ export class Transcript {
           ...(snapshot ? { snapshot: true as const } : {}),
         })
         : null;
+      const { questionTurns } = facts.metadata;
       if (snapshot) {
         const session = mapSession(owner.raw);
         signal.throwIfAborted();
@@ -2009,6 +2030,7 @@ export class Transcript {
           helpers: {},
           recovering: [],
           catchup: [],
+          ...(questionTurns?.length ? { questionTurns } : {}),
           turns: Object.fromEntries(turnIDs.map((turnID) => [turnID, {
             boundary: facts.metadata.boundaries.find((b) =>
               b.turnID === turnID
@@ -2164,6 +2186,7 @@ export class Transcript {
         catchup,
         helpers: {},
         recovering,
+        ...(questionTurns?.length ? { questionTurns } : {}),
         turns: Object.fromEntries(
           turnIDs.map(
             (turnID) => [turnID, {
@@ -2184,6 +2207,12 @@ export class Transcript {
         }
       }
       owner.prompt = result.prompt;
+      if (questionTurns?.length) {
+        (owner.questionWatch ??= new QuestionTurnWatch()).seed(
+          result.prompt?.id,
+          questionTurns,
+        );
+      }
       publish?.(result);
       if (!cached && this.options.digest && page.items.length) {
         const oldest = page.items.reduce((a, b) =>
@@ -3413,6 +3442,7 @@ export class Transcript {
         message: restart ? { ...message, parts: [] } : message,
         ...(restart ? { restart: true } : {}),
       });
+      this.#questionEdge(id, context.replyTo);
       this.changed(id);
       return;
     }
@@ -3632,6 +3662,7 @@ export class Transcript {
           start: millis(live.raw.time.created),
           ...(event.created === undefined ? {} : { at: event.created }),
         });
+        this.#questionEdge(id, live.context.replyTo);
         this.changed(id);
         return;
       }
@@ -3961,6 +3992,13 @@ export class Transcript {
         part,
         lastOutput: event.created,
       });
+    }
+    if (
+      tool.name === "question" && (event.type === "session.tool.called" ||
+        event.type === "session.tool.success" ||
+        event.type === "session.tool.failed")
+    ) {
+      this.#questionEdge(live.session, live.context.replyTo, true);
     }
     this.changed(live.session);
   }

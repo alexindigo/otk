@@ -254,7 +254,7 @@ test("visual.row-title-min", { tag: ["@visual", "@isolated"] }, async (
   await expect(childRow).toContainText("P 1");
   await expect(parentRow).toHaveClass(/is-selected/);
   await page.locator(".otk-permission-dock").getByRole("button", {
-    name: "Dismiss locally",
+    name: "Hide",
   }).click();
   const capture = async (name: string) => {
     if (process.env.OTK_ROW_META_CAPTURE) {

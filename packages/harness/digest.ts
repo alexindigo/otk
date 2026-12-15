@@ -4,7 +4,11 @@ import type {
   SessionMetadata,
   TurnUsageSnapshot,
 } from "@otk/protocol";
-import type { LatestPrompt, ReplyBoundary } from "@otk/protocol";
+import type {
+  LatestPrompt,
+  QuestionTurnBoundary,
+  ReplyBoundary,
+} from "@otk/protocol";
 import type { ProviderReadPort } from "./provider-reads.ts";
 /** Inclusive oldest message under the source's collection creation clock. */
 export interface DigestBoundary {
@@ -14,6 +18,7 @@ export interface DigestBoundary {
 export interface TranscriptMetadata {
   prompt?: LatestPrompt;
   boundaries: ReplyBoundary[];
+  questionTurns?: readonly QuestionTurnBoundary[];
   cutoffCreated?: number;
 }
 export interface DigestPolicy {

@@ -7,7 +7,11 @@ import type {
   ProviderReadCodecs,
   TranscriptMetadata,
 } from "@otk/harness";
-import { TurnTimingAccumulator } from "@otk/harness";
+import {
+  type QuestionStep,
+  questionTurnBoundaries,
+  TurnTimingAccumulator,
+} from "@otk/harness";
 import "./read-kinds.ts";
 import {
   type HelperProgress,
@@ -46,6 +50,7 @@ export interface ScalarMessage {
   model?: MessageContext["model"];
   usage?: UsageMessage;
   timing?: import("@otk/harness").TurnTimingEvidence;
+  questions?: QuestionStep["questions"];
 }
 export interface TranscriptFacts {
   source: string;
@@ -121,6 +126,18 @@ export const transcriptReadCodecs: ProviderReadCodecs = {
   "opcv2.message.prefetch": jsonCodec<"opcv2.message.prefetch">(),
   "opcv2.request.anchor": jsonCodec<"opcv2.request.anchor">(),
 };
+function questionCalls(
+  content: readonly unknown[],
+): QuestionStep["questions"] {
+  return content.flatMap((value) => {
+    const part = record(value), time = record(part.time);
+    const id = text(part.id);
+    if (part.type !== "tool" || part.name !== "question" || !id) return [];
+    const at = time.ran ?? time.created;
+    return [{ callID: id, askedAt: at == null ? undefined : millis(at) }];
+  });
+}
+
 export function scalarMessage(
   raw: NativeMessage,
   seq: number,
@@ -147,6 +164,8 @@ export function scalarMessage(
   };
   if (raw.type === "assistant") {
     result.timing = timingEvidence(raw);
+    const questions = questionCalls(raw.content);
+    if (questions.length) result.questions = questions;
     result.usage = {
       sourceOrder: seq,
       id: raw.id,
@@ -177,6 +196,7 @@ export function factsFrom(
     latestContext: MessageContext | undefined;
   const boundaries = new Map<string, import("@otk/protocol").ReplyBoundary>();
   const selected = new Set(wanted);
+  const steps: QuestionStep[] = [];
   for (const row of rows) {
     if (cutoffOrder !== undefined && row.seq >= cutoffOrder) continue;
     if (row.type === "agent-switched") {
@@ -220,6 +240,14 @@ export function factsFrom(
     }
     if (row.type === "assistant") {
       const turnID = replyTo ?? row.id, previous = boundaries.get(turnID);
+      if (row.timing) {
+        steps.push({
+          messageID: row.id,
+          turnID,
+          timing: row.timing,
+          questions: row.questions ?? [],
+        });
+      }
       boundaries.set(turnID, {
         turnID,
         firstID: previous?.firstID ?? row.id,
@@ -258,12 +286,19 @@ export function factsFrom(
       prompt.variant ??= following.model?.variant;
     }
   }
+  const selectedTurns = new Set(
+    wanted.map((id) => contexts[id]?.replyTo ?? id),
+  );
+  const questionTurns = questionTurnBoundaries(
+    steps.filter((step) => selectedTurns.has(step.turnID)),
+  );
   return {
     source: "api",
     contexts,
     cutoffOrder,
     metadata: {
       prompt,
+      ...(questionTurns.length ? { questionTurns } : {}),
       boundaries: [...boundaries.values()].filter((b) =>
         wanted.some((id) =>
           contexts[id]?.replyTo === b.turnID || id === b.turnID
@@ -389,14 +424,16 @@ export class TranscriptReads {
     before: number | undefined,
     limit: number,
     only?: readonly string[],
+    after?: number,
   ): ScalarMessage[] | undefined {
     const sql = this.native();
     if (!sql) return;
     const rows = sql.prepare(`SELECT id,type,seq,time_created,
       ${this.#migrationSQL(sql)} AS migrated,
       CASE WHEN m.type='assistant' THEN (SELECT json_group_array(json(clock)) FROM (
-        SELECT json_object('type',p.type,'name',json_extract(p.data,'$.name'),'time',json(json_extract(p.data,'$.time'))) AS clock FROM session_part p WHERE p.session_id=m.session_id AND p.message_id=m.id AND p.type='tool' AND json_valid(p.data)
-        UNION ALL SELECT json_object('type',json_extract(p.value,'$.type'),'name',json_extract(p.value,'$.name'),'time',json(json_extract(p.value,'$.time'))) FROM json_each(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END,'$.content') p WHERE json_extract(p.value,'$.type')='tool'
+        SELECT json_object('id',json_extract(p.data,'$.id'),'type',p.type,'name',json_extract(p.data,'$.name'),'time',json(json_extract(p.data,'$.time'))) AS clock,p.ordinal AS ordinal FROM session_part p WHERE p.session_id=m.session_id AND p.message_id=m.id AND p.type='tool' AND json_valid(p.data)
+        UNION ALL SELECT json_object('id',json_extract(p.value,'$.id'),'type',json_extract(p.value,'$.type'),'name',json_extract(p.value,'$.name'),'time',json(json_extract(p.value,'$.time'))),CAST(p.key AS INTEGER) FROM json_each(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END,'$.content') p WHERE json_extract(p.value,'$.type')='tool'
+        ORDER BY ordinal
       )) ELSE '[]' END AS clocks,
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.time.created') AS native_created,
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.time.streamed') AS streamed,
@@ -410,12 +447,13 @@ export class TranscriptReads {
       (SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND u.type='user' AND u.seq<m.seq ORDER BY u.seq DESC LIMIT 1) AS turn_id
       FROM session_message m WHERE session_id=? AND ${
       only === undefined ? "seq<?" : "id IN (SELECT value FROM json_each(?))"
-    } ORDER BY seq DESC LIMIT ?`)
+    } AND seq>? ORDER BY seq DESC LIMIT ?`)
       .all(
         ids.decode(sessionID),
         only === undefined
           ? before ?? Number.MAX_SAFE_INTEGER
           : JSON.stringify(only),
+        after ?? -1,
         Math.min(SCAN_ROWS, limit),
       );
     const images = sqlImageFacts(sql, sessionID, rows.map((r) => String(r.id)));
@@ -441,6 +479,9 @@ export class TranscriptReads {
             : undefined,
       };
       if (row.type === "assistant") {
+        const clocks = JSON.parse(String(r.clocks ?? "[]"));
+        const questions = questionCalls(clocks);
+        if (questions.length) row.questions = questions;
         row.timing = timingEvidence({
           time: {
             created: row.created,
@@ -449,7 +490,7 @@ export class TranscriptReads {
           },
           error: r.error_type == null ? undefined : { type: r.error_type },
           finish: r.finish,
-          content: JSON.parse(String(r.clocks ?? "[]")),
+          content: clocks,
         }, !!r.migrated);
         row.usage = {
           sourceOrder: row.seq,
@@ -509,7 +550,15 @@ export class TranscriptReads {
     signal: AbortSignal,
   ): Promise<TranscriptFacts> {
     const native = this.sqlFacts(input);
-    if (native) return native;
+    if (native) {
+      const questionTurns = await this.#sqlQuestionTurns(
+        input.sessionID,
+        native.metadata.boundaries,
+        signal,
+      );
+      if (questionTurns.length) native.metadata.questionTurns = questionTurns;
+      return native;
+    }
     // Fallback retains only scalar headers. Body pages are discarded on each chunk.
     const rows: ScalarMessage[] = [];
     const wanted = new Set([
@@ -537,6 +586,56 @@ export class TranscriptReads {
         ? `api:fallback:${this.source?.() ?? "sql"}`
         : this.source?.() ?? "api",
     };
+  }
+  async #sqlQuestionTurns(
+    sessionID: string,
+    boundaries: readonly import("@otk/protocol").ReplyBoundary[],
+    signal: AbortSignal,
+  ) {
+    const sql = this.native();
+    if (!sql) return [];
+    const session = ids.decode(sessionID);
+    const ranges = sql.prepare(
+      `SELECT MIN(seq) AS first,MAX(seq) AS last FROM session_message WHERE session_id=? AND id IN (?,?)`,
+    );
+    const hasQuestion = sql.prepare(
+      `SELECT 1 FROM session_message m WHERE session_id=? AND seq BETWEEN ? AND ? AND type='assistant' AND (
+      EXISTS(SELECT 1 FROM session_part p WHERE p.session_id=m.session_id AND p.message_id=m.id AND p.type='tool' AND json_valid(p.data) AND json_extract(p.data,'$.name')='question') OR
+      EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END,'$.content') p WHERE json_extract(p.value,'$.type')='tool' AND json_extract(p.value,'$.name')='question')
+    ) LIMIT 1`,
+    );
+    const turns: QuestionStep[] = [];
+    for (const { turnID, firstID, lastID } of boundaries) {
+      signal.throwIfAborted();
+      if (!firstID || !lastID) continue;
+      const range = ranges.get(session, firstID, lastID);
+      if (range?.first == null || range.last == null) continue;
+      const first = Number(range.first), last = Number(range.last);
+      if (!hasQuestion.get(session, first, last)) continue;
+      let before = last + 1;
+      const steps: QuestionStep[] = [];
+      while (before > first) {
+        signal.throwIfAborted();
+        const batch =
+          this.sqlHeaders(sessionID, before, SCAN_ROWS, undefined, first - 1) ??
+            [];
+        for (const row of batch) {
+          if (row.timing) {
+            steps.push({
+              messageID: row.id,
+              turnID,
+              timing: row.timing,
+              questions: row.questions ?? [],
+            });
+          }
+        }
+        if (batch.length < SCAN_ROWS) break;
+        before = batch[batch.length - 1].seq;
+        await this.yieldRead(signal);
+      }
+      turns.push(...steps.reverse());
+    }
+    return questionTurnBoundaries(turns);
   }
   /** One index probe of native sequence: the latest message, or one message.
    * No body, no population. Absent without a source-proven database. */

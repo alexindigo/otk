@@ -175,6 +175,7 @@ export function createSessionActions(o: {
   ): Promise<
     { accepted: boolean; recovery?: import("./drafts.ts").DraftRecovery }
   >;
+  keepQuestionText?(target: Selection, text: readonly string[]): void;
   revertReady?(target: Selection): Promise<void> | undefined;
   branchHistory?:
     & Pick<BranchHistory, "prepare" | "beforeCommit" | "restored">
@@ -1222,42 +1223,36 @@ export function createSessionActions(o: {
     async permission(input) {
       const { sidecarId, ...reply } = input;
       const id = sidecarId ?? current.context().selection.sidecarId;
-      await act(
-        { sidecarId: id, sessionID: reply.sessionID },
-        () =>
-          resources.sidecars.connection(id).rpc.call("permission.reply", reply),
-      );
+      const { attention, rpc } = resources.sidecars.connection(id);
+      await attention.dispatch({ kind: "permission", input: reply }, rpc, {
+        presentation: "feature-owned",
+      }, (send) => act({ sidecarId: id, sessionID: reply.sessionID }, send));
     },
     async question(input) {
       const { selection: target, rpc } = current.context();
-      const settled = resources.sidecars.connection(target.sidecarId)
-        .attention?.settlement("question", input.requestID);
-      const asking =
-        session.state.content.questions.find((request) =>
-          request.id === input.requestID
-        )?.sessionID ?? target.sessionID;
-      const options = {
-        owner: target.sessionID,
-        facts: {
-          target: {
-            sidecarId: target.sidecarId,
-            sessionID: asking,
-            label: resources.entry(target.sidecarId, asking)?.title,
+      const { attention } = resources.sidecars.connection(target.sidecarId);
+      const asking = attention.get("question", input.requestID)?.sessionID ??
+        target.sessionID;
+      await attention.dispatch(
+        {
+          kind: "question",
+          input,
+          keepText: o.keepQuestionText &&
+            ((text) => o.keepQuestionText!(target, text)),
+        },
+        rpc,
+        {
+          owner: target.sessionID,
+          presentation: "feature-owned",
+          facts: {
+            target: {
+              sidecarId: target.sidecarId,
+              sessionID: asking,
+              label: resources.entry(target.sidecarId, asking)?.title,
+            },
           },
         },
-      };
-      await act(
-        target,
-        async () => {
-          if (input.answers) {
-            await rpc.call(
-              "question.reply",
-              { ...input, answers: input.answers },
-              options,
-            );
-          } else await rpc.call("question.reject", input, options);
-          settled?.();
-        },
+        (send) => act(target, send),
       );
     },
     location(target, id) {

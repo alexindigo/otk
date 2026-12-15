@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
-import OperationFeedback from "./OperationFeedback.tsx";
-import ComposerNotice from "./ComposerNotice.tsx";
 import { createPrimaryAction } from "@otk/client";
 import PrimaryAction from "./PrimaryAction.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
@@ -18,69 +16,30 @@ export function registerQuestionDock(docks: DockRegistry): void {
     render: (inputs) => inputs.questions,
   });
 }
-import { createEffect, createSignal, For, onSettled, Show } from "solid-js";
+import { createEffect, onSettled, Show } from "solid-js";
 import type { QuestionRequest } from "@otk/protocol";
-import { createQuestionForm, requestDisclosureIdentity } from "@otk/client";
-import { useDisclosure } from "./Disclosure.tsx";
-import { solidState } from "../state/binding.ts";
-import TakeoverHeader from "./TakeoverHeader.tsx";
-import RequestDismiss from "./RequestDismiss.tsx";
-import { bindDirtyInput } from "../state/dirty-input.ts";
-import { useSessionPorts } from "../registries/session.tsx";
 import type {
-  SurfaceRegistry,
-  TakeoverDefinition,
-  TakeoverPorts,
-} from "../registries/shell.ts";
-export function registerQuestionTakeover(
-  registry: SurfaceRegistry<TakeoverDefinition>,
-): void {
-  registry.register({
-    id: "questions",
-    capability: "questions",
-    component: QuestionTakeover,
-    active: (session) => session.questions().length > 0,
-  });
-}
-function QuestionTakeover(
-  props: TakeoverPorts = {},
-) {
-  const session = useSessionPorts(), { commands } = useCommandPorts();
-  const request = () => session.questions()[0];
-  return (
-    <QuestionDock
-      notice={props.notice}
-      focusNotice={props.focusNotice}
-      opened={props.opened}
-      request={request()}
-      where={request()
-        ? session.location?.(request()!.sessionID) ??
-          session.entry(request()!.sessionID)?.title
-        : undefined}
-      childTitle={request()?.sessionID !== session.sessionID()
-        ? session.entry(request()?.sessionID ?? "")?.title
-        : undefined}
-      onDirty={(value, input) => session.dirty("questions", value, input)}
-      onDismiss={session.requests && (() => {
-        const current = request();
-        if (!current) return;
-        session.requests!.dismiss("question", current.id);
-      })}
-      onReply={(requestID, answers) =>
-        commands.run("question.reply", {
-          requestID,
-          ...(answers ? { answers } : {}),
-        })}
-    />
-  );
-}
+  QuestionForm,
+  QuestionResponse,
+  requestDisclosureIdentity,
+} from "@otk/client";
+import { useDisclosure } from "./Disclosure.tsx";
+import RequestDismiss, { NativeQuestionDismiss } from "./RequestDismiss.tsx";
+import { bindDirtyInput } from "../state/dirty-input.ts";
+import type { TakeoverPorts } from "../registries/shell.ts";
 import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
+export interface QuestionDockInputs {
+  form: Omit<QuestionForm, "subscribe" | "moveOwnAnswers">;
+  identity: ReturnType<typeof requestDisclosureIdentity>;
+  response?: QuestionResponse;
+  connected?: boolean;
+}
 /**
  * View of one question request. All answer logic lives in `createQuestionForm`;
  * this renders its state and forwards intents. Focus stays at the UI edge.
  */
-function Request(
-  props: {
+export default function QuestionDock(
+  props: QuestionDockInputs & {
     request: QuestionRequest;
     notice?: () => import("solid-js").Element;
     focusNotice?(): void;
@@ -91,48 +50,30 @@ function Request(
     onDismiss?(): void;
     onDirty(value: boolean, input?: string): void;
   },
-) {
-  const session = useSessionPorts();
-  const form = createQuestionForm(props.request, solidState, session?.requests);
+): import("solid-js").Element {
+  const form = props.form;
   bindDirtyInput(() => ({
     dirty: form.state.drafts.some((draft) =>
       !!draft.own || draft.ownChosen || draft.picked.length > 0
     ),
     text: form.answers().map((answer) => answer.join(", ")).join("\n"),
   }), (dirty, text) => props.onDirty(dirty, text));
-  const fold = useDisclosure(
-    "takeover",
-    () =>
-      requestDisclosureIdentity(
-        session.requests?.server,
-        "question",
-        props.request,
-      ),
-  );
-  const [responseRevision, setResponseRevision] = createSignal(0);
-  onSettled(() => {
-    const invalidate = () => setResponseRevision((value) => value + 1);
-    const release = session.observeQuestionResponse?.(invalidate);
-    invalidate();
-    return release;
-  });
-  const response = () => {
-    responseRevision();
-    return session.questionResponse?.(props.request.id);
-  };
+  const fold = useDisclosure("takeover", () => props.identity);
+  const response = () => props.response;
   const pending = () => response()?.state === "sending";
   const feedback = () => {
     const state = response();
     if (!state) return;
-    return state.state === "failed" && state.canResend
+    return state.state === "failed"
       ? {
-        kind: "info" as const,
-        text: "Answer kept",
-        action: {
-          label: "Retry response",
-          description: "Question response - send these answers again.",
-          run: () => void reply(state.answers?.map((answer) => [...answer])),
-        },
+        ...state.feedback ?? { kind: "info" as const, text: "Answer kept" },
+        action: state.canResend
+          ? {
+            label: "Retry response",
+            description: "Question response - send these answers again.",
+            run: () => void reply(state.answers?.map((answer) => [...answer])),
+          }
+          : state.feedback?.action,
       }
       : state.state === "sending"
       ? { kind: "pending" as const, text: "Sending answer..." }
@@ -173,12 +114,12 @@ function Request(
   const ports = useCommandPorts();
   const reject = ownedCommand(ports, {
     id: "question.reject",
-    title: "Reject question",
+    title: "Dismiss question",
     category: "Attention",
     enabled: () => !pending(),
     run: () => reply(undefined),
   });
-  // Escape leaves the answer field, then dismisses locally without replying.
+  // Escape leaves the answer field, then hides without replying.
   const close = ownedCommand(ports, {
     id: "question.close",
     title: "Close question layer",
@@ -186,11 +127,11 @@ function Request(
     run: () => {
       if (
         document.activeElement instanceof HTMLTextAreaElement &&
-        session?.connected?.() !== false
+        props.connected !== false
       ) {
         focusCurrent(true);
       } else if (props.onDismiss) props.onDismiss();
-      else return reject();
+      else return fold.set(false);
     },
   });
   const primary = createPrimaryAction<"answer" | "submit">({
@@ -207,7 +148,7 @@ function Request(
     unavailable: () =>
       !alive
         ? "Question is no longer active"
-        : session?.connected?.() === false
+        : props.connected === false
         ? "Reconnect to answer"
         : undefined,
     pending,
@@ -352,20 +293,10 @@ function Request(
       onKeyDown={onKey}
     >
       <Takeover
-        notice={feedback()
-          ? () => (
-            <ComposerNotice>
-              <Show when={feedback()}>
-                {(value) => (
-                  <OperationFeedback
-                    feedback={value()}
-                    control={(control) => noticeControl = control}
-                  />
-                )}
-              </Show>
-            </ComposerNotice>
-          )
-          : props.notice}
+        request={props.request}
+        notice={props.notice}
+        responseFeedback={feedback()}
+        responseControl={(control) => noticeControl = control}
         fold={{ binding: fold, name: "question" }}
         triggerRef={(element) => disclosureTrigger = element}
         focusHome={props.focusNotice}
@@ -380,53 +311,44 @@ function Request(
             </Show>
           </p>
         )}
-        title={(trigger) => (
-          <TakeoverHeader
-            request={props.request}
-            entityKey={`session:${props.request.sessionID}`}
-            title="The agent asks"
-            where={props.where}
-            topic={
-              <Show
-                when={form.hasReview && !pending()}
-                fallback={
-                  <span
-                    class="otk-question-topic otk-control-label"
-                    title={topic()}
-                  >
-                    {topic()}
-                  </span>
-                }
+        heading={() => ({
+          entityKey: `session:${props.request.sessionID}`,
+          title: "The agent asks",
+          where: props.where,
+          childTitle: props.childTitle,
+        })}
+        topic={
+          <Show
+            when={form.hasReview && !pending()}
+            fallback={
+              <span
+                class="otk-question-topic otk-control-label"
+                title={topic()}
               >
-                <TabStrip
-                  variant="steps"
-                  compact
-                  label="Questions"
-                  tooltip={(tab) =>
-                    tab.label === "Review"
-                      ? "Answer review - show your answers before sending them."
-                      : `Question ${tab.label} - show this question and its answer choices.`}
-                  tabs={tabs}
-                  selected={step()}
-                  onSelect={goTo}
-                />
-              </Show>
+                {topic()}
+              </span>
             }
-            childTitle={props.childTitle}
-            trigger={trigger}
-          />
-        )}
+          >
+            <TabStrip
+              variant="steps"
+              compact
+              label="Questions"
+              tooltip={(tab) =>
+                tab.label === "Review"
+                  ? "Answer review - show your answers before sending them."
+                  : `Question ${tab.label} - show this question and its answer choices.`}
+              tabs={tabs}
+              selected={step()}
+              onSelect={goTo}
+            />
+          </Show>
+        }
         actions={() => (
           <div class="otk-question-actions">
-            <button
-              type="button"
-              class="otk-pill"
+            <NativeQuestionDismiss
               hidden={pending()}
-              onClick={() => void reject()}
-              {...tooltip("Question - skip it without answering.")}
-            >
-              Skip
-            </button>
+              onDismiss={() => void reject()}
+            />
             <RequestDismiss onDismiss={props.onDismiss} />
             <div class="otk-question-send">
               <button
@@ -466,36 +388,5 @@ function Request(
         </Show>
       </Takeover>
     </section>
-  );
-}
-export default function QuestionDock(
-  props: {
-    request?: QuestionRequest;
-    notice?: () => import("solid-js").Element;
-    focusNotice?(): void;
-    opened?: TakeoverPorts["opened"];
-    childTitle?: string;
-    where?: string;
-    onReply(id: string, answers?: string[][]): Promise<void>;
-    onDismiss?(): void;
-    onDirty(value: boolean, input?: string): void;
-  },
-): import("solid-js").Element {
-  return (
-    <For each={props.request ? [props.request] : []} keyed={(q) => q.id}>
-      {(q) => (
-        <Request
-          notice={props.notice}
-          focusNotice={props.focusNotice}
-          opened={props.opened}
-          request={q()}
-          childTitle={props.childTitle}
-          where={props.where}
-          onReply={props.onReply}
-          onDismiss={props.onDismiss}
-          onDirty={props.onDirty}
-        />
-      )}
-    </For>
   );
 }

@@ -995,6 +995,7 @@ export function createRequestFeedback(
           description.presentation !== "feature-owned" &&
           state.presentation !== "delivery" &&
           state.presentation !== "background" &&
+          state.presentation !== "feature-owned" &&
           !isQuestionResponse(state.method);
       });
       const operation =

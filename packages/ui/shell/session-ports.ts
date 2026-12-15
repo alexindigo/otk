@@ -147,15 +147,12 @@ export function sessionPorts(o: {
         task,
       }),
     requests: connection.attention,
-    questionResponse: (id) =>
-      connection.rpc.questionResponse(id, connection.attention),
+    replyPermission: (input) =>
+      actions.permission({ ...input, sidecarId: target.sidecarId }),
+    replyQuestion: (input) => actions.question(input),
+    questionResponse: (id) => connection.attention.questionResponse(id),
     observeQuestionResponse(listener) {
-      const operation = connection.requests.subscribe(listener);
-      const native = connection.attention.subscribe(listener);
-      return () => {
-        operation();
-        native();
-      };
+      return connection.attention.subscribe(listener);
     },
     permissions: () => {
       void session.state.content;

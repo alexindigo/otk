@@ -1,0 +1,19 @@
+{
+  "schema": 2,
+  "issue": "D111",
+  "reason": "Present the question at the end of its agent turn, the answer as a user message, and the continuation as a new timed agent turn.",
+  "changes": [
+    {
+      "scene": "question-answered-native",
+      "width": 1280,
+      "region": "transcript",
+      "expect": "Show the question and its options, the tagged user answer, and the agent continuation as separate transcript turns."
+    },
+    {
+      "scene": "question-answered-native",
+      "width": 600,
+      "region": "transcript",
+      "expect": "Show the question and its options, the tagged user answer, and the agent continuation as separate transcript turns."
+    }
+  ]
+}

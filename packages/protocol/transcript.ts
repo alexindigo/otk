@@ -5,7 +5,7 @@ import type {
   Message,
   ModelRef,
 } from "./content.ts";
-import type { Derived, UsageSummary } from "./digest.ts";
+import type { Derived, TurnTiming, UsageSummary } from "./digest.ts";
 
 export const MESSAGE_PAGE_SIZE = 10;
 /** D82: one screenful of newest messages, independent of the native page size. */
@@ -120,6 +120,16 @@ export interface ReplyBoundary {
   lastID?: string;
   complete: boolean;
 }
+/** Adapter-published cuts in a native reply, identified by native bodies. */
+export interface QuestionTurnBoundary {
+  /** Native prompt association, unchanged by the presentation cut. */
+  turnID: string;
+  firstID: string;
+  lastID: string;
+  /** One assistant response can publish multiple questions, in call order. */
+  calls: readonly string[];
+  timing?: TurnTiming;
+}
 export interface HelperSummary {
   state: "digesting" | "ready" | "unavailable";
   revision: number;
@@ -178,6 +188,7 @@ export interface MessagePage {
     string,
     { summary?: Derived<UsageSummary>; boundary: ReplyBoundary }
   >;
+  questionTurns?: readonly QuestionTurnBoundary[];
   helpers: Record<string, HelperSummary>;
   recovering: {
     messageID: string;

@@ -28,3 +28,10 @@
   overflow: clip;
   flex: none;
 }
+.otk-takeover-hidden {
+  --overlay-border: var(--status-light-blocked);
+  --overlay-bg: color-mix(in srgb, var(--status-light-blocked) 9%, var(--otk-bg-elevated));
+  /* A header-only frame uses the height of its controls, not body spacing. */
+  --surface-block-inset: 0px;
+  --surface-title-block-inset: 0px;
+}

@@ -18,6 +18,9 @@
   margin-inline: auto;
   box-sizing: border-box;
 }
+.otk-composer-dock[hidden] {
+  display: none;
+}
 /* Reserve the transcript's share against the whole in-flow dock, including
    activity, notice slots and padding. The Surface body absorbs the remainder. */
 .otk-composer-dock[data-composer-layout="takeover"] {
@@ -144,9 +147,8 @@
 }
 .otk-composer-reopen:not(:empty) {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
   gap: var(--space-1);
-  padding-inline: var(--composer-content-inset);
   padding-block-end: var(--space-2);
 }
 .otk-composer-frame {

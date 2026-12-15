@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { oldestPermission, requestIdle } from "@otk/client";
+import { For } from "solid-js";
+import QuestionDock from "../components/QuestionDock.tsx";
+import PermissionDock from "../components/PermissionDock.tsx";
+import { useCommandPorts, useOperationReporter } from "../keyboard/context.tsx";
+import { type SessionPorts, useSessionPorts } from "../registries/session.tsx";
+import type {
+  SurfaceRegistry,
+  TakeoverDefinition,
+  TakeoverPorts,
+} from "../registries/shell.ts";
+import {
+  bindPermissionDock,
+  bindQuestionDock,
+} from "./request-dock-bindings.ts";
+
+export function registerQuestionTakeover(
+  registry: SurfaceRegistry<TakeoverDefinition>,
+): void {
+  registry.register({
+    id: "questions",
+    capability: "questions",
+    component: QuestionTakeover,
+    active: (session) => session.questions().length > 0,
+  });
+}
+
+/** ComposerTakeovers mounts this binding through the capability registry. */
+function QuestionTakeover(props: TakeoverPorts = {}) {
+  const session = useSessionPorts(), { commands } = useCommandPorts();
+  return (
+    <For
+      each={session.questions().slice(0, 1)}
+      keyed={(request) => request.id}
+    >
+      {(request) => {
+        const inputs = bindQuestionDock(request, session);
+        return (
+          <QuestionDock
+            {...inputs}
+            notice={props.notice}
+            focusNotice={props.focusNotice}
+            opened={props.opened}
+            request={request()}
+            where={session.location?.(request().sessionID) ??
+              session.entry(request().sessionID)?.title}
+            childTitle={request().sessionID !== session.sessionID()
+              ? session.entry(request().sessionID)?.title
+              : undefined}
+            onDirty={(value, input) => session.dirty("questions", value, input)}
+            onDismiss={session.requests &&
+              (() => session.requests!.dismiss("question", request().id))}
+            onReply={(requestID, answers) =>
+              session.replyQuestion?.({ requestID, answers }) ??
+                commands.run("question.reply", {
+                  requestID,
+                  ...(answers ? { answers } : {}),
+                })}
+          />
+        );
+      }}
+    </For>
+  );
+}
+
+export function registerPermissionTakeover(
+  registry: SurfaceRegistry<TakeoverDefinition>,
+): void {
+  registry.register({
+    id: "permissions",
+    capability: "permissions",
+    component: PermissionTakeover,
+    active: (session) => !!permissionForTakeover(session),
+  });
+}
+
+function permissionForTakeover(session: SessionPorts) {
+  return oldestPermission(
+    session.permissions().filter((request) =>
+      session.permissionVisible?.(request) ?? true
+    ),
+    session.sessionID(),
+    session.entry,
+  );
+}
+
+function PermissionTakeover(props: TakeoverPorts = {}) {
+  const session = useSessionPorts(), { commands } = useCommandPorts();
+  const report = useOperationReporter();
+  const active = () => permissionForTakeover(session);
+  return (
+    <For
+      each={active() ? [active()!] : []}
+      keyed={(request) => request.id}
+    >
+      {(request) => {
+        const inputs = bindPermissionDock(request(), session, report);
+        return (
+          <PermissionDock
+            {...inputs}
+            notice={props.notice}
+            focusNotice={props.focusNotice}
+            opened={props.opened}
+            request={request()}
+            activity={requestIdle(
+              session.entry(request().sessionID)?.timeUpdated,
+              Date.now(),
+            )}
+            where={`${request().kind} in ${
+              session.location?.(request().sessionID) ??
+                session.entry(request().sessionID)?.title ?? request().sessionID
+            }`}
+            childTitle={request().sessionID !== session.sessionID()
+              ? session.entry(request().sessionID)?.title || request().sessionID
+              : undefined}
+            onDirty={(value, input) =>
+              session.dirty("permissions", value, input)}
+            onDismiss={session.requests &&
+              (() => session.requests!.dismiss("permission", request().id))}
+            onReply={(input) => session.replyPermission?.(input) ??
+              commands.run("permission.reply", input)}
+          />
+        );
+      }}
+    </For>
+  );
+}

@@ -12,12 +12,6 @@
     "path": "packages/ui/components/CommandMenu.tsx"
   },
   {
-    "rule": "C",
-    "line": 50,
-    "site": "pending",
-    "path": "packages/ui/components/FormDock.tsx"
-  },
-  {
     "rule": "B",
     "line": 193,
     "site": "onClick:props.onCancel",
@@ -64,12 +58,6 @@
     "line": 81,
     "site": "onClick:commands.run",
     "path": "packages/ui/components/Palette.tsx"
-  },
-  {
-    "rule": "C",
-    "line": 135,
-    "site": "pending",
-    "path": "packages/ui/components/PermissionDock.tsx"
   },
   {
     "rule": "B",

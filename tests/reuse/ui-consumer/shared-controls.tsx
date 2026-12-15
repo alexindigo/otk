@@ -14,6 +14,7 @@ import {
   createDrafts,
   createInbox,
   createNativeSources,
+  createQuestionForm,
   createSessionRename,
   createSessionSubmission,
   createTabs,
@@ -24,6 +25,7 @@ import {
   NotificationHub,
   operationFailureNote,
   type OperationReportPort,
+  requestDisclosureIdentity,
   type SidecarState,
 } from "@otk/client";
 import {
@@ -1432,6 +1434,12 @@ export default function SharedControls(
           <Show when={mounted()}>
             <QuestionDock
               request={request}
+              form={createQuestionForm(request, solidState)}
+              identity={requestDisclosureIdentity(
+                undefined,
+                "question",
+                request,
+              )}
               onDirty={() => {}}
               onReply={() => Promise.resolve()}
             />

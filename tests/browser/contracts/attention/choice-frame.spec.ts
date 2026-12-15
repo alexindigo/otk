@@ -80,7 +80,7 @@ test("attention.choice-frame-label-description-editor-and-selection", {
       "border-top-width",
       "1px",
     );
-    for (const name of ["Skip", "Dismiss locally", "Send answer"]) {
+    for (const name of ["Dismiss", "Hide", "Send answer"]) {
       const action = dock.getByRole("button", { name, exact: true });
       for (const state of ["hover", "focus"] as const) {
         await action[state]();

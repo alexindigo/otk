@@ -126,13 +126,15 @@ export {
 export {
   default as PermissionDock,
   registerPermissionDock,
-  registerPermissionTakeover,
 } from "./components/PermissionDock.tsx";
 export {
   default as QuestionDock,
   registerQuestionDock,
-  registerQuestionTakeover,
 } from "./components/QuestionDock.tsx";
+export {
+  registerPermissionTakeover,
+  registerQuestionTakeover,
+} from "./features/request-docks.tsx";
 export { default as DisplayMenu } from "./components/DisplayMenu.tsx";
 export { createToggles, type Toggles } from "./components/Toggles.ts";
 export { default as Docks } from "./components/Docks.tsx";
