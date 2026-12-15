@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OtkDb, StoreWrite } from "../db.ts";
+import { key } from "./metadata.ts";
 
 export interface SessionDirectoryKey {
   instanceID: string;
@@ -163,6 +164,42 @@ export class SessionDirectory {
       instanceID: String(row.instance_id),
       sessionID: String(row.session_id),
     }));
+  }
+
+  /** Whether this instance's directory has marked the session deleted or missing. */
+  isDeletedOrMissing(target: SessionDirectoryKey): boolean {
+    return this.verdict(target).state !== "live";
+  }
+
+  /** Fence in-flight held writes for sessions leaving an instance without
+   * marking them deleted, updating the missing cache only after commit. */
+  bumpGeneration(
+    sessionIDs: readonly string[],
+    instanceID: string,
+    tx?: StoreWrite,
+  ): void {
+    const instance = key(instanceID);
+    const ids = [...new Set(sessionIDs.map(key))];
+    if (!ids.length) return;
+    this.db.write((scope) => {
+      const statement = this.db.connection.prepare(
+        `INSERT INTO session_directory_generations
+           (instance_id, session_id, generation, deleted, missing)
+         VALUES (?, ?, 1, 0, 0)
+         ON CONFLICT(instance_id, session_id) DO UPDATE SET
+           generation = generation + 1,
+           missing = 0`,
+      );
+      for (const sessionID of ids) statement.run(instance, sessionID);
+      this.db.afterCommit(scope, () => {
+        if (!this.#missing) return;
+        for (const sessionID of ids) {
+          this.#missing.delete(
+            directoryKey({ instanceID: instance, sessionID }),
+          );
+        }
+      });
+    }, tx);
   }
 }
 

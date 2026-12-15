@@ -109,10 +109,12 @@ export function isUnavailableListFailure(error: unknown): boolean {
 export type GuardedReads =
   & Pick<HarnessCore, "getSession" | "listMessages" | "identities">
   & Partial<Pick<HarnessCore, "snapshotMessages">>;
-type SubscriptionOwner = Pick<
-  HarnessCore,
-  "subscriptions" | "resumeTranscript"
->;
+type SubscriptionOwner =
+  & Pick<
+    HarnessCore,
+    "subscriptions" | "resumeTranscript"
+  >
+  & { readonly instanceID?: string };
 
 /** The Session Directory's refusal: the session was deleted, or native said
  * it does not exist. Terminal for the read; nothing retries it. The verdict's
@@ -447,6 +449,7 @@ export class SessionReads {
     if (!source?.admission) return source?.core;
     const { core, admission: { instanceID } } = source;
     return {
+      instanceID,
       subscriptions: (id, count, resumed) =>
         core.subscriptions(id, count, resumed),
       ...(core.resumeTranscript && {

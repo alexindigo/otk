@@ -1,0 +1,113 @@
+{
+  "issue": "container-draining-upgrades/5",
+  "frames": {
+    "cta-connect-provider@1280": {
+      "settings-scroll-content": {
+        "expect": "Update the Programs footer copy to describe Upgrade & drain while keeping height unchanged.",
+        "rects": [
+          [
+            568,
+            66,
+            287,
+            11
+          ]
+        ]
+      }
+    },
+    "cta-start-sign-in@1280": {
+      "settings-scroll-content": {
+        "expect": "Update the Programs footer copy to describe Upgrade & drain while keeping height unchanged.",
+        "rects": [
+          [
+            568,
+            66,
+            287,
+            11
+          ]
+        ]
+      }
+    },
+    "cta-complete-sign-in@1280": {
+      "settings-scroll-content": {
+        "expect": "Update the Programs footer copy to describe Upgrade & drain while keeping height unchanged.",
+        "rects": [
+          [
+            568,
+            66,
+            287,
+            11
+          ]
+        ]
+      }
+    },
+    "cta-rename-account@1280": {
+      "settings-scroll-content": {
+        "expect": "Update the Programs footer copy to describe Upgrade & drain while keeping height unchanged.",
+        "rects": [
+          [
+            568,
+            66,
+            287,
+            11
+          ]
+        ]
+      }
+    },
+    "cta-remove-account@1280": {
+      "settings-scroll-content": {
+        "expect": "Update the Programs footer copy to describe Upgrade & drain while keeping height unchanged.",
+        "rects": [
+          [
+            568,
+            66,
+            287,
+            11
+          ]
+        ]
+      }
+    },
+    "settings-programs@1280": {
+      "settings-body": {
+        "expect": "Update the Programs footer copy to describe Upgrade & drain while keeping layout height unchanged."
+      }
+    },
+    "settings-template-changes@1280": {
+      "program-execution": {
+        "expect": "Offer Upgrade & drain alongside Apply template changes and update the Programs footer copy.",
+        "rects": [
+          [
+            273,
+            168,
+            934,
+            89
+          ],
+          [
+            568,
+            416,
+            287,
+            11
+          ]
+        ]
+      }
+    },
+    "settings-template-changes@600": {
+      "program-execution": {
+        "expect": "Offer Upgrade & drain alongside Apply template changes on narrow viewports and update the Programs footer copy.",
+        "rects": [
+          [
+            73,
+            132,
+            454,
+            137
+          ],
+          [
+            72,
+            269,
+            456,
+            518
+          ]
+        ]
+      }
+    }
+  }
+}

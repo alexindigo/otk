@@ -3,6 +3,7 @@ import {
   assert,
   assertEquals,
   assertObjectMatch,
+  assertRejects,
   assertStrictEquals,
 } from "@std/assert";
 import {
@@ -494,6 +495,195 @@ Deno.test("initial invalidation fences old authority and later invalidation reta
     assert(a.state.pageError);
     assertStrictEquals(a.state.messagesByID["25"], retained);
     release();
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("owner-changed invalidation resets producer version/clock and reloads baseline from new instance", async () => {
+  const f = fixture();
+  try {
+    const a = f.transcript;
+    await f.reply(5, (page) => {
+      page.version = { generation: 5, revision: 3 };
+      page.clock = { epoch: "old-owner", seq: 4 };
+      page.from = { epoch: "old-owner", seq: 4 };
+      page.session = { ...page.session, owner: "gen1" };
+    });
+    assertEquals(a.state.info?.owner, "gen1");
+    assertEquals(a.state.version, { generation: 5, revision: 3 });
+
+    // Hand off ownership from gen1 -> gen2 with a LOWER version on gen2.
+    f.owner.receive("server", {
+      t: "transcript.invalidated",
+      sessionID: "a",
+      instanceID: "gen2",
+      fromInstanceID: "gen1",
+      reason: "owner-changed",
+      version: { generation: 0, revision: 1 },
+    }, true);
+
+    // A stale racing reply from gen1 is rejected as superseded.
+    await f.reply(5, (page) => {
+      page.version = { generation: 5, revision: 4 };
+      page.session = { ...page.session, owner: "gen1" };
+    });
+    assertEquals(a.state.info?.owner, "gen1");
+
+    // Reload from gen2 at lower version {0, 1} succeeds and updates owner cleanly.
+    await f.reply(6, (page) => {
+      page.version = { generation: 0, revision: 1 };
+      page.clock = { epoch: "new-owner", seq: 1 };
+      page.from = { epoch: "new-owner", seq: 1 };
+      page.session = { ...page.session, owner: "gen2" };
+    });
+    assertEquals(a.state.info?.owner, "gen2");
+    assertEquals(a.state.version, { generation: 0, revision: 1 });
+    assertEquals(a.state.continuity, "ready");
+    assert(a.state.messagesByID["5"]);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("exhausted owner-mismatch retry settles newest-page demand and recovers on later read", async () => {
+  const f = fixture();
+  try {
+    const a = f.transcript;
+    await f.reply(3, (page) => {
+      page.version = { generation: 1, revision: 1 };
+      page.clock = { epoch: "e1", seq: 1 };
+      page.from = { epoch: "e1", seq: 1 };
+      page.session = { ...page.session, owner: "gen1" };
+    });
+    assertEquals(a.state.info?.owner, "gen1");
+
+    f.owner.receive("server", {
+      t: "transcript.invalidated",
+      sessionID: "a",
+      instanceID: "gen2",
+      fromInstanceID: "gen1",
+      reason: "owner-changed",
+      version: { generation: 0, revision: 1 },
+    }, true);
+
+    const waiter = a.latest();
+    waiter.catch(() => {});
+    // 1st response still stamped gen1 -> triggers single immediate retry.
+    await f.reply(3, (page) => {
+      page.version = { generation: 1, revision: 2 };
+      page.session = { ...page.session, owner: "gen1" };
+    });
+    // Immediate retry must have been issued.
+    assertEquals(f.requests.length, 1);
+    assertEquals(a.state.loading, true);
+
+    // 2nd response ALSO stamped gen1 -> retry exhausted, settles with recoverable error!
+    await f.reply(3, (page) => {
+      page.version = { generation: 1, revision: 3 };
+      page.session = { ...page.session, owner: "gen1" };
+    });
+    assertEquals(a.state.loading, false);
+    assert(a.state.error !== undefined);
+    await assertRejects(() => waiter);
+
+    // Later refetch returning gen2 recovers cleanly.
+    const recover = a.refetch();
+    await f.reply(4, (page) => {
+      page.version = { generation: 0, revision: 1 };
+      page.clock = { epoch: "e2", seq: 1 };
+      page.from = { epoch: "e2", seq: 1 };
+      page.session = { ...page.session, owner: "gen2" };
+    });
+    await recover;
+    assertEquals(a.state.info?.owner, "gen2");
+    assertEquals(a.state.continuity, "ready");
+    assertEquals(a.state.error, undefined);
+
+    // Exhaust retry budget, then verify a fresh read lifetime (welcome) resets it.
+    f.owner.receive("server", {
+      t: "transcript.invalidated",
+      sessionID: "a",
+      instanceID: "gen3",
+      fromInstanceID: "gen2",
+      reason: "owner-changed",
+      version: { generation: 0, revision: 1 },
+    }, true);
+    await f.reply(4, (page) => {
+      page.version = { generation: 0, revision: 2 };
+      page.session = { ...page.session, owner: "gen2" };
+    });
+    await f.reply(4, (page) => {
+      page.version = { generation: 0, revision: 3 };
+      page.session = { ...page.session, owner: "gen2" };
+    });
+    assertEquals(a.state.loading, false);
+    assert(a.state.error !== undefined);
+
+    f.owner.receive("server", {
+      t: "welcome",
+      messages: policy,
+    } as ServerFrame, true);
+    await f.reply(4, (page) => {
+      page.version = { generation: 0, revision: 1 };
+      page.clock = { epoch: "e3", seq: 1 };
+      page.from = { epoch: "e3", seq: 1 };
+      page.session = { ...page.session, owner: "gen3" };
+    });
+    assertEquals(a.state.info?.owner, "gen3");
+    assertEquals(a.state.continuity, "ready");
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("consecutive owner-changed handoffs A->B->C match against latest pending owner before B settles", async () => {
+  const f = fixture();
+  try {
+    const a = f.transcript;
+    await f.reply(4, (page) => {
+      page.version = { generation: 2, revision: 1 };
+      page.clock = { epoch: "e1", seq: 1 };
+      page.from = { epoch: "e1", seq: 1 };
+      page.session = { ...page.session, owner: "gen1" };
+    });
+    assertEquals(a.state.info?.owner, "gen1");
+
+    // Handoff 1: gen1 -> gen2 (no page from gen2 arrives before next handoff).
+    f.owner.receive("server", {
+      t: "transcript.invalidated",
+      sessionID: "a",
+      instanceID: "gen2",
+      fromInstanceID: "gen1",
+      reason: "owner-changed",
+      version: { generation: 0, revision: 1 },
+    }, true);
+    // Last accepted page from gen1 stays visible while waiting.
+    assertEquals(a.state.info?.owner, "gen1");
+
+    // Handoff 2: gen2 -> gen3 arrives before gen2 page settles!
+    f.owner.receive("server", {
+      t: "transcript.invalidated",
+      sessionID: "a",
+      instanceID: "gen3",
+      fromInstanceID: "gen2",
+      reason: "owner-changed",
+      version: { generation: 0, revision: 1 },
+    }, true);
+    assertEquals(a.state.info?.owner, "gen1");
+
+    // Discard the aborted gen2 boundary request; reply to the active gen3 request.
+    await flush();
+    f.next();
+    await f.reply(5, (page) => {
+      page.version = { generation: 0, revision: 1 };
+      page.clock = { epoch: "e3", seq: 1 };
+      page.from = { epoch: "e3", seq: 1 };
+      page.session = { ...page.session, owner: "gen3" };
+    });
+    assertEquals(a.state.info?.owner, "gen3");
+    assertEquals(a.state.continuity, "ready");
+    assert(a.state.messagesByID["4"]);
   } finally {
     f.stop();
   }

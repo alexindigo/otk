@@ -89,6 +89,12 @@ export interface ShellPorts {
     ready?: () => void,
   ): Promise<void>;
   executionOwner?: import("@otk/client").ServerResources["executionOwner"];
+  openContainerDrain?(
+    sidecarId: string,
+    owner:
+      | import("@otk/client").ExecutionIndicator
+      | import("@otk/protocol").ExecutionProfile,
+  ): void;
   metadataEntry: import("@otk/client").ServerResources["metadataEntry"];
   sessionCollection: import("@otk/client").ServerResources["sessionCollection"];
   holdTaskOrder?: import("@otk/client").ServerResources["holdTaskOrder"];

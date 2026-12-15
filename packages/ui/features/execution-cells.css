@@ -1,0 +1,44 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-execution-identity {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-inline-size: 0;
+}
+
+.otk-execution-gen {
+  flex: none;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--otk-border);
+  border-radius: var(--radius-pill);
+  background: var(--otk-surface);
+  color: var(--otk-fg-2);
+  font-size: var(--text-meta);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.otk-execution-drain {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  min-inline-size: 0;
+}
+
+.otk-execution-drain-text {
+  color: var(--otk-fg-2);
+  font-size: var(--text-meta);
+  font-weight: 500;
+}
+
+.otk-execution-drain-alert {
+  color: var(--otk-danger);
+  font-size: var(--text-meta);
+  font-weight: 500;
+}
+
+.otk-execution-drain-warning {
+  color: var(--otk-fg-3);
+  font-size: var(--text-meta);
+}
