@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import { assert, assertEquals } from "@std/assert";
@@ -86,7 +89,8 @@ for (const mode of ["SQL", "API", "incompatible SQL"]) {
     }
     const bytes = mode !== "API" ? await Deno.readFile(db) : undefined;
     let pages = 0;
-    const adapter = new Opencode1Adapter(
+    const adapter = withTestReports(
+      Opencode1Adapter,
       {
         ...cfg(),
         harness: {

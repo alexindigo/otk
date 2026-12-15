@@ -3,6 +3,7 @@ import type {
   Adapter,
   AdapterCapabilities,
   Call,
+  Context,
   EnvironmentView,
   MessagesSnapshotResult,
   PromptBlocked as ContractBlocked,
@@ -15,16 +16,20 @@ import type {
   SessionID,
   SessionModelsResult,
   Settings,
+  Storage,
   UsageReadInput,
 } from "@otk/contract";
 import {
+  type DigestPort,
   type Harness,
   type HarnessCore,
   HarnessError,
   type HarnessSink,
+  markSessionNotFound,
   type TranscriptIngress,
 } from "@otk/harness";
 import {
+  type AgentColor,
   compareTranscriptVersion,
   type ContentSession,
   isProgressCode,
@@ -34,6 +39,7 @@ import {
   OperationFailure,
   type PromptBlocked,
   type PromptInput,
+  promptPost,
   type PromptReceipt,
 } from "@otk/protocol";
 import { ReaderGenerations } from "../digest/reader-generations.ts";
@@ -48,9 +54,9 @@ import { encodeContractCheckpoint } from "./checkpoint.ts";
 import {
   buildMessagePage,
   enrichPageTurns,
-  pageAgentColors,
   pagePrompt,
   pageTurnBoundaries,
+  reportedAgentColors,
 } from "./message-page.ts";
 import { reportedPageRead } from "./page-read.ts";
 import {
@@ -73,14 +79,22 @@ import { HostedRevisions, usageDetail } from "./hosted-reads.ts";
 import { formRequest } from "./hosted-forms.ts";
 import { hostedProviders } from "./hosted-providers.ts";
 import { hostedCatalogs } from "./hosted-catalogs.ts";
+import { inventoryReferences } from "./reads.ts";
+import { importInstanceRecords } from "./instance-storage.ts";
+import { legacyRecordStorage } from "./legacy-record-storage.ts";
+
+type HostedContextPorts = Pick<Context, "storage" | "catalogSnapshots">;
 
 export interface ContractHostOptions {
-  adapter(report: ReportPort): Adapter;
+  adapterStorage?(): Storage;
+  adapter(report: ReportPort, ports: HostedContextPorts): Adapter;
   registration: Pick<Registration, "kind" | "check" | "reader">;
   environment: EnvironmentView | (() => EnvironmentView | undefined);
   settings: Settings;
   sink?: HarnessSink;
   publication: TranscriptIngress;
+  /** OTK-only scheduler and projection leases, never passed to the adapter. */
+  digest?: Pick<DigestPort, "scope" | "release" | "hydrate">;
   bridgeDeps: Pick<
     ReportBridgeOptions,
     "now" | "diagnostic" | "recoveryPolicy"
@@ -101,6 +115,7 @@ function hostedCall(
     signal: operation.signal,
     operation: {
       intent: operation.key.key,
+      ...(operation.key.origin && { origin: operation.key.origin }),
       beforeEffect: function beforeEffect() {
         return operation.beforeEffect();
       },
@@ -133,11 +148,31 @@ function wireFailure(error: unknown): unknown {
     !("text" in error) || typeof error.text !== "string"
   ) return error;
   const { outcome, code, text } = error;
+  const facts =
+    "facts" in error && typeof error.facts === "object" && error.facts !== null
+      ? error.facts
+      : undefined;
+  const publicFacts = {
+    reason: text,
+    ...(facts && "recovery" in facts && typeof facts.recovery === "string" &&
+      { recovery: facts.recovery }),
+    ...(facts && "status" in facts && typeof facts.status === "number" &&
+      { status: facts.status }),
+  };
+  if (
+    outcome === "rejected" && code === "session" && facts &&
+    "sessionAbsent" in facts && facts.sessionAbsent === true
+  ) {
+    return markSessionNotFound(new HarnessError("session", text, publicFacts));
+  }
   return new OperationFailure(
     outcome === "unavailable" || outcome === "rejected" ? outcome : "unknown",
     code,
     undefined,
-    { reason: text },
+    publicFacts,
+    "diagnosticID" in error && typeof error.diagnosticID === "string"
+      ? error.diagnosticID
+      : undefined,
   );
 }
 
@@ -172,8 +207,11 @@ function contentSession(fact: SessionFact): ContentSession {
 
 function sessionWithRevert(fact: SessionFact): ContentSession {
   const { revert, revertCommitted } = fact;
+  const { error, errorState } = sessionFactToMetadata(fact).attention;
   return omitUndefined({
     ...contentSession(fact),
+    error,
+    errorState,
     revert: revert?.boundaryID !== undefined
       ? {
         boundaryID: revert.boundaryID,
@@ -225,8 +263,20 @@ function promptResult(
   throw new OperationFailure("unknown", "prompt.outcome-unknown", undefined);
 }
 
-function modelCatalog({ items, defaults }: SessionModelsResult): ModelCatalog {
+function modelCatalog(
+  {
+    items,
+    defaults,
+    providers: groups,
+    defaultState,
+    defaultVariant,
+    provenance,
+  }: SessionModelsResult,
+): ModelCatalog {
   const providers = new Map<string, ModelCatalog["providers"][number]>();
+  for (const group of groups ?? []) {
+    providers.set(group.id, { ...group, models: [] });
+  }
   for (const fact of items) {
     const provider = fact.ref.provider ?? "";
     let group = providers.get(provider);
@@ -235,26 +285,41 @@ function modelCatalog({ items, defaults }: SessionModelsResult): ModelCatalog {
       providers.set(provider, group);
     }
     const status: string | undefined = fact.status;
-    group.models.push({
+    group.models.push(omitUndefined({
       id: fact.ref.model,
       name: fact.name ?? fact.ref.model,
       status: status === "alpha" || status === "beta" || status === "deprecated"
         ? status
         : "active",
-      variants: [],
-      free: null,
-    });
+      variants: fact.variants ?? [],
+      free: fact.free ?? null,
+      contextLimit: fact.contextLimit,
+      releaseDate: fact.releaseDate,
+      cost: fact.cost,
+      costs: fact.costs,
+      provenance: fact.provenance,
+    }));
   }
   const model = defaults?.find(function genericDefault(item) {
     return item.purpose === undefined;
   })?.model;
-  return {
+  return omitUndefined({
     providers: [...providers.values()],
-    defaultState: model ? "applied" : "unknown",
+    defaultState: defaultState === "configured"
+      ? "configured"
+      : defaultState === "applied"
+      ? "applied"
+      : defaultState === "unknown"
+      ? "unknown"
+      : model
+      ? "applied"
+      : "unknown",
+    defaultVariant,
+    provenance,
     ...(model
       ? { default: { provider: model.provider ?? "", model: model.model } }
       : {}),
-  };
+  });
 }
 
 function bindLiveDelivery(
@@ -265,10 +330,15 @@ function bindLiveDelivery(
 }
 
 function sessionAgent(item: ProviderModelsResult["agents"]["items"][number]) {
+  const color = item.color;
   return omitUndefined({
     id: item.id,
     name: item.name ?? item.id,
     description: item.description,
+    color: color === "accent" || color === "secondary" || color?.startsWith("#")
+      ? color as import("@otk/protocol").AgentColor
+      : undefined,
+    variant: item.variant,
     model: item.model &&
       { provider: item.model.provider ?? "", model: item.model.model },
   });
@@ -303,6 +373,7 @@ export function hostContractAdapter(
     | { key: string; capabilities: Harness["capabilities"] }
     | undefined;
   const requestPulls = new Map<string, Promise<void>>();
+  const agentColors = new Map<SessionID, AgentColorDemand>();
   let catalogRevisions = new HostedRevisions();
   const providerListeners = new Set<() => void>();
   const catalogListeners = new Set<() => void>();
@@ -351,6 +422,10 @@ export function hostContractAdapter(
       }
       bridge.status(value);
       if (value.readerSetupChanged) replaceReader();
+      if (value.state === "reconnecting") agentColors.clear();
+      if (value.changed?.includes("catalogs.session.agents")) {
+        refreshAgentColors();
+      }
       if (
         value.changed?.includes("providers") && isDeclared("providers.list") &&
         !life.signal.aborted
@@ -376,7 +451,16 @@ export function hostContractAdapter(
       bridge?.projects(value);
     },
   };
-  const adapter = options.adapter(report);
+  let storage: Context["storage"];
+  let catalogSnapshots: Context["catalogSnapshots"];
+  const adapter = options.adapter(report, {
+    get storage() {
+      return options.adapterStorage?.() ?? storage;
+    },
+    get catalogSnapshots() {
+      return catalogSnapshots;
+    },
+  });
 
   function call(signal = life.signal, operation?: OperationContext): Call {
     return hostedCall(signal, operation, bridgeDeps.diagnostic);
@@ -459,6 +543,7 @@ export function hostContractAdapter(
     publication.ownerLost();
     life.abort();
     requestPulls.clear();
+    agentColors.clear();
     try {
       await bridge?.stopTranscript();
       publication.stop();
@@ -488,12 +573,15 @@ export function hostContractAdapter(
 
   const captures = new Map<string, { count: number; retire: boolean }>();
   const directHolds = new Set<string>(), childHolds = new Set<string>();
+  const archiveHolds = new Set<string>();
+  const archiveCounts = new Map<string, number>();
   const nativeHolds = new Set<string>();
 
   function changeLiveDemand(id: string, held: boolean, owner: Set<string>) {
     if (held) owner.add(id);
     else owner.delete(id);
-    const after = directHolds.has(id) || childHolds.has(id);
+    const after = directHolds.has(id) || childHolds.has(id) ||
+      archiveHolds.has(id);
     if (nativeHolds.has(id) === after || life.signal.aborted) return;
     const live = adapter.capabilities?.["sessions.live"];
     const request = { ids: [id as SessionID] };
@@ -524,29 +612,88 @@ export function hostContractAdapter(
   }
 
   function changePageDemand(id: string, count: number) {
-    if (!count) bridge?.releaseViewer(id as SessionID);
+    if (!count) {
+      bridge?.releaseViewer(id as SessionID);
+      agentColors.delete(id as SessionID);
+    } else bridge?.acquireViewer(id as SessionID);
     const lifetime = captures.get(id);
     if (lifetime) lifetime.retire = count === 0;
     else if (!count) publication.resetClock(id);
   }
 
-  function publishPageColors(page: MessagePage) {
+  function retainArchiveWitness(id: string, messageIDs: readonly string[]) {
+    const start = generation;
+    const startSignal = life.signal;
+    startSignal.throwIfAborted();
+    const replay = publication.replay;
+    const epoch = replay.clock(id).epoch;
+    const witness = replay.retainWitness(id, messageIDs);
+    const releasePage = borrowPage(id);
+    archiveCounts.set(id, (archiveCounts.get(id) ?? 0) + 1);
+    changeLiveDemand(id, true, archiveHolds);
+    const signal = AbortSignal.any([startSignal, witness.signal]);
+    let retained = true;
+    function release() {
+      if (!retained) return;
+      retained = false;
+      signal.removeEventListener("abort", release);
+      witness.release();
+      const count = archiveCounts.get(id)! - 1;
+      if (count) archiveCounts.set(id, count);
+      else {
+        archiveCounts.delete(id);
+        changeLiveDemand(id, false, archiveHolds);
+        if (!publication.subscribed(id)) changePageDemand(id, 0);
+      }
+      releasePage();
+    }
+    signal.addEventListener("abort", release, { once: true });
+    if (signal.aborted) release();
+    return {
+      signal,
+      matches(
+        snapshotEpoch: string,
+        revisions: Readonly<Record<string, number>>,
+      ) {
+        return retained && generation === start && snapshotEpoch === start &&
+          witness.matches(epoch, revisions);
+      },
+      release,
+    };
+  }
+
+  interface AgentColorDemand {
+    agents: Set<string>;
+    colors?: Map<string, AgentColor>;
+    pending?: Promise<void>;
+  }
+
+  function readAgentColors(id: SessionID, demand: AgentColorDemand): void {
     const catalog = adapter.capabilities?.["catalogs.session"]?.agents;
     if (
       !catalog || !isDeclared("catalogs.session.agents") ||
-      !page.items.some(function hasAgent(message) {
-        return "agent" in message && !!message.agent;
-      })
+      demand.pending || life.signal.aborted
     ) return;
-    const owner = epoch, signal = life.signal, id = page.sessionID;
-    void contractResult(catalog({ id: id as SessionID }, call(signal))).then(
+    const signal = life.signal;
+    demand.pending = contractResult(
+      Promise.resolve().then(function read() {
+        signal.throwIfAborted();
+        return catalog({ id }, call(signal));
+      }),
+    ).then(
       function colorsReady({ items }) {
-        if (owner !== epoch || signal.aborted || !publication.subscribed(id)) {
+        if (
+          agentColors.get(id) !== demand || signal.aborted ||
+          !publication.subscribed(id)
+        ) {
           return;
         }
-        const colors = pageAgentColors(page.items, items);
-        if (Object.keys(colors).length) {
-          publication.publish(id, { op: "agent.colors", colors });
+        demand.colors = new Map(
+          Object.entries(reportedAgentColors(undefined, items)),
+        );
+        const visible = reportedAgentColors(demand.agents, items);
+        if (Object.keys(visible).length) {
+          publication.publish(id, { op: "agent.colors", colors: visible });
         }
       },
       function colorsUnavailable(error) {
@@ -558,7 +705,41 @@ export function hostContractAdapter(
           });
         }
       },
-    );
+    ).finally(function settled() {
+      demand.pending = undefined;
+    });
+  }
+
+  function refreshAgentColors(): void {
+    for (const [id, { agents }] of agentColors) {
+      const demand = { agents };
+      agentColors.set(id, demand);
+      readAgentColors(id, demand);
+    }
+  }
+
+  function agentColor(id: SessionID, agent: string): AgentColor | undefined {
+    if (!publication.subscribed(id)) return;
+    let demand = agentColors.get(id);
+    if (!demand) agentColors.set(id, demand = { agents: new Set() });
+    demand.agents.add(agent);
+    if (!demand.colors) readAgentColors(id, demand);
+    return demand.colors?.get(agent);
+  }
+
+  function publishPageColors(page: MessagePage): void {
+    const colors = new Map<string, AgentColor>();
+    for (const message of page.items) {
+      if (!("agent" in message) || !message.agent) continue;
+      const color = agentColor(page.sessionID as SessionID, message.agent);
+      if (color) colors.set(message.agent, color);
+    }
+    if (colors.size) {
+      publication.publish(page.sessionID, {
+        op: "agent.colors",
+        colors: Object.fromEntries(colors),
+      });
+    }
   }
 
   function placeChanged(): Promise<void> {
@@ -608,9 +789,25 @@ export function hostContractAdapter(
           changeLiveDemand(id, held, childHolds);
         },
         refreshRequests,
+        agentColor,
+        readQuestions: function readQuestions(id, signal) {
+          return pullRequests(id, "question", signal);
+        },
         formsChanged: function formsChanged() {
           if (!life.signal.aborted) notify(formListeners, "forms");
         },
+        readOutcomes: adapter.capabilities?.["sessions.live"]?.outcomes &&
+          function readOutcomes(input, { signal }) {
+            if (!isDeclared("sessions.live.outcomes")) {
+              return Promise.resolve({ items: [] });
+            }
+            return contractResult(
+              adapter.capabilities!["sessions.live"]!.outcomes!(
+                input,
+                call(signal),
+              ),
+            );
+          },
         readProjects: adapter.capabilities?.["projects.native"]?.list &&
           function readProjects(signal) {
             return contractResult(
@@ -618,6 +815,7 @@ export function hostContractAdapter(
             );
           },
       });
+      const terminalOnly = new Set(bound.retainedTerminalSessions);
       const input = { environment: next, settings };
       placed = next;
       const outcome = await registration.check?.(input, call());
@@ -634,8 +832,26 @@ export function hostContractAdapter(
         });
         return;
       }
-      await contractResult(adapter.start(input, call()));
-      started = true;
+      const retainedSessions = isDeclared("sessions.live.hold")
+        ? inventoryReferences(bound.index)
+        : [];
+      try {
+        if (storage && options.adapterStorage) {
+          await importInstanceRecords(
+            storage,
+            options.adapterStorage(),
+            call(),
+          );
+        }
+        await contractResult(adapter.start(
+          retainedSessions.length ? { ...input, retainedSessions } : input,
+          call(),
+        ));
+        started = true;
+      } catch (error) {
+        await detach();
+        throw error;
+      }
       const capability = adapter.capabilities?.["index.background"];
       if (registration.reader && capability && options.reader) {
         reader = new ReaderGenerations({
@@ -647,7 +863,9 @@ export function hostContractAdapter(
         replaceReader();
       }
       if (isDeclared("sessions.live.hold")) {
-        for (const id of bound.retainedSessions ?? []) directHolds.add(id);
+        for (const id of bound.retainedSessions ?? []) {
+          if (!terminalOnly.has(id)) directHolds.add(id);
+        }
         const ids = [...new Set([...directHolds, ...childHolds])].filter(
           function notHeld(id) {
             return !nativeHolds.has(id);
@@ -687,6 +905,11 @@ export function hostContractAdapter(
       await synchronizing;
       await detach();
     },
+    ...(options.digest?.hydrate && {
+      hydrate(ids: readonly string[], signal?: AbortSignal) {
+        return options.digest!.hydrate!(ids, signal ?? life.signal);
+      },
+    }),
     subscriptions(id, count) {
       publication.subscriptions(id, count);
       changePageDemand(id, count);
@@ -735,6 +958,7 @@ export function hostContractAdapter(
         omitUndefined({
           workspace: { kind: "directory", path: directory },
           parentID: parentID == null ? undefined : parentID as SessionID,
+          rootsOnly: parentID === null ? true : undefined,
           query,
           cursor: before,
           limit,
@@ -752,7 +976,9 @@ export function hostContractAdapter(
       return {
         items: omitUndefined(items.map(sessionFactToMetadata)),
         older: result.cursor ?? null,
-        generation: admitted,
+        generation: result.sourceGeneration === undefined
+          ? admitted
+          : JSON.stringify([admitted, result.sourceGeneration]),
       };
     },
     async listChildren(id, signal) {
@@ -769,6 +995,7 @@ export function hostContractAdapter(
       session: function getSession(id, signal) {
         return core.getSession(id, signal);
       },
+      presentSession: sessionWithRevert,
       read: function read(id, before, signal) {
         return contractResult(
           adapter.messages.list(omitUndefined({ id, before }), call(signal)),
@@ -780,6 +1007,13 @@ export function hostContractAdapter(
         return sink?.index?.snapshotEntry(id)?.digest.turns ?? {};
       },
     }),
+    get retainArchiveWitness() {
+      return isDeclared("messages.snapshot.snapshot") &&
+          isDeclared("sessions.live.hold") &&
+          isDeclared("sessions.live.release")
+        ? retainArchiveWitness
+        : undefined;
+    },
     get snapshotMessages() {
       const port = adapter.capabilities?.["messages.snapshot"];
       if (!port?.snapshot || !isDeclared("messages.snapshot.snapshot")) {
@@ -881,12 +1115,15 @@ export function hostContractAdapter(
         !isDeclared("sessions.create.find")
       ) return undefined;
       return async function findTaskCreateMarker(
-        _directory: string,
+        directory: string,
         idempotencyKey: string,
         signal: AbortSignal,
       ) {
         const { session } = await contractResult(
-          create!.find!({ idempotencyKey }, call(signal)),
+          create!.find!({
+            idempotencyKey,
+            workspace: { kind: "directory", path: directory },
+          }, call(signal)),
         );
         return session?.id;
       };
@@ -954,6 +1191,12 @@ export function hostContractAdapter(
       },
     });
     const capabilities: Harness["capabilities"] = {
+      ...(options.digest && {
+        digests: {
+          scope: options.digest.scope.bind(options.digest),
+          release: options.digest.release.bind(options.digest),
+        },
+      }),
       ...(providers && { providers }),
       ...(catalogs && { catalogs }),
       ...(forms?.list && forms.reply && forms.cancel &&
@@ -1068,7 +1311,13 @@ export function hostContractAdapter(
           async prompt(input, operation) {
             return promptResult(
               await contractResult(
-                prompt.send!(promptInput(input), call(undefined, operation)),
+                prompt.send!(
+                  promptInput(input),
+                  call(
+                    undefined,
+                    operation?.beforePrompt ? promptPost(operation) : operation,
+                  ),
+                ),
               ),
             );
           },
@@ -1149,10 +1398,15 @@ export function hostContractAdapter(
             );
           },
           async replyPermission(input, operation) {
-            const { requestID, optionId, message: note } = input;
+            const { requestID, optionId, message: note, sessionID } = input;
             await contractResult(
               permissions.reply!(
-                omitUndefined({ requestID, optionId, note }),
+                omitUndefined({
+                  requestID,
+                  optionId,
+                  note,
+                  ownerSessionID: sessionID as SessionID,
+                }),
                 call(undefined, operation),
               ),
             );
@@ -1170,13 +1424,27 @@ export function hostContractAdapter(
           },
         },
       }),
+      ...(catalog?.resources && declared("catalogs.session.resources") && {
+        resources: {
+          async listResources(id, signal) {
+            const { items } = await contractResult(
+              catalog.resources!({ id: id as SessionID }, call(signal)),
+            );
+            return items;
+          },
+        },
+      }),
       ...(catalog?.agents && declared("catalogs.session.agents") && {
         agents: {
-          async listAgents(id, _primary, signal) {
+          async listAgents(id, primary, signal) {
             const { items } = await contractResult(
               catalog.agents!({ id: id as SessionID }, call(signal)),
             );
-            return items.map(sessionAgent);
+            return items.filter(function allowed(agent) {
+              return primary
+                ? agent.primary !== false
+                : agent.mention !== false;
+            }).map(sessionAgent);
           },
         },
       }),
@@ -1191,6 +1459,19 @@ export function hostContractAdapter(
   return {
     core,
     placeChanged,
+    storage(records) {
+      storage = legacyRecordStorage(records);
+    },
+    catalogSnapshots(snapshots) {
+      catalogSnapshots = {
+        read({ directory, kind }) {
+          return snapshots.read(directory, kind);
+        },
+        save({ directory, kind, value }) {
+          snapshots.save(directory, kind, value);
+        },
+      };
+    },
     get capabilities() {
       return legacyCapabilitiesFor(adapter.capabilities ?? {});
     },

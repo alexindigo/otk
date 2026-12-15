@@ -2,10 +2,76 @@
 import { assertEquals } from "@std/assert";
 import type { SessionID } from "@otk/contract";
 import type { HarnessCore, HarnessSink } from "@otk/harness";
+import type { ContentOp, MessagePage } from "@otk/protocol";
 import { IndexStore } from "../../../../core/index/store.ts";
 import { legacyReportBinding } from "../../../../core/reports/legacy-binding.ts";
 import { reportedReads } from "../../../../core/reports/reads.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
+
+Deno.test("legacy page publication applies digest turns on the host and skips body-only snapshots", async function testHostTurnProjection() {
+  const id = "tstv1-root";
+  const publication = new TranscriptPublication({
+    replayops: 4,
+    replaybytes: 30000,
+  });
+  const binding = legacyReportBinding({
+    publication,
+    now: () => 0,
+    diagnostic() {},
+  });
+  const page = {
+    sessionID: id,
+    items: [],
+    turns: { u: { boundary: { turnID: "u", complete: true } } },
+  } as unknown as MessagePage;
+  const summary = { version: 81 } as unknown as NonNullable<
+    MessagePage["turns"][string]["summary"]
+  >;
+  const sent: MessagePage[] = [];
+  const core = {
+    start() {
+      return Promise.resolve();
+    },
+    stop() {
+      return Promise.resolve();
+    },
+    listMessages(
+      _id: string,
+      { publish }: Parameters<HarnessCore["listMessages"]>[1],
+    ) {
+      publish?.(page);
+      return Promise.resolve(page);
+    },
+    snapshotMessages() {
+      return Promise.resolve(page);
+    },
+  } as unknown as HarnessCore;
+  binding.bind(core);
+  const index = {
+    get: () => ({ digest: { turns: { u: summary } } }),
+  } as unknown as HarnessSink["index"];
+  await core.start({ index } as HarnessSink);
+  try {
+    const result = await core.listMessages(id, {
+      publish(value) {
+        sent.push(value);
+      },
+    });
+    assertEquals(sent[0].turns.u.summary, summary);
+    assertEquals(result.turns.u.summary, summary);
+    assertEquals(
+      (await core.snapshotMessages!(id, {})).turns.u.summary,
+      summary,
+    );
+    const bare = await core.snapshotMessages!(id, {
+      scope: { messageIDs: ["u"], bodyOnly: true },
+    });
+    assertEquals(bare.turns.u.summary, undefined);
+    assertEquals(page.turns.u.summary, undefined);
+  } finally {
+    await core.stop();
+  }
+});
 
 Deno.test("legacy report ports bind to their start sink and retire with that start", async function testLegacyReportBinding() {
   const index = new IndexStore();
@@ -84,4 +150,59 @@ Deno.test("legacy report ports bind to their start sink and retire with that sta
   await outer.start(sink);
   assertEquals(index.getMetadata(id)?.title, "Untitled session");
   await outer.stop();
+});
+
+Deno.test("the legacy report host delivers transcript operations to the start sink", async function testLiveTranscript() {
+  const publication = new TranscriptPublication({
+    replayops: 16,
+    replaybytes: 30000,
+  });
+  const binding = legacyReportBinding({
+    publication,
+    now: () => 0,
+    diagnostic: () => {},
+  });
+  const id = "tstv1-live" as SessionID;
+  const ops: ContentOp[] = [];
+  const core = {
+    start() {
+      publication.subscriptions(id, 1);
+      const { stream } = binding.report.open({});
+      binding.report.transcript({
+        stream,
+        session: id,
+        upsert: {
+          messages: [{
+            id: "prompt",
+            role: "user",
+            time: { created: 10 },
+            parts: [{ id: "prompt-text", kind: "text", text: "hello" }],
+          }],
+        },
+      });
+      return Promise.resolve();
+    },
+    stop() {
+      return Promise.resolve();
+    },
+  } as unknown as HarnessCore;
+  binding.bind(core);
+  await core.start({
+    index: new IndexStore(),
+    connection() {},
+    indexReset() {},
+    indexUpsert() {},
+    indexRemove() {},
+    bootstrapComplete() {},
+    content(session, op) {
+      assertEquals(session, id);
+      ops.push(op);
+    },
+    invalidate() {},
+  });
+  try {
+    assertEquals(ops.map((op) => op.op), ["message.upsert"]);
+  } finally {
+    await core.stop();
+  }
 });

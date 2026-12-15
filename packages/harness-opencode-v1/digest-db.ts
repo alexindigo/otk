@@ -369,7 +369,8 @@ export class DigestNativeDb {
       this.db.prepare(
         "SELECT json_extract(data,'$.time.created') AS created FROM message WHERE session_id=? AND id=? AND json_valid(data)",
       ).get(session, cutoff);
-    const questionTurns = this.#questionTurns(session, turns, cutoff);
+    const questionSteps = this.#questionSteps(session, turns, cutoff);
+    const questionTurns = questionTurnBoundaries(questionSteps);
     return {
       ...(prompt
         ? {
@@ -390,12 +391,13 @@ export class DigestNativeDb {
         : {}),
       boundaries: [...boundaries.values()],
       ...(questionTurns.length ? { questionTurns } : {}),
+      ...(questionSteps.length ? { questionSteps } : {}),
       ...(boundary && typeof boundary.created === "number"
         ? { cutoffCreated: boundary.created }
         : {}),
     };
   }
-  #questionTurns(session: string, turns: readonly string[], cutoff?: string) {
+  #questionSteps(session: string, turns: readonly string[], cutoff?: string) {
     const rows = this.db.prepare(`WITH question_parents AS (
       SELECT DISTINCT coalesce(json_extract(m.data,'$.parentID'),m.id) AS turn
       FROM message m JOIN part p ON p.session_id=m.session_id AND p.message_id=m.id
@@ -430,7 +432,7 @@ export class DigestNativeDb {
       if (row.terminal === 1) step.timing.terminal = true;
       return step;
     });
-    return questionTurnBoundaries(steps);
+    return steps;
   }
 }
 export interface HelperToolRow {

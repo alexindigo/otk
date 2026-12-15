@@ -112,6 +112,10 @@ async function nativeProbe(native: OpencodeTest, fake: FakeLlm, name: string) {
   return { observe, trace, mark: () => events.length, idleSince };
 }
 
+function nativeConnected(frame: WsClient["frames"][number]): boolean {
+  return frame.t === "harness" && frame.state === "connected";
+}
+
 test("OC1R1 stock V1 synthetic-only and mixed records keep visible parts and truthful prompt anchors", async () => {
   const fake = new FakeLlm(), native = await OpencodeTest.start(fake);
   const target = await native.createSession("NT4 native records");
@@ -121,6 +125,8 @@ test("OC1R1 stock V1 synthetic-only and mixed records keep visible parts and tru
   try {
     await client.connect();
     client.send({ t: "subscribe", sessionID: target.id });
+    // Welcome only proves transport readiness, not the native SSE subscription.
+    await client.wait(nativeConnected);
     const read = () =>
       client.rpc<MessagePage>("session.messages", { sessionID: target.id });
     const synthetic = await native.request<NativeMessage>(
@@ -263,6 +269,7 @@ test("OC1R6 stock V1 malformed task relationships preserve both live context and
   try {
     await client.connect();
     client.send({ t: "subscribe", sessionID: target.id });
+    await client.wait(nativeConnected);
     const raw = await native.request<NativeMessage>(
       `/session/${target.id}/message`,
       {

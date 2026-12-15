@@ -2,6 +2,7 @@
 import { join } from "@std/path";
 import type { AttachmentPolicy, MessagePolicy } from "@otk/protocol";
 import type { DigestPolicy } from "@otk/harness";
+import type { Admission, Context, ReportPort } from "@otk/contract";
 
 /** Native adapter inputs, independent of sidecar configuration/auth/state. */
 export interface OpencodeV1Config {
@@ -24,6 +25,9 @@ export type OpencodeV1AdapterConfig = OpencodeV1Config & {
   messages: MessagePolicy;
   digest: DigestPolicy;
   catalogs: { concurrency: number; statconcurrency: number; pending: number };
+  report: ReportPort;
+  admission?: Admission;
+  context?: Pick<Context, "storage" | "catalogSnapshots">;
 };
 export function harnessDb(
   cfg: Pick<OpencodeV1Config, "harness">,

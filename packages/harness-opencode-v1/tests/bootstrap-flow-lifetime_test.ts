@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { resources, test } from "../../../tests/support/resources.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -15,7 +18,8 @@ test("healthy SSE heartbeats remain observable while bootstrap reads are held", 
   let timer: ReturnType<typeof setInterval> | undefined,
     aborted = false,
     beats = 0;
-  const adapter = new Opencode1Adapter(
+  const adapter = withTestReports(
+    Opencode1Adapter,
     settings,
     testPublication(settings.messages),
     async (input, init) => {
@@ -97,7 +101,8 @@ for (
       delivered = Promise.withResolvers<void>();
     let sent = 0;
     const seen: number[] = [], padding = "x".repeat(scenario.padding);
-    const adapter = new Opencode1Adapter(
+    const adapter = withTestReports(
+      Opencode1Adapter,
       settings,
       testPublication(settings.messages),
       async (input, init) => {

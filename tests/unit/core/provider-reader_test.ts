@@ -1,13 +1,50 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
 import type { ReaderHost } from "@otk/contract";
-import { type TurnTiming, UsageLedger } from "@otk/protocol";
+import { type HistoryEntry, type TurnTiming, UsageLedger } from "@otk/protocol";
 import {
   createProviderReader,
   providerReaderMembers,
   readProviderMember,
   readProviderUsage,
 } from "../../../core/digest/provider-reader.ts";
+
+Deno.test("A10 identity batches preserve directory, ancestry and missing keys", async function testIdentityRead() {
+  const resolved = {
+    id: "test-found",
+    directory: "/work",
+    parentID: "test-parent",
+  };
+  const keys = [resolved.id, "test-missing"];
+  const reader = createProviderReader({
+    discover() {
+      throw new Error("Not a scan");
+    },
+    detail() {
+      throw new Error("Not a usage read");
+    },
+    close() {},
+    readers: {
+      "identity.batch": function identity({ ids }) {
+        assertEquals(ids, keys);
+        return Promise.resolve([resolved]);
+      },
+    },
+  })({ setup: {}, host: {} as ReaderHost });
+  const signal = new AbortController().signal;
+  const rows = await readProviderMember(
+    "identity.batch",
+    { ids: keys },
+    function read(input) {
+      assertEquals(input.member, "sessions.identities");
+      return reader.read!(input, { signal });
+    },
+    function legacy() {
+      throw new Error("Declared identity read must go through A10");
+    },
+  );
+  assertEquals(rows, [resolved]);
+});
 
 Deno.test("provider scans report bounded session facts and positive delivery evidence", async function testScan() {
   const reports: unknown[] = [], changes: unknown[] = [];
@@ -206,4 +243,50 @@ Deno.test("legacy chunks consume the matching A10 attachment result", async func
       },
     }],
   );
+});
+
+Deno.test("A10 history keeps absent, open-ended, and single-line references distinct", async function testPathRanges() {
+  const path = { kind: "file", source: "path", path: "notes.txt" } as const;
+  const entry: HistoryEntry = {
+    input: "read notes",
+    mode: "normal",
+    time: 1,
+    parts: [path, { ...path, range: { start: 3 } }, {
+      ...path,
+      range: { start: 3, end: 3 },
+    }],
+  };
+  const reader = createProviderReader({
+    discover() {
+      throw new Error("Not a scan");
+    },
+    detail() {
+      throw new Error("Not a usage read");
+    },
+    close() {},
+    readers: {
+      "history.list": function list() {
+        return Promise.resolve([entry]);
+      },
+    },
+  })({ setup: {}, host: {} as ReaderHost });
+  const signal = new AbortController().signal;
+  const result = await readProviderMember(
+    "history.list",
+    {},
+    async function read(input) {
+      const facts = await reader.read!(input, { signal });
+      assertEquals(facts, {
+        items: [{
+          ...entry,
+          parts: [path, { ...path, from: 3 }, entry.parts[2]],
+        }],
+      });
+      return facts;
+    },
+    function legacy() {
+      throw new Error("Declared read must go through A10");
+    },
+  );
+  assertEquals(result, [entry]);
 });

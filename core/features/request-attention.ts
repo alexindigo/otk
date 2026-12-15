@@ -27,7 +27,10 @@ class ReportedRequestAttention {
   #requests = new Map<string, { facts: DirectRequests; path: string[] }>();
   #child = new Map<string, ChildRequests>();
   #authority = new Map<string, IndexEntry["activityAuthority"]>();
-  constructor(private readonly index?: SessionIndexView) {}
+  constructor(
+    private readonly index?: SessionIndexView,
+    private readonly preserveStaleActivity = false,
+  ) {}
 
   update(id: string, facts: DirectRequests): void {
     this.#replace(id, facts);
@@ -103,7 +106,11 @@ class ReportedRequestAttention {
     const authority = hasAuthority
       ? this.#authority.get(id)
       : row.activityAuthority;
-    const activityAuthority = unknown ? "unknown" : authority;
+    // An incomplete request pull must not erase a last-known stale native row.
+    const activityAuthority =
+      unknown && !(this.preserveStaleActivity && authority === "stale")
+        ? "unknown"
+        : authority;
     const attention = {
       ...row.attention,
       permissions: direct?.permissions.length ?? 0,

@@ -8,7 +8,7 @@ export function revert(
   client: Client,
   directory: Directory,
   getSession: (id: string) => Promise<ContentSession>,
-): RevertCapability {
+): import("./client.ts").NativeActions<RevertCapability> {
   return {
     async revert(id, messageID, operation) {
       await client.json(
@@ -35,7 +35,7 @@ export function restore(
   client: Client,
   directory: Directory,
   getSession: (id: string) => Promise<ContentSession>,
-): RestoreCapability {
+): import("./client.ts").NativeActions<RestoreCapability> {
   return {
     async restore(id, operation) {
       await client.json(

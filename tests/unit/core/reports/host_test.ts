@@ -54,6 +54,7 @@ function fixture(
     message?: Adapter["messages"]["get"];
   },
   reader?: Parameters<typeof hostContractAdapter>[0]["reader"],
+  digest?: Parameters<typeof hostContractAdapter>[0]["digest"],
 ) {
   const calls: unknown[][] = [];
   const publication = new TranscriptPublication({
@@ -300,6 +301,7 @@ function fixture(
     sink,
     publication,
     reader,
+    digest,
     bridgeDeps: {
       recoveryPolicy: reads?.message
         ? { recoveryconcurrency: 1, recoverypending: 4 }
@@ -533,7 +535,11 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
   };
   const repaired: MessageFact = {
     ...prefix,
-    parts: [...prefix.parts, { id: "missing", kind: "text", text: "repaired" }],
+    parts: [...prefix.parts, {
+      id: "missing",
+      kind: "text",
+      text: "repaired line\nunfinished tail",
+    }],
   };
   const first = Promise.withResolvers<{ message: MessageFact }>();
   const retry = Promise.withResolvers<{ message: MessageFact }>();
@@ -541,6 +547,7 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
   const ready = Promise.withResolvers<void>();
   const keys: { id: SessionID; messageID: string }[] = [];
   let replacement: Message | undefined;
+  let settled: Extract<ContentOp, { op: "part.upsert" }> | undefined;
   const { harness, sink, reporter, liveStream, calls } = fixture(
     undefined,
     true,
@@ -564,6 +571,7 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
       sink.content(sessionID, op, clock);
       if (sessionID !== id) return;
       if (op.op === "message.upsert") replacement = op.message;
+      if (op.op === "part.upsert" && op.part.id === "missing") settled = op;
       if (op.op !== "stream.recovery") return;
       if (op.state === "unavailable") unavailable.resolve();
       if (op.state === "ready") ready.resolve();
@@ -614,7 +622,8 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
       }),
       ["prefix", "missing"],
     );
-    assert(JSON.stringify(replacement).includes("repaired"));
+    assert(JSON.stringify(replacement).includes("repaired line"));
+    assert(!JSON.stringify(replacement).includes("unfinished tail"));
     assertEquals((await core.listMessages(id, {})).recovering, []);
     assertEquals(keys, [key, key]);
     assertEquals(
@@ -623,6 +632,11 @@ Deno.test("Hosted failed keyed repair stays unavailable on normal page reads unt
       }).length,
       5,
     );
+    reporter.transcript({
+      ...scope,
+      ended: [{ message: prefix.id, part: "missing" }],
+    });
+    assert(JSON.stringify(settled).includes("unfinished tail"));
   } finally {
     first.resolve({ message: repaired });
     retry.resolve({ message: repaired });
@@ -648,6 +662,122 @@ function helperTask(messageID: string, childID: SessionID): MessageFact {
     }],
   };
 }
+
+Deno.test("live native metadata reconciles without waiting for the agent catalog", async function testHostedLiveMetadata() {
+  const colors = Promise.withResolvers<
+    { items: { id: string; color: string }[] }
+  >();
+  const published = Promise.withResolvers<ContentOp>();
+  let reads = 0;
+  const f = fixture(undefined, true, environment, {
+    "catalogs.session": {
+      agents() {
+        reads++;
+        return colors.promise;
+      },
+    },
+  });
+  const { core } = f.harness;
+  const deliver = f.sink.content;
+  f.sink.content = function content(id, op, clock) {
+    deliver(id, op, clock);
+    if (op.op === "agent.colors") published.resolve(op);
+  };
+  await core.start(f.sink);
+  try {
+    core.subscriptions(id, 1);
+    const stream = f.liveStream();
+    const clock = f.publication.replay.clock(id);
+    f.reporter.transcript({
+      stream,
+      session: id,
+      upsert: {
+        messages: ["one", "two"].map(function reply(id): MessageFact {
+          return {
+            id,
+            role: "assistant",
+            agent: "build",
+            time: { created: 1 },
+            parts: [],
+          };
+        }),
+      },
+      metadataIncomplete: true,
+    });
+    assertEquals(
+      f.calls.filter(function observation([kind]) {
+        return kind === "content";
+      }).map(function op([, , value]) {
+        return (value as ContentOp).op;
+      }),
+      ["message.upsert", "message.upsert", "stream.reconcile"],
+    );
+    assertEquals(f.publication.replay.clock(id).epoch, clock.epoch);
+    await Promise.resolve();
+    assertEquals(reads, 1);
+    colors.resolve({ items: [{ id: "build", color: "accent" }] });
+    assertEquals(await published.promise, {
+      op: "agent.colors",
+      colors: { build: "accent" },
+    });
+  } finally {
+    colors.resolve({ items: [] });
+    await core.stop();
+  }
+});
+
+Deno.test("helper progress decorates unheld pages without replacing the native task result", async function testHostedTaskResult() {
+  const row = helperTask("reply", child);
+  Object.assign(row.parts[0].call!, {
+    agent: "general",
+    description: "Inspection",
+    output: "Native result",
+    status: "completed",
+    time: { end: 5 },
+  });
+  const { harness, calls, sink, reporter, liveStream } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function listBodies() {
+      return Promise.resolve({ items: [row] });
+    },
+  );
+  const { core } = harness;
+  await core.start(sink);
+  try {
+    const stream = liveStream();
+    reporter.sessions({
+      stream,
+      activity: [{ session: child, state: "ended", at: 5 }],
+    });
+    const page = await core.listMessages(id, {});
+    const part = page.items[0]?.parts[0];
+    assert(part?.kind === "tool" && part.call.tool === "task");
+    assertEquals(part.call.agent, "general");
+    assertEquals(part.call.description, "Inspection");
+    assertEquals(part.call.output, "Native result");
+    assertEquals(part.call.time.end, 5);
+    assertEquals(part.call.progress?.state, "ready");
+    assert(!("parts" in part.call));
+    reporter.sessions({
+      stream,
+      activity: [{ session: child, state: "busy", at: 6 }],
+    });
+    assertEquals(
+      calls.filter(function unsolicited([kind, value, op]) {
+        return kind === "hold" &&
+            (value as { ids: string[] }).ids.includes(child) ||
+          kind === "content" && (op as ContentOp).op === "task.progress";
+      }),
+      [],
+    );
+  } finally {
+    await core.stop();
+  }
+});
 
 Deno.test("V2 helper demand starts only for acquired parent links and cancels with the last viewer", async function hostedHelperDemand() {
   const second = "tstv1-second" as SessionID;
@@ -2659,7 +2789,7 @@ Deno.test("contract hosting: creation and marker witness use the same task key",
     },
     {
       name: "sessions.create.find",
-      input: { idempotencyKey: "task-marker" },
+      input: { idempotencyKey: "task-marker", workspace },
       signal: op.signal,
     },
   ]);
@@ -2824,6 +2954,153 @@ Deno.test("host treats absent checks as present but refuses missing and unknown 
   }
 });
 
+Deno.test("host keeps selection and reply coverage that come from outside the body page", async function testPageFacts() {
+  const { harness, sink } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function list() {
+      return Promise.resolve({
+        items: [],
+        older: "next",
+        page: {
+          session: { ...session, title: "Page title" },
+          activePrompt: {
+            messageID: "prompt-outside-page",
+            model: { provider: "p", model: "m" },
+          },
+          replyRanges: [{
+            turnID: "prompt-outside-page",
+            firstID: "first",
+            lastID: "last",
+            complete: true,
+          }],
+        },
+      });
+    },
+  );
+  await harness.core.start(sink);
+  try {
+    const page = await harness.core.listMessages(id, {});
+    assertEquals(page.items, []);
+    assertEquals(page.older, "next");
+    assertEquals(page.session.title, "Page title");
+    assertEquals(page.prompt, {
+      id: "prompt-outside-page",
+      model: { provider: "p", model: "m" },
+    });
+    assertEquals(page.turns["prompt-outside-page"].boundary, {
+      turnID: "prompt-outside-page",
+      firstID: "first",
+      lastID: "last",
+      complete: true,
+    });
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("host keeps terminal-only retention scalar and owns digest demand", async function testHostedDigestDemand() {
+  const calls: unknown[][] = [];
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "sessions.live": {
+        hold({ ids }) {
+          calls.push(["hold", ids]);
+          return Promise.resolve({});
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      hydrate(ids, signal) {
+        calls.push(["hydrate", ids, signal]);
+        return Promise.resolve();
+      },
+      scope(owner, scope) {
+        calls.push(["scope", owner, scope]);
+      },
+      release(owner) {
+        calls.push(["release", owner]);
+      },
+    },
+  );
+  const { core, capabilities } = f.harness;
+  await core.start({
+    ...f.sink,
+    retainedSessions: [id, child],
+    retainedTerminalSessions: [id],
+  });
+  try {
+    const { signal } = new AbortController();
+    await core.hydrate!([id], signal);
+    const scope = { sessions: [child] };
+    capabilities.digests!.scope("view", scope);
+    capabilities.digests!.release("view");
+    assertEquals(calls, [["hold", [child]], ["hydrate", [id], signal], [
+      "scope",
+      "view",
+      scope,
+    ], ["release", "view"]]);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("host archive witness remains held after the viewer leaves", async function testArchiveWitness() {
+  const holds: string[] = [];
+  const f = fixture(undefined, true, environment, {
+    "sessions.live": {
+      hold({ ids }) {
+        if (ids.includes(child)) holds.push("hold");
+        return Promise.resolve({});
+      },
+      release({ ids }) {
+        if (ids.includes(child)) holds.push("release");
+        return Promise.resolve({});
+      },
+    },
+    "messages.snapshot": {
+      snapshot() {
+        throw new Error("A validation read must not fetch bodies");
+      },
+    },
+  });
+  const { core } = f.harness;
+  await core.start(f.sink);
+  try {
+    const records = ["record"];
+    core.subscriptions(child, 1);
+    const witness = core.retainArchiveWitness!(child, records);
+    const page = await core.snapshotMessages!(child, {
+      scope: { messageIDs: records, validate: true },
+    });
+    core.subscriptions(child, 0);
+    assert(witness.matches(page.clock.epoch, page.revisions!));
+    assertEquals(holds, ["hold"]);
+    const stream = f.liveStream();
+    f.reporter.transcript({ stream, session: child, changed: ["unrelated"] });
+    assert(witness.matches(page.clock.epoch, page.revisions!));
+    f.reporter.transcript({ stream, session: child, changed: ["record"] });
+    assert(!witness.matches(page.clock.epoch, page.revisions!));
+    f.publication.publish(child, { op: "message.remove", messageID: "record" });
+    assert(!witness.matches(page.clock.epoch, page.revisions!));
+    witness.release();
+    witness.release();
+    assertEquals(holds, ["hold", "release"]);
+  } finally {
+    await core.stop();
+  }
+});
+
 Deno.test("host converts the required reads and captures the publication during message listing", async function testRequiredReads() {
   const { harness, calls, sink } = fixture();
   const { core } = harness;
@@ -2857,6 +3134,7 @@ Deno.test("host converts the required reads and captures the publication during 
   assertEquals(list.older, "next");
   assertEquals(calls.at(-1), ["list", {
     workspace,
+    rootsOnly: true,
     query: "Exam",
     cursor: "token",
     limit: 4,
@@ -2884,6 +3162,38 @@ Deno.test("host converts the required reads and captures the publication during 
   core.subscriptions(id, 0);
   assertEquals(calls.at(-1), ["release", { ids: [id] }]);
   await core.stop();
+});
+
+Deno.test("host checks prompt branch authority at the native effect fence", async function testHostedPromptFence() {
+  const { harness, calls, sink } = fixture();
+  await harness.core.start(sink);
+  try {
+    const op = operation();
+    await assertRejects(
+      () =>
+        harness.capabilities.prompt!.prompt({
+          sessionID: id,
+          messageID: "branch-fenced",
+          mode: "normal",
+          parts: [{ kind: "text", text: "Do not send this" }],
+        }, {
+          ...op,
+          beforePrompt: function beforePrompt() {
+            return Promise.reject(new Error("Branch changed"));
+          },
+        }),
+      Error,
+      "Branch changed",
+    );
+    assertEquals(
+      calls.some(function checkpoint(call) {
+        return call[0] === "intent";
+      }),
+      false,
+    );
+  } finally {
+    await harness.core.stop();
+  }
 });
 
 Deno.test("host maps prompt, permissions, model and agent lists, creation and subscription calls", async function testCapabilities() {
@@ -2961,6 +3271,7 @@ Deno.test("host maps prompt, permissions, model and agent lists, creation and su
   });
   assertEquals(calls.at(-1), ["reply", {
     requestID: "request",
+    ownerSessionID: id,
     optionId: "option",
     note: "exact",
   }]);

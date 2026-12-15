@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { opencodeV1SessionID as ids } from "../ids.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
@@ -18,6 +21,8 @@ import { MessageRecovery } from "../recovery.ts";
 import { mapIndex } from "../map.ts";
 import { diagnosticsLog } from "../../../core/diagnostics-log.ts";
 import type { Info, Session } from "../types.ts";
+import { sourceRef } from "../records.ts";
+import type { SessionID } from "@otk/contract";
 
 const wait = async (predicate: () => boolean) => {
   const deadline = Date.now() + 3000;
@@ -56,6 +61,8 @@ async function recording(
   recoverypending?: number,
   diagnostic = diagnosticsLog("info"),
   replaybytes?: number,
+  retainedSessions: readonly string[] = [],
+  retainedTerminalSessions: readonly string[] = [],
 ) {
   const settings = cfg();
   if (recoverypending !== undefined) {
@@ -112,7 +119,8 @@ async function recording(
       ),
     );
   };
-  const adapter = new Opencode1Adapter(
+  const adapter = withTestReports(
+    Opencode1Adapter,
     settings,
     buffers,
     fetcher,
@@ -122,6 +130,8 @@ async function recording(
   adapter.core.subscriptions("opcv1-root", 1);
   await adapter.core.start({
     index,
+    retainedSessions,
+    retainedTerminalSessions,
     connection: (state) => connections.push(state),
     indexReset: (entries) => {
       index.reset(entries);
@@ -307,7 +317,7 @@ test("adapter contains buffered and live poisoned events and failed follow-up re
   }
 });
 
-test("connector and core use the same index owner, including authoritative directory changes", async () => {
+test("native directory changes reach both connector routing and the core index", async () => {
   const directories: string[] = [];
   const record = await recording((url) => {
     if (url.pathname === "/agent") {
@@ -316,11 +326,11 @@ test("connector and core use the same index owner, including authoritative direc
     }
   });
   try {
-    const entry = record.index.get("opcv1-root")!;
-    record.index.upsert({
-      ...entry,
-      title: "Core owner edit",
-      directory: "/changed",
+    record.send("session.updated", {
+      info: {
+        ...session("root", undefined, "/changed"),
+        title: "Core owner edit",
+      },
     });
     record.send("session.status", {
       sessionID: "root",
@@ -874,6 +884,219 @@ test("retained reconnect source reconciles missed bytes at terminal authority", 
       )
     );
     assertEquals(record.buffers.size, 0);
+  } finally {
+    await record.adapter.core.stop();
+  }
+});
+
+test("held V1 reply resumes from a snapshot before buffered reconnect appends", async function testHeldReconnectSnapshot() {
+  const held: string[] = [];
+  const terminals = ["opcv1-other"];
+  const reads: string[] = [];
+  const part = {
+    id: "text",
+    messageID: "msg_live",
+    sessionID: "root",
+    type: "text",
+    time: { start: 2 },
+  };
+  const cut = "Before reconnect\n";
+  const suffix = "After reconnect\n";
+  const snapshot = Promise.withResolvers<Response>();
+  const record = await recording(
+    (url) => {
+      if (url.pathname === "/session/root/message/msg_live") {
+        return Promise.resolve(Response.json({
+          info: info(),
+          parts: [{ ...part, text: cut }],
+        }));
+      }
+      if (!url.pathname.endsWith("/message")) return;
+      reads.push(url.pathname);
+      return snapshot.promise;
+    },
+    undefined,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    held,
+    terminals,
+  );
+  try {
+    record.send("message.updated", { info: info() });
+    record.send("message.part.updated", { part: { ...part, text: cut } });
+    await record.drain();
+    assertEquals(
+      record.buffers.source(part.id, "opcv1-root", part.messageID),
+      cut,
+    );
+    held.push("opcv1-root", ...terminals);
+    record.disconnect();
+    await wait(() => record.streams() === 2);
+    await record.adapter.live.hold!({ ids: ["opcv1-root" as SessionID] }, {
+      signal: new AbortController().signal,
+    });
+    record.send("server.connected");
+    await wait(() => reads.length > 0);
+    record.send("message.part.delta", {
+      ...part,
+      partID: part.id,
+      field: "text",
+      delta: suffix,
+    });
+    snapshot.resolve(
+      Response.json([{ info: info(), parts: [{ ...part, text: cut }] }]),
+    );
+    await record.drain();
+    assertEquals(reads, ["/session/root/message"]);
+    assertEquals(
+      record.buffers.source(part.id, "opcv1-root", part.messageID),
+      cut + suffix,
+    );
+    await wait(() =>
+      record.ops.some(({ op }) =>
+        op.op === "part.blocks" && JSON.stringify(op).includes(suffix.trim())
+      )
+    );
+    record.buffers.source = function forbidPublicationRead() {
+      throw new Error("V1 must own the text it last reported");
+    };
+    const { source } = await record.adapter.source.read!({
+      id: "opcv1-root" as SessionID,
+      ref: sourceRef({
+        origin: "message",
+        id: part.messageID,
+        path: `p:${part.id}`,
+      }),
+    }, { signal: new AbortController().signal });
+    assertEquals(JSON.parse(source.preview).text, cut + suffix);
+  } finally {
+    snapshot.resolve(Response.json([]));
+    await record.adapter.core.stop();
+  }
+});
+
+test("V1 contract hold publishes the native cut before a queued delta", async function testContractHoldCut() {
+  const snapshot = Promise.withResolvers<Response>();
+  let reads = 0;
+  const id = "opcv1-root" as SessionID;
+  const part = {
+    id: "text",
+    messageID: "msg_live",
+    sessionID: "root",
+    type: "text",
+    time: { start: 2 },
+  };
+  const record = await recording(function native(url) {
+    if (url.pathname !== "/session/root/message") return;
+    reads++;
+    return snapshot.promise;
+  });
+  try {
+    const call = { signal: new AbortController().signal };
+    await record.drain();
+    const holding = record.adapter.live.hold!({ ids: [id] }, call);
+    await wait(() => reads === 1);
+    record.send("message.part.delta", {
+      ...part,
+      partID: part.id,
+      field: "text",
+      delta: "after\n",
+    });
+    snapshot.resolve(Response.json([{
+      info: info(),
+      parts: [{ ...part, text: "before\n" }],
+    }]));
+    await holding;
+    await record.drain();
+    assertEquals(
+      record.buffers.source(part.id, id, part.messageID),
+      "before\nafter\n",
+    );
+    await record.adapter.live.release!({ ids: [id] }, call);
+  } finally {
+    snapshot.resolve(Response.json([]));
+    await record.adapter.core.stop();
+  }
+});
+
+test("stock V1's empty open-part checkpoint cannot erase acquired text on reconnect", async function testUnpersistedReconnectText() {
+  const id = "opcv1-root";
+  const retained: string[] = [];
+  const part = {
+    id: "text",
+    messageID: "msg_live",
+    sessionID: "root",
+    type: "text",
+    time: { start: 2 },
+    text: "",
+  };
+  const record = await recording(
+    function native(url) {
+      const row = { info: info(), parts: [part] };
+      if (url.pathname === "/session/root/message") {
+        return Promise.resolve(Response.json([row]));
+      }
+      if (url.pathname === "/session/root/message/msg_live") {
+        return Promise.resolve(Response.json(row));
+      }
+    },
+    undefined,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    retained,
+  );
+  function delta(text: string): void {
+    record.send("message.part.delta", {
+      ...part,
+      partID: part.id,
+      field: "text",
+      delta: text,
+    });
+  }
+  try {
+    record.send("message.updated", { info: info() });
+    record.send("message.part.updated", { part });
+    delta("Last complete line\nUnfinished");
+    await record.drain();
+    retained.push(id);
+    record.disconnect();
+    await wait(() => record.streams() === 2);
+    record.send("server.connected");
+    await record.drain();
+    assertEquals(
+      record.buffers.source(part.id, id, part.messageID),
+      "Last complete line\nUnfinished",
+    );
+    delta("not an aligned append\n");
+    await record.drain();
+    assertEquals(
+      record.buffers.source(part.id, id, part.messageID),
+      "Last complete line\nUnfinished",
+    );
+    record.send("message.part.updated", {
+      part: {
+        ...part,
+        text: "Last complete line\nAuthoritative end\n",
+        time: { start: 2, end: 3 },
+      },
+    });
+    await record.drain();
+    const { source } = await record.adapter.source.read!({
+      id: id as SessionID,
+      ref: sourceRef({
+        origin: "message",
+        id: part.messageID,
+        path: `p:${part.id}`,
+      }),
+    }, { signal: new AbortController().signal });
+    assertEquals(
+      JSON.parse(source.preview).text,
+      "Last complete line\nAuthoritative end\n",
+    );
   } finally {
     await record.adapter.core.stop();
   }

@@ -9,6 +9,9 @@ import {
 import type { Client } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
+import type { PermissionsCapability as ContractPermissions } from "@otk/contract";
+import type { NativeRequestOptions } from "./client.ts";
+import { permissionFact } from "./report-facts.ts";
 
 export const permissionOptions = Object.freeze(
   [
@@ -38,28 +41,74 @@ export function permissions(
   directory: Directory,
   entry: SessionLookup,
   pending: () => Iterable<PendingPermission>,
-): PermissionsCapability {
+): PermissionsCapability & { contract: ContractPermissions } {
+  async function replyPermission(
+    input: Parameters<PermissionsCapability["replyPermission"]>[0],
+    operation?: NativeRequestOptions["operation"],
+    signal = operation?.signal,
+  ): Promise<void> {
+    ids.decode(input.sessionID);
+    const reply = permissionDecision(input.optionId);
+    const asking = [...pending()].find(({ request }) =>
+      request.id === input.requestID && request.sessionID === input.sessionID
+    );
+    const target = asking?.directory ??
+      await directory.resolve(input.sessionID, signal);
+    await client.json(
+      `/permission/${encodeURIComponent(input.requestID)}/reply`,
+      {
+        lane: "interactive",
+        method: "POST",
+        operation,
+        signal,
+        query: { directory: target },
+        body: { reply, message: input.message },
+      },
+    );
+  }
   return {
-    async replyPermission(input, operation) {
-      ids.decode(input.sessionID);
-      const reply = permissionDecision(input.optionId);
-      const asking = [...pending()].find(({ request }) =>
-        request.id === input.requestID && request.sessionID === input.sessionID
-      );
-      const target = asking?.directory ??
-        await directory.resolve(input.sessionID);
-      await client.json(
-        `/permission/${encodeURIComponent(input.requestID)}/reply`,
-        {
-          lane: "interactive",
-          method: "POST",
-          ...(operation
-            ? { classification: "effect" as const, operation }
-            : {}),
-          query: { directory: target },
-          body: { reply, message: input.message },
-        },
-      );
+    replyPermission,
+    contract: {
+      list({ id }, { signal }) {
+        signal.throwIfAborted();
+        ids.decode(id);
+        return Promise.resolve({
+          items: [...pending()].flatMap(function owned({ request }) {
+            return request.sessionID === id
+              ? [permissionFact(request, true)]
+              : [];
+          }),
+        });
+      },
+      async reply(
+        { ownerSessionID, requestID, optionId, note },
+        { signal, operation },
+      ) {
+        const matches = [...pending()].filter(function matches({ request }) {
+          return request.id === requestID &&
+            (ownerSessionID === undefined ||
+              ownerSessionID === request.sessionID);
+        });
+        const sessionID = ownerSessionID ??
+          (matches.length === 1 ? matches[0].request.sessionID : undefined);
+        if (!sessionID) {
+          throw new HarnessError("permission", "Permission owner unavailable");
+        }
+        await replyPermission(
+          { sessionID, requestID, optionId, message: note },
+          operation && {
+            signal,
+            beforeEffect: function beforeEffect() {
+              return operation.beforeEffect();
+            },
+            wait: function wait<T>(until: Promise<T>) {
+              return operation.wait({ until });
+            },
+          },
+          signal,
+        );
+        return {};
+      },
     },
     listPermissions(sessionID, signal) {
       ids.decode(sessionID);

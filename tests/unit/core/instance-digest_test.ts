@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { join } from "@std/path";
 import type { Harness } from "@otk/harness";
 import { opencodeV2DigestMigrations } from "@otk/harness-opencode-v2-server";
@@ -21,6 +21,7 @@ import {
   InstanceDigest,
 } from "../../../core/digest/runtime.ts";
 import { write } from "../../../core/digest/storage.ts";
+import { openInstanceStorage } from "../../../core/digest/reader-storage.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
@@ -119,6 +120,45 @@ function harness(hydrate: NonNullable<Harness["core"]["hydrate"]>): Harness {
     capabilities: {},
   };
 }
+
+test("adapter and A10 storage share a namespace until the instance joins", async function testInstanceRecordsLifetime() {
+  const descriptor = {
+    id: "host",
+    kind: "fixture-reader",
+    digestStatePath: await tempDir("instance-records-"),
+  };
+  const digest = new InstanceDigest(descriptor, {
+    provider: descriptor.kind,
+    policy: cfg().digest,
+  }, function diagnostic() {});
+  const serving = digest.adapterStorage;
+  const reader = openInstanceStorage(
+    descriptor.digestStatePath,
+    descriptor.kind,
+  );
+  const call = { signal: new AbortController().signal };
+  try {
+    await reader.storage.put(
+      { key: "hydrated/id", value: { title: "native" } },
+      call,
+    );
+    assertEquals(await serving.get({ key: "hydrated/id" }, call), {
+      value: { title: "native" },
+    });
+    await digest.bridge.stop();
+    await serving.put({ key: "records/settled", value: true }, call);
+    assertEquals(await reader.storage.get({ key: "records/settled" }, call), {
+      value: true,
+    });
+    await digest.stop();
+    await assertRejects(function closed() {
+      return serving.get({ key: "records/settled" }, call);
+    });
+  } finally {
+    await digest.stop();
+    reader.close();
+  }
+});
 
 test("legacy digest files reopen through owner lanes; a same-codec worker crash leaves its peer running", async () => {
   const root = await tempDir("instance-digest-");

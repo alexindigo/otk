@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { TurnTimingAccumulator } from "@otk/harness";
 import { timingEvidence } from "../turn-timing.ts";
@@ -8,7 +11,8 @@ import { OpencodeV1Adapter } from "../adapter.ts";
 import { cfg } from "../../../tests/support/config.ts";
 
 Deno.test("V1 terminal page without an end does not install a recovering stream", async () => {
-  const adapter = new OpencodeV1Adapter(
+  const adapter = withTestReports(
+    OpencodeV1Adapter,
     cfg(),
     testPublication(cfg().messages),
     (input) => {

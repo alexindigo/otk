@@ -348,6 +348,7 @@ export class TranscriptPublication implements TranscriptIngress {
     messageID: string,
     part: TextPartIdentity,
     { text, source }: TextCheckpoint,
+    releaseTail = true,
   ): StreamingTextPart {
     this.#text.epoch(id, this.replay.clock(id).epoch);
     this.#text.replaceFullPoint(
@@ -355,6 +356,7 @@ export class TranscriptPublication implements TranscriptIngress {
       messageID,
       { ...part, ...(source ? { source } : {}), blocks: [] },
       text,
+      releaseTail,
     );
     return this.part(id, messageID, part.id)!;
   }

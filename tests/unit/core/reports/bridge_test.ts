@@ -403,6 +403,38 @@ for (const kind of ["text", "reasoning"] as const) {
   });
 }
 
+Deno.test("a reconnect snapshot publishes the full body of a terminal reply", function testTerminalSnapshotBody() {
+  const { bridge, publication, ops, stream } = liveFixture();
+  publication.subscriptions(session, 1);
+  try {
+    bridge.status({ state: "reconnecting" });
+    bridge.close({ stream });
+    const { stream: next } = bridge.open({});
+    bridge.transcript({
+      session,
+      stream: next,
+      snapshot: {
+        messages: [{
+          id: "settled",
+          role: "assistant",
+          terminal: true,
+          time: { created: 1, completed: 2 },
+          parts: [{ id: "text", kind: "text", text: "No trailing newline" }],
+        }],
+      },
+    });
+    const op = ops.findLast(function terminal(event) {
+      return event.op === "message.upsert" && event.message.id === "settled";
+    });
+    assert(op?.op === "message.upsert");
+    const [part] = op.message.parts;
+    assert(part.kind === "text");
+    assertEquals(part.blocks, markdown("No trailing newline"));
+  } finally {
+    publication.stop();
+  }
+});
+
 Deno.test("V2 live terminal text replaces deltas, preserving stable part identity", function testCanonicalEnd() {
   const { bridge, publication, ops, stream } = liveFixture();
   const scope = { session, stream };
@@ -445,7 +477,7 @@ Deno.test("V2 live terminal text replaces deltas, preserving stable part identit
   }
 });
 
-Deno.test("keyed repair Retry publishes the full unfinished replacement before ready", async function testRepairRetry() {
+Deno.test("keyed repair Retry publishes a line-batched replacement before ready", async function testRepairRetry() {
   const prefix: MessageFact = {
     id: "reply",
     role: "assistant",
@@ -454,7 +486,11 @@ Deno.test("keyed repair Retry publishes the full unfinished replacement before r
   };
   const repaired: MessageFact = {
     ...prefix,
-    parts: [...prefix.parts, { id: "missing", kind: "text", text: "repaired" }],
+    parts: [...prefix.parts, {
+      id: "missing",
+      kind: "text",
+      text: "repaired line\nunfinished tail",
+    }],
   };
   const first = Promise.withResolvers<MessageFact>();
   const retry = Promise.withResolvers<MessageFact>();
@@ -525,9 +561,11 @@ Deno.test("keyed repair Retry publishes the full unfinished replacement before r
     for (const [index, part] of body.message.parts.entries()) {
       assert(part.kind === "text");
       const text = repaired.parts[index].text!;
-      assertEquals(part.blocks, markdown(text));
-      assertEquals(part.stream?.sourceLength, text.length);
+      const visible = text.slice(0, text.lastIndexOf("\n") + 1);
+      assertEquals(part.blocks, markdown(visible));
+      assertEquals(part.stream?.sourceLength, visible.length);
       assertEquals(part.stream?.mode, "replace");
+      assertEquals(publication.source(part.id, session, prefix.id), text);
     }
     assertEquals(bridge.recovery(session), []);
 
@@ -544,9 +582,59 @@ Deno.test("keyed repair Retry publishes the full unfinished replacement before r
         };
       }),
     );
+    bridge.transcript({
+      ...scope,
+      ended: [{ message: prefix.id, part: "missing" }],
+    });
+    const ended = ops.at(-1);
+    assert(ended?.op === "part.upsert" && ended.part.kind === "text");
+    assertEquals(ended.part.blocks, markdown(repaired.parts[1].text!));
   } finally {
     first.resolve(repaired);
     retry.resolve(repaired);
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
+Deno.test("keyed repair publishes whole lines and keeps the raw tail until end", async function testRepairLineBatching() {
+  const text = "Complete line\nHeld tail";
+  const repair = Promise.withResolvers<MessageFact>();
+  const { bridge, publication, ops, stream } = liveFixture(function read() {
+    return repair.promise;
+  });
+  const scope = { session, stream };
+  const key = { message: "reply", part: "missing" };
+  const point: MessageFact = {
+    id: key.message,
+    role: "assistant",
+    time: { created: 1 },
+    parts: [{ id: key.part, kind: "text", text }],
+  };
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({ ...scope, snapshot: { messages: [] } });
+    bridge.transcript({ ...scope, append: [{ ...key, offset: 4, text: "?" }] });
+    const cut = ops.length;
+    repair.resolve(point);
+    await repair.promise;
+
+    const [body, ready] = ops.slice(cut);
+    assert(body?.op === "message.upsert");
+    const part = body.message.parts[0];
+    assert(part?.kind === "text");
+    assertEquals(part.blocks, markdown("Complete line\n"));
+    assertEquals(part.stream?.mode, "replace");
+    assertEquals(publication.source(key.part, session, key.message), text);
+    assert(ready?.op === "stream.recovery" && ready.state === "ready");
+
+    bridge.transcript({ ...scope, ended: [key] });
+    const final = ops.at(-1);
+    assert(final?.op === "part.upsert" && final.part.kind === "text");
+    assertEquals(final.part.blocks, markdown(text));
+    assertEquals(final.part.stream, undefined);
+  } finally {
+    repair.resolve(point);
     await bridge.stopTranscript();
     publication.stop();
   }
@@ -883,6 +971,27 @@ Deno.test("append uses a reported part identity, checks offsets, and settles raw
   );
 });
 
+Deno.test("a reported native output clock refines the message without replacing its body", function testReportedClock() {
+  const { bridge, stream, calls } = fixture();
+  bridge.transcript({
+    stream,
+    session,
+    clocks: [{ message: "m", lastOutput: 12 }],
+  });
+  assertEquals(
+    calls.filter(function published([name]) {
+      return name === "publish";
+    }),
+    [
+      ["publish", session, {
+        op: "message.clock",
+        messageID: "m",
+        lastOutput: 12,
+      }],
+    ],
+  );
+});
+
 Deno.test("transcript state and invalidation keep the existing publication routes", function testState() {
   const { bridge, stream, calls } = fixture();
   bridge.transcript({
@@ -972,6 +1081,92 @@ Deno.test("report reconnect flushes the old tail and accepts appends only after 
     publication.stop();
   }
 });
+
+for (const boundary of ["reconnect", "close"] as const) {
+  Deno.test(`${boundary} suspends appends without blocking full transcript and activity facts`, function testSuspendedReports() {
+    const { bridge, publication, ops, stream } = liveFixture();
+    const key = { message: "reply", part: "text" };
+    const part = { kind: "text", id: key.part };
+    publication.subscriptions(session, 1);
+    try {
+      bridge.transcript({
+        session,
+        stream,
+        upsert: { parts: [{ message: key.message, part }] },
+        append: [{ ...key, offset: 0, text: "before\n" }],
+      });
+      if (boundary === "close") bridge.close({ stream });
+      else bridge.status({ state: "reconnecting" });
+      const scope = { session, stream: bridge.open({}).stream };
+      const cut = ops.length;
+      bridge.transcript({
+        ...scope,
+        upsert: {
+          messages: [{
+            id: key.message,
+            role: "assistant",
+            time: { created: 1 },
+            agent: "build",
+            parts: [],
+          }],
+        },
+      });
+      assert(
+        ops.slice(cut).some(function upsert(op) {
+          return op.op === "message.upsert" && op.message.id === key.message;
+        }),
+      );
+      bridge.transcript({
+        ...scope,
+        upsert: {
+          parts: [{
+            message: key.message,
+            part: { ...part, text: "checkpoint\n" },
+          }],
+        },
+        append: [{ ...key, offset: 0, text: "must not append\n" }],
+      });
+      assertEquals(
+        publication.source(key.part, session, key.message),
+        "checkpoint\n",
+      );
+      bridge.transcript({
+        ...scope,
+        ended: [key],
+        final: [{ key, kind: "text", text: "canonical tail" }],
+        state: { todos: [] },
+      });
+      assert(
+        ops.slice(cut).some(function ended(op) {
+          return op.op === "part.upsert" && op.part.kind === "text" &&
+            JSON.stringify(op.part.blocks) ===
+              JSON.stringify(markdown("canonical tail"));
+        }),
+      );
+      assert(
+        ops.slice(cut).some(function state(op) {
+          return op.op === "todo.set";
+        }),
+      );
+      bridge.sessions({
+        stream: scope.stream,
+        activity: [{
+          session,
+          state: "ended",
+          outcome: "error",
+          cause: "failed",
+        }],
+      });
+      assert(
+        ops.slice(cut).some(function activity(op) {
+          return op.op === "session.error" && op.error === "failed";
+        }),
+      );
+    } finally {
+      publication.stop();
+    }
+  });
+}
 
 Deno.test("unscoped report invalidation flushes live text on the old epoch before close", function testInvalidationFlush() {
   const { bridge, publication, frames, stream } = liveFixture();

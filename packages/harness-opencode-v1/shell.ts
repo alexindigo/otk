@@ -14,7 +14,9 @@ export type Launch = (
   sessionID: string,
   operation: NonNullable<ErrorRequest["operation"]>,
   path: string,
-  options: Parameters<Client["request"]>[1],
+  options: Parameters<Client["request"]>[1] & {
+    operation?: import("./client.ts").NativeOperation;
+  },
 ) => NativeLaunch | void;
 
 /** Every successful receipt requires native admission, even without a request owner. */
@@ -30,7 +32,7 @@ export function shell(
   client: Client,
   directory: Directory,
   launch: Launch,
-): ShellCapability {
+): import("./client.ts").NativeActions<ShellCapability> {
   return {
     async shell(input, operation) {
       const messageID = input.messageID ?? submissionID();

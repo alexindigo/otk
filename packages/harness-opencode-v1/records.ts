@@ -15,6 +15,20 @@ import { opencodeV1SessionID as ids } from "./ids.ts";
 import { taskEnvelope } from "./tool-results.ts";
 import { helperFailure } from "./request-failure.ts";
 
+const activityBodies = new WeakMap<ReturnType<typeof markdown>, string>();
+
+function activityBody(text: string): ReturnType<typeof markdown> {
+  const blocks = markdown(text);
+  activityBodies.set(blocks, text);
+  return blocks;
+}
+
+export function activityText(
+  body?: ReturnType<typeof markdown>,
+): string | undefined {
+  return body && activityBodies.get(body);
+}
+
 /** Native content evidence, not a header's declared user role, establishes a prompt. */
 const promptTypes = ["text", "file", "agent"] as const;
 export function isPromptPart(
@@ -85,10 +99,38 @@ export function sourceFailure(kind: keyof typeof sourceFailures): HarnessError {
 }
 /** A loaded copy of a retained record; the retained value keeps its source. */
 export function recordReference<T extends ContextMessage>(message: T): T {
+  const loaded = structuredClone(message);
+  for (const [index, part] of message.parts.entries()) {
+    const copy = loaded.parts[index];
+    if (part.kind === "external" && copy.kind === "external") {
+      const text = activityText(part.activity?.body) ??
+        retainedRetryBody(part);
+      const body = copy.activity?.body;
+      if (text !== undefined && body) activityBodies.set(body, text);
+    }
+  }
   return referenceSources(
-    structuredClone(message),
+    loaded,
     (path) => sourceRef({ origin: "record", id: message.id, path }),
   );
+}
+
+function retainedRetryBody(
+  part: Extract<ContextMessage["parts"][number], { kind: "external" }>,
+): string | undefined {
+  if (part.activity?.kindLabel !== "retry" || !part.source?.payload) return;
+  try {
+    const { data } = JSON.parse(part.source.payload);
+    return eventBody(data?.message, data?.action?.message);
+  } catch {
+    return undefined;
+  }
+}
+
+function eventBody(message: unknown, action: unknown): string {
+  return [message, action].filter(function text(value) {
+    return typeof value === "string" && value !== "";
+  }).join("\n\n");
 }
 export function nativeSource(
   kind: string,
@@ -194,7 +236,7 @@ export function recordPart(part: RawPart): ExternalPart {
               },
               body: failure?.facts?.helperStart
                 ? undefined
-                : markdown(task.text),
+                : activityBody(task.text),
             },
           };
         }
@@ -206,7 +248,7 @@ export function recordPart(part: RawPart): ExternalPart {
           title: "Outgoing context",
           direction: "outgoing",
           category: "outgoing",
-          body: markdown(part.text ?? ""),
+          body: activityBody(part.text ?? ""),
         },
       };
     case "snapshot":
@@ -228,13 +270,13 @@ export function recordPart(part: RawPart): ExternalPart {
       activity.title = `Retry ${part.attempt ?? ""}`.trim();
       activity.tone = "error";
       activity.detail = nativeError(Reflect.get(part, "error"));
-      activity.body = markdown(activity.detail ?? "");
+      activity.body = activityBody(activity.detail ?? "");
       break;
     case "subtask":
       activity.title = "Delegate";
       activity.detail = part.description;
       activity.category = "delegation";
-      activity.body = markdown(part.prompt ?? "");
+      activity.body = activityBody(part.prompt ?? "");
       break;
     case "compaction":
       activity.title = "Compacting context";
@@ -357,10 +399,7 @@ export function eventRecord(
   const action = data.action && typeof data.action === "object"
     ? data.action as Record<string, unknown>
     : undefined;
-  const body = [
-    typeof data.message === "string" ? data.message : "",
-    action && typeof action.message === "string" ? action.message : "",
-  ].filter(Boolean).join("\n\n");
+  const body = eventBody(data.message, action?.message);
   const parameters = Object.entries(data).filter(([key]) => key !== "sessionID")
     .map(([key, value]) => ({
       key,
@@ -368,7 +407,7 @@ export function eventRecord(
       value: typeof value === "string" ? value : JSON.stringify(value),
     }));
   const source = nativeSource(type, { data, request });
-  const blocks = markdown(body);
+  const blocks = activityBody(body);
   if (action && typeof action.link === "string") {
     blocks.push({
       b: "paragraph",

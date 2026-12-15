@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { readTranscriptPage } from "@otk/harness";
+import type { MessagesListResult } from "@otk/contract";
 import { NATIVE_SCAN_ROWS } from "./messages.ts";
 import {
   HarnessError,
@@ -35,6 +36,8 @@ import {
   textCheckpoint,
 } from "./map.ts";
 import { partClocks, questionStep } from "./turn-timing.ts";
+import { sessionReadFact } from "./report-facts.ts";
+import { transcriptMessageFact } from "./transcript-facts.ts";
 import { isPrompt } from "./records.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import {
@@ -57,7 +60,8 @@ interface Baseline {
   raw: Session;
   controller: AbortController;
   info?: Promise<ContentSession>;
-  epoch: string;
+  epoch?: string;
+  nativeGeneration: string;
   prompt?: LatestPrompt;
   promptReady?: boolean;
   questionWatch?: QuestionTurnWatch;
@@ -138,6 +142,9 @@ export class Transcript {
     { session: string; controller: AbortController }
   >();
   #baselines = new Map<string, Baseline>();
+  #generations = new Map<string, number>();
+  #generation = 0;
+  #generationSerial = 0;
   #opening = new Map<
     string,
     {
@@ -150,7 +157,7 @@ export class Transcript {
   >();
   constructor(
     readonly options: {
-      publication: TranscriptIngress;
+      publication?: TranscriptIngress;
       invalidated?(value: TranscriptInvalidation): void;
       retire?(id?: string): void;
       recovering?(id: string): MessagePage["recovering"];
@@ -191,10 +198,15 @@ export class Transcript {
         id: string,
         before: { created: number; id: string } | undefined,
         limit: number,
-      ): ContextMessage[];
+      ): ContextMessage[] | Promise<ContextMessage[]>;
     },
   ) {
     if (options.policy) this.#cache = new MessagePrefetchCache(options.policy);
+  }
+  #projection(): TranscriptIngress {
+    const value = this.options.publication;
+    if (!value) throw new Error("Legacy page projection is unavailable");
+    return value;
   }
   questionEdge(
     id: string,
@@ -229,9 +241,8 @@ export class Transcript {
   }
   #key(id: string, baseline: Baseline, before: string): string {
     return JSON.stringify([
-      this.options.publication.replay.version(id),
       id,
-      baseline.epoch,
+      baseline.nativeGeneration,
       baseline.raw.revert?.messageID ?? null,
       before,
       MESSAGE_PAGE_SIZE,
@@ -281,11 +292,11 @@ export class Transcript {
         return;
       }
       this.invalidate(id);
-      this.options.publication.release(id);
+      this.options.publication?.release(id);
     }
     if (previous && previous.raw.revert?.messageID !== raw.revert?.messageID) {
       this.invalidate(id);
-      this.options.publication.release(id);
+      this.options.publication?.release(id);
     }
     const current = this.#baselines.get(id);
     if (current) {
@@ -294,21 +305,22 @@ export class Transcript {
     } else {
       this.#baselines.set(id, {
         raw,
-        epoch: this.options.publication.replay.clock(id).epoch,
+        epoch: this.options.publication?.replay.clock(id).epoch,
+        nativeGeneration: crypto.randomUUID(),
         controller: new AbortController(),
       });
     }
   }
   release(id?: string): void {
     this.#retire(id);
-    this.options.publication.resetClock(id);
+    this.options.publication?.resetClock(id);
   }
   releaseView(id: string): void {
-    this.#retire(id, this.options.publication.replay.retireView(id));
+    this.#retire(id, this.options.publication?.replay.retireView(id));
   }
   retainArchiveWitness(id: string, messageIDs: readonly string[]) {
     ids.decode(id);
-    const { publication } = this.options;
+    const publication = this.#projection();
     const witness = publication.replay.retainWitness(id, messageIDs);
     return {
       ...witness,
@@ -319,13 +331,17 @@ export class Transcript {
   }
   invalidate(id?: string): void {
     this.#retire(id);
-    const value = this.options.publication.invalidate(id);
-    this.options.invalidated?.(value);
+    const value = this.options.publication?.invalidate(id);
+    if (value) this.options.invalidated?.(value);
   }
   #retire(id?: string, keepBaseline = false): void {
     this.changed(id);
     this.options.retire?.(id);
     if (keepBaseline) return;
+    if (id === undefined) {
+      this.#generation = ++this.#generationSerial;
+      this.#generations.clear();
+    } else this.#generations.set(id, ++this.#generationSerial);
     for (const [key, opening] of this.#opening) {
       if (id !== undefined && key !== id) continue;
       this.#opening.delete(key);
@@ -339,14 +355,23 @@ export class Transcript {
     if (id === undefined) this.#baselines.clear();
     else this.#baselines.delete(id);
   }
-  async #read(id: string, signal: AbortSignal): Promise<Baseline> {
+  #identity(id: string): number {
+    return this.#generations.get(id) ?? this.#generation;
+  }
+  async #read(
+    id: string,
+    signal: AbortSignal,
+    projected = true,
+  ): Promise<Baseline> {
     signal.throwIfAborted();
     const existing = this.#baselines.get(id);
     if (existing) return existing;
     let opening = this.#opening.get(id);
     if (!opening) {
       const controller = new AbortController(),
-        epoch = this.options.publication.replay.clock(id).epoch;
+        epoch = projected
+          ? this.options.publication?.replay.clock(id).epoch
+          : undefined;
       const owner = {
         controller,
         users: 0,
@@ -362,7 +387,10 @@ export class Transcript {
         if (ids.encode(raw.id) !== id) {
           throw new HarnessError("session", "Session identity mismatch");
         }
-        if (epoch !== this.options.publication.replay.clock(id).epoch) {
+        if (
+          epoch !== undefined &&
+          epoch !== this.options.publication?.replay.clock(id).epoch
+        ) {
           throw new HarnessError(
             "cursor-stale",
             "Message baseline was retired",
@@ -371,14 +399,19 @@ export class Transcript {
         if (owner.observed) {
           if (owner.observed.revert?.messageID !== raw.revert?.messageID) {
             this.invalidate(id);
-            this.options.publication.release(id);
+            this.options.publication?.release(id);
             throw new HarnessError("cursor-stale", "Message boundary changed");
           }
           if (owner.observed.time.updated >= raw.time.updated) {
             raw = owner.observed;
           }
         }
-        const baseline: Baseline = { raw, epoch, controller };
+        const baseline: Baseline = {
+          raw,
+          epoch,
+          controller,
+          nativeGeneration: crypto.randomUUID(),
+        };
         this.#baselines.set(id, baseline);
         return baseline;
       }).finally(() => {
@@ -412,7 +445,7 @@ export class Transcript {
     // fence its old response, not turn an accepted revert/restore into failure.
     while (true) {
       signal?.throwIfAborted();
-      const epoch = this.options.publication.replay.clock(id).epoch;
+      const generation = this.#identity(id);
       try {
         let baseline: Baseline;
         const previous = this.#baselines.get(id);
@@ -424,7 +457,7 @@ export class Transcript {
         } else {
           const raw = await this.options.raw(id, signal);
           signal?.throwIfAborted();
-          if (epoch !== this.options.publication.replay.clock(id).epoch) {
+          if (generation !== this.#identity(id)) {
             const current = this.#baselines.get(id);
             if (!current) continue;
             baseline = current;
@@ -439,7 +472,7 @@ export class Transcript {
         return result;
       } catch (error) {
         signal?.throwIfAborted();
-        if (epoch !== this.options.publication.replay.clock(id).epoch) continue;
+        if (generation !== this.#identity(id)) continue;
         throw error;
       }
     }
@@ -451,11 +484,45 @@ export class Transcript {
     publish?: (page: MessagePage) => void,
   ): Promise<MessagePage> {
     return readTranscriptPage(
-      this.options.publication.replay,
+      this.#projection().replay,
       id,
       signal,
       () => this.#page(id, before, signal, publish),
     );
+  }
+  readPageFacts(
+    id: string,
+    before?: string,
+    signal?: AbortSignal,
+  ): Promise<MessagesListResult> {
+    return this.#page(id, before, signal, undefined, false, true);
+  }
+  async readSnapshotFacts(
+    id: string,
+    before: string | undefined,
+    scope: { messageIDs: readonly string[] } | undefined,
+    signal: AbortSignal,
+  ): Promise<MessagesListResult> {
+    if (!scope) {
+      return await this.#page(id, before, signal, undefined, true, true);
+    }
+    ids.decode(id);
+    const owner = await this.#read(id, signal, false);
+    const owned = AbortSignal.any([signal, owner.controller.signal]);
+    const items = [];
+    for (const messageID of scope.messageIDs) {
+      const raw = await this.options.reader.get(
+        id,
+        messageID,
+        owned,
+        owner.raw.directory,
+      );
+      owned.throwIfAborted();
+      items.push(
+        transcriptMessageFact(mapMessage(raw.info, raw.parts), raw.parts),
+      );
+    }
+    return { items };
   }
   snapshot(
     id: string,
@@ -474,12 +541,16 @@ export class Transcript {
     ids.decode(id);
     signal.throwIfAborted();
     const owner = await this.#read(id, signal),
-      { publication: { replay }, reader } = this.options;
+      { reader } = this.options,
+      { replay } = this.#projection();
     signal = AbortSignal.any([signal, owner.controller.signal]);
     const ownedClock = () => {
       signal.throwIfAborted();
       const clock = replay.clock(id);
-      if (owner !== this.#baselines.get(id) || clock.epoch !== owner.epoch) {
+      if (
+        owner !== this.#baselines.get(id) ||
+        (owner.epoch !== undefined && clock.epoch !== owner.epoch)
+      ) {
         throw new HarnessError("capture-stale", "Archive epoch changed");
       }
       return clock;
@@ -551,17 +622,34 @@ export class Transcript {
       ),
     };
   }
+  #page(
+    id: string,
+    before: string | undefined,
+    signal: AbortSignal | undefined,
+    publish?: (page: MessagePage) => void,
+    snapshot?: boolean,
+  ): Promise<MessagePage>;
+  #page(
+    id: string,
+    before: string | undefined,
+    signal: AbortSignal | undefined,
+    publish: undefined,
+    snapshot: boolean,
+    factsOnly: true,
+  ): Promise<MessagesListResult>;
   async #page(
     id: string,
     before?: string,
     signal = new AbortController().signal,
     publish?: (page: MessagePage) => void,
     snapshot = false,
-  ): Promise<MessagePage> {
+    factsOnly = false,
+  ): Promise<MessagePage | MessagesListResult> {
     ids.decode(id);
     signal.throwIfAborted();
     this.options.requested?.();
-    const { publication, reader } = this.options, { replay } = publication;
+    const { reader } = this.options;
+    const projected = factsOnly ? undefined : this.#projection();
     const token = before === undefined ? undefined : decode(before);
     if (token && (!!token.snapshot !== snapshot || token.session !== id)) {
       throw new HarnessError(
@@ -573,7 +661,9 @@ export class Transcript {
     if (
       token &&
       (!baseline ||
-        token.epoch !== replay.clock(id).epoch ||
+        token.epoch !== baseline.nativeGeneration ||
+        (!factsOnly && baseline.epoch !== undefined &&
+          baseline.epoch !== projected?.replay.clock(id).epoch) ||
         token.cutoff !== (baseline.raw.revert?.messageID ?? null))
     ) {
       throw new HarnessError(
@@ -581,9 +671,9 @@ export class Transcript {
         "Messages changed. Refresh messages before continuing.",
       );
     }
-    const capture = replay.capture(id);
+    const capture = projected?.replay.capture(id);
     try {
-      baseline ??= await this.#read(id, signal);
+      baseline ??= await this.#read(id, signal, !factsOnly);
       const owner = baseline;
       signal = AbortSignal.any([signal, owner.controller.signal]);
       const boundary = owner.raw.revert?.messageID;
@@ -624,16 +714,16 @@ export class Transcript {
         page.items.filter(({ info }) => !cutoff || info.id < cutoff).map(
           (raw) => {
             if (
-              !snapshot && raw.info.role === "assistant" &&
+              projected && !snapshot && raw.info.role === "assistant" &&
               assistantSettled(raw.info)
             ) {
-              publication.replyEnded(id, raw.info.id);
+              projected.replyEnded(id, raw.info.id);
               this.options.reconciled?.(id, raw.info.id);
             }
             return this.options.decorate(
               mapMessage(raw.info, raw.parts, undefined, (part) => {
                 if (
-                  snapshot || raw.info.role !== "assistant" ||
+                  snapshot || !projected || raw.info.role !== "assistant" ||
                   raw.info.summary ||
                   raw.info.role === "assistant" && assistantSettled(raw.info) ||
                   part.synthetic ||
@@ -644,7 +734,7 @@ export class Transcript {
                 }
                 if (part.time?.end !== undefined) {
                   this.options.reconciled?.(id, raw.info.id, part.id);
-                  return publication.observePart(
+                  return projected.observePart(
                     id,
                     raw.info.id,
                     mapStreamingShell(part),
@@ -652,7 +742,7 @@ export class Transcript {
                     true,
                   );
                 }
-                return publication.observePart(
+                return projected.observePart(
                   id,
                   raw.info.id,
                   mapStreamingShell(part),
@@ -661,14 +751,14 @@ export class Transcript {
               }),
               raw,
               owner.raw.directory,
-              snapshot,
+              snapshot || factsOnly,
             );
           },
         ),
       );
       const nativePrompt = items.findLast(isRealPrompt);
       const retention =
-        this.options.retained?.(id, upper, MESSAGE_PAGE_SIZE + 1) ?? [];
+        await this.options.retained?.(id, upper, MESSAGE_PAGE_SIZE + 1) ?? [];
       const compareEdge = (
         message: Message,
         edge: { created: number; id: string },
@@ -768,13 +858,14 @@ export class Transcript {
       signal.throwIfAborted();
       if (
         owner !== this.#baselines.get(id) ||
-        owner.epoch !== replay.clock(id).epoch
+        (capture !== undefined &&
+          capture.from.epoch !== projected?.replay.clock(id).epoch)
       ) throw new HarnessError("cursor-stale", "Message baseline was replaced");
       const older = hasRetainedContinuation
         ? encode({
           v: 1,
           session: id,
-          epoch: owner.epoch,
+          epoch: owner.nativeGeneration,
           cutoff: boundary ?? null,
           native: native ?? "",
           reuse: true,
@@ -785,7 +876,7 @@ export class Transcript {
         ? encode({
           v: 1,
           session: id,
-          epoch: owner.epoch,
+          epoch: owner.nativeGeneration,
           cutoff: boundary ?? null,
           native: page.next,
           ...(lower
@@ -794,6 +885,51 @@ export class Transcript {
           ...(snapshot ? { snapshot: true as const } : {}),
         })
         : null;
+      if (factsOnly) {
+        const prompt = metadata?.prompt;
+        const nativeRows = new Map(page.items.map(function byID(row) {
+          return [row.info.id, row] as const;
+        }));
+        owner.prompt = prompt;
+        owner.promptReady = true;
+        if (metadata?.questionTurns?.length) {
+          (owner.questionWatch ??= new QuestionTurnWatch()).seed(
+            prompt?.id,
+            metadata.questionTurns,
+          );
+        }
+        this.#next(id, owner, page.next);
+        return {
+          items: items.map(function facts(message) {
+            const raw = nativeRows.get(message.id);
+            return transcriptMessageFact(
+              message,
+              raw?.parts,
+              raw?.info.role === "assistant" && !raw.info.summary
+                ? questionStep(raw.info, partClocks(raw.parts))
+                : undefined,
+            );
+          }),
+          older: older ?? undefined,
+          page: {
+            session: sessionReadFact(session),
+            activePrompt: prompt && {
+              messageID: prompt.id,
+              agent: prompt.agent,
+              model: prompt.model,
+              variant: prompt.variant,
+            },
+            replyRanges: metadata?.boundaries.length
+              ? metadata.boundaries
+              : undefined,
+            questionSteps: metadata?.questionSteps,
+          },
+        };
+      }
+      if (!capture || !projected) {
+        throw new Error("Missing transcript publication capture");
+      }
+      const publication = projected, { replay } = projected;
       if (snapshot) {
         const sealed = capture.seal();
         if (sealed.clock.seq !== capture.from.seq) {
@@ -893,7 +1029,7 @@ export class Transcript {
         signal.throwIfAborted();
         if (
           owner !== this.#baselines.get(id) ||
-          owner.epoch !== replay.clock(id).epoch
+          capture.from.epoch !== replay.clock(id).epoch
         ) {
           throw new HarnessError(
             "cursor-stale",
@@ -954,7 +1090,7 @@ export class Transcript {
         signal.throwIfAborted();
         if (
           owner !== this.#baselines.get(id) ||
-          owner.epoch !== replay.clock(id).epoch
+          capture.from.epoch !== replay.clock(id).epoch
         ) {
           throw new HarnessError(
             "cursor-stale",
@@ -982,7 +1118,7 @@ export class Transcript {
       this.#next(id, owner, page.next);
       return result;
     } finally {
-      capture.release();
+      capture?.release();
     }
   }
 }

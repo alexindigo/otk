@@ -4,10 +4,23 @@ import {
   usageHeader,
   UsageLedger,
 } from "@otk/protocol";
+import type { UsageReadResult } from "@otk/contract";
 import type { BootstrapDb } from "./db.ts";
 import type { Messages } from "./messages.ts";
 import type { Directory } from "./directory.ts";
 import { mapMessage } from "./map.ts";
+
+/** Carry native usage without borrowing a clock from the host projection. */
+export function usageFacts(value: TurnUsageSnapshot): UsageReadResult {
+  return {
+    calls: value.calls.map(function call({ turnID: _turn, cost, ...facts }) {
+      return { ...facts, ...(cost === null ? {} : { cost }) };
+    }),
+    aggregation: value.aggregation,
+    timing: value.summary.timing,
+  };
+}
+
 export function usage(
   db: BootstrapDb,
   messages: Messages,

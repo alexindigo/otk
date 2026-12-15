@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
 import { SessionErrors } from "../errors.ts";
 import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
@@ -71,7 +74,8 @@ test("native errors outside the index window remain queryable and subscribed cle
         `data: ${JSON.stringify({ payload: { type, properties } })}\n\n`,
       ),
     );
-  const adapter = new Opencode1Adapter(
+  const adapter = withTestReports(
+    Opencode1Adapter,
     settings,
     testPublication(settings.messages),
     (input, init) => {

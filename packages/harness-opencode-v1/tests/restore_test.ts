@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import type { InstanceID, SessionID } from "@otk/contract";
 import { cfg } from "../../../tests/support/config.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import { assertEquals } from "@std/assert";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { join } from "@std/path";
 test("restore resolves its directory and posts unrevert before returning authoritative session", async () => {
   const calls: unknown[] = [];
-  const adapter = new Opencode1Adapter(
+  const backend = registration(
     {
       ...cfg(),
       harness: {
@@ -23,7 +23,6 @@ test("restore resolves its directory and posts unrevert before returning authori
       index: { days: 30 },
       messages: fixtureMessagePolicy,
     },
-    testPublication(fixtureMessagePolicy),
     (input, init) => {
       const url = new URL(String(input));
       calls.push([
@@ -42,10 +41,31 @@ test("restore resolves its directory and posts unrevert before returning authori
       ));
     },
   );
+  const call = { signal: new AbortController().signal };
+  const adapter = backend.create({
+    instanceID: "host" as InstanceID,
+    log() {},
+    report: {
+      open: function open() {
+        return { stream: "restore" };
+      },
+      close() {},
+      status() {},
+      projects() {},
+      sessions() {},
+      transcript() {},
+      requests() {},
+    },
+  });
   try {
-    const restored = await adapter.capabilities.restore!.restore("opcv1-s");
+    const { session: restored } = await adapter.capabilities!.restore!.restore!(
+      {
+        id: "opcv1-s" as SessionID,
+      },
+      call,
+    );
     // Message deletion and revert cleanup emit the same event on this harness.
-    assertEquals(Reflect.get(adapter.capabilities, "revertCommit"), undefined);
+    assertEquals(adapter.capabilities!["revert.commit"], undefined);
     assertEquals(Reflect.get(restored, "revertCommitted"), undefined);
     assertEquals(restored.revert, undefined);
     assertEquals(calls, [["/session/s", "GET", null], [
@@ -54,6 +74,6 @@ test("restore resolves its directory and posts unrevert before returning authori
       "/project",
     ], ["/session/s", "GET", null]]);
   } finally {
-    await adapter.core.stop();
+    await adapter.stop({ intent: "detach" }, call);
   }
 });

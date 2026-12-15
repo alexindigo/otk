@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OpencodeV1Config } from "./config.ts";
+import type { Call, ContractFailure } from "@otk/contract";
 import {
   boundImageResponse,
   HarnessError,
+  isSessionNotFound,
   markSessionNotFound,
   type NativeReadLane,
   type WaitForNativeRead,
@@ -21,6 +23,101 @@ import {
   type PublicFailure,
 } from "@otk/protocol";
 
+export type NativeOperation = Omit<OperationContext, "key"> & {
+  key?: Pick<OperationContext["key"], "key" | "origin">;
+};
+
+type NativeArgument<T> = T extends OperationContext ? NativeOperation : T;
+export type NativeActions<T> = {
+  [K in keyof T]: NonNullable<T[K]> extends (...args: infer A) => infer R
+    ? (...args: { [I in keyof A]: NativeArgument<A[I]> }) => R
+    : T[K];
+};
+
+export function refuseAction(code: string, reason: string): never {
+  throw new OperationFailure("rejected", code, undefined, { reason });
+}
+
+export function unknownAction(code: string): never {
+  throw new OperationFailure("unknown", code, undefined);
+}
+
+export function promptEffect(
+  operation?: NativeOperation,
+): NativeOperation | undefined {
+  if (!operation) return;
+  return {
+    ...operation,
+    async beforeEffect() {
+      await operation.beforeEffect();
+      await operation.beforePrompt?.();
+      operation.progress({ phase: "running", code: "prompt-attempted" });
+    },
+  };
+}
+
+function effectFailure(error: unknown, dispatched: boolean): ContractFailure {
+  const known = error instanceof OperationFailure ||
+    error instanceof HarnessError;
+  const absent = isSessionNotFound(error);
+  const outcome = error instanceof OperationFailure
+    ? error.outcome === "unavailable" && dispatched ? "unknown" : error.outcome
+    : dispatched
+    ? "unknown"
+    : absent || known && ["params", "unsupported"].includes(error.code)
+    ? "rejected"
+    : "unavailable";
+  return {
+    code: known ? error.code : `native.${outcome}`,
+    outcome,
+    ...(error instanceof OperationFailure &&
+      { diagnosticID: error.diagnosticID }),
+    text: known
+      ? error.facts?.reason ?? error.message
+      : "The native action could not be completed.",
+    ...(known && error.facts || absent && outcome === "rejected"
+      ? {
+        facts: {
+          ...(known && error.facts),
+          ...(absent && outcome === "rejected" && { sessionAbsent: true }),
+        },
+      }
+      : {}),
+  };
+}
+
+export async function callAction<T>(
+  call: Call,
+  invoke: (operation: NativeOperation) => Promise<T>,
+): Promise<T> {
+  const { signal, operation } = call;
+  signal.throwIfAborted();
+  let dispatched = false;
+  try {
+    return await invoke({
+      signal,
+      key: operation && { key: operation.intent, origin: operation.origin },
+      async beforeEffect() {
+        await operation?.beforeEffect();
+        signal.throwIfAborted();
+        dispatched = true;
+      },
+      async checkpoint(kind, receipt) {
+        await operation?.checkpoint({ kind, data: receipt.value });
+      },
+      progress(value) {
+        operation?.progress({ text: value.code });
+      },
+      wait<T>(until: Promise<T>) {
+        return operation?.wait({ until }) ?? until;
+      },
+    });
+  } catch (error) {
+    if (!dispatched) signal.throwIfAborted();
+    throw effectFailure(error, dispatched);
+  }
+}
+
 export interface NativeRequestOptions {
   lane: NativeReadLane;
   method?: string;
@@ -28,7 +125,7 @@ export interface NativeRequestOptions {
   query?: Record<string, string | number | undefined>;
   signal?: AbortSignal;
   classification?: "read" | "effect" | "stream";
-  operation?: OperationContext;
+  operation?: Pick<OperationContext, "signal" | "beforeEffect" | "wait">;
   maxResponseBytes?: number;
 }
 export class NativeRequestFailure extends OperationFailure {

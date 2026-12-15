@@ -183,6 +183,7 @@ function historyPart(part: Contract.PromptPartFact): Legacy.PromptPart {
     text,
     path,
     range,
+    from,
     label,
     uri,
     server,
@@ -204,7 +205,7 @@ function historyPart(part: Contract.PromptPartFact): Legacy.PromptPart {
         kind: "file",
         source: "path",
         path,
-        range,
+        range: range ?? (from === undefined ? undefined : { start: from }),
         label,
         mention,
       });

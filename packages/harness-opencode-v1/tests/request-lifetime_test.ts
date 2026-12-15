@@ -229,7 +229,8 @@ Deno.test("mutating native ports forward the context and scoped launches join ac
   }, context);
   assertEquals(fences, 1);
   const held = Promise.withResolvers<void>();
-  let received: OperationContext | undefined, completed = false;
+  let received: Parameters<Parameters<typeof shell>[2]>[3]["operation"];
+  let completed = false;
   const port = shell(client, directory, (_id, _operation, _path, options) => {
     received = options?.operation;
     return { admitted: held.promise, settled: held.promise };

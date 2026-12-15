@@ -176,7 +176,8 @@ test(`native ${nativeVersion}: project names reach summaries and survive restart
         fetcher,
         bridge,
       )
-      : new OpencodeV1Adapter(
+      : withTestReports(
+        OpencodeV1Adapter,
         {
           ...settings,
           harness: { ...settings.harness, db: oc.db, url: oc.url },

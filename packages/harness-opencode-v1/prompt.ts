@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type PromptDeliveryCapability, promptPost } from "@otk/protocol";
+import type { PromptDeliveryCapability } from "@otk/protocol";
 import { nativeModel, nativeVariant } from "./selection.ts";
 import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
 import {
   type AttachmentPolicy,
   MAX_UPLOAD_BYTES,
-  type OperationContext,
   OperationFailure,
   type PromptBlocked,
   type PromptPart,
@@ -13,7 +12,14 @@ import {
   uploadSize,
 } from "@otk/protocol";
 import { HarnessError, type PromptCapability } from "@otk/harness";
-import { type Client, HttpFailure, NativeRequestFailure } from "./client.ts";
+import {
+  type Client,
+  HttpFailure,
+  type NativeActions,
+  type NativeOperation,
+  NativeRequestFailure,
+  promptEffect,
+} from "./client.ts";
 import { Messages } from "./messages.ts";
 import type { Directory } from "./directory.ts";
 import type { RawPromptPart } from "./types.ts";
@@ -70,15 +76,18 @@ export function prompt(
     sessionID: string,
     messageID: string,
     origin?: import("@otk/protocol").RequestOrigin,
-  ) => void,
+  ) => void | Promise<void>,
   reader: Messages = new Messages(client, directory.cached),
-  dispatched: (sessionID: string, messageID: string) => boolean = () => false,
-): PromptCapability {
+  dispatched: (
+    sessionID: string,
+    messageID: string,
+  ) => boolean | Promise<boolean> = () => false,
+): NativeActions<PromptCapability> {
   const pending = new Map<string, Promise<Response>>();
   const abortNative = async (
     id: string,
     dir: string | undefined,
-    operation?: OperationContext,
+    operation?: NativeOperation,
     signal?: AbortSignal,
   ) => {
     await client.json(`/session/${encodeURIComponent(ids.decode(id))}/abort`, {
@@ -122,9 +131,9 @@ export function prompt(
           return nativeBusy(input.messageID ?? submissionID());
         }
       }
-      const origin = operation?.key.origin;
+      const origin = operation?.key?.origin;
       const messageID = input.messageID ?? submissionID();
-      submitted?.(input.sessionID, messageID, origin);
+      await submitted?.(input.sessionID, messageID, origin);
       const key = `${input.sessionID}/${messageID}`;
       const request = client.request(
         `/session/${encodeURIComponent(native)}/prompt_async`,
@@ -134,7 +143,7 @@ export function prompt(
           ...(operation
             ? {
               classification: "effect" as const,
-              operation: promptPost(operation),
+              operation: promptEffect(operation),
             }
             : {}),
           query: { directory: dir },
@@ -208,7 +217,7 @@ export function prompt(
             [...replies].some((parent) => users.has(parent))
           ) return { state: "started" };
           if (!users.has(messageID)) {
-            if (!request && !dispatched(id, messageID)) {
+            if (!request && !await dispatched(id, messageID)) {
               return { state: "absent" };
             }
             // HTTP 204 acknowledges the async handler, not the message write.
@@ -251,7 +260,7 @@ export function prompt(
 export async function mapPromptParts(
   parts: PromptPart[],
   directory: string,
-  operation?: OperationContext,
+  operation?: NativeOperation,
   policy?: AttachmentPolicy,
 ): Promise<RawPromptPart[]> {
   try {

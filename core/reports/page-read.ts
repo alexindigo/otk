@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { HarnessCore, TranscriptIngress } from "@otk/harness";
 import { HarnessError, readTranscriptPage } from "@otk/harness";
-import type { MessageFact, SessionID } from "@otk/contract";
+import type { MessagesListResult, SessionFact, SessionID } from "@otk/contract";
 import {
   compareTranscriptVersion,
   type ContentSession,
@@ -10,17 +10,18 @@ import {
 import { messageFactToMessage, type ReportBridge } from "./bridge.ts";
 import { omitUndefined } from "./capability-data.ts";
 import {
+  activePagePrompt,
   buildMessagePage,
   enrichPageTurns,
   foldCoveredCatchup,
+  pageHelperSummaries,
   pagePrompt,
   PageQuestionCut,
+  pageReplyRanges,
   pageTurnBoundaries,
 } from "./message-page.ts";
 
-export interface ReportedNativePage {
-  items: readonly MessageFact[];
-  older?: string;
+export interface ReportedNativePage extends MessagesListResult {
   session?: ContentSession;
   prompt?: MessagePage["prompt"];
   questionTurns?: MessagePage["questionTurns"];
@@ -43,6 +44,7 @@ interface PageReadOptions {
   bridge(): ReportBridge | undefined;
   read: ReadNativePage;
   session?(id: string, signal?: AbortSignal): Promise<ContentSession>;
+  presentSession?(fact: SessionFact): ContentSession;
   borrow?(id: string): () => void;
   colors?(page: MessagePage): void;
   summaries?(id: string): Parameters<typeof enrichPageTurns>[1];
@@ -99,11 +101,14 @@ export function reportedPageRead(
               function reported(body) {
                 return bridge?.messageQuestions(body);
               },
+              native.page?.questionSteps,
             );
             const cut = hadSnapshot
               ? foldCoveredCatchup(messages, catchup, questions)
               : { items: messages, prompt: pagePrompt(messages) };
-            const presentation = native.session ?? session;
+            const presentation = (native.page?.session &&
+              options.presentSession?.(native.page.session)) ??
+              native.session ?? session;
             if (!presentation) {
               throw new HarnessError(
                 "unavailable",
@@ -113,7 +118,8 @@ export function reportedPageRead(
             const page = omitUndefined(buildMessagePage({
               session: presentation,
               ...cut,
-              prompt: native.prompt ?? cut.prompt,
+              prompt: activePagePrompt(native.page) ?? native.prompt ??
+                cut.prompt,
               older: native.older,
               from: capture.from,
               clock: sealed.clock,
@@ -121,9 +127,13 @@ export function reportedPageRead(
               catchup,
               recovering,
               questionTurns: questions.turns(cut.items) ?? native.questionTurns,
-              turns: native.turns ?? pageTurnBoundaries(cut.items),
+              turns: pageReplyRanges(native.page) ?? native.turns ??
+                pageTurnBoundaries(cut.items),
             }));
-            bridge?.attachHelpers(page);
+            if (bridge) bridge.attachHelpers(page);
+            else {pageHelperSummaries(page, function noObservation() {
+                return undefined;
+              });}
             opts.publish?.(page);
             options.colors?.(page);
             return enrichPageTurns(page, options.summaries?.(id) ?? {});

@@ -7,7 +7,14 @@ import type {
   RevertCommitCapability,
   UsageCapability,
 } from "./hosted-capabilities.ts";
-import type { DirectoryCatalogCapability } from "./catalogs.ts";
+import type {
+  CatalogModelCostFact,
+  CatalogModelCostTierFact,
+  CatalogProvenanceFact,
+  CatalogProviderFact,
+  DirectoryCatalogCapability,
+  DirectoryCatalogValues,
+} from "./catalogs.ts";
 import type {
   ActivityCapability,
   CommandsCapability,
@@ -35,9 +42,11 @@ import type {
 import type {
   MessageFact,
   ModelFact,
+  QuestionStepFact,
   RequestFact,
   SelectionFact,
   SessionFact,
+  TerminalEvidenceFact,
   WorkspaceFact,
 } from "./facts.ts";
 import type { SessionID } from "./ids.ts";
@@ -77,6 +86,8 @@ export interface SessionGetResult {
 export interface SessionsListInput {
   workspace?: WorkspaceFact;
   parentID?: SessionID;
+  /** Select roots at the source, before taking a page. */
+  rootsOnly?: boolean;
   query?: string;
   cursor?: string;
   limit?: number;
@@ -86,6 +97,8 @@ export interface SessionsListInput {
 export interface SessionsListResult {
   items: readonly SessionFact[];
   cursor?: string;
+  /** Changes when the native list replaces its pagination authority. */
+  sourceGeneration?: string;
 }
 
 /** Draft 9 A5. @implementedBy otk */
@@ -122,6 +135,23 @@ export interface MessagesListInput {
 export interface MessagesListResult {
   items: readonly MessageFact[];
   older?: string;
+  page?: MessagePageFacts;
+}
+
+/** Native evidence acquired with a page, including records outside the body page. @implementedBy adapter */
+export interface MessagePageFacts {
+  session?: SessionFact;
+  activePrompt?: SelectionFact & { messageID: string };
+  replyRanges?: readonly ReplyRangeFact[];
+  questionSteps?: readonly QuestionStepFact[];
+}
+
+/** Native reply coverage. @implementedBy adapter */
+export interface ReplyRangeFact {
+  turnID: string;
+  firstID?: string;
+  lastID?: string;
+  complete: boolean;
 }
 
 /** Exact message key for repairing a reported transcript discontinuity. @implementedBy otk */
@@ -158,6 +188,7 @@ export interface SessionCreateResult {
 /** Draft 9 A6 row 1. @implementedBy otk */
 export interface SessionCreateFindInput {
   idempotencyKey: string;
+  workspace?: WorkspaceFact;
 }
 
 /** Draft 9 A6 row 1. @implementedBy adapter */
@@ -186,10 +217,26 @@ export interface SessionsLiveInput {
 // deno-lint-ignore no-empty-interface -- additional result fields are optional.
 export interface SessionsLiveResult {}
 
+/** Existing terminal evidence for one requested session. @implementedBy adapter */
+export interface SessionLiveOutcome {
+  id: SessionID;
+  parentID?: SessionID;
+  terminal?: TerminalEvidenceFact;
+}
+
+/** Draft 9 A6 row 2. @implementedBy adapter */
+export interface SessionsLiveOutcomesResult {
+  items: readonly SessionLiveOutcome[];
+}
+
 /** Draft 9 A6 row 2. When absent OTK re-reads open sessions with bounded backoff. @implementedBy adapter */
 export interface SessionsLiveCapability {
   hold?(input: SessionsLiveInput, call: Call): Promise<SessionsLiveResult>;
   release?(input: SessionsLiveInput, call: Call): Promise<SessionsLiveResult>;
+  outcomes?(
+    input: SessionsLiveInput,
+    call: Call,
+  ): Promise<SessionsLiveOutcomesResult>;
 }
 
 /** Draft 9 A6 row 4. An unrecognized part cannot be silently dropped. @implementedBy otk */
@@ -288,6 +335,8 @@ export interface PermissionsListResult {
 /** Draft 9 A13. @implementedBy otk */
 export interface PermissionReplyInput {
   requestID: string;
+  /** Original request owner, when known to the caller. */
+  ownerSessionID?: SessionID;
   optionId: string;
   note?: string;
 }
@@ -319,6 +368,13 @@ export interface SessionModelFact {
   name?: string;
   providerName?: string;
   status?: OpenValue<"alpha" | "beta" | "active" | "deprecated">;
+  variants?: string[];
+  free?: boolean;
+  contextLimit?: number;
+  releaseDate?: string;
+  cost?: CatalogModelCostFact;
+  costs?: CatalogModelCostTierFact[];
+  provenance?: CatalogProvenanceFact[];
 }
 
 /** Draft 9 A14. @implementedBy adapter */
@@ -331,6 +387,10 @@ export interface SessionModelDefault {
 export interface SessionModelsResult {
   items: readonly SessionModelFact[];
   defaults?: readonly SessionModelDefault[];
+  defaultState?: OpenValue<"configured" | "applied" | "unknown">;
+  defaultVariant?: string;
+  providers?: readonly CatalogProviderFact[];
+  provenance?: CatalogProvenanceFact[];
 }
 
 /** Draft 9 A6 row 9. @implementedBy adapter */
@@ -340,6 +400,9 @@ export interface SessionAgentFact {
   description?: string;
   color?: string;
   model?: ModelFact;
+  primary?: boolean;
+  mention?: boolean;
+  variant?: string;
 }
 
 /** Draft 9 A6 row 9. @implementedBy adapter */
@@ -347,10 +410,19 @@ export interface SessionAgentsResult {
   items: readonly SessionAgentFact[];
 }
 
+/** Native resource offers for this session's directory. @implementedBy adapter */
+export interface SessionResourcesResult {
+  items: NonNullable<NonNullable<DirectoryCatalogValues["resources"]>["value"]>;
+}
+
 /** Draft 9 A6 row 9. An absent list is not offered. @implementedBy adapter */
 export interface SessionCatalogCapability {
   models?(input: SessionCatalogInput, call: Call): Promise<SessionModelsResult>;
   agents?(input: SessionCatalogInput, call: Call): Promise<SessionAgentsResult>;
+  resources?(
+    input: SessionCatalogInput,
+    call: Call,
+  ): Promise<SessionResourcesResult>;
 }
 
 /** Draft 9 A6. Optional; detect each member separately. @implementedBy adapter */

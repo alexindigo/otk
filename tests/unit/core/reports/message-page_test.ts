@@ -7,10 +7,10 @@ import {
   buildMessagePage,
   enrichPageTurns,
   foldCoveredCatchup,
-  pageAgentColors,
   pageHelperLinks,
   PageQuestionCut,
   pageTurnBoundaries,
+  reportedAgentColors,
 } from "../../../../core/reports/message-page.ts";
 import type { MessageFact, SessionID } from "@otk/contract";
 import { knownDerived } from "@otk/protocol";
@@ -56,6 +56,28 @@ Deno.test("reported question anchors keep native call order and prompt associati
       return [turn.turnID, turn.firstID, turn.lastID, turn.calls];
     }),
     [["prompt", "reply", "reply", ["a", "b"]]],
+  );
+});
+
+Deno.test("contract page question evidence includes steps beyond the acquired bodies", function testOffPageQuestionSteps() {
+  const cut = new PageQuestionCut([], function noReplacement() {}, [{
+    messageID: "off-page",
+    turnID: "prompt",
+    timing: {
+      start: 1,
+      end: 2,
+      terminal: true,
+      source: "native",
+      busy: [],
+      waits: [],
+    },
+    questions: [{ callID: "outside" }],
+  }]);
+  assertEquals(
+    cut.turns([])?.map(function anchors(turn) {
+      return [turn.turnID, turn.firstID, turn.lastID, turn.calls];
+    }),
+    [["prompt", "off-page", "off-page", ["outside"]]],
   );
 });
 
@@ -155,14 +177,7 @@ Deno.test("reported page folds covered rows and keeps the latest real prompt", f
 
 Deno.test("reported page colors use native IDs and exclude agents not on the page", function testPageAgentColors() {
   assertEquals(
-    pageAgentColors([{
-      id: "prompt",
-      sessionID: session.id,
-      role: "user",
-      time: { created: 1 },
-      agent: "build",
-      parts: [],
-    }], [
+    reportedAgentColors(new Set(["build"]), [
       { id: "build", name: "Builder display name", color: "#aabbcc" },
       { id: "not-on-page", color: "#112233" },
     ]),

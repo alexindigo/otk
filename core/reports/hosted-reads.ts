@@ -1,4 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { SessionIdentityFact } from "@otk/contract";
+import type { SessionIdentity } from "@otk/harness";
+
+export function sessionIdentity(fact: SessionIdentityFact): SessionIdentity {
+  return {
+    id: fact.id,
+    directory: fact.workspace?.kind === "directory"
+      ? fact.workspace.path ?? ""
+      : "",
+    ...(fact.parentID !== undefined && { parentID: fact.parentID }),
+  };
+}
 import type {
   SessionID,
   UsageCallFact,

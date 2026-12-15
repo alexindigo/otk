@@ -88,3 +88,78 @@ Deno.test("reported helper inventory releases only the last exact link to a chil
   owner.clear();
   assertEquals(changes, [[child, true], [child, false]]);
 });
+
+Deno.test("unavailable helper progress notifies each live parent, never a retired or replaced link", function testUnavailableSiblings() {
+  const first = "first" as SessionID, second = "second" as SessionID;
+  const child = "helper" as SessionID, replacement = "replacement" as SessionID;
+  const patched: [SessionID, SessionID, HelperSummary["state"]][] = [];
+  const owner = new ReportedHelperProgress({
+    retain() {},
+    publish(link, summary) {
+      patched.push([link.parent, link.child, summary.state]);
+    },
+  });
+  owner.links(first, [{
+    parent: first,
+    child,
+    messageID: "reply",
+    partID: "task",
+  }]);
+  owner.links(second, [{
+    parent: second,
+    child,
+    messageID: "reply",
+    partID: "task",
+  }]);
+  owner.activity({ session: child, state: "busy" });
+  patched.length = 0;
+  owner.unavailable(child);
+  assertEquals(patched, [[first, child, "unavailable"], [
+    second,
+    child,
+    "unavailable",
+  ]]);
+  owner.links(first, []);
+  owner.links(second, [{
+    parent: second,
+    child: replacement,
+    messageID: "reply",
+    partID: "task",
+  }]);
+  patched.length = 0;
+  owner.activity({ session: child, state: "ended", at: 2 });
+  assertEquals(patched, []);
+  owner.activity({ session: replacement, state: "ended", at: 2 });
+  assertEquals(patched.length, 1);
+  assertEquals(patched[0]?.slice(0, 2), [second, replacement]);
+});
+
+Deno.test("helper link refreshes coalesce and stopping retires every parent's publication", function testHelperStop() {
+  const parent = "parent" as SessionID;
+  const other = "other" as SessionID;
+  const child = "child" as SessionID;
+  const demand: [SessionID, boolean][] = [];
+  const updates: [SessionID, number][] = [];
+  const owner = new ReportedHelperProgress({
+    retain(id, held) {
+      demand.push([id, held]);
+    },
+    publish(link, summary) {
+      updates.push([link.parent, summary.revision]);
+    },
+  });
+  const link = { parent, child, messageID: "reply", partID: "task" };
+  owner.links(parent, [link]);
+  owner.links(parent, [link]);
+  owner.links(other, [{ ...link, parent: other }]);
+  const running = { session: child, state: "busy" as const };
+  for (let index = 0; index < 100; index++) owner.activity(running);
+  assertEquals(demand, [[child, true]]);
+  assertEquals(updates, [[parent, 1], [other, 1]]);
+  owner.activity({ session: child, state: "ended", at: 3 });
+  assertEquals(updates, [[parent, 1], [other, 1], [parent, 2], [other, 2]]);
+  owner.clear();
+  owner.activity(running);
+  assertEquals(demand, [[child, true], [child, false]]);
+  assertEquals(updates.length, 4);
+});

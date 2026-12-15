@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../support/transcript-publication.ts";
 import { assert, assertEquals, assertObjectMatch } from "@std/assert";
 import { join } from "@std/path";
 import { start } from "../../main.ts";
@@ -72,7 +75,8 @@ test("@load @messages @transport idle prefetch serves the next older batch with 
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
-  const adapter = new OpencodeV1Adapter(
+  const adapter = withTestReports(
+    OpencodeV1Adapter,
     native.settings,
     testPublication(native.settings.messages),
     fetch,

@@ -75,6 +75,8 @@ export interface SessionsReport {
   remove?: SessionID[];
   complete?: SessionsComplete;
   activity?: ActivityFact[];
+  /** Current means activity lists every non-idle session of this instance. */
+  activityComplete?: { authority: ReportAuthority };
   bootstrapped?: true;
 }
 
@@ -115,6 +117,12 @@ export interface TranscriptInvalid {
   kind?: OpenValue<"edit" | "tail" | "compaction">;
 }
 
+/** Native reply timing corrected independently of the message body. @implementedBy adapter */
+export interface TranscriptClockFact {
+  message: string;
+  lastOutput: number;
+}
+
 /** Design section 2.3: updates for one session on one stream. @implementedBy adapter */
 export interface TranscriptReport {
   stream: StreamID;
@@ -131,6 +139,13 @@ export interface TranscriptReport {
   }[];
   state?: SessionStateFact;
   invalid?: TranscriptInvalid;
+  clocks?: TranscriptClockFact[];
+  /** Native reply timing or interactive step coverage changed outside this cut. */
+  metadataIncomplete?: true;
+  /** Native bodies changed even though their full values are not available. */
+  changed?: string[];
+  /** A native change arrived without an authoritative append base. */
+  repair?: TranscriptPartKey[];
   delivered?: DeliveryFact[];
 }
 

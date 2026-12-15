@@ -60,6 +60,7 @@ import { isPrompt } from "./records.ts";
 import { reportedNumber } from "./usage-values.ts";
 import { NativeReadiness } from "./readiness.ts";
 import { SessionLists } from "./session-lists.ts";
+import { hydratedFacts } from "./hydrated-facts.ts";
 import { DeliveryIndex } from "@otk/harness";
 import { scanDeliveries } from "./delivery.ts";
 
@@ -84,6 +85,7 @@ export function indexBackground(
       return Promise.resolve({ setup: config });
     },
     reads: [
+      "sessions.identities",
       "history.list",
       "history.attachments",
       "images.list",
@@ -110,6 +112,7 @@ export interface OpencodeV1DigestStorage {
   diagnostic(id: string | undefined, error: unknown): void;
 }
 export interface OpencodeV1DigestReadiness {
+  records?: import("@otk/contract").Storage;
   requestTranscript?(id: string): void;
   wait?<T>(readiness: Promise<T>, join?: boolean): Promise<T>;
   ioWait?: import("@otk/harness").WaitForNativeRead;
@@ -245,6 +248,7 @@ function emptyDelta(revision = 0): DigestDelta {
 
 /** Provider-owned, restartable scalar sink; never parses Markdown or stores bodies. */
 export class OpencodeV1DigestSink implements DigestSink {
+  readonly #hydratedFacts: ReturnType<typeof hydratedFacts>;
   readonly readers: import("@otk/harness").ProviderReaders;
   readonly #images: DigestImages;
   readonly identity = "opencode-v1";
@@ -307,6 +311,7 @@ export class OpencodeV1DigestSink implements DigestSink {
       new DigestNativeDb(file),
     readiness: OpencodeV1DigestReadiness = {},
   ) {
+    this.#hydratedFacts = hydratedFacts(readiness.records);
     this.wait = readiness.wait ?? ((value) => value);
     this.retryable = readiness.retryable ?? (() => false);
     this.#demanded = readiness.demanded;
@@ -735,14 +740,16 @@ export class OpencodeV1DigestSink implements DigestSink {
           : {}),
       };
     }
-    const questionTurns = questionTurnBoundaries(
-      [...steps.values()].flatMap((group) => group.reverse()),
+    const questionSteps = [...steps.values()].flatMap((group) =>
+      group.reverse()
     );
+    const questionTurns = questionTurnBoundaries(questionSteps);
     return {
       prompt,
       boundaries: [...boundaries.values()],
       cutoffCreated,
       ...(questionTurns.length ? { questionTurns } : {}),
+      ...(questionSteps.length ? { questionSteps } : {}),
     };
   }
   covered(
@@ -930,6 +937,7 @@ export class OpencodeV1DigestSink implements DigestSink {
         }
       }
       const added: DigestPublication[] = [];
+      const first = entries.length;
       this.storage.transaction(() => {
         for (const metadata of rows) {
           const previous = this.storage.read(metadata.id);
@@ -971,6 +979,7 @@ export class OpencodeV1DigestSink implements DigestSink {
           this.#deletions.delete(metadata.id);
         }
       });
+      await this.#hydratedFacts.remember(entries.slice(first), signal);
       await this.#publishAll(added);
       await this.wait(new Promise((resolve) => setTimeout(resolve, 0)));
     }
@@ -1163,6 +1172,15 @@ export class OpencodeV1DigestSink implements DigestSink {
         });
       }
     });
+    const admittedIDs = new Set(discovered.map(function discoveredID(item) {
+      return item.sessionID;
+    }));
+    await this.#hydratedFacts.remember(
+      rows.filter(function currentRow(row) {
+        return admittedIDs.has(row.id);
+      }),
+      signal,
+    );
     await this.#publishAll(discovered);
     current();
     if (!sql) {
@@ -1397,6 +1415,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     };
     for (let offset = 0; offset < entries.length; offset += this.policy.batch) {
       current();
+      const nativeFacts: SessionMetadata[] = [];
       this.storage.transaction(() => {
         for (
           const metadata of entries!.slice(offset, offset + this.policy.batch)
@@ -1408,6 +1427,7 @@ export class OpencodeV1DigestSink implements DigestSink {
             previous?.deleted &&
             (this.#observed.get(metadata.id) ?? 0) > admitted
           ) continue;
+          nativeFacts.push(metadata);
           const changed = previous &&
             [
               "title",
@@ -1473,6 +1493,7 @@ export class OpencodeV1DigestSink implements DigestSink {
           });
         }
       });
+      await this.#hydratedFacts.remember(nativeFacts, signal);
       await yieldChunk();
     }
     const retire = (batch: DigestSnapshot[]) =>
@@ -1530,6 +1551,9 @@ export class OpencodeV1DigestSink implements DigestSink {
     );
     for (const publication of publications) {
       current();
+      if (publication.delta.deleted) {
+        await this.#hydratedFacts.forget(publication.sessionID, signal);
+      }
       await this.storage.publish(publication);
     }
     let hints: string[] | undefined;
@@ -1590,6 +1614,8 @@ export class OpencodeV1DigestSink implements DigestSink {
     if (metadata && metadata.id !== id) {
       throw new Error("Deletion metadata identity mismatch");
     }
+    await this.#hydratedFacts.forget(id, new AbortController().signal);
+    if (connection !== this.#connection) return;
     new DeliveryIndex(
       this.storage.sql,
       "opcv1_delivery",

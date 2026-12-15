@@ -8,6 +8,8 @@ type Repair = RepairKey & {
   generation: number;
   parts: Set<string>;
   state: RepairState;
+  keyedParts?: true;
+  terminal?: true;
   controller?: AbortController;
 };
 
@@ -15,7 +17,11 @@ export interface TranscriptRepairOptions {
   policy: Pick<MessagePolicy, "recoveryconcurrency" | "recoverypending">;
   wanted(session: SessionID): boolean;
   read(key: RepairKey, signal: AbortSignal): Promise<MessageFact | undefined>;
-  apply(key: RepairKey, fact: MessageFact): boolean;
+  apply(
+    key: RepairKey,
+    fact: MessageFact,
+    parts?: ReadonlySet<string>,
+  ): boolean;
   publish(
     key: RepairKey,
     partID: string,
@@ -30,7 +36,7 @@ export interface TranscriptRepairOptions {
 export class TranscriptRepair {
   readonly #work = new Map<string, Repair>();
   readonly #overflow = new Set<SessionID>();
-  readonly #running = new Set<Promise<void>>();
+  readonly #running = new Map<string, Promise<void>>();
   #serial = 0;
 
   constructor(readonly options: TranscriptRepairOptions) {}
@@ -39,10 +45,16 @@ export class TranscriptRepair {
     return JSON.stringify([session, messageID]);
   }
 
-  request(session: SessionID, messageID: string, partID: string): void {
+  request(
+    session: SessionID,
+    messageID: string,
+    partID: string,
+    keyedParts?: true,
+  ): void {
     if (!this.options.wanted(session) || this.#overflow.has(session)) return;
     const key = this.#key({ session, messageID });
     const previous = this.#work.get(key);
+    if (previous && keyedParts) previous.keyedParts = true;
     if (previous?.parts.has(partID)) return;
     let pending = 0;
     for (const work of this.#work.values()) pending += work.parts.size;
@@ -58,10 +70,31 @@ export class TranscriptRepair {
       generation: ++this.#serial,
       parts: new Set<string>(),
       state: "recovering",
+      keyedParts,
     };
     work.parts.add(partID);
     this.#work.set(key, work);
     this.options.publish(work, partID, work.generation, work.state);
+    this.#admit();
+  }
+
+  terminal(session: SessionID, messageID: string): void {
+    if (this.#overflow.has(session)) {
+      this.options.reconcile(session);
+      return;
+    }
+    const key = this.#key({ session, messageID });
+    const work = this.#work.get(key);
+    if (!work || work.terminal) return;
+    work.controller?.abort();
+    const next: Repair = {
+      ...work,
+      terminal: true,
+      generation: ++this.#serial,
+      controller: undefined,
+    };
+    this.#work.set(key, next);
+    this.#state(next, "recovering");
     this.#admit();
   }
 
@@ -74,6 +107,22 @@ export class TranscriptRepair {
       this.#state(work, "recovering");
     }
     this.#admit();
+  }
+
+  /** A newer native fact supersedes a point read, for one part or its message. */
+  supersede(session: SessionID, messageID: string, partID?: string): void {
+    const key = this.#key({ session, messageID });
+    const work = this.#work.get(key);
+    if (!work) return;
+    if (partID !== undefined) {
+      if (!work.parts.delete(partID)) return;
+      if (work.state !== "ready") {
+        this.options.publish(work, partID, work.generation, "ready");
+      }
+      if (work.parts.size) return;
+    } else if (work.state !== "ready") this.#state(work, "ready");
+    this.#work.delete(key);
+    work.controller?.abort();
   }
 
   #state(work: Repair, state: RepairState): void {
@@ -102,15 +151,15 @@ export class TranscriptRepair {
   #admit(): void {
     for (const [key, work] of this.#work) {
       if (this.#running.size >= this.options.policy.recoveryconcurrency) break;
-      if (work.state !== "recovering" || work.controller) continue;
+      if (work.state !== "recovering" || this.#running.has(key)) continue;
       work.controller = new AbortController();
       const task = this.#read(key, work, work.controller.signal).finally(
         function settle(this: TranscriptRepair) {
-          this.#running.delete(task);
+          this.#running.delete(key);
           this.#admit();
         }.bind(this),
       );
-      this.#running.add(task);
+      this.#running.set(key, task);
     }
   }
 
@@ -118,7 +167,10 @@ export class TranscriptRepair {
     try {
       const fact = await this.options.read(work, signal);
       if (signal.aborted || this.#work.get(key) !== work) return;
-      if (fact?.id === work.messageID && this.options.apply(work, fact)) {
+      if (
+        fact?.id === work.messageID &&
+        this.options.apply(work, fact, work.keyedParts ? work.parts : undefined)
+      ) {
         this.#state(work, "ready");
       } else this.#state(work, "unavailable");
     } catch (error) {
@@ -142,6 +194,6 @@ export class TranscriptRepair {
 
   async stop(): Promise<void> {
     this.release();
-    await Promise.all([...this.#running]);
+    await Promise.all([...this.#running.values()]);
   }
 }

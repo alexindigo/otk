@@ -10,7 +10,13 @@ import {
   reduceMessage,
   withHelperProgress,
 } from "@otk/protocol";
-import type { MessageFact, SessionAgentFact, SessionID } from "@otk/contract";
+import type {
+  MessageFact,
+  MessagePageFacts,
+  QuestionStepFact,
+  SessionAgentFact,
+  SessionID,
+} from "@otk/contract";
 import { questionTurnBoundaries } from "@otk/harness";
 import type { HelperLink } from "./helper-progress.ts";
 
@@ -19,19 +25,44 @@ type Questions = MessageFact["questions"];
 /** Keep question anchors beside their exact body revision until the page cut. */
 export class PageQuestionCut {
   #steps = new Map<string, Questions>();
+  #replaced = new Set<string>();
 
   constructor(
     facts: readonly MessageFact[],
     readonly reported: (message: Message) => Questions,
+    readonly native?: readonly QuestionStepFact[],
   ) {
     for (const fact of facts) this.#steps.set(fact.id, fact.questions);
   }
 
   replace(message: Message): void {
+    this.#replaced.add(message.id);
     this.#steps.set(message.id, this.reported(message));
   }
 
   turns(items: readonly Message[]): MessagePage["questionTurns"] {
+    if (this.native?.length) {
+      const visible = new Set(items.map(function id(item) {
+        return item.id;
+      }));
+      const nativeIDs = new Set(this.native.map(function id(step) {
+        return step.messageID;
+      }));
+      const retained = this.native.flatMap((step) => {
+        if (!this.#steps.has(step.messageID)) return [step];
+        if (!visible.has(step.messageID)) return [];
+        if (!this.#replaced.has(step.messageID)) return [step];
+        const replacement = this.#steps.get(step.messageID);
+        return replacement ? [replacement] : [];
+      });
+      return questionTurnBoundaries([
+        ...retained,
+        ...items.flatMap((item) => {
+          const step = !nativeIDs.has(item.id) && this.#steps.get(item.id);
+          return step ? [step] : [];
+        }),
+      ]);
+    }
     const steps: NonNullable<Questions>[] = [];
     for (const item of items) {
       const step = this.#steps.get(item.id);
@@ -39,6 +70,28 @@ export class PageQuestionCut {
     }
     return questionTurnBoundaries(steps);
   }
+}
+
+export function activePagePrompt(
+  page?: MessagePageFacts,
+): LatestPrompt | undefined {
+  const prompt = page?.activePrompt;
+  return prompt && {
+    id: prompt.messageID,
+    agent: prompt.agent,
+    model: prompt.model &&
+      { model: prompt.model.model, provider: prompt.model.provider ?? "" },
+    variant: prompt.variant,
+  };
+}
+
+export function pageReplyRanges(
+  page?: MessagePageFacts,
+): MessagePage["turns"] | undefined {
+  return page?.replyRanges &&
+    Object.fromEntries(page.replyRanges.map(function range(boundary) {
+      return [boundary.turnID, { boundary }];
+    }));
 }
 
 export function pageHelperLinks(parent: SessionID, items: readonly Message[]) {
@@ -127,6 +180,24 @@ export function attachPageHelpers(
   });
 }
 
+/** A cold page identifies child references without opening or reading them. */
+export function pageHelperSummaries(
+  page: MessagePage,
+  known: (child: SessionID) => MessagePage["helpers"][string] | undefined,
+): void {
+  const summaries: MessagePage["helpers"] = {};
+  for (
+    const { child } of pageHelperLinks(page.sessionID as SessionID, page.items)
+  ) {
+    summaries[child] = known(child) ?? {
+      state: "unavailable",
+      revision: 0,
+      progress: { state: "unavailable" },
+    };
+  }
+  attachPageHelpers(page, summaries);
+}
+
 export function enrichPageTurns(
   page: MessagePage,
   summaries: Partial<
@@ -155,15 +226,12 @@ export function pageTurnBoundaries(
   return turns;
 }
 
-export function pageAgentColors(
-  items: readonly Message[],
+export function reportedAgentColors(
+  visible: ReadonlySet<string> | undefined,
   agents: readonly SessionAgentFact[],
 ): Record<string, AgentColor> {
-  const visible = new Set(items.flatMap(function agent(message) {
-    return "agent" in message && message.agent ? [message.agent] : [];
-  }));
   return Object.fromEntries(agents.flatMap(function color({ id, color }) {
-    return visible.has(id) && color &&
+    return (visible === undefined || visible.has(id)) && color &&
         (color === "accent" || color === "secondary" || color.startsWith("#"))
       ? [[id, color as AgentColor]]
       : [];

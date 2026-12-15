@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
@@ -18,7 +21,8 @@ function adapterFor(root: string) {
     title: "Files",
     time: { created: 1, updated: 1 },
   };
-  return new Opencode1Adapter(
+  return withTestReports(
+    Opencode1Adapter,
     settings,
     testPublication(settings.messages),
     (input) => {

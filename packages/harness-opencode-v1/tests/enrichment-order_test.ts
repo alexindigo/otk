@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../../tests/support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
@@ -72,7 +75,8 @@ test("accepted deletion retires optional reads before its digest acknowledgement
   let feed!: ReadableStreamDefaultController<Uint8Array>;
   const config = cfg();
   config.harness.db = `${await fixture()}/missing.db`;
-  const adapter = new OpencodeV1Adapter(
+  const adapter = withTestReports(
+    OpencodeV1Adapter,
     config,
     testPublication(config.messages),
     (input, init) => {
@@ -198,7 +202,8 @@ test("held optional completion read cannot hold another session's ordered author
   };
   const config = cfg();
   config.harness.db = `${await fixture()}/missing.db`;
-  const adapter = new OpencodeV1Adapter(
+  const adapter = withTestReports(
+    OpencodeV1Adapter,
     config,
     testPublication(config.messages),
     fetcher,
