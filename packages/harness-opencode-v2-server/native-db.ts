@@ -24,6 +24,58 @@ const required = {
     "time_updated",
   ],
 };
+
+/** Detect whether a table has a non-partial index starting with the given column prefix. */
+export function hasIndexPrefix(
+  db: Pick<DatabaseSync, "prepare">,
+  table: string,
+  prefix: readonly string[],
+): boolean {
+  const indexes = db.prepare(
+    `PRAGMA index_list("${table.replaceAll('"', '""')}")`,
+  )
+    .all();
+  for (const index of indexes) {
+    if (Number(index.partial) === 1 || typeof index.name !== "string") continue;
+    const cols = db.prepare(
+      `PRAGMA index_info("${index.name.replaceAll('"', '""')}")`,
+    ).all().map((row) => String(row.name));
+    if (
+      cols.length >= prefix.length &&
+      prefix.every((name, i) => cols[i] === name)
+    ) return true;
+  }
+  return false;
+}
+
+/** Narrow non-idle root candidates before probing session_message for shell terminals. */
+export function shellRootCandidateSql(options: {
+  legacySessions: boolean;
+  eventSequences: boolean;
+}): string {
+  const guards = ["s.parent_id IS NULL"];
+  if (options.legacySessions) {
+    guards.push(
+      "NOT EXISTS(SELECT 1 FROM session old WHERE old.id=s.id AND old.time_created=s.time_created AND old.directory=s.directory)",
+    );
+  }
+  if (options.eventSequences) {
+    guards.push(
+      "EXISTS(SELECT 1 FROM event_sequence es WHERE es.aggregate_id=s.id AND es.seq>1)",
+    );
+  }
+  return guards.join(" AND ");
+}
+
+/** Prefer a (session_id, time_created) index when present so idle lookups seek one timestamp. */
+export function idleMessagePredicateSql(
+  hasMessageTimeIndex: boolean,
+): string {
+  return hasMessageTimeIndex
+    ? "FROM session_message m WHERE m.session_id=s.id AND m.time_created=s.time_idle AND +m.type='idle'"
+    : "FROM session_message m WHERE m.session_id=s.id AND m.type='idle' AND m.time_created=s.time_idle";
+}
+
 /** Read-only native metadata owner; the application opens it in the digest worker.
  * Never creates or migrates native data. */
 export class V2NativeDb {
@@ -32,6 +84,9 @@ export class V2NativeDb {
   readonly columns: Set<string>;
   readonly messageClocks: boolean;
   readonly messageIDs: boolean;
+  readonly hasMessageTimeIndex: boolean;
+  readonly legacySessions: boolean;
+  readonly eventSequences: boolean;
   readonly worktreeColumns: Set<string>;
   constructor(
     readonly file: string,
@@ -68,6 +123,24 @@ export class V2NativeDb {
       this.messageClocks = ["session_id", "seq", "type", "time_created", "data"]
         .every((name) => messages.has(name));
       this.messageIDs = messages.has("id");
+      this.hasMessageTimeIndex = this.messageClocks &&
+        hasIndexPrefix(db, "session_message", ["session_id", "time_created"]);
+      const legacy = new Set(
+        db.prepare("PRAGMA table_info(session)").all().map((row) =>
+          String(row.name)
+        ),
+      );
+      this.legacySessions = ["id", "directory", "time_created"].every((name) =>
+        legacy.has(name)
+      );
+      const sequences = new Set(
+        db.prepare("PRAGMA table_info(event_sequence)").all().map((row) =>
+          String(row.name)
+        ),
+      );
+      this.eventSequences = ["aggregate_id", "seq"].every((name) =>
+        sequences.has(name)
+      );
       this.worktreeColumns = new Set(
         db.prepare("PRAGMA table_info(worktree)").all().map((row) =>
           String(row.name)
@@ -98,8 +171,7 @@ export class V2NativeDb {
   #projection(): string {
     const idleRecords = this.messageClocks && this.columns.has("time_idle") &&
       this.columns.has("idle_outcome");
-    const idleAtTerminal =
-      "FROM session_message m WHERE m.session_id=s.id AND m.type='idle' AND m.time_created=s.time_idle";
+    const idleAtTerminal = idleMessagePredicateSql(this.hasMessageTimeIndex);
     return "s.id,s.parent_id,s.directory,s.project_id,s.time_created,s.time_updated," +
       sessionRecencySql(this.columns, this.messageClocks) +
       " AS activity_time," +
@@ -261,8 +333,12 @@ export class V2NativeDb {
     const idleQualified = hasIdle
       ? "(coalesce(s.time_idle,0)>0 AND coalesce(s.idle_outcome,'') IN ('succeeded','failed','interrupted'))"
       : "0";
+    const shellCandidate = shellRootCandidateSql({
+      legacySessions: this.legacySessions,
+      eventSequences: this.eventSequences,
+    });
     const shellQualified = this.messageClocks
-      ? "(s.parent_id IS NULL AND EXISTS(SELECT 1 FROM session_message m WHERE m.session_id=s.id AND m.type='shell' AND json_valid(m.data) AND json_extract(m.data,'$.time.completed')>0))"
+      ? `(${shellCandidate} AND EXISTS(SELECT 1 FROM session_message m WHERE m.session_id=s.id AND m.type='shell' AND json_valid(m.data) AND json_extract(m.data,'$.time.completed')>0))`
       : "0";
     const whereClause = keyset
       ? `WHERE ${keyset} AND (${idleQualified} OR ${shellQualified})`
@@ -270,8 +346,7 @@ export class V2NativeDb {
     const terminalExpr = this.messageClocks
       ? `CASE WHEN s.parent_id IS NULL THEN coalesce((SELECT json_extract(m.data,'$.time.completed') FROM session_message m WHERE m.session_id=s.id AND m.type='shell' AND json_valid(m.data) AND json_extract(m.data,'$.time.completed')>0 ORDER BY m.seq DESC LIMIT 1),0) ELSE 0 END`
       : "0";
-    const idleAtTerminal =
-      "FROM session_message m WHERE m.session_id=s.id AND m.type='idle' AND m.time_created=s.time_idle";
+    const idleAtTerminal = idleMessagePredicateSql(this.hasMessageTimeIndex);
     const idleRecords = this.messageClocks && hasIdle;
     const scalarClocks = [
       "coalesce(s.time_created,0)",

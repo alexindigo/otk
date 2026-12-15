@@ -1128,7 +1128,7 @@ export class OpencodeV2ServerAdapter implements Harness {
     entry: SessionMetadata,
     errors = this.#errors.snapshot(entry.id),
     current?: () => boolean,
-    options?: { deliveryJoined?: boolean; deferBackfill?: Set<string> },
+    options?: { deliveryJoined?: boolean },
   ): void {
     if (!this.#sink) return;
     const terminal = latestTerminal(
@@ -1196,12 +1196,8 @@ export class OpencodeV2ServerAdapter implements Harness {
       entry.parentID && terminal.terminal && !covered &&
       !this.#deliveryParents.has(entry.parentID)
     ) {
-      if (options?.deferBackfill) {
-        options.deferBackfill.add(entry.parentID);
-      } else {
-        this.#deliveryParents.add(entry.parentID);
-        this.#deliveries?.request(entry.parentID);
-      }
+      this.#deliveryParents.add(entry.parentID);
+      this.#deliveries?.request(entry.parentID);
     }
   }
   #publishMetadata(
@@ -1361,7 +1357,7 @@ export class OpencodeV2ServerAdapter implements Harness {
   #merge(
     row: SessionMetadata,
     active?: () => boolean,
-    options?: { deliveryJoined?: boolean; deferBackfill?: Set<string> },
+    options?: { deliveryJoined?: boolean },
   ): void {
     const current = this.#cache.row(row.id);
     if (current && current.timeUpdated > row.timeUpdated) {
@@ -2052,10 +2048,8 @@ export class OpencodeV2ServerAdapter implements Harness {
     const digest = this.digest;
     const budget = this.#startupBudget();
     const current = () => !signal.aborted && generation === this.#generation;
-    const deferredBackfill = new Set<string>();
     const historyOptions = {
       deliveryJoined: true,
-      deferBackfill: deferredBackfill,
     };
     const apply = (rows: readonly SessionMetadata[]) => {
       if (!current()) return;
@@ -2144,12 +2138,6 @@ export class OpencodeV2ServerAdapter implements Harness {
         stream: this.#reportStream,
         bootstrapped: true,
       });
-    }
-    for (const parentID of deferredBackfill) {
-      if (!this.#deliveryParents.has(parentID)) {
-        this.#deliveryParents.add(parentID);
-        this.#deliveries?.request(parentID);
-      }
     }
     this.phase?.("v2-inventory-idle");
   }
