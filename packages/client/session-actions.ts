@@ -525,12 +525,17 @@ export function createSessionActions(o: {
     if (resources.entry(target.sidecarId, target.sessionID)?.deleted) {
       throw new Error("This session was deleted from the agent service");
     }
-    return await resources.inbox(target.sidecarId).act(path, () => {
-      if (resources.entry(target.sidecarId, target.sessionID)?.deleted) {
-        throw new Error("This session was deleted from the agent service");
-      }
-      return action(path);
-    }, visit);
+    return await resources.inbox(target.sidecarId).act(
+      path,
+      () => {
+        if (resources.entry(target.sidecarId, target.sessionID)?.deleted) {
+          throw new Error("This session was deleted from the agent service");
+        }
+        return action(path);
+      },
+      visit,
+      target.sessionID,
+    );
   };
   const writes = createSessionWrites({
     connection: (id) => resources.sidecars.connection(id),
@@ -1163,7 +1168,11 @@ export function createSessionActions(o: {
               ? rpc.call("session.abort", {
                 sessionID: target.sessionID,
                 recoverOutbox: true,
-              }, { owner: target.sessionID }).then(() => {})
+              }, { owner: target.sessionID }).then(() => {
+                void resources.inbox(target.sidecarId)
+                  .acknowledgeIfUnseen(target.sessionID)
+                  .catch(() => {});
+              })
               : actions.abort(target);
             initial = abort.then(
               () => ({ status: "fulfilled", value: undefined }),
@@ -1392,6 +1401,11 @@ export function createSessionActions(o: {
         },
         (send) => act(target, send),
       );
+      if (asking !== target.sessionID) {
+        void resources.inbox(target.sidecarId)
+          .acknowledgeIfUnseen(asking)
+          .catch(() => {});
+      }
     },
     location(target, id) {
       const value = resources.entry(target.sidecarId, id);

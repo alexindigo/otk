@@ -1239,3 +1239,126 @@ Deno.test("addendum 6: a typed refusal ends a Send as Not sent with its reason a
     f.resources.stop();
   }
 });
+
+Deno.test("2.314 explicit session actions acknowledge an unseen finish", async () => {
+  const f = shellFixture();
+  f.reply((_id, method, params) =>
+    method === "session.outbox.enqueue"
+      ? ledgerReceipt(params)
+      : Promise.resolve(null)
+  );
+  f.entries("local", [
+    shellEntry("selected", "/p"),
+    shellEntry("child", "/p", "selected"),
+  ]);
+  let snapshotRevision = 0;
+  const publishUnseen = (
+    sessionID: string,
+    terminal: number,
+    runID?: string,
+  ) => {
+    const counts = { working: 0, blocked: 0, finished: 1, unseen: 1 };
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      generation: "unseen",
+      revision: snapshotRevision++,
+      summaryRevision: 0,
+      inbox: {
+        ...f.resources.inbox("local").state.inbox,
+        entities: {
+          [entityKey("session", sessionID)]: {
+            id: sessionID,
+            kind: "session",
+            state: "finished",
+            previous: "working",
+            terminal,
+            ...(runID ? { runID } : {}),
+            counts,
+            evidence: {
+              work: false,
+              permissions: 0,
+              questions: 0,
+              descendants: { working: 0, blocked: 0, finished: 0, unseen: 0 },
+            },
+          },
+        },
+      },
+    });
+  };
+  const { attention } = f.resources.sidecars.connection("local");
+  attention.receive({
+    op: "permission.upsert",
+    request: {
+      id: "perm-1",
+      sessionID: "selected",
+      title: "Run check",
+      kind: "bash",
+      time: 0,
+      patterns: [],
+      alwaysPatterns: [],
+      options: standardPermissionOptions,
+      detail: { kind: "bash", command: "echo ok" },
+    },
+  });
+  attention.receive({
+    op: "question.upsert",
+    request: { id: "q-1", sessionID: "selected", questions: [] },
+  });
+  const actions = client.createSessionActions(f);
+  const seenCalls = () => f.calls.filter((call) => call[1] === "sessions.seen");
+  const flush = async () => {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  };
+  try {
+    // 1. Prompt send acknowledges root unseen finish.
+    publishUnseen("selected", 701);
+    f.calls.length = 0;
+    const promptOutcome = await actions.prompt(
+      [{ kind: "text", text: "Thanks, next step" }],
+      {},
+    );
+    assertEquals(promptOutcome.kind, "accepted");
+    await flush();
+    assertEquals(seenCalls(), [
+      ["local", "sessions.seen", { sessionID: "selected", terminal: 701 }],
+    ]);
+
+    // 2. Abort acknowledges unseen finish (including child runID).
+    publishUnseen("child", 702, "run-child-702");
+    f.calls.length = 0;
+    await actions.abort({ sidecarId: "local", sessionID: "child" });
+    await flush();
+    assertEquals(seenCalls(), [
+      ["local", "sessions.seen", {
+        sessionID: "child",
+        terminal: 702,
+        runID: "run-child-702",
+      }],
+    ]);
+
+    // 3. Permission reply acknowledges unseen finish.
+    publishUnseen("selected", 703);
+    f.calls.length = 0;
+    await actions.permission({
+      sessionID: "selected",
+      requestID: "perm-1",
+      optionId: "once",
+    });
+    await flush();
+    assertEquals(seenCalls(), [
+      ["local", "sessions.seen", { sessionID: "selected", terminal: 703 }],
+    ]);
+
+    // 4. Question reply acknowledges unseen finish.
+    publishUnseen("selected", 704);
+    f.calls.length = 0;
+    await actions.question({ requestID: "q-1", answers: [] });
+    await flush();
+    assertEquals(seenCalls(), [
+      ["local", "sessions.seen", { sessionID: "selected", terminal: 704 }],
+    ]);
+  } finally {
+    actions.dispose();
+    f.resources.stop();
+  }
+});

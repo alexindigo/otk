@@ -147,6 +147,42 @@ export interface ShellView {
   connected: boolean;
   finish: number;
   runID?: string;
+  /** Authoritative server verdict (`EntityState.counts.unseen > 0`). */
+  unseen?: boolean;
+}
+
+export interface SeenAcknowledgementToken {
+  key: string;
+  finish: number;
+  runID?: string;
+}
+
+/** Decide whether the viewed session needs a `sessions.seen` acknowledgement.
+ * Prefers the server's authoritative `unseen` verdict when supplied and skips
+ * duplicates while an identical acknowledgement is already in flight. */
+export function needsSeenAcknowledgement(input: {
+  key: string;
+  finish: number;
+  runID?: string;
+  unseen?: boolean;
+  viewedFinish: number;
+  viewedRun?: string;
+  acknowledging?: SeenAcknowledgementToken;
+}): boolean {
+  const { acknowledging } = input;
+  if (
+    acknowledging &&
+    acknowledging.key === input.key &&
+    acknowledging.finish === input.finish &&
+    acknowledging.runID === input.runID
+  ) {
+    return false;
+  }
+  if (input.unseen !== undefined) {
+    return input.unseen && input.finish > 0;
+  }
+  return input.finish > input.viewedFinish ||
+    Boolean(input.runID && input.runID !== input.viewedRun);
 }
 type WaitingIdentity = Pick<PendingTaskMember, "id" | "target">;
 
@@ -268,7 +304,8 @@ export function createShellNavigation(o: {
     viewed = "",
     viewedFinish = 0,
     viewedRun: string | undefined,
-    viewedRevisit = 0;
+    viewedRevisit = 0,
+    acknowledging: SeenAcknowledgementToken | undefined;
   type DeletedRecovery = { source: LocalPromptRecord; signal: AbortSignal };
   type PendingCreation = {
     row: PendingTaskMember;
@@ -2194,7 +2231,10 @@ export function createShellNavigation(o: {
         ) {
           observeProject(target, value.connected);
           resolveProject();
-        } else viewed = "";
+        } else {
+          viewed = "";
+          acknowledging = undefined;
+        }
         return;
       }
       // Scope/row readiness belongs to the accepted metadata index. Transcript
@@ -2228,8 +2268,10 @@ export function createShellNavigation(o: {
           });
         }
       }
+      const seenDirectory = value.directory ??
+        (value.unseen !== undefined ? indexed?.directory : undefined);
       if (
-        !value.directory || value.loading ||
+        !seenDirectory || value.loading ||
         value.settings || !value.connected
       ) {
         return;
@@ -2238,21 +2280,46 @@ export function createShellNavigation(o: {
         key = sessionKey(target.sidecarId, target.sessionID);
       if (viewed !== key || viewedRevisit !== store.state.revisit) {
         viewed = key;
-        viewedFinish = value.finish;
-        viewedRun = value.runID;
+        viewedFinish = 0;
+        viewedRun = undefined;
         viewedRevisit = store.state.revisit;
+        const token: SeenAcknowledgementToken = {
+          key,
+          finish: value.finish,
+          runID: value.runID,
+        };
+        acknowledging = token;
         void resources.inbox(target.sidecarId).openSession(
           target.sessionID,
-          value.directory,
+          seenDirectory,
           value.finish,
-        ).catch(fail);
+        ).then(() => {
+          if (viewed === key && value.finish >= viewedFinish) {
+            viewedFinish = value.finish;
+            viewedRun = value.runID;
+          }
+        }, fail).finally(() => {
+          if (acknowledging === token) acknowledging = undefined;
+        });
       } else if (
-        value.finish > viewedFinish || value.runID && value.runID !== viewedRun
+        needsSeenAcknowledgement({
+          key,
+          finish: value.finish,
+          runID: value.runID,
+          unseen: value.unseen,
+          viewedFinish,
+          viewedRun,
+          acknowledging,
+        })
       ) {
         const presence = o.presence();
         if (presence.focused && presence.visible) {
-          viewedFinish = value.finish;
-          viewedRun = value.runID;
+          const token: SeenAcknowledgementToken = {
+            key,
+            finish: value.finish,
+            runID: value.runID,
+          };
+          acknowledging = token;
           void resources.sidecars.connection(target.sidecarId).rpc.call(
             "sessions.seen",
             {
@@ -2260,7 +2327,14 @@ export function createShellNavigation(o: {
               terminal: value.finish,
               ...(value.runID ? { runID: value.runID } : {}),
             },
-          ).catch(fail);
+          ).then(() => {
+            if (viewed === key && value.finish >= viewedFinish) {
+              viewedFinish = value.finish;
+              viewedRun = value.runID;
+            }
+          }, fail).finally(() => {
+            if (acknowledging === token) acknowledging = undefined;
+          });
         }
       }
     },
@@ -2268,6 +2342,7 @@ export function createShellNavigation(o: {
     stop() {
       recoveryController?.abort();
       advanceIntent();
+      acknowledging = undefined;
       committedPane = undefined;
       navigation.stop();
       releaseHistory();

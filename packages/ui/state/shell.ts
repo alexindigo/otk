@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { downloadCheckpoint } from "../download.ts";
+import {
+  createShellPresence,
+  livePresence,
+  type PresenceSnapshot,
+} from "./presence.ts";
+export { createShellPresence, livePresence, type PresenceSnapshot };
 import { entityKey, errorMessage, randomID } from "@otk/protocol";
 import {
   type BranchHistory,
@@ -699,17 +705,10 @@ export function createShellState(
   // One presence owner: navigation reads it to gate finish acknowledgement,
   // and the view effect below tracks it, so regaining presence re-observes
   // the visible session and acknowledges a finish learned while away.
-  const [visible, setVisible] = createSignal(
-    document.visibilityState === "visible",
-  );
-  const [focused, setFocused] = createSignal(document.hasFocus());
-  const observePresence = () => {
-    setVisible(document.visibilityState === "visible");
-    setFocused(document.hasFocus());
-  };
-  document.addEventListener("visibilitychange", observePresence);
-  globalThis.addEventListener("focus", observePresence);
-  globalThis.addEventListener("blur", observePresence);
+  const presence = createShellPresence();
+  document.addEventListener("visibilitychange", presence.observe);
+  globalThis.addEventListener("focus", presence.observe);
+  globalThis.addEventListener("blur", presence.observe);
   const navigation = createShellNavigation({
     resources,
     actions,
@@ -717,7 +716,7 @@ export function createShellState(
     drafts,
     session,
     factory: solidState,
-    presence: () => ({ focused: focused(), visible: visible() }),
+    presence: presence.read,
     confirm: o.confirm,
     forkReplyTime: o.forkReplyTime,
     reportOperation: o.reportOperation,
@@ -801,9 +800,9 @@ export function createShellState(
     (target) => branchHistory.select(target),
   );
   onCleanup(() => {
-    document.removeEventListener("visibilitychange", observePresence);
-    globalThis.removeEventListener("focus", observePresence);
-    globalThis.removeEventListener("blur", observePresence);
+    document.removeEventListener("visibilitychange", presence.observe);
+    globalThis.removeEventListener("focus", presence.observe);
+    globalThis.removeEventListener("blur", presence.observe);
     transcriptScopes.stop();
     actions.dispose();
   });
@@ -816,8 +815,7 @@ export function createShellState(
     screen: !navigation.state.settings,
   }), (value) => transcriptScopes.update(value));
   createEffect(() => {
-    focused();
-    visible();
+    presence.track();
     void navigation.state.revisit;
     void navigation.state.destinationLoad;
     // Reading an earlier branch is not viewing the live session's terminal.
@@ -832,12 +830,15 @@ export function createShellState(
       );
     return {
       selected,
-      directory: selected ? data?.directory : project?.directory,
+      directory: selected
+        ? (data?.directory ?? actions.selectedEntry()?.directory)
+        : project?.directory,
       loading: session.state.loading,
       settings: navigation.state.settings,
       connected: !!sidecar && resources.connected(sidecar),
       finish: run?.terminal ?? 0,
       runID: run?.runID,
+      unseen: (run?.counts.unseen ?? 0) > 0,
     };
   }, (value) => {
     if (value) navigation.observeView(value);
@@ -874,7 +875,15 @@ export function createShellState(
   return {
     reload,
     textSize,
-    interact: transcriptScopes.interact,
+    interact() {
+      const selected = session.state.selection;
+      const run = selected &&
+        resources.entities(selected.sidecarId).get(
+          entityKey("session", selected.sessionID),
+        );
+      presence.reconcile((run?.counts.unseen ?? 0) > 0);
+      transcriptScopes.interact();
+    },
     listInteraction: listScopes.get,
     disclosures,
     work,
