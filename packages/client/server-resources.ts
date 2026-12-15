@@ -367,6 +367,16 @@ export interface ServerResources {
     target: import("@otk/protocol").ProgramContainerAction,
   ): Promise<void>;
   applyExecutionTemplate(sidecarId: string, instance: string): Promise<void>;
+  upgradeExecutionContainer(
+    sidecarId: string,
+    instance: string,
+  ): Promise<{ drainID: string; targetInstance?: string }>;
+  drainExecutionContainer(
+    sidecarId: string,
+    instance: string,
+    target?: string,
+  ): Promise<{ drainID: string; targetInstance: string }>;
+  cancelExecutionDrain(sidecarId: string, instance: string): Promise<void>;
   setPreference(
     key: keyof Preferences,
     value: unknown,
@@ -2003,6 +2013,24 @@ export function createServerResources(o: {
     async applyExecutionTemplate(sidecarId, instance) {
       await sidecars.connection(sidecarId).rpc.call(
         "programs.container.applyTemplate",
+        { instance },
+      );
+    },
+    upgradeExecutionContainer(sidecarId, instance) {
+      return sidecars.connection(sidecarId).rpc.call(
+        "programs.container.upgrade",
+        { instance },
+      );
+    },
+    drainExecutionContainer(sidecarId, instance, target) {
+      return sidecars.connection(sidecarId).rpc.call(
+        "programs.container.drain",
+        target ? { instance, target } : { instance },
+      );
+    },
+    async cancelExecutionDrain(sidecarId, instance) {
+      await sidecars.connection(sidecarId).rpc.call(
+        "programs.container.cancelDrain",
         { instance },
       );
     },

@@ -23,12 +23,21 @@ export class IndexStore extends SessionIndex {
     native: string,
   ) => string;
   #owners?: OwnershipMap;
+  #stopTransfer?: () => void;
   #defaultInstance = "";
   get defaultInstance(): string {
     return this.#defaultInstance;
   }
   bindProjectOwners(owners: OwnershipMap, defaultInstance: string): void {
-    this.#owners = owners;
+    if (this.#owners !== owners) {
+      this.#stopTransfer?.();
+      this.#owners = owners;
+      this.#stopTransfer = owners.observeTransfer(
+        (ids, fromInstance, toInstance) => {
+          this.transferOwner(ids, fromInstance, toInstance);
+        },
+      );
+    }
     this.#defaultInstance = defaultInstance;
   }
   projectInstance(id: string): string {
@@ -345,7 +354,12 @@ export class IndexStore extends SessionIndex {
     ) {
       this.#inventoryChanged = true;
     }
-    if (!delta) this.hierarchy.entry(entry);
+    if (!delta) {
+      this.hierarchy.entry(entry);
+      if (previous && entry.owner !== previous.owner) {
+        this.hierarchy.invalidate();
+      }
+    }
     if (
       !delta ||
       JSON.stringify(entry.deleted) !== JSON.stringify(previous?.deleted)

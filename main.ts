@@ -42,6 +42,7 @@ import {
   createDockerHarness,
   createDockerProfile,
   dockerConfigForProfile,
+  dockerPaths,
   type DockerProfile,
   editPathOverrides,
   effectiveContainerPaths,
@@ -50,6 +51,7 @@ import {
   loadContainerTemplates,
   type LoadedContainerTemplate,
   mergePathOverrides,
+  promoteDockerProfile,
   protectedContainerPaths,
   recordedDockerConfig,
   recordedDockerProfiles,
@@ -228,6 +230,7 @@ export async function start(
           : "Cannot resolve container paths";
       }
     },
+    normalize: normalizePath,
   };
   phase?.("templates-loaded");
   const selected = await selectHarness(cfg.harness, env, signal);
@@ -257,6 +260,7 @@ export async function start(
       statePath: cfg.state.path,
       attachOnly: true,
       async initialConfig() {
+        templates = await loadContainerTemplates(env);
         const choice = findTemplate(profile.templateSnapshot.name);
         const overrides = programContainers.pathOverrides({
           instance: profile.key,
@@ -373,6 +377,13 @@ export async function start(
       generation: profile.generation,
       template: profile.templateSnapshot.name,
       templateLabel: profile.templateSnapshot.label,
+      staged: profile.staged,
+      privateHome: dockerPaths(descriptor.docker).home,
+      ...(profile.key === OTHER_CONTAINER_PROGRAM ? {} : {
+        promoteProfile: async () => {
+          await promoteDockerProfile(profile);
+        },
+      }),
     }, recorded);
   }
   const programContainers: ProgramContainerRuntime =
@@ -380,7 +391,8 @@ export async function start(
       SHIPPED_TEMPLATE.name,
       templates.map(programTemplate),
       undefined,
-      async ({ scope, template }, generation, signal, paths) => {
+      async ({ scope, template }, generation, signal, paths, options) => {
+        templates = await loadContainerTemplates(env);
         const choice = findTemplate(template);
         let recipe = choice.template;
         try {
@@ -406,6 +418,9 @@ export async function start(
           generation,
           cfg.state.path,
           env,
+          undefined,
+          undefined,
+          options?.staged ? { staged: true } : undefined,
         );
         signal.throwIfAborted();
         paths?.materialize(profile.key);

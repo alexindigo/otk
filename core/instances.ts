@@ -68,15 +68,19 @@ type ContainerState = ContainerTemplateStatus & {
   failure?: PublicFailure;
   existingSessionsOnly?: boolean;
 };
-type TranscriptPort = Pick<
-  TranscriptPublication,
-  | "bindRetention"
-  | "retain"
-  | "rawPage"
-  | "heldPreview"
-  | "ownerLost"
-  | "sessionEnded"
->;
+type TranscriptPort =
+  & Pick<
+    TranscriptPublication,
+    | "bindRetention"
+    | "retain"
+    | "rawPage"
+    | "heldPreview"
+    | "ownerLost"
+    | "sessionEnded"
+  >
+  & Partial<
+    Pick<TranscriptPublication, "release" | "resetClock" | "invalidate">
+  >;
 
 /** One adapter lifetime, irrespective of native connect/reconnect state. */
 export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
@@ -97,6 +101,16 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   trackNativeEffect(owner: string, sessionID?: string): () => void {
     this.#effects.set(owner, sessionID ?? owner);
     return () => this.#effects.delete(owner);
+  }
+
+  /** Whether any tracked native effect is active for a session ID or owner. */
+  hasActiveEffect(sessionOrOwner?: string): boolean {
+    if (sessionOrOwner === undefined) return this.#effects.size > 0;
+    if (this.#effects.has(sessionOrOwner)) return true;
+    for (const value of this.#effects.values()) {
+      if (value === sessionOrOwner) return true;
+    }
+    return false;
   }
 
   async maintainContainer(work: () => Promise<void>): Promise<void> {
@@ -276,6 +290,14 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
     if (this.#status !== "idle" && this.publication().active()) {
       this.transcript?.sessionEnded(id, state);
     }
+  }
+
+  /** Strictly per-session publication reset when one session leaves this owner. */
+  releaseSessionTranscript(id: string): void {
+    if (!id) return;
+    this.transcript?.release?.(id);
+    this.transcript?.resetClock?.(id);
+    this.transcript?.invalidate?.(id);
   }
 
   /** Register cleanup before an upgrade can acquire any adapter resource. */

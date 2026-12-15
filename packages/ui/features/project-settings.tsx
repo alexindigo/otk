@@ -33,6 +33,7 @@ import {
   ExecutionPicker,
   ProfileStatus,
 } from "./execution-cells.tsx";
+import { useShellPorts } from "../shell/context.tsx";
 import {
   ownedAction,
   useCommandPorts,
@@ -177,12 +178,17 @@ function ConflictReview(props: {
 }
 
 function ProjectExecutionSlot(props: DialogProps<ProjectSettingsInput>) {
+  const shell = useShellPorts();
   return (
     <Show when={props.input.settings.execution}>
       {(editor) => (
         <ProjectExecution
           editor={editor()}
           openPrograms={() => props.requestDismiss(props.input.openPrograms)}
+          onOpenDrain={(profile) =>
+            props.requestDismiss(() =>
+              shell?.openContainerDrain?.(props.input.sidecarId, profile)
+            )}
         />
       )}
     </Show>
@@ -247,7 +253,11 @@ function ProjectSigningSlot(
 }
 
 function ProjectExecution(
-  props: { editor: ExecutionEditor; openPrograms(): void },
+  props: {
+    editor: ExecutionEditor;
+    openPrograms(): void;
+    onOpenDrain?(profile: import("@otk/protocol").ExecutionProfile): void;
+  },
 ) {
   const editor = props.editor;
   const { commands } = useCommandPorts();
@@ -331,6 +341,7 @@ function ProjectExecution(
                     profile={editor.programs.profile(
                       editor.project?.targetProfile,
                     )}
+                    onOpenDrain={props.onOpenDrain}
                   />
                 </Show>
               }
@@ -357,6 +368,7 @@ function ProjectExecution(
                       editor.inherited?.targetProfile,
                     )}
                     project={{ id: editor.projectID, name: editor.name }}
+                    onOpenDrain={props.onOpenDrain}
                   />
                 </Show>
               }

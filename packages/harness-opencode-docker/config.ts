@@ -42,6 +42,7 @@ export interface DockerProfile {
   readonly dataDir: string;
   readonly generation: number;
   readonly install?: string;
+  readonly staged?: boolean;
 }
 
 const profileKey = /^p-[a-f0-9]{20}$/;
@@ -102,8 +103,10 @@ export async function createDockerProfile(
   env: DockerEnvironment,
   runner: PodmanRunner = runPodman,
   nextID: () => string = shortID,
+  options?: { staged?: boolean },
 ): Promise<DockerProfile> {
   const record = profileRecord(owner, generation);
+  const staged = options?.staged === true ? { staged: true as const } : {};
   const home = absolute("HOME", env.HOME ?? "");
   const root = join(storageRoot(home, env), "instances");
   const templateSnapshot = resolveTemplatePaths(
@@ -142,11 +145,12 @@ export async function createDockerProfile(
         schema: 1,
         key,
         ...record,
+        ...staged,
         install,
         templateSnapshot,
       }),
     );
-    return { key, ...record, install, templateSnapshot, dataDir };
+    return { key, ...record, ...staged, install, templateSnapshot, dataDir };
   }
 }
 
@@ -170,12 +174,16 @@ export async function loadDockerProfile(
     if (!stat.isFile || (stat.mode! & 0o077) !== 0) throw new Error();
     const saved = JSON.parse(await Deno.readTextFile(file));
     const install = installation(statePath);
-    if (saved.schema !== 1 || saved.key !== key || saved.install !== install) {
+    if (
+      saved.schema !== 1 || saved.key !== key || saved.install !== install ||
+      (saved.staged !== undefined && typeof saved.staged !== "boolean")
+    ) {
       throw new Error();
     }
     return {
       key,
       ...profileRecord(saved.owner, saved.generation),
+      ...(typeof saved.staged === "boolean" ? { staged: saved.staged } : {}),
       install,
       dataDir,
       templateSnapshot: validateContainerTemplate(
@@ -189,6 +197,42 @@ export async function loadDockerProfile(
       "Cannot verify the private container profile for this installation",
     );
   }
+}
+
+/** Atomically clear the staged flag on a verified private profile record. */
+export async function promoteDockerProfile(
+  profile: DockerProfile,
+): Promise<DockerProfile> {
+  if (!profileKey.test(profile.key)) {
+    throw new Error("Invalid container profile key");
+  }
+  const control = join(profile.dataDir, "otk");
+  const file = join(control, "profile.json");
+  let saved: Record<string, unknown>;
+  try {
+    if (
+      !(await Deno.lstat(profile.dataDir)).isDirectory ||
+      !(await Deno.lstat(control)).isDirectory
+    ) {
+      throw new Error();
+    }
+    const stat = await Deno.lstat(file);
+    if (!stat.isFile || (stat.mode! & 0o077) !== 0) throw new Error();
+    saved = JSON.parse(await Deno.readTextFile(file));
+    if (
+      saved.schema !== 1 || saved.key !== profile.key ||
+      (profile.install !== undefined && saved.install !== profile.install) ||
+      (saved.staged !== undefined && typeof saved.staged !== "boolean")
+    ) {
+      throw new Error();
+    }
+  } catch {
+    throw new Error(
+      "Cannot verify the private container profile for this installation",
+    );
+  }
+  await writePrivate(file, JSON.stringify({ ...saved, staged: false }));
+  return { ...profile, staged: false };
 }
 
 /** Only this installation's private records can contribute runtime descriptors. */

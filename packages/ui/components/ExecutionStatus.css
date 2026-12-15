@@ -30,6 +30,22 @@
   font-size: var(--text-meta);
 }
 
-.otk-execution-status:is([data-status="error"], [data-status="needs-recovery"]) .otk-execution-word {
+.otk-execution-status:is([data-status="error"], [data-status="needs-recovery"], [data-status="drain-blocked"]) .otk-execution-word {
   color: var(--otk-danger);
+}
+
+.otk-execution-status-button {
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  padding: var(--space-1) var(--space-2) var(--space-1) 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  text-align: start;
+  cursor: pointer;
+}
+
+.otk-execution-status-button:hover {
+  background: var(--otk-hover);
+  border-color: var(--otk-border);
 }

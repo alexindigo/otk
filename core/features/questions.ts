@@ -36,7 +36,7 @@ export function register(
       return handles?.qualified && owner
         ? rows.filter((row) => owner.owns(row.sessionID)).map((row) => ({
           ...row,
-          id: handles.id(owner, "question", row.id),
+          id: handles.id(owner, "question", row.id, row.sessionID),
         }))
         : rows;
     },

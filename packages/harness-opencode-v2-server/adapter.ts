@@ -52,6 +52,7 @@ import { V2Prompt, v2PromptDelivery } from "./prompt.ts";
 import { parkedShellResult, V2Shells } from "./shells.ts";
 import { requestFailureRecord } from "./request-failure.ts";
 import { EventRefresh } from "./event-refresh.ts";
+import { createSessionTransfer } from "./transfer.ts";
 
 export interface OpencodeV2ServerConfig {
   serviceFile: string;
@@ -388,6 +389,12 @@ export class OpencodeV2ServerAdapter implements Harness {
       ),
       ...digestCapabilities,
       ...catalogCapabilities,
+      sessionTransfer: createSessionTransfer({
+        client: () => this.stream.client,
+        catalogs: () => this.catalogs,
+        messages: () => this.transcript.reader,
+        shells: () => this.#shells,
+      }),
       source: {
         getSource: (id, ref, signal) =>
           this.transcript.source(

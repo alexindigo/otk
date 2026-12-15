@@ -245,6 +245,13 @@ export class DockerInstance {
     return this.running ? this.#snapshot?.id : undefined;
   }
 
+  /** Verified host bind paths for the currently running container launch. */
+  get activeMounts(): readonly string[] | undefined {
+    if (!this.running || !this.#snapshot) return undefined;
+    const { mounts, shared, readonly } = this.#snapshot.config;
+    return [...mounts, ...shared, ...readonly];
+  }
+
   get network(): DockerConfig["network"] {
     return (this.#snapshot?.config ?? this.#config).network;
   }

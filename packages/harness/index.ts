@@ -24,8 +24,11 @@ function immutable<T extends object>(value: T): T {
   return value;
 }
 
-/** The adapter's index port excludes aggregate turn-loader and lease ownership. */
-export type SessionIndexView = Omit<SessionIndex, "turnLoader" | "retainTurns">;
+/** The adapter's index port excludes aggregate turn-loader, lease and transfer ownership. */
+export type SessionIndexView = Omit<
+  SessionIndex,
+  "turnLoader" | "retainTurns" | "transferOwner"
+>;
 
 /** Authoritative metadata storage; the application may lend a scoped view. */
 export class SessionIndex {
@@ -297,6 +300,43 @@ export class SessionIndex {
     );
     for (const listener of this.#digestListeners) listener(delta.id);
     return true;
+  }
+  /** Swap session ownership in place without eviction, resetting digest
+   * revision to 0 so the new owner's digest producer can publish from 0+. */
+  transferOwner(
+    ids: readonly string[],
+    fromInstance: string,
+    toInstance: string,
+  ): string[] {
+    if (!fromInstance || !toInstance || fromInstance === toInstance) return [];
+    const transferred: string[] = [];
+    for (const id of new Set(ids)) {
+      const previous = this.#entries.get(id);
+      if (!previous) continue;
+      if (previous.owner !== undefined && previous.owner !== fromInstance) {
+        continue;
+      }
+      const next = immutable({
+        ...previous,
+        owner: toInstance,
+        digest: {
+          ...previous.digest,
+          revision: 0,
+          ...(previous.digest.helper
+            ? {
+              helper: {
+                ...previous.digest.helper,
+                revision: 0,
+              },
+            }
+            : {}),
+        },
+      });
+      this.#entries.set(id, next);
+      this.published(next, previous);
+      transferred.push(id);
+    }
+    return transferred;
   }
   remove(id: string): void {
     this.#edge(id, this.#entries.get(id)?.parentID, true);

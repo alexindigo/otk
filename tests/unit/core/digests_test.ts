@@ -3,7 +3,10 @@ import { fixturePage } from "../../support/message-pages.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import type { Harness } from "@otk/harness";
 import { OtkDb, SessionOwners, sessionOwnersMigrations } from "@otk/store";
-import { registerDigests } from "../../../core/features/digests.ts";
+import {
+  partitionDigestScope,
+  registerDigests,
+} from "../../../core/features/digests.ts";
 import {
   type RequestLifetime,
   RpcRegistry,
@@ -153,6 +156,87 @@ test("visible digest leases partition claimed sessions and retire owners that le
       ["other", "socket", "release"],
     ]);
   } finally {
+    db.close();
+  }
+});
+
+test("digests.scope leases re-partition from source to target when ownership transfers", async () => {
+  const db = new OtkDb(await tempDir("digest-transfer-"), [
+    sessionOwnersMigrations,
+  ], { busyms: 0 });
+  const calls: unknown[][] = [];
+  const releases: (() => void)[] = [];
+  const backend = (name: string) =>
+    stub({
+      digests: {
+        scope: (id, scope) => calls.push([name, id, scope.sessions]),
+        release: (id) => calls.push([name, id, "release"]),
+      },
+    });
+  const host = backend("host"), other = backend("other");
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, host);
+  const otherRuntime = instances.add({ id: "other", kind: "stub" }, other);
+  const owners = new OwnershipMap(new SessionOwners(db), () => {});
+  owners.scope(instances.default.publication()).claim("tstv1-a");
+  owners.scope(instances.default.publication()).claim("tstv1-b");
+  owners.scope(instances.default.publication()).claim("tstv1-stay");
+  const rpc = new RpcRegistry(host, db);
+  rpc.bindSessions(instances, owners);
+  const stopDigests = registerDigests(rpc, host);
+  const lifetime = (id: string): RequestLifetime => ({
+    id,
+    signal: new AbortController().signal,
+    defer: (release: () => void) => {
+      releases.push(release);
+    },
+  });
+  try {
+    // Direct unit check on partitionDigestScope.
+    const initialPartition = partitionDigestScope(
+      rpc.context.instanceTargets(),
+      owners,
+      ["tstv1-a", "tstv1-b"],
+    );
+    assertEquals(initialPartition.get(host.capabilities.digests!), [
+      "tstv1-a",
+      "tstv1-b",
+    ]);
+    assertEquals(initialPartition.get(other.capabilities.digests!), undefined);
+
+    await rpc.dispatch("digests.scope", {
+      directory: "/p",
+      sessions: ["tstv1-a", "tstv1-b"],
+    }, lifetime("sock-move"));
+    await rpc.dispatch("digests.scope", {
+      directory: "/p",
+      sessions: ["tstv1-stay"],
+    }, lifetime("sock-stay"));
+    calls.length = 0;
+
+    // Partial transfer splits sock-move across host & other; sock-stay untouched.
+    owners.transfer(["tstv1-a"], "host", "other");
+    assertEquals(calls, [
+      ["other", "sock-move", ["tstv1-a"]],
+      ["host", "sock-move", ["tstv1-b"]],
+    ]);
+    calls.length = 0;
+
+    // Transferring remaining session releases host lease on sock-move cleanly.
+    owners.transfer(["tstv1-b"], "host", "other");
+    assertEquals(calls, [
+      ["host", "sock-move", "release"],
+      ["other", "sock-move", ["tstv1-a", "tstv1-b"]],
+    ]);
+
+    calls.length = 0;
+    for (const release of releases) release();
+    assertEquals(calls, [
+      ["other", "sock-move", "release"],
+      ["host", "sock-stay", "release"],
+    ]);
+    assertEquals(otherRuntime.descriptor.id, "other");
+  } finally {
+    stopDigests();
     db.close();
   }
 });

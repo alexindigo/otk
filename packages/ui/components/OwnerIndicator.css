@@ -19,3 +19,13 @@
   inline-size: 14px;
   block-size: 14px;
 }
+.otk-owner-indicator-button {
+  padding: var(--space-1);
+  border: 1px solid transparent;
+  background: transparent;
+  cursor: pointer;
+}
+.otk-owner-indicator-button:hover {
+  background: var(--otk-hover);
+  border-color: var(--otk-border);
+}

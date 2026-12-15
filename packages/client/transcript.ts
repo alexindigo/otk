@@ -880,6 +880,7 @@ export function createTranscript(
   let nativeConnected = true;
   let requestedWitness: TranscriptReadWitness | undefined;
   let scheduledWitness: TranscriptReadWitness | undefined;
+  let ownerMismatchRetried = false;
 
   function witnessAdvanced(
     value: TranscriptReadWitness,
@@ -907,7 +908,7 @@ export function createTranscript(
     const key = transcriptInvalidationOwner({
       ...result.owner,
       version: result.version,
-    }, readOwner(state.info?.owner));
+    }, readOwner(minimumOwner?.instanceID ?? state.info?.owner));
     if (!key) return;
     const pending = scheduledWitness;
     const value = minimum && minimumOwner && (compareOwnedTranscriptVersion(
@@ -1175,6 +1176,7 @@ export function createTranscript(
     for (const frame of [...page.catchup, ...replay]) noteMutation(frame);
     authority = minimum = page.version;
     minimumOwner = readOwner(page.session.owner);
+    ownerMismatchRetried = false;
     baseline(items);
     buffer = [];
     bufferBytes = 0;
@@ -1320,15 +1322,33 @@ export function createTranscript(
       if (page.load && !coverage(page.load)) {
         throw new Error("Invalid message coverage");
       }
+      const pageOwner = readOwner(page.session.owner);
+      const ownerMismatch = minimumOwner?.instanceID !== undefined &&
+        pageOwner.instanceID !== undefined &&
+        pageOwner.instanceID !== minimumOwner.instanceID;
       if (
-        minimum && minimumOwner && (compareOwnedTranscriptVersion(
-            readOwner(page.session.owner),
-            page.version,
-            minimumOwner,
-            minimum,
-          ) ?? 0) < 0
+        minimum && minimumOwner && (ownerMismatch ||
+          (compareOwnedTranscriptVersion(
+              pageOwner,
+              page.version,
+              minimumOwner,
+              minimum,
+            ) ?? 0) < 0)
       ) {
         fetching = false;
+        if (ownerMismatch) {
+          if (!ownerMismatchRetried) {
+            ownerMismatchRetried = true;
+            requestedWitness = undefined;
+            reconcileSuperseded(
+              supersededTranscript({ owner: minimumOwner, version: minimum }),
+            );
+            return;
+          }
+          throw new Error(
+            `Transcript page returned stale session owner ${pageOwner.instanceID}; expected ${minimumOwner.instanceID}`,
+          );
+        }
         reconcileSuperseded(
           supersededTranscript({ owner: minimumOwner, version: minimum }),
         );
@@ -1532,6 +1552,7 @@ export function createTranscript(
     resuming = false;
     authority = minimum = undefined;
     minimumOwner = undefined;
+    ownerMismatchRetried = false;
     requestedWitness = scheduledWitness = undefined;
     acquired.clear();
     // Body acquisition can reset without retiring the tab's interaction scope.
@@ -2116,9 +2137,29 @@ export function createTranscript(
       if (frame.t === "transcript.invalidated") {
         const key = transcriptInvalidationOwner(
           frame,
-          readOwner(state.info?.owner),
+          readOwner(minimumOwner?.instanceID ?? state.info?.owner),
         );
         if (!key) return;
+        const ownerChanged = frame.reason === "owner-changed" &&
+          (minimumOwner?.instanceID !== key.instanceID ||
+            state.info?.owner !== key.instanceID);
+        if (ownerChanged) {
+          authority = undefined;
+          minimum = frame.version;
+          minimumOwner = key;
+          ownerMismatchRetried = false;
+          requestedWitness = scheduledWitness = undefined;
+          clock = lastClock = undefined;
+          resetMutations();
+          uninterruptedLive = false;
+          sources.invalidate();
+          missing = true;
+          void reacquireNewest("invalidated", false, {
+            owner: key,
+            version: minimum,
+          });
+          return;
+        }
         if (
           minimum && minimumOwner && (compareOwnedTranscriptVersion(
               key,
@@ -2158,6 +2199,7 @@ export function createTranscript(
         uninterruptedLive = false;
         minimum = undefined;
         minimumOwner = undefined;
+        ownerMismatchRetried = false;
         requestedWitness = scheduledWitness = undefined;
         resuming =
           connection(sidecarId).resumingTranscript?.(target.sessionID) ?? false;

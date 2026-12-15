@@ -115,6 +115,21 @@ export class FormsFeature implements FrameSource {
       listener(frame);
     }
   }
+  /** Whether any fresh pending form belongs to this session. */
+  hasPendingForSession(sessionID: string): boolean {
+    for (const { requests } of this.#owners.values()) {
+      for (const request of requests) {
+        if (
+          request.owner.kind === "session" &&
+          request.owner.sessionID === sessionID &&
+          request.fresh !== false
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
   locations(): Record<string, number> {
     const result: Record<string, number> = {};
     for (const { requests } of this.#owners.values()) {

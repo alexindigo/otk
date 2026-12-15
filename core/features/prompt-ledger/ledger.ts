@@ -339,6 +339,9 @@ export function failureFact(
   if (!attempted && cause.code === promptBranchChanged) {
     return { type: "deferred", reason: "branch-check" };
   }
+  if (!attempted && cause.code === "session.migrating") {
+    return { type: "deferred", reason: "session-operation" };
+  }
   if (!attempted && cause.outcome === "unavailable") {
     return { type: "deferred", reason: "session-unavailable" };
   }
@@ -370,6 +373,7 @@ export class PromptLedger implements FrameSource {
   readonly #listeners = new Set<
     (sessionID: string, changes?: LedgerChanges) => void
   >();
+  readonly #settlementListeners = new Set<(sessionID: string) => void>();
   readonly #runs = new Map<string, boolean>();
   /** Sessions with a handoff started and not yet answered. */
   readonly #handing = new Set<string>();
@@ -405,6 +409,11 @@ export class PromptLedger implements FrameSource {
       if (this.#started.has(entry.id) && nativeIdle(entry)) {
         this.#started.delete(entry.id);
         this.#publish(entry.id);
+      }
+    }));
+    this.#unlisten.push(rpc.migrating.observeRelease((ids) => {
+      for (const id of ids) {
+        if (this.#sessions.has(id)) this.#pulse(id);
       }
     }));
     this.register();
@@ -469,10 +478,23 @@ export class PromptLedger implements FrameSource {
   storageRecovered(): void {
     for (const id of this.#sessions) this.#pulse(id);
   }
+  /** Whether this session has any queued, waiting, or in-flight prompt handoff. */
+  hasPending(sessionID: string): boolean {
+    return this.#handing.has(sessionID) ||
+      this.#store.live(sessionID).length > 0;
+  }
+
+  /** Observe when a session's queued/in-flight prompt ledger activity settles. */
+  observeSettlement(listener: (sessionID: string) => void): () => void {
+    this.#settlementListeners.add(listener);
+    return () => this.#settlementListeners.delete(listener);
+  }
+
   close(): void {
     this.#stop.abort();
     for (const stop of this.#unlisten) stop();
     this.#listeners.clear();
+    this.#settlementListeners.clear();
   }
   listen(_listener: (frame: ServerFrame) => void): () => void {
     return () => {};
@@ -909,6 +931,9 @@ export class PromptLedger implements FrameSource {
       this.#hydrated.delete(id);
     }
     for (const listener of this.#listeners) listener(id, changes);
+    if (!this.hasPending(id)) {
+      for (const listener of this.#settlementListeners) listener(id);
+    }
   }
 
   /** Apply one fact to the stored record inside a caller's write. */
@@ -1249,7 +1274,10 @@ export class PromptLedger implements FrameSource {
         // Meanwhile later records are still decided, so a prompt behind a
         // running shell names that reason instead of looking received.
         if (this.#handing.has(id)) continue;
-        if (this.#lane?.sessionEffectPending(this.#principal, id)) {
+        if (
+          this.rpc.migrating.isMigrating(id) ||
+          this.#lane?.sessionEffectPending(this.#principal, id)
+        ) {
           this.#apply(row, { type: "hold", reason: "session-operation" });
           continue;
         }
@@ -1260,6 +1288,9 @@ export class PromptLedger implements FrameSource {
           },
         ).finally(() => {
           this.#handing.delete(id);
+          if (!this.hasPending(id)) {
+            for (const listener of this.#settlementListeners) listener(id);
+          }
           this.#pulse(id);
         });
         return;
@@ -1270,31 +1301,61 @@ export class PromptLedger implements FrameSource {
   async #handoff(
     row: Row,
     mode: "queue" | "steer" | "idle",
-    target: SessionTarget,
-    delivery: PromptDeliveryCapability,
+    _initialTarget: SessionTarget,
+    _initialDelivery: PromptDeliveryCapability,
   ): Promise<void> {
     const signal = this.#stop.signal, id = row.sessionID;
-    const reads = this.rpc.context.sessionReads.for(target);
-    const decide = () => {
+    const decide = (target: SessionTarget) => {
       const rows = this.#store.live(id);
       const position = rows.findIndex((r) => r.messageID === row.messageID);
       if (position < 0) return { kind: "none" } as const;
       return this.#decide(id, rows, position, target.available !== false);
+    };
+    const holdForMigration = (): boolean => {
+      if (!this.rpc.migrating.isMigrating(id)) return false;
+      const latest = this.#store.get(id, row.messageID);
+      if (latest) {
+        this.#apply(latest, { type: "hold", reason: "session-operation" });
+      }
+      return true;
+    };
+    const resolveTarget = (): {
+      target: SessionTarget;
+      delivery: PromptDeliveryCapability;
+      reads: ReturnType<RpcRegistry["context"]["sessionReads"]["for"]>;
+    } | undefined => {
+      try {
+        const target = this.rpc.context.sessionTarget(id);
+        return {
+          target,
+          delivery: this.#delivery(id),
+          reads: this.rpc.context.sessionReads.for(target),
+        };
+      } catch {
+        return undefined;
+      }
     };
     await this.#lane!.sessionEffect(
       this.#principal,
       id,
       signal,
       async (wait) => {
-        if (decide().kind !== "hand") return;
+        if (holdForMigration()) return;
+        let resolved = resolveTarget();
+        if (!resolved || decide(resolved.target).kind !== "hand") return;
         const before = this.#store.get(id, row.messageID);
         if (!before || !sameBranchAdmission(row, before)) return;
         // Only a prompt continues a staged conversation; commands and shell
         // never had a branch hold (addendum 1 keeps their behavior).
         const checked = before.kind === "prompt"
-          ? await this.#checkBranch(before, target, wait, signal)
+          ? await this.#checkBranch(before, resolved.target, wait, signal)
           : { boundary: null };
-        if (!checked || decide().kind !== "hand") return;
+        if (holdForMigration()) return;
+        resolved = resolveTarget();
+        if (!checked || !resolved || decide(resolved.target).kind !== "hand") {
+          return;
+        }
+        const { target, delivery, reads } = resolved;
         const current = this.#store.get(id, row.messageID)!;
         if (!sameBranchAdmission(before, current)) return;
         if (!this.#apply(current, { type: "handoff" })) return;
@@ -1325,7 +1386,21 @@ export class PromptLedger implements FrameSource {
                 origin: "composer",
               },
               progress: observePrompt,
-              beforeEffect: () => Promise.resolve(signal.throwIfAborted()),
+              beforeEffect: () => {
+                signal.throwIfAborted();
+                if (this.rpc.migrating.isMigrating(id)) {
+                  throw new OperationFailure(
+                    "unavailable",
+                    "session.migrating",
+                    undefined,
+                    {
+                      reason:
+                        "Waiting for this session's current operation to finish.",
+                    },
+                  );
+                }
+                return Promise.resolve();
+              },
               beforePrompt: checkAtPost,
               checkpoint: () => Promise.resolve(),
             }),

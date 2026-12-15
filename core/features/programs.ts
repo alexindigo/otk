@@ -2,6 +2,7 @@
 import { HarnessError } from "@otk/harness";
 import { basename } from "@std/path";
 import {
+  type ContainerDrainSummary,
   type ContainerPathEdit,
   containerPathFields,
   type DesiredExecution,
@@ -12,6 +13,7 @@ import {
   type ExecutionScope,
   type ExecutionSetting,
   type ExecutionState,
+  OperationFailure,
   OTHER_CONTAINER_PROGRAM,
   OTHER_PROGRAM_ID,
   type ProgramAssign,
@@ -29,6 +31,7 @@ import type { ProgramStore, ProjectOrderStore, StoreWrite } from "@otk/store";
 import type { ProgramContainerRuntime } from "./program-container-runtime.ts";
 import type { ProjectIdentity } from "../index/project-identity.ts";
 import {
+  localExecution,
   localResultExecution,
   localWrite,
   metadataReceipt,
@@ -60,6 +63,37 @@ const created = metadataReceipt("program-created", (value) => {
   }
   return value;
 });
+const drainStarted = metadataReceipt("container-drain-started", (value) => {
+  const row = object(value);
+  const drainID = text(row, "drainID")!;
+  const targetInstance = text(row, "targetInstance", true);
+  return targetInstance === undefined
+    ? { drainID }
+    : { drainID, targetInstance };
+});
+const drainResumed = metadataReceipt("container-drain-resumed", (value) => {
+  const row = object(value);
+  return {
+    drainID: text(row, "drainID")!,
+    targetInstance: text(row, "targetInstance")!,
+  };
+});
+
+export interface ContainerDrainPort {
+  startUpgrade(
+    sourceID: string,
+    tx?: StoreWrite,
+  ): { drainID: string; targetInstance?: string };
+  startDrain(
+    sourceID: string,
+    targetID?: string,
+    tx?: StoreWrite,
+  ): { drainID: string; targetInstance: string };
+  cancelDrain(instanceID: string): Promise<true>;
+  summaryFor(instanceID: string): ContainerDrainSummary | undefined;
+  hasLiveDrainForScope(scope: ExecutionScope): boolean;
+  listen(listener: () => void): () => void;
+}
 const other: ExecutionScope = { kind: "other", id: OTHER_CONTAINER_PROGRAM };
 const inherit: ExecutionSetting = { mode: "inherit" };
 const executionKey = ({ kind, id }: { kind: string; id: string }): string =>
@@ -177,6 +211,8 @@ export class ProjectPrograms {
   #groups = new Map<string, Map<string, string[]>>();
   #listeners = new Set<(user: string) => void>();
   #conflicts = new Set<(notice: ExecutionConflict) => void>();
+  #drains?: ContainerDrainPort;
+  #stopDrains?: () => void;
   readonly executionNotices = {
     listen: (listener: (notice: ExecutionConflict) => void): () => void => {
       this.#conflicts.add(listener);
@@ -302,7 +338,15 @@ export class ProjectPrograms {
       error,
     };
   }
+  bindDrains(drains: ContainerDrainPort): void {
+    this.#stopDrains?.();
+    this.#drains = drains;
+    this.#stopDrains = drains.listen(() => this.#publishAll());
+    this.#publishAll();
+  }
   close(): void {
+    this.#stopDrains?.();
+    this.#stopDrains = undefined;
     for (const stop of this.#stops) stop();
     this.#listeners.clear();
     this.#conflicts.clear();
@@ -543,6 +587,7 @@ export class ProjectPrograms {
         ),
         label,
         this.counts,
+        this.#drains ? (id) => this.#drains!.summaryFor(id) : undefined,
       )
       : undefined;
     const selectedProfiles = new Map(
@@ -703,6 +748,17 @@ export class ProjectPrograms {
       tx: StoreWrite,
     ) => {
       requireScope(user(), target);
+      if (this.#drains?.hasLiveDrainForScope(target)) {
+        throw new OperationFailure(
+          "rejected",
+          "container-draining",
+          undefined,
+          {
+            reason:
+              "Cannot change container template while an upgrade or drain is active for this scope.",
+          },
+        );
+      }
       this.store.policies.setExecution(target, setting, tx);
       return true as const;
     };
@@ -914,6 +970,66 @@ export class ProjectPrograms {
               await runtime.applyInstanceTemplate(instance);
               return true as const;
             },
+            changed,
+            "external",
+          ),
+      });
+      const requireDrains = (): ContainerDrainPort => {
+        if (!this.#drains) {
+          throw new OperationFailure(
+            "rejected",
+            "drain-unavailable",
+            undefined,
+            { reason: "Container draining is not configured." },
+          );
+        }
+        return this.#drains;
+      };
+      rpc.register("programs.container.upgrade", {
+        execution: localExecution(
+          (p: { instance: string }) => ({
+            resource: `container:${JSON.stringify({ instance: p.instance })}`,
+          }),
+          drainStarted,
+        ),
+        params: (p) => ({ instance: text(p, "instance")! }),
+        handler: (ctx, p) =>
+          localWrite(
+            ctx,
+            (tx) => requireDrains().startUpgrade(p.instance, tx),
+            drainStarted,
+          ),
+      });
+      rpc.register("programs.container.drain", {
+        execution: localExecution(
+          (p: { instance: string; target?: string }) => ({
+            resource: `container:${JSON.stringify({ instance: p.instance })}`,
+          }),
+          drainResumed,
+        ),
+        params: (p) => ({
+          instance: text(p, "instance")!,
+          ...(p.target === undefined ? {} : { target: text(p, "target")! }),
+        }),
+        handler: (ctx, p) =>
+          localWrite(
+            ctx,
+            (tx) => requireDrains().startDrain(p.instance, p.target, tx),
+            drainResumed,
+          ),
+      });
+      rpc.register("programs.container.cancelDrain", {
+        execution: nativeExecution(
+          (p: { instance: string }) => ({
+            resource: `container:${JSON.stringify({ instance: p.instance })}`,
+          }),
+          changed,
+        ),
+        params: (p) => ({ instance: text(p, "instance")! }),
+        handler: (ctx, p) =>
+          nativeEffect(
+            ctx,
+            () => requireDrains().cancelDrain(p.instance),
             changed,
             "external",
           ),

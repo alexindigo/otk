@@ -10,6 +10,8 @@ import {
   dockerDigestPath,
   loadContainerTemplates,
   loadDockerProfile,
+  promoteDockerProfile,
+  recordedDockerProfiles,
 } from "../config.ts";
 import { dockerPaths } from "../instance.ts";
 import { ensureReleases } from "../releases.ts";
@@ -151,6 +153,85 @@ Deno.test("materialized profiles survive reload and never reuse private paths", 
     assert(
       dockerDigestPath(state, a.instance) !==
         dockerDigestPath(state, b.instance),
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("staged docker profiles persist across reload and promoteDockerProfile clears staged atomically", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    const env = { HOME: root };
+    const state = join(root, "state");
+    const template = { ...SHIPPED_TEMPLATE, shared: [] };
+    await Deno.mkdir(join(root, "Projects"));
+    const owner = { kind: "program", id: "upgrade-program" } as const;
+    const ids = ["a".repeat(20), "b".repeat(20)];
+    const runner = () => Promise.resolve({ code: 1, stdout: "", stderr: "" });
+    const base = await createDockerProfile(
+      template,
+      owner,
+      1,
+      state,
+      env,
+      runner,
+      () => ids.shift()!,
+    );
+    const staged = await createDockerProfile(
+      template,
+      owner,
+      2,
+      state,
+      env,
+      runner,
+      () => ids.shift()!,
+      { staged: true },
+    );
+    assertEquals(base.staged, undefined);
+    assertEquals(staged.staged, true);
+    const reloadedStaged = await loadDockerProfile(staged.key, state, env);
+    assertEquals(reloadedStaged, staged);
+    assertEquals(reloadedStaged.staged, true);
+
+    const invalid: string[] = [];
+    const discoveredBefore = await recordedDockerProfiles(
+      state,
+      env,
+      (key) => invalid.push(key),
+    );
+    assertEquals(invalid, []);
+    const byKeyBefore = new Map(discoveredBefore.map((p) => [p.key, p]));
+    assertEquals(byKeyBefore.get(base.key)?.staged, undefined);
+    assertEquals(byKeyBefore.get(staged.key)?.staged, true);
+
+    const promoted = await promoteDockerProfile(staged);
+    assertEquals(promoted.staged, false);
+    const recordPath = join(staged.dataDir, "otk/profile.json");
+    assertEquals((await Deno.stat(recordPath)).mode! & 0o777, 0o600);
+    assertEquals(JSON.parse(await Deno.readTextFile(recordPath)).staged, false);
+
+    const reloadedPromoted = await loadDockerProfile(staged.key, state, env);
+    assertEquals(reloadedPromoted, promoted);
+    assertEquals(reloadedPromoted.staged, false);
+
+    const discoveredAfter = await recordedDockerProfiles(
+      state,
+      env,
+      (key) => invalid.push(key),
+    );
+    assertEquals(invalid, []);
+    const byKeyAfter = new Map(discoveredAfter.map((p) => [p.key, p]));
+    assertEquals(byKeyAfter.get(staged.key)?.staged, false);
+
+    await assertRejects(
+      () =>
+        promoteDockerProfile({
+          ...staged,
+          install: "f".repeat(64),
+        }),
+      Error,
+      "for this installation",
     );
   } finally {
     await Deno.remove(root, { recursive: true });

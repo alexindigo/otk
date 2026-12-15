@@ -3973,10 +3973,36 @@
       ]
     },
     "settings-template-changes@1280": {
-      "program-execution": [[273, 168, 934, 89]]
+      "program-execution": [
+        [
+          273,
+          168,
+          934,
+          89
+        ],
+        [
+          568,
+          416,
+          287,
+          11
+        ]
+      ]
     },
     "settings-template-changes@600": {
-      "program-execution": [[73, 132, 454, 137]]
+      "program-execution": [
+        [
+          73,
+          132,
+          454,
+          137
+        ],
+        [
+          72,
+          269,
+          456,
+          518
+        ]
+      ]
     },
     "settings-project-execution-held@1280": {
       "task-strip": [
@@ -4369,31 +4395,118 @@
       ]
     },
     "cta-connect-provider@1280": {
-      "scrollbar-thumb": [[1224, 197, 4, 254]],
+      "scrollbar-thumb": [
+        [
+          1224,
+          197,
+          4,
+          254
+        ]
+      ],
       "primary-cta": [
-        [765, 437, 74, 40]
+        [
+          765,
+          437,
+          74,
+          40
+        ]
       ],
       "connect-dialog": [
-        [404, 245, 472, 192],
-        [404, 437, 361, 40],
-        [839, 437, 37, 40],
-        [404, 477, 472, 88]
+        [
+          404,
+          245,
+          472,
+          192
+        ],
+        [
+          404,
+          437,
+          361,
+          40
+        ],
+        [
+          839,
+          437,
+          37,
+          40
+        ],
+        [
+          404,
+          477,
+          472,
+          88
+        ]
+      ],
+      "settings-scroll-content": [
+        [
+          568,
+          66,
+          287,
+          11
+        ]
       ]
     },
     "cta-start-sign-in@1280": {
-      "scrollbar-thumb": [[1224, 197, 4, 254]],
+      "scrollbar-thumb": [
+        [
+          1224,
+          197,
+          4,
+          254
+        ]
+      ],
       "primary-cta": [
-        [740, 407, 99, 40]
+        [
+          740,
+          407,
+          99,
+          40
+        ]
       ],
       "connect-dialog": [
-        [404, 275, 472, 132],
-        [404, 407, 336, 40],
-        [839, 407, 37, 40],
-        [404, 447, 472, 88]
+        [
+          404,
+          275,
+          472,
+          132
+        ],
+        [
+          404,
+          407,
+          336,
+          40
+        ],
+        [
+          839,
+          407,
+          37,
+          40
+        ],
+        [
+          404,
+          447,
+          472,
+          88
+        ]
+      ],
+      "settings-scroll-content": [
+        [
+          568,
+          66,
+          287,
+          11
+        ]
       ]
     },
     "cta-complete-sign-in@1280": {
-      "scrollbar-thumb": [[1224, 197, 4, 254]],
+      "scrollbar-thumb": [
+        [
+          1224,
+          197,
+          4,
+          254
+        ]
+      ],
       "primary-cta": [
         [
           712,
@@ -4401,10 +4514,25 @@
           127,
           40
         ]
+      ],
+      "settings-scroll-content": [
+        [
+          568,
+          66,
+          287,
+          11
+        ]
       ]
     },
     "cta-rename-account@1280": {
-      "scrollbar-thumb": [[1224, 197, 4, 254]],
+      "scrollbar-thumb": [
+        [
+          1224,
+          197,
+          4,
+          254
+        ]
+      ],
       "primary-cta": [
         [
           749,
@@ -4412,10 +4540,25 @@
           90,
           40
         ]
+      ],
+      "settings-scroll-content": [
+        [
+          568,
+          66,
+          287,
+          11
+        ]
       ]
     },
     "cta-activate-account@1280": {
-      "scrollbar-thumb": [[1224, 204, 4, 257]],
+      "scrollbar-thumb": [
+        [
+          1224,
+          204,
+          4,
+          257
+        ]
+      ],
       "primary-cta": [
         [
           743,
@@ -4426,13 +4569,28 @@
       ]
     },
     "cta-remove-account@1280": {
-      "scrollbar-thumb": [[1224, 197, 4, 254]],
+      "scrollbar-thumb": [
+        [
+          1224,
+          197,
+          4,
+          254
+        ]
+      ],
       "primary-cta": [
         [
           714,
           422,
           125,
           40
+        ]
+      ],
+      "settings-scroll-content": [
+        [
+          568,
+          66,
+          287,
+          11
         ]
       ]
     },
@@ -4473,11 +4631,33 @@
       ]
     },
     "cta-add-server@1280": {
-      "scrollbar-thumb": [[1224, 524, 4, 265]],
+      "scrollbar-thumb": [
+        [
+          1224,
+          524,
+          4,
+          265
+        ]
+      ],
       "settings-scroll-content": [
-        [272, 61, 936, 678],
-        [272, 739, 851, 41],
-        [272, 780, 936, 20]
+        [
+          272,
+          61,
+          936,
+          678
+        ],
+        [
+          272,
+          739,
+          851,
+          41
+        ],
+        [
+          272,
+          780,
+          936,
+          20
+        ]
       ],
       "primary-cta": [
         [
@@ -4489,7 +4669,14 @@
       ]
     },
     "cta-save-project@1280": {
-      "scrollbar-thumb": [[1247, 512, 4, 112]],
+      "scrollbar-thumb": [
+        [
+          1247,
+          512,
+          4,
+          112
+        ]
+      ],
       "primary-cta": [
         [
           268,

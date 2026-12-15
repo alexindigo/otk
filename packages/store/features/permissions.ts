@@ -168,6 +168,45 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
       }
     }, tx);
   }
+  /** Copy project auto-approval policies to a replacement instance, firing
+   * `MetadataChanges` notifications for each newly copied row. */
+  copyInstanceProjects(
+    fromInstance: string,
+    toInstance: string,
+    tx?: StoreWrite,
+  ): number {
+    const source = key(fromInstance);
+    const target = key(toInstance);
+    if (source === target) return 0;
+    return this.db.write((scope) => {
+      const rows = this.db.connection.prepare(
+        "SELECT project, enabled FROM permission_project WHERE instance=? ORDER BY project",
+      ).all(source);
+      const insert = this.db.connection.prepare(
+        "INSERT OR IGNORE INTO permission_project(instance,project,enabled) VALUES(?,?,?)",
+      );
+      let copied = 0;
+      for (const row of rows) {
+        const project = String(row.project);
+        const enabled = !!row.enabled;
+        const result = insert.run(target, project, Number(enabled));
+        if (result.changes) {
+          copied += 1;
+          this.changed(
+            {
+              kind: "policy",
+              scope: "project",
+              instance: target,
+              id: project,
+              enabled,
+            },
+            scope,
+          );
+        }
+      }
+      return copied;
+    }, tx);
+  }
   confirmed(session: string, requestID: string): boolean {
     return !!this.db.connection.prepare(
       "SELECT 1 FROM permission_activity WHERE session=? AND request_id=? AND outcome='confirmed' LIMIT 1",

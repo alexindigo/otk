@@ -1,5 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { templateLabel } from "@otk/client";
+import {
+  canResumeDrain,
+  canUpgradeAndDrain,
+  drainBlockedHint,
+  drainRowText,
+  hasDrainDetails,
+  hasLiveDrain,
+  isDrainMissingModels,
+  templateLabel,
+} from "@otk/client";
 import { instanceLabel } from "@otk/protocol";
 import type {
   DesiredExecution,
@@ -11,14 +20,20 @@ import type {
 } from "@otk/protocol";
 import { Show } from "solid-js";
 import ActionButton from "../components/ActionButton.tsx";
-import ExecutionStatus from "../components/ExecutionStatus.tsx";
+import type { ButtonAppearance } from "../components/button-appearance.ts";
+import ExecutionStatus, {
+  effectiveExecutionStatus,
+} from "../components/ExecutionStatus.tsx";
 import Select from "../components/Select.tsx";
 import { ownedAction, useCommandPorts } from "../keyboard/context.tsx";
+import "./execution-cells.css" with { type: "text" };
 
 export function ExecutionButton(
   props: {
     label: string;
     help: string;
+    appearance?: ButtonAppearance;
+    surfaced?: boolean;
     enabled?(): boolean;
     run(): void | Promise<void>;
   },
@@ -29,7 +44,10 @@ export function ExecutionButton(
   });
   return (
     <ActionButton
-      class="otk-action-compact"
+      class={props.surfaced
+        ? "otk-action-compact otk-action-surfaced"
+        : "otk-action-compact"}
+      appearance={props.appearance}
       action={commands.control(action.commandId, undefined, {
         target: { label: props.label },
         shown: () => true,
@@ -115,6 +133,7 @@ export function ProfileStatus(
     profile?: ExecutionProfile;
     project?: { id: string; name: string };
     name?: boolean;
+    onOpenDrain?(profile: ExecutionProfile): void;
   },
 ) {
   return (
@@ -124,24 +143,54 @@ export function ProfileStatus(
           props.name && profile().instance
             ? instanceLabel(undefined, profile())
             : undefined;
+        const effective = () =>
+          effectiveExecutionStatus(profile().status, profile().drain);
+        const blocked = () => effective() === "drain-blocked";
+        const meta = () => {
+          const current = profile();
+          if (current.staged) {
+            return current.drain?.state === "failed"
+              ? "Upgrade failed"
+              : "Starting upgrade...";
+          }
+          if (current.status === "not-started") {
+            return "Starts with the first new session";
+          }
+          return current.fact ?? (props.project
+            ? `${
+              sessionCount(
+                current.projectSessions?.[props.project.id] ?? 0,
+              )
+            } of ${props.project.name}`
+            : sessionCount(current.sessions));
+        };
         return (
           <>
-            <Show when={name()}>
-              {(name) => (
-                <div class="otk-control-label" title={name()}>{name()}</div>
-              )}
+            <Show when={name() || profile().generation !== undefined}>
+              <div class="otk-execution-identity">
+                <Show when={name()}>
+                  {(label) => (
+                    <span class="otk-control-label" title={label()}>
+                      {label()}
+                    </span>
+                  )}
+                </Show>
+                <Show when={profile().generation !== undefined}>
+                  <span class="otk-execution-gen">
+                    Gen {profile().generation}
+                  </span>
+                </Show>
+              </div>
             </Show>
             <ExecutionStatus
-              status={profile().status}
-              meta={profile().status === "not-started"
-                ? "Starts with the first new session"
-                : profile().fact ?? (props.project
-                  ? `${
-                    sessionCount(
-                      profile().projectSessions?.[props.project.id] ?? 0,
-                    )
-                  } of ${props.project.name}`
-                  : sessionCount(profile().sessions))}
+              status={effective()}
+              meta={meta()}
+              help={blocked() && props.onOpenDrain
+                ? "Container upgrade needs attention - click to view missing models and actions."
+                : undefined}
+              onClick={blocked() && props.onOpenDrain
+                ? () => props.onOpenDrain?.(profile())
+                : undefined}
             />
           </>
         );
@@ -150,17 +199,68 @@ export function ProfileStatus(
   );
 }
 
+export function ProfileDrainStatus(props: {
+  profile: ExecutionProfile;
+}) {
+  const drain = () => props.profile.drain;
+  const text = () => {
+    const current = drain();
+    return current ? drainRowText(current) : undefined;
+  };
+  const hint = () => drainBlockedHint(drain());
+  const alert = () =>
+    isDrainMissingModels(drain()) || drain()?.state === "failed";
+  return (
+    <Show when={text() || hint() || drain()?.warning}>
+      <div class="otk-execution-drain" role="status">
+        <Show when={text()}>
+          {(value) => (
+            <span
+              class={drain()?.state === "failed"
+                ? "otk-execution-drain-alert"
+                : "otk-execution-drain-text"}
+            >
+              {value()}
+            </span>
+          )}
+        </Show>
+        <Show when={hint()}>
+          {(value) => (
+            <span
+              class={alert()
+                ? "otk-execution-drain-alert"
+                : "otk-execution-drain-text"}
+            >
+              {value()}
+            </span>
+          )}
+        </Show>
+        <Show when={drain()?.warning}>
+          {(warning) => (
+            <span class="otk-execution-drain-warning">{warning()}</span>
+          )}
+        </Show>
+      </div>
+    </Show>
+  );
+}
+
 export function ProfileActions(props: {
   profile: ExecutionProfile;
   connected: boolean;
+  hasCurrentTarget?: boolean;
   control(
     action: "start" | "stop",
     target: ProgramContainerAction,
   ): Promise<void>;
+  drain?(instance: string): Promise<void>;
+  cancelDrain?(instance: string): Promise<void>;
+  onOpenDrain?(profile: ExecutionProfile): void;
   details?(failure: PublicFailure): void;
 }) {
   const { commands } = useCommandPorts();
   const action = () => {
+    if (props.profile.staged) return undefined;
     switch (props.profile.status) {
       case "not-started":
       case "stopped":
@@ -190,8 +290,44 @@ export function ProfileActions(props: {
   }, {
     enabled: () => props.connected && !!action() && props.profile.controls,
   });
+  const canCancel = () =>
+    !!props.cancelDrain &&
+    !!props.profile.instance &&
+    props.profile.controls &&
+    hasLiveDrain(props.profile.drain) &&
+    props.profile.drain?.role === "source";
+  const canResume = () =>
+    !!props.drain &&
+    canResumeDrain(props.profile, !!props.hasCurrentTarget);
+  const showDrainDetails = () =>
+    !!props.onOpenDrain && hasDrainDetails(props.profile.drain);
   return (
     <>
+      <Show when={showDrainDetails()}>
+        <ExecutionButton
+          label="Details"
+          help="Show container drain details"
+          run={() => props.onOpenDrain?.(props.profile)}
+        />
+      </Show>
+      <Show when={canCancel()}>
+        <ExecutionButton
+          label="Cancel drain"
+          help="Cancel active container drain"
+          surfaced
+          enabled={() => props.connected}
+          run={() => props.cancelDrain!(props.profile.instance!)}
+        />
+      </Show>
+      <Show when={canResume()}>
+        <ExecutionButton
+          label="Resume drain"
+          help="Drain remaining sessions into the current container"
+          surfaced
+          enabled={() => props.connected}
+          run={() => props.drain!(props.profile.instance!)}
+        />
+      </Show>
       <Show when={props.details && props.profile.failure}>
         {(failure) => (
           <ExecutionButton
@@ -221,9 +357,14 @@ export function ProfileActions(props: {
 export function ProfileTemplateChanges(props: {
   profile: ExecutionProfile;
   connected: boolean;
+  isCurrent?: boolean;
   apply(instance: string): Promise<void>;
+  upgrade?(instance: string): Promise<void>;
 }) {
   const diff = () => props.profile.templateChanged?.join(", ");
+  const liveDrain = () => hasLiveDrain(props.profile.drain);
+  const canUpgrade = () =>
+    !!props.upgrade && canUpgradeAndDrain(props.profile, !!props.isCurrent);
   return (
     <>
       <span
@@ -232,7 +373,19 @@ export function ProfileTemplateChanges(props: {
       >
         {props.profile.templateError ?? diff()}
       </span>
-      <Show when={diff() && props.profile.instance && props.profile.controls}>
+      <Show when={canUpgrade()}>
+        <ExecutionButton
+          label="Upgrade & drain"
+          help="Start a new container generation and drain sessions as they go idle"
+          appearance="primary"
+          enabled={() => props.connected}
+          run={() => props.upgrade!(props.profile.instance!)}
+        />
+      </Show>
+      <Show
+        when={diff() && !props.profile.staged && !liveDrain() &&
+          props.profile.instance && props.profile.controls}
+      >
         <ExecutionButton
           label="Apply template changes (restarts the container)"
           help="Apply template changes"

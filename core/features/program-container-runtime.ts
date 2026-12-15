@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { isAbsolute, normalize, relative } from "@std/path";
 import {
+  type ContainerDrainSummary,
   type ContainerTemplateStatus,
   type DesiredExecution,
   type DiagnosticSink,
@@ -28,6 +30,7 @@ interface ContainerLifecycle {
   stopContainer(): Promise<void>;
   applyContainerTemplate?(): Promise<void>;
   currentTemplateChanges?(): Promise<ContainerTemplateStatus>;
+  activeMounts?(): readonly string[] | undefined;
 }
 
 export interface ContainerPathsPort {
@@ -53,6 +56,7 @@ export interface ContainerPathsPort {
     template: string,
     overrides: readonly ContainerPathOverride[],
   ): string | undefined;
+  normalize?(path: string): string;
 }
 
 type ContainerTarget = Extract<DesiredExecution, { mode: "container" }>;
@@ -64,7 +68,29 @@ type Managed = {
   template: string;
   templateLabel?: string;
   generation: number;
+  staged?: boolean;
+  privateHome?: string;
+  promoteProfile?: () => Promise<void>;
 };
+
+function normalizePathValue(
+  value: string,
+  port?: ContainerPathsPort,
+): string | undefined {
+  if (!value) return undefined;
+  try {
+    const resolved = port?.normalize ? port.normalize(value) : value;
+    return isAbsolute(resolved) ? normalize(resolved) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function pathWithin(root: string, candidate: string): boolean {
+  if (!isAbsolute(root) || !isAbsolute(candidate)) return false;
+  const rest = relative(normalize(root), normalize(candidate));
+  return rest !== ".." && !rest.startsWith("../") && !isAbsolute(rest);
+}
 type LifecyclePort = {
   attach(instance: InstanceRuntime): Promise<void>;
   publish(instance: InstanceRuntime): void;
@@ -127,6 +153,7 @@ export class ProgramContainerRuntime {
   #paths?: ContainerPathsStore;
   #templates: readonly ProgramTemplate[];
   #pathWrites: Promise<unknown> = Promise.resolve();
+  #drainGuard?: { hasLiveDrain(id: string): boolean };
 
   constructor(
     readonly defaultTemplate: string,
@@ -140,6 +167,7 @@ export class ProgramContainerRuntime {
         overrides: readonly ContainerPathOverride[];
         materialize(instance: string): void;
       },
+      options?: { staged?: boolean },
     ) => Promise<Managed>,
     readonly diagnostic?: DiagnosticSink,
     readonly pathPort?: ContainerPathsPort,
@@ -174,6 +202,51 @@ export class ProgramContainerRuntime {
       materialize: (instance: string) =>
         paths.materialize(scope, instance, overrides),
     };
+  }
+
+  #stagedUpgradePaths(sourceID: string) {
+    if (!this.#paths) return;
+    const paths = this.#paths;
+    const overrides = this.pathOverrides({ instance: sourceID });
+    return {
+      overrides,
+      materialize: (instance: string) => paths.replace({ instance }, overrides),
+    };
+  }
+
+  #effectiveMountPaths(id: string, profile: Managed): string[] {
+    if (profile.lifecycle.activeMounts) {
+      const live = profile.lifecycle.activeMounts();
+      if (!live) return [];
+      return live.flatMap((mount) => {
+        const resolved = normalizePathValue(mount, this.pathPort);
+        return resolved ? [resolved] : [];
+      });
+    }
+    const projected = this.#pathFacts(profile.template, { instance: id });
+    if (projected) {
+      return projected.flatMap((row) => {
+        if (row.removedFromTemplate) return [];
+        const resolved = normalizePathValue(row.path, this.pathPort);
+        return resolved ? [resolved] : [];
+      });
+    }
+    const template = this.#templates.find((entry) =>
+      entry.name === profile.template
+    );
+    if (!template || "error" in template) return [];
+    const active = new Set<string>();
+    for (const mount of template.mounts) {
+      const resolved = normalizePathValue(mount, this.pathPort);
+      if (resolved) active.add(resolved);
+    }
+    for (const override of this.pathOverrides({ instance: id })) {
+      const resolved = normalizePathValue(override.path, this.pathPort);
+      if (!resolved) continue;
+      if (override.op === "add") active.add(resolved);
+      else active.delete(resolved);
+    }
+    return [...active];
   }
 
   serializePathWrite<T>(run: () => Promise<T>): Promise<T> {
@@ -335,10 +408,20 @@ export class ProgramContainerRuntime {
   #current(scope: ExecutionScope): Managed | undefined {
     let latest: Managed | undefined;
     for (const profile of this.#profiles.values()) {
+      if (profile.staged) continue;
       if (scopeKey(profile.scope) !== scopeKey(scope)) continue;
       if (!latest || profile.generation > latest.generation) latest = profile;
     }
     return latest;
+  }
+
+  #nextGeneration(scope: ExecutionScope): number {
+    let max = 0;
+    for (const profile of this.#profiles.values()) {
+      if (scopeKey(profile.scope) !== scopeKey(scope)) continue;
+      if (profile.generation > max) max = profile.generation;
+    }
+    return max + 1;
   }
 
   add(profile: Managed, recorded = false): Managed {
@@ -359,6 +442,7 @@ export class ProgramContainerRuntime {
   #publishPlacement(): void {
     if (!this.#selected) return;
     for (const profile of this.#profiles.values()) {
+      if (profile.staged) continue;
       const existingSessionsOnly =
         this.instanceFor(this.#selected(profile.scope)) !==
           profile.instance.descriptor.id;
@@ -429,20 +513,29 @@ export class ProgramContainerRuntime {
     counts: (
       id: string,
     ) => Pick<ExecutionProfile, "sessions" | "projectSessions">,
+    drain?: (id: string) => ContainerDrainSummary | undefined,
   ): ExecutionProfile[] {
     const targetsByScope = new Map(
       targets.map((target) => [scopeKey(target.scope), target]),
     );
     const rows: ExecutionProfile[] = [];
     for (
-      const { instance, scope, template, templateLabel } of this.#profiles
-        .values()
+      const {
+        instance,
+        scope,
+        template,
+        templateLabel,
+        generation,
+        staged,
+      } of this.#profiles.values()
     ) {
       const id = instance.descriptor.id;
       const chosen = targetsByScope.get(scopeKey(scope));
-      const selected = chosen !== undefined && this.instanceFor(chosen) === id;
+      const selected = !staged && chosen !== undefined &&
+        this.instanceFor(chosen) === id;
       const state = instance.container!;
       const title = templateLabel ?? this.templateLabel(template);
+      const summary = drain?.(id);
       rows.push({
         key: id,
         instance: id,
@@ -451,13 +544,16 @@ export class ProgramContainerRuntime {
         label: label(scope),
         template,
         templateLabel: title,
+        generation,
+        ...(staged ? { staged: true } : {}),
+        ...(summary ? { drain: summary } : {}),
         status: state.status === "restarting" ? "reconnecting" : state.status,
         ...counts(id),
         failure: state.failure,
         fact: state.failure?.facts?.reason,
         templateChanged: state.templateChanged,
         templateError: state.templateError,
-        controls: state.status !== "needs-recovery",
+        controls: !staged && state.status !== "needs-recovery",
         effectivePaths: this.#pathFacts(template, { instance: id }),
       });
     }
@@ -617,7 +713,7 @@ export class ProgramContainerRuntime {
       const prior = this.#current(desired.scope);
       return this.create?.(
         desired,
-        1 + (prior?.generation ?? 0),
+        this.#nextGeneration(desired.scope),
         this.#abort.signal,
         this.#newProfilePaths(desired.scope, prior),
       );
@@ -627,7 +723,153 @@ export class ProgramContainerRuntime {
       : create();
   }
 
-  async stopInstance(id: string): Promise<void> {
+  async createStagedUpgradeProfile(sourceID: string): Promise<string> {
+    this.#abort.signal.throwIfAborted();
+    if (!this.create) {
+      throw unavailableContainer(
+        new Error("Container creation is not configured"),
+      );
+    }
+    const create = async (): Promise<Managed> => {
+      const source = this.#profiles.get(sourceID);
+      if (!source) {
+        throw unavailableContainer(
+          new Error(`Unknown container instance: ${sourceID}`),
+        );
+      }
+      if (source.staged) {
+        throw unavailableContainer(
+          new Error(`Cannot upgrade staged container instance: ${sourceID}`),
+        );
+      }
+      if (this.pathPort) {
+        this.#templates = await this.pathPort.reload();
+      }
+      const desired: ContainerTarget = {
+        mode: "container",
+        scope: source.scope,
+        template: source.template,
+      };
+      const created = await this.create!(
+        desired,
+        this.#nextGeneration(source.scope),
+        this.#abort.signal,
+        this.#stagedUpgradePaths(sourceID),
+        { staged: true },
+      );
+      const id = created.instance.descriptor.id;
+      const registered = this.#profiles.get(id);
+      if (!registered) {
+        return this.add({ ...created, staged: true });
+      }
+      if (!registered.staged) {
+        registered.staged = true;
+        this.#publishPlacement();
+        for (const listener of this.#listeners) listener();
+      }
+      return registered;
+    };
+    const profile = this.pathPort
+      ? await this.serializePathWrite(create)
+      : await create();
+    return profile.instance.descriptor.id;
+  }
+
+  async promoteStagedProfile(targetID: string): Promise<void> {
+    this.#abort.signal.throwIfAborted();
+    const profile = this.#profiles.get(targetID);
+    if (!profile) {
+      throw unavailableContainer(
+        new Error(`Unknown container instance: ${targetID}`),
+      );
+    }
+    if (!profile.staged) return;
+    await profile.promoteProfile?.();
+    profile.staged = false;
+    this.#publishPlacement();
+    for (const listener of this.#listeners) listener();
+  }
+
+  isStaged(id: string): boolean {
+    return this.#profileForInstance(id)?.staged === true;
+  }
+
+  isCurrent(id: string): boolean {
+    const profile = this.#profiles.get(id);
+    if (!profile || profile.staged) return false;
+    return this.#current(profile.scope)?.instance.descriptor.id === id;
+  }
+
+  profileInstances(id: string): readonly InstanceRuntime[] {
+    const profile = this.#profileForInstance(id);
+    return profile ? this.#instances(profile) : [];
+  }
+
+  profileScope(id: string): ExecutionScope | undefined {
+    return this.#profileForInstance(id)?.scope;
+  }
+
+  currentForScope(scope: ExecutionScope): string | undefined {
+    return this.#current(scope)?.instance.descriptor.id;
+  }
+
+  stagedProfiles(): readonly { id: string; scope: ExecutionScope }[] {
+    const out: { id: string; scope: ExecutionScope }[] = [];
+    for (const profile of this.#profiles.values()) {
+      if (profile.staged) {
+        out.push({ id: profile.instance.descriptor.id, scope: profile.scope });
+      }
+    }
+    return out;
+  }
+
+  refreshPlacement(): void {
+    this.#publishPlacement();
+    for (const listener of this.#listeners) listener();
+  }
+
+  bindDrainGuard(guard: { hasLiveDrain(id: string): boolean }): void {
+    this.#drainGuard = guard;
+  }
+
+  directoryInTargetMounts(
+    targetID: string,
+    directory: string,
+    sourceID?: string,
+  ): boolean {
+    const target = this.#profiles.get(targetID);
+    if (!target) return false;
+    const dir = normalizePathValue(directory, this.pathPort);
+    if (!dir) return false;
+    if (sourceID) {
+      const source = this.#profiles.get(sourceID);
+      if (source?.privateHome) {
+        const sourceHome = normalizePathValue(
+          source.privateHome,
+          this.pathPort,
+        );
+        if (sourceHome && pathWithin(sourceHome, dir)) return false;
+      }
+    }
+    if (target.privateHome) {
+      const targetHome = normalizePathValue(target.privateHome, this.pathPort);
+      if (targetHome && pathWithin(targetHome, dir)) return false;
+    }
+    return this.#effectiveMountPaths(targetID, target).some((mount) =>
+      pathWithin(mount, dir)
+    );
+  }
+
+  async stopInstance(
+    id: string,
+    options?: { allowDraining?: boolean },
+  ): Promise<void> {
+    if (!options?.allowDraining && this.#drainGuard?.hasLiveDrain(id)) {
+      throw new OperationFailure("rejected", "container-draining", undefined, {
+        reason:
+          "Cannot stop a container participating in an active upgrade or drain. Cancel the drain first.",
+      });
+    }
     await this.#launches.get(id);
     const profile = this.#profiles.get(id);
     if (!profile) {
@@ -666,6 +908,12 @@ export class ProgramContainerRuntime {
 
   async applyInstanceTemplate(id: string): Promise<void> {
     this.#abort.signal.throwIfAborted();
+    if (this.#drainGuard?.hasLiveDrain(id)) {
+      throw new OperationFailure("rejected", "container-draining", undefined, {
+        reason:
+          "Cannot apply template changes while this container is participating in an active upgrade or drain.",
+      });
+    }
     const profile = this.#profiles.get(id);
     if (!profile?.lifecycle.applyContainerTemplate) {
       throw unavailableContainer(

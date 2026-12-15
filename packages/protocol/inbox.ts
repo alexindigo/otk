@@ -87,6 +87,18 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
     kind: "mutation",
     pending: "Applying template changes",
   },
+  "programs.container.upgrade": {
+    kind: "mutation",
+    pending: "Upgrading container",
+  },
+  "programs.container.drain": {
+    kind: "mutation",
+    pending: "Draining container",
+  },
+  "programs.container.cancelDrain": {
+    kind: "mutation",
+    pending: "Cancelling container drain",
+  },
   "projects.visit": {
     kind: "mutation",
     pending: "Saving project visit",
@@ -472,6 +484,18 @@ export interface InboxRpcMethods {
     params: { instance: string };
     result: true;
   };
+  "programs.container.upgrade": {
+    params: { instance: string };
+    result: { drainID: string; targetInstance?: string };
+  };
+  "programs.container.drain": {
+    params: { instance: string; target?: string };
+    result: { drainID: string; targetInstance: string };
+  };
+  "programs.container.cancelDrain": {
+    params: { instance: string };
+    result: true;
+  };
   "execution.paths.edit": {
     params: import("./programs.ts").ExecutionPathEdit;
     result: { revision: number };
@@ -585,6 +609,8 @@ export interface InboxRequestReceipts {
   "project-order-move": true;
   "program-created": string;
   "program-changed": true;
+  "container-drain-started": { drainID: string; targetInstance?: string };
+  "container-drain-resumed": { drainID: string; targetInstance: string };
   "template-paths-edited": { revision: string };
   "signing-changed": true;
   "project-templates": string[];

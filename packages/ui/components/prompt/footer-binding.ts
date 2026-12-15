@@ -445,6 +445,9 @@ export function bindComposerFooter(
       get owner() {
         return ctx.props.owner;
       },
+      get onOpenDrain() {
+        return ctx.props.onOpenOwnerDrain;
+      },
     } satisfies ComponentProps<typeof SettingsGroup>,
     get attach() {
       return withAttach && !ctx.collapsed() ? attach : undefined;
