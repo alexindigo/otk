@@ -7,6 +7,7 @@ import { cachedStatements } from "./sqlite-statements.ts";
 import type { NativeMessage } from "./messages.ts";
 import type { Info, RawPart, Session } from "./types.ts";
 import type { UsageMessage } from "@otk/protocol";
+import type { NativeSessionMetadata } from "./session-metadata.ts";
 import { reportedNumber, reportedTokens } from "./usage-values.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import {
@@ -114,7 +115,7 @@ export class BootstrapDb {
   terminals(
     after: string,
     limit: number,
-  ): import("@otk/protocol").SessionMetadata[] {
+  ): NativeSessionMetadata[] {
     if (!this.#db) return [];
     try {
       return terminalSessions(this.#db, after, limit);

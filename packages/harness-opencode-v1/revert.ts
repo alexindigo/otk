@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { RevertCapability } from "@otk/harness";
-import type { ContentSession, RestoreCapability } from "@otk/protocol";
-import type { Client } from "./client.ts";
+import type { Client, NativeOperation } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
+import type { NativeSessionRead } from "./session-metadata.ts";
+
+type SessionRead = Promise<NativeSessionRead>;
+type ReadSession = (id: string) => SessionRead;
+
 export function revert(
   client: Client,
   directory: Directory,
-  getSession: (id: string) => Promise<ContentSession>,
-): import("./client.ts").NativeActions<RevertCapability> {
+  getSession: ReadSession,
+) {
   return {
-    async revert(id, messageID, operation) {
+    async revert(id: string, messageID: string, operation?: NativeOperation) {
       await client.json(
         `/session/${encodeURIComponent(ids.decode(id))}/revert`,
         {
@@ -34,8 +37,10 @@ export function revert(
 export function restore(
   client: Client,
   directory: Directory,
-  getSession: (id: string) => Promise<ContentSession>,
-): import("./client.ts").NativeActions<RestoreCapability> {
+  getSession: ReadSession,
+): {
+  restore(id: string, operation?: NativeOperation): SessionRead;
+} {
   return {
     async restore(id, operation) {
       await client.json(

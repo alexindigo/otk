@@ -7,7 +7,7 @@ import type {
   TranscriptMetadata,
 } from "./transcript-metadata.ts";
 import { cachedStatements } from "./sqlite-statements.ts";
-import type { SessionMetadata } from "@otk/protocol";
+import type { NativeSessionMetadata as SessionMetadata } from "./session-metadata.ts";
 import type { SessionIdentity } from "./directory.ts";
 import type { SessionListInput } from "./session-lists.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { contractProjectEditor, projectEditor } from "./project-edit.ts";
 import { nativeProjectMetadata } from "./project-presentation.ts";
-import { reviewActivity } from "@otk/harness";
+import { reviewActivity } from "./activity-review.ts";
 import {
   type DeliveryObservation,
   DeliveryObservations,
@@ -11,28 +11,32 @@ import {
   errorMessage,
   isAssistantTerminal,
   isCancellation,
-  latestTerminal,
   MESSAGE_PAGE_SIZE,
   normalizeError,
   OperationFailure,
   sourceAt,
-  type TerminalEvidence,
 } from "@otk/protocol";
-import type { RevertInfo, Todo } from "@otk/protocol";
-import type { SessionMetadata as IndexEntry } from "@otk/protocol";
+import { latestTerminal, type TerminalEvidence } from "./terminal-evidence.ts";
+import type {
+  NativeRevertInfo,
+  NativeSessionMetadata as IndexEntry,
+} from "./session-metadata.ts";
 import type {
   Adapter,
   AdapterCapabilities,
   Call,
+  Files,
   ImagesCapability,
   MessageFact,
   MessageReads,
   NativeProjectListResult,
+  Operation,
   PermissionsCapability,
   ProjectsNativeCapability,
   QuestionsCapability,
   RetireResult,
   SessionFact,
+  SessionFailureFact,
   SessionID,
   SessionReads,
   SessionsCreateCapability,
@@ -44,6 +48,7 @@ import type {
   StartResult,
   StopResult,
   StreamID,
+  TodoFact,
   TranscriptAppend,
   UsageCapability,
 } from "@otk/contract";
@@ -58,9 +63,12 @@ import {
   type NativeOperation,
   NativeRequestFailure,
 } from "./client.ts";
-import { type ErrorRequest, SessionErrors } from "./errors.ts";
+import {
+  type ErrorRequest,
+  sessionErrorMessage,
+  SessionErrors,
+} from "./errors.ts";
 import { FailureAttempts } from "./failure-attempts.ts";
-import { sessionErrorMessage, type SessionErrorState } from "@otk/protocol";
 import { BootstrapDb } from "./db.ts";
 import { terminalFacts, terminalToken } from "./db-hints.ts";
 import { History } from "./history.ts";
@@ -216,6 +224,7 @@ export class OpencodeV1Adapter implements Adapter {
     this.#sink?.transcript(session, facts);
   });
   readonly #viewers = new Set<string>();
+  #files?: Files;
   readonly #unknownAppendBase = new Set<string>();
   readonly #modelLeases = new Map<string, () => void>();
   readonly #held = new Map<string, object>();
@@ -250,11 +259,11 @@ export class OpencodeV1Adapter implements Adapter {
     outcomes: (input, call) => this.liveOutcomes(input, call),
   };
   async start(
-    { retainedSessions }: StartInput,
+    { environment, retainedSessions }: StartInput,
     { signal }: Call,
   ): Promise<StartResult> {
     signal.throwIfAborted();
-    const opening = this.#start(retainedSessions);
+    const opening = this.#start(retainedSessions, environment.facets.files);
     const stop = this.#stop.bind(this);
     let closing: Promise<void> | undefined;
     function abortOpening() {
@@ -355,7 +364,7 @@ export class OpencodeV1Adapter implements Adapter {
   #revertReads = new Map<string, AbortController>();
   #revertRecords = new Map<string, {
     boundaryID: string;
-    record: Promise<RevertInfo>;
+    record: Promise<NativeRevertInfo>;
   }>();
   get #stopped(): boolean {
     return !this.#run || this.#run.controller.signal.aborted;
@@ -477,6 +486,7 @@ export class OpencodeV1Adapter implements Adapter {
       fetcher,
       (id) => this.#directory(id),
       (id, message, directory) => this.#db.messageClock(id, message, directory),
+      () => this.#files,
     );
     this.#clocks = new MessageClocks(
       executor.clock.bind(executor),
@@ -1098,12 +1108,16 @@ export class OpencodeV1Adapter implements Adapter {
       : row;
   }
 
-  #start(retainedSessions: readonly SessionID[] = []): Promise<void> {
+  #start(
+    retainedSessions: readonly SessionID[] = [],
+    files?: Files,
+  ): Promise<void> {
     if (this.#run || this.#stopping) {
       return Promise.reject(
         new HarnessError("started", "Harness is already started"),
       );
     }
+    this.#files = files;
     this.#inventoryReferences = retainedSessions.filter(ids.owns);
     this.#stream = this.cfg.report.open({ label: "opencode-v1" }).stream;
     const run = this.#run = {
@@ -1561,6 +1575,7 @@ export class OpencodeV1Adapter implements Adapter {
     this.#transcript.release();
     await this.catalogs.stop();
     await this.#catalogExecutor.stop();
+    this.#files = undefined;
     this.#permissions.clear();
     this.#questions.clear();
     this.#questionFresh.clear();
@@ -1621,7 +1636,7 @@ export class OpencodeV1Adapter implements Adapter {
     session: Session,
     signal = this.#controller?.signal,
     priority: NativeReadPriority = "user",
-  ): Promise<RevertInfo | undefined> {
+  ): Promise<NativeRevertInfo | undefined> {
     const id = ids.encode(session.id);
     if (!session.revert) {
       this.#reverts.delete(id);
@@ -1663,7 +1678,7 @@ export class OpencodeV1Adapter implements Adapter {
     session: Session,
     signal: AbortSignal | undefined,
     priority: NativeReadPriority,
-  ): Promise<RevertInfo> {
+  ): Promise<NativeRevertInfo> {
     const id = ids.encode(session.id), boundaryID = session.revert!.messageID;
     const connection = this.#connection;
     const owned = signal ?? new AbortController().signal;
@@ -1756,7 +1771,7 @@ export class OpencodeV1Adapter implements Adapter {
     action: string,
     error: unknown,
     recordID?: string,
-    origin?: import("@otk/protocol").RequestOrigin,
+    origin?: Operation["origin"],
     request?: ErrorRequest,
     requestID?: string,
   ): Promise<void> {
@@ -1910,7 +1925,7 @@ export class OpencodeV1Adapter implements Adapter {
       }
     }
   }
-  #publishErrors(sessionID: string, errorState: SessionErrorState): void {
+  #publishErrors(sessionID: string, errorState: SessionFailureFact): void {
     if (this.#stopped) return;
     const entry = this.#cache.row(sessionID);
     if (entry) {
@@ -3171,7 +3186,7 @@ export class OpencodeV1Adapter implements Adapter {
             sessionID,
             `submission:${this.#failureTurns.get(sessionID)?.prompt}`,
           ))?.request?.origin as
-            | import("@otk/protocol").RequestOrigin
+            | Operation["origin"]
             | undefined,
           target: { sessionID, label: entry?.title },
           outcome: "rejected" as const,
@@ -3675,7 +3690,7 @@ export class OpencodeV1Adapter implements Adapter {
       case "todo.updated":
         report({
           state: {
-            todos: (p.todos as Todo[]).map((todo) => ({
+            todos: (p.todos as TodoFact[]).map((todo) => ({
               content: todo.content,
               status: todo.status,
               priority: todo.priority,

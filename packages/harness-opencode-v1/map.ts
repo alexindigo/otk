@@ -1,14 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { Message, Part, RunStatus } from "@otk/protocol";
 import type {
-  ContentSession,
-  FileDiff,
-  Message,
-  Part,
-  RunStatus,
-} from "@otk/protocol";
-import type { SessionMetadata } from "@otk/protocol";
+  NativeSessionMetadata as SessionMetadata,
+  NativeSessionRead,
+} from "./session-metadata.ts";
 import { markdown } from "@otk/content";
-import { nativeDiff } from "./native-diff.ts";
+import { nativeDiff, type NativeFileDiff } from "./native-diff.ts";
 import { mapTool } from "./map-tools.ts";
 import {
   activityBody,
@@ -31,7 +28,7 @@ import type {
   RawPermission,
   Session,
 } from "./types.ts";
-export function mapSession(session: Session): ContentSession {
+export function mapSession(session: Session): NativeSessionRead {
   return {
     id: ids.encode(session.id),
     parentID: session.parentID == null
@@ -442,7 +439,7 @@ export function textCheckpoint(
     }, part.messageID).source,
   };
 }
-export function mapDiffs(diffs: RawDiff[]): FileDiff[] {
+export function mapDiffs(diffs: RawDiff[]): NativeFileDiff[] {
   return diffs.flatMap((diff) => {
     if (diff.patch) {
       return nativeDiff(diff.patch).map((file) => ({

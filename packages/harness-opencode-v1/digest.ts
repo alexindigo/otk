@@ -19,12 +19,12 @@ import {
   type DigestDelta,
   type HelperSummary,
   knownDerived,
-  type SessionMetadata,
   type TurnUsageSnapshot,
   UsageLedger,
   type UsageMessage,
   type UsageSummary,
 } from "@otk/protocol";
+import type { NativeSessionMetadata as SessionMetadata } from "./session-metadata.ts";
 import { type DigestPolicy, digestRowFloor } from "./native-policies.ts";
 import { TurnTimingAccumulator } from "./native-turn-timing.ts";
 import type {
@@ -35,6 +35,7 @@ import { partClocks, timingEvidence } from "./turn-timing.ts";
 import type { OpencodeV1Config } from "./config.ts";
 import type {
   BackgroundIndexCapability,
+  Files,
   ReaderReadInput,
   ReaderReportInput,
   SessionFact,
@@ -363,6 +364,7 @@ export class OpencodeV1DigestSink {
     readonly openNative: (file: string) => DigestNativeDb = (file) =>
       new DigestNativeDb(file),
     readiness: OpencodeV1DigestReadiness = {},
+    files?: Pick<Files, "ignored">,
   ) {
     this.#hydratedFacts = hydratedFacts(readiness.records);
     this.#deliveryObservations = new DeliveryObservations(() =>
@@ -473,7 +475,7 @@ export class OpencodeV1DigestSink {
         }
         return result;
       },
-      ...catalogReaders(this.#client, readiness.admission),
+      ...catalogReaders(this.#client, readiness.admission, undefined, files),
       "identity.batch": (input, signal) => this.identities(input.ids, signal),
       "history.list": (input, signal) =>
         this.#historyRead(

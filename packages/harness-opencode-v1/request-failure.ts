@@ -6,7 +6,7 @@ import {
   type PublicFailure,
   publicFailureReason,
 } from "@otk/protocol";
-import { helperResultFailure } from "@otk/harness";
+import { helperResultFailure } from "./helper-failure.ts";
 
 /** V1's named HTTP errors have a legacy data envelope. Only selected native
  * user-facing facts cross the diagnostic boundary, never config/response bodies. */

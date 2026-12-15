@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { SessionMetadata as IndexEntry } from "@otk/protocol";
+import type { NativeSessionMetadata as IndexEntry } from "./session-metadata.ts";
 
 type Kind = "permissions" | "questions";
 type Counts = Record<Kind, number>;

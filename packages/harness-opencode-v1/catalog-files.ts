@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isAbsolute, relative, resolve } from "@std/path";
-import { type CatalogFileListing, ignoredFiles } from "@otk/harness";
+import type { Files } from "@otk/contract";
 import type { Client } from "./client.ts";
 import type { NativeReadiness } from "./readiness.ts";
-export { CatalogFiles } from "@otk/harness";
 
 export interface NativeFile {
   name: string;
@@ -12,6 +11,12 @@ export interface NativeFile {
   type: "file" | "directory";
   ignored: boolean;
 }
+
+interface NativeCatalogListing {
+  physical: string;
+  items: { path: string; canonicalPath: string; directory: boolean }[];
+}
+
 /** Supported stock listings omit symlinks and mark native project-root ignores. */
 export async function readCatalogFiles(
   client: Client,
@@ -19,7 +24,8 @@ export async function readCatalogFiles(
   path: string,
   signal: AbortSignal,
   metadata: NativeReadiness,
-): Promise<CatalogFileListing> {
+  files?: Pick<Files, "ignored">,
+): Promise<NativeCatalogListing> {
   const physical = await metadata.run(
     signal,
     () => Deno.realPath(resolve(directory, path)),
@@ -54,15 +60,20 @@ export async function readCatalogFiles(
   );
   // V1's ignored flag knows the project-root .gitignore and .ignore only.
   // Apply Git's nested and repository-local rules before admitting children.
+  if (!files?.ignored) return { physical, items: candidates };
   const key = (item: typeof candidates[number]) =>
     item.path + (item.directory ? "/" : "");
-  const ignored = await metadata.run(
+  const { ignored } = await metadata.run(
     signal,
-    () => ignoredFiles(directory, candidates.map(key), signal),
+    () =>
+      files.ignored!({ path: directory, entries: candidates.map(key) }, {
+        signal,
+      }),
     "interactive",
   );
+  const excluded = new Set(ignored);
   return {
     physical,
-    items: candidates.filter((item) => !ignored.has(key(item))),
+    items: candidates.filter((item) => !excluded.has(key(item))),
   };
 }

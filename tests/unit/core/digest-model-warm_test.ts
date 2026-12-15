@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertInstanceOf } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertInstanceOf,
+  assertThrows,
+} from "@std/assert";
 import { catalogModelCodec } from "@otk/harness";
 import {
   Client,
@@ -12,6 +17,40 @@ import { DigestBridge } from "../../../core/digest/bridge.ts";
 import type { ToWorker } from "../../../core/digest/protocol.ts";
 import { cfg } from "../../support/config.ts";
 import { bounded, resources, tempDir, test } from "../../support/resources.ts";
+
+Deno.test("model catalog codecs preserve complete metadata in one-row chunks and reject invalid identities", () => {
+  const value = {
+    default: { provider: "p", model: "m" },
+    defaultState: "configured" as const,
+    providers: [{
+      id: "p",
+      name: "Provider",
+      models: [{
+        id: "m",
+        name: "Model",
+        variants: ["high"],
+        status: "active" as const,
+        free: false,
+        contextLimit: 100,
+      }],
+    }],
+  };
+  const chunks = [...catalogModelCodec.chunks(value, 1)];
+  assert(chunks.every((items) => items.length === 1));
+  const builder = catalogModelCodec.create();
+  for (const items of chunks) builder.append(items);
+  assertEquals(builder.finish(), value);
+  assertThrows(() =>
+    builder.append([{ kind: "provider", id: "p", name: "Duplicate" }])
+  );
+  assertThrows(() =>
+    catalogModelCodec.create().append([{
+      kind: "model",
+      providerID: "missing",
+      model: value.providers[0].models[0],
+    }])
+  );
+});
 
 function origin(
   label: string,

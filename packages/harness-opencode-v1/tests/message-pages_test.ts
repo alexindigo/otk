@@ -12,9 +12,8 @@ import { mapMessage, mapPart, mapSession } from "../map.ts";
 import type { Session } from "../types.ts";
 import type { PrefetchPage } from "../message-prefetch.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
-import type { SessionErrorState } from "@otk/protocol";
 import { sessionErrorMessage } from "@otk/protocol";
-import type { SessionID } from "@otk/contract";
+import type { SessionFailureFact, SessionID } from "@otk/contract";
 import { hostedNativePages } from "./hosted-native-pages.ts";
 import { createReportBridge } from "../../../core/reports/bridge.ts";
 import { sessionReadFact } from "../report-facts.ts";
@@ -37,7 +36,7 @@ Deno.test("V1 warm point and page metadata borrow current errors without reacqui
     () => "/p",
   );
   reader.page = () => Promise.resolve({ items: [] });
-  let state: SessionErrorState = { revision: 0, observations: [] },
+  let state: SessionFailureFact = { revision: 0, observations: [] },
     infoReads = 0;
   const transcript = new Transcript({
     reader,

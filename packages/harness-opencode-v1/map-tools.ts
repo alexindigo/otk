@@ -81,8 +81,8 @@ export function mapTool(part: RawPart): ToolCall {
         : undefined,
     };
   }
-  const fileTool = mapFileTool(part, base);
-  if (fileTool) return fileTool;
+  const fileTool = mapFileTool(part);
+  if (fileTool) return { ...base, ...fileTool };
   const number = (value: unknown) =>
     typeof value === "number" && Number.isFinite(value) ? value : undefined;
   const count = (value: unknown) =>

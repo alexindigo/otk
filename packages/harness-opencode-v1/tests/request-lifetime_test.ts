@@ -2,7 +2,6 @@
 import { PendingQuestions } from "../pending-questions.ts";
 import { assertEquals, assertRejects } from "@std/assert";
 import { Client, NativeRequestFailure } from "../client.ts";
-import type { OperationContext } from "@otk/protocol";
 import { prompt } from "../prompt.ts";
 import { shell } from "../shell.ts";
 import { commands } from "../commands.ts";
@@ -91,7 +90,7 @@ Deno.test("native effects do not capture read admission while their response is 
 
 Deno.test("classified native effect fences before I/O and reports ambiguous abort separately from rejection", async () => {
   const calls: string[] = [];
-  const context: OperationContext = {
+  const context = {
     key: { clientID: "client", key: "intent", window: "window" },
     signal: new AbortController().signal,
     progress() {},
@@ -230,7 +229,7 @@ Deno.test("V1 generation abort during a response body keeps reads unavailable an
 
 Deno.test("mutating native ports forward the context and scoped launches join actual settlement", async () => {
   let fences = 0;
-  const context: OperationContext = {
+  const context = {
     key: { clientID: "client", key: "intent", window: "window" },
     signal: new AbortController().signal,
     progress() {},

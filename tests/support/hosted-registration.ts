@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Adapter, Context, InstanceID, Registration } from "@otk/contract";
 import type { MessagePolicy } from "@otk/protocol";
+import { hostEnvironmentFiles } from "../../core/files/environment.ts";
 import { IndexStore } from "../../core/index/store.ts";
 import {
   type ContractHostOptions,
@@ -21,7 +22,11 @@ export function hostedRegistration(
   let contract!: Adapter;
   const host = hostContractAdapter({
     registration: declared,
-    environment: { id: "test", epoch: 1, facets: {} },
+    environment: {
+      id: "test",
+      epoch: 1,
+      facets: { files: hostEnvironmentFiles() },
+    },
     settings: {},
     publication,
     digest,

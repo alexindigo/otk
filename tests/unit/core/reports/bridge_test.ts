@@ -2016,6 +2016,65 @@ Deno.test("tool results render with the existing renderer and unknown tool kinds
   });
 });
 
+Deno.test("mixed tool result items render in source order", function testOrderedToolResultItems() {
+  const uri = `media:${"a".repeat(64)}`;
+  const picture = { messageID: "message", partID: "tool:1:file:3" };
+  const part = partFactToPart({
+    id: "part",
+    kind: "tool",
+    call: {
+      callID: "call",
+      kind: "external",
+      status: "completed",
+      time: {},
+      outputContent: {
+        kind: "blocks",
+        text: "Older fallback",
+        items: [
+          { kind: "text", format: "markdown", text: "**ready**" },
+          { kind: "text", text: "*literal*" },
+          {
+            kind: "file",
+            uri: "file:///result.txt",
+            name: "Result",
+            mime: "text/plain",
+          },
+          { kind: "file", uri, name: "Preview", mime: "image/png", picture },
+        ],
+      },
+    },
+  });
+  if (part.kind !== "tool") throw new Error("Expected a tool part");
+  assertEquals(part.call.outputContent, {
+    kind: "blocks",
+    blocks: [
+      {
+        b: "paragraph",
+        inline: [{ i: "strong", inline: [{ i: "text", text: "ready" }] }],
+      },
+      { b: "code", text: "*literal*" },
+      {
+        b: "paragraph",
+        inline: [
+          { i: "text", text: "Result (text/plain) " },
+          { i: "code", text: "file:///result.txt" },
+        ],
+      },
+      {
+        b: "paragraph",
+        inline: [
+          { i: "text", text: "Preview (image/png) " },
+          { i: "code", text: uri },
+        ],
+      },
+      {
+        b: "paragraph",
+        inline: [{ i: "image", src: uri, alt: "Preview", picture }],
+      },
+    ],
+  });
+});
+
 Deno.test("native run status and first output stay associated with the reported message", function testOutputTiming() {
   const { bridge, stream, calls } = fixture();
   bridge.transcript({

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import { clockReadCodec } from "@otk/harness";
 import { MessageClocks } from "../message-clocks.ts";
 import { messageOutput, readMessageClock } from "../message-clock.ts";
 import type { RawPart } from "../types.ts";
@@ -54,11 +53,6 @@ Deno.test("clock scalar SQL matches native output clocks without selecting bodie
       ),
       { lastOutput: 8 },
     );
-    const codec = clockReadCodec.create();
-    for (const part of clockReadCodec.chunks({ lastOutput: 8 }, 1)) {
-      codec.append(part);
-    }
-    assertEquals(codec.finish(), { lastOutput: 8 });
   } finally {
     db.close();
   }

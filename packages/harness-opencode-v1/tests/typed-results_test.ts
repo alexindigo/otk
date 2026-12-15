@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { partFactToPart } from "../../../core/reports/bridge.ts";
+import { mapPart } from "../map.ts";
 import { mapTool } from "../map-tools.ts";
 import { transcriptPartFact } from "../transcript-facts.ts";
 import type { RawPart } from "../types.ts";
@@ -15,7 +16,12 @@ Deno.test("recorded native tool envelopes become user results, with complete raw
       ),
     ),
   );
-  const result = (part: RawPart) => mapTool(part).outputContent;
+  const result = (part: RawPart) => {
+    if (part.tool !== "task") return mapTool(part).outputContent;
+    const hosted = partFactToPart(transcriptPartFact(mapPart(part), part));
+    assert(hosted.kind === "tool");
+    return hosted.call.outputContent;
+  };
   assertEquals(result(parts[1]), {
     kind: "file",
     text: "otk_marker",

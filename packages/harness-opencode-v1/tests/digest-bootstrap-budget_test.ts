@@ -2,7 +2,7 @@
 import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assertEquals } from "@std/assert";
 import { SessionIndex } from "@otk/harness";
-import type { SessionMetadata } from "@otk/protocol";
+import type { NativeSessionMetadata } from "../session-metadata.ts";
 import { registration } from "../registration.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { bounded, tempDir, test } from "../../../tests/support/resources.ts";
@@ -22,23 +22,26 @@ test("selected digest bootstrap prepares attention and publishes metadata within
     }
     return clone(value, options);
   };
-  const entries: SessionMetadata[] = Array.from({ length: 8 }, (_, n) => ({
-    id: `opcv1-ses_${n}`,
-    ...(n ? { parentID: `opcv1-ses_${n - 1}` } : {}),
-    title: `Row ${n}`,
-    directory: "/p",
-    projectID: "p",
-    archived: false,
-    timeCreated: 1,
-    timeUpdated: 2,
-    status: "idle",
-    attention: {
-      permissions: 0,
-      questions: 0,
-      childPermissions: 0,
-      childQuestions: 0,
-    },
-  }));
+  const entries: NativeSessionMetadata[] = Array.from(
+    { length: 8 },
+    (_, n) => ({
+      id: `opcv1-ses_${n}`,
+      ...(n ? { parentID: `opcv1-ses_${n - 1}` } : {}),
+      title: `Row ${n}`,
+      directory: "/p",
+      projectID: "p",
+      archived: false,
+      timeCreated: 1,
+      timeUpdated: 2,
+      status: "idle",
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    }),
+  );
   for (const entry of entries) {
     const attention = entry.attention;
     Object.defineProperty(entry, "attention", {

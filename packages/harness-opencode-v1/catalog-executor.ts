@@ -4,6 +4,7 @@ import {
   type ProviderReaders,
   type ProviderReadKinds,
 } from "@otk/harness";
+import type { Files } from "@otk/contract";
 import type { DigestPolicy } from "./native-policies.ts";
 import type { NativeReadLane, NativeReadPriority } from "./readiness.ts";
 import { ReadAdmission } from "./read-admission.ts";
@@ -51,6 +52,7 @@ export class CatalogExecutor {
       message: string,
       directory: string,
     ) => { lastOutput: number | null } | undefined,
+    readonly files?: () => Files | undefined,
   ) {}
   #start(): DigestScheduler {
     if (!this.#scheduler) {
@@ -267,6 +269,7 @@ export class CatalogExecutor {
                   undefined,
                   lane,
                 ),
+              this.files?.(),
             ),
             ...historyReader.readers(admitHistory),
           };

@@ -424,12 +424,27 @@ export interface ToolCallFact {
   ext?: FactExtension;
 }
 
+/** One raw item in a native tool result. @implementedBy adapter */
+export interface ToolResultItemFact {
+  kind: OpenValue<"text" | "file">;
+  text?: string;
+  /** Absent means literal. */
+  format?: OpenValue<"markdown" | "literal">;
+  uri?: string;
+  name?: string;
+  mime?: string;
+  /** Present when the adapter can serve the exact image through images. */
+  picture?: { messageID: string; partID: string };
+  ext?: FactExtension;
+}
+
 /** Design section 3: tool results use raw text instead of pre-rendered blocks.
  * @implementedBy adapter
  */
 export interface ToolResultFact {
   kind: OpenValue<"file" | "paths" | "matches" | "skill" | "text" | "blocks">;
   text?: string;
+  items?: ToolResultItemFact[];
   lang?: string;
   startLine?: number;
   endLine?: number;

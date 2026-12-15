@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { DirectoryCatalogs } from "../catalogs.ts";
 import type { ScheduledCatalogReads } from "../catalog-executor.ts";
-import { catalogModelCodec } from "@otk/harness";
 import { PendingQuestions } from "../pending-questions.ts";
 import { Client } from "../client.ts";
 import { questions } from "../questions.ts";
@@ -236,40 +235,6 @@ Deno.test("pending question capture cannot resurrect replies, and answering uses
   assertEquals(
     calls.map((url) => [url.pathname, url.searchParams.get("directory")]),
     [["/question/q/reply", "/asking"]],
-  );
-});
-
-Deno.test("model catalog codecs preserve complete metadata in one-row chunks and reject invalid identities", () => {
-  const value = {
-    default: { provider: "p", model: "m" },
-    defaultState: "configured" as const,
-    providers: [{
-      id: "p",
-      name: "Provider",
-      models: [{
-        id: "m",
-        name: "Model",
-        variants: ["high"],
-        status: "active" as const,
-        free: false,
-        contextLimit: 100,
-      }],
-    }],
-  };
-  const chunks = [...catalogModelCodec.chunks(value, 1)];
-  assert(chunks.every((items) => items.length === 1));
-  const builder = catalogModelCodec.create();
-  for (const items of chunks) builder.append(items);
-  assertEquals(builder.finish(), value);
-  assertThrows(() =>
-    builder.append([{ kind: "provider", id: "p", name: "Duplicate" }])
-  );
-  assertThrows(() =>
-    catalogModelCodec.create().append([{
-      kind: "model",
-      providerID: "missing",
-      model: value.providers[0].models[0],
-    }])
   );
 });
 

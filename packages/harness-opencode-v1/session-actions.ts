@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { nativeModel } from "./selection.ts";
-import type { SessionActionsCapability } from "@otk/protocol";
-import type { Client } from "./client.ts";
+import type { ModelFact } from "@otk/contract";
+import type { Client, NativeOperation } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import { mapSession } from "./map.ts";
 import type { Session } from "./types.ts";
@@ -18,9 +18,13 @@ export function sessionActions(
   messages: Messages,
   revertCutoff: (id: string) => Promise<string | undefined>,
   launch: Launch,
-): import("./client.ts").NativeActions<SessionActionsCapability> {
+) {
   return {
-    async compact(id, model, operation) {
+    async compact(
+      id: string,
+      model: Required<ModelFact>,
+      operation?: NativeOperation,
+    ) {
       const dir = await directory.resolve(id);
       const launched = launch(
         id,
@@ -39,7 +43,7 @@ export function sessionActions(
       );
       if (operation && launched) await launched.settled;
     },
-    async fork(id, through, operation) {
+    async fork(id: string, through?: string, operation?: NativeOperation) {
       const dir = await directory.resolve(id);
       let next: string | null | undefined;
       if (through !== undefined) {
@@ -78,7 +82,7 @@ export function sessionActions(
         ),
       );
     },
-    async remove(id, operation) {
+    async remove(id: string, operation?: NativeOperation) {
       await client.json(`/session/${encodeURIComponent(ids.decode(id))}`, {
         lane: "interactive",
         method: "DELETE",
@@ -86,7 +90,7 @@ export function sessionActions(
         query: { directory: await directory.resolve(id) },
       });
     },
-    async rename(id, title, operation) {
+    async rename(id: string, title: string, operation?: NativeOperation) {
       return mapSession(
         await client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,

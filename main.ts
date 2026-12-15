@@ -16,6 +16,7 @@ import {
 } from "./application.ts";
 import { registration as containerAdapter } from "@otk/harness-antigravity-acp";
 import type { BackgroundIndexCapability, InstanceID } from "@otk/contract";
+import { hostEnvironmentFiles } from "./core/files/environment.ts";
 import { hostContractAdapter } from "./core/reports/host.ts";
 import { hostedAdmission } from "./core/reports/admission.ts";
 import { legacyReportBinding } from "./core/reports/legacy-binding.ts";
@@ -572,7 +573,10 @@ export async function start(
         environment: {
           id: instance.id,
           epoch: 0,
-          facets: home && isAbsolute(home) ? { home: { path: home } } : {},
+          facets: {
+            ...(home && isAbsolute(home) && { home: { path: home } }),
+            files: hostEnvironmentFiles(),
+          },
         },
         settings: {},
         publication: transcript,

@@ -7,6 +7,7 @@ import type {
   ProviderReadKinds,
 } from "@otk/harness";
 import { createProviderReader, type NativeReader } from "./provider-reader.ts";
+import { hostEnvironmentFiles } from "../files/environment.ts";
 import {
   DigestNativeDb,
   type OpencodeV1Config,
@@ -92,6 +93,7 @@ export function selectDigestProvider(
         fetch,
         (file) => new DigestNativeDb(file, observe),
         readiness,
+        hostEnvironmentFiles(),
       ),
   }], ["opencode-v2-server", {
     migrations: opencodeV2DigestMigrations,
