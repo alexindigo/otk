@@ -4,7 +4,9 @@ import { projectEditor } from "./project-edit.ts";
 import { V2Providers } from "./providers.ts";
 import type { ClaudeExternalRuntime } from "./claude-external.ts";
 import {
+  affectedProjectDirectories,
   nativeProjectMetadata,
+  observedProjectFacts,
   reportedProject,
   reportedProjects,
   V2ProjectInventory,
@@ -1015,7 +1017,14 @@ export class OpencodeV2ServerAdapter implements Harness {
 
   async readProjects(signal: AbortSignal): Promise<NativeProjectListResult> {
     const result = await this.digest?.projects?.(this.#generation, signal);
-    return reportedProjects(result?.projects ?? []);
+    const seeds = result?.projects ?? [];
+    const reported = reportedProjects(seeds);
+    this.#projectInventory.observe(
+      reported.projects,
+      undefined,
+      observedProjectFacts(seeds),
+    );
+    return reported;
   }
 
   async readPageFacts(
@@ -1100,7 +1109,11 @@ export class OpencodeV2ServerAdapter implements Harness {
     const stream = this.#reportStream;
     if (!stream) return;
     const { projects, directories } = reportedProjects(seeds);
-    this.#projectInventory.observe(projects, directory);
+    this.#projectInventory.observe(
+      projects,
+      directory,
+      observedProjectFacts(seeds),
+    );
     this.config.report.projects({
       stream,
       upsert: projects,
@@ -2131,15 +2144,28 @@ export class OpencodeV2ServerAdapter implements Harness {
       if (generation !== this.#generation) return;
       const update = nativeProjectMetadata(event.data);
       const stream = this.#reportStream;
-      if (update && stream) {
+      if (!stream || !update) {
+        this.#queueInventory(client, signal, generation);
+        return;
+      }
+      if (this.#projectInventory.needsRefresh(update)) {
+        const affected = affectedProjectDirectories(
+          event.data,
+          this.#projectInventory.directoriesFor(update.presentation.id),
+        );
+        if (affected.length && this.digest?.projects) {
+          this.#queueProjects(affected, signal, generation);
+        } else {
+          this.#queueInventory(client, signal, generation);
+        }
+        return;
+      }
+      if (this.#projectInventory.hasSingleOwner(update.presentation.id)) {
         this.config.report.projects({
           stream,
           upsert: [reportedProject(update)],
           origin: "event",
         });
-      }
-      if (!stream || this.#projectInventory.needsRefresh(update)) {
-        this.#queueInventory(client, signal, generation);
       }
       return;
     }

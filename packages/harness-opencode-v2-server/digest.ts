@@ -807,6 +807,31 @@ export class OpencodeV2DigestSink implements DigestSink {
     }
     const topology = new V2ProjectTopology(inventory);
     const roots = new Set(topology.roots());
+    const observedByDirectory = new Map<
+      string,
+      Map<string, string>
+    >();
+    const observedByID = new Map<string, string>();
+    for (const project of inventory) {
+      const native = nativeProjectMetadata({ ...project });
+      if (!native) continue;
+      observedByID.set(project.id, native.topology);
+      const dirs = new Set<string>([project.canonical]);
+      for (const worktree of project.worktrees ?? []) {
+        dirs.add(worktree.directory);
+      }
+      const sandboxes = Reflect.get(project, "sandboxes");
+      if (Array.isArray(sandboxes)) {
+        for (const sandbox of sandboxes) {
+          if (typeof sandbox === "string" && sandbox) dirs.add(sandbox);
+        }
+      }
+      for (const dir of dirs) {
+        let entry = observedByDirectory.get(dir);
+        if (!entry) observedByDirectory.set(dir, entry = new Map());
+        entry.set(project.id, native.topology);
+      }
+    }
     const projects: ProjectSeed[] = [];
     const append = async (rows: ProjectSeed[]) => {
       check();
@@ -814,14 +839,27 @@ export class OpencodeV2DigestSink implements DigestSink {
         const owners = new Set(
           row.identities?.map((identity) => identity.repoID),
         );
+        const observed = new Map<string, string>(
+          observedByDirectory.get(row.directory),
+        );
+        for (const id of owners) {
+          const fingerprint = observedByID.get(id);
+          if (fingerprint !== undefined) observed.set(id, fingerprint);
+        }
+        const observedProjects = observed.size
+          ? [...observed].map(([id, topology]) => ({ id, topology }))
+          : undefined;
         const owner = owners.size === 1
           ? inventory.find((project) => owners.has(project.id))
           : undefined;
-        if (!owner) return row;
+        if (!owner) {
+          return observedProjects ? { ...row, observedProjects } : row;
+        }
         const { id, name, color } = projectPresentation(owner);
         const native = nativeProjectMetadata({ ...owner });
         return {
           ...row,
+          ...(observedProjects ? { observedProjects } : {}),
           presentation: { id, name, color },
           ...(native
             ? {

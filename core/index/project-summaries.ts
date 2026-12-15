@@ -74,6 +74,24 @@ export async function publishProjectSlices<T>(
 }
 
 /** Scalar, keyed project owner. It never reads native APIs, digests or usage. */
+export function sameSeedContributor(
+  a: SeedContributor | undefined,
+  b: SeedContributor,
+): boolean {
+  if (!a) return false;
+  return a.directory === b.directory &&
+    a.instance === b.instance &&
+    a.hasSessions === b.hasSessions &&
+    a.sessionCount === b.sessionCount &&
+    a.lastActivity === b.lastActivity &&
+    a.authority === b.authority &&
+    a.presentation?.id === b.presentation?.id &&
+    a.presentation?.name === b.presentation?.name &&
+    a.presentation?.color === b.presentation?.color &&
+    a.nativeProject?.updated === b.nativeProject?.updated &&
+    a.nativeProject?.topology === b.nativeProject?.topology;
+}
+
 export class ProjectSummaries {
   readonly values = new Map<string, ProjectSummary>();
   #sessions = new Map<
@@ -238,9 +256,7 @@ export class ProjectSummaries {
     instance: string,
     learn: () => IdentityChange,
   ): readonly IndexMetadata[] {
-    const dirty = new Set(
-      values.map((value) => this.#seedLeaf({ ...value, instance })),
-    );
+    const dirty = new Set<string>();
     return runProjectProjection(
       this.installAcknowledgedSeeds(values, instance, learn(), dirty),
     );
@@ -257,23 +273,12 @@ export class ProjectSummaries {
   ): Generator<void, readonly IndexMetadata[], void> {
     const topologyChanged = change.repos.size > 0 ||
       change.directories.size > 0;
+    const firstInstanceSeed = acceptedInventory && !this.#seeded.has(instance);
     if (acceptedInventory) this.#seeded.add(instance);
     for (const value of values) {
       const scope = nativeProjectKey(instance, value.directory);
       const previous = this.#seeds.get(scope);
       const id = value.presentation?.id;
-      if (previous?.presentation && previous.presentation.id !== id) {
-        const key = nativeProjectKey(instance, previous.presentation.id);
-        const scopes = this.#projectScopes.get(key);
-        scopes?.delete(scope);
-        if (!scopes?.size) this.#projectScopes.delete(key);
-      }
-      if (id) {
-        const key = nativeProjectKey(instance, id);
-        const scopes = this.#projectScopes.get(key) ?? new Set<string>();
-        scopes.add(scope);
-        this.#projectScopes.set(key, scopes);
-      }
       // Inventory may have started before a newer metadata event was handled.
       const newer = previous?.presentation?.id === id &&
         previous?.nativeProject &&
@@ -291,19 +296,41 @@ export class ProjectSummaries {
           : {}),
         hasSessions: value.hasSessions ?? previous?.hasSessions,
       };
-      this.#seeds.set(scope, contributor);
-      if (!topologyChanged) this.#indexSeed(scope, contributor);
+      const changed = firstInstanceSeed ||
+        !sameSeedContributor(previous, contributor);
+      if (changed) {
+        if (previous?.presentation && previous.presentation.id !== id) {
+          const key = nativeProjectKey(instance, previous.presentation.id);
+          const scopes = this.#projectScopes.get(key);
+          scopes?.delete(scope);
+          if (!scopes?.size) this.#projectScopes.delete(key);
+        }
+        if (id) {
+          const key = nativeProjectKey(instance, id);
+          const scopes = this.#projectScopes.get(key) ?? new Set<string>();
+          scopes.add(scope);
+          this.#projectScopes.set(key, scopes);
+        }
+        this.#seeds.set(scope, contributor);
+        if (!topologyChanged) this.#indexSeed(scope, contributor);
+        dirty.add(this.#seedLeaf(contributor));
+        if (previous) dirty.add(this.#seedLeaf(previous));
+      }
       yield;
     }
     const affected = topologyChanged
       ? yield* this.#reconcileSteps(change, dirty)
       : [];
-    for (const seed of values) {
-      dirty.add(this.#seedLeaf({ ...seed, instance }));
-      yield;
+    if (topologyChanged) {
+      for (const seed of values) {
+        dirty.add(this.#seedLeaf({ ...seed, instance }));
+        yield;
+      }
     }
-    this.admit?.(dirty, change.directories);
-    yield* this.#flushSteps(dirty);
+    if (dirty.size || change.directories.size) {
+      this.admit?.(dirty, change.directories);
+    }
+    if (dirty.size) yield* this.#flushSteps(dirty);
     // Replacing contributors in the same leaves cannot change retention.
     // Republishing the whole roster here would charge unrelated projects to
     // every native inventory refresh.
