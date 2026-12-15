@@ -25,6 +25,27 @@ export async function upload(
     dataBase64: btoa(binary),
   };
 }
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 32 || code === 127) return true;
+  }
+  return false;
+}
+
+export function isPathShapedText(value: string): boolean {
+  if (!value || value.length > 512 || hasControlChar(value)) {
+    return false;
+  }
+  if (/[?!,;:]$/.test(value)) return false;
+  if (/[\\/]/.test(value)) {
+    return !/\s[\\/]\s/.test(value) && !/[.!?]\s/.test(value);
+  }
+  if (/\s/.test(value)) return false;
+  return /[^.]\.[A-Za-z0-9][A-Za-z0-9_-]{0,15}$/.test(value) ||
+    /^\.[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value);
+}
+
 export function serverPath(text: string): string | undefined {
   const value = text.trim().replace(/^['"]|['"]$/g, "");
   if (!value || /[\n\r]/.test(value) || /^https?:/.test(value)) return;
@@ -36,5 +57,5 @@ export function serverPath(text: string): string | undefined {
       return;
     }
   }
-  return value;
+  return isPathShapedText(value) ? value : undefined;
 }

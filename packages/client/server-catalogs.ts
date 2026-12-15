@@ -24,6 +24,7 @@ import {
   type ClientDirectoryCatalogs,
   createDirectoryCatalogs,
   type DirectoryCatalogLease,
+  isTransientCatalogFailure,
 } from "./directory-catalogs.ts";
 import {
   createFrecencyCatalogs,
@@ -46,7 +47,7 @@ export function catalogNotices(
     const key = JSON.stringify([directory, scope]);
     live.get(key)?.();
     live.delete(key);
-    if (!failure) return;
+    if (!failure || isTransientCatalogFailure(failure)) return;
     const retire = report(operationFailure(
       new RequestFailure({
         ...failure,

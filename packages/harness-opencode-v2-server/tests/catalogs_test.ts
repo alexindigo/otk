@@ -16,6 +16,7 @@ import {
   type NativeProvider,
 } from "../catalog-readers.ts";
 import { V2Client } from "../client.ts";
+import { V2Catalogs } from "../catalogs.ts";
 import type { NativeCatalogReads } from "../catalog-facts.ts";
 import { CatalogFiles } from "../catalog-files.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
@@ -292,6 +293,64 @@ Deno.test("V2 partial integration rows cannot poison other provider/model pairs"
   assertEquals(catalog.providers[0].models[0].variants, ["high"]);
   assertEquals(catalog.providers[0].models[0].free, null);
   assertEquals(catalog.providers[1].models[0].free, true);
+});
+
+Deno.test("V2 findFiles uses native /api/fs/find without triggering a full catalog.files walk", async () => {
+  const controller = new AbortController();
+  const calls: string[] = [];
+  const client = new V2Client(
+    { endpoint: { url: "http://127.0.0.1:42" }, version: "2.2.6", pid: 42 },
+    10_000,
+    controller.signal,
+    (input) => {
+      const url = new URL(String(input));
+      calls.push(url.pathname);
+      if (url.pathname === "/api/fs/find") {
+        return Promise.resolve(Response.json({
+          location: { directory: "/repo" },
+          data: [
+            { path: "src/app-extra.ts", type: "file" },
+            { path: "src/app.ts", type: "file" },
+            { path: ".git/config", type: "file" },
+            { path: "src/other.ts", type: "file" },
+          ],
+        }));
+      }
+      throw new Error(`Unexpected native call: ${url.pathname}`);
+    },
+  );
+  const catalogs = new V2Catalogs(
+    () => client,
+    () => Promise.resolve("/repo"),
+    {
+      idlems: 1000,
+      parallel: 1,
+      background: false,
+      batch: 100,
+      slicems: 8,
+      cpu: 1,
+      memoryreserve: 0,
+      maxpending: 2,
+      publishrows: 64,
+      retryms: 10,
+      busyms: 100,
+    },
+    { pending: 64, concurrency: 2, requestms: 5000 },
+    () => {},
+  );
+  try {
+    const found = await catalogs.files.findFiles(
+      "opcv2-ses_1",
+      "src/app.ts",
+      controller.signal,
+    );
+    assertEquals(found, [{ path: "src/app.ts", directory: false }]);
+    assertEquals(calls, ["/api/fs/find"]);
+  } finally {
+    controller.abort();
+    await catalogs.stop();
+    await client.join();
+  }
 });
 
 test("V2 excludes Git-ignored directories before requesting descendants", async () => {
