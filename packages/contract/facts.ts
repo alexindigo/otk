@@ -192,7 +192,29 @@ export interface MessageFact {
   correlation?: string;
   /** Optional adapter revision for full values crossing streams (A7 rule 3). */
   revision?: string;
+  questions?: QuestionStepFact;
   ext?: FactExtension;
+}
+
+/** Native model-step evidence for grouping historical question calls. @implementedBy adapter */
+export interface QuestionStepFact {
+  messageID: string;
+  turnID: string;
+  timing: QuestionStepTimingFact;
+  /** Call order within the native response. */
+  questions: readonly { callID: string; askedAt?: number }[];
+}
+
+/** Native step clocks and their evidence, not observed execution time. @implementedBy adapter */
+export interface QuestionStepTimingFact {
+  start: number;
+  end?: number;
+  terminal: boolean;
+  source: string;
+  busy: { start: number; end: number }[];
+  waits: { start: number; end: number }[];
+  unknown?: "migration" | "missing-end" | "incomplete-evidence";
+  explanation?: string;
 }
 
 /** Design section 3, draft 9 G4: unknown part kinds render generically. */
@@ -474,6 +496,9 @@ export interface PromptPartFact {
 export interface SessionStateFact {
   selection?: SelectionFact;
   revert?: RevertFact;
+  /** Named removals; omitted values otherwise keep their current state. */
+  cleared?: OpenValue<"revert">[];
+  revertCommitted?: { boundaryID: string; at: number };
   todos?: TodoFact[];
   diff?: FileDiffFact[];
   ext?: FactExtension;
@@ -571,6 +596,9 @@ export interface RequestFact {
   options?: ApprovalOptionFact[];
   questions?: QuestionFact[];
   owner?: { kind: OpenValue<"session" | "location">; directory?: string };
+  ownerSessionID?: SessionID;
+  presentation?: OpenValue<"question">;
+  questionID?: string;
   directory?: string;
   fields?: FormFieldFact[];
   ext?: FactExtension;

@@ -41,6 +41,19 @@ import {
 import { DigestBatch } from "./batch.ts";
 import { DigestProgress } from "./progress.ts";
 import { diagnosticsLog } from "../diagnostics-log.ts";
+import { openProviderArea, providerAreaPath } from "./provider-area.ts";
+import { ReaderExecution, resolveReader } from "./reader-execution.ts";
+import { openReaderStorage } from "./reader-storage.ts";
+import { sessionFactToMetadata } from "../reports/bridge.ts";
+import {
+  providerReaderMembers,
+  readProviderMember,
+  readProviderUsage,
+} from "./provider-reader.ts";
+import {
+  currentInstanceInventory,
+  missingReaderSessions,
+} from "./reader-inventory.ts";
 
 let progress: DigestProgress | undefined;
 let diagnostics = false;
@@ -55,11 +68,15 @@ const nativeReads: Record<string, number> = {};
 
 let run: string | undefined,
   db: DigestDb | undefined,
+  providerDb: DigestDb | undefined,
   store: DigestStore | undefined;
 let scheduler: DigestScheduler | undefined,
   requests: DigestRequests | undefined,
   sink: WorkerDigestSink | undefined;
 let policy: Extract<ToWorker, { t: "start" }>["policy"];
+let contractReader: ReaderExecution | undefined;
+let readerMembers: ReadonlySet<string>;
+let readerStorage: ReturnType<typeof openReaderStorage> | undefined;
 let readCodecs: ProviderReadCodecs = {};
 let isolatedReads: ReadonlySet<keyof ProviderReadKinds> | undefined;
 const lifetime = new AbortController();
@@ -218,7 +235,23 @@ async function publishRead<K extends keyof ProviderReadKinds>(
 ): Promise<void> {
   const reader = sink!.readers[message.kind], codec = readCodecs[message.kind];
   if (!reader || !codec) throw new Error("Provider read not selected");
-  const value = await reader(message.input, signal);
+  const turn = execution.getStore()!.turn;
+  const value = readerMembers.has(message.kind)
+    ? await readProviderMember(
+      message.kind,
+      message.input,
+      async function read(input) {
+        const value = await contractReader!.read(input, signal, turn);
+        if (!value.served) {
+          throw new Error("Reader did not serve declared member");
+        }
+        return value.value;
+      },
+      function legacy() {
+        return reader(message.input, signal);
+      },
+    )
+    : await reader(message.input, signal);
   signal.throwIfAborted();
   execution.getStore()?.publishing?.();
   const chunks = codec.chunks(value, policy.publishrows)[Symbol.iterator]();
@@ -240,6 +273,15 @@ async function publishRead<K extends keyof ProviderReadKinds>(
     );
     current = next;
   }
+}
+
+function readTurnUsage(id: string, turnID: string, signal: AbortSignal) {
+  const turn = execution.getStore()!.turn;
+  return readProviderUsage(id, turnID, function read(input) {
+    return contractReader!.read(input, signal, turn);
+  }, function revision() {
+    return store!.summary([id])[0]?.revision ?? 0;
+  });
 }
 function publish(value: DigestPublication): Promise<void> {
   return publishAll([value]);
@@ -554,6 +596,7 @@ async function start(
 ): Promise<void> {
   if (run) throw new Error("Digest worker already started");
   run = message.run;
+  readerMembers = new Set(message.readerMembers ?? providerReaderMembers);
   policy = message.policy;
   diagnostics = !!message.diagnostics;
   progress = new DigestProgress(`${message.run}:0`);
@@ -588,8 +631,12 @@ async function start(
       selected.create(
         policy,
         {
-          sql: db!.connection,
-          transaction: (callback) => db!.transaction(callback),
+          sql: providerDb!.connection,
+          transaction: function transactReader(callback) {
+            return db!.transaction(function lockProjection() {
+              return providerDb!.transaction(callback);
+            });
+          },
           read: (id) => {
             const row = store!.summary([id])[0];
             const progress = store!.helpers([id])[0];
@@ -700,7 +747,6 @@ async function start(
       () =>
         new DigestDb(message.statePath, [
           digestMigrations,
-          selected.migrations,
         ], {
           busyms: 0,
           diagnostic: (text) =>
@@ -715,10 +761,20 @@ async function start(
       policy,
       wait,
     );
+    providerDb = await sqliteRetry(
+      () =>
+        openProviderArea(message.statePath, selected.key, selected.migrations),
+      lifetime.signal,
+      policy,
+      wait,
+    );
     store = new DigestStore(db);
     // A prior owner reported failed storage. Opening an existing database is a
     // read, so do not publish healthy until this replacement commits a probe.
-    if (message.storageRecovery) db.probe();
+    if (message.storageRecovery) {
+      db.probe();
+      providerDb.probe();
+    }
     stopStorage = processStorage.listen((state) =>
       post({ t: "storage", run: run!, id: 0, state })
     );
@@ -727,6 +783,69 @@ async function start(
     connection = message.connection ?? 0;
     sink.connection(connection);
     const selectedSink = sink;
+    const dataDir = providerAreaPath(message.statePath, selected.key);
+    readerStorage = openReaderStorage(dataDir);
+    let discovered: SessionMetadata[] = [];
+    let completeInventory: ReadonlySet<string> | undefined;
+    let inventoryCut: Map<string, number> | undefined;
+    const reconcileRetained = !!selectedSink.readerInventory &&
+      store.catalog(selected.key, "", 1).length > 0;
+    let scanCursor: string | undefined;
+    contractReader = new ReaderExecution(
+      resolveReader([{
+        name: selected.key,
+        createReader: selected.createReader(selectedSink, reconcileRetained),
+      }], message.provider),
+      message.native,
+      {
+        generation: message.generation ?? 1,
+        dataDir,
+        storage: readerStorage.storage,
+        log: ({ text }) => diagnosticsLog("info")("info", text),
+        report(input) {
+          discovered = input.sessions?.map(sessionFactToMetadata) ?? [];
+          completeInventory = currentInstanceInventory(input.complete);
+        },
+        sourceChanged() {
+          post({ t: "reader.changed", run: run!, id: 0 });
+        },
+      },
+    );
+    const captureInventoryCut = async function captureInventoryCut(
+      signal: AbortSignal,
+    ): Promise<Map<string, number>> {
+      const cut = new Map<string, number>();
+      let after = "";
+      for (;;) {
+        const rows = store!.catalog(selected.key, after, policy.batch);
+        if (!rows.length) return cut;
+        for (const row of rows) {
+          if (row.deleted_at === null) cut.set(row.id, row.revision);
+        }
+        after = rows.at(-1)!.id;
+        await yieldChunk(signal);
+      }
+    };
+    const commitCompleteInventory = async function commitCompleteInventory(
+      present: ReadonlySet<string>,
+      cut: Map<string, number>,
+      signal: AbortSignal,
+    ): Promise<void> {
+      const ids = [...cut.keys()];
+      for (let offset = 0; offset < ids.length; offset += policy.batch) {
+        signal.throwIfAborted();
+        const missing = missingReaderSessions(
+          present,
+          cut,
+          store!.summary(ids.slice(offset, offset + policy.batch)),
+        );
+        if (missing.length) {
+          store!.markDeleted(missing, Date.now(), "provider");
+          for (const id of missing) await publishStored(id);
+        }
+        await yieldChunk(signal);
+      }
+    };
     scheduler = new DigestScheduler(policy, {
       // Reclaimable page cache is capacity, not pressure. Deno's `available`
       // estimates admission without swapping; `free` counts unused pages only.
@@ -736,7 +855,29 @@ async function start(
       discover: (signal, turn) =>
         execution.run({ signal, turn }, async () => {
           progress?.enumerate();
-          const { entries, complete } = await selectedSink.discover(signal);
+          discovered = [];
+          completeInventory = undefined;
+          if (reconcileRetained && scanCursor === undefined) {
+            inventoryCut = await captureInventoryCut(signal);
+          }
+          const { cursor, done: complete } = await contractReader!.scan(
+            {
+              cursor: scanCursor,
+              budget: { items: policy.batch },
+            },
+            signal,
+            turn,
+          );
+          scanCursor = cursor;
+          if (completeInventory && inventoryCut) {
+            await commitCompleteInventory(
+              completeInventory,
+              inventoryCut,
+              signal,
+            );
+            inventoryCut = undefined;
+          }
+          const entries = discovered;
           await admitCatalog(entries, signal, {
             invalidate: false,
             helpers: true,
@@ -782,8 +923,9 @@ async function start(
     scheduler.register({
       identity: sink.identity,
       catalog: (signal) => selectedSink.catalog(signal),
-      detail: (id, turnID, signal) => selectedSink.detail(id, turnID, signal),
-      close: () => selectedSink.close(),
+      detail: readTurnUsage,
+      close: () =>
+        contractReader!.close({ signal: new AbortController().signal }),
       step: (job, budget, signal, turn) =>
         execution.run(
           { signal, turn, nativeReads: {}, headerRows: [] },
@@ -915,7 +1057,13 @@ async function start(
     clearInterval(storageTimer);
     stopStorage?.();
     await scheduler?.stop();
-    sink?.close();
+    if (contractReader) {
+      await contractReader.close({ signal: new AbortController().signal });
+    } else sink?.close();
+    readerStorage?.close();
+    readerStorage = undefined;
+    providerDb?.close();
+    providerDb = undefined;
     db?.close();
     db = undefined;
     sink = undefined;
@@ -937,6 +1085,10 @@ async function stop(message: ToWorker): Promise<void> {
   await requests?.stop();
   await batches?.close();
   await loop;
+  readerStorage?.close();
+  readerStorage = undefined;
+  providerDb?.close();
+  providerDb = undefined;
   db?.close();
   db = undefined;
   post({ t: "stopped", run: message.run, id: message.id });
@@ -1445,7 +1597,7 @@ function handle(message: ToWorker): void {
                   metadata,
                 });
               } else if (message.t === "detail") {
-                const detail = await sink!.detail(
+                const detail = await readTurnUsage(
                   message.sessionID,
                   message.turnID,
                   signal,

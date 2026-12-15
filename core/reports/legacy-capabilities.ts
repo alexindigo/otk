@@ -27,6 +27,12 @@ export type Declare = (member: string) => boolean;
 
 interface CallServices {
   call(signal?: AbortSignal, operation?: OperationContext): Contract.Call;
+  read<T>(
+    member: string,
+    input: unknown,
+    context: Contract.Call,
+    fallback: () => Promise<T>,
+  ): Promise<T>;
   result<T>(result: Promise<T>): Promise<T>;
   session(fact: Contract.SessionFact): ContentSession;
   now(): number;
@@ -70,7 +76,7 @@ function statusIncludes(
 export function additionalCapabilities(
   capabilities: Contract.AdapterCapabilities,
   declared: Declare,
-  { call, result, session, now }: CallServices,
+  { call, read, result, session, now }: CallServices,
 ): Harness["capabilities"] {
   const {
     commands,
@@ -124,40 +130,44 @@ export function additionalCapabilities(
       declared("history.attachment") && declared("history.attachments") && {
       history: {
         async entry(id, message, signal) {
+          const input = { id: id as Contract.SessionID, message };
+          const context = call(signal);
           const { entry } = await result(
-            history.entry!(
-              { id: id as Contract.SessionID, message },
-              call(signal),
-            ),
+            read("history.entry", input, context, function mainRead() {
+              return history.entry!(input, context);
+            }),
           );
           return entry && historyEntry(entry);
         },
         async listHistory(signal, directory) {
+          const input = directory === undefined
+            ? {}
+            : { workspace: directoryWorkspace(directory) };
+          const context = call(signal);
           const { items } = await result(
-            history.list!(
-              directory === undefined
-                ? {}
-                : { workspace: directoryWorkspace(directory) },
-              call(signal),
-            ),
+            read("history.list", input, context, function mainRead() {
+              return history.list!(input, context);
+            }),
           );
           return items.map(historyEntry);
         },
         async attachment(ref, signal) {
+          const input = { ref: attachmentReference(ref) };
+          const context = call(signal);
           const { attachment } = await result(
-            history.attachment!(
-              { ref: attachmentReference(ref) },
-              call(signal),
-            ),
+            read("history.attachment", input, context, function mainRead() {
+              return history.attachment!(input, context);
+            }),
           );
           return uploadPart(attachment);
         },
         async attachments(refs, signal) {
+          const input = { refs: refs.map(attachmentReference) };
+          const context = call(signal);
           const { items } = await result(
-            history.attachments!(
-              { refs: refs.map(attachmentReference) },
-              call(signal),
-            ),
+            read("history.attachments", input, context, function mainRead() {
+              return history.attachments!(input, context);
+            }),
           );
           return items.map(historyAttachment);
         },
@@ -330,12 +340,16 @@ export function additionalCapabilities(
           );
         },
         async attachment({ sessionID, maxBytes, ...ref }, signal) {
+          const input = {
+            id: sessionID as Contract.SessionID,
+            maxBytes,
+            ref: attachmentReference(ref),
+          };
+          const context = call(signal);
           const { attachment } = await result(
-            images.attachment!({
-              id: sessionID as Contract.SessionID,
-              maxBytes,
-              ref: attachmentReference(ref),
-            }, call(signal)),
+            read("images.attachment", input, context, function mainRead() {
+              return images.attachment!(input, context);
+            }),
           );
           return attachment ? uploadPart(attachment) : null;
         },

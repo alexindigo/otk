@@ -52,6 +52,7 @@ export interface StatusReport {
   runtimeVersion?: string;
   readerSetupChanged?: true;
   appliedSettings?: string[];
+  changed?: OpenValue<"providers" | "catalogs.directory">[];
 }
 
 /** Design section 2.2: an inventory scope. @implementedBy adapter */
@@ -111,6 +112,7 @@ export interface TranscriptAppend extends TranscriptPartKey {
 /** Design section 2.3: omit the boundary if all is unreliable. @implementedBy adapter */
 export interface TranscriptInvalid {
   from?: string;
+  kind?: OpenValue<"edit" | "tail" | "compaction">;
 }
 
 /** Design section 2.3: updates for one session on one stream. @implementedBy adapter */
@@ -122,6 +124,11 @@ export interface TranscriptReport {
   remove?: TranscriptRemove;
   append?: TranscriptAppend[];
   ended?: TranscriptPartKey[];
+  final?: {
+    key: TranscriptPartKey;
+    text: string;
+    kind?: OpenValue<"text" | "reasoning">;
+  }[];
   state?: SessionStateFact;
   invalid?: TranscriptInvalid;
   delivered?: DeliveryFact[];
@@ -139,6 +146,15 @@ export interface RequestsComplete {
 export interface RequestsReport {
   stream: StreamID;
   session: SessionID;
+  upsert?: RequestFact[];
+  remove?: string[];
+  complete?: RequestsComplete;
+}
+
+/** Draft 9 A7: request changes for a location without a session. @implementedBy adapter */
+export interface LocationRequestsReport {
+  stream: StreamID;
+  directory: string;
   upsert?: RequestFact[];
   remove?: string[];
   complete?: RequestsComplete;
@@ -166,5 +182,6 @@ export interface ReportPort {
   sessions(input: SessionsReport): void;
   transcript(input: TranscriptReport): void;
   requests(input: RequestsReport): void;
+  requestsAtLocation?(input: LocationRequestsReport): void;
   projects(input: ProjectsReport): void;
 }

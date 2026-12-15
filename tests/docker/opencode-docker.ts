@@ -460,8 +460,10 @@ function readPrompt(ws: WsClient, sessionID: string) {
   return ws.rpc<MessagePage>("session.messages", { sessionID });
 }
 
+const acpReply = "ACP end of turn";
+
 function answered(page: MessagePage) {
-  return JSON.stringify(page).includes("ACP end of turn");
+  return JSON.stringify(page).includes(acpReply);
 }
 
 function readPlaceEpoch(statePath: string, place: string) {
@@ -527,7 +529,7 @@ async function restartWithStoredHandle(input: {
 function mixedCheckout(
   remembered: boolean,
   test: Deno.TestContext,
-  adapterCase?: "present" | "missing" | "disabled",
+  adapterCase?: "present" | "missing" | "disabled" | "transcript",
 ): Promise<void> {
   return withResources("multi-harness docker lifetime", async () => {
     assertEquals(Deno.env.get("OTK_DOCKER_TEST_DISPOSABLE"), "1");
@@ -591,7 +593,10 @@ function mixedCheckout(
     );
     const { claude: _claude, ...template } = SHIPPED_TEMPLATE;
     let image: string = template.image;
-    if (adapterCase === "present" || adapterCase === "disabled") {
+    if (
+      adapterCase === "present" || adapterCase === "disabled" ||
+      adapterCase === "transcript"
+    ) {
       image = `localhost/otk-acp-test:${crypto.randomUUID()}`;
       const root = await tempDir("otk-acp-test-image-");
       const entry = composition.secondary.executable;
@@ -848,6 +853,55 @@ function mixedCheckout(
       await ws.close();
       return;
     }
+    if (adapterCase === "transcript") {
+      const adapter = await adapterReady(ws, one.owner);
+      const createACP = async function createACP() {
+        const { session } = await ws.rpc<{ session: ContentSession }>(
+          "tasks.createSession",
+          {
+            directory: project,
+            instance: adapter.id,
+          },
+        );
+        assertEquals(session.owner, adapter.id);
+        return session.id;
+      };
+      const live = await createACP(), dropped = await createACP();
+      const script = new URL(
+        "./contract-transcript-browser.mjs",
+        import.meta.url,
+      );
+      const browser = await new Deno.Command("node", {
+        args: [
+          script.pathname,
+          app.url,
+          one.id,
+          live,
+          dropped,
+          project,
+          adapter.id,
+        ],
+        signal: AbortSignal.timeout(150_000),
+        stdout: "inherit",
+        stderr: "inherit",
+      }).output();
+      assert(
+        browser.success,
+        "Chromium observes the reporting adapter transcript",
+      );
+      await ws.close();
+      await app.restart();
+      ws = await connect();
+      assertEquals((await adapterReady(ws, one.owner)).id, adapter.id);
+      const page = await ws.rpc<MessagePage>("session.messages", {
+        sessionID: dropped,
+      });
+      assert(
+        JSON.stringify(page.items).includes("ACP unfinished disconnect tail"),
+      );
+      await ws.close();
+      return;
+    }
     if (adapterCase === "present") {
       const adapter = await adapterReady(ws, one.owner);
       const { session } = await ws.rpc<{ session: ContentSession }>(
@@ -855,11 +909,22 @@ function mixedCheckout(
         { directory: project, instance: adapter.id },
       );
       assertEquals(session.owner, adapter.id);
+      ws.send({ t: "subscribe", sessionID: session.id });
+      const beforePrompt = ws.frames.length;
       await ws.rpc("session.prompt", {
         sessionID: session.id,
         mode: "normal",
         parts: [{ kind: "text", text: "ACP test prompt" }],
       });
+      assert(
+        await test.step("subscriber receives the fake ACP reply before any transcript read", async function liveReply() {
+          await ws.wait(function carriesReply(frame) {
+            return frame.t === "content" && frame.sessionID === session.id &&
+              ws.frames.indexOf(frame) >= beforePrompt &&
+              JSON.stringify(frame.event).includes(acpReply);
+          }, 10_000);
+        }),
+      );
       await waitFor(
         readPrompt.bind(undefined, ws, session.id),
         answered,
@@ -1407,6 +1472,13 @@ Deno.test(
   "one running profile hosts the default and a fake ACP adapter across restart",
   function adapterRoundTrip(test) {
     return mixedCheckout(false, test, "present");
+  },
+);
+
+Deno.test(
+  "reporting ACP transcript reaches Chromium live, survives a held revisit, and recovers on next start",
+  function reportedTranscriptBrowser(test) {
+    return mixedCheckout(false, test, "transcript");
   },
 );
 

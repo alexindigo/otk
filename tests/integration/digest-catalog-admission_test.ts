@@ -3,6 +3,7 @@ import { assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { join } from "@std/path";
 import { DigestBridge } from "../../core/digest/bridge.ts";
+import { providerAreaPath } from "../../core/digest/provider-area.ts";
 import { cfg } from "../support/config.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { OpencodeTest, waitFor } from "../support/opencode.ts";
@@ -115,10 +116,14 @@ test("unknown dirty sessions hydrate behind a bounded point proof without catalo
     const derived = new DatabaseSync(join(statePath, "digest.db"), {
       readOnly: true,
     });
+    using reader = new DatabaseSync(
+      join(providerAreaPath(statePath, bridge.options.provider), "digest.db"),
+      { readOnly: true },
+    );
     try {
       // Observe actual committed admission while the older inventory is held.
       await waitFor(() =>
-        derived.prepare(
+        reader.prepare(
           "SELECT count(*) AS n FROM opcv1_scan WHERE session_id IN (?,?) AND dirty=1",
         ).get(...ids)?.n, (count) => count === 2);
       assertEquals(samples.length, 1);
@@ -146,7 +151,7 @@ test("unknown dirty sessions hydrate behind a bounded point proof without catalo
             sessions: derived.prepare(
               "SELECT id,title,state,revision FROM digest_sessions",
             ).all(),
-            scans: derived.prepare("SELECT * FROM opcv1_scan").all(),
+            scans: reader.prepare("SELECT * FROM opcv1_scan").all(),
           },
           null,
           2,

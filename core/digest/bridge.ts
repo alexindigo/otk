@@ -20,13 +20,17 @@ import type {
   ToWorker,
 } from "./protocol.ts";
 import type { SectionObserver } from "../diagnostics.ts";
+import { joinReaderWorker } from "./reader-join.ts";
+import { prepareReaderSetup } from "./reader-setup.ts";
+import type { BackgroundIndexCapability } from "@otk/contract";
 
 export interface DigestBridgeOptions {
   /** Runtime identity for tracing, never a provider or cache key. */
   instance?: string;
   statePath: string;
   provider: string;
-  native: DigestNativeConfig;
+  native?: DigestNativeConfig;
+  background?: BackgroundIndexCapability;
   policy: DigestPolicy;
   publish(value: DigestPublication): void;
   diagnostic?(error: Error): void;
@@ -79,6 +83,9 @@ export class DigestBridge implements DigestPort {
   }
   #worker?: Worker;
   #run = "";
+  #readerGeneration = 0;
+  #opening?: AbortController;
+  #replacement?: Promise<void>;
   #id = 0;
   #pending = new Map<number, Pending>();
   #shared = new Map<string, Shared>();
@@ -166,7 +173,7 @@ export class DigestBridge implements DigestPort {
     this.options.unready?.(identities);
     for (const shared of this.#shared.values()) shared.controller.abort(error);
     this.#shared.clear();
-    if (this.#stop || this.#retry || this.#worker) return;
+    if (this.#stop || this.#replacement || this.#retry || this.#worker) return;
     this.#retry = setTimeout(() => {
       this.#retry = undefined;
       if (this.#stop) return;
@@ -190,7 +197,47 @@ export class DigestBridge implements DigestPort {
     this.#retry = undefined;
     return this.#start ??= this.#open();
   }
-  #open(): Promise<void> {
+
+  #replaceReader(worker: Worker): void {
+    if (this.#stop || this.#replacement || worker !== this.#worker) return;
+    this.#running = false;
+    const error = new StoppedError("Reader generation replaced");
+    for (const pending of this.#pending.values()) pending.reject(error);
+    this.#pending.clear();
+    for (const shared of this.#shared.values()) shared.controller.abort(error);
+    this.#shared.clear();
+    const gate = Promise.withResolvers<void>();
+    const id = this.#post({ t: "stop" });
+    this.#pending.set(id, {
+      receive(message) {
+        if (message.t === "stopped") gate.resolve();
+      },
+      reject: gate.reject,
+    });
+    this.#replacement = joinReaderWorker(gate.promise, worker).then(
+      function closed() {},
+      this.options.diagnostic,
+    ).finally(() => {
+      this.#pending.delete(id);
+      if (this.#worker === worker) this.#worker = undefined;
+      this.#sequences.clear();
+      this.#replacement = undefined;
+    });
+    this.#start = this.#replacement.then(() => {
+      if (this.#stop) return;
+      return this.#open();
+    });
+    void this.#start.catch(this.options.diagnostic);
+  }
+  async #open(): Promise<void> {
+    const opening = this.#opening = new AbortController();
+    const native = await prepareReaderSetup(
+      this.options.background ?? {
+        setup: () => Promise.resolve({ setup: this.options.native }),
+      },
+      { signal: opening.signal },
+    ) as DigestNativeConfig;
+    this.#opening = undefined;
     this.options.admission?.();
     this.#run = crypto.randomUUID();
     const worker = this.#worker = new Worker(
@@ -202,6 +249,11 @@ export class DigestBridge implements DigestPort {
     );
     worker.onmessage = ({ data }: MessageEvent<FromWorker>) => {
       if (worker !== this.#worker || data.run !== this.#run) return;
+      if ((this.#stop || this.#replacement) && data.t !== "stopped") return;
+      if (data.t === "reader.changed") {
+        this.#replaceReader(worker);
+        return;
+      }
       const start = performance.now();
       const values: FromWorker[] = data.t === "digests"
         ? data.values.map((value) => ({
@@ -297,8 +349,11 @@ export class DigestBridge implements DigestPort {
       t: "start",
       instance: this.options.instance,
       provider: this.options.provider,
+      generation: ++this.#readerGeneration,
+      readerMembers: this.options.background &&
+        (this.options.background.reads ?? []),
       statePath: this.options.statePath,
-      native: this.options.native,
+      native,
       policy: this.options.policy,
       since: Date.now(),
       connection: this.#connection,
@@ -1022,9 +1077,11 @@ export class DigestBridge implements DigestPort {
     return this.#stop ??= this.#close();
   }
   async #close(): Promise<void> {
+    this.#opening?.abort(new StoppedError("Digest bridge stopped"));
     clearTimeout(this.#retry);
     this.#retry = undefined;
     this.#running = false;
+    if (this.#replacement) await this.#replacement;
     const released = new StoppedError("Digest bridge stopped");
     // Retire caller authority immediately; joining worker cleanup must not leave
     // startup or other read gates able to resolve from a late accepted frame.
@@ -1053,27 +1110,20 @@ export class DigestBridge implements DigestPort {
       },
       reject: gate.reject,
     });
-    let timeout: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([
-        gate.promise,
-        new Promise<never>((_resolve, reject) => {
-          timeout = setTimeout(
-            () => reject(new Error("Digest worker shutdown timed out")),
-            this.options.policy.retryms + this.options.policy.busyms + 5000,
-          );
-        }),
-      ]);
+      if (await joinReaderWorker(gate.promise, worker) === "terminated") {
+        this.options.diagnostic?.(
+          new Error("Digest worker shutdown timed out"),
+        );
+      }
     } catch (error) {
       if (this.#worker === worker) {
         this.options.diagnostic?.(
           error instanceof Error ? error : new Error(String(error)),
         );
       }
-      worker.terminate();
       throw error;
     } finally {
-      clearTimeout(timeout);
       this.#worker = undefined;
       this.#running = false;
       for (const timer of this.#timers) clearTimeout(timer);

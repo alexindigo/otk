@@ -54,6 +54,8 @@ export type ToWorker =
       t: "start";
       instance?: string;
       provider: string;
+      generation?: number;
+      readerMembers?: readonly string[];
       statePath: string;
       native: DigestNativeConfig;
       policy: DigestPolicy;
@@ -116,6 +118,7 @@ export type FromWorker =
   & { run: string; id: number }
   & (
     | { t: "accepted" }
+    | { t: "reader.changed" }
     | {
       t: "projects";
       projects: import("@otk/harness").ProjectSeed[];

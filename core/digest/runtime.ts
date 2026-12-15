@@ -21,7 +21,10 @@ export class InstanceDigest {
       readonly digestStatePath: string;
     },
     options:
-      & Pick<DigestBridgeOptions, "provider" | "native" | "policy" | "reads">
+      & Pick<
+        DigestBridgeOptions,
+        "provider" | "native" | "background" | "policy" | "reads"
+      >
       & {
         /** V2's cache metadata may be older than the live row. */
         keepNewerMetadata?: boolean;
@@ -34,6 +37,7 @@ export class InstanceDigest {
     this.bridge = new DigestBridge({
       provider: options.provider,
       native: options.native,
+      background: options.background,
       policy: options.policy,
       reads: options.reads,
       statePath: descriptor.digestStatePath,

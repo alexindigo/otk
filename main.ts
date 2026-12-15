@@ -18,6 +18,7 @@ import { registration as containerAdapter } from "@otk/harness-antigravity-acp";
 import type { InstanceID } from "@otk/contract";
 import { hostContractAdapter } from "./core/reports/host.ts";
 import {
+  indexBackground as v1BackgroundIndex,
   OpencodeV1Adapter,
   opencodeV1ReadCodecs,
   opencodeV1SessionID,
@@ -30,6 +31,7 @@ import { InstanceDigest } from "./core/digest/runtime.ts";
 import type { ServingDiagnostics } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import {
+  indexBackground as v2BackgroundIndex,
   opencodeV2ReadCodecs,
   OpencodeV2ServerAdapter,
   opencodeV2SessionID,
@@ -341,6 +343,7 @@ export async function start(
           });
         },
         bridgeDeps: {
+          recoveryPolicy: cfg.messages,
           now: Date.now,
           diagnostic({ report, error }) {
             operationDiagnostic(
@@ -427,12 +430,12 @@ export async function start(
       {
         reads: opencodeV2ReadCodecs,
         provider: "opencode-v2-server",
-        native: {
+        background: v2BackgroundIndex({
           serviceFile: native.serviceFile,
           db: native.db,
           requestms: cfg.harness.requestms,
           attachments: cfg.attachments,
-        },
+        }),
         policy: cfg.digest,
         keepNewerMetadata: true,
       },
@@ -496,11 +499,11 @@ export async function start(
         {
           reads: opencodeV1ReadCodecs,
           provider: "opencode-v1",
-          native: {
+          background: v1BackgroundIndex({
             harness: instance.native,
             index: cfg.index,
             attachments: cfg.attachments,
-          },
+          }),
           policy: cfg.digest,
           deletionChanged: (id, deleted) => {
             if (deleted) backend.retireSession(id);

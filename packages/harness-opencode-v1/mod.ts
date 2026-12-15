@@ -23,7 +23,7 @@ export type {
 } from "./catalogs.ts";
 export { CatalogExecutor } from "./catalog-executor.ts";
 export { PendingQuestions } from "./pending-questions.ts";
-export { OpencodeV1DigestSink } from "./digest.ts";
+export { indexBackground, OpencodeV1DigestSink } from "./digest.ts";
 export type {
   DigestCheckpoint,
   DigestSnapshot,

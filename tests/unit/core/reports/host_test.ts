@@ -5,11 +5,21 @@ import type {
   AdapterCapabilities,
   Call,
   CheckResult,
+  MessageFact,
   ReportPort,
   SessionID,
 } from "@otk/contract";
 import type { Harness, HarnessSink } from "@otk/harness";
-import { type OperationContext, OperationFailure } from "@otk/protocol";
+import {
+  type ContentOp,
+  derivedValue,
+  knownDerived,
+  type Message,
+  type MessagePage,
+  type OperationContext,
+  OperationFailure,
+  reduceMessage,
+} from "@otk/protocol";
 import { decideDelivery } from "../../../../core/features/prompt-ledger/scheduler.ts";
 import { IndexStore } from "../../../../core/index/store.ts";
 import { hostContractAdapter } from "../../../../core/reports/host.ts";
@@ -37,6 +47,13 @@ function fixture(
     | typeof environment
     | (() => typeof environment | undefined),
   extra?: AdapterCapabilities,
+  beforeMessages?: () => Promise<void>,
+  listBodies?: Adapter["messages"]["list"],
+  reads?: {
+    session?: Adapter["sessions"]["get"];
+    message?: Adapter["messages"]["get"];
+  },
+  reader?: Parameters<typeof hostContractAdapter>[0]["reader"],
 ) {
   const calls: unknown[][] = [];
   const publication = new TranscriptPublication({
@@ -62,8 +79,8 @@ function fixture(
     indexRemove(value) {
       calls.push(["remove", value]);
     },
-    content(value, op) {
-      calls.push(["content", value, op]);
+    content(value, op, clock) {
+      calls.push(["content", value, op, clock]);
     },
     bootstrapComplete() {
       calls.push(["ready"]);
@@ -72,11 +89,13 @@ function fixture(
       calls.push(["invalidate", value]);
     },
   };
-  publication.bind(sink.content);
   let stream: string;
   let reporter: ReportPort;
   function declare(names: readonly string[]) {
     reporter.status({ capabilities: names });
+  }
+  function readerSetupChanged() {
+    reporter.status({ readerSetupChanged: true });
   }
   let sent: "accepted" | "busy" | "future" | "auth" = "accepted";
   function setSend(value: typeof sent) {
@@ -106,9 +125,9 @@ function fixture(
             items: [{ id, workspace }, { id: child, parentID: id }],
           });
         },
-        get(input) {
+        get(input, call) {
           calls.push(["get", input]);
-          return Promise.resolve({ session });
+          return reads?.session?.(input, call) ?? Promise.resolve({ session });
         },
         list(input) {
           calls.push(["list", input]);
@@ -125,8 +144,11 @@ function fixture(
         },
       },
       messages: {
-        list(input) {
+        get: reads?.message,
+        async list(input, call) {
           calls.push(["messages", input]);
+          if (beforeMessages) await beforeMessages();
+          if (listBodies) return await listBodies(input, call);
           report.transcript({
             stream,
             session: id,
@@ -139,7 +161,7 @@ function fixture(
               }],
             },
           });
-          return Promise.resolve({
+          return {
             items: [{
               id: "history",
               role: "user",
@@ -147,7 +169,7 @@ function fixture(
               parts: [{ id: "p", kind: "text", text: "raw" }],
             }],
             older: "back",
-          });
+          };
         },
       },
       capabilities: includeCapabilities
@@ -267,6 +289,7 @@ function fixture(
     adapter,
     registration: {
       kind: "test",
+      reader: reader && "test-reader",
       check: check && function checkDependencies(input) {
         calls.push(["check", input]);
         return Promise.resolve(check);
@@ -276,7 +299,11 @@ function fixture(
     settings,
     sink,
     publication,
+    reader,
     bridgeDeps: {
+      recoveryPolicy: reads?.message
+        ? { recoveryconcurrency: 1, recoverypending: 4 }
+        : undefined,
       now: function now() {
         return 10;
       },
@@ -285,8 +312,1385 @@ function fixture(
       },
     },
   });
-  return { harness, calls, sink, setSend, publication, declare };
+  function liveStream() {
+    return stream;
+  }
+  return {
+    harness,
+    calls,
+    sink,
+    setSend,
+    publication,
+    declare,
+    liveStream,
+    readerSetupChanged,
+    get reporter() {
+      return reporter;
+    },
+  };
 }
+
+for (const snapshot of [true, false]) {
+  Deno.test(`Hosted V2 stale completed page cannot retire a newer retry or restore its finish marker (snapshot: ${snapshot})`, async function hostedStaleCompletion() {
+    const old: MessageFact = {
+      id: "msg_retry_snapshot",
+      role: "assistant",
+      time: { created: 1, completed: 2 },
+      terminal: true,
+      runStatus: { turnID: "prompt", state: "done", at: 2, attempt: 1 },
+      replyTo: "prompt",
+      parts: [{ id: "finish", kind: "step", phase: "finish" }],
+    };
+    const { harness, sink, calls, reporter, liveStream } = fixture(
+      undefined,
+      true,
+      environment,
+      undefined,
+      undefined,
+      function listBodies() {
+        return Promise.resolve({ items: [old] });
+      },
+    );
+    const { core } = harness;
+    await core.start(sink);
+    try {
+      const stream = liveStream();
+      const scope = { stream, session: id };
+      core.subscriptions(id, 1);
+      reporter.transcript(
+        snapshot
+          ? { ...scope, snapshot: { messages: [old] } }
+          : { ...scope, upsert: { messages: [old] } },
+      );
+      reporter.sessions({
+        stream,
+        activity: [{
+          session: id,
+          reply: old.id,
+          state: "ended",
+          outcome: "error",
+          attempt: 1,
+          cause: "old attempt",
+        }],
+      });
+      const first = await core.listMessages(id, {});
+      assertEquals(
+        first.items[0].parts.map(function part({ id }) {
+          return id;
+        }),
+        ["finish"],
+      );
+      reporter.sessions({
+        stream,
+        activity: [{
+          session: id,
+          reply: old.id,
+          state: "busy",
+          attempt: 2,
+          at: 3,
+        }],
+      });
+      const beforeLateEnd = calls.length;
+      reporter.sessions({
+        stream,
+        activity: [undefined, 1].map(function staleEnd(attempt) {
+          return {
+            session: id,
+            reply: old.id,
+            state: "ended",
+            outcome: "error",
+            attempt,
+            cause: "old attempt",
+          };
+        }),
+      });
+      assertEquals(calls.length, beforeLateEnd);
+      reporter.transcript({
+        ...scope,
+        upsert: {
+          parts: [{ message: old.id, part: { id: "body", kind: "text" } }],
+        },
+        append: [{
+          message: old.id,
+          part: "body",
+          offset: 0,
+          text: "new attempt\n",
+        }],
+      });
+      // The restart predates this capture: catch-up alone cannot clean the row.
+      const page = await core.listMessages(id, {});
+      assert(
+        !page.catchup.some(function restart({ event }) {
+          return event.op === "message.upsert" && event.restart;
+        }),
+      );
+      let reply: Message | undefined = page.items[0];
+      assert(reply.role === "assistant");
+      assertEquals(reply.terminal, !snapshot);
+      assertEquals(reply.time.completed, snapshot ? undefined : 2);
+      assertEquals(reply.runStatus?.state, snapshot ? "running" : "done");
+      assertEquals(reply.runStatus?.at, snapshot ? 3 : 2);
+      assertEquals(
+        reply.parts.map(function part({ id }) {
+          return id;
+        }),
+        snapshot ? ["body"] : ["finish"],
+      );
+      if (snapshot) {
+        for (const { event } of page.catchup) {
+          reply = reduceMessage(reply, event);
+        }
+        assert(reply?.role === "assistant");
+        assertEquals(
+          reply.parts.some(function finish(part) {
+            return part.kind === "step" && part.phase === "finish";
+          }),
+          false,
+        );
+        assert(JSON.stringify(reply).includes("new attempt"));
+      }
+    } finally {
+      await core.stop();
+    }
+  });
+}
+
+Deno.test("Hosted V2 an already-observed API revert is not invalidated again by its delayed stage event", async function hostedDuplicateRevert() {
+  const stage = {
+    boundaryID: "msg_boundary",
+    messageIDs: ["reply"],
+    files: [],
+  };
+  let pulled: typeof stage | undefined;
+  const { harness, sink, calls, reporter, liveStream, publication } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    undefined,
+    {
+      session: function getSession() {
+        return Promise.resolve({ session: { ...session, revert: pulled } });
+      },
+    },
+  );
+  const { core } = harness;
+  function invalidations() {
+    return calls.filter(function invalidation([name]) {
+      return name === "invalidate";
+    }).length;
+  }
+  function revertOps() {
+    return calls.flatMap(function revertOp([name, sessionID, value]) {
+      const op = value as ContentOp | undefined;
+      return name === "content" && sessionID === id &&
+          op?.op === "session.revert"
+        ? [op]
+        : [];
+    });
+  }
+  await core.start({ ...sink, retainedSessions: [] });
+  try {
+    assertEquals((await core.getSession(id)).revert, undefined);
+    pulled = stage;
+    assertEquals((await core.getSession(id)).revert, stage);
+    const version = publication.replay.version(id);
+    const epoch = publication.replay.clock(id).epoch;
+    assertEquals(invalidations(), 1);
+    core.subscriptions(id, 1);
+    assertEquals((await core.getSession(id)).revert, undefined);
+    const scope = { stream: liveStream(), session: id };
+    reporter.transcript({
+      ...scope,
+      snapshot: { messages: [] },
+      state: { revert: { ...stage } },
+    });
+    pulled = { ...stage, boundaryID: "pulled_only" };
+    assertEquals((await core.getSession(id)).revert, stage);
+    assertEquals(publication.replay.version(id), version);
+    assertEquals(publication.replay.clock(id).epoch, epoch);
+    assertEquals(invalidations(), 1);
+    reporter.transcript({ ...scope, state: { revert: { ...stage } } });
+    assertEquals(revertOps(), [{ op: "session.revert", ...stage }]);
+    assertEquals(invalidations(), 1);
+
+    reporter.transcript({ ...scope, state: { cleared: ["revert"] } });
+    pulled = stage;
+    assertEquals((await core.getSession(id)).revert, undefined);
+    assertEquals(invalidations(), 2);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("Hosted failed keyed repair stays unavailable on normal page reads until explicit Retry", async function hostedFailedRepair() {
+  const prefix: MessageFact = {
+    id: "reply",
+    role: "assistant",
+    time: { created: 1 },
+    parts: [{ id: "prefix", kind: "text", text: "trusted prefix" }],
+  };
+  const repaired: MessageFact = {
+    ...prefix,
+    parts: [...prefix.parts, { id: "missing", kind: "text", text: "repaired" }],
+  };
+  const first = Promise.withResolvers<{ message: MessageFact }>();
+  const retry = Promise.withResolvers<{ message: MessageFact }>();
+  const unavailable = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<void>();
+  const keys: { id: SessionID; messageID: string }[] = [];
+  let replacement: Message | undefined;
+  const { harness, sink, reporter, liveStream, calls } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function listBodies() {
+      return Promise.resolve({ items: [prefix] });
+    },
+    {
+      message: function getMessage(key) {
+        keys.push(key);
+        return keys.length === 1 ? first.promise : retry.promise;
+      },
+    },
+  );
+  const { core } = harness;
+  await core.start({
+    ...sink,
+    content(sessionID, op, clock) {
+      sink.content(sessionID, op, clock);
+      if (sessionID !== id) return;
+      if (op.op === "message.upsert") replacement = op.message;
+      if (op.op !== "stream.recovery") return;
+      if (op.state === "unavailable") unavailable.resolve();
+      if (op.state === "ready") ready.resolve();
+    },
+  });
+  try {
+    core.subscriptions(id, 1);
+    const scope = { stream: liveStream(), session: id };
+    reporter.transcript({ ...scope, snapshot: { messages: [prefix] } });
+    reporter.transcript({
+      ...scope,
+      append: [{
+        message: prefix.id,
+        part: "missing",
+        offset: 4,
+        text: "tail",
+      }],
+    });
+    const key = { id, messageID: prefix.id };
+    const part = { messageID: prefix.id, partID: "missing" };
+    assertEquals(keys, [key]);
+    const pending = await core.listMessages(id, {});
+    assertEquals(pending.recovering, [
+      { ...part, generation: 1, state: "recovering" },
+    ]);
+    first.reject(new Error("keyed repair failed"));
+    await unavailable.promise;
+
+    for (let read = 0; read < 2; read++) {
+      const page = await core.listMessages(id, {});
+      assertEquals(page.recovering, [
+        { ...part, generation: 1, state: "unavailable" },
+      ]);
+      assertEquals(page.items, pending.items);
+      assert(JSON.stringify(page.items).includes("trusted prefix"));
+      assertEquals(keys, [key]);
+    }
+    const retried = await core.listMessages(id, { retryRecovery: true });
+    assertEquals(retried.recovering, [
+      { ...part, generation: 2, state: "recovering" },
+    ]);
+    assertEquals(keys, [key, key]);
+    retry.resolve({ message: repaired });
+    await ready.promise;
+    assertEquals(
+      replacement?.parts.map(function part({ id }) {
+        return id;
+      }),
+      ["prefix", "missing"],
+    );
+    assert(JSON.stringify(replacement).includes("repaired"));
+    assertEquals((await core.listMessages(id, {})).recovering, []);
+    assertEquals(keys, [key, key]);
+    assertEquals(
+      calls.filter(function pageRead([name]) {
+        return name === "messages";
+      }).length,
+      5,
+    );
+  } finally {
+    first.resolve({ message: repaired });
+    retry.resolve({ message: repaired });
+    await core.stop();
+  }
+});
+
+function helperTask(messageID: string, childID: SessionID): MessageFact {
+  return {
+    id: messageID,
+    role: "assistant",
+    time: { created: 1 },
+    parts: [{
+      id: "task",
+      kind: "tool",
+      call: {
+        callID: "task",
+        kind: "task",
+        status: "running",
+        time: {},
+        childSessionID: childID,
+      },
+    }],
+  };
+}
+
+Deno.test("V2 helper demand starts only for acquired parent links and cancels with the last viewer", async function hostedHelperDemand() {
+  const second = "tstv1-second" as SessionID;
+  const third = "tstv1-third" as SessionID;
+  const { harness, calls, sink, reporter, liveStream } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function listBodies({ before }) {
+      return Promise.resolve({
+        items: before === "older"
+          ? [helperTask("older", second)]
+          : [helperTask("newest", child)],
+      });
+    },
+  );
+  const { core } = harness;
+  const signal = new AbortController().signal;
+  function nativeDemand() {
+    return calls.filter(function childDemand([op, args]) {
+      return (op === "hold" || op === "release") &&
+        (args as { ids: string[] }).ids.some(function helper(value) {
+          return value !== id;
+        });
+    });
+  }
+  await core.start(sink);
+  try {
+    const stream = liveStream();
+    reporter.transcript({
+      stream,
+      session: id,
+      upsert: { messages: [helperTask("offscreen", third)] },
+    });
+    assertEquals(nativeDemand(), []);
+    core.subscriptions(id, 1);
+    await core.listMessages(id, {}, signal);
+    await core.listMessages(id, { before: "older" }, signal);
+    assertEquals(nativeDemand(), [["hold", { ids: [child] }], ["hold", {
+      ids: [second],
+    }]]);
+    core.subscriptions(child, 1);
+    reporter.transcript({
+      stream,
+      session: id,
+      upsert: { messages: [helperTask("live", second)] },
+    });
+    reporter.transcript({
+      stream,
+      session: id,
+      remove: { messages: ["older"] },
+    });
+    reporter.transcript({
+      stream,
+      session: id,
+      remove: { parts: [{ message: "newest", part: "task" }] },
+    });
+    assertEquals(nativeDemand().length, 2);
+    core.subscriptions(child, 0);
+    assertEquals(nativeDemand().at(-1), ["release", { ids: [child] }]);
+    reporter.transcript({
+      stream,
+      session: id,
+      upsert: {
+        parts: [{ message: "live", part: helperTask("live", third).parts[0] }],
+      },
+    });
+    assertEquals(nativeDemand().slice(-2), [["release", { ids: [second] }], [
+      "hold",
+      { ids: [third] },
+    ]]);
+    core.subscriptions(id, 2);
+    core.subscriptions(id, 1);
+    assertEquals(nativeDemand().length, 5);
+    core.subscriptions(id, 0);
+    assertEquals(nativeDemand().at(-1), ["release", { ids: [third] }]);
+    reporter.transcript({
+      stream,
+      session: id,
+      upsert: { messages: [helperTask("unseen", third)] },
+    });
+    assertEquals(nativeDemand().length, 6);
+    core.subscriptions(id, 1);
+    await core.listMessages(id, {}, signal);
+    reporter.transcript({
+      stream,
+      session: id,
+      snapshot: { messages: [], complete: true },
+    });
+    assertEquals(nativeDemand().slice(-2), [["hold", { ids: [child] }], [
+      "release",
+      { ids: [child] },
+    ]]);
+    reporter.transcript({
+      stream,
+      session: id,
+      upsert: { messages: [helperTask("delete", third)] },
+    });
+    reporter.sessions({ stream, remove: [id] });
+    assertEquals(nativeDemand().slice(-2), [["hold", { ids: [third] }], [
+      "release",
+      { ids: [third] },
+    ]]);
+    core.subscriptions(id, 0);
+    assertEquals(nativeDemand().length, 10);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("V2 acquired helper progress stays coherent through held refresh and source outage", async function hostedHelperOutage() {
+  const { harness, calls, sink, reporter, liveStream } = fixture(
+    undefined,
+    true,
+    environment,
+    undefined,
+    undefined,
+    function listBodies() {
+      return Promise.resolve({ items: [helperTask("task-row", child)] });
+    },
+  );
+  const { core } = harness;
+  const signal = new AbortController().signal;
+  const reply: MessageFact = {
+    id: "child-reply",
+    role: "assistant",
+    revision: "same",
+    time: { created: 1 },
+    parts: [
+      { id: "body", kind: "text", text: "irrelevant to progress" },
+      {
+        id: "tool",
+        kind: "tool",
+        call: {
+          callID: "read",
+          kind: "read",
+          status: "running",
+          time: { start: 2 },
+          title: "Read",
+        },
+      },
+    ],
+  };
+  function progress() {
+    return calls.flatMap(function summaries([kind, session, value]) {
+      const op = value as ContentOp | undefined;
+      return kind === "content" && session === id && op?.op === "task.progress"
+        ? [op.summary]
+        : [];
+    });
+  }
+  await core.start(sink);
+  try {
+    const stream = liveStream();
+    core.subscriptions(id, 1);
+    await core.listMessages(id, {}, signal);
+    reporter.transcript({
+      stream,
+      session: child,
+      snapshot: { messages: [reply], complete: true },
+    });
+    const first = progress()[0];
+    assert(first);
+    assertEquals(derivedValue(first.progress), {
+      toolCount: 1,
+      time: { start: 1 },
+      current: { name: "read", title: "Read", startedAt: 2 },
+    });
+    reporter.transcript({
+      stream,
+      session: child,
+      upsert: {
+        parts: [{
+          message: reply.id,
+          part: { id: "body", kind: "text", text: "new text" },
+        }],
+      },
+    });
+    assertEquals(progress(), [first]);
+    reporter.close({ stream });
+    const offline = progress().at(-1);
+    assertEquals(offline?.state, "unavailable");
+    assertEquals(offline?.progress, first.progress);
+    const next = reporter.open({}).stream;
+    reporter.transcript({
+      stream: next,
+      session: child,
+      snapshot: { messages: [reply], complete: true },
+    });
+    assertEquals(
+      progress().map(function summary(value) {
+        return [value.state, value.revision, value.progress];
+      }),
+      [
+        ["ready", 1, first.progress],
+        ["unavailable", 2, first.progress],
+        ["ready", 3, first.progress],
+      ],
+    );
+    reporter.transcript({
+      stream: next,
+      session: child,
+      snapshot: { messages: [reply], complete: true },
+    });
+    const page = await core.listMessages(id, {}, signal);
+    assertEquals(page.helpers[child], progress().at(-1));
+    const part = page.items[0].parts[0];
+    assertEquals(
+      part.kind === "tool" && part.call.tool === "task" && part.call.progress,
+      page.helpers[child],
+    );
+    core.subscriptions(id, 0);
+    reporter.transcript({
+      stream: next,
+      session: child,
+      remove: { messages: [reply.id] },
+    });
+    assertEquals(progress().length, 3);
+    assertEquals(
+      calls.filter(function bodyRead([name]) {
+        return name === "messages";
+      }).length,
+      2,
+    );
+  } finally {
+    await core.stop();
+  }
+});
+
+for (const snapshot of [true, false]) {
+  Deno.test(`V2 page publishes its body before scalar coverage and never reads that body twice (snapshot: ${snapshot})`, async function hostedPageMetadata() {
+    const index = new IndexStore();
+    const prompt: MessageFact = {
+      id: "prompt",
+      role: "user",
+      agent: "original",
+      time: { created: 1 },
+      parts: [],
+    };
+    const reply: MessageFact = {
+      id: "reply",
+      role: "assistant",
+      replyTo: prompt.id,
+      time: { created: 2 },
+      parts: [],
+      questions: {
+        messageID: "reply",
+        turnID: prompt.id,
+        timing: {
+          start: 2,
+          terminal: true,
+          source: "native",
+          busy: [],
+          waits: [],
+        },
+        questions: [{ callID: "pulled" }],
+      },
+    };
+    const removed: MessageFact = {
+      ...reply,
+      id: "removed",
+      time: { created: 3 },
+      questions: {
+        ...reply.questions!,
+        messageID: "removed",
+        questions: [{ callID: "removed" }],
+      },
+    };
+    const {
+      harness,
+      calls,
+      sink,
+      reporter,
+      liveStream,
+    } = fixture(
+      undefined,
+      true,
+      environment,
+      undefined,
+      undefined,
+      function listBodies() {
+        reporter.transcript({
+          stream: liveStream(),
+          session: id,
+          upsert: {
+            messages: [
+              { ...prompt, agent: "covered" },
+              { ...prompt, id: "outside", time: { created: 10 } },
+              {
+                ...reply,
+                questions: {
+                  ...reply.questions!,
+                  questions: [{ callID: "live-a", askedAt: 3 }, {
+                    callID: "live-b",
+                  }],
+                },
+              },
+            ],
+          },
+          remove: { messages: [removed.id] },
+        });
+        return Promise.resolve({ items: [prompt, reply, removed] });
+      },
+    );
+    const summary = knownDerived(
+      {
+        calls: 1,
+        cost: 0,
+        contextPeak: 1,
+        tokens: {
+          input: 1,
+          output: 2,
+          reasoning: 0,
+          cache: { read: 0, write: 0 },
+        },
+      },
+      "index",
+      1,
+    );
+    let published: MessagePage | undefined, publishes = 0;
+    await harness.core.start({
+      ...sink,
+      index,
+      indexUpsert: function indexSession(row) {
+        index.upsertMetadata(row);
+      },
+    });
+    try {
+      reporter.sessions({ stream: liveStream(), upsert: [session] });
+      harness.core.subscriptions(id, 1);
+      if (snapshot) {
+        reporter.transcript({
+          stream: liveStream(),
+          session: id,
+          snapshot: { messages: [], complete: false },
+        });
+      }
+      const page = await harness.core.listMessages(id, {
+        publish: function publish(body) {
+          publishes++;
+          published = body;
+          assertEquals(body.turns.prompt, {
+            boundary: { turnID: "prompt", complete: false },
+          });
+          index.applyDigest({
+            id,
+            revision: 1,
+            summary: { state: "ready", revision: 1 },
+            turns: {
+              upsert: { prompt: summary, outside: summary },
+              remove: [],
+            },
+            deleted: null,
+          });
+        },
+      }, new AbortController().signal);
+      assert(published);
+      assertEquals(publishes, 1);
+      assertEquals(page.items === published.items, true);
+      assertEquals(
+        page.items.map(function body(item) {
+          return item.id;
+        }),
+        snapshot ? ["prompt", "reply"] : ["prompt", "reply", "removed"],
+      );
+      assertEquals(page.prompt, {
+        id: "prompt",
+        agent: snapshot ? "covered" : "original",
+      });
+      assertEquals(
+        page.questionTurns?.map(function calls(turn) {
+          return turn.calls;
+        }),
+        snapshot ? [["live-a", "live-b"]] : [["pulled"], ["removed"]],
+      );
+      assertEquals(page.turns, {
+        prompt: { boundary: { turnID: "prompt", complete: false }, summary },
+      });
+      assertEquals(published.turns.prompt.summary, undefined);
+      assertEquals(
+        calls.filter(function nativeBodyRead([name]) {
+          return name === "messages";
+        }),
+        [["messages", { id }]],
+      );
+    } finally {
+      await harness.core.stop();
+    }
+  });
+}
+
+Deno.test("contract hosting: deferred providers make a start-bound attempt and observe changes", async function testHostedProviders() {
+  const observed: unknown[] = [];
+  const f = fixture(undefined, true, environment, {
+    providers: {
+      list(input) {
+        observed.push(input);
+        return Promise.resolve({
+          items: [{
+            id: "provider",
+            name: "Provider",
+            methods: [
+              { kind: "key", label: "API key" },
+              {
+                kind: "oauth",
+                id: "browser",
+                label: "Browser",
+                fields: [{ key: "region", type: "future" }],
+              },
+              { kind: "command", id: "cli", label: "CLI", command: ["login"] },
+              {
+                kind: "external",
+                id: "outside",
+                label: "Outside",
+                source: {
+                  description: "External",
+                  state: "signed-out",
+                  lastGood: "signed-in",
+                },
+              },
+              { kind: "future", label: "Future" },
+            ],
+            connections: [
+              {
+                kind: "credential",
+                id: "credential",
+                method: "key",
+                label: "Saved",
+                needsAuth: true,
+              },
+              { kind: "environment", label: "Env", needsAuth: false },
+              { kind: "future", label: "Future", needsAuth: false },
+            ],
+          }],
+        });
+      },
+      models(input) {
+        observed.push(input);
+        return Promise.resolve({
+          agents: { items: [{ id: "ask" }] },
+          models: { items: [{ ref: { provider: "p", model: "m" } }] },
+        });
+      },
+      start(input) {
+        observed.push(input);
+        return Promise.resolve(
+          input.kind === "key" ? {} : { attemptID: "attempt" },
+        );
+      },
+      attempt(input) {
+        observed.push(input);
+        return Promise.resolve({
+          state: "pending",
+          info: {
+            kind: "oauth",
+            expires: 10,
+            mode: "code",
+            url: "https://example.com",
+            instructions: "Enter code",
+          },
+        });
+      },
+      complete(input) {
+        observed.push(input);
+        return Promise.resolve({});
+      },
+      cancel(input) {
+        observed.push(input);
+        return Promise.resolve({});
+      },
+      account(input) {
+        observed.push(input);
+        return Promise.resolve({});
+      },
+      refresh() {
+        throw new Error("No legacy trigger");
+      },
+      signIn() {
+        throw new Error("No terminal host");
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  f.declare(["providers.list"]);
+  assertEquals(f.harness.capabilities.providers, undefined);
+  f.declare([
+    "providers.list",
+    "providers.start",
+    "providers.attempt",
+    "providers.complete",
+    "providers.cancel",
+    "providers.account",
+    "providers.models",
+    "providers.refresh",
+    "providers.signIn",
+  ]);
+  const port = f.harness.capabilities.providers!;
+  assert(port);
+  assertEquals(port.signIn, undefined);
+  let changed = 0;
+  const unsubscribe = port.observe(function changedProvider() {
+    changed++;
+  });
+  f.reporter.status({ changed: ["future", "providers"] });
+  unsubscribe();
+  f.reporter.status({ changed: ["providers"] });
+  assertEquals(changed, 1);
+  const [row] = await port.list({ directory: "/work" });
+  assertEquals(
+    row.methods.map(function kind(method) {
+      return method.kind;
+    }),
+    ["key", "oauth", "command", "external", "external"],
+  );
+  const method = row.methods[4];
+  assert(method.kind === "external");
+  assertEquals(method.source?.reason, "Requires a newer OTK");
+  assertEquals(
+    row.connections.map(function kind(connection) {
+      return connection.kind;
+    }),
+    ["credential", "environment"],
+  );
+  assertEquals((await port.readAgentModels!({ directory: "/work" })).agents, [{
+    id: "ask",
+    name: "ask",
+  }]);
+  assertEquals(
+    await port.start({ kind: "key", integrationID: "provider", key: "fake" }),
+    null,
+  );
+  const attempt = await port.start({
+    directory: "/work",
+    kind: "oauth",
+    integrationID: "provider",
+    methodID: "browser",
+  });
+  assert(attempt);
+  assertEquals(attempt.info, {
+    kind: "oauth",
+    expires: 10,
+    mode: "code",
+    url: "https://example.com",
+    instructions: "Enter code",
+  });
+  assertEquals(await attempt.status(), "pending");
+  await attempt.complete("fake-code");
+  await attempt.cancel();
+  await port.account({
+    directory: "/work",
+    integrationID: "provider",
+    connectionID: "credential",
+    kind: "rename",
+    label: "Other",
+  });
+  assertEquals(observed, [
+    { workspace },
+    { workspace },
+    { kind: "key", integrationID: "provider", key: "fake" },
+    {
+      workspace,
+      kind: "oauth",
+      integrationID: "provider",
+      methodID: "browser",
+    },
+    { attemptID: "attempt" },
+    { attemptID: "attempt" },
+    { attemptID: "attempt", code: "fake-code" },
+    { attemptID: "attempt" },
+    {
+      workspace,
+      kind: "rename",
+      integrationID: "provider",
+      connectionID: "credential",
+      label: "Other",
+    },
+  ]);
+  await f.harness.core.stop();
+  assert(attempt.signal.aborted);
+  await assertRejects(
+    function statusAfterStop() {
+      return attempt.status();
+    },
+    DOMException,
+    "aborted",
+  );
+});
+
+Deno.test("contract hosting: deferred forms retain location and question linkage across a live report", async function testHostedForms() {
+  const inputs: unknown[] = [];
+  const form = {
+    id: "native-form",
+    kind: "form",
+    owner: { kind: "location", directory: "/work" },
+    title: "Before",
+    presentation: "question",
+    questionID: "native-question",
+    fields: [
+      { key: "fallback", type: "future" },
+      { key: "ok", type: "boolean", default: true },
+      { key: "n", type: "number", minimum: 0 },
+      { key: "m", type: "multiselect", options: [{ label: "A", value: "a" }] },
+      { key: "url", type: "external", url: "https://example.com" },
+      {
+        key: "email",
+        type: "string",
+        format: "email",
+        when: [{ key: "ok", op: "eq", value: true }],
+      },
+    ],
+  };
+  const f = fixture(undefined, true, environment, {
+    forms: {
+      list(input) {
+        inputs.push(input);
+        return Promise.resolve({ items: [form] });
+      },
+      reply(input) {
+        inputs.push(input);
+        return Promise.resolve({});
+      },
+      cancel(input) {
+        inputs.push(input);
+        return Promise.resolve({});
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  f.declare(["forms.list", "forms.reply"]);
+  assertEquals(f.harness.capabilities.forms, undefined);
+  f.declare(["forms.list", "forms.reply", "forms.cancel"]);
+  const port = f.harness.capabilities.forms!;
+  let refreshes = 0;
+  const unwatch = port.watch(function change() {
+    refreshes++;
+  });
+  const loading = port.list({ directory: "/work" });
+  f.reporter.requestsAtLocation!({
+    stream: f.liveStream(),
+    directory: "/work",
+    upsert: [{ ...form, title: "Live" }],
+  });
+  const [row] = await loading;
+  assertEquals(row.title, "Live");
+  assertEquals(row.owner, { kind: "location", directory: "/work" });
+  assertEquals(row.presentation, "question");
+  assertEquals(row.questionID, "native-question");
+  assertEquals(
+    row.fields.map(function type(field) {
+      return field.type;
+    }),
+    ["string", "boolean", "number", "multiselect", "external", "string"],
+  );
+  const removing = port.list({ directory: "/work" });
+  f.reporter.requestsAtLocation!({
+    stream: f.liveStream(),
+    directory: "/work",
+    complete: { authority: "current", ids: [] },
+  });
+  assertEquals(await removing, []);
+  f.reporter.requests({
+    stream: f.liveStream(),
+    session: id,
+    upsert: [{ ...form, owner: { kind: "session" }, ownerSessionID: id }],
+  });
+  assertEquals(
+    reportedReads(f.harness.core)?.requestViews(id).at(0)?.request.id,
+    form.id,
+  );
+  unwatch();
+  f.reporter.requestsAtLocation!({
+    stream: f.liveStream(),
+    directory: "/work",
+    remove: [form.id],
+  });
+  assertEquals(refreshes, 3);
+  await port.reply(form.id, { ok: true });
+  await port.cancel(form.id, "declined");
+  assertEquals(inputs, [{ workspace }, { workspace }, {
+    requestID: form.id,
+    answer: { ok: true },
+  }, { requestID: form.id, message: "declined" }]);
+  await f.harness.core.stop();
+});
+
+Deno.test("contract hosting: retained history validation uses replay witnesses without reading bodies", async function testHostedSnapshot() {
+  const inputs: unknown[] = [];
+  const f = fixture(undefined, true, environment, {
+    "messages.snapshot": {
+      snapshot(input) {
+        inputs.push(input);
+        if (inputs.length === 2) {
+          f.publication.publish(id, {
+            op: "message.remove",
+            messageID: "record",
+          });
+        }
+        return Promise.resolve({
+          items: [{
+            id: "record",
+            role: "user",
+            time: { created: 4 },
+            parts: [],
+          }],
+        });
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  f.declare([]);
+  assertEquals(f.harness.core.snapshotMessages, undefined);
+  f.declare(["messages.snapshot.snapshot"]);
+  const core = f.harness.core;
+  const scope = { messageIDs: ["record"] };
+  const witness = await core.snapshotMessages!(id, {
+    scope: { ...scope, validate: true },
+  });
+  assertEquals(witness.items, []);
+  assertEquals(
+    witness.revisions,
+    f.publication.replay.revisions(id, scope.messageIDs),
+  );
+  assertEquals(inputs, []);
+  const body = await core.snapshotMessages!(id, {
+    scope: { ...scope, bodyOnly: true },
+  });
+  assertEquals(
+    body.items.map(function messageID(message) {
+      return message.id;
+    }),
+    ["record"],
+  );
+  assertEquals(body.revisions, witness.revisions);
+  assertEquals(body.clock.epoch, witness.clock.epoch);
+  assertEquals(inputs, [{ id, scope: { ...scope, bodyOnly: true } }]);
+  assertEquals(
+    f.publication.replay.revisions(id, scope.messageIDs),
+    witness.revisions,
+  );
+  await assertRejects(
+    function readRacedBody() {
+      return core.snapshotMessages!(id, { scope });
+    },
+    Error,
+    "Transcript capture was replaced",
+  );
+  const changed = await core.snapshotMessages!(id, {
+    scope: { ...scope, validate: true },
+  });
+  assertEquals(
+    changed.revisions,
+    f.publication.replay.revisions(id, scope.messageIDs),
+  );
+  assert(changed.revisions?.record !== witness.revisions?.record);
+  await core.stop();
+  await core.start(f.sink);
+  const again = await core.snapshotMessages!(id, {
+    scope: { ...scope, validate: true },
+  });
+  assert(again.clock.epoch !== changed.clock.epoch);
+  assertEquals(inputs.length, 2);
+  await core.stop();
+});
+
+Deno.test("contract hosting: deferred usage shares replay clocks and revert evidence is synchronous", async function testUsageAndRevertWitnesses() {
+  const inputs: unknown[] = [];
+  let output = 2;
+  const f = fixture(undefined, true, environment, {
+    usage: {
+      get(input) {
+        inputs.push(input);
+        return Promise.resolve({
+          aggregation: "reported",
+          calls: [{
+            id: "call",
+            model: { provider: "p", model: "m" },
+            completed: true,
+            cost: 3,
+            time: { start: 1, end: 2 },
+            timing: { state: "known", start: 1, end: 2, workingMs: 1 },
+            tokens: {
+              input: 1,
+              output,
+              reasoning: null,
+              cache: { read: null, write: null },
+            },
+            tools: [{ id: "tool", name: "read" }],
+          }],
+        });
+      },
+    },
+    "revert.commit": {
+      latest(input) {
+        inputs.push(input);
+        return input.id === id ? { commit: { boundaryID: "old", at: 4 } } : {};
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  f.declare([]);
+  assertEquals(f.harness.capabilities.usage, undefined);
+  assertEquals(f.harness.capabilities.revertCommit, undefined);
+  f.declare(["usage.get", "revert.commit.latest"]);
+  const { usage, revertCommit } = f.harness.capabilities;
+  assertEquals(revertCommit?.latest(id), { boundaryID: "old", at: 4 });
+  assertEquals(revertCommit?.latest(child), undefined);
+  const a = await usage!.getUsage(id, "turn");
+  assertEquals(a.summary.tokens.output, 2);
+  assertEquals(a.clock, f.publication.replay.clock(id));
+  assertEquals(a.version, f.publication.replay.version(id));
+  assertEquals(a.calls[0].timing, {
+    state: "known",
+    start: 1,
+    end: 2,
+    workingMs: 1,
+  });
+  assertEquals(a.calls[0].tools, [{ id: "tool", name: "read" }]);
+  await usage!.getUsage(id, "other");
+  assertEquals(await usage!.getUsage(id, "turn"), a);
+  output++;
+  const pending = usage!.getUsage(id, "turn");
+  f.publication.publish(id, { op: "message.remove", messageID: "live" });
+  const changed = await pending;
+  assertEquals(changed.summary.tokens.output, 3);
+  assertEquals(changed.clock, a.clock);
+  assertEquals(changed.version, a.version);
+  assert(f.publication.replay.clock(id).seq > a.clock.seq);
+  const again = await usage!.getUsage(id, "turn");
+  assertEquals(again.clock, f.publication.replay.clock(id));
+  assertEquals(again.version, f.publication.replay.version(id));
+  assertEquals(inputs.slice(0, 3), [{ id }, { id: child }, {
+    id,
+    turnID: "turn",
+  }]);
+  await f.harness.core.stop();
+});
+
+Deno.test("host uses the declared usage reader and falls back to the same contract shape", async function testHostedUsageReader() {
+  const readerTiming = {
+    state: "known",
+    start: 1,
+    end: 9,
+    workingMs: 5,
+  } as const;
+  const fallbackTiming = {
+    state: "unknown",
+    start: 1,
+    terminal: true,
+    reason: "missing-end",
+    explanation: "No endpoint",
+  } as const;
+  const inputs: unknown[] = [];
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "index.background": {
+        reads: ["usage.get"],
+        setup() {
+          return Promise.resolve({ setup: {} });
+        },
+      },
+      usage: {
+        get(input) {
+          inputs.push(input);
+          return Promise.resolve({ calls: [], timing: fallbackTiming });
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    {
+      spawn() {
+        return {
+          read(input) {
+            assertEquals(input.member, "usage.get");
+            const request = input.input as { id: string; turnID: string };
+            assertEquals(request.id, id);
+            return Promise.resolve(
+              request.turnID === "worker"
+                ? { served: true, value: { calls: [], timing: readerTiming } }
+                : { served: false },
+            );
+          },
+          close() {
+            return Promise.resolve();
+          },
+          terminate() {
+            throw new Error("Cooperative reader must join");
+          },
+        };
+      },
+      report() {},
+    },
+  );
+  await f.harness.core.start(f.sink);
+  f.declare(["usage.get"]);
+  const usage = f.harness.capabilities.usage!;
+  const worker = await usage.getUsage(id, "worker");
+  assertEquals(worker.summary.timing, readerTiming);
+  assertEquals(worker.version, f.publication.replay.version(id));
+  assertEquals(worker.clock, f.publication.replay.clock(id));
+  assertEquals(inputs, []);
+  assertEquals(
+    (await usage.getUsage(id, "fallback")).summary.timing,
+    fallbackTiming,
+  );
+  assertEquals(inputs, [{ id, turnID: "fallback" }]);
+  await f.harness.core.stop();
+});
+
+Deno.test("contract hosting: deferred directory catalog publishes changed results and releases the watch", async function testHostedDirectoryCatalog() {
+  const inputs: unknown[] = [];
+  let name = "Before";
+  let watchSignal: AbortSignal | undefined;
+  const f = fixture(undefined, true, environment, {
+    "catalogs.directory": {
+      watch(input, call) {
+        inputs.push(input);
+        watchSignal = call.signal;
+        return Promise.resolve({
+          paths: { style: "win32" },
+          values: {
+            agents: {
+              state: "ready",
+              value: [{
+                id: "ask",
+                name,
+                color: "#112233",
+                primary: true,
+                mention: false,
+              }],
+            },
+            commands: {
+              state: "ready",
+              value: [{ name: "inspect", source: "server", aliases: [] }],
+            },
+            files: {
+              state: "refreshing",
+              value: [{
+                path: "file",
+                canonicalPath: "C:\\root\\file",
+                directory: false,
+              }],
+            },
+            config: {
+              state: "ready",
+              value: [{ type: "document", order: 1 }, {
+                type: "future",
+                order: 2,
+              }],
+            },
+            questions: {
+              state: "ready",
+              value: [{
+                kind: "question",
+                id: "q",
+                owner: { kind: "session" },
+                ownerSessionID: id,
+              }],
+            },
+            resources: {
+              state: "unavailable",
+              failure: {
+                code: "none",
+                retry: "none",
+                diagnosticID: "catalog-fail",
+              },
+            },
+            resourceTemplates: { state: "unsupported" },
+          },
+        });
+      },
+      demand(input) {
+        inputs.push(input);
+        return Promise.resolve({});
+      },
+      refresh(input) {
+        inputs.push(input);
+        return Promise.resolve({});
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  f.declare(["catalogs.directory.watch", "catalogs.directory.demand"]);
+  assertEquals(f.harness.capabilities.catalogs, undefined);
+  f.declare([
+    "catalogs.directory.watch",
+    "catalogs.directory.demand",
+    "catalogs.directory.refresh",
+  ]);
+  const port = f.harness.capabilities.catalogs!;
+  const abort = new AbortController();
+  const change = Promise.withResolvers<
+    Awaited<ReturnType<typeof port.watch>>
+  >();
+  let publications = 0;
+  const first = await port.watch(
+    "/work",
+    function update(value) {
+      publications++;
+      change.resolve(value);
+    },
+    abort.signal,
+    true,
+  );
+  assertEquals(first.paths, { style: "win32", separator: "\\" });
+  assertEquals(first.values.agents?.value?.[0].name, "Before");
+  assertEquals(first.values.commands?.value?.[0].name, "inspect");
+  assertEquals(first.values.questions?.value, [{
+    id: "q",
+    sessionID: id,
+    questions: [],
+  }]);
+  assertEquals(first.values.config?.value, [{ type: "document", order: 1 }]);
+  assertEquals(first.values.files?.transferState, "refreshing");
+  assertEquals(first.values.resources?.failure?.code, "none");
+  assertEquals(first.values.resourceTemplates, undefined);
+  await port.demand("/work", { kinds: ["agents"], intent: "consumer" });
+  await port.refresh("/work", undefined, ["agents"]);
+  name = "After";
+  f.reporter.status({ changed: ["catalogs.directory"] });
+  const next = await change.promise;
+  assertEquals(next.values.agents?.value?.[0].name, "After");
+  assertEquals(next.generation, first.generation);
+  assert(next.revision > first.revision);
+  assertEquals(next.values.files?.revision, first.values.files?.revision);
+  abort.abort();
+  assert(watchSignal?.aborted);
+  f.reporter.status({ changed: ["catalogs.directory"] });
+  assertEquals(publications, 1);
+  assertEquals(inputs, [
+    { workspace, files: true },
+    { workspace, kinds: ["agents"], intent: "consumer" },
+    { workspace, kinds: ["agents"] },
+    { workspace, files: true },
+  ]);
+  await f.harness.core.stop();
+});
 
 Deno.test("an empty permissions pull lets a permissions-only adapter hand an after-idle prompt", async function testPermissionsOnlyDelivery() {
   const index = new IndexStore();
@@ -383,6 +1787,97 @@ Deno.test("an empty permissions pull lets a permissions-only adapter hand an aft
   }
 });
 
+Deno.test("host starts and replaces the reader, falls back on its missing reads and joins it before detach", async function testHostedReader() {
+  const calls: string[] = [];
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "index.background": {
+        reads: ["history.entry"],
+        setup() {
+          assert(f.calls.some(([kind]) => kind === "start"));
+          calls.push("setup");
+          return Promise.resolve({ setup: { directory: "/native" } });
+        },
+      },
+      history: {
+        entry() {
+          calls.push("fallback");
+          return Promise.resolve({});
+        },
+        list() {
+          calls.push("list");
+          return Promise.resolve({ items: [] });
+        },
+        attachment() {
+          return Promise.resolve({
+            attachment: { name: "f", mime: "m", dataBase64: "" },
+          });
+        },
+        attachments() {
+          return Promise.resolve({ items: [] });
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    {
+      spawn({ name, generation, setup }) {
+        assertEquals(name, "test-reader");
+        assertEquals(setup, { directory: "/native" });
+        calls.push(`spawn:${generation}`);
+        return {
+          read(input) {
+            assertEquals(input, {
+              member: "history.entry",
+              input: { id, message: "m" },
+            });
+            calls.push(`read:${generation}`);
+            return Promise.resolve(
+              generation === 1
+                ? { served: true, value: {} }
+                : { served: false },
+            );
+          },
+          close() {
+            assert(!f.calls.some(([kind]) => kind === "stop"));
+            calls.push(`close:${generation}`);
+            return Promise.resolve();
+          },
+          terminate() {
+            throw new Error("cooperative worker must join");
+          },
+        };
+      },
+      report() {},
+    },
+  );
+  await f.harness.core.start(f.sink);
+  const history = f.harness.capabilities.history!;
+  const { signal } = new AbortController();
+  assertEquals(await history.entry(id, "m", signal), undefined);
+  assertEquals(await history.listHistory(signal), []);
+  f.readerSetupChanged();
+  assertEquals(await history.entry(id, "m", signal), undefined);
+  await f.harness.core.stop();
+  assert(f.calls.some(([kind]) => kind === "stop"));
+  assertEquals(calls, [
+    "setup",
+    "spawn:1",
+    "read:1",
+    "list",
+    "close:1",
+    "setup",
+    "spawn:2",
+    "read:2",
+    "fallback",
+    "close:2",
+  ]);
+});
+
 Deno.test("host advertises complete declared groups and retains their identity", async function testGroupDeclarations() {
   const { harness, sink, declare } = fixture(undefined, true, environment, {
     commands: {
@@ -413,6 +1908,49 @@ Deno.test("host advertises complete declared groups and retains their identity",
   assert(harness.capabilities.commands);
   await core.stop();
 });
+
+for (const resubscribe of [false, true]) {
+  Deno.test(`V2 page crosses last unsubscribe (resubscribed: ${resubscribe})`, async function testBorrowedPage() {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const { harness, sink } = fixture(
+      undefined,
+      true,
+      environment,
+      undefined,
+      function beforeMessages() {
+        entered.resolve();
+        return release.promise;
+      },
+    );
+    const { core } = harness;
+    const signal = new AbortController().signal;
+    await core.start(sink);
+    core.subscriptions(id, 1);
+    const pending = core.listMessages(id, {}, signal);
+    try {
+      await entered.promise;
+      core.subscriptions(id, 0);
+      if (resubscribe) core.subscriptions(id, 1);
+      assertEquals(signal.aborted, false);
+      release.resolve();
+      const first = await pending;
+      assertEquals(
+        first.items.map(function getID(item) {
+          return item.id;
+        }),
+        ["history"],
+      );
+      if (!resubscribe) core.subscriptions(id, 1);
+      const next = await core.listMessages(id, {}, signal);
+      assertEquals(next.clock.epoch === first.clock.epoch, resubscribe);
+    } finally {
+      release.resolve();
+      await pending.catch(function failed() {});
+      await core.stop();
+    }
+  });
+}
 
 const ref = { message: "m", part: "p" };
 const oldRef = { messageID: "m", partID: "p" };
@@ -1193,6 +2731,39 @@ Deno.test("host checks before start, holds retained sessions and detaches", asyn
   ]);
   await harness.core.stop();
   assertEquals(calls.at(-1), ["stop", { intent: "detach" }]);
+});
+
+Deno.test("host start binds numbered content and the next start rebinds it", async function testLiveDeliveryBinding() {
+  const { harness: { core }, calls, sink, publication } = fixture();
+  const event = {
+    op: "part.upsert",
+    messageID: "reply",
+    part: {
+      kind: "text",
+      id: "text",
+      blocks: [],
+      synthetic: false,
+      source: { kind: "example.text", ref: "ref" },
+    },
+  } satisfies ContentOp;
+  await core.start(sink);
+  publication.publish(id, event);
+  const first = ["content", id, event, publication.replay.clock(id)];
+  assertEquals(calls.at(-1), first);
+  await core.stop();
+
+  const next: Parameters<HarnessSink["content"]>[] = [];
+  await core.start({
+    ...sink,
+    content(...args) {
+      next.push(args);
+    },
+  });
+  const offset = calls.length;
+  publication.publish(id, event);
+  assertEquals(calls.slice(offset), []);
+  assertEquals(next, [[id, event, publication.replay.clock(id)]]);
+  await core.stop();
 });
 
 Deno.test("a hosted adapter detaches and checks again when the place epoch changes", async function hostPlaceEpoch() {

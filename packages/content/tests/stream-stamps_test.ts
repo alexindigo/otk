@@ -127,3 +127,50 @@ Deno.test("HTTP replacements cannot seed suffixes, event authority outranks them
   assertEquals(state.messages[0], terminal);
   buffers.stop();
 });
+
+Deno.test("a full-point replacement releases the held line without becoming an append base", function testFullPoint() {
+  const buffers = new StreamBuffers();
+  const part = { kind: "text" as const, id: "p", synthetic: false, blocks: [] };
+  const line = "# Closed\n";
+  const text = `${line}Unclosed`;
+  function live() {
+    return buffers.snapshot("p", "s", "m", true)!.part;
+  }
+  const events: ContentOp[] = [];
+  function emit(_id: string, event: ContentOp) {
+    events.push(event);
+  }
+  buffers.epoch("s", "epoch");
+  try {
+    buffers.upsert("s", "m", part, text);
+    const appendable = live();
+    buffers.replaceFullPoint("s", "m", part, `${text} changed`);
+    assertEquals(live(), appendable);
+    buffers.removeMessage("m", "s");
+
+    buffers.upsert("s", "m", part, text, true);
+    assertEquals(live().blocks, markdown(line));
+    assertEquals(live().stream?.sourceLength, line.length);
+    buffers.replaceFullPoint("s", "m", part, text);
+    const acquired = live();
+    assertEquals(acquired.blocks, markdown(text));
+    assertEquals(acquired.pending, undefined);
+    assertEquals(acquired.stream?.mode, "replace");
+    assertEquals(acquired.stream?.sourceLength, text.length);
+    assertEquals(buffers.append(part.id, " suffix", emit), false);
+
+    buffers.replaceFullPoint("s", "m", part, text);
+    buffers.checkpoint("s", emit);
+    assertEquals(events, [{
+      op: "part.upsert",
+      messageID: "m",
+      part: acquired,
+      lastOutput: undefined,
+    }]);
+    buffers.upsert("s", "m", part, `${text} new live tail`, true);
+    assertEquals(live().blocks, acquired.blocks);
+    assertEquals(live().stream?.sourceLength, text.length);
+  } finally {
+    buffers.stop();
+  }
+});

@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Call } from "./call.ts";
 import type {
+  FormsCapability,
+  MessagesSnapshotCapability,
+  ProvidersCapability,
+  RevertCommitCapability,
+  UsageCapability,
+} from "./hosted-capabilities.ts";
+import type { DirectoryCatalogCapability } from "./catalogs.ts";
+import type {
   ActivityCapability,
   CommandsCapability,
   FilesCapability,
@@ -34,6 +42,7 @@ import type {
 } from "./facts.ts";
 import type { SessionID } from "./ids.ts";
 import type { Instance } from "./lifecycle.ts";
+import type { BackgroundIndexCapability } from "./reader.ts";
 import type { OpenValue } from "./values.ts";
 
 /** Draft 9 A5. @implementedBy otk */
@@ -115,9 +124,21 @@ export interface MessagesListResult {
   older?: string;
 }
 
+/** Exact message key for repairing a reported transcript discontinuity. @implementedBy otk */
+export interface MessagesGetInput {
+  id: SessionID;
+  messageID: string;
+}
+
+/** An acquired body, if the adapter can supply it. @implementedBy adapter */
+export interface MessagesGetResult {
+  message?: MessageFact;
+}
+
 /** Draft 9 A5. @implementedBy adapter */
 export interface MessageReads {
   list(input: MessagesListInput, call: Call): Promise<MessagesListResult>;
+  get?(input: MessagesGetInput, call: Call): Promise<MessagesGetResult>;
 }
 
 /** Draft 9 A6 row 1. @implementedBy otk */
@@ -339,12 +360,18 @@ export interface AdapterCapabilities {
   readonly prompt?: PromptCapability;
   readonly permissions?: PermissionsCapability;
   readonly "catalogs.session"?: SessionCatalogCapability;
+  readonly "catalogs.directory"?: DirectoryCatalogCapability;
   /** Draft 9 A6 row 4; legacy `prompt.delivery`. Absent: OTK queue and defaults. */
   readonly "prompt.delivery"?: PromptDeliveryFact;
   readonly commands?: CommandsCapability;
   readonly files?: FilesCapability;
   readonly history?: HistoryCapability;
   readonly questions?: QuestionsCapability;
+  readonly forms?: FormsCapability;
+  readonly "messages.snapshot"?: MessagesSnapshotCapability;
+  readonly "revert.commit"?: RevertCommitCapability;
+  readonly usage?: UsageCapability;
+  readonly providers?: ProvidersCapability;
   readonly "sessions.actions"?: SessionsActionsCapability;
   readonly revert?: RevertCapability;
   readonly "revert.code"?: RevertCodeCapability;
@@ -356,6 +383,8 @@ export interface AdapterCapabilities {
   readonly "projects.native"?: ProjectsNativeCapability;
   readonly activity?: ActivityCapability;
   readonly "models.warm"?: ModelsWarmCapability;
+  /** Draft 9 A10. When absent, index through the ordinary reads. */
+  readonly "index.background"?: BackgroundIndexCapability;
 }
 
 /** Draft 9 A3 and A5: one running instance owns these reads. @implementedBy adapter */
