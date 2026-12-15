@@ -31,10 +31,10 @@ import type {
   DigestBudget,
   DigestExecution,
   DigestJob,
-  DigestPolicy,
   DigestPublication,
   DigestSink,
 } from "@otk/harness";
+import type { DigestPolicy } from "./native-policies.ts";
 import { digestRowFloor, TurnTimingAccumulator } from "@otk/harness";
 import { partClocks, timingEvidence } from "./turn-timing.ts";
 import type { OpencodeV1Config } from "./config.ts";

@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  DirectoryCatalogs as Catalogs,
-  type ProviderReadPort,
-} from "@otk/harness";
+import { DirectoryCatalogs as Catalogs } from "@otk/harness";
 import type { DirectoryCatalogKinds } from "@otk/protocol";
+import type { ScheduledCatalogReads } from "./catalog-executor.ts";
 import type { PendingQuestions } from "./pending-questions.ts";
 import type { Envelope } from "./types.ts";
 export type { CatalogContributions, CatalogLease } from "@otk/harness";
@@ -27,7 +25,7 @@ export interface DirectoryCatalogOptions extends CatalogOptions {
 }
 /** Native invalidation and pending authority wrap the shared volatile owner. */
 export class DirectoryCatalogs extends Catalogs {
-  constructor(reads: ProviderReadPort, options: DirectoryCatalogOptions) {
+  constructor(reads: ScheduledCatalogReads, options: DirectoryCatalogOptions) {
     super(reads, {
       ...options,
       contributions: {

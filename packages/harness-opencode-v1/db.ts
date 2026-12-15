@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type {
-  AttachmentPolicy,
-  DiagnosticSink,
-  HistoryEntry,
-} from "@otk/protocol";
+import type { DiagnosticSink } from "@otk/protocol";
+import type { AttachmentPolicy } from "./native-policies.ts";
+import type { HistoryEntry } from "./history-types.ts";
 import { DatabaseSync } from "node:sqlite";
-import { cachedStatements } from "@otk/harness";
+import { cachedStatements } from "./sqlite-statements.ts";
 import type { NativeMessage } from "./messages.ts";
 import type { Info, RawPart, Session } from "./types.ts";
 import type { UsageMessage } from "@otk/protocol";

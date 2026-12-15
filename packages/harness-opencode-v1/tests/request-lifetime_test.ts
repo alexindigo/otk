@@ -10,7 +10,7 @@ import { files } from "../files.ts";
 import { resources } from "../resources.ts";
 import { questions } from "../questions.ts";
 import { sessionDirectory } from "../directory.ts";
-import { ReadAdmission } from "@otk/harness";
+import { ReadAdmission } from "../read-admission.ts";
 import { bounded } from "../../../tests/support/resources.ts";
 
 Deno.test("V1 effects give the HTTP runtime a single-use body", async function testSingleUseEffectBody() {

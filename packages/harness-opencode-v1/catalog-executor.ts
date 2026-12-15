@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
-  type DigestPolicy,
   DigestScheduler,
   type ProviderReaders,
   type ProviderReadKinds,
-  type ProviderReadOptions,
-  type ProviderReadPort,
-  ReadAdmission,
 } from "@otk/harness";
-import type { NativeReadLane } from "./readiness.ts";
+import type { DigestPolicy } from "./native-policies.ts";
+import type { NativeReadLane, NativeReadPriority } from "./readiness.ts";
+import { ReadAdmission } from "./read-admission.ts";
 import { Client } from "./client.ts";
 import {
   harnessDb,
@@ -24,8 +22,17 @@ import { SessionLists } from "./session-lists.ts";
 import { opencodeV1IsolatedReads } from "./provider-reads.ts";
 import type { Session } from "./types.ts";
 
+export interface CatalogReadOptions {
+  owner: string;
+  priority: NativeReadPriority;
+  signal?: AbortSignal;
+  optional?: boolean;
+  /** A consumer can promote an already parked speculative read. */
+  warm?: AbortSignal;
+}
+
 /** Standalone integrations inject the same scheduler policy; no derived DB is needed. */
-export class CatalogExecutor implements ProviderReadPort {
+export class CatalogExecutor {
   #scheduler?: DigestScheduler;
   #owners = new Map<string, Set<AbortController>>();
   #pump?: Promise<void>;
@@ -37,7 +44,7 @@ export class CatalogExecutor implements ProviderReadPort {
     readonly statconcurrency: number,
     readonly fetcher = fetch,
     readonly directory: (id: string) => string | undefined = () => undefined,
-    readonly clock?: (
+    readonly nativeClock?: (
       session: string,
       message: string,
       directory: string,
@@ -95,7 +102,7 @@ export class CatalogExecutor implements ProviderReadPort {
     signal: AbortSignal,
   ): Promise<{ lastOutput: number | null }> {
     const directory = this.directory(session);
-    const read = this.clock;
+    const read = this.nativeClock;
     if (directory && read) {
       const known = await client.readiness.run(
         signal,
@@ -110,6 +117,22 @@ export class CatalogExecutor implements ProviderReadPort {
       signal,
     );
     return messageOutput(value.parts);
+  }
+  clock(
+    sessionID: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<{ lastOutput: number | null }> {
+    return this.read("message.clock", { sessionID, messageID }, {
+      owner: JSON.stringify([
+        "message.clock",
+        sessionID,
+        messageID,
+        crypto.randomUUID(),
+      ]),
+      priority: "visible",
+      signal,
+    });
   }
   prefetch(
     signal: AbortSignal,
@@ -151,7 +174,7 @@ export class CatalogExecutor implements ProviderReadPort {
   async read<K extends keyof ProviderReadKinds>(
     kind: K,
     input: ProviderReadKinds[K]["input"],
-    options: ProviderReadOptions,
+    options: CatalogReadOptions,
   ): Promise<ProviderReadKinds[K]["result"]> {
     const scheduler = this.#start();
     if (!options.optional) scheduler.requested();
@@ -282,3 +305,5 @@ export class CatalogExecutor implements ProviderReadPort {
     this.#lists = undefined;
   }
 }
+
+export type ScheduledCatalogReads = Pick<CatalogExecutor, "read" | "release">;

@@ -3,14 +3,13 @@ import type { PromptDeliveryCapability } from "@otk/protocol";
 import { nativeModel, nativeVariant } from "./selection.ts";
 import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
 import {
-  type AttachmentPolicy,
-  MAX_UPLOAD_BYTES,
   OperationFailure,
   type PromptBlocked,
   type PromptPart,
   type PromptReceipt,
-  uploadSize,
 } from "@otk/protocol";
+import type { AttachmentPolicy } from "./native-policies.ts";
+import { MAX_UPLOAD_BYTES, uploadSize } from "./native-upload.ts";
 import { HarnessError, type PromptCapability } from "@otk/harness";
 import {
   type Client,

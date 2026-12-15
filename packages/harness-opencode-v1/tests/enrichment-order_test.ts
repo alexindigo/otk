@@ -6,18 +6,17 @@ import { test } from "../../../tests/support/resources.ts";
 import { registration } from "../registration.ts";
 import type { Envelope } from "../types.ts";
 import type { ContentOp } from "@otk/protocol";
-import type { ProviderReadPort } from "@otk/harness";
-import { History } from "../history.ts";
+import { History, type ScheduledHistory } from "../history.ts";
 import { mapIndex } from "../map.ts";
 import type { Session } from "../types.ts";
 
 Deno.test("optional boundary recall retains its non-urgent provider-read priority", async () => {
   const priorities: string[] = [];
-  const reads: ProviderReadPort = {
+  const reads: ScheduledHistory = {
     read: ((_kind, _input, options) => {
       priorities.push(options.priority);
       return Promise.resolve([]);
-    }) as ProviderReadPort["read"],
+    }) as ScheduledHistory["read"],
     release() {},
   };
   const history = new History(reads, cfg().attachments);

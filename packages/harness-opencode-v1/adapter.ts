@@ -64,6 +64,7 @@ import { sessionErrorMessage, type SessionErrorState } from "@otk/protocol";
 import { BootstrapDb } from "./db.ts";
 import { terminalFacts, terminalToken } from "./db-hints.ts";
 import { History } from "./history.ts";
+import type { NativeReadPriority } from "./readiness.ts";
 import { readV1ImageAttachment } from "./task-images.ts";
 import { consumeEvents } from "./events.ts";
 import {
@@ -477,7 +478,7 @@ export class OpencodeV1Adapter implements Adapter {
       (id, message, directory) => this.#db.messageClock(id, message, directory),
     );
     this.#clocks = new MessageClocks(
-      executor,
+      executor.clock.bind(executor),
       cfg.messages.recoverypending,
       (id) => {
         if (!this.#stopped && this.#viewers.has(id)) {
@@ -1618,7 +1619,7 @@ export class OpencodeV1Adapter implements Adapter {
   async #revertInfo(
     session: Session,
     signal = this.#controller?.signal,
-    priority: import("@otk/harness").ProviderReadOptions["priority"] = "user",
+    priority: NativeReadPriority = "user",
   ): Promise<RevertInfo | undefined> {
     const id = ids.encode(session.id);
     if (!session.revert) {
@@ -1660,7 +1661,7 @@ export class OpencodeV1Adapter implements Adapter {
   async #resolveRevert(
     session: Session,
     signal: AbortSignal | undefined,
-    priority: import("@otk/harness").ProviderReadOptions["priority"],
+    priority: NativeReadPriority,
   ): Promise<RevertInfo> {
     const id = ids.encode(session.id), boundaryID = session.revert!.messageID;
     const connection = this.#connection;

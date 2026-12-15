@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-export type NativeReadLane =
-  | "interactive"
-  | "bulk"
-  | "control"
-  | "isolated"
+export const nativeReadLanes = [
+  "interactive",
+  "bulk",
+  "control",
+  "isolated",
+  "background",
+] as const;
+export type NativeReadLane = typeof nativeReadLanes[number];
+
+export type NativeReadPriority =
+  | "user"
+  | "attention"
+  | "visible"
   | "background";
 
 export type NativeReadAdmission = (

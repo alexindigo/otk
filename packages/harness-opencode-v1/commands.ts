@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { nativeCommandModel, nativeVariant } from "./selection.ts";
 import { type CommandsCapability, HarnessError } from "@otk/harness";
-import type { AttachmentPolicy, CommandOption } from "@otk/protocol";
+import type { CommandOption } from "@otk/protocol";
+import type { AttachmentPolicy } from "./native-policies.ts";
 import type { Client } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import { awaitLaunch, type Launch } from "./shell.ts";

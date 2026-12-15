@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import { clockReadCodec, type ProviderReadPort } from "@otk/harness";
+import { clockReadCodec } from "@otk/harness";
 import { MessageClocks } from "../message-clocks.ts";
 import { messageOutput, readMessageClock } from "../message-clock.ts";
 import type { RawPart } from "../types.ts";
@@ -69,17 +69,13 @@ Deno.test("clock demand coalesces, bounds fine keys and fences retired identity 
     signal?: AbortSignal;
     result: PromiseWithResolvers<{ lastOutput: number | null }>;
   }[] = [];
-  const reads: ProviderReadPort = {
-    read: ((_kind, _input, options) => {
-      const result = Promise.withResolvers<{ lastOutput: number | null }>();
-      pending.push({ signal: options.signal, result });
-      return result.promise;
-    }) as ProviderReadPort["read"],
-    release() {},
-  };
   const values: number[] = [], dirty: string[] = [];
   const clocks = new MessageClocks(
-    reads,
+    function readClock(_session, _message, signal) {
+      const result = Promise.withResolvers<{ lastOutput: number | null }>();
+      pending.push({ signal, result });
+      return result.promise;
+    },
     1,
     (id) => dirty.push(id),
     (error) => {

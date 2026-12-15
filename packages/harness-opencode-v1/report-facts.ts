@@ -11,14 +11,10 @@ import type {
 import type { terminalFacts } from "./db-hints.ts";
 import type { mapIndex, mapPermission, mapSession } from "./map.ts";
 import type { mapQuestion } from "./questions.ts";
-import type { OpencodeV1Adapter } from "./adapter.ts";
+import type { readLocalProjects } from "./local-projects.ts";
 
 type ProjectSeeds = NonNullable<
-  Awaited<
-    ReturnType<
-      NonNullable<NonNullable<OpencodeV1Adapter["digest"]>["projects"]>
-    >
-  >
+  Awaited<ReturnType<typeof readLocalProjects>>
 >["projects"];
 type TerminalEvidence = ReturnType<typeof terminalFacts>;
 type SessionMetadata = ReturnType<typeof mapIndex>;
