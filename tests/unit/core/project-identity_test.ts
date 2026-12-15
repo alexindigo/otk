@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertThrows } from "@std/assert";
+import { projectTree } from "@otk/client";
 import type { ProjectSeed } from "@otk/harness";
+import { projectTopologyGroup } from "@otk/protocol";
 import { Checkouts, checkoutsMigrations, OtkDb } from "@otk/store";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
 import { tempDir, test } from "../../support/resources.ts";
@@ -896,4 +898,79 @@ Deno.test("failed checkout save cannot install prepared project identity", async
   );
   assertEquals(owner.records(), []);
   assertEquals(owner.revision, 0);
+});
+
+Deno.test("Issue 2.313: Path 2 unreconciled worktree alias shares D84 remote group, prefers native owner, and nests in projectTree", () => {
+  const main = "/Projects/configqml";
+  const clone = "/Projects/configqml.clone";
+  const alias = "/Projects/configqml.hotfix-055";
+  const remote = { key: "github.com/org/configqml", owner: "org" };
+  const owner = new ProjectIdentity({
+    list: () => [
+      {
+        source: "otk:git-checkout",
+        repoID: "aaa-git-shadow",
+        scope: main,
+        canonicalRoot: main,
+        leafDirectory: main,
+        repository: main,
+        kind: "checkout",
+        availability: "present",
+        proven: true,
+      },
+      {
+        source: "native",
+        repoID: "native-configqml",
+        scope: alias,
+        canonicalRoot: main,
+        leafDirectory: alias,
+        kind: "worktree",
+        availability: "unknown",
+        proven: true,
+      },
+    ],
+    save: () => {},
+  });
+  owner.learn([
+    remoteFact(main, "native-configqml", remote),
+    remoteFact(clone, "clone-configqml", remote),
+  ]);
+  const mainTopology = owner.topology(main)!;
+  const aliasTopology = owner.topology(alias)!;
+  assertEquals(mainTopology.group, remote.key);
+  assertEquals(aliasTopology.group, remote.key);
+  assertEquals(aliasTopology.repoID, "native-configqml");
+  assertEquals(aliasTopology.canonicalRoot, main);
+  assertEquals(aliasTopology.parentDirectory, main);
+  assertEquals(
+    projectTopologyGroup(aliasTopology),
+    projectTopologyGroup(mainTopology),
+  );
+  const tree = projectTree([
+    {
+      directory: main,
+      sidecarId: "local",
+      status: "none",
+      topology: mainTopology,
+      added: true,
+      inactive: false,
+      lastVisit: 1,
+      unread: false,
+      ageing: 0,
+    },
+    {
+      directory: alias,
+      sidecarId: "local",
+      status: "none",
+      topology: aliasTopology,
+      added: true,
+      inactive: false,
+      lastVisit: 1,
+      unread: false,
+      ageing: 0,
+    },
+  ]);
+  assertEquals(tree.length, 1);
+  assertEquals(tree[0].project.directory, main);
+  assertEquals(tree[0].children.map((c) => c.project.directory), [alias]);
 });

@@ -2032,9 +2032,7 @@ export function createServerResources(o: {
         return owner.directories().map((directory) => {
           const row = owner.row(directory, now)!;
           const slot = order.slot(directory);
-          const program = slot?.ordinal === 0
-            ? replica.member(slot.id)
-            : undefined;
+          const program = slot ? replica.member(slot.id) : undefined;
           const unsettled = nameWriter(s.id).unsettled(directory) ||
             !!slot &&
               (order.unsettled(slot.id) ||

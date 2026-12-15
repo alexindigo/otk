@@ -1641,18 +1641,7 @@ export class ProjectIdentity {
         yield "projection";
       }
       const repoID = owner.canonicalRoot ? owner.repoID : gitID(root);
-      const group = this.#groups.get(root);
-      const parent = group?.anchor ?? root;
-      return {
-        repoID,
-        group: group?.key ?? `repo:${repoID}`,
-        ...this.#nativeTopology(owner),
-        canonicalRoot: parent,
-        leafDirectory: directory,
-        ...(parent === directory || parent === UNKNOWN_REPOSITORY
-          ? {}
-          : { parentDirectory: parent }),
-      };
+      return this.#topologyFor(directory, owner, root, repoID);
     }
     // Independent contributors may describe the same checkout, but an
     // ambiguous native parent is not proof to merge physical directories.
@@ -1672,25 +1661,38 @@ export class ProjectIdentity {
     for (const row of this.#leaves.get(canonical) ?? []) {
       if (
         row.canonicalRoot === canonical &&
-        (!preferred || this.#ownerOrder(row, preferred) < 0)
+        (!preferred || this.#recordedOwnerOrder(row, preferred) < 0)
       ) preferred = row;
       yield "projection";
     }
     for (const row of rows) {
-      if (!preferred || this.#ownerOrder(row, preferred) < 0) preferred = row;
+      if (!preferred || this.#recordedOwnerOrder(row, preferred) < 0) {
+        preferred = row;
+      }
       yield "projection";
     }
     const r = preferred!;
     if (!r.canonicalRoot) return;
+    return this.#topologyFor(directory, r, r.canonicalRoot, r.repoID);
+  }
+
+  #topologyFor(
+    directory: string,
+    owner: IdentityRecord,
+    root: string,
+    repoID: string,
+  ): ProjectTopology {
+    const group = this.#groups.get(root);
+    const parent = group?.anchor ?? root;
     return {
-      repoID: r.repoID,
-      group: `repo:${r.repoID}`,
-      ...this.#nativeTopology(r),
-      canonicalRoot: r.canonicalRoot,
+      repoID,
+      group: group?.key ?? `repo:${repoID}`,
+      ...this.#nativeTopology(owner),
+      canonicalRoot: parent,
       leafDirectory: directory,
-      ...(directory === r.canonicalRoot
+      ...(parent === directory || parent === UNKNOWN_REPOSITORY
         ? {}
-        : { parentDirectory: r.canonicalRoot }),
+        : { parentDirectory: parent }),
     };
   }
 
