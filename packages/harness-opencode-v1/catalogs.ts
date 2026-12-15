@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { DirectoryCatalogs as Catalogs } from "@otk/harness";
-import type { DirectoryCatalogKinds } from "@otk/protocol";
+import { DirectoryCatalogs as Catalogs } from "./directory-catalogs.ts";
+import type { DirectoryCatalogKinds } from "./catalog-facts.ts";
 import type { ScheduledCatalogReads } from "./catalog-executor.ts";
 import type { PendingQuestions } from "./pending-questions.ts";
 import type { Envelope } from "./types.ts";
-export type { CatalogContributions, CatalogLease } from "@otk/harness";
-import type { DirectoryCatalogOptions as CatalogOptions } from "@otk/harness";
+export type {
+  CatalogContributions,
+  CatalogLease,
+} from "./directory-catalogs.ts";
+import type { DirectoryCatalogOptions as CatalogOptions } from "./directory-catalogs.ts";
 
 const nativeCatalogEvents: Record<
   string,

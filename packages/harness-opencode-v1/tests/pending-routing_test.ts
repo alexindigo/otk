@@ -6,7 +6,7 @@ import {
   testAdmission,
 } from "../../../tests/support/hosted-registration.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { SessionIndex } from "@otk/harness";
+import { hostedIndex } from "../../../tests/support/hosted-registration.ts";
 import { registration } from "../registration.ts";
 import { sourceRef } from "../records.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -136,7 +136,7 @@ async function routedAdapter(
   unavailable: boolean,
   checkWrite?: (key: string) => void,
 ) {
-  const index = new SessionIndex();
+  const index = hostedIndex();
   const parent: SessionMetadata = {
     id: "opcv1-parent",
     directory: "/project",

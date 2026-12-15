@@ -27,6 +27,7 @@ type NativeToolBase =
   & {
     status: "pending" | "running" | "completed" | "error" | "denied";
     childSessionID?: string;
+    children?: NativeToolCall[];
     outputContent?: ReturnType<typeof toolResult>;
   };
 export type NativeToolCall =

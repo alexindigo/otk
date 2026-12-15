@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { nativeModel } from "./selection.ts";
-import { HarnessError } from "@otk/harness";
+import { NativeError as HarnessError } from "./native-failures.ts";
 import type { Client, NativeOperation } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import type { ErrorRequest } from "./errors.ts";

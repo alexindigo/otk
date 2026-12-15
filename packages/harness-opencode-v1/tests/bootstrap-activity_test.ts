@@ -8,7 +8,10 @@ import { test } from "../../../tests/support/resources.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
-import { requireCapability, SessionIndex } from "@otk/harness";
+import {
+  hostedIndex,
+  requireHostedCapability as requireCapability,
+} from "../../../tests/support/hosted-registration.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
 import { registration } from "../registration.ts";
@@ -16,7 +19,7 @@ import { openReaderStorage } from "../../../core/digest/reader-storage.ts";
 import { hydratedFacts } from "../hydrated-facts.ts";
 
 test("seed-only reconciliation clears previously observed busy activity using detached metadata on restart", async () => {
-  const index = new SessionIndex();
+  const index = hostedIndex();
   const entry: IndexEntry = {
     id: "opcv1-observed",
     directory: "/observed",
@@ -274,7 +277,7 @@ for (
       ready = 0,
       resets = 0;
     const reads: string[] = [], snapshots: IndexEntry[][] = [];
-    const index = new SessionIndex();
+    const index = hostedIndex();
     const fetcher: typeof fetch = (input, options) => {
       const url = new URL(String(input)),
         directory = url.searchParams.get("directory");
@@ -454,7 +457,7 @@ for (const failed of ["/session/status", "/permission", "/question"]) {
     }
     db.close();
     const started = new Set<string>();
-    const index = new SessionIndex();
+    const index = hostedIndex();
     const inventoryErrors: { code: string; message: string }[] = [];
     let stream!: ReadableStreamDefaultController<Uint8Array>,
       round = 0,

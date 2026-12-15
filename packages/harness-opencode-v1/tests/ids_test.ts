@@ -8,7 +8,7 @@ import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { opencodeV1SessionID as ids, registration } from "../mod.ts";
-import { isSessionID } from "@otk/protocol";
+import { hostedSessionID as isSessionID } from "../../../tests/support/hosted-registration.ts";
 import type { SessionID } from "@otk/contract";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { mapIndex, mapMessage, mapPermission, mapSession } from "../map.ts";

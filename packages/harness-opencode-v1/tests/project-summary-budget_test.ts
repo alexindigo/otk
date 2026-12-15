@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assertEquals } from "@std/assert";
-import { SessionIndex } from "@otk/harness";
+import { hostedIndex } from "../../../tests/support/hosted-registration.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
@@ -12,7 +12,7 @@ test("@load @transport project activity reconciliation reads stay constant with 
   for (const population of [10, 130]) {
     const root = await fixture(), settings = cfg();
     settings.harness.db = `${root}/unavailable.db`;
-    const index = new SessionIndex();
+    const index = hostedIndex();
     index.upsertMetadata({
       id: "opcv1-active",
       directory: "/active",

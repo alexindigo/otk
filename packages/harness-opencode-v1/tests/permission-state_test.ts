@@ -7,7 +7,7 @@ import { test } from "../../../tests/support/resources.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { registration } from "../registration.ts";
-import { requireCapability } from "@otk/harness";
+import { requireHostedCapability as requireCapability } from "../../../tests/support/hosted-registration.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
 

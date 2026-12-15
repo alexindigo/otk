@@ -4,9 +4,10 @@ import { DatabaseSync } from "node:sqlite";
 import { DigestImages } from "../digest-images.ts";
 import { opencodeV1DigestMigrations } from "../digest-migrations.ts";
 import { OpencodeV1DigestSink } from "../digest.ts";
-import { OperationFailure } from "@otk/protocol";
+import { NativeOperationFailure } from "../native-failures.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import {
+  assertHostedFailure,
   hostedRegistration,
   testAdmission,
 } from "../../../tests/support/hosted-registration.ts";
@@ -68,7 +69,10 @@ Deno.test("V1 API image reads use the exact message and attachment without SQL",
     assertEquals(await read({ ...ref, messageID: "msg_other" }), []);
     assertEquals(await read({ ...ref, partID: "file:1" }), []);
     assertEquals(await read({ ...ref, partID: "file:00" }), []);
-    await assertRejects(() => read({ ...ref, maxBytes: 2 }), OperationFailure);
+    await assertRejects(
+      () => read({ ...ref, maxBytes: 2 }),
+      NativeOperationFailure,
+    );
     file.url = "https://example.test/image.png";
     assertEquals(await read(ref), []);
     file.url = "data:image/png;base64,AAAA";
@@ -144,24 +148,21 @@ Deno.test("V1 hosted image attachment fallback reads only the exact bounded nati
     "GET /session/ses_one/message/msg_other",
     "GET /session/ses_one/message/msg_one",
   ]);
-  const overBudget = await assertRejects(
+  const overBudget = await assertHostedFailure(
     () => images.attachment({ ...ref, maxBytes: 2 }, signal),
-    OperationFailure,
   );
   assertEquals(overBudget.code, "image-too-large");
   response = () => Response.json({ ...message, padding: "x".repeat(2048) });
-  const oversizedBody = await assertRejects(
+  const oversizedBody = await assertHostedFailure(
     () => images.attachment(ref, signal),
-    OperationFailure,
   );
   assertEquals(oversizedBody.code, "image-too-large");
 
   response = () => new Response("Not found", { status: 404 });
   assertEquals(await images.attachment(ref, signal), null);
   response = () => new Response("Unavailable", { status: 503 });
-  const unavailable = await assertRejects(
+  const unavailable = await assertHostedFailure(
     () => images.attachment(ref, signal),
-    OperationFailure,
   );
   assertEquals(unavailable.code, "native.unavailable");
 

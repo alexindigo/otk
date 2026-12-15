@@ -5,7 +5,8 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { registration } from "../registration.ts";
-import { HarnessError, requireCapability } from "@otk/harness";
+import { requireHostedCapability as requireCapability } from "../../../tests/support/hosted-registration.ts";
+import { NativeError as HarnessError } from "../native-failures.ts";
 import { mapPromptParts } from "../mod.ts";
 
 function adapterFor(root: string) {

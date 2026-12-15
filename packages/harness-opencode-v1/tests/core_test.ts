@@ -2,7 +2,8 @@
 import { assert, assertEquals } from "@std/assert";
 import { Backoff, Watchdog } from "../mod.ts";
 import { consumeEvents } from "../mod.ts";
-import { mapDiffs, mapMessage, mapPart, mapPermission } from "../mod.ts";
+import { mapDiffs, mapPermission } from "../mod.ts";
+import { mapMessage, mapPart } from "./hosted-transcript.ts";
 import { derivePart } from "../map.ts";
 import type { RawPart } from "../types.ts";
 import { reachable } from "./source-support.ts";

@@ -2,7 +2,8 @@
 import { assert, assertEquals } from "@std/assert";
 import { EXTERNAL_PREVIEW_BYTES, preview } from "../previews.ts";
 import { mapTool } from "../map-tools.ts";
-import { derivePart, mapPart } from "../map.ts";
+import { derivePart } from "../map.ts";
+import { mapPart } from "./hosted-transcript.ts";
 import { reachable } from "./source-support.ts";
 import type { RawPart } from "../types.ts";
 

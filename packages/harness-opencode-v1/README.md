@@ -96,7 +96,7 @@ await readiness directly. A yielded scan checks connection, deletion and private
 checkpoint authority before committing either data or an error. It cannot
 overwrite a newer essential read's committed baseline or revive a deleted row.
 
-Stock opencode 1.x implementation of `@otk/harness`. Qualification targets are
+Stock opencode 1.x implementation of `@otk/contract`. Qualification targets are
 1.18.34, 1.18.35 and 1.19.3; intermediate versions are not individually implied.
 All neutral session references are derived `opcv1-<native>` identities. The
 public `opencodeV1SessionID` codec is the only native boundary owner: native
@@ -105,8 +105,9 @@ use qualified IDs. Message, part, request, task and model IDs are unchanged.
 Bare or foreign-provider session IDs reject before native I/O; `legacy` is only
 for the application's startup data upgrade, never wire admission. All native
 endpoints, raw shapes, cursor encoding and read-only database projections live
-here. Depends only on `@otk/protocol`, `@otk/content` and `@otk/harness` plus
-the existing pinned standard path library and Node SQLite.
+here. The adapter reports raw text, record bodies and typed native facts. The
+host projects those facts onto OTK's existing wire and renders text. The only
+OTK dependency is `@otk/contract`.
 
 ```ts
 import { registration } from "@otk/harness-opencode-v1";
@@ -376,14 +377,15 @@ usage headers and existing tool labels. The shipped worker queries indexed
 private scalar baselines by session/turn, with native labels batched for each
 bounded header chunk. An explicit unready detail finishes scalar digestion under
 its interactive read slot. The adapter captures the content clock before
-acquisition. Snapshots and live mapping share nullable reported-value
-validation, so missing or invalid categories cannot become a fictitious zero
-charge. Standalone read-only SQLite targets the same turn; bounded API fallback
-releases pages as it extracts matching call metadata. No text, inputs or output
-leave detail. Missing/incompatible database schemas use the existing bounded
-Messages.scan API fallback and release each page's content immediately. Zero
-prices and reported zero costs remain distinct from absent catalog metadata. The
-owner counts reverted-but-charged stored steps too.
+acquisition. The host aggregates the admitted call facts. Snapshots and live
+mapping share nullable reported-value validation, so missing or invalid
+categories cannot become a fictitious zero charge. Standalone read-only SQLite
+targets the same turn; bounded API fallback releases pages as it extracts
+matching call metadata. No text, inputs or output leave detail.
+Missing/incompatible database schemas use the existing bounded Messages.scan API
+fallback and release each page's content immediately. Zero prices and reported
+zero costs remain distinct from absent catalog metadata. The owner counts
+reverted-but-charged stored steps too.
 
 Optional native selection metadata may be null. Agent descriptions, configured
 models/variants and restored user agent/model/variant values are normalised to

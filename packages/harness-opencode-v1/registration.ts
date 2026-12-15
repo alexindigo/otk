@@ -7,7 +7,7 @@ type V1Registration = Omit<Registration, "create"> & {
   create(context: Context): Adapter;
 };
 export function registration(
-  settings: Omit<Dependencies[0], "report" | "context" | "admission">,
+  settings: Omit<Dependencies[0], "report" | "context">,
   fetcher?: Dependencies[1],
   diagnostic?: Dependencies[2],
 ): V1Registration {
@@ -22,7 +22,6 @@ export function registration(
         {
           ...settings,
           report: context.report,
-          admission: context.admission,
           context,
         },
         fetcher,

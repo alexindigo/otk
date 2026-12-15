@@ -11,7 +11,7 @@ import type { Info, RawPart, Session } from "../types.ts";
 import { Messages } from "../messages.ts";
 import { Client } from "../client.ts";
 import { BootstrapDb } from "../db.ts";
-import { requireCapability } from "@otk/harness";
+import { requireHostedCapability as requireCapability } from "../../../tests/support/hosted-registration.ts";
 
 for (const mode of ["SQL", "API"] as const) {
   test(`large reverted sessions and task cards use bounded ${mode} reads without changing their metadata`, async () => {

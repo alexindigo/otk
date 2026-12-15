@@ -8,7 +8,7 @@ import { test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
-import { SessionIndex } from "@otk/harness";
+import { hostedIndex } from "../../../tests/support/hosted-registration.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { ManualClock } from "../../../tests/support/manual-clock.ts";
 import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
@@ -79,7 +79,7 @@ async function recording(
   const paths: string[] = [], published: string[] = [];
   const content: { at: number; id: string; event: ContentOp }[] = [];
   const colorGenerations: number[] = [];
-  const index = new SessionIndex();
+  const index = hostedIndex();
   let pages = 0, streamAborts = 0, health = 0;
   const fetcher: typeof fetch = async (input, options) => {
     const url = new URL(String(input)), path = url.pathname;
@@ -195,7 +195,6 @@ async function recording(
         {
           ...settings,
           report: context.report,
-          admission: context.admission,
           context,
         },
         fetcher,

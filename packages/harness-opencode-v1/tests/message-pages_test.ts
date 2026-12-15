@@ -7,11 +7,13 @@ import { cfg } from "../../../tests/support/config.ts";
 import { Transcript } from "../transcript.ts";
 import { Messages } from "../messages.ts";
 import { Client } from "../client.ts";
-import { mapMessage, mapPart, mapSession } from "../map.ts";
+import { mapSession } from "../map.ts";
+import { mapMessage, mapPart } from "./hosted-transcript.ts";
 import type { Session } from "../types.ts";
 import type { PrefetchPage } from "../message-prefetch.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
-import { sessionErrorMessage } from "@otk/protocol";
+import { sessionErrorMessage } from "../errors.ts";
+import type { HostedMessagePage } from "../../../tests/support/hosted-registration.ts";
 import type { SessionFailureFact, SessionID } from "@otk/contract";
 import { hostedNativePages } from "./hosted-native-pages.ts";
 import { createReportBridge } from "../../../core/reports/bridge.ts";
@@ -315,7 +317,7 @@ for (const update of ["body", "selection"] as const) {
       for (let i = 0; i < 5; i++) await Promise.resolve();
       if (update === "selection") selected = "review";
       armed = true;
-      let published: import("@otk/protocol").MessagePage | undefined;
+      let published: HostedMessagePage | undefined;
       const page = await host.core.listMessages(id, {
         before: first.older!,
         publish: (value) => published = structuredClone(value),
@@ -555,7 +557,7 @@ Deno.test("@load @messages native page publishes atomic bodies before held metad
     time: { created: 1, updated: 1 },
   };
   const published = Promise.withResolvers<
-    import("@otk/protocol").MessagePage
+    HostedMessagePage
   >();
   const transcript = new Transcript({
     reader: new Messages(

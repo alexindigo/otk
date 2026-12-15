@@ -3,7 +3,8 @@
 // handoff before addendum 4 is read as the wait it was; native's own busy
 // refusal and other refusals stay failure records.
 import { assertEquals } from "@std/assert";
-import { type PublicFailure, storedHandoffDeferral } from "@otk/protocol";
+import type { PublicFailureFact as PublicFailure } from "@otk/contract";
+import { storedHostedDeferral } from "../../../tests/support/wire-consumers.ts";
 import { requestFailureRecord } from "../request-failure.ts";
 
 /** The facts the adapter's generic wrapper wrote for a pre-POST busy. */
@@ -21,7 +22,7 @@ const deferral: PublicFailure = {
 
 Deno.test("a stored busy handoff deferral is not a failure record", () => {
   assertEquals(
-    storedHandoffDeferral(requestFailureRecord("ses_x", deferral, 1)),
+    storedHostedDeferral(requestFailureRecord("ses_x", deferral, 1)),
     true,
   );
 });
@@ -36,7 +37,7 @@ Deno.test("native's busy refusal and other refusals stay failure records", () =>
     ] as PublicFailure[]
   ) {
     assertEquals(
-      storedHandoffDeferral(requestFailureRecord("ses_x", failure, 1)),
+      storedHostedDeferral(requestFailureRecord("ses_x", failure, 1)),
       false,
     );
   }

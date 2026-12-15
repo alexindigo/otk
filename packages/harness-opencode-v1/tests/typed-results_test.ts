@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { partFactToPart } from "../../../core/reports/bridge.ts";
-import { mapPart } from "../map.ts";
+import { mapPart, toolFact } from "../map.ts";
 import { mapTool } from "../map-tools.ts";
 import { transcriptPartFact } from "../transcript-facts.ts";
 import type { RawPart } from "../types.ts";
-import { markdown } from "@otk/content";
 
 Deno.test("recorded native tool envelopes become user results, with complete raw fallback", async () => {
   const parts: RawPart[] = JSON.parse(
@@ -78,15 +77,18 @@ Deno.test("recorded native tool envelopes become user results, with complete raw
   const task = tasks.parent.flatMap((m) => m.parts).find((p) =>
     p.tool === "task"
   )!;
-  assertEquals(result(task), {
-    kind: "blocks",
-    blocks: markdown("First child completed."),
+  const expected = partFactToPart({
+    id: task.id,
+    kind: "text",
+    text: "First child completed.",
   });
+  assert(expected.kind === "text");
+  assertEquals(result(task), { kind: "blocks", blocks: expected.blocks });
   const mapped = mapTool(task);
   const hosted = partFactToPart(transcriptPartFact({
     id: task.id,
     kind: "tool",
-    call: mapped,
+    call: toolFact(mapped),
   }));
   assert(hosted.kind === "tool");
   assertEquals(hosted.call.outputContent, result(task));

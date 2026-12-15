@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { sessionIDQualifier } from "@otk/contract";
-import { HarnessError } from "@otk/harness";
+import { type SessionID, sessionIDQualifier } from "@otk/contract";
+import { NativeError as HarnessError } from "./native-failures.ts";
 
 const qualified = new RegExp(`^${sessionIDQualifier}[A-Za-z0-9_-]+$`);
 const prefix = "opcv1-";
@@ -12,12 +12,12 @@ function owns(id: string): boolean {
 /** The only opencode-v1 session codec. Legacy conversion is upgrade-only. */
 export const opencodeV1SessionID: {
   owns(otk: string): boolean;
-  encode(native: string): string;
+  encode(native: string): SessionID;
   decode(otk: string): string;
   legacy(value: string): string;
 } = {
   owns,
-  encode(native: string): string {
+  encode(native: string): SessionID {
     if (
       typeof native !== "string" || !/^[A-Za-z0-9_-]+$/.test(native) ||
       qualified.test(native)
@@ -27,7 +27,7 @@ export const opencodeV1SessionID: {
         "Expected a native opencode-v1 session ID",
       );
     }
-    return `${prefix}${native}`;
+    return `${prefix}${native}` as SessionID;
   },
   decode(otk: string): string {
     if (!owns(otk)) {

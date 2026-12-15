@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { SessionsListInput } from "@otk/contract";
-import { HarnessError } from "@otk/harness";
+import { NativeError as HarnessError } from "./native-failures.ts";
 import { settleSessionListRead } from "./generation-read.ts";
 import type { Client } from "./client.ts";
 import type { DigestNativeDb } from "./digest-db.ts";
@@ -26,7 +26,7 @@ export interface SessionListResult {
 }
 
 /** The scope includes the native parent selection, search and page boundary. */
-function sessionListKey(input: SessionListInput): string {
+export function sessionListKey(input: SessionListInput): string {
   return JSON.stringify([
     input.directory,
     input.parentID === undefined

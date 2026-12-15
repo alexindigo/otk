@@ -1,14 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  assertProjectEditBase,
-  OperationFailure,
-  type ProjectEditCapability,
-  type ProjectEditField,
-  type ProjectEditSnapshot,
-} from "@otk/protocol";
+import { NativeOperationFailure } from "./native-failures.ts";
 import type {
   NativeProjectSettingsFact,
   ProjectsNativeCapability,
+  ProjectsNativeEditInput,
   WorkspaceFact,
 } from "@otk/contract";
 import {
@@ -22,6 +17,54 @@ import {
   projectColors,
   readNativeProject,
 } from "./project-presentation.ts";
+
+type ProjectEditField = "name" | "icon" | "color" | "startScript";
+type ProjectEditTarget = { directory: string; projectID: string };
+type ProjectEditSnapshot = ProjectEditTarget & {
+  iconSource?: string;
+  values: Record<ProjectEditField, string>;
+  fields: ProjectEditField[];
+  colors: NonNullable<NativeProjectSettingsFact["colors"]>;
+  hints: NonNullable<NativeProjectSettingsFact["hints"]>;
+};
+type ProjectPatch = ProjectsNativeEditInput["patch"];
+
+/** Stock native PATCH is unconditional, so check the base before dispatch. */
+function assertProjectEditBase(
+  target: ProjectEditTarget,
+  current:
+    & Pick<ProjectEditSnapshot, "projectID" | "directory" | "fields">
+    & { values?: ProjectEditSnapshot["values"] },
+  patch: ProjectPatch,
+  expected?: ProjectPatch,
+): void {
+  const fields = Object.keys(patch) as ProjectEditField[];
+  if (
+    current.projectID !== target.projectID ||
+    current.directory !== target.directory ||
+    fields.some((field) => !current.fields.includes(field))
+  ) {
+    refuseAction(
+      "project.target",
+      "The project or its writable fields changed. Reopen project settings.",
+    );
+  }
+  if (
+    expected &&
+    fields.some((field) => current.values?.[field] !== expected[field])
+  ) {
+    throw new NativeOperationFailure(
+      "rejected",
+      "project.conflict",
+      undefined,
+      {
+        reason: "A setting changed elsewhere before it could be saved.",
+        recovery: "Review the current value before saving again.",
+      },
+    );
+  }
+}
+
 /** Capabilities come from this installed server's API schema, not the V1 label. */
 export function writableProjectFields(
   doc: {
@@ -53,9 +96,13 @@ export function projectEditor(
   client: Client,
   changed: (project: NativeProject) => void,
   generation: () => number = () => 0,
-): Pick<ProjectEditCapability, "read"> & {
+): {
+  read(directory: string, signal?: AbortSignal): Promise<ProjectEditSnapshot>;
   prepare(
-    ...args: Parameters<ProjectEditCapability["prepare"]>
+    target: ProjectEditTarget,
+    patch: ProjectPatch,
+    signal?: AbortSignal,
+    expected?: ProjectPatch,
   ): Promise<(operation?: NativeOperation) => Promise<ProjectEditSnapshot>>;
 } {
   let schema: { generation: number; fields: ProjectEditField[] } | undefined;
@@ -126,7 +173,7 @@ export function projectEditor(
       assertProjectEditBase(target, baseline, patch, expected);
       return async (operation) => {
         if (current !== generation()) {
-          throw new OperationFailure(
+          throw new NativeOperationFailure(
             "unavailable",
             "native.unavailable",
             new Error("Native connection changed"),
@@ -162,7 +209,7 @@ export function projectEditor(
             result.values[field as ProjectEditField] !== value
           )
         ) {
-          throw new OperationFailure(
+          throw new NativeOperationFailure(
             "unknown",
             "project.readback",
             new Error("Native project PATCH result differs"),

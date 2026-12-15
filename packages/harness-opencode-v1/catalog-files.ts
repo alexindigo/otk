@@ -12,7 +12,7 @@ export interface NativeFile {
   ignored: boolean;
 }
 
-interface NativeCatalogListing {
+export interface NativeCatalogListing {
   physical: string;
   items: { path: string; canonicalPath: string; directory: boolean }[];
 }

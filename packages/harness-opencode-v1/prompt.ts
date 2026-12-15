@@ -2,11 +2,13 @@
 import type { Operation, PromptDeliveryFact } from "@otk/contract";
 import { nativeModel, nativeVariant } from "./selection.ts";
 import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
-import { OperationFailure } from "@otk/protocol";
 import type { AttachmentPolicy } from "./native-policies.ts";
 import type { HistoryPart } from "./history-types.ts";
 import { MAX_UPLOAD_BYTES, uploadSize } from "./native-upload.ts";
-import { HarnessError } from "@otk/harness";
+import {
+  NativeError as HarnessError,
+  NativeOperationFailure as OperationFailure,
+} from "./native-failures.ts";
 import {
   type Client,
   HttpFailure,

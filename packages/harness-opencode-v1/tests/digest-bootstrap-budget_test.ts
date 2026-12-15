@@ -8,7 +8,7 @@ import { opencodeV1SessionID as ids } from "../ids.ts";
 import { openReaderStorage } from "../../../core/digest/reader-storage.ts";
 import { hydratedFacts } from "../hydrated-facts.ts";
 import { assertEquals } from "@std/assert";
-import { SessionIndex } from "@otk/harness";
+import { hostedIndex } from "../../../tests/support/hosted-registration.ts";
 import type { NativeSessionMetadata } from "../session-metadata.ts";
 import { registration } from "../registration.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -19,7 +19,7 @@ test("selected digest bootstrap prepares attention and publishes metadata within
   const settings = cfg();
   settings.harness.db = root + "/absent.db";
   settings.digest.publishrows = 2;
-  const index = new SessionIndex();
+  const index = hostedIndex();
   let tick = 0, preparing = false, historyReads = 0;
   const prepared = new Map<number, Set<string>>();
   const clone = globalThis.structuredClone;

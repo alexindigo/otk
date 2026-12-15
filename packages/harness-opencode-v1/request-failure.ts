@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { outcomeTime } from "./native-outcome-time.ts";
-import {
-  type ContextMessage,
-  type FailureFacts,
-  type PublicFailure,
-  publicFailureReason,
-} from "@otk/protocol";
+import { type FailureFacts, publicFailureReason } from "./native-failures.ts";
+import type { PublicFailureFact } from "@otk/contract";
+import type { NativeContextRecord } from "./records.ts";
 import { helperResultFailure } from "./helper-failure.ts";
 
 /** V1's named HTTP errors have a legacy data envelope. Only selected native
@@ -83,7 +80,7 @@ export function helperFailure(
   sessionID: string,
   label: string | undefined,
   recordID: string,
-): PublicFailure {
+): PublicFailureFact {
   return helperResultFailure(
     requestFailureFacts(cause),
     recordID,
@@ -102,12 +99,12 @@ const text = (value: unknown): string | undefined =>
 /** This schema is owned by V1 and stored only in its plugin namespace. */
 export function requestFailureRecord(
   sessionID: string,
-  failure: PublicFailure,
+  failure: PublicFailureFact,
   created = Date.now(),
   replyTo?: string,
   id = `request:failure:${failure.diagnosticID}`,
   terminal = failure.code === "native.execution",
-): ContextMessage {
+): NativeContextRecord {
   failure = {
     ...failure,
     facts: {
@@ -137,8 +134,8 @@ export function requestFailureRecord(
           turnID: replyTo ?? id,
           at: created,
           cause: failure.facts?.reason ?? "Native execution failed",
-          failure,
         },
+        runFailure: failure,
       }
       : {}),
     time: { created },
@@ -146,7 +143,7 @@ export function requestFailureRecord(
       kind: "external",
       id: `${id}:failure`,
       name: "opencode-v1/request-failure",
-      failure,
+      publicFailure: failure,
     }],
   };
 }

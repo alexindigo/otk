@@ -82,9 +82,11 @@ test("hosted history fallback rejects a foreign file before projecting native pr
   const executor = new CatalogExecutor(
     {
       ...settings,
-      admission: {
-        acquire() {
-          return Promise.resolve({ release() {} });
+      context: {
+        admission: {
+          acquire() {
+            return Promise.resolve({ release() {} });
+          },
         },
       },
     },

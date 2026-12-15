@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { DirectoryCatalogs } from "@otk/harness-opencode-v1";
-import type { ProviderReadPort } from "@otk/harness";
 
-declare module "@otk/protocol" {
+declare module "../catalog-facts.ts" {
   interface DirectoryCatalogKinds {
     externalInventory: { id: string; label: string }[];
   }
@@ -16,7 +15,7 @@ Deno.test("a standalone feature contributes a directory inventory without changi
       throw new Error("No native read selected");
     },
     release() {},
-  } as unknown as ProviderReadPort, {
+  }, {
     pending: 4,
     contributions: {
       externalInventory: (directory) => {

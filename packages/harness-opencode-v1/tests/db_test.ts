@@ -11,7 +11,7 @@ import { Client } from "../client.ts";
 import { Messages } from "../messages.ts";
 import { sessionDirectory } from "../directory.ts";
 import { mapPart } from "../map.ts";
-import { usageTool } from "@otk/protocol";
+import { hostedToolUsage } from "../../../tests/support/hosted-registration.ts";
 
 async function fixture(): Promise<string> {
   return join(await tempDir("native-db-"), "opencode.db");
@@ -387,9 +387,9 @@ test("usage reads every bounded metadata page and tool labels without content or
         input: { pattern: "**/*" },
       },
     });
-    assert(live.kind === "tool" && live.call.tool === "search");
+    assert(live.kind === "tool" && live.call?.kind === "search");
     assertEquals(
-      usageTool(live),
+      hostedToolUsage(live),
       sql.calls[0].tools![0],
       "Normalized live kinds retain exactly the SQL/API source labels",
     );

@@ -33,17 +33,18 @@ export interface DigestProviderConfigs {
 export type DigestNativeConfig =
   DigestProviderConfigs[keyof DigestProviderConfigs];
 export type WorkerDigestSink =
-  & DigestSink
+  & Omit<DigestSink, "detail">
   & Pick<
     NativeReader,
     | "readerInventory"
     | "readerInitialScan"
     | "readerDeliveryScan"
     | "readContract"
+    | "detail"
+    | "readers"
   >
   & Pick<
     OpencodeV1DigestSink,
-    | "readers"
     | "connection"
     | "projects"
     | "hydrate"

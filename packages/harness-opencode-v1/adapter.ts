@@ -6,16 +6,6 @@ import {
   type DeliveryObservation,
   DeliveryObservations,
 } from "./delivery-observations.ts";
-import {
-  type DiagnosticSink,
-  errorMessage,
-  isAssistantTerminal,
-  isCancellation,
-  MESSAGE_PAGE_SIZE,
-  normalizeError,
-  OperationFailure,
-  sourceAt,
-} from "@otk/protocol";
 import { latestTerminal, type TerminalEvidence } from "./terminal-evidence.ts";
 import type {
   NativeRevertInfo,
@@ -57,7 +47,11 @@ import { indexBackground } from "./digest.ts";
 import { readNativeScalars } from "./native-scalars.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { nativeDiff } from "./native-diff.ts";
-import { HarnessError } from "@otk/harness";
+import {
+  errorMessage,
+  NativeError as HarnessError,
+  NativeOperationFailure as OperationFailure,
+} from "./native-failures.ts";
 import {
   Client,
   HttpFailure,
@@ -79,6 +73,7 @@ import { consumeEvents } from "./events.ts";
 import {
   assistantSettled,
   deriveMessage,
+  isAssistantTerminal,
   mapDiffs,
   mapIndex,
   mapMessage,
@@ -93,6 +88,7 @@ import {
   parseSourceRef,
   RecordProjection,
   recordReference,
+  sourceAt,
   sourceFailure,
 } from "./records.ts";
 import { V1RecordRetention } from "./record-retention.ts";
@@ -147,7 +143,7 @@ import {
 } from "./report-facts.ts";
 import { V1SessionCache } from "./session-cache.ts";
 import { hydratedFacts } from "./hydrated-facts.ts";
-import { Transcript } from "./transcript.ts";
+import { MESSAGE_PAGE_SIZE, Transcript } from "./transcript.ts";
 import { catalogEventTypes, DirectoryCatalogs } from "./catalogs.ts";
 import { CatalogExecutor } from "./catalog-executor.ts";
 import { contractReads, directoryCatalog } from "./contract-reads.ts";
@@ -158,6 +154,11 @@ const BOOTSTRAP_EVENT_LIMIT = 128;
 const BOOTSTRAP_TEXT_BUDGET = 4 * 1024 * 1024;
 type ObservedExecution = { key: string; generation: number; startedAt: number };
 type Publication = ReturnType<typeof connectionPublication>;
+type DiagnosticSink = (
+  level: "warn" | "info" | "debug",
+  message: string,
+  cause?: unknown,
+) => void;
 const contentEvents = new Set([
   ...catalogEventTypes,
   "session.created",
@@ -531,7 +532,7 @@ export class OpencodeV1Adapter implements Adapter {
           { lane: "interactive", signal },
         ),
     );
-    const hostedScalars = cfg.admission !== undefined;
+    const hostedScalars = this.#usesBackgroundIndex;
     this.#transcript = new Transcript({
       retire: (id) => {
         this.#clocks.release(id);
@@ -1292,14 +1293,14 @@ export class OpencodeV1Adapter implements Adapter {
         yieldTurn: () => new Promise((resolve) => setTimeout(resolve, 0)),
       },
       (error) => this.diagnostic("warn", "native projects unavailable", error),
-      this.cfg.admission,
+      this.cfg.context?.admission,
     );
     assertCurrent();
     return inventory;
   }
 
   get #usesBackgroundIndex(): boolean {
-    return this.cfg.admission !== undefined;
+    return this.cfg.context?.admission !== undefined;
   }
 
   async #refreshProjectScope(
@@ -1443,7 +1444,7 @@ export class OpencodeV1Adapter implements Adapter {
         if (!this.#current(controller) || connection !== this.#connection) {
           return;
         }
-        const running = new Set(
+        const running = new Set<string>(
           rows.filter((row) => row.status !== "idle").map((row) => row.id),
         );
         for (const [id, owner] of owners) {
@@ -1630,8 +1631,12 @@ export class OpencodeV1Adapter implements Adapter {
     await this.#retention.drain();
     this.#db.close();
     this.#history.close();
-    const failed = completed.filter((result): result is PromiseRejectedResult =>
-      result.status === "rejected" && !isCancellation(result.reason)
+    const failed = completed.filter(
+      function failed(result): result is PromiseRejectedResult {
+        return result.status === "rejected" &&
+          !(result.reason instanceof DOMException &&
+            result.reason.name === "AbortError");
+      },
     );
     if (failed.length) {
       throw new AggregateError(
@@ -1838,9 +1843,7 @@ export class OpencodeV1Adapter implements Adapter {
     );
     // Keep the original native failure class/certainty and diagnostic identity;
     // annotate its producer-selected facts only after the retained record exists.
-    const record = message.parts[0].kind === "external"
-      ? message.parts[0].failure?.facts?.record
-      : undefined;
+    const record = message.parts[0].publicFailure?.facts?.record;
     await this.#retention.retain({
       id: message.id,
       sessionID,
@@ -1869,9 +1872,12 @@ export class OpencodeV1Adapter implements Adapter {
     this.#errors.http(token, {
       ...(cause instanceof HttpFailure
         ? { ...cause.detail, status: cause.status }
-        : { message: errorMessage(error), kind: normalizeError(error).name }),
+        : {
+          message: errorMessage(error),
+          kind: error instanceof Error ? error.name : "Error",
+        }),
       ...(message.parts[0].kind === "external"
-        ? { failure: message.parts[0].failure }
+        ? { failure: message.parts[0].publicFailure }
         : {}),
     });
   }
@@ -1931,7 +1937,7 @@ export class OpencodeV1Adapter implements Adapter {
               }
               : {
                 message: errorMessage(error),
-                kind: normalizeError(error).name,
+                kind: error instanceof Error ? error.name : "Error",
               },
           );
         }
@@ -2497,7 +2503,7 @@ export class OpencodeV1Adapter implements Adapter {
       // Each native inventory qualifies only its own facts. A failed question
       // inventory cannot discard fresh status or permission evidence.
       if (statuses) {
-        const running = new Set(
+        const running = new Set<string>(
           statuses.filter(({ status }) => status !== "idle").map(({ id }) =>
             id
           ),
@@ -3228,10 +3234,10 @@ export class OpencodeV1Adapter implements Adapter {
       );
       const previous = await this.#retention.read(sessionID, message.id);
       const priorPart = previous?.message?.parts.find((part) =>
-        part.kind === "external" && part.failure
+        part.kind === "external" && part.publicFailure
       );
       const priorFailure = priorPart?.kind === "external"
-        ? priorPart.failure
+        ? priorPart.publicFailure
         : undefined;
       const priorReason = priorFailure?.facts?.reason,
         nextReason = failure.facts.reason;
@@ -3259,7 +3265,7 @@ export class OpencodeV1Adapter implements Adapter {
       );
       const retainedPart = retained.parts[0];
       const retainedFailure = retainedPart.kind === "external"
-        ? retainedPart.failure
+        ? retainedPart.publicFailure
         : undefined;
       await this.#retention.retain({
         id: message.id,
@@ -3630,7 +3636,7 @@ export class OpencodeV1Adapter implements Adapter {
         }
         if (reportedText) break;
         const part = mapPart(raw);
-        if (part.kind === "tool" && intent) part.call.selectionIntent = intent;
+        if (part.call && intent) part.call.selectionIntent = intent;
         const lastOutput = this.#replyOutput.time(sessionID, raw.messageID);
         report(partChange(raw.messageID, part, raw, lastOutput));
         if (

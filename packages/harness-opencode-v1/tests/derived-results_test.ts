@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import { derivedValue, type DigestDelta } from "@otk/protocol";
+import { derivedValue, type DigestDelta } from "../digest-values.ts";
+import { usageDetail } from "../../../tests/support/usage-summary.ts";
 import {
   type DigestSnapshot,
   opencodeV1DigestMigrations,
@@ -202,7 +203,12 @@ Deno.test("V1 covered turn and opened detail share working time, excluding resum
       end: later + 500,
       workingMs: 1000,
     });
-    const detail = await f.sink.detail(id, "u", new AbortController().signal);
+    const detail = await usageDetail(
+      f.sink,
+      id,
+      "u",
+      new AbortController().signal,
+    );
     assertEquals(detail.summary.timing, timing);
     f.rows[1].info.time = { created: 1000 };
     f.rows[1].info.finish = "tool-calls";
@@ -214,7 +220,12 @@ Deno.test("V1 covered turn and opened detail share working time, excluding resum
       terminal: true,
       reason: "missing-end",
     });
-    const lost = await f.sink.detail(id, "u", new AbortController().signal);
+    const lost = await usageDetail(
+      f.sink,
+      id,
+      "u",
+      new AbortController().signal,
+    );
     assertEquals(lost.calls[0].timing?.state, "unknown");
   } finally {
     f.close();
@@ -246,7 +257,12 @@ Deno.test("V1 opened detail derives timing from its admitted fresh calls, not an
       modelID: "m",
       time: { created: 1500, completed: 3500 },
     });
-    const detail = await f.sink.detail(id, "u", new AbortController().signal);
+    const detail = await usageDetail(
+      f.sink,
+      id,
+      "u",
+      new AbortController().signal,
+    );
     assertEquals(detail.calls.length, 2);
     assertEquals(detail.summary.timing, {
       state: "known",
@@ -260,13 +276,51 @@ Deno.test("V1 opened detail derives timing from its admitted fresh calls, not an
       "detail must not mutate committed coverage",
     );
     f.rows[0].info.time = { created: 1000 };
-    const unknown = await f.sink.detail(id, "u", new AbortController().signal);
+    const unknown = await usageDetail(
+      f.sink,
+      id,
+      "u",
+      new AbortController().signal,
+    );
     assertEquals(unknown.summary.timing, {
       state: "unknown",
       start: 1000,
       terminal: true,
       reason: "missing-end",
     });
+  } finally {
+    f.close();
+  }
+});
+
+Deno.test("V1 usage detail keeps completed call facts when a repeated native row is still running", async function testRepeatedUsageRow() {
+  const f = await fixture();
+  try {
+    f.seed("a", 1000, { providerID: "p", modelID: "m", cost: 2 });
+    f.seed("b", 2000, {
+      providerID: "p",
+      modelID: "m",
+      cost: 0,
+      time: { created: 2000 },
+      finish: "tool-calls",
+    });
+    await f.scan();
+    f.seed("a", 1000, {
+      providerID: "p",
+      modelID: "m",
+      cost: 9,
+      time: { created: 1000 },
+      finish: "tool-calls",
+    });
+    const detail = await usageDetail(
+      f.sink,
+      id,
+      "u",
+      new AbortController().signal,
+    );
+    assertEquals(detail.calls.map((call) => call.id), ["a", "b"]);
+    assertEquals(detail.calls[0].completed, true);
+    assertEquals(detail.summary.cost, 2);
   } finally {
     f.close();
   }

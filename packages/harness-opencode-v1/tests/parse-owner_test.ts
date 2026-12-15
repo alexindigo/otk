@@ -6,6 +6,7 @@ import { hostedNativePages } from "./hosted-native-pages.ts";
 import type { SessionID } from "@otk/contract";
 import { cfg } from "../../../tests/support/config.ts";
 import { mapMessage, mapPart, mapSession, mapStreamingShell } from "../map.ts";
+import { partFactToPart } from "../../../core/reports/bridge.ts";
 import { Client } from "../client.ts";
 import { Messages } from "../messages.ts";
 import { Transcript } from "../transcript.ts";
@@ -39,7 +40,7 @@ Deno.test("message part position cannot masquerade as permission state", () => {
   ];
   const mapped = mapMessage(info, parts);
   const tool = mapped.parts[1];
-  assert(tool.kind === "tool");
+  assert(tool.kind === "tool" && tool.call);
   assertEquals(
     Object.hasOwn(tool.call, "awaitingPermission"),
     false,
@@ -113,9 +114,9 @@ Deno.test("native active pages borrow event checkpoints before parsing their HTT
   try {
     await host.start(id as SessionID);
     publication.subscriptions(id, 1);
-    const parsed =
-      publication.open(id, raw.messageID, mapStreamingShell(raw), raw.text!)
-        .blocks;
+    const shell = partFactToPart(mapStreamingShell(raw));
+    assert(shell.kind === "text");
+    const parsed = publication.open(id, raw.messageID, shell, raw.text!).blocks;
     const page = await host.core.listMessages(id, {});
     const part = page.items[0].parts[0];
     assert(part.kind === "text");
@@ -137,7 +138,7 @@ Deno.test("native active pages borrow event checkpoints before parsing their HTT
         return raw.text;
       },
     };
-    assertEquals(mapStreamingShell(reasoning), {
+    assertEquals(partFactToPart(mapStreamingShell(reasoning)), {
       kind: "reasoning",
       id: "part",
       blocks: [],

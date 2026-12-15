@@ -214,7 +214,7 @@ function wireFailure(error: unknown): unknown {
   ) {
     return markSessionNotFound(new HarnessError("session", text, publicFacts));
   }
-  return new OperationFailure(
+  const failure = new OperationFailure(
     outcome === "unavailable" || outcome === "rejected" ? outcome : "unknown",
     code,
     undefined,
@@ -223,6 +223,10 @@ function wireFailure(error: unknown): unknown {
       ? error.diagnosticID
       : undefined,
   );
+  return outcome === "rejected" && facts &&
+      "sessionAbsent" in facts && facts.sessionAbsent === true
+    ? markSessionNotFound(failure)
+    : failure;
 }
 
 async function contractResult<T>(result: Promise<T>): Promise<T> {

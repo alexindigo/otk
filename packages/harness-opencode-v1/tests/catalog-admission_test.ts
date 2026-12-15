@@ -18,10 +18,12 @@ Deno.test("V1 catalog reads wait for the hosted native permit and release it aft
   const executor = new CatalogExecutor(
     {
       ...settings,
-      admission: {
-        acquire({ lane }) {
-          requested.resolve(lane);
-          return grant.promise;
+      context: {
+        admission: {
+          acquire({ lane }) {
+            requested.resolve(lane);
+            return grant.promise;
+          },
         },
       },
     },
@@ -65,14 +67,16 @@ Deno.test("a native clock uses the shared permit and only falls back for unknown
   const executor = new CatalogExecutor(
     {
       ...settings,
-      admission: {
-        acquire({ lane }) {
-          calls.push(`acquire:${lane}`);
-          return Promise.resolve({
-            release() {
-              calls.push("release");
-            },
-          });
+      context: {
+        admission: {
+          acquire({ lane }) {
+            calls.push(`acquire:${lane}`);
+            return Promise.resolve({
+              release() {
+                calls.push("release");
+              },
+            });
+          },
         },
       },
     },

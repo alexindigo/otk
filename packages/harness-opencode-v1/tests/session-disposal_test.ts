@@ -3,14 +3,14 @@ import { hostedRegistration } from "../../../tests/support/hosted-registration.t
 import { assert, assertEquals } from "@std/assert";
 import { resources, test } from "../../../tests/support/resources.ts";
 import { cfg } from "../../../tests/support/config.ts";
-import { SessionIndex } from "@otk/harness";
+import { hostedIndex } from "../../../tests/support/hosted-registration.ts";
 import { registration } from "../registration.ts";
 import type { Session } from "../types.ts";
 
 test("explicit session deletion releases pending input and its attention without reply events", async () => {
   const root = await resources().tempDir("disposal-"), settings = cfg();
   settings.harness.db = root + "/missing.db";
-  const index = new SessionIndex(), ready = Promise.withResolvers<void>();
+  const index = hostedIndex(), ready = Promise.withResolvers<void>();
   let stream!: ReadableStreamDefaultController<Uint8Array>;
   let barrier = Promise.withResolvers<void>();
   let marker = 0;

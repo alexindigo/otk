@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { OperationFailure } from "@otk/protocol";
 import { join, toFileUrl } from "@std/path";
-import { HarnessError } from "@otk/harness";
+import {
+  NativeError as HarnessError,
+  NativeOperationFailure,
+} from "../native-failures.ts";
 import type { HistoryPart } from "../history-types.ts";
 import { Client } from "../client.ts";
 import { commands } from "../commands.ts";
@@ -60,7 +62,7 @@ test("captured native sends classify known attachment preparation rejection afte
     ]
   ) {
     await operation.beforeEffect();
-    const error = await assertRejects(send, OperationFailure);
+    const error = await assertRejects(send, NativeOperationFailure);
     assertEquals(error.outcome, "rejected");
     assertEquals(error.code, "attachment");
     assertEquals(writes, 0);

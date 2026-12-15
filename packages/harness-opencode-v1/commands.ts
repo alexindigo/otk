@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { nativeCommandModel, nativeVariant } from "./selection.ts";
-import { HarnessError } from "@otk/harness";
+import { NativeError as HarnessError } from "./native-failures.ts";
 import type { CommandsRunInput } from "@otk/contract";
 import type { AttachmentPolicy } from "./native-policies.ts";
 import type { Client, NativeOperation } from "./client.ts";

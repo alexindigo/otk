@@ -8,20 +8,27 @@ import {
   registration,
 } from "@otk/harness-opencode-v1";
 export function catalogConsumer(
-  config: Omit<OpencodeV1AdapterConfig, "report" | "context" | "admission">,
+  config: Omit<OpencodeV1AdapterConfig, "report" | "context">,
   fetcher = fetch,
   admission?: Context["admission"],
 ) {
   let native!: OpencodeV1Adapter;
-  const hosted = hostedRegistration({
-    ...registration(config, fetcher),
-    create(context) {
-      native = new OpencodeV1Adapter(
-        { ...config, context, report: context.report, admission },
-        fetcher,
-      );
-      return native;
+  const hosted = hostedRegistration(
+    {
+      ...registration(config, fetcher),
+      create(context) {
+        native = new OpencodeV1Adapter(
+          { ...config, context, report: context.report },
+          fetcher,
+        );
+        return native;
+      },
     },
-  }, config.messages);
+    config.messages,
+    undefined,
+    undefined,
+    undefined,
+    admission,
+  );
   return Object.assign(hosted, { catalogs: native.catalogs });
 }
