@@ -2932,6 +2932,128 @@ Deno.test("host converts the required reads and captures the publication during 
   await core.stop();
 });
 
+for (const cause of ["edit", "later edit", "tail"] as const) {
+  Deno.test(`a hosted page in flight joins an edit but retires on a tail invalidation (${cause})`, async function testPageInvalidation() {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const pointEntered = Promise.withResolvers<void>();
+    const pointRelease = Promise.withResolvers<void>();
+    const old: MessageFact = {
+      id: "edited-reply",
+      role: "assistant",
+      time: { created: 1, completed: 2 },
+      terminal: true,
+      parts: [
+        { id: "body", kind: "text", text: "Old body" },
+        { id: "removed", kind: "text", text: "Removed part" },
+      ],
+    };
+    const replacement: MessageFact = {
+      ...old,
+      parts: [{ id: "body", kind: "text", text: "Edited body" }],
+    };
+    let repairReads = 0;
+    const {
+      harness: { core },
+      calls,
+      publication,
+      reporter,
+      liveStream,
+      sink,
+    } = fixture(
+      undefined,
+      true,
+      environment,
+      undefined,
+      undefined,
+      async function listBodies() {
+        const items = structuredClone([old]);
+        entered.resolve();
+        await release.promise;
+        return { items };
+      },
+      {
+        message: async function getMessage(key) {
+          assertEquals(key, { id, messageID: old.id });
+          repairReads++;
+          if (cause === "later edit" && repairReads === 1) {
+            pointEntered.resolve();
+            await pointRelease.promise;
+            return { message: old };
+          }
+          return { message: replacement };
+        },
+      },
+    );
+    await core.start(sink);
+    let reading: Promise<MessagePage> | undefined;
+    try {
+      core.subscriptions(id, 1);
+      const scope = { stream: liveStream(), session: id };
+      reporter.transcript({ ...scope, snapshot: { messages: [old] } });
+      const version = publication.replay.version(id);
+      const from = publication.replay.clock(id);
+      const pageRead = core.listMessages(id, {});
+      reading = pageRead;
+      await entered.promise;
+      const kind = cause === "tail" ? "tail" : "edit";
+      reporter.transcript({ ...scope, invalid: { kind, from: old.id } });
+      release.resolve();
+      const invalidations = calls.filter(function invalidation([name]) {
+        return name === "invalidate";
+      });
+      if (kind === "tail") {
+        await assertRejects(() => pageRead, DOMException);
+        assertEquals(invalidations.length, 1);
+        assertEquals(repairReads, 0);
+      } else {
+        assertEquals(
+          invalidations,
+          [],
+          "A targeted edit must not retire the read",
+        );
+        if (cause === "later edit") {
+          await Promise.race([pointEntered.promise, pageRead]);
+          assertEquals(repairReads, 1);
+          reporter.transcript({ ...scope, invalid: { kind, from: old.id } });
+          reporter.transcript({
+            ...scope,
+            invalid: { kind, from: "off-page" },
+          });
+          pointRelease.resolve();
+        }
+        const page = await pageRead;
+        assertEquals(page.version, version);
+        assertEquals(page.from, from);
+        assertEquals(page.clock.epoch, from.epoch);
+        assertEquals(repairReads, cause === "later edit" ? 2 : 1);
+        const edits = page.catchup.filter(function replacement({ event }) {
+          return event.op === "message.upsert" && event.message.id === old.id;
+        });
+        assertEquals(edits.length, 1, "Do not publish a superseded point read");
+        const [edit] = edits;
+        assert(edit?.event.op === "message.upsert");
+        assert(edit.clock.seq > from.seq);
+        assertEquals(edit.event.message.parts.map(({ id }) => id), ["body"]);
+        assert(
+          JSON.stringify(edit.event.message.parts).includes("Edited body"),
+        );
+        assertEquals(page.items[0].parts, edit.event.message.parts);
+        assertEquals(
+          reduceMessage(page.items[0], edit.event)?.parts.map(({ id }) => id),
+          ["body"],
+        );
+      }
+      assertEquals(calls.filter(([name]) => name === "messages").length, 1);
+    } finally {
+      release.resolve();
+      pointRelease.resolve();
+      await reading?.catch(function ignoreExpectedFailure() {});
+      await core.stop();
+    }
+  });
+}
+
 Deno.test("host maps prompt, permissions, model and agent lists, creation and subscription calls", async function testCapabilities() {
   const { harness, calls, sink, setSend } = fixture();
   const { core, capabilities } = harness;
