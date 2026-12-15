@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { StorageState } from "@otk/protocol";
 import { setTextSize } from "../../pages/text-size.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
-import { sessionContext } from "../../pages/sessions.ts";
-import { prompt, questions, reply, seed, tool } from "../../pages/attention.ts";
+import { prompt, questions, seed, tool } from "../../pages/attention.ts";
 import {
   expectNoticeGeometry,
   noticeGeometry,
@@ -18,19 +18,30 @@ test.describe("composer notice inset", () => {
     const frames = await wire(page);
     const session = await seed(state, "Details source");
     await openSession(state, page, session.id);
-    await state.queue(["Reply to fork"]);
-    await prompt(page, "Fork this conversation");
-    await reply(page, session.id, "Reply to fork");
-    await sessionContext(
-      page,
-      `[data-session="${session.id}"]`,
-      "session.fork",
-    );
     const stack = page.getByRole("region", { name: "Notifications" });
-    const notice = stack.locator('.otk-toast[data-kind="info"]').filter({
-      hasText: 'Forked from "Details source"',
+    const plainReason = "The destination cannot be opened without access";
+    // A real healthy snapshot can otherwise withdraw the injected failure.
+    frames.hold((frame) =>
+      frame.t === "storage" &&
+      (frame.state as StorageState).degraded === false
+    );
+    frames.fault({
+      t: "storage",
+      state: {
+        degraded: true,
+        gap: 1,
+        failure: {
+          code: "fixture-reason-only",
+          retry: "none",
+          diagnosticID: "validation",
+          facts: { reason: plainReason },
+        },
+      },
     });
-    await expect(notice.getByText("Files are shared with the original.", {
+    const notice = stack.locator('.otk-toast[data-kind="error"]').filter({
+      hasText: plainReason,
+    });
+    await expect(notice.getByText(plainReason, {
       exact: true,
     })).toBeVisible();
     const dismiss = { name: "Dismiss notification", exact: true };
@@ -42,6 +53,7 @@ test.describe("composer notice inset", () => {
       animations: "disabled",
     });
     await notice.getByRole("button", dismiss).click();
+    await expect(notice).toHaveCount(0);
 
     const reason = "Could not read the observation journal";
     frames.fault({
@@ -53,6 +65,25 @@ test.describe("composer notice inset", () => {
       hasText: reason,
     });
     await expect(failure.getByText(reason, { exact: true })).toBeVisible();
+    // Use the next error as a witness that recovery leaves other notices alone.
+    const cards = stack.locator(".otk-toast");
+    const beforeRecovery = await cards.evaluateAll((nodes) =>
+      nodes.map((node) => node.getAttribute("data-note"))
+    );
+    frames.release();
+    // Recover the injected gap even if no healthy snapshot raced this run.
+    frames.fault({ t: "storage", state: { degraded: false, gap: 1 } });
+    const sent = frames.sent.length;
+    frames.fault({ t: "ping" });
+    await expect.poll(() =>
+      frames.sent.slice(sent).some(({ frame }) => frame.t === "pong")
+    ).toBe(true);
+    expect(
+      await cards.evaluateAll((nodes) =>
+        nodes.map((node) => node.getAttribute("data-note"))
+      ),
+    ).toEqual(beforeRecovery);
+    await expect(notice).toHaveCount(0);
     const diagnostic = { exact: true };
     await expect(failure.getByText("Diagnostic ID", diagnostic)).toHaveCount(0);
     await failure.getByRole("button", details).click();
@@ -77,17 +108,12 @@ test.describe("composer notice inset", () => {
   test("composer.joined-notice-borrows-input-content-edges", {
     tag: ["@composer", "@contracts", "@isolated"],
   }, async ({ isolatedState: state, page }, info) => {
-    const session = await seed(state, "Fork inset");
+    const frames = await wire(page);
+    const session = await seed(state, "Failure inset");
     await openSession(state, page, session.id);
-    await state.queue(["Fork inset reply"]);
-    await prompt(page, "A prompt to fork");
-    await reply(page, session.id, "Fork inset reply");
-    await sessionContext(
-      page,
-      `[data-session="${session.id}"]`,
-      "session.fork",
-    );
-    const toast = page.locator(".otk-toast").filter({ hasText: /Forked from/ });
+    const reason = "The provider declined access to the project";
+    frames.fault({ t: "error", code: "fixture-inset", message: reason });
+    const toast = page.locator(".otk-toast").filter({ hasText: reason });
     await expect(toast).toBeVisible();
     await toast.locator(".otk-toast-close").focus();
     for (const width of [1440, 760]) {

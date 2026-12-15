@@ -10,6 +10,7 @@ import type {
   PromptDelivery,
   PromptPart,
   RequestOrigin,
+  StorageReconcileState,
 } from "@otk/protocol";
 import { ledgerInputParts, ledgerKind } from "@otk/protocol";
 import {
@@ -48,12 +49,22 @@ import {
   recalledPromptDraft,
 } from "./drafts.ts";
 import { serialize } from "./draft-content.ts";
-import type {
-  createPromptRecords,
-  LocalPromptRecord,
-  RecallVerdict,
+import {
+  type createPromptRecords,
+  heldSendRequest,
+  type LocalPromptRecord,
+  promptTargetFromKey,
+  type RecallVerdict,
+  sealedEnvelope,
 } from "./prompt-record.ts";
-import { refusedSend, type SendOutcome } from "./send-outcome.ts";
+import {
+  heldSendEvidence,
+  refusedSend,
+  retryDelay,
+  sendFailure,
+  type SendOutcome,
+} from "./send-outcome.ts";
+import { afterDelay } from "./clock.ts";
 import { RequestFailure } from "./failures.ts";
 import {
   createPromptLedgerView,
@@ -84,7 +95,7 @@ export interface SessionActions {
   restorePrompt(
     target: Selection,
     record: LocalPromptRecord,
-    evidence?: import("@otk/protocol").OutboxStatus | null,
+    evidence?: StorageReconcileState,
   ): Promise<void>;
   dispose(): void;
   stop(target?: Selection): Promise<void>;
@@ -270,20 +281,19 @@ export function createSessionActions(o: {
         stop,
       ));
     }
-    if (accepted && stop) {
+    if (accepted && stop && recovery) {
       const finish = (run: () => void) => () => {
         run();
         o.sendNotice?.(target, messageID);
       };
       o.sendNotice?.(target, messageID, {
         kind: "info",
-        text: recovery
-          ? "Stopped before it started. Draft kept separately."
-          : "Stopped before it started. Your message is back in the composer.",
-        action: recovery &&
-          { label: "Recover draft", run: finish(recovery.run) },
-        secondaryAction: recovery &&
-          { label: "Discard draft", run: finish(recovery.discard) },
+        text: "Stopped before it started. Draft kept separately.",
+        action: { label: "Recover draft", run: finish(recovery.run) },
+        secondaryAction: {
+          label: "Discard draft",
+          run: finish(recovery.discard),
+        },
       });
     }
     return accepted;
@@ -303,38 +313,59 @@ export function createSessionActions(o: {
   async function restorePrompt(
     target: Selection,
     record: LocalPromptRecord,
-    evidence?: import("@otk/protocol").OutboxStatus | null,
+    evidence?: StorageReconcileState,
   ): Promise<void> {
     const owner = o.prompts;
     if (!owner || record.phase === "draft") return;
     projectRestoredPrompt(target, record);
     const messages = ledger(target);
     if (record.phase === "sending") {
-      await owner.reconcile(record.messageID, checkSend);
+      if (inFlight.has(record.messageID)) return;
+      const verdict = await owner.reconcile(
+        record.messageID,
+        async () => checkSend(evidence ?? await outboxEvidence()),
+      );
       const settled = owner.get(record.messageID);
       if (settled?.phase === "not-sent") messages.local(settled);
       else if (!settled) messages.acknowledged(record.messageID);
-      // The active row already took over in checkSend. A forwarded receipt
-      // has no outbox body: leave its in-memory projection for the native
-      // transcript to commit by ID, as with a live forwarded publication.
+      // Absent: the ledger never admitted it. The pump hands it over under
+      // its own identity (addendum 6). An older version's attempted send
+      // never comes here: it ends with its input kept for Edit.
+      if (verdict === "absent") {
+        owner.releaseUnattempted(record.messageID);
+        released.add(record.messageID);
+        pump(target.sidecarId);
+      }
     } else if (record.phase === "recalling") {
       await owner.resumeRecall(record.messageID, checkRemoval, resumeRemoval);
       messages.clearLocal(record.messageID);
     }
-    async function checkSend() {
-      const status = evidence === undefined
-        ? await promptStatus(target, record.messageID)
-        : evidence;
-      if (!status || status.state.phase === "withdrawn") return false;
-      const item = status.item;
+    /** Without restored evidence, the ledger's own status. The ledger cannot
+     * see an older version's direct send, so its absence proves nothing. */
+    async function outboxEvidence(): Promise<StorageReconcileState> {
+      const status = await promptStatus(target, record.messageID);
+      return status
+        ? { state: "current", outbox: status }
+        : { state: record.legacy ? "unknown" : "absent" };
+    }
+    function checkSend(found: StorageReconcileState) {
+      const held = heldSendEvidence(
+        found,
+        !!record.legacy,
+        !!record.unattempted,
+      );
+      if (held !== "current") return held;
+      const item = found.state === "current" ? found.outbox?.item : undefined;
       return item?.messageID === record.messageID
         ? { handoff: () => messages.adopt(item) }
-        : true;
+        : true as const;
     }
     async function checkRemoval(fresh = false) {
       const status = fresh || evidence === undefined
         ? await promptStatus(target, record.messageID)
-        : evidence;
+        : evidence.state === "current"
+        ? evidence.outbox ?? null
+        : null;
       if (status?.state.phase === "withdrawn" && status.afterRecall) {
         return { removed: new Map([[record.messageID, status.afterRecall]]) };
       }
@@ -675,6 +706,7 @@ export function createSessionActions(o: {
     if (!sending && !records.send(messageID, composerInput(input))) {
       throw new Error("This prompt is no longer available to send.");
     }
+    inFlight.add(messageID);
     const view = ledger(target);
     const intent = group.options("send", target.sessionID).intent;
     const showLocal = () => {
@@ -697,8 +729,25 @@ export function createSessionActions(o: {
           },
           origin,
           capture,
+          (request) => {
+            // The exact request is kept before it goes on the wire, so the
+            // pump can hand the same bytes over again (addendum 6).
+            let sealed: boolean;
+            try {
+              sealed = records.seal(messageID, sealedEnvelope(request));
+            } catch {
+              throw new Error(
+                "This message could not be kept in the browser, so it was not sent.",
+              );
+            }
+            if (!sealed) {
+              throw new Error("This prompt is no longer available to send.");
+            }
+          },
         ),
       );
+      retries.get(messageID)?.cancel?.();
+      retries.delete(messageID);
       records.receipt(messageID, () =>
         view.adopt({
           messageID,
@@ -716,25 +765,94 @@ export function createSessionActions(o: {
       return { kind: "accepted", messageID };
     } catch (cause) {
       const outcome = refusedSend(cause);
-      if (!dispatched) {
-        records.failSend(
-          messageID,
-          outcome.kind === "refused"
-            ? outcome.reason
-            : "Sending was cancelled.",
-        );
-      } else {
-        await records.reconcile(messageID, async () => {
-          const status = await promptStatus(target, messageID);
-          if (!status || status.state.phase === "withdrawn") return false;
-          const item = status.item;
-          return item ? { handoff: () => view.adopt(item) } : true;
-        }).catch(() => {});
-      }
+      const refusal = sendFailure(cause, dispatched, connected(target));
+      if (refusal) records.failSend(messageID, refusal);
+      else retryLater(target, messageID);
       if (!records.get(messageID)) view.acknowledged(messageID);
       showLocal();
-      return records.get(messageID) ? outcome : { kind: "accepted", messageID };
+      const held = records.get(messageID);
+      // Still held: the browser has it and the pump will hand it over.
+      return held?.phase === "not-sent"
+        ? outcome
+        : { kind: "accepted", messageID };
+    } finally {
+      inFlight.delete(messageID);
     }
+  }
+  /** Whether the Send's server is welcomed now: the state that drives the
+   * pump. */
+  function connected(target: Selection): boolean {
+    return resources.sidecars.state.list.some((server) =>
+      server.id === target.sidecarId && server.status === "connected"
+    );
+  }
+  /** Sends this browser holds whose handoff is running now. */
+  const inFlight = new Set<string>();
+  /** Held Sends the pump owns: a live Send after a recoverable failure, or a
+   * restored one its reload reconciliation found absent. A restored Send
+   * waits for that verdict, so a recalled one is never handed over again. */
+  const released = new Set<string>();
+  /** Scheduled retries after a recoverable failure, by message ID. */
+  const retries = new Map<string, { attempts: number; cancel?: () => void }>();
+  function retryLater(target: Selection, messageID: string) {
+    released.add(messageID);
+    const retry = retries.get(messageID) ?? { attempts: 0 };
+    retry.cancel?.();
+    retry.attempts++;
+    retry.cancel = afterDelay(retryDelay(retry.attempts), () => {
+      retry.cancel = undefined;
+      pump(target.sidecarId);
+    });
+    retries.set(messageID, retry);
+  }
+  /** The pending pump (addendum 6): every Send this browser holds is handed
+   * to the ledger under its own identity whenever its server is welcomed.
+   * The ledger admits a repeated identity once, so this never duplicates. */
+  function pump(sidecarId?: string): void {
+    const records = o.prompts;
+    if (!records) return;
+    const held = records.pending();
+    const ids = new Set(held.map(({ messageID }) => messageID));
+    for (const id of released) if (!ids.has(id)) released.delete(id);
+    for (const row of held) {
+      if (!released.has(row.messageID)) continue;
+      const target = promptTargetFromKey(row.session);
+      if (!target || sidecarId && target.sidecarId !== sidecarId) continue;
+      if (inFlight.has(row.messageID) || retries.get(row.messageID)?.cancel) {
+        continue;
+      }
+      if (!connected(target)) continue;
+      void resume(target, row).catch(() => retryLater(target, row.messageID));
+    }
+  }
+  async function resume(target: Selection, row: LocalPromptRecord) {
+    const records = o.prompts!;
+    const rpc = resources.sidecars.connection(target.sidecarId).rpc;
+    projectRestoredPrompt(target, row);
+    await admitRecord(
+      target,
+      heldSendRequest(target, row),
+      new IntentGroup(rpc.intent()),
+      records,
+      { sending: true },
+    );
+  }
+  let stopPump: (() => void) | undefined;
+  {
+    const versions = new Map<string, number | undefined>();
+    stopPump = resources.sidecars.subscribe((state) => {
+      for (const server of state.list) {
+        if (server.status !== "connected") continue;
+        if (versions.get(server.id) === server.connectionVersion) continue;
+        versions.set(server.id, server.connectionVersion);
+        // A new welcome: retry at once instead of waiting out a backoff.
+        for (const [id, retry] of retries) {
+          retry.cancel?.();
+          retries.set(id, { attempts: 0 });
+        }
+        queueMicrotask(() => pump(server.id));
+      }
+    });
   }
   /** The ledger enqueue runs inside the one session submission port: the same
    * target check, request intent, lifetime and bookkeeping as every Send. */
@@ -745,6 +863,7 @@ export function createSessionActions(o: {
     dispatched: () => void,
     origin: RequestOrigin = "composer",
     capture?: DraftSendCapture,
+    seal?: (request: OutboxInput) => void,
   ) {
     const messageID = input.messageID;
     let receipt: import("@otk/protocol").OutboxWriteReceipt | undefined;
@@ -759,25 +878,33 @@ export function createSessionActions(o: {
             : input.kind === "command"
             ? await attachments(input.parts ?? [], target.sidecarId)
             : await sendableParts(target, input.parts);
+          // A sealed request keeps its branch scope: the same bytes again.
           const branchScope = input.kind === undefined
-            ? o.branchHistory?.outboxScope?.(target)
+            ? "branchScope" in input
+              ? input.branchScope
+              : o.branchHistory?.outboxScope?.(target)
             : undefined;
+          const request = {
+            ...input,
+            ...(input.kind === "shell"
+              ? {}
+              : { parts: parts as OutboxPrompt["parts"] }),
+            ...(input.kind === undefined
+              ? {
+                mode: "normal",
+                delivery: input.delivery === "steer" ? "steer" : "idle",
+                ...(branchScope ? { branchScope } : {}),
+              }
+              : {}),
+          } as OutboxInput;
+          seal?.(request);
           dispatch();
           dispatched();
           receipt = await resources.sidecars.connection(target.sidecarId).rpc
-            .call("session.outbox.enqueue", {
-              ...input,
-              ...(input.kind === "shell"
-                ? {}
-                : { parts: parts as OutboxPrompt["parts"] }),
-              ...(input.kind === undefined
-                ? {
-                  mode: "normal",
-                  delivery: input.delivery === "steer" ? "steer" : "idle",
-                  ...(branchScope ? { branchScope } : {}),
-                }
-                : {}),
-            } as OutboxInput, { ...options, presentation: "delivery" });
+            .call("session.outbox.enqueue", request, {
+              ...options,
+              presentation: "delivery",
+            });
           return { outbox: receipt };
         } catch (cause) {
           // Keep the original cause: its reason is the record's Not sent line.
@@ -997,6 +1124,10 @@ export function createSessionActions(o: {
       };
     },
     dispose() {
+      stopPump?.();
+      for (const retry of retries.values()) retry.cancel?.();
+      retries.clear();
+      released.clear();
       releaseOutbox?.();
       for (const { view } of ledgers.values()) view.stop();
       ledgers.clear();

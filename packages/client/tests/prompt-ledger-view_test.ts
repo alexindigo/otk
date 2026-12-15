@@ -649,3 +649,27 @@ Deno.test("a started prompt shows no delivery label; its state stays in the desc
     "Waiting for the shell command to finish",
   );
 });
+
+Deno.test("addendum 6: a restored Send handed over again keeps one bubble and its row key", () => {
+  const local: LocalPromptRecord = {
+    session: "server/opcv2-root",
+    messageID: "resumed",
+    phase: "sending",
+    content: { ...emptyDraft(), input: "Resumed input" },
+  };
+  const { view, projection } = fixture(() => local);
+  try {
+    // Restored after a reload: shown under its own ID.
+    view.local(local);
+    const restored = projection.entry(local.messageID)?.send?.intent;
+    // The pump hands it over again under a new request.
+    view.local(local, { key: "new-request", clientID: "pump" });
+    assertEquals(projection.entry(local.messageID)?.send?.intent, restored);
+    assertEquals(
+      projection.state.messageIDs.filter((id) => id === local.messageID),
+      [local.messageID],
+    );
+  } finally {
+    view.stop();
+  }
+});

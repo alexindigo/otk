@@ -20,7 +20,6 @@ import {
 } from "../../pages/sessions.ts";
 import { nativeHistoryCount } from "../../pages/history.ts";
 import { taskCrumb } from "../../pages/crumbs.ts";
-import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { send } from "../../pages/primary-action.ts";
 
 test.use({ profile: "revert-native" });
@@ -161,11 +160,7 @@ for (
       "aria-current",
       "page",
     );
-    await expectOtkNotice(page, {
-      title: `Forked from "${title}"`,
-      kind: "info",
-      lifetime: "timed",
-    });
+    await expect(page.locator(".otk-toast")).toHaveCount(0);
     const sent = forkCalls();
     expect(sent).toHaveLength(1);
     expect(sent[0].frame.params?.sessionID).toBe(source.id);
@@ -319,7 +314,7 @@ test("sessions.D103-fork-reopens-without-stealing-focus", {
   } finally {
     frames.release();
   }
-  await expect(page.getByText(/Forked from "Closed source"/)).toBeVisible();
+  await expect(page.locator(".otk-toast")).toHaveCount(0);
   await expect(page).toHaveURL(new RegExp(`${other.id}$`));
 });
 interface Message {
@@ -604,14 +599,8 @@ test(
       exact: true,
     }).click();
     await expect(page).not.toHaveURL(new RegExp(`${original.id}$`));
-    const forkToast = page.locator(".otk-toast").filter({
-      hasText: /Forked from/,
-    });
-    await expect(forkToast).toBeVisible();
-    await expect(forkToast.locator(".otk-toast-line")).toHaveAccessibleName(
-      /Files are shared with the original/,
-    );
-    await forkToast.locator(".otk-toast-close").click();
+    const toasts = page.locator(".otk-toast");
+    await expect(toasts).toHaveCount(0);
     const fork = new URL(page.url()).hash.split("/").at(-1)!;
     await expect(page.locator("[data-role=user]")).toHaveCount(1);
     await expect(page.locator("[data-role=assistant]")).toHaveCount(1);
@@ -640,7 +629,7 @@ test(
       "Fork writes a shared file",
       "Shared file written.",
     );
-    await expect(forkToast).toHaveCount(0);
+    await expect(toasts.filter({ hasText: /Forked from/ })).toHaveCount(0);
     expect(await readFile(state.directory + "/fork-shared.txt", "utf8")).toBe(
       "shared\n",
     );
@@ -668,8 +657,7 @@ test(
       exact: true,
     }).click();
     await expect(page).not.toHaveURL(new RegExp(`${original.id}$`));
-    await expect(forkToast).toBeVisible();
-    await forkToast.locator(".otk-toast-close").focus();
+    await expect(toasts).toHaveCount(0);
     const fullFork = new URL(page.url()).hash.split("/").at(-1)!;
     const history = await state.native<Message[]>(
       `/session/${fullFork}/message`,
@@ -682,29 +670,19 @@ test(
       String(await nativeHistoryCount(state, fullFork)),
     );
     await expectPrompt(promptBox(page), "");
-    const dismiss = forkToast.locator(".otk-toast-close");
     for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
       await state.product("prefs.set", { key: "theme", value: theme });
       await expect(page.locator("html")).toHaveAttribute(
         "data-otk-theme",
         theme,
       );
-      await info.attach(`fork-notice-${theme}`, {
+      await info.attach(`silent-fork-${theme}`, {
         body: await page.screenshot({ fullPage: true }),
         contentType: "image/png",
       });
-      expect(
-        await dismiss.evaluate((button) => {
-          const box = button.getBoundingClientRect();
-          return button.contains(document.elementFromPoint(
-            box.x + box.width / 2,
-            box.y + box.height / 2,
-          ));
-        }),
-      ).toBe(true);
+      await expect(toasts).toHaveCount(0);
     }
-    await dismiss.click();
-    await expect(forkToast).toHaveCount(0);
+    await expect(toasts).toHaveCount(0);
     await openSession(state, page, original.id);
     await expectPrompt(promptBox(page), "Keep original draft");
   },

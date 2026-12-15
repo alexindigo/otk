@@ -102,19 +102,4 @@ export function serverNote(
       }],
     };
   }
-  const restart = continuity?.kind === "live" && continuity.restarted;
-  if (restart) {
-    return {
-      id: `server/${id}`,
-      kind: "info",
-      title: restart.updated
-        ? `${owner} was updated`
-        : local
-        ? "OTK server restarted"
-        : `${label} restarted`,
-      body: "Reconnected",
-      dismissalKey: `restarted:${restart.instance}`,
-      actions: [],
-    };
-  }
 }

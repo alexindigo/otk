@@ -33,7 +33,7 @@ Deno.test("shell title preserves session, project and application join semantics
   assertEquals(client.shellTitle("", undefined), "OTK");
 });
 
-Deno.test("remembered outcomes select, retain or fall back with only a proven notice", () => {
+Deno.test("remembered outcomes select, retain or fall back silently", () => {
   assertEquals(rememberedProjectAction(), { kind: "select" });
   assertEquals(rememberedProjectAction("selected"), { kind: "select" });
   for (const reason of ["unproven", "ownerUnavailable"] as const) {
@@ -42,12 +42,6 @@ Deno.test("remembered outcomes select, retain or fall back with only a proven no
   for (const reason of ["closed", "notOpened"] as const) {
     assertEquals(rememberedProjectAction(reason), { kind: "fallback" });
   }
-  assertEquals(rememberedProjectAction("deleted"), {
-    kind: "fallback",
-    notice: "The remembered session was deleted",
-  });
-  assertEquals(rememberedProjectAction("outOfProject"), {
-    kind: "fallback",
-    notice: "The remembered session is in another project",
-  });
+  assertEquals(rememberedProjectAction("deleted"), { kind: "fallback" });
+  assertEquals(rememberedProjectAction("outOfProject"), { kind: "fallback" });
 });

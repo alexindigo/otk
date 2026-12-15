@@ -322,7 +322,7 @@ test("sessions.discovered-add-and-move-subtree", { tag }, async ({
     "page",
   );
   await expect(page.getByText("Added to Destination task", { exact: true }))
-    .toBeVisible();
+    .toHaveCount(0);
   await expect(tab(page)).toHaveCount(0);
   await expect(row(page, helper.id)).toBeVisible();
   await rightClick(page, row(page, helper.id));

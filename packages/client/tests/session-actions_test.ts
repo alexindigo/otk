@@ -2,7 +2,10 @@
 import { assertEquals, assertMatch, assertRejects } from "@std/assert";
 import * as client from "@otk/client";
 import { entityKey, type PromptPart } from "@otk/protocol";
-import { createPromptRecords } from "../prompt-record.ts";
+import {
+  createPromptRecords,
+  type LocalPromptRecord,
+} from "../prompt-record.ts";
 import { createTranscripts } from "../transcripts.ts";
 import { emptyDraft } from "../drafts.ts";
 import { createAdmissions, recalledVersionOf } from "../session-actions.ts";
@@ -93,21 +96,22 @@ Deno.test("D117: Send again follows exact absent status and preserves the origin
         .enabled,
       false,
     );
+    // D136 (addendum 6, rule 2): exact absence resumes the Send at once
+    // under its original ID; nobody has to press Send again.
     await actions.restorePrompt(target, original);
-    const again = bubble.view(messageID, "Keep this exact prompt")?.actions
-      .sendAgain;
-    assertEquals([again?.label, again?.enabled], ["Send again", true]);
-    assertEquals(
-      f.calls.filter((call) => call[1] === "session.outbox.enqueue").length,
-      0,
-    );
-    bubble.run(messageID, "sendAgain");
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    for (let i = 0; i < 5 && prompts.get(messageID); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
     assertEquals(
       f.calls.filter((call) => call[1] === "session.outbox.enqueue").length,
       1,
     );
     assertEquals(prompts.get(messageID), undefined);
+    assertEquals(
+      bubble.view(messageID, "Keep this exact prompt")?.actions.sendAgain
+        .enabled === true,
+      false,
+    );
   } finally {
     actions.dispose();
     f.resources.stop();
@@ -1141,4 +1145,95 @@ Deno.test("a Send after Edit names the recalled version it replaces, for every k
     recalledVersionOf(records, "msg_fresh", { afterRecall: "b".repeat(64) }),
     "b".repeat(64),
   );
+});
+
+Deno.test("addendum 6: a lost Send stays Sending and the next welcome hands the same sealed request over once", async () => {
+  const f = shellFixture();
+  const target = { sidecarId: "local", sessionID: "selected" };
+  f.entries("local", [shellEntry("selected")]);
+  const sent: unknown[] = [];
+  let lose = true;
+  f.reply((_id, method, params) => {
+    if (method !== "session.outbox.enqueue") return Promise.resolve(null);
+    sent.push(params);
+    if (lose) return Promise.reject(new Error("The connection closed."));
+    return ledgerReceipt(params);
+  });
+  const actions = client.createSessionActions(f);
+  try {
+    const outcome = await actions.prompt(
+      [{ kind: "text", text: "Keep sending this" }],
+      {},
+      undefined,
+      "queue",
+      target,
+    );
+    // The browser still holds it: no Not sent, no failure.
+    assertEquals(outcome.kind, "accepted");
+    const [held] = f.prompts.snapshot();
+    assertEquals([held.phase, "reason" in held], ["sending", false]);
+    assertEquals(sent.length, 1);
+    // A transport loss is not a refusal; the welcome resumes it at once.
+    lose = false;
+    f.servers.update((s) => s.list[0].status = "reconnecting");
+    f.servers.update((s) => {
+      s.list[0].status = "connected";
+      s.list[0].connectionVersion = 2;
+    });
+    for (let i = 0; i < 5 && f.prompts.snapshot().length; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    assertEquals(sent.length, 2);
+    // Same identity and the same bytes.
+    assertEquals(sent[1], sent[0]);
+    assertEquals(f.prompts.snapshot(), []);
+    // A later welcome has nothing left to hand over.
+    f.servers.update((s) => s.list[0].connectionVersion = 3);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(sent.length, 2);
+  } finally {
+    actions.dispose();
+    f.resources.stop();
+  }
+});
+
+Deno.test("addendum 6: a typed refusal ends a Send as Not sent with its reason and is never resent", async () => {
+  const f = shellFixture();
+  const target = { sidecarId: "local", sessionID: "selected" };
+  f.entries("local", [shellEntry("selected")]);
+  let sent = 0;
+  f.reply((_id, method) => {
+    if (method !== "session.outbox.enqueue") return Promise.resolve(null);
+    sent++;
+    return Promise.reject(
+      new client.RequestFailure({
+        code: "request.conflict",
+        diagnosticID: "conflict",
+        retry: "new-intent",
+        facts: { reason: "That prompt identity already has different input." },
+      }),
+    );
+  });
+  const actions = client.createSessionActions(f);
+  try {
+    const outcome = await actions.prompt(
+      [{ kind: "text", text: "Refused" }],
+      {},
+      undefined,
+      "queue",
+      target,
+    );
+    assertEquals(outcome.kind, "refused");
+    const [row] = f.prompts.snapshot() as LocalPromptRecord[];
+    assertEquals([row.phase, row.reason], [
+      "not-sent",
+      "That prompt identity already has different input.",
+    ]);
+    f.servers.update((s) => s.list[0].connectionVersion = 2);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assertEquals(sent, 1);
+  } finally {
+    actions.dispose();
+    f.resources.stop();
+  }
 });

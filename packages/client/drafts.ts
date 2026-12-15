@@ -27,6 +27,7 @@ import {
   promptPartition,
   type PromptRecord,
   promptRecordInputs,
+  restoredRecord,
 } from "./prompt-record.ts";
 
 /** Keyed custody for a pending choice; unlike draft files, the intent retires it. */
@@ -281,6 +282,8 @@ export function createDrafts(
     scope: string | DraftAttachmentDB;
     unavailable(file: ReloadFile): void;
     savePrompts?(records: readonly PromptRecord[]): void;
+    /** Sends sealed for the wire, kept across tabs (addendum 6). */
+    durablePrompts?: import("./prompt-record.ts").DurableSends;
   },
 ): Drafts {
   const values = new Map<string, DraftOwner>();
@@ -314,6 +317,9 @@ export function createDrafts(
       attachments.savePrompts!(records);
     },
     publish: publishPrompts,
+    ...(attachments.durablePrompts
+      ? { durable: attachments.durablePrompts }
+      : {}),
   });
   function publishPrompts() {
     changed();
@@ -656,7 +662,8 @@ export function createDrafts(
     promptReload: prompts && {
       snapshot: prompts.snapshot,
       restore(value) {
-        prompts.restore(value as PromptRecord[]);
+        // Saved by this or an older version: kept as this version keeps it.
+        prompts.restore((value as PromptRecord[]).map(restoredRecord));
       },
       inputs: promptRecordInputs,
     },

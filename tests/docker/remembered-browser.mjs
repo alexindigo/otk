@@ -107,7 +107,7 @@ try {
   await readSignal(deletedFile);
   await page.goto(`${url}/#project/local/${encodeURIComponent(project)}`);
   await expect(page).toHaveURL(new RegExp(`/${container}$`));
-  await expect(notices).toHaveText("The remembered session was deleted");
+  await expect(page.locator(".otk-toast")).toHaveCount(0);
 } finally {
   await browser.close();
 }

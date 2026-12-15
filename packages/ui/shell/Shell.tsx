@@ -1221,8 +1221,6 @@ export default function Shell(
                                   onSelectDiscovered={(page) =>
                                     navigation.selectDiscovered(owner, page)}
                                   onFollow={navigation.followMembership}
-                                  onAdded={(task) =>
-                                    notifications.info(`Added to ${task.name}`)}
                                   taskEdit={actions.taskEdit}
                                   createOffer={navigation.createOffer}
                                   onCreateSession={navigation.dispatchCreate}
@@ -1904,10 +1902,9 @@ export default function Shell(
                       addition={sidecars.state.addition}
                       onEditAdd={sidecars.editAdd}
                       onCancelAdd={sidecars.cancelAdd}
-                      onAdd={(url, label) =>
-                        resources.add(url, label).then(() => {
-                          notifications.info("Server added");
-                        })}
+                      onAdd={async (url, label) => {
+                        await resources.add(url, label);
+                      }}
                       onRemove={(id) => navigation.removeServer(id)}
                       onLogin={(id, input) =>
                         sidecars.connection(id).login(input)}

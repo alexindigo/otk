@@ -4,7 +4,6 @@ import { expect, test } from "@playwright/test";
 import type { TestState } from "../fixtures/test-state.ts";
 import { menuGeometry } from "./overlays.ts";
 import { cssLength } from "../pages/css-length.ts";
-import { expectOtkNotice } from "../pages/otk-notice.ts";
 export async function nativeStates({
   state,
   page,
@@ -179,7 +178,7 @@ export async function nativeStates({
       await shot(`native-interrupted-marker-${theme.id}`);
     }
   });
-  await test.step("9/native-fork-notification", async () => {
+  await test.step("9/native-silent-fork", async () => {
     await page.setViewportSize({ width: 1280, height: 900 });
     const source = new URL(`/#/local/${native.automaticID}`, native.url);
     const reply = page.locator('[data-role="assistant"] .otk-text').filter({
@@ -198,21 +197,9 @@ export async function nativeStates({
         url.hash !== source.hash
       );
 
-      // 2.264: the shared-files reason is already visible; hold the timed
-      // card on its dismiss control rather than opening redundant Details.
-      const { card, close, trigger } = await expectOtkNotice(page, {
-        title: 'Forked from "Quiet automatic session"',
-        kind: "info",
-        lifetime: "timed",
-      });
-      await close.focus();
-      await expect(card.getByText("Files are shared with the original.", {
-        exact: true,
-      })).toBeVisible();
-      await expect(trigger).toHaveCount(0);
       await expect(reply).toBeVisible();
-      await shot(`native-fork-notification-${theme.id}-1280`);
-      await close.click();
+      await expect(page.locator(".otk-toast")).toHaveCount(0);
+      await shot(`native-silent-fork-${theme.id}-1280`);
     }
   });
 }

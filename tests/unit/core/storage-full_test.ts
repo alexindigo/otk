@@ -372,16 +372,10 @@ test("the existing failure owner retains one replaceable storage notice and expo
       notificationFailure(degraded)?.reason,
       "Storage is full: OTK can't save changes. Free disk space; OTK resumes automatically.",
     );
-    hub.publish(storageFailureNote("local", { degraded: false, gap: 1 })!);
-    assertEquals(deliveries.size, 1);
-    const recovered = deliveries.get("storage/local")!;
-    assertEquals(recovered.kind, "info");
-    assertEquals(recovered.lifetime, "timed");
-    assertEquals(recovered.title, "Storage is available again");
-    assertEquals(
-      notificationFailure(recovered)?.reason,
-      "Observation was interrupted; current state is being refreshed.",
-    );
+    const recovered = storageFailureNote("local", { degraded: false, gap: 1 });
+    assertEquals(recovered, undefined);
+    hub.retract("storage/local");
+    assertEquals(deliveries.size, 0);
     hub.stop();
   } finally {
     db.close();

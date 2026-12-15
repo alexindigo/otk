@@ -246,6 +246,7 @@ export function createSidecars(
         }
         : {
           reload: options.connection?.reload,
+          autoUpgrade: options.connection?.autoUpgrade,
           afterRender: options.connection?.afterRender,
           policy: options.connection?.policy,
           retireRequestDisclosures: options.connection

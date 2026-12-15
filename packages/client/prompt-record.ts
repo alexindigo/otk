@@ -2,11 +2,11 @@
 import {
   ascendingID,
   isSessionID,
-  type OutboxStatus,
   type StorageProbe,
   type StorageReconcileState,
 } from "@otk/protocol";
 import type { Chip, Draft } from "./drafts.ts";
+import { serialize } from "./draft-content.ts";
 import type { Selection } from "./session.ts";
 import type {
   PersistedOwner,
@@ -34,6 +34,58 @@ export interface LocalPromptRecord extends PromptIdentity {
   orphanSource?: string;
   reason?: string;
   afterRecall?: string;
+  /** The exact ledger request, sealed before it went on the wire, so the
+   * pending pump resends the same bytes under the same identity (addendum 6).
+   * A prompt's parts are its content; they are not stored twice. */
+  envelope?: SendEnvelope;
+  /** A send saved by a version before the Prompt Ledger: native may have it
+   * without a ledger row, so native evidence decides before any resend. */
+  legacy?: true;
+  /** An older version's send it recorded as never handed on: once native
+   * evidence shows it is not there, it is held like any other Send. */
+  unattempted?: true;
+}
+export type SendEnvelope =
+  | Omit<import("@otk/protocol").OutboxPrompt, "parts">
+  | import("@otk/protocol").OutboxCommand
+  | import("@otk/protocol").OutboxShell;
+
+/** The request a held Send stands for (addendum 6): its sealed envelope,
+ * with a prompt's parts from its own content. A record kept before envelopes
+ * were sealed is rebuilt from its content and input; its selection is left
+ * out, so the session keeps the one it applies. */
+export function heldSendRequest(
+  target: Selection,
+  row: LocalPromptRecord,
+): import("@otk/protocol").OutboxInput {
+  const envelope = row.envelope;
+  if (envelope?.kind === "command" || envelope?.kind === "shell") {
+    return envelope;
+  }
+  if (envelope) return { ...envelope, parts: serialize(row.content) };
+  const identity = {
+    sessionID: target.sessionID,
+    messageID: row.messageID,
+    ...(row.afterRecall ? { afterRecall: row.afterRecall } : {}),
+  };
+  if (row.input) {
+    return { ...row.input, ...identity } as import("@otk/protocol").OutboxInput;
+  }
+  return {
+    ...identity,
+    mode: "normal",
+    delivery: "queue",
+    parts: serialize(row.content),
+  };
+}
+
+/** The stored envelope of a request: a prompt's parts come from its content. */
+export function sealedEnvelope(
+  request: import("@otk/protocol").OutboxInput,
+): SendEnvelope {
+  if (request.kind === "command" || request.kind === "shell") return request;
+  const { parts: _parts, ...envelope } = request;
+  return envelope;
 }
 export interface MergedPromptRecord extends PromptIdentity {
   phase: "merged";
@@ -71,7 +123,7 @@ export function createPromptReloadReconciliation(input: {
   restore(
     target: Selection,
     record: LocalPromptRecord,
-    evidence: OutboxStatus | null,
+    evidence: StorageReconcileState,
   ): void;
 }): PersistedOwner & { read(): void } {
   const staged = new Map<
@@ -87,8 +139,12 @@ export function createPromptReloadReconciliation(input: {
       staged.set(record.messageID, {
         target,
         record,
+        // An older version's send may be in native without a ledger row:
+        // only the prompt probe reads native evidence.
         probe: record.phase === "draft"
           ? { kind: "session", sessionID: target.sessionID }
+          : record.legacy
+          ? probe
           : { ...probe, kind: "outbox" },
       });
       if (record.phase !== "draft") input.project(target, record);
@@ -113,21 +169,7 @@ export function createPromptReloadReconciliation(input: {
       if (disposition === "orphan") input.orphan(target, record);
       else if (disposition === "deleted") input.deleted?.(target, record);
       else if (disposition === "restore") {
-        input.restore(
-          target,
-          record,
-          evidence.state === "current"
-            ? evidence.outbox ?? null
-            : evidence.state === "settled"
-            ? {
-              state: {
-                phase: "settled",
-                result: "ok",
-                reason: "opencode has the prompt",
-              },
-            }
-            : null,
-        );
+        input.restore(target, record, evidence);
       }
     }
   }
@@ -149,7 +191,13 @@ export type RecallStatus = "removed" | "queued" | "forwarded";
 export type RecallVerdict = "removed" | "forwarded" | {
   removed: ReadonlyMap<string, string>;
 };
-type SendEvidence = boolean | { handoff(): void };
+/** What the ledger knows of a held Send. Absent is not a failure: the pump
+ * resends it under its own identity. Only a plain reason ends it. */
+type SendEvidence =
+  | true
+  | { handoff(): void }
+  | "absent"
+  | { notSent: string };
 
 export interface PromptRecords {
   draft(session: string): LocalPromptRecord | undefined;
@@ -176,15 +224,24 @@ export interface PromptRecords {
   ): LocalPromptRecord;
   /** One-time upgrade: a send saved by an older version becomes a Sending
    * record for the prompt owner to resolve by native evidence. An existing
-   * record with that ID always wins. */
-  adopt(record: LocalPromptRecord): boolean;
+   * record with that ID always wins. A send the older version may have
+   * handed to native (`attempted`, the default) is never sent again; one it
+   * never attempted is held like any other Send (addendum 6). */
+  adopt(record: LocalPromptRecord, facts?: { attempted: boolean }): boolean;
   submit(
     messageID: string,
     enqueue: (
       row: LocalPromptRecord,
       dispatched: () => void,
-    ) => Promise<boolean>,
+    ) => Promise<true | { refused: string }>,
   ): Promise<boolean>;
+  /** Persist the exact request before it goes on the wire. */
+  seal(messageID: string, envelope: SendEnvelope): boolean;
+  /** Native evidence did not find an older version's never-attempted send:
+   * it is an ordinary held Send from now on. */
+  releaseUnattempted(messageID: string): boolean;
+  /** Browser-held Sends the pump may hand to the ledger now. */
+  pending(): LocalPromptRecord[];
   failSend(messageID: string, reason: string): void;
   /** The ledger acknowledged this intent: drop the browser's copy (D117).
    * `handoff` installs the ledger's projection before observers run. */
@@ -192,7 +249,7 @@ export interface PromptRecords {
   reconcile(
     messageID: string,
     lookup: (row: LocalPromptRecord) => Promise<SendEvidence>,
-  ): Promise<void>;
+  ): Promise<"absent" | undefined>;
   edit(ids: string | readonly string[]): string | undefined;
   recall(
     source: readonly LocalPromptRecord[],
@@ -273,14 +330,108 @@ export function sendingPrompt(
   return { ...content, phase: "sending" };
 }
 
+/** A record as this version keeps it. A Not sent without a reason was
+ * written by an older version for a send it could not confirm; it was never
+ * refused, so it is held again for the pump (addendum 6). */
+export function restoredRecord(row: PromptRecord): PromptRecord {
+  if (row.phase !== "not-sent" || row.reason?.trim()) return row;
+  const { reason: _reason, ...held } = row;
+  return { ...held, phase: "sending" };
+}
+
+/** The plain reason when a Send could not be prepared and no cause names one. */
+export const unpreparedReason = "This message could not be prepared to send.";
+
+/** Sends sealed for the wire outlive this tab (addendum 6): any tab of this
+ * OTK resumes them. Per message, so tabs never overwrite each other. */
+export interface DurableSends {
+  read(): LocalPromptRecord[];
+  write(held: readonly LocalPromptRecord[], released: readonly string[]): void;
+}
+
+/** The Sends kept across tabs: sealed, held, and not an older version's. */
+export function durableHeld(
+  records: Iterable<PromptRecord>,
+): LocalPromptRecord[] {
+  return [...records].filter((row): row is LocalPromptRecord =>
+    row.phase === "sending" && !!row.envelope && !row.legacy &&
+    !row.orphanSource
+  );
+}
+
+/** Browser storage for held Sends. Upload bytes belong to the tab that read
+ * them and are not copied: such a Send asks for its attachment again. */
+export function durableSends(
+  storage:
+    | Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">
+    | null,
+  prefix: string,
+): DurableSends {
+  const strip = (_key: string, value: unknown) =>
+    _key === "dataBase64" ? undefined : value;
+  return {
+    read() {
+      const rows: LocalPromptRecord[] = [];
+      if (!storage) return rows;
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i);
+        if (!key?.startsWith(prefix)) continue;
+        try {
+          rows.push(JSON.parse(storage.getItem(key)!) as LocalPromptRecord);
+        } catch {
+          // An unreadable entry is not a Send.
+        }
+      }
+      return rows;
+    },
+    write(held, released) {
+      if (!storage) return;
+      try {
+        for (const id of released) storage.removeItem(prefix + id);
+        for (const row of held) {
+          storage.setItem(prefix + row.messageID, JSON.stringify(row, strip));
+        }
+      } catch {
+        // The tab still holds them; only closing it would lose them.
+      }
+    },
+  };
+}
+
 export function createPromptRecords(options: {
   save(records: readonly PromptRecord[]): void;
   publish(): void;
+  durable?: DurableSends;
 }): PromptRecords {
-  let records = new Map<string, PromptRecord>();
+  // Sends another tab (or a closed one) sealed are held from the start, so a
+  // tab with no checkpoint of its own still hands them over (addendum 6).
+  const shared = options.durable?.read() ?? [];
+  let records = new Map<string, PromptRecord>(
+    shared.map((row) => [row.messageID, row]),
+  );
+  /** Message IDs this owner knows are in the shared store: a Send leaves it
+   * once held nowhere here, whichever copy (shared or this tab's) won. */
+  let stored = new Set(shared.map(({ messageID }) => messageID));
 
   function commit(next: Map<string, PromptRecord>, handoff?: () => void): void {
     options.save([...next.values()]);
+    if (options.durable) {
+      const held = durableHeld(next.values());
+      const kept = new Set(held.map(({ messageID }) => messageID));
+      // A Send still Sending here stays shared even if this copy is unsealed.
+      const sending = new Set(
+        [...next.values()].filter((row) => row.phase === "sending")
+          .map(({ messageID }) => messageID),
+      );
+      options.durable.write(
+        held,
+        [...stored].filter((id) => !kept.has(id) && !sending.has(id)),
+      );
+      stored = new Set([
+        ...kept,
+        ...[...stored].filter((id) => sending.has(id)),
+      ]);
+    }
     records = next;
     // Transfer the existing projection before observers of the removal run.
     try {
@@ -350,8 +501,9 @@ export function createPromptRecords(options: {
       : {};
   }
   function restore(saved: readonly PromptRecord[]): void {
-    // Records adopted earlier in this load (an older version's sends) stay;
-    // a saved record wins on the same ID.
+    // Records adopted earlier in this load (an older version's sends, or
+    // another tab's sealed Sends) stay; this tab's saved record wins on the
+    // same ID.
     records = new Map([
       ...records,
       ...saved.map((row): [string, PromptRecord] => [row.messageID, row]),
@@ -424,16 +576,43 @@ export function createPromptRecords(options: {
     commit(next);
     return row;
   }
-  function adopt(record: LocalPromptRecord): boolean {
+  function adopt(
+    record: LocalPromptRecord,
+    { attempted }: { attempted: boolean } = { attempted: true },
+  ): boolean {
     if (records.has(record.messageID)) return false;
     const next = new Map(records);
     next.set(record.messageID, {
       ...record,
       ...custody(record.session),
       phase: "sending",
+      legacy: true,
+      ...(attempted ? {} : { unattempted: true as const }),
     });
     commit(next);
     return true;
+  }
+  function seal(messageID: string, envelope: SendEnvelope): boolean {
+    const row = records.get(messageID);
+    if (row?.phase !== "sending") return false;
+    const next = new Map(records);
+    next.set(messageID, { ...row, envelope });
+    commit(next);
+    return true;
+  }
+  function releaseUnattempted(messageID: string): boolean {
+    const row = records.get(messageID);
+    if (row?.phase !== "sending" || !row.unattempted) return false;
+    const { legacy: _legacy, unattempted: _unattempted, ...held } = row;
+    const next = new Map(records);
+    next.set(messageID, held);
+    commit(next);
+    return true;
+  }
+  function pending(): LocalPromptRecord[] {
+    return [...records.values()].filter((row): row is LocalPromptRecord =>
+      row.phase === "sending" && !row.legacy && !row.orphanSource
+    );
   }
   function receipt(messageID: string, handoff?: () => void): boolean {
     const row = records.get(messageID);
@@ -443,13 +622,20 @@ export function createPromptRecords(options: {
     commit(next, handoff);
     return true;
   }
-  function notSent(row: LocalPromptRecord, reason?: string): void {
+  /** The only Not sent transition: a terminal refusal in plain words. */
+  function notSent(row: LocalPromptRecord, reason: string): void {
     if (records.get(row.messageID) !== row || row.phase !== "sending") return;
+    const {
+      envelope: _envelope,
+      legacy: _legacy,
+      unattempted: _unattempted,
+      ...held
+    } = row;
     const next = new Map(records);
     next.set(row.messageID, {
-      ...row,
+      ...held,
       phase: "not-sent",
-      ...(reason ? { reason } : {}),
+      reason: reason.trim() || unpreparedReason,
     });
     commit(next);
   }
@@ -462,7 +648,7 @@ export function createPromptRecords(options: {
     enqueue: (
       row: LocalPromptRecord,
       dispatched: () => void,
-    ) => Promise<boolean>,
+    ) => Promise<true | { refused: string }>,
   ): Promise<boolean> {
     if (!send(messageID)) return false;
     const row = records.get(messageID) as LocalPromptRecord;
@@ -470,35 +656,43 @@ export function createPromptRecords(options: {
     function dispatched() {
       attempted = true;
     }
-    let accepted: boolean;
+    let accepted: true | { refused: string };
     try {
       accepted = await enqueue(row, dispatched);
     } catch (cause) {
       if (!attempted) {
-        notSent(row, cause instanceof Error ? cause.message : undefined);
+        failSend(
+          messageID,
+          cause instanceof Error ? cause.message : unpreparedReason,
+        );
       }
       throw cause;
     }
-    if (records.get(messageID) === row) {
-      if (accepted) receipt(messageID);
-      else notSent(row);
+    // Sealing replaces the row; the same held Send is still this one.
+    const held = records.get(messageID);
+    if (held?.phase === "sending") {
+      if (accepted === true) receipt(messageID);
+      else notSent(held, accepted.refused);
     }
-    return accepted;
+    return accepted === true;
   }
   async function reconcile(
     messageID: string,
     lookup: (row: LocalPromptRecord) => Promise<SendEvidence>,
-  ): Promise<void> {
+  ): Promise<"absent" | undefined> {
     const row = records.get(messageID);
     if (row?.phase !== "sending") return;
-    const accepted = await lookup(row);
+    const evidence = await lookup(row);
     if (records.get(messageID) !== row) return;
-    if (accepted) {
+    if (evidence === "absent") return "absent";
+    if (typeof evidence === "object" && "notSent" in evidence) {
+      notSent(row, evidence.notSent);
+    } else {
       receipt(
         messageID,
-        typeof accepted === "object" ? accepted.handoff : undefined,
+        typeof evidence === "object" ? evidence.handoff : undefined,
       );
-    } else notSent(row);
+    }
   }
   function edit(ids: string | readonly string[]): string | undefined {
     const rows = [...new Set(typeof ids === "string" ? [ids] : ids)]
@@ -603,6 +797,9 @@ export function createPromptRecords(options: {
     sendIntent,
     adopt,
     submit,
+    seal,
+    pending,
+    releaseUnattempted,
     failSend,
     receipt,
     reconcile,

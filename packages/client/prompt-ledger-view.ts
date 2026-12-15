@@ -263,7 +263,10 @@ export function createPromptLedgerView(input: {
         undefined,
         record.phase === "not-sent",
       ),
-      intent: intents.get(id) ?? { key: id, clientID: "local-prompt" },
+      // One bubble per message: a Send shown before (restored, or handed
+      // over again by the pump under a new request) keeps its row's key.
+      intent: transcript?.projection.entry(id)?.send?.intent ??
+        intents.get(id) ?? { key: id, clientID: "local-prompt" },
     });
     changed([id]);
   }

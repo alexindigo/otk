@@ -36,7 +36,6 @@ import {
   failureValue,
   feedbackError,
   operationFailure,
-  operationNotice,
 } from "./failure-features.ts";
 import type { ContentOp, ContentSession, Message, Part } from "@otk/protocol";
 import { isAttentionOp, isCancellation } from "@otk/protocol";
@@ -159,6 +158,8 @@ export interface TranscriptState {
   exhausted: boolean;
   /** Missing baselines retain live operations until a successful recovery. */
   continuity: "loading" | "ready" | "missing";
+  /** A retained boundary allows painting last-good bodies, not live reads. */
+  retainedPreview?: true;
   error?: FailureValue;
 }
 export type ToolPart = Extract<Part, { kind: "tool" }>;
@@ -317,6 +318,7 @@ export function createTranscript(
   }
   const reportNotices = (info: ContentSession) => {
     for (const notice of info.notices ?? []) {
+      if (notice.code === "queued-messages.unsupported") continue;
       const options = {
         facts: {
           target: { ...target, directory: info.directory, label: info.title },
@@ -324,15 +326,7 @@ export function createTranscript(
         severity: "quiet" as const,
       };
       const cause = new RequestFailure(notice);
-      reportOperation?.(
-        notice.code === "queued-messages.unsupported"
-          ? operationNotice("info", "Queued messages unavailable", {
-            ...options,
-            cause,
-            occurrence: notice.diagnosticID,
-          })
-          : operationFailure(cause, options),
-      );
+      reportOperation?.(operationFailure(cause, options));
     }
   };
   const requests = connection(target.sidecarId).attention;
@@ -356,12 +350,14 @@ export function createTranscript(
   let readLabel = "Loading messages";
   let boundaryRead: {
     intent: import("./requests.ts").ClientIntent;
+    signal: AbortSignal;
     epoch: number;
     before?: string;
     revision: number;
     generation?: string;
     streamed?: boolean;
     replayStart?: number;
+    retainedPreview?: true;
     painted?: boolean;
     prompt?: string;
     complete?: MessagePage & { load: LoadCoverage };
@@ -466,6 +462,7 @@ export function createTranscript(
         reading();
         const request: NonNullable<typeof boundaryRead> = pending = {
           intent,
+          signal: requestSignal,
           epoch: sidecar.viewEpoch,
           before,
           revision: -1,
@@ -789,6 +786,10 @@ export function createTranscript(
     state.olderCursor = acquired.next ?? null;
     state.exhausted = state.view === "deleted" || acquired.next === null;
     state.pageLoading = state.paging || state.loading;
+    state.retainedPreview = fetching && boundaryRead?.retainedPreview &&
+        !boundaryRead.signal.aborted
+      ? true
+      : undefined;
     state.session = state.info;
     state.revision++;
     if (state.recovering !== previousRecovery) {
@@ -901,6 +902,8 @@ export function createTranscript(
     result: TranscriptSuperseded,
     after?: () => Promise<void>,
   ): void {
+    // A superseded read may settle without admitting a successor.
+    if (!fetching && state.retainedPreview) setState(() => {});
     const key = transcriptInvalidationOwner({
       ...result.owner,
       version: result.version,
@@ -1590,11 +1593,28 @@ export function createTranscript(
       void reacquireNewest("open");
     }
   };
-  const seedHeld = (held: HeldMessageWindow) => {
+  const seedHeld = (
+    held: HeldMessageWindow,
+    pending: NonNullable<typeof boundaryRead>,
+  ) => {
     if (
-      !fetching || hasBaseline || view === "deleted" || !held.items.length ||
+      !fetching || view === "deleted" || !held.items.length ||
       held.items.some(({ sessionID }) => sessionID !== target.sessionID)
     ) return;
+    if (hasBaseline) {
+      // The boundary certifies a read-only preview of the accepted projection.
+      // Held bodies have no clock and cannot replace it or settle recovery.
+      if (
+        state.continuity === "missing" &&
+        state.messageIDs.some((id) =>
+          projection.committed(id) && projection.materialized(id)
+        )
+      ) {
+        pending.retainedPreview = true;
+        setState(() => {});
+      }
+      return;
+    }
     setState((draft) => {
       projection.reconcile(held.items);
       draft.content = attach(contentMetadata(draft.content));
@@ -2050,14 +2070,14 @@ export function createTranscript(
         }
         if (!coverage(frame.load)) return;
         if (
-          boundaryRead === pending && fetching && !hasBaseline &&
+          boundaryRead === pending && fetching &&
           pending.before === undefined && !frame.data.page &&
           frame.load.state === "loading" &&
           frame.load.generation === "pending" &&
           frame.load.revision === 0
         ) {
-          pending.replayStart = buffer.length;
-          if (frame.data.held) seedHeld(frame.data.held);
+          if (!hasBaseline) pending.replayStart = buffer.length;
+          if (frame.data.held) seedHeld(frame.data.held, pending);
         }
         // Body pages are atomic. Progress cannot install partial source or retire
         // a content clock; only the coordinated page result can do that.

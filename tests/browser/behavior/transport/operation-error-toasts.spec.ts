@@ -11,6 +11,23 @@ import { scrollTranscript } from "../../pages/transcript.ts";
 import { newSessionInTask, seedSessionTask } from "../../pages/crumbs.ts";
 import type { RpcMethod } from "@otk/protocol";
 
+function finishWhileAway(frames: Awaited<ReturnType<typeof wire>>) {
+  const generation = [...frames.received].reverse().find((frame) =>
+    frame.t === "inbox.snapshot"
+  )?.generation;
+  expect(typeof generation).toBe("string");
+  const id = Date.now();
+  frames.fault({
+    t: "inbox.settlement",
+    generation,
+    revision: id,
+    values: [{
+      sessionID: "tstv1-core",
+      value: { id, outcome: "succeeded", live: true, unseen: true },
+    }],
+  });
+}
+
 test.describe("independent control", () => {
   test.use({ profile: "contract-messages-public-ui" });
   test("transport.rejected-select-control-has-no-inline-alert", {
@@ -110,6 +127,9 @@ test.describe("real operation owner", () => {
   test("transport.toast-frame-anchor-survives-shell-and-notification-changes", {
     tag: ["@transport", "@attention", "@isolated"],
   }, async ({ isolatedState: state, page }, info) => {
+    await page.addInitScript(() => {
+      document.hasFocus = () => false;
+    });
     const frames = await wire(page);
     await page.setViewportSize({ width: 1600, height: 900 });
     await state.controller.call("scenario", {
@@ -308,22 +328,11 @@ test.describe("real operation owner", () => {
     await expect(storageDetails).toBeFocused();
     await unchanged("middle card closed Details", mixed);
     frames.fault({ t: "storage", state: { degraded: false, gap: 2 } });
-    await expect(storage).toContainText("Storage is available again");
-    await unchanged(
-      "middle card text and lifetime replaced in place",
-      mixed,
-      "storage/local",
-    );
-    const beforeMiddleDismissal = await reading();
-    await storage.getByRole("button", {
-      name: "Dismiss notification",
-      exact: true,
-    }).click();
     await expect(storage).toHaveCount(0);
     await expect(stack.locator(".otk-toast-gap")).toHaveCount(1);
     await unchanged(
-      "middle dismissal preserves top and bottom rects",
-      beforeMiddleDismissal,
+      "silent recovery preserves top and bottom rects",
+      mixed,
       "storage/local",
     );
     await third.getByRole("button", {
@@ -336,14 +345,18 @@ test.describe("real operation owner", () => {
       "outer dismissal trims the gap without moving the bottom card",
     );
     frames.fault({ t: "storage", state: { degraded: false, gap: 3 } });
+    await expect(storage).toHaveCount(0);
+    finishWhileAway(frames);
+    const timed = cards.filter({ hasText: "Session done" });
+    await expect(timed).toBeVisible();
     await page.mouse.move(1, 1);
     await editor.focus();
     await page.clock.runFor(5999);
-    await expect(storage).toBeVisible();
-    await unchanged("storage timer running");
+    await expect(timed).toBeVisible();
+    await unchanged("attention timer running");
     await page.clock.runFor(101);
-    await expect(storage).toHaveCount(0);
-    await unchanged("storage timer expired");
+    await expect(timed).toHaveCount(0);
+    await unchanged("attention timer expired");
     await info.attach("frame-toast-rects", {
       body: JSON.stringify(samples),
       contentType: "application/json",
@@ -353,6 +366,9 @@ test.describe("real operation owner", () => {
   test("transport.operation-toast-theme-captures", {
     tag: ["@transport", "@isolated", "@visual"],
   }, async ({ isolatedState: state, page }, info) => {
+    await page.addInitScript(() => {
+      document.hasFocus = () => false;
+    });
     const frames = await wire(page);
     await page.setViewportSize({ width: 1280, height: 860 });
     await openSession(state, page, "tstv1-core");
@@ -408,9 +424,12 @@ test.describe("real operation owner", () => {
         t: "storage",
         state: { degraded: false, gap: index + 1 },
       });
-      const done = cards.filter({ hasText: "Storage is available again" });
+      await expect(cards.and(page.locator('[data-note="storage/local"]')))
+        .toHaveCount(0);
+      finishWhileAway(frames);
+      const done = cards.filter({ hasText: "Session done" });
       await expect(done).toBeVisible();
-      await capture(`${theme}-timed-info`);
+      await capture(`${theme}-timed-attention`);
       const box = (await done.boundingBox())!;
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
       await page.clock.runFor(6100);

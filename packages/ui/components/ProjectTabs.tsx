@@ -197,7 +197,6 @@ export default function ProjectTabs(props: {
   onSelectTask(id: TaskRecord["id"]): Promise<void>;
   onSelectDiscovered?(page?: boolean): Promise<boolean>;
   onFollow?(target: import("@otk/client").Selection): Promise<boolean>;
-  onAdded?(task: TaskRecord): void;
   taskEdit?(
     target: import("@otk/client").Selection,
   ): ReturnType<import("@otk/client").SessionActions["taskEdit"]>;
@@ -414,7 +413,6 @@ export default function ProjectTabs(props: {
         destination: choice,
         actions,
         signal: lifetime,
-        added: (task) => props.onAdded?.(task),
         follow: afterChoice,
       }),
       source ? "Moving session" : "Adding to task",

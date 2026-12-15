@@ -4,6 +4,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import type { wire } from "../../fixtures/wire.ts";
 import { messages, reply } from "../../pages/composer.ts";
+import { reloadOutboxProbeIndex } from "./reload-probe.ts";
 
 export async function expectForwardedPromptHandoff(
   state: TestState,
@@ -25,26 +26,28 @@ export async function expectForwardedPromptHandoff(
         ),
       messageID,
     );
-  const exactStatus = () =>
+  const exactReconcile = () =>
     frames.held.findIndex(({ frame, request }) =>
-      frame.t === "request.result" &&
-      request?.method === "session.outbox.status" &&
-      request.params?.sessionID === sessionID &&
-      request.params.messageID === messageID
+      reloadOutboxProbeIndex(frame, request, sessionID, messageID) >= 0
     );
-  await expect.poll(exactStatus).toBeGreaterThanOrEqual(0);
+  await expect.poll(exactReconcile).toBeGreaterThanOrEqual(0);
   await expect(entry).toContainText(text);
   expect(await browserOwnsPrompt()).toBe(true);
   const node = await entry.elementHandle();
-  const [status] = frames.held.splice(exactStatus(), 1);
-  expect(status.frame.outcome).toMatchObject({
-    ok: true,
-    result: { state: "forwarded" },
-  });
-  status.deliver();
+  const [receipt] = frames.held.splice(exactReconcile(), 1);
+  const index = reloadOutboxProbeIndex(
+    receipt.frame,
+    receipt.request,
+    sessionID,
+    messageID,
+  );
+  const outcome = receipt.frame.outcome as { ok: boolean; result?: unknown[] };
+  expect(outcome.ok).toBe(true);
+  expect(outcome.result?.[index]).toMatchObject({ state: "settled" });
+  receipt.deliver();
   await expect.poll(browserOwnsPrompt).toBe(false);
   // D116/D117: body custody is keyed by the prompt ID, not the old RPC key.
-  // The status must not remove its projection while native history is parked.
+  // The receipt must not remove its projection while native history is parked.
   await expect(entry).toContainText(text);
   expect(await entry.evaluate((row, before) => row === before, node)).toBe(
     true,

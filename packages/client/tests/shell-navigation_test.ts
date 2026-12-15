@@ -1827,9 +1827,7 @@ Deno.test("D135 confirmFork confirms once through the stable reply boundary and 
       { sessionID: forkSource.sessionID, through: "last" },
     ]]);
     assertEquals(f.session.state.selection?.sessionID, "tstv1-fork");
-    assertEquals(f.reports.map((report) => report.title), [
-      'Forked from "Source"',
-    ]);
+    assertEquals(f.reports, []);
     assertEquals(f.drafts.get("local/tstv1-fork").input, "");
     assertEquals(f.drafts.get("local/tstv1-selected").input, "Keep me");
     const held = Promise.withResolvers<unknown>();
@@ -1846,11 +1844,7 @@ Deno.test("D135 confirmFork confirms once through the stable reply boundary and 
     held.resolve(shellInfo("tstv1-late-fork"));
     await pending;
     assertEquals(f.session.state.selection?.sessionID, "tstv1-other");
-    assertEquals(f.reports.map((report) => report.title), [
-      'Forked from "Source"',
-      'Forked from "Source"',
-    ]);
-    assert(f.reports[0].occurrence !== f.reports[1].occurrence);
+    assertEquals(f.reports, []);
   } finally {
     f.stop();
   }

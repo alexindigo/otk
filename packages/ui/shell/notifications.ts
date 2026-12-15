@@ -20,7 +20,6 @@ import {
   oldestPermission,
   operationFailure,
   operationFailureNote,
-  operationNotice,
   type OperationReport,
   type OperationReportPort,
   permissionNoteDetail,
@@ -635,7 +634,6 @@ export function applicationNotifications(input: {
     badge: badge.update,
     os,
     update,
-    info: (text: string) => report(operationNotice("info", text)),
     report,
     error: fail,
     send(target: Selection, id: string, feedback?: SendNotice) {
@@ -655,12 +653,13 @@ export function applicationNotifications(input: {
         sendActions.set(args, action);
         return [{ label: action.label, command: "send.notice.action", args }];
       });
+      if (!actions.length) return;
       hub.publish({
         id: key,
-        kind: "info",
+        kind: "conflict",
         title: feedback.text,
         dismissOnView: false,
-        lifetime: actions.length > 0 ? "sticky" : undefined,
+        lifetime: "sticky",
         actions,
       });
     },
