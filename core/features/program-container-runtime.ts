@@ -82,7 +82,7 @@ export const unavailableContainer = (cause: unknown) =>
   );
 
 // Match the Docker registration default for InstancePorts.readyTimeout
-// (packages/harness-opencode-docker/instance.ts:166-176, 763-774).
+// (packages/containers/instance.ts:166-176, 763-774).
 const startServingTimeoutMs = 60_000;
 
 export async function awaitServing(
@@ -143,6 +143,7 @@ export class ProgramContainerRuntime {
     ) => Promise<Managed>,
     readonly diagnostic?: DiagnosticSink,
     readonly pathPort?: ContainerPathsPort,
+    readonly readPlaceEpoch?: (place: string) => number | undefined,
   ) {
     this.#templates = templates;
     if (activeTemplate) this.#status = "starting";
@@ -420,6 +421,25 @@ export class ProgramContainerRuntime {
       return "needs-recovery";
     }
     return id ? this.#profiles.get(id)?.instance.container?.status : undefined;
+  }
+
+  /** Projection only: unmaterialized targets never acquire a runtime here. */
+  places(
+    profiles: readonly ExecutionProfile[],
+  ): import("@otk/protocol").PlaceProjection[] {
+    const places: import("@otk/protocol").PlaceProjection[] = [];
+    for (const profile of profiles) {
+      if (!profile.instance) continue;
+      places.push({
+        id: profile.key,
+        label: profile.label,
+        kind: "container",
+        status: this.statusFor(profile.key) ?? profile.status,
+        epoch: this.readPlaceEpoch?.(profile.key) ?? 0,
+        ...(profile.failure ? { problem: profile.failure } : {}),
+      });
+    }
+    return places;
   }
 
   /** Projection only: unmaterialized targets never acquire a runtime here. */

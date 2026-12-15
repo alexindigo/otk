@@ -7,7 +7,7 @@ import {
   createDockerHarness,
   dockerConfig,
   SHIPPED_TEMPLATE,
-} from "@otk/harness-opencode-docker";
+} from "@otk/containers";
 import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
 import { startApplication } from "../../application.ts";
 import { InstanceRegistry } from "../../core/instances.ts";

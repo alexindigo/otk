@@ -2,7 +2,7 @@
 import { assertEquals } from "@std/assert";
 import { nodes, parse, property } from "./syntax.ts";
 
-const docker = "packages/harness-opencode-docker";
+const docker = "packages/containers";
 const owner = "tcp-routes.ts";
 
 function routeBypasses(source: string, path: string): string[] {

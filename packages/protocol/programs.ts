@@ -183,6 +183,15 @@ export interface CollectionProjectionReceipt {
     order?: ProjectOrderFrame;
   };
 }
+export interface PlaceProjection {
+  id: string;
+  label: string;
+  kind: string;
+  status: string;
+  epoch: number;
+  problem?: import("./requests.ts").PublicFailure;
+}
+
 export interface ProgramsFrame {
   t: "programs";
   revision: number;
@@ -193,6 +202,7 @@ export interface ProgramsFrame {
   containerSettings?: ProgramContainerSettings;
   execution?: readonly ExecutionState[];
   profiles?: readonly ExecutionProfile[];
+  places?: readonly PlaceProjection[];
 }
 export interface ProgramCreate {
   name: string;

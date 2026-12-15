@@ -25,7 +25,7 @@ const allowed: Record<string, readonly string[]> = {
   "harness-antigravity-acp": ["contract"],
   "harness-opencode-v1": ["protocol", "content", "harness", "contract"],
   "harness-opencode-v2-server": ["protocol", "content", "harness", "contract"],
-  "harness-opencode-docker": ["harness", "protocol", "contract"],
+  containers: ["harness", "protocol", "contract"],
   store: [],
   signing: [],
   client: ["protocol"],
@@ -1029,7 +1029,7 @@ Deno.test("final application entries compose public kit modules and keep reflect
       "@otk/contract",
       "@otk/harness-opencode-v1",
       "@otk/harness-opencode-v2-server",
-      "@otk/harness-opencode-docker",
+      "@otk/containers",
       "@otk/protocol",
       "@otk/signing", // Main injects the signing port; Docker has no signing-package edge.
     ],
@@ -1123,7 +1123,7 @@ Deno.test("docker harness has a single Podman process boundary", async () => {
       }
     }
   }
-  assertEquals([...owners], ["packages/harness-opencode-docker/podman.ts"]);
+  assertEquals([...owners], ["packages/containers/podman.ts"]);
 });
 
 Deno.test("theme registry and paint engine stay independent of concrete palette data, host persistence and highlight work", async () => {

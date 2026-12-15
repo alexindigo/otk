@@ -4,7 +4,7 @@ import type { SessionID } from "@otk/contract";
 import type { HarnessSink, TranscriptIngress } from "@otk/harness";
 import {
   createReportBridge,
-  legacyStateFor,
+  harnessStatusFor,
   messageFactToMessage,
   partFactToPart,
   requestFactToOp,
@@ -19,8 +19,10 @@ const other = "tstv1-b" as SessionID;
 function fixture() {
   const calls: unknown[][] = [];
   const sink = {
-    connection: function connection(state) {
-      calls.push(["connection", state]);
+    connection: function connection(state, problem) {
+      calls.push(
+        problem ? ["connection", state, problem] : ["connection", state],
+      );
     },
     error: function error(value) {
       calls.push(["error", value]);
@@ -122,7 +124,7 @@ function fixture() {
   return { bridge, stream, calls, advance };
 }
 
-Deno.test("status maps state, problem, and capabilities through the legacy sink", function testStatus() {
+Deno.test("unavailable reports publish problems without raising errors", function testStatus() {
   const { bridge, calls } = fixture();
   bridge.status({ state: "unavailable", capabilities: ["prompt.send"] });
   bridge.status({
@@ -131,11 +133,12 @@ Deno.test("status maps state, problem, and capabilities through the legacy sink"
   });
   bridge.status({ state: "connected", problem: null });
   assertEquals(calls, [
-    ["connection", "reconnecting"],
-    ["error", { code: "unavailable", message: "Not available here" }],
+    ["connection", "unavailable", {
+      code: "unavailable",
+      text: "Not available here",
+    }],
     ["capabilities"],
-    ["connection", "reconnecting"],
-    ["error", { code: "stale", message: "Retrying" }],
+    ["connection", "unavailable", { code: "stale", text: "Retrying" }],
     ["connection", "connected"],
   ]);
 });
@@ -608,12 +611,12 @@ Deno.test("the bridge logs missing permission options once per request", functio
   );
 });
 
-Deno.test("unknown and unavailable states fall back without changing the wire state", function testLegacyState() {
-  assertEquals(legacyStateFor({ state: "future.state" }), {
-    state: "reconnecting",
-    error: { code: "unknown-status", message: "Not available here" },
+Deno.test("future statuses map to unavailable and keep an explicit reason", function testHarnessStatus() {
+  assertEquals(harnessStatusFor({ state: "future.state" }), {
+    state: "unavailable",
+    problem: { code: "unknown-status", text: "Not available here" },
   });
-  assertEquals(legacyStateFor({ state: "connecting", problem: null }), {
+  assertEquals(harnessStatusFor({ state: "connecting", problem: null }), {
     state: "connecting",
     error: undefined,
   });

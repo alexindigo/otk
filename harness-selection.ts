@@ -22,7 +22,7 @@ import {
   type LoadedContainerTemplate,
   NeedsRecovery,
   recordedDockerConfig,
-} from "@otk/harness-opencode-docker";
+} from "@otk/containers";
 import { OTHER_CONTAINER_PROGRAM } from "@otk/protocol";
 
 type StockHarnessSelection =

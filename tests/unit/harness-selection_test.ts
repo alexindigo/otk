@@ -5,10 +5,7 @@ import {
   selectStartupHarness,
 } from "../../harness-selection.ts";
 import { cfg } from "../support/config.ts";
-import {
-  loadContainerTemplates,
-  SHIPPED_TEMPLATE,
-} from "@otk/harness-opencode-docker";
+import { loadContainerTemplates, SHIPPED_TEMPLATE } from "@otk/containers";
 
 Deno.test("auto falls back only for an absent registration; bad registrations never probe V1", async () => {
   const root = await Deno.makeTempDir();

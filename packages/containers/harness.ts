@@ -52,7 +52,6 @@ export function createDockerHarness(
 } {
   const { config, statePath, makeInner } = options;
   let capabilitySink: HarnessSink | undefined;
-  let epoch = 0;
   let place: ContainerStart | undefined;
   function environmentView(owner: string) {
     if (!place) return;
@@ -71,17 +70,10 @@ export function createDockerHarness(
   );
   const instance = new DockerInstance(config, {
     ...options,
-    status: function status(status, cause) {
-      if (status !== "running") {
-        place = undefined;
-        callbacks.stop();
-      } else {
-        const container = instance.runningContainerID;
-        if (container && place?.container !== container) {
-          place = { container, epoch: ++epoch };
-        }
-      }
-      options.status?.(status, cause);
+    status: function status(status, cause, start) {
+      place = start;
+      if (status !== "running") callbacks.stop();
+      options.status?.(status, cause, start);
       capabilitySink?.capabilitiesChanged?.();
     },
   });

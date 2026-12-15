@@ -29,9 +29,10 @@ import type {
   TextPartIdentity,
   TranscriptIngress,
 } from "@otk/harness";
-import { promptTextBlocks } from "@otk/protocol";
+import { knownHarnessState, promptTextBlocks } from "@otk/protocol";
 import type {
   ContentOp,
+  HarnessProblem,
   HarnessState,
   Message,
   Part,
@@ -426,35 +427,29 @@ export function requestFactToOp(
   }
 }
 
-/** Interim mapping, plan 1ab addendum 2. Step 2 adds unavailable to the wire. */
-export function legacyStateFor(
+export function harnessStatusFor(
   report: StatusReport,
-): { state?: HarnessState; error?: { code: string; message: string } } {
+): {
+  state?: HarnessState;
+  problem?: HarnessProblem;
+  error?: { code: string; message: string };
+} {
   const { state, problem } = report;
-  const error = problem
-    ? { code: problem.code, message: problem.text }
-    : undefined;
-  switch (state) {
-    case undefined:
-      return { state: undefined, error };
-    case "connecting":
-      return { state: "connecting", error };
-    case "connected":
-      return { state: "connected", error };
-    case "reconnecting":
-      return { state: "reconnecting", error };
-    case "unavailable":
-      return {
-        state: "reconnecting",
-        error: error ?? { code: "unavailable", message: "Not available here" },
-      };
-    default:
-      return {
-        state: "reconnecting",
-        error: error ??
-          { code: "unknown-status", message: "Not available here" },
-      };
+  const known = state === undefined ? undefined : knownHarnessState(state);
+  if (known === "unavailable") {
+    return {
+      state: known,
+      problem: {
+        code: problem?.code ??
+          (state === known ? "unavailable" : "unknown-status"),
+        text: problem?.text ?? "Not available here",
+      },
+    };
   }
+  return {
+    state: known,
+    error: problem ? { code: problem.code, message: problem.text } : undefined,
+  };
 }
 
 interface TrackedPart {
@@ -609,12 +604,14 @@ export function createReportBridge(
       log({ report: "close", stream, error });
     }
   }
-  function statusState(input: StatusReport): ReturnType<typeof legacyStateFor> {
-    const result = legacyStateFor(input);
-    if (result.state) sink.connection(result.state);
+  function statusState(
+    input: StatusReport,
+  ): ReturnType<typeof harnessStatusFor> {
+    const result = harnessStatusFor(input);
+    if (result.state) sink.connection(result.state, result.problem);
     return result;
   }
-  function statusProblem(result: ReturnType<typeof legacyStateFor>): void {
+  function statusProblem(result: ReturnType<typeof harnessStatusFor>): void {
     if (result.error) sink.error?.(result.error);
   }
   function statusCapabilities(values: readonly string[] | undefined): void {

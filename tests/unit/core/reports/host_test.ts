@@ -39,8 +39,10 @@ function fixture(
   });
   const sink: HarnessSink = {
     retainedSessions: [id],
-    connection(state) {
-      calls.push(["connection", state]);
+    connection(state, problem) {
+      calls.push(
+        problem ? ["connection", state, problem] : ["connection", state],
+      );
     },
     error(error) {
       calls.push(["error", error]);
@@ -331,15 +333,18 @@ Deno.test("host treats absent checks as present but refuses missing and unknown 
     const { harness, calls, sink } = fixture({ state, text: "Proof missing" });
     await harness.core.start(sink);
     await harness.core.stop();
-    assertEquals(calls, [["check", { environment, settings }], [
-      "connection",
-      "reconnecting",
-    ], ["error", {
-      code: state === "missing"
-        ? "dependency-missing"
-        : "dependency-check-unknown",
-      message: "Proof missing",
-    }]]);
+    assertEquals(calls, [
+      ["check", { environment, settings }],
+      ...(state === "missing"
+        ? [["connection", "unavailable", {
+          code: "dependency-missing",
+          text: "Proof missing",
+        }]]
+        : [["connection", "reconnecting"], ["error", {
+          code: "dependency-check-unknown",
+          message: "Proof missing",
+        }]]),
+    ]);
   }
 });
 

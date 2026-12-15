@@ -9,6 +9,7 @@ import {
   type ServiceConfig,
 } from "./core/mod.ts";
 import {
+  type PlaceEpochsStore,
   type ProfileInstancesStore,
   readProgramContainer,
   startApplication,
@@ -58,7 +59,7 @@ import {
   TemplatePathEditError,
   validateContainerPaths,
   writeTemplatePaths,
-} from "@otk/harness-opencode-docker";
+} from "@otk/containers";
 import {
   type ExecutionScope,
   instanceLabel,
@@ -246,6 +247,7 @@ export async function start(
     InstanceDescriptor | ProfileAdapterDescriptor
   >;
   let profileInstances: ProfileInstancesStore;
+  let placeEpochs: PlaceEpochsStore;
   let signing: SigningBroker;
   let signingUid: number;
   function bindProfile(profile: DockerProfile, recorded = false) {
@@ -256,6 +258,7 @@ export async function start(
       config: descriptor.docker,
       statePath: cfg.state.path,
       attachOnly: true,
+      recordPlaceEpoch: placeEpochs.record.bind(placeEpochs),
       async initialConfig() {
         const choice = findTemplate(profile.templateSnapshot.name);
         const overrides = programContainers.pathOverrides({
@@ -413,6 +416,9 @@ export async function start(
       },
       diagnostic,
       pathPort,
+      function readEpoch(place) {
+        return placeEpochs?.get(place);
+      },
     );
   function v2(instance: Exclude<InstanceDescriptor, { kind: "opencode-v1" }>) {
     const { native } = instance;
@@ -603,6 +609,9 @@ export async function start(
     fromFileUrl(new URL("./web/dist/", import.meta.url)),
     {
       programContainers,
+      bindPlaceEpochs(epochs) {
+        placeEpochs = epochs;
+      },
       bindProfileInstances(store) {
         profileInstances = store;
         for (const profile of recorded) {

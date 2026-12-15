@@ -15,6 +15,8 @@ import {
   OtkDb,
   permissionMigrations,
   PermissionStore,
+  placeEpochsMigrations,
+  PlaceEpochsStore,
   pluginStorageMigrations,
   PluginStore,
   Prefs,
@@ -125,7 +127,7 @@ import { PlacementResolver, selectCreateInstance } from "./core/placement.ts";
 import { unavailableContainer } from "./core/features/program-container-runtime.ts";
 import type { StartupPhase } from "./core/startup-phases.ts";
 
-export type { ProfileInstancesStore };
+export type { PlaceEpochsStore, ProfileInstancesStore };
 
 /** Read startup policy before selecting a backend; release before serving opens storage. */
 export function readProgramContainer(cfg: ServiceConfig, program: string) {
@@ -152,6 +154,7 @@ export async function startApplication(
     environment?: Readonly<Record<string, string>>;
     programContainers?: ProgramContainerRuntime;
     bindProfileInstances?: (instances: ProfileInstancesStore) => void;
+    bindPlaceEpochs?: (epochs: PlaceEpochsStore) => void;
     phase?: StartupPhase;
     signingBroker?: (broker: SigningBroker) => Promise<void>;
   } = {},
@@ -183,6 +186,7 @@ export async function startApplication(
       projectsMigrations,
       programsMigrations,
       profileInstancesMigrations,
+      placeEpochsMigrations,
       checkoutsMigrations,
       signingMigrations,
       tasksMigrations,
@@ -204,6 +208,7 @@ export async function startApplication(
       diagnostic: (message) => diagnostic("info", message),
     });
     options.phase?.("otk-store-open-migrated");
+    options.bindPlaceEpochs?.(new PlaceEpochsStore(store));
     options.bindProfileInstances?.(new ProfileInstancesStore(store));
     const index = options.index ?? new IndexStore();
     const ownership = new OwnershipMap(new SessionOwners(store), diagnostic);

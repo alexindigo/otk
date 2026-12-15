@@ -76,6 +76,47 @@ async function setup(runtime?: ProgramContainerRuntime) {
 const other = { kind: "other", id: "other" } as const;
 const mode = ["inherit", "host", "container"] as const;
 
+Deno.test("the place projection has one recorded identity per materialized container", function placeProjection() {
+  const runtime = new ProgramContainerRuntime(
+    "fixture",
+    [],
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    function epoch(place) {
+      assertEquals(place, "work");
+      return 4;
+    },
+  );
+  const profile = {
+    key: "work",
+    instance: "work",
+    label: "Workspace",
+    template: "fixture",
+    templateLabel: "Fixture",
+    scope: other,
+    scopes: [other],
+    status: "stopped" as const,
+    sessions: 0,
+    controls: true,
+  };
+  assertEquals(
+    runtime.places([profile, {
+      ...profile,
+      key: "pending",
+      instance: undefined,
+    }]),
+    [{
+      id: "work",
+      label: "Workspace",
+      kind: "container",
+      status: "stopped",
+      epoch: 4,
+    }],
+  );
+});
+
 test("effectiveProgram derives only when the choice is empty and auto is on", () => {
   const unexpectedOwnerLookup = () => {
     throw new Error("Unexpected owner lookup");

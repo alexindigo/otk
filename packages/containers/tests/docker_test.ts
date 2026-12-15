@@ -2,6 +2,7 @@
 import {
   assert,
   assertEquals,
+  assertMatch,
   assertRejects,
   assertStringIncludes,
 } from "@std/assert";
@@ -64,7 +65,11 @@ Deno.test("docker detaches and reattaches without another run", () =>
           return ok(JSON.stringify([{
             Id: newID,
             Config: { Labels: labels, Env: env },
-            State: { Status: "running", Running: true },
+            State: {
+              Status: "running",
+              Running: true,
+              StartedAt: "2026-12-11T19:00:00Z",
+            },
             Mounts: [{
               Type: "bind",
               Source: paths.home,
@@ -238,7 +243,11 @@ Deno.test("legacy Other reattaches to its original single-port launch without Po
               `OTK_OPENCODE_SERVER=${url}`,
             ],
           },
-          State: { Status: "running", Running: true },
+          State: {
+            Status: "running",
+            Running: true,
+            StartedAt: "2026-12-11T19:00:00Z",
+          },
           Mounts: [{
             Type: "bind",
             Source: paths.home,
@@ -785,7 +794,11 @@ function fakeContainer(config: Awaited<ReturnType<typeof dockerConfig>>) {
   const container = {
     Id: newID,
     Config: { Labels: {} as Record<string, string>, Env: [] as string[] },
-    State: { Status: "running", Running: true },
+    State: {
+      Status: "running",
+      Running: true,
+      StartedAt: "2026-12-11T19:00:00Z",
+    },
     Mounts: [{
       Type: "bind",
       Source: paths.home,
@@ -809,15 +822,27 @@ function fakeContainer(config: Awaited<ReturnType<typeof dockerConfig>>) {
         ),
         Env: (await Deno.readTextFile(paths.env)).trim().split("\n"),
       };
-      container.State = { Status: "running", Running: true };
+      container.State = {
+        Status: "running",
+        Running: true,
+        StartedAt: "2026-12-11T19:00:00Z",
+      };
       return ok(newID);
     }
     if (args[0] === "wait") return await whenAborted(opts?.signal);
     assertEquals(args.at(-1), container.Id);
     if (args[0] === "stop") {
-      container.State = { Status: "exited", Running: false };
+      container.State = {
+        ...container.State,
+        Status: "exited",
+        Running: false,
+      };
     } else if (args[0] === "start") {
-      container.State = { Status: "running", Running: true };
+      container.State = {
+        Status: "running",
+        Running: true,
+        StartedAt: "2026-12-11T19:01:00Z",
+      };
     } else if (args[0] === "rm") {
       assert(!container.State.Running);
       assertEquals(args, ["rm", container.Id]);
@@ -826,6 +851,97 @@ function fakeContainer(config: Awaited<ReturnType<typeof dockerConfig>>) {
     return ok();
   };
   return { container, runner, calls };
+}
+
+Deno.test("admission records the marker before publishing a view or starting the inner harness", function recordBeforeStart() {
+  return withFixture(verifyAdmissionEpoch);
+});
+
+async function verifyAdmissionEpoch(
+  { config }: Awaited<ReturnType<typeof fixture>>,
+) {
+  const fake = fakeContainer(config);
+  const events: unknown[][] = [];
+  const harness = createDockerHarness({
+    config,
+    statePath: config.data,
+    runner: fake.runner,
+    fetcher: () => Promise.resolve(info()),
+    releases,
+    recordPlaceEpoch(place, marker) {
+      events.push(["record", place, marker]);
+      return events.length;
+    },
+    status(status) {
+      if (status === "running") {
+        events.push(["running", harness.environmentView("test")?.epoch]);
+      }
+    },
+    log(level, message) {
+      if (
+        level === "warn" &&
+        message === "Could not read the container start marker"
+      ) {
+        events.push(["unknown"]);
+      }
+    },
+    makeInner() {
+      return inner({
+        start() {
+          events.push(["start", harness.environmentView("test")?.epoch]);
+          return Promise.resolve();
+        },
+      });
+    },
+  });
+  try {
+    await harness.core.start(sink);
+    assertEquals(events, [
+      ["record", config.instance, `${newID}@2026-12-11T19:00:00Z`],
+      ["running", 1],
+      ["start", 1],
+    ]);
+    await harness.stopContainer();
+    await harness.startContainer();
+    assertEquals(events.slice(3), [
+      ["record", config.instance, `${newID}@2026-12-11T19:01:00Z`],
+      ["running", 4],
+    ]);
+  } finally {
+    await harness.core.stop();
+  }
+  fake.container.State.StartedAt = "not a timestamp";
+  const reattached = new DockerInstance(config, {
+    runner: fake.runner,
+    fetcher: () => Promise.resolve(info()),
+    recordPlaceEpoch(place, marker) {
+      events.push(["record", place, marker]);
+      return events.length;
+    },
+    log(level, message) {
+      if (
+        level === "warn" &&
+        message === "Could not read the container start marker"
+      ) {
+        events.push(["unknown"]);
+      }
+    },
+    status(status, _cause, start) {
+      if (status === "running") events.push(["running", start?.epoch]);
+    },
+  });
+  try {
+    await reattached.start(new AbortController().signal);
+    assertEquals(events[5], ["unknown"]);
+    assertEquals(events[6]?.slice(0, 2), ["record", config.instance]);
+    assertMatch(
+      String(events[6]?.[2]),
+      new RegExp(`^${newID}@unknown-[0-9a-f-]+$`),
+    );
+    assertEquals(events.slice(7), [["running", 7]]);
+  } finally {
+    await reattached.stop();
+  }
 }
 
 async function recordedContainer(

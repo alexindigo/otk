@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { runPodman, SHIPPED_TEMPLATE } from "@otk/harness-opencode-docker";
+import { runPodman, SHIPPED_TEMPLATE } from "@otk/containers";
 import { OTHER_CONTAINER_PROGRAM } from "@otk/protocol";
 import { OtkDb, programsMigrations, ProgramStore } from "@otk/store";
 import { isAbsolute, join } from "@std/path";

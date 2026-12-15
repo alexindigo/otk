@@ -33,3 +33,8 @@
 .otk-execution-status:is([data-status="error"], [data-status="needs-recovery"]) .otk-execution-word {
   color: var(--otk-danger);
 }
+
+.otk-execution-status[data-status="unavailable"] .otk-execution-readout {
+  grid-column: 2;
+  color: var(--otk-fg-3);
+}

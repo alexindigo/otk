@@ -43,18 +43,11 @@ function notOwned(): ContractFailure {
 }
 
 function stale(): ContractFailure {
-  return rejected("stale-epoch", "This container has restarted");
+  return unavailable("stale-epoch", "This container has restarted");
 }
 
 function unavailable(code: string, text: string): ContractFailure {
   return { outcome: "unavailable", code, text };
-}
-
-function unsupported(): Promise<never> {
-  // Detached spawn and adoption belong to the step 2 container runtime.
-  return Promise.reject(
-    rejected("unsupported", "Not supported in this container yet"),
-  );
 }
 
 function execArgs(
@@ -199,6 +192,14 @@ export function containerEnvironmentView({
   function active(call: Call): void {
     call.signal.throwIfAborted();
     if (!current()) throw stale();
+  }
+
+  function unsupported(_input: unknown, call: Call): Promise<never> {
+    return Promise.resolve().then(function rejectUnsupported() {
+      active(call);
+      // Detached spawn and adoption belong to the later container runtime.
+      throw rejected("unsupported", "Not supported in this container yet");
+    });
   }
 
   async function readValue(

@@ -73,7 +73,11 @@ export type ConnectionLightState =
   | "error";
 /** Partial native outages must not read as a lost OTK transport. */
 export function unavailableHarnesses(connection?: ConnectionInput): string {
-  const targets = connection?.roster?.instances;
+  const targets = connection?.roster?.instances.filter(
+    function coversOutage(target) {
+      return target.status !== "unavailable";
+    },
+  );
   if (connection?.status !== "connected" || !targets || targets.length < 2) {
     return "";
   }
@@ -109,7 +113,10 @@ export function connectionState(
     connection.status === "reconnecting" ||
     connection.harness === "reconnecting"
   ) return "reconnecting";
-  if (connection.status === "connected" && connection.harness === "connected") {
+  if (
+    connection.status === "connected" &&
+    (connection.harness === "connected" || connection.harness === "unavailable")
+  ) {
     return "connected";
   }
   return "connecting";

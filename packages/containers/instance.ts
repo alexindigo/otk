@@ -43,6 +43,7 @@ import {
   validContainerID,
 } from "./snapshot.ts";
 import { VerificationUnavailable, verifyPodmanRead } from "./verification.ts";
+import type { ContainerStart } from "./environment-view.ts";
 
 const nativeDb = ".local/share/opencode/opencode.db";
 const nativeTmp = ".cache/opencode/tmp";
@@ -172,7 +173,12 @@ export interface InstancePorts {
   choosePort?: () => number;
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   log?: (level: "info" | "warn", message: string) => void;
-  status?: (status: DockerStatus, cause?: unknown) => void;
+  status?: (
+    status: DockerStatus,
+    cause?: unknown,
+    start?: ContainerStart,
+  ) => void;
+  recordPlaceEpoch?: (place: string, marker: string) => number;
   signing?: DockerSigning;
 }
 
@@ -189,7 +195,7 @@ async function exists(path: string): Promise<boolean> {
 interface ContainerInspection {
   Id: string;
   Config: { Labels: Record<string, string>; Env: string[] };
-  State: { Status: string; Running: boolean };
+  State: { Status: string; Running: boolean; StartedAt?: unknown };
   Mounts: { Type: string; Source: string; Destination: string; RW: boolean }[];
 }
 
@@ -829,7 +835,8 @@ export class DockerInstance {
         await this.#save({ ...snapshot, stopped: false });
       }
       signal.throwIfAborted();
-      await this.#ready(snapshot, registration);
+      const start = await this.#recordPlaceStart(snapshot, signal);
+      await this.#ready(snapshot, registration, start);
     } catch (error) {
       // A recovery failure can leave the harness running without a later stop.
       await this.#closeSigning().catch((cleanup) => this.#warn(cleanup));
@@ -837,13 +844,47 @@ export class DockerInstance {
     }
   }
 
-  async #ready(snapshot: LaunchSnapshot, registration: string): Promise<void> {
+  async #recordPlaceStart(
+    snapshot: LaunchSnapshot,
+    signal: AbortSignal,
+  ): Promise<ContainerStart | undefined> {
+    const record = this.#ports.recordPlaceEpoch;
+    if (!record) return;
+    const id = snapshot.id!;
+    let inspected: ContainerInspection | undefined;
+    try {
+      inspected = await this.#inspect(id, signal);
+    } catch {
+      signal.throwIfAborted();
+    }
+    if (inspected && (inspected.Id !== id || !inspected.State?.Running)) {
+      throw new VerificationUnavailable("Container changed before admission");
+    }
+    const startedAt = inspected?.State?.StartedAt;
+    let witness: string;
+    if (typeof startedAt === "string" && Date.parse(startedAt) >= 0) {
+      witness = startedAt;
+    } else {
+      this.#ports.log?.("warn", "Could not read the container start marker");
+      witness = `unknown-${crypto.randomUUID()}`;
+    }
+    return {
+      container: id,
+      epoch: record(this.#config.instance, `${id}@${witness}`),
+    };
+  }
+
+  async #ready(
+    snapshot: LaunchSnapshot,
+    registration: string,
+    start?: ContainerStart,
+  ): Promise<void> {
     // The stock adapter and the lazy digest worker only see a registration
     // after this process has verified ownership and authenticated the peer.
     await writePrivate(this.#paths.activeServiceFile, registration);
     const cfg = snapshot.config;
     this.#port = snapshot.port;
-    this.#ports.status?.("running");
+    this.#ports.status?.("running", undefined, start);
     this.#ports.log?.(
       "info",
       `${this.#name} (${cfg.label}): image=${cfg.image} port=${snapshot.port} data=${cfg.data}; Log in: ${

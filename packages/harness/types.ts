@@ -11,7 +11,7 @@ import type {
   TranscriptInvalidation,
 } from "@otk/protocol";
 import type { SessionMetadata } from "@otk/protocol";
-import type { HarnessState } from "@otk/protocol";
+import type { HarnessProblem, HarnessState } from "@otk/protocol";
 import type { SessionIndexView } from "./index.ts";
 export type {
   AgentsCapability,
@@ -41,7 +41,7 @@ export interface HarnessSink {
   readonly retainedSessions?: readonly string[];
   /** Unseen terminal identities needing historical delivery proof. */
   readonly retainedTerminalSessions?: readonly string[];
-  connection(state: HarnessState): void;
+  connection(state: HarnessState, problem?: HarnessProblem): void;
   capabilitiesChanged?(): void;
   /** Background failure with producer-selected safe copy; never a session error.
    * Original causes remain at the producer's diagnostic port. */

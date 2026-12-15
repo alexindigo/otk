@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import {
-  resolveDockerConfig,
-  SHIPPED_TEMPLATE,
-} from "@otk/harness-opencode-docker";
+import { resolveDockerConfig, SHIPPED_TEMPLATE } from "@otk/containers";
 import { describeInstance } from "../../harness-selection.ts";
 import { cfg } from "../support/config.ts";
 import composition from "../fixtures/adapter-composition.json" with {

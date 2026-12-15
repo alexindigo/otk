@@ -19,10 +19,11 @@ export const executionStatuses = {
   },
   "needs-recovery": { word: "Needs recovery", led: "error" },
   error: { word: "Couldn't start", led: "error" },
+  unavailable: { word: "Not available here", led: undefined },
   ready: { word: "Running", led: "connected", rail: "found" },
-} as const satisfies Record<ExecutionProfileStatus | "ready", {
+} as const satisfies Record<ExecutionProfileStatus | "ready" | "unavailable", {
   word: string;
-  led: "disconnected" | "connecting" | "connected" | "error";
+  led: "disconnected" | "connecting" | "connected" | "error" | undefined;
   rail?: "running" | "found";
   flow?: "start";
 }>;
@@ -42,9 +43,13 @@ export default function ExecutionStatus(props: {
       <Show
         when={rail()}
         fallback={
-          <span class="otk-execution-status-led">
-            <ExecutionLed state={status().led} />
-          </span>
+          <Show when={status().led}>
+            {(led) => (
+              <span class="otk-execution-status-led">
+                <ExecutionLed state={led()} />
+              </span>
+            )}
+          </Show>
         }
       >
         {(line) => (
