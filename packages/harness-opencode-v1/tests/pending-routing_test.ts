@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { type DigestPort, SessionIndex } from "@otk/harness";
+import { SessionIndex } from "@otk/harness";
 import type { ContentOp, SessionMetadata } from "@otk/protocol";
 import { registration } from "../registration.ts";
 import { sourceRef } from "../records.ts";
@@ -194,36 +194,10 @@ async function routedAdapter(
       return Promise.resolve({});
     },
   };
-  const digest: DigestPort = {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
+  const digest = {
     projects: () => Promise.resolve({ projects: [], hints: [] }),
     catalog: () => Promise.reject(new Error("No population catalog")),
-    hydrate() {
-      return Promise.reject(new Error("Routing reentered the private worker"));
-    },
-    read: ((kind) => {
-      // The first question list establishes its directory inventory authority.
-      assertEquals(kind, "catalog.questions");
-      return Promise.resolve([{
-        id: "question",
-        sessionID: child.id,
-        questions: [{
-          header: "Choice",
-          text: "Continue?",
-          options: [{ label: "Yes", description: "Continue" }],
-          multiple: false,
-          custom: true,
-        }],
-      }]);
-    }) as DigestPort["read"],
-    detail: () => Promise.reject(new Error("No usage demand")),
     transcriptMetadata: () => Promise.reject(new Error("No transcript demand")),
-    observe() {},
-    scope() {},
-    release() {},
-    deleted: () => Promise.resolve(),
-    deleteIntent: () => Promise.resolve(),
   };
   let stream!: ReadableStreamDefaultController<Uint8Array>, ready = false;
   const config = cfg();
@@ -233,6 +207,20 @@ async function routedAdapter(
       const path = new URL(String(input)).pathname;
       if (path === "/global/health") {
         return Promise.resolve(Response.json({ version: "1.18.34" }));
+      }
+      if (path === "/question") {
+        // The first question list establishes its directory inventory authority.
+        return Promise.resolve(Response.json([{
+          id: "question",
+          sessionID: ids.decode(child.id),
+          questions: [{
+            header: "Choice",
+            question: "Continue?",
+            options: [{ label: "Yes", description: "Continue" }],
+            multiple: false,
+            custom: true,
+          }],
+        }]));
       }
       if (path === "/session/parent" || path === "/session/child") {
         if (unavailable) {

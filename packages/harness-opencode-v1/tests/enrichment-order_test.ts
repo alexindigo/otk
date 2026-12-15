@@ -6,7 +6,7 @@ import { test } from "../../../tests/support/resources.ts";
 import { registration } from "../registration.ts";
 import type { Envelope } from "../types.ts";
 import type { ContentOp } from "@otk/protocol";
-import type { DigestPort, ProviderReadPort } from "@otk/harness";
+import type { ProviderReadPort } from "@otk/harness";
 import { History } from "../history.ts";
 import { mapIndex } from "../map.ts";
 import type { Session } from "../types.ts";
@@ -46,26 +46,14 @@ test("accepted deletion retires optional reads before its digest acknowledgement
     title: "Deleted",
     time: { created: 1, updated: 1 },
   };
-  const digest: DigestPort = {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
+  const digest = {
     catalog: () =>
       Promise.resolve({
         entries: [mapIndex(session)],
         authoritative: true,
         hints: [],
       }),
-    observe() {},
-    scope() {},
-    release() {},
-    deleted: () => Promise.reject(new Error("Unexpected adapter deletion")),
-    detail: () => Promise.reject(new Error("Unexpected detail")),
     transcriptMetadata: () => Promise.reject(new Error("Unexpected metadata")),
-    deleteIntent: () => Promise.resolve(),
-    read: ((kind) => {
-      if (kind === "catalog.agents") return Promise.resolve([]);
-      return Promise.reject(new Error(`Unexpected read ${kind}`));
-    }) as DigestPort["read"],
   };
   let feed!: ReadableStreamDefaultController<Uint8Array>;
   const config = cfg();
@@ -77,6 +65,7 @@ test("accepted deletion retires optional reads before its digest acknowledgement
       if (path === "/global/health") {
         return Promise.resolve(Response.json({ version: "1.18.34" }));
       }
+      if (path === "/agent") return Promise.resolve(Response.json([]));
       if (path === "/session/ses_deleted/message/msg_deleted") {
         clockSignal = init?.signal ?? undefined;
         return clock.promise;
@@ -107,8 +96,8 @@ test("accepted deletion retires optional reads before its digest acknowledgement
     undefined,
     undefined,
     {
-      scope: digest.scope,
-      release: digest.release,
+      scope() {},
+      release() {},
       observeRemoval() {
         deleting = true;
         return deletion.promise;

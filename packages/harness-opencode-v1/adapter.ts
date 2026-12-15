@@ -347,8 +347,7 @@ export class OpencodeV1Adapter implements Adapter {
   #permissions = new Map<string, PendingPermission>();
   #questions: PendingQuestions;
   readonly catalogs: DirectoryCatalogs;
-  #catalogExecutor?: CatalogExecutor;
-  #catalogReads: import("@otk/harness").ProviderReadPort;
+  readonly #catalogExecutor: CatalogExecutor;
   #clocks: MessageClocks;
   #selectionIntents = new SelectionIntents();
   #revertReads = new Map<string, AbortController>();
@@ -404,8 +403,6 @@ export class OpencodeV1Adapter implements Adapter {
         DigestPort,
         | "admission"
         | "projects"
-        | "read"
-        | "release"
         | "transcriptMetadata"
       >
       & Partial<Pick<DigestPort, "catalog">>,
@@ -419,7 +416,7 @@ export class OpencodeV1Adapter implements Adapter {
       fetcher,
       undefined,
       cfg.admission || !digest
-        ? (signal, lane) => this.#catalogExecutor!.admission(signal, lane)
+        ? (signal, lane) => this.#catalogExecutor.admission(signal, lane)
         : digest.admission?.bind(digest),
     );
     this.#questions = new PendingQuestions(
@@ -479,9 +476,6 @@ export class OpencodeV1Adapter implements Adapter {
       (id) => this.#directory(id),
       (id, message, directory) => this.#db.messageClock(id, message, directory),
     );
-    const compatibilityReads = digest ?? executor;
-    const catalogReads = cfg.admission ? executor : compatibilityReads;
-    this.#catalogReads = catalogReads;
     this.#clocks = new MessageClocks(
       executor,
       cfg.messages.recoverypending,
@@ -492,7 +486,7 @@ export class OpencodeV1Adapter implements Adapter {
       },
       (error) => this.diagnostic("warn", "message clock", error),
     );
-    this.catalogs = new DirectoryCatalogs(catalogReads, {
+    this.catalogs = new DirectoryCatalogs(executor, {
       pending: cfg.catalogs.pending,
       requestms: cfg.harness.requestms,
       questions: this.#questions,
@@ -548,7 +542,7 @@ export class OpencodeV1Adapter implements Adapter {
       openText: (session, message, part) =>
         this.#textReports.openSource(session, message, part),
       policy: cfg.messages,
-      requested: () => this.#catalogExecutor?.requested(),
+      requested: () => executor.requested(),
       prefetch: (input, signal) =>
         executor.prefetch(
           signal,
@@ -584,7 +578,7 @@ export class OpencodeV1Adapter implements Adapter {
         ),
     });
     const listSessions: SessionListReader = async (input, signal) => {
-      const value = await this.#catalogReads.read("sessions.list", input, {
+      const value = await executor.read("sessions.list", input, {
         owner: `session-list:${crypto.randomUUID()}`,
         priority: "user",
         signal,
@@ -1388,7 +1382,7 @@ export class OpencodeV1Adapter implements Adapter {
     for (const [directory, owners] of byDirectory) {
       if (!this.#current(controller) || connection !== this.#connection) return;
       try {
-        const rows = await this.#catalogReads.read("activity.status", {
+        const rows = await this.#catalogExecutor.read("activity.status", {
           directory,
         }, {
           owner: JSON.stringify(["activity", directory, connection]),
@@ -1558,7 +1552,7 @@ export class OpencodeV1Adapter implements Adapter {
     this.#errors.reset();
     this.#transcript.release();
     await this.catalogs.stop();
-    await this.#catalogExecutor?.stop();
+    await this.#catalogExecutor.stop();
     this.#permissions.clear();
     this.#questions.clear();
     this.#questionFresh.clear();
@@ -2433,7 +2427,7 @@ export class OpencodeV1Adapter implements Adapter {
           | "catalog.questions",
       >(kind: K) => {
         try {
-          return await this.#catalogReads.read(kind, { directory }, options);
+          return await this.#catalogExecutor.read(kind, { directory }, options);
         } catch (error) {
           if (!this.#current(controller)) return;
           this.diagnostic(
@@ -2969,7 +2963,7 @@ export class OpencodeV1Adapter implements Adapter {
       sink.session(entry);
     }
     if (type === "session.created" || type === "session.updated") {
-      this.#catalogExecutor?.invalidateSessionLists();
+      this.#catalogExecutor.invalidateSessionLists();
       if (typeof info?.id !== "string" || !info.id) {
         throw new Error(`Malformed ${type}: session id missing`);
       }
