@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { externalToolCommands } from "@otk/harness";
+import { type CredentialCommand, externalToolCommands } from "@otk/harness";
 
-export function hostExternalTools() {
+export function hostExternalTools(credentialCommand: CredentialCommand) {
   const home = Deno.env.get("HOME");
   if (!home?.startsWith("/")) return undefined;
-  return externalToolCommands(home, "host", hostToolStatus, (argv) => ({
-    argv,
-    cwd: home,
-  }));
+  return externalToolCommands(
+    home,
+    "host",
+    hostToolStatus,
+    (argv) => ({ argv, cwd: home }),
+    credentialCommand,
+  );
 }
 
 export async function hostClaudeStatus(

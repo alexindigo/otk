@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import type { Call, Process } from "@otk/contract";
-import { acpArgv, checkDependencies } from "../profile.ts";
+import { acpArgv, agyArgv, checkDependencies } from "../profile.ts";
 
 Deno.test("ACP launch uses the owned profile and passes only the existing sign-in environment", async function testPrivateProfileLaunch() {
   const home = await Deno.makeTempDir({
@@ -35,8 +35,8 @@ Deno.test("ACP launch uses the owned profile and passes only the existing sign-i
     assertEquals(nativeArgs, ["acp"]);
     assertEquals(env, {
       PATH: path,
-      HOME: home,
-      GEMINI_HOME: profile,
+      HOME: profile,
+      GEMINI_HOME: `${profile}/.gemini`,
       AGY_ACP_FORCE_FILE_STORAGE: "1",
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true",
       AGY_CLI_DISABLE_AUTO_UPDATE: "true",
@@ -94,3 +94,57 @@ Deno.test("ACP discovery distinguishes present, missing programs and a failed lo
     text: "Could not check Antigravity dependencies.",
   });
 });
+
+for (
+  const [location, profile] of [
+    ["HOME", 'pathlib.Path.home() / ".gemini"'],
+    ["GEMINI_HOME", 'pathlib.Path(os.environ["GEMINI_HOME"])'],
+  ]
+) {
+  Deno.test(`Antigravity probe and ACP see login credentials written via ${location}`, async function testLoginAndProbe() {
+    const home = await Deno.makeTempDir({
+      dir: Deno.env.get("TMPDIR"),
+      prefix: "agy-signin-",
+    });
+    async function run([program, ...args]: readonly [string, ...string[]]) {
+      const output = await new Deno.Command(program, {
+        args,
+        clearEnv: true,
+        env: { PATH: `${home}:/usr/bin:/bin`, HOME: home },
+      }).output();
+      const decoder = new TextDecoder();
+      assert(output.success, decoder.decode(output.stderr));
+      return decoder.decode(output.stdout).trim();
+    }
+    try {
+      await Deno.writeTextFile(
+        `${home}/agy`,
+        `#!/usr/bin/python3
+import json, os, pathlib, sys
+
+token = (${profile}) / 'antigravity-cli' / 'antigravity-oauth-token'
+if sys.argv[1:] == ['acp', '--login']:
+    token.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    token.write_text('fixture')
+elif sys.argv[1:] in (['usage', '--json'], ['acp']):
+    if not token.is_file() or token.read_text() != 'fixture':
+        sys.exit('Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.')
+    print(json.dumps({'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {'groups': []}}}))
+else:
+    sys.exit(2)
+`,
+        { mode: 0o700 },
+      );
+      assertEquals(await run(agyArgv("probe", home)), "signed-out");
+      await run(agyArgv("login", home));
+      assertEquals(await run(agyArgv("probe", home)), "signed-in");
+      await run(acpArgv(home));
+      await assertRejects(
+        () => Deno.stat(`${home}/.gemini`),
+        Deno.errors.NotFound,
+      );
+    } finally {
+      await Deno.remove(home, { recursive: true });
+    }
+  });
+}
