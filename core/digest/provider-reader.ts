@@ -291,25 +291,21 @@ export function createProviderReader(
           throw new Error("Reader cursor was replaced");
         }
         if (initial) {
-          try {
-            const page = await native.readerInitialScan!(
-              budget.items,
-              call.signal,
-              function sourceChanged() {
-                host.sourceChanged({
-                  reason: "native terminal source replaced",
-                });
-              },
-            );
-            call.signal.throwIfAborted();
-            const next = String(++position);
-            if (page.report) host.report({ ...page.report, cursor: next });
-            initial = !page.done;
-            return { cursor: next, done: page.done };
-          } catch (error) {
-            initial = false;
-            throw error;
-          }
+          const page = await native.readerInitialScan!(
+            budget.items,
+            call.signal,
+            function sourceChanged() {
+              host.sourceChanged({
+                reason: "native terminal source replaced",
+              });
+            },
+          );
+          call.signal.throwIfAborted();
+          const next = String(++position);
+          if (page.report) host.report({ ...page.report, cursor: next });
+          const completed = page.done && !!page.report?.complete;
+          initial = !completed;
+          return { cursor: next, done: page.done };
         }
         if (managedScan() && native.readerDeliveryScan) {
           const page = await native.readerDeliveryScan(

@@ -916,3 +916,29 @@ test("V2 resolves a reported request owner's scalar location without reading his
     await f.close();
   }
 });
+
+test("V2 reconnect resync validates cached facts against native state so stale location is not published", async () => {
+  const f = await fixture({
+    stored: [{
+      id: "ses_dispatch",
+      projectID: "project",
+      location: { directory: "/stale-dir" },
+      time: { created: 1, updated: 2, busy: 5 },
+    }],
+    retainedSessions: ["opcv2-ses_dispatch"],
+  });
+  try {
+    // Native session has moved to /fresh-dir while disconnected.
+    f.native.location = { directory: "/fresh-dir" };
+    f.closeStream();
+    await until(() =>
+      f.index.getMetadata("opcv2-ses_dispatch")?.directory === "/fresh-dir"
+    );
+    assertEquals(
+      f.index.getMetadata("opcv2-ses_dispatch")?.directory,
+      "/fresh-dir",
+    );
+  } finally {
+    await f.close();
+  }
+});

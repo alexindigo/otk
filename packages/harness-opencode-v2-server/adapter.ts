@@ -1580,13 +1580,28 @@ export class OpencodeV2ServerAdapter implements Adapter {
         this.diagnostic(error);
       }
       try {
-        const raw = cached ??
-          await readSessionActivity(client, id, signal, "background");
+        const live = await readSessionActivity(
+          client,
+          id,
+          signal,
+          "background",
+        );
+        const raw: SessionFacts = cached &&
+            millis(cached.time.idle) === millis(live.time.idle) &&
+            cached.runID === live.runID &&
+            cached.legacyAcknowledgement !== undefined
+          ? { ...live, legacyAcknowledgement: cached.legacyAcknowledgement }
+          : live;
         sessions.push(raw);
         if (raw.parentID) owners.add(raw.parentID);
       } catch (error) {
         signal.throwIfAborted();
-        this.diagnostic(error);
+        if (cached && !(error instanceof V2MissingSession)) {
+          sessions.push(cached);
+          if (cached.parentID) owners.add(cached.parentID);
+        } else {
+          this.diagnostic(error);
+        }
       }
     }
     signal.throwIfAborted();

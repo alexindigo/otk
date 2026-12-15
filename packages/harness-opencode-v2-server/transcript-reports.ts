@@ -88,6 +88,69 @@ export function nativePageSession(
   };
 }
 
+/** Align replyRanges and questionSteps with the mapped items' replyTo turn IDs. */
+export function alignedPageTurns(
+  items: readonly MappedMessage[],
+  boundaries: readonly NonNullable<MessagePageFacts["replyRanges"]>[number][],
+  questionSteps?: MessagePageFacts["questionSteps"],
+): {
+  replyRanges: NonNullable<MessagePageFacts["replyRanges"]>[number][];
+  questionSteps?: MessagePageFacts["questionSteps"];
+} {
+  const mappedTurnByMessage = new Map<string, string>();
+  const messagesByTurn = new Map<string, string[]>();
+  for (const item of items) {
+    if (item.role !== "assistant") continue;
+    const turnID = item.replyTo ?? item.id;
+    mappedTurnByMessage.set(item.id, turnID);
+    const list = messagesByTurn.get(turnID) ?? [];
+    list.push(item.id);
+    messagesByTurn.set(turnID, list);
+  }
+  const byTurn = new Map(boundaries.map((b) => [b.turnID, b]));
+  const result = new Map<
+    string,
+    NonNullable<MessagePageFacts["replyRanges"]>[number]
+  >();
+  for (const boundary of boundaries) {
+    const firstTurn = boundary.firstID
+      ? mappedTurnByMessage.get(boundary.firstID)
+      : undefined;
+    const lastTurn = boundary.lastID
+      ? mappedTurnByMessage.get(boundary.lastID)
+      : undefined;
+    const displaced = (firstTurn && firstTurn !== boundary.turnID) ||
+      (lastTurn && lastTurn !== boundary.turnID);
+    if (!displaced) result.set(boundary.turnID, boundary);
+  }
+  for (const [turnID, ids] of messagesByTurn) {
+    if (result.has(turnID)) continue;
+    const prior = byTurn.get(turnID);
+    const priorFirst = prior?.firstID &&
+        mappedTurnByMessage.get(prior.firstID) === turnID
+      ? prior.firstID
+      : undefined;
+    const priorLast = prior?.lastID &&
+        mappedTurnByMessage.get(prior.lastID) === turnID
+      ? prior.lastID
+      : undefined;
+    result.set(turnID, {
+      turnID,
+      firstID: priorFirst ?? ids[0],
+      lastID: priorLast ?? ids.at(-1),
+      complete: prior?.complete ?? false,
+    });
+  }
+  const remappedQuestions = questionSteps?.map((step) => {
+    const turnID = mappedTurnByMessage.get(step.messageID);
+    return turnID && turnID !== step.turnID ? { ...step, turnID } : step;
+  });
+  return {
+    replyRanges: [...result.values()],
+    ...(remappedQuestions ? { questionSteps: remappedQuestions } : {}),
+  };
+}
+
 /** Shape the native read value, not its legacy page projection. */
 export function nativePageResult(value: {
   items: readonly MappedMessage[];

@@ -98,6 +98,7 @@ import type { V2Event } from "./stream.ts";
 import { revertSession } from "./session-actions.ts";
 import { AgentColors } from "./agent-colors.ts";
 import {
+  alignedPageTurns,
   nativeMessageFact,
   nativePageResult,
   nativePageSession,
@@ -1619,9 +1620,9 @@ export class Transcript {
       });
       if (reads.length) {
         await Promise.all(reads);
-        signal.throwIfAborted();
       }
     }
+    signal.throwIfAborted();
     return this.#map(raw, id, context, terminal, fromRecovery, children);
   }
   #map(
@@ -2166,6 +2167,7 @@ export class Transcript {
       }
       let items: Message[] = [];
       for (const raw of page.items) {
+        signal.throwIfAborted();
         const context = facts!.contexts[raw.id];
         if (!context) {
           throw new HarnessError(
@@ -2372,6 +2374,11 @@ export class Transcript {
             { turnID, complete: false }
         );
         if (contract) {
+          const aligned = alignedPageTurns(
+            items,
+            replyRanges,
+            facts.questionSteps,
+          );
           return nativePageResult({
             items,
             older: older ?? undefined,
@@ -2379,8 +2386,8 @@ export class Transcript {
               ...session,
               revertCommitted: this.revertCommit.latest(id),
             },
-            questionSteps: facts.questionSteps,
-            replyRanges,
+            questionSteps: aligned.questionSteps,
+            replyRanges: aligned.replyRanges,
           });
         }
         const sealed = capture!.seal();
@@ -2458,34 +2465,42 @@ export class Transcript {
       ) throw new HarnessError("cursor-stale", "Message baseline was replaced");
       // Session notices belong to the baseline, not only its newest page.
       if (!token) owner.notices = notices;
-      // A metadata observation can replace raw while previews are in flight.
-      // Only cache a presentation derived from the still-current raw snapshot.
-      while (!owner.presentation) {
-        const raw = owner.raw;
-        const presentation = await revertSession(
-          this.reader.client(),
-          raw,
-          signal,
-        );
+      // A metadata observation can replace raw and clear owner.presentation
+      // while previews or the final revision read are in flight. Resolve the
+      // presentation and validate the revision together before returning.
+      let basePresentation: NonNullable<Baseline["presentation"]>;
+      for (;;) {
+        while (!owner.presentation) {
+          const raw = owner.raw;
+          const resolved = await revertSession(
+            this.reader.client(),
+            raw,
+            signal,
+          );
+          signal.throwIfAborted();
+          if (raw === owner.raw) owner.presentation = resolved;
+        }
+        const finalRevision = await this.requests.revision(id);
         signal.throwIfAborted();
-        if (raw === owner.raw) owner.presentation = presentation;
-      }
-      const finalRevision = await this.requests.revision(id);
-      signal.throwIfAborted();
-      if (
-        owner !== this.#baselines.get(id) ||
-        revision !== finalRevision
-      ) {
-        throw new HarnessError(
-          "cursor-stale",
-          "Retained message placement changed. Refresh messages.",
-        );
+        if (
+          owner !== this.#baselines.get(id) ||
+          revision !== finalRevision
+        ) {
+          throw new HarnessError(
+            "cursor-stale",
+            "Retained message placement changed. Refresh messages.",
+          );
+        }
+        if (owner.presentation) {
+          basePresentation = owner.presentation;
+          break;
+        }
       }
       if (!token && this.#subscriptions.has(id)) {
         this.#reports?.snapshot(id, items);
       }
       const presentation = {
-        ...owner.presentation,
+        ...basePresentation,
         revertCommitted: this.revertCommit.latest(id),
         ...(owner.notices
           ? {
@@ -2513,13 +2528,18 @@ export class Transcript {
         if (!token) this.#seedHistory(id, page.items.at(-1)?.id);
         this.#next(id, owner, page.next);
         if (contract) {
+          const aligned = alignedPageTurns(
+            items,
+            facts.metadata.boundaries,
+            facts.questionSteps,
+          );
           return nativePageResult({
             items,
             older: older ?? undefined,
             session: presentation,
             prompt,
-            questionSteps: facts.questionSteps,
-            replyRanges: facts.metadata.boundaries,
+            questionSteps: aligned.questionSteps,
+            replyRanges: aligned.replyRanges,
           });
         }
         return {

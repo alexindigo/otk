@@ -886,18 +886,50 @@ export class OpencodeV2DigestSink implements DigestSink {
     return { items };
   }
   /** Commit one bounded metadata page, then publish its new identities once. */
+  readonly #pendingCacheForgets = new Set<string>();
+  async #flushCacheForgets(signal: AbortSignal): Promise<void> {
+    if (
+      !this.#pendingCacheForgets.size || !this.readiness.records ||
+      !this.#client
+    ) {
+      return;
+    }
+    const cache = hydratedFacts(
+      this.readiness.records,
+      sessionFactsSource(this.#client.service),
+    );
+    for (const id of [...this.#pendingCacheForgets]) {
+      try {
+        await cache.forget(id, signal);
+        this.#pendingCacheForgets.delete(id);
+      } catch (error) {
+        signal.throwIfAborted();
+        this.storage.diagnostic(id, error);
+        break;
+      }
+    }
+  }
   async #remember(
     rows: readonly SessionMetadata[],
     signal: AbortSignal,
     apiFacts: readonly SessionFacts[] = [],
   ): Promise<void> {
     this.#check(signal);
+    await this.#flushCacheForgets(signal);
     if (this.readiness.records && this.#client && rows.length) {
-      const facts = this.#native?.facts(rows.map((row) => row.id)) ?? apiFacts;
-      await hydratedFacts(
-        this.readiness.records,
-        sessionFactsSource(this.#client.service),
-      ).remember(facts, signal);
+      const facts = (this.#native?.facts(rows.map((row) => row.id)) ?? apiFacts)
+        .filter((row) => !this.#pendingCacheForgets.has(ids.encode(row.id)));
+      if (facts.length) {
+        try {
+          await hydratedFacts(
+            this.readiness.records,
+            sessionFactsSource(this.#client.service),
+          ).remember(facts, signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          this.storage.diagnostic(undefined, error);
+        }
+      }
     }
     const added: DigestPublication[] = [];
     this.storage.transaction(() => {
@@ -1273,12 +1305,6 @@ export class OpencodeV2DigestSink implements DigestSink {
     metadata?: SessionMetadata,
   ): Promise<void> {
     if (connection === this.#connection) {
-      if (this.#client) {
-        await hydratedFacts(
-          this.readiness.records,
-          sessionFactsSource(this.#client.service),
-        ).forget(id, this.#lifetime.signal);
-      }
       this.#deliveryWork.set(id, {
         witnesses: new Map(),
         refresh: true,
@@ -1292,7 +1318,23 @@ export class OpencodeV2DigestSink implements DigestSink {
         ).run(id);
       });
     }
-    return this.#transcripts.deleted(connection, id, revision, metadata);
+    await this.#transcripts.deleted(connection, id, revision, metadata);
+    if (
+      connection === this.#connection && this.#client && this.readiness.records
+    ) {
+      this.#pendingCacheForgets.add(id);
+      try {
+        await hydratedFacts(
+          this.readiness.records,
+          sessionFactsSource(this.#client.service),
+        ).forget(id, this.#lifetime.signal);
+        this.#pendingCacheForgets.delete(id);
+      } catch (error) {
+        if (!this.#lifetime.signal.aborted) {
+          this.storage.diagnostic(id, error);
+        }
+      }
+    }
   }
   deleteIntent(
     id: string,

@@ -166,3 +166,130 @@ Deno.test("V2 SQL reads reuse proven registration generations and reprove replac
     await Deno.remove(root, { recursive: true });
   }
 });
+
+Deno.test("V2 hydrate and deleted isolate hydrated-facts cache failures from serving-index commits", async () => {
+  const root = await Deno.makeTempDir({ prefix: "v2-cache-fault-" });
+  const db = new DatabaseSync(root + "/native.db");
+  const store = new DatabaseSync(":memory:");
+  for (const migration of opencodeV2DigestMigrations.migrations) {
+    store.exec(await Deno.readTextFile(migration.sql));
+  }
+  db.exec(`
+    CREATE TABLE project(id TEXT, worktree TEXT);
+    INSERT INTO project VALUES ('p', '/repo');
+    CREATE TABLE session_v2(id TEXT, project_id TEXT, directory TEXT, parent_id TEXT,
+      time_created INTEGER, time_updated INTEGER, time_idle INTEGER, idle_outcome TEXT, title TEXT);
+    INSERT INTO session_v2 VALUES
+      ('ses_one', 'p', '/repo', NULL, 1, 2, NULL, NULL, 'One');
+    CREATE TABLE session_message(id TEXT, session_id TEXT, type TEXT, seq INTEGER,
+      time_created INTEGER, time_updated INTEGER, data TEXT);
+    CREATE TABLE session_part(message_id TEXT, session_id TEXT, ordinal INTEGER,
+      type TEXT, call_id TEXT, data TEXT);
+  `);
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === "/api/info") {
+        return Response.json({ version: "2.2.6", pid: 42 });
+      }
+      if (path === "/api/session/ses_one") {
+        return Response.json({
+          data: {
+            id: "ses_one",
+            projectID: "p",
+            location: { directory: "/repo" },
+            time: { created: 1, updated: 2 },
+            cost: 0,
+            tokens: {
+              input: 0,
+              output: 0,
+              reasoning: 0,
+              cache: { read: 0, write: 0 },
+            },
+          },
+        });
+      }
+      return Response.json([{ id: "p", canonical: "/repo" }]);
+    },
+  );
+  const file = root + "/service.json";
+  await Deno.writeTextFile(
+    file,
+    JSON.stringify({
+      url: `http://127.0.0.1:${server.addr.port}`,
+      version: "2.2.6",
+      pid: 42,
+    }),
+  );
+  const settings = cfg();
+  const written: string[] = [];
+  const deletedRows: string[] = [];
+  const diagnostics: unknown[] = [];
+  let failStorage = true;
+  const failingStorage: import("@otk/contract").Storage = {
+    get: () =>
+      failStorage
+        ? Promise.reject(new Error("record store unavailable"))
+        : Promise.resolve({}),
+    put: () =>
+      failStorage
+        ? Promise.reject(new Error("record store unavailable"))
+        : Promise.resolve({}),
+    delete: () =>
+      failStorage
+        ? Promise.reject(new Error("record store unavailable"))
+        : Promise.resolve({}),
+    scan: () =>
+      failStorage
+        ? Promise.reject(new Error("record store unavailable"))
+        : Promise.resolve({ items: [] }),
+    batch: () =>
+      failStorage
+        ? Promise.reject(new Error("record store unavailable"))
+        : Promise.resolve({}),
+  };
+  const sink = new OpencodeV2DigestSink(
+    {
+      serviceFile: file,
+      db: root + "/native.db",
+      requestms: 1000,
+      attachments: settings.attachments,
+    },
+    settings.digest,
+    {
+      sql: store,
+      transaction: (run) => run(),
+      read: () => undefined,
+      turn: () => undefined,
+      known: () => [],
+      write(row, delta) {
+        if (delta.deleted) deletedRows.push(row.id);
+        else written.push(row.id);
+      },
+      publish() {},
+      diagnostic(_id, error) {
+        diagnostics.push(error);
+      },
+    },
+    { records: failingStorage },
+  );
+  try {
+    const signal = new AbortController().signal;
+    const rows = await sink.hydrate(["opcv2-ses_one"], signal);
+    assertEquals(rows.map((r) => r.id), ["opcv2-ses_one"]);
+    assertEquals(written, ["opcv2-ses_one"]);
+    assertEquals(diagnostics.length, 1);
+
+    await sink.deleted(0, "opcv2-ses_one", 1, rows[0]);
+    assertEquals(deletedRows, ["opcv2-ses_one"]);
+    assertEquals(diagnostics.length, 2);
+  } finally {
+    failStorage = false;
+    await sink.close();
+    await server.shutdown();
+    db.close();
+    store.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});

@@ -936,6 +936,14 @@ export function createReportBridge(
   >();
   const transcripts = new Map<SessionID, Transcript>();
   const pageEdits = new Map<SessionID, Set<PageEditOwner>>();
+  const messageVersions = new Map<string, number>();
+  function messageVersionKey(session: SessionID, id: string): string {
+    return JSON.stringify([session, id]);
+  }
+  function bumpMessageVersion(session: SessionID, id: string): void {
+    const k = messageVersionKey(session, id);
+    messageVersions.set(k, (messageVersions.get(k) ?? 0) + 1);
+  }
   const messages = new Map<SessionID, Map<string, KnownMessage>>();
   const questions = new WeakMap<
     Message,
@@ -1404,6 +1412,11 @@ export function createReportBridge(
       message.role !== "assistant" || !isAssistantTerminal(message)
     ) return;
     if (
+      attempt === undefined && start.attempt !== undefined &&
+      start.at !== undefined && message.time.completed !== undefined &&
+      message.time.completed >= start.at
+    ) return;
+    if (
       hasRestartEvidence(
         {
           attempt: start.attempt,
@@ -1638,6 +1651,9 @@ export function createReportBridge(
             const id = item.id;
             if (!current() || owner.pending.get(id) !== edit) continue;
             if (!edit.applied) {
+              const versionBefore = messageVersions.get(
+                messageVersionKey(session, id),
+              ) ?? 0;
               let fact: MessageFact | undefined;
               try {
                 fact = readRepair
@@ -1651,7 +1667,12 @@ export function createReportBridge(
               }
               signal?.throwIfAborted();
               if (!current() || owner.pending.get(id) !== edit) continue;
-              if (!edit.applied) {
+              const versionAfter = messageVersions.get(
+                messageVersionKey(session, id),
+              ) ?? 0;
+              if (versionAfter !== versionBefore) {
+                edit.applied = true;
+              } else if (!edit.applied) {
                 if (fact?.id === id) {
                   const view = transcripts.get(session)!;
                   edit.applied = publishMessage(
@@ -1978,12 +1999,14 @@ export function createReportBridge(
     }, view);
     publication.checkpoint(input.session);
     for (const fact of input.snapshot.messages) {
+      bumpMessageVersion(input.session, fact.id);
       publishMessage(input.session, fact, view);
     }
     helpers.confirm(input.session);
   }
   function transcriptChanges(input: TranscriptReport, view: Transcript): void {
     for (const fact of input.upsert?.messages ?? []) {
+      bumpMessageVersion(input.session, fact.id);
       publishMessage(input.session, fact, view);
     }
     for (const { message, part } of input.upsert?.parts ?? []) {
@@ -1992,6 +2015,7 @@ export function createReportBridge(
         part.revision !== undefined &&
         part.revision === previous?.revisions?.get(part.id)
       ) continue;
+      bumpMessageVersion(input.session, message);
       const projected = track(
         input.session,
         view,
@@ -2026,6 +2050,7 @@ export function createReportBridge(
       known.set(message, owner);
     }
     for (const { message, part } of input.remove?.parts ?? []) {
+      bumpMessageVersion(input.session, message);
       view.parts.delete(key(message, part));
       view.settling.delete(key(message, part));
       publishTranscript(input.session, {
@@ -2039,6 +2064,7 @@ export function createReportBridge(
       liveHelperLinks(input.session, message, [], part);
     }
     for (const message of input.remove?.messages ?? []) {
+      bumpMessageVersion(input.session, message);
       for (const id of view.parts.keys()) {
         if (id.startsWith(`[${JSON.stringify(message)},`)) {
           view.parts.delete(id);

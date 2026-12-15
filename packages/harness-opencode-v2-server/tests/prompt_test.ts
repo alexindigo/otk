@@ -792,3 +792,26 @@ Deno.test("a session without a model compares against native's own choice, so na
     { providerID: "fake", id: "gpt-scripted" },
   );
 });
+
+Deno.test("callAction preserves operation origin so contract prompt.send records submitted origin", async () => {
+  const { callAction } = await import("../client.ts");
+  let observed: string | undefined;
+  await callAction(
+    {
+      signal: new AbortController().signal,
+      operation: {
+        intent: "intent-1",
+        origin: "composer",
+        beforeEffect: () => Promise.resolve(),
+        checkpoint: () => Promise.resolve(),
+        progress() {},
+        wait: <T>({ until }: { until: Promise<T> }) => until,
+      } as never,
+    },
+    (op) => {
+      observed = op.key?.origin;
+      return Promise.resolve();
+    },
+  );
+  assertEquals(observed, "composer");
+});
