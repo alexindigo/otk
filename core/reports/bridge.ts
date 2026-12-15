@@ -832,6 +832,33 @@ interface TrackedPart {
 }
 type FinalParts = NonNullable<TranscriptReport["final"]>;
 type FinalPart = FinalParts[number];
+interface ReplyEnd {
+  at?: number;
+  started?: number;
+  attempt?: number;
+}
+interface ReplyProgress {
+  reply: string;
+  start?: ActivityFact;
+  end?: ReplyEnd;
+  restarted?: boolean;
+  pendingRestart?: boolean;
+  body?: Extract<Message, { role: "assistant" }>;
+}
+
+/** The caller has an affirmative end for this same reply, even if clockless. */
+function hasRestartEvidence(
+  start: Pick<ActivityFact, "at" | "attempt">,
+  end: ReplyEnd,
+): boolean {
+  if (start.attempt !== undefined || end.attempt !== undefined) {
+    return start.attempt !== undefined && start.attempt > (end.attempt ?? -1);
+  }
+  const boundary = end.at ?? end.started;
+  return start.at !== undefined && boundary !== undefined &&
+    start.at > boundary;
+}
+
 interface Stream {
   generation: number;
   sessions: Set<SessionID>;
@@ -1036,12 +1063,8 @@ export function createReportBridge(
   const endedParts = new Map<SessionID, Set<string>>();
   const deleted = new Set<SessionID>();
   const suspended = new Set<SessionID>();
-  const replies = new Map<SessionID, ActivityFact>();
+  const replies = new Map<SessionID, ReplyProgress>();
   const helperActivityStreams = new Map<SessionID, StreamID>();
-  const replyBodies = new Map<
-    SessionID,
-    Extract<Message, { role: "assistant" }>
-  >();
   const reverts = new ReportedRevertBoundary();
   const reportedReverts = new Map<
     SessionID,
@@ -1156,7 +1179,6 @@ export function createReportBridge(
     suspended.clear();
     replies.clear();
     helperActivityStreams.clear();
-    replyBodies.clear();
     reverts.release();
     reportedReverts.clear();
     repair?.release();
@@ -1390,7 +1412,6 @@ export function createReportBridge(
     suspended.delete(id);
     replies.delete(id);
     helperActivityStreams.delete(id);
-    replyBodies.delete(id);
     repair?.release(id);
     reverts.release(id);
     reportedReverts.delete(id);
@@ -1453,29 +1474,57 @@ export function createReportBridge(
   function observeReplyActivity(fact: ActivityFact): boolean {
     const { session, reply, attempt, state } = fact;
     if (!reply) return true;
-    const previous = replies.get(session);
-    const same = previous?.reply === reply;
+    const current = replies.get(session);
+    const previous: ReplyProgress = current?.reply === reply
+      ? current
+      : { reply };
+    const before = previous.end?.attempt ?? previous.start?.attempt;
     if (
-      same && previous.attempt !== undefined &&
-      (attempt ?? -1) < previous.attempt
+      before !== undefined && (attempt ?? -1) < before &&
+      (state === "busy" || state === "ended" || state === "idle")
     ) {
-      return state !== "ended" && state !== "idle";
+      return false;
     }
-    replies.set(session, fact);
-    if (
-      same && previous.state === "ended" && state === "busy" &&
-      attempt !== undefined && attempt > (previous.attempt ?? -1)
-    ) {
-      const body = replyBodies.get(session);
-      if (body?.id === reply) {
-        const message = restartedReply(body, fact);
-        replyBodies.set(session, message);
+    if (state === "busy") {
+      const restart = previous.end !== undefined;
+      if (previous.end && !hasRestartEvidence(fact, previous.end)) return false;
+      const at = previous.start?.at;
+      if (
+        !restart && at !== undefined && (attempt ?? -1) === (before ?? -1) &&
+        (fact.at === undefined || fact.at < at)
+      ) return false;
+      // Numbered retries already publish at their activity edge. A clocked
+      // start uses the arriving body, so there is only one start upsert.
+      const immediate = restart && attempt !== undefined && previous.body;
+      replies.set(session, {
+        reply,
+        start: fact,
+        restarted: restart || previous.restarted,
+        pendingRestart: restart ? !immediate : previous.pendingRestart,
+        body: previous.body,
+      });
+      if (immediate) {
         publishTranscript(session, {
           op: "message.upsert",
-          message,
+          message: restartedReply(immediate, fact),
           restart: true,
         });
       }
+    } else if (state === "ended") {
+      const started = previous.start?.at ?? previous.body?.time.created;
+      if (
+        previous.restarted && started !== undefined && fact.at !== undefined &&
+        fact.at < started && (attempt ?? -1) === (before ?? -1)
+      ) return false;
+      replies.set(session, {
+        ...previous,
+        pendingRestart: false,
+        end: {
+          started,
+          at: fact.at ?? previous.end?.at,
+          attempt: attempt ?? before,
+        },
+      });
     }
     return true;
   }
@@ -1484,8 +1533,9 @@ export function createReportBridge(
     { at, attempt, cause }: ActivityFact,
   ) {
     const { completed: _completed, ...time } = body.time;
+    const { outcomeTime: _outcomeTime, ...message } = body;
     return {
-      ...body,
+      ...message,
       parts: [],
       terminal: false,
       interrupted: false,
@@ -1505,12 +1555,49 @@ export function createReportBridge(
     message: Message,
     attempt?: number,
   ): ActivityFact | undefined {
-    const activity = replies.get(session);
+    const progress = replies.get(session);
+    const start = progress?.start;
     if (
-      activity?.reply === message.id && activity.state === "busy" &&
-      activity.attempt !== undefined && (attempt ?? -1) < activity.attempt &&
-      isAssistantTerminal(message)
-    ) return activity;
+      !start || progress?.reply !== message.id || progress.end ||
+      message.role !== "assistant" || !isAssistantTerminal(message)
+    ) return;
+    if (
+      hasRestartEvidence(
+        {
+          attempt: start.attempt,
+          at: progress.restarted ? start.at : undefined,
+        },
+        { attempt, at: message.time.completed, started: message.time.created },
+      )
+    ) return start;
+  }
+  function rememberReplyBody(
+    session: SessionID,
+    message: Extract<Message, { role: "assistant" }>,
+    attempt?: number,
+  ): void {
+    const current = replies.get(session);
+    const previous = current?.reply === message.id ? current : undefined;
+    // A page may also contain older replies. They do not replace the live
+    // reply's evidence, nor a newer body already acquired from another page.
+    if (
+      !previous && current && (current.start ||
+        (current.body && snapshotOrder(current.body, message) > 0))
+    ) return;
+    const end = isAssistantTerminal(message)
+      ? {
+        started: previous?.start?.at ?? previous?.end?.started ??
+          message.time.created,
+        at: previous?.end?.at ?? message.time.completed,
+        attempt: previous?.end?.attempt ?? attempt ?? previous?.start?.attempt,
+      }
+      : previous?.end;
+    replies.set(session, {
+      ...previous,
+      reply: message.id,
+      body: message,
+      end,
+    });
   }
   function projectHeldPageMessage(
     session: SessionID,
@@ -1522,7 +1609,13 @@ export function createReportBridge(
       message,
       fact.runStatus?.attempt,
     );
-    if (message.role !== "assistant" || !retry) return message;
+    if (message.role !== "assistant") return message;
+    if (!retry) {
+      if (isAssistantTerminal(message) && !deleted.has(session)) {
+        rememberReplyBody(session, message, fact.runStatus?.attempt);
+      }
+      return message;
+    }
     // The restart may predate page capture. Apply the same restart projection
     // before overlaying the appendable text, which ignores terminal rows.
     return reduceMessage(message, {
@@ -2011,13 +2104,19 @@ export function createReportBridge(
       if (color !== undefined) message.agentColor = color;
     }
     const terminal = isAssistantTerminal(message);
+    let restart = false;
     if (message.role === "assistant") {
       if (
         currentRetryOverCompletion(session, message, fact.runStatus?.attempt)
       ) {
         return false;
       }
-      replyBodies.set(session, message);
+      const progress = replies.get(session);
+      if (progress?.reply === message.id && progress.pendingRestart) {
+        progress.pendingRestart = false;
+        restart = !terminal;
+      }
+      rememberReplyBody(session, message, fact.runStatus?.attempt);
     }
     if (replacing) {
       const previousParts = new Set(known.get(fact.id)?.parts);
@@ -2081,7 +2180,11 @@ export function createReportBridge(
         state: message.inbox ? "queued" : "started",
       }]);
     }
-    const upsert = { op: "message.upsert", message } as const;
+    const upsert = {
+      op: "message.upsert",
+      message,
+      ...(restart ? { restart: true } : {}),
+    } as const;
     // An offscreen edit is normally retention-only, but this exact body was
     // acquired by a page and must be numbered into that page's capture.
     if (replacing) publication.publish(session, upsert);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type AgentColor,
+  type ClockedContent,
   compareMessages,
   isRealPrompt,
   type LatestPrompt,
@@ -168,6 +169,46 @@ export function pageAgentColors(
       ? [[id, color as AgentColor]]
       : [];
   }));
+}
+
+/** A captured header can predate the native proof of its causal parent. */
+export function associatePageCatchup(
+  facts: readonly MessageFact[],
+  frames: readonly ClockedContent[],
+) {
+  const parents = new Map<string, string>();
+  for (const fact of facts) {
+    if (fact.role === "assistant" && fact.replyTo) {
+      parents.set(fact.id, fact.replyTo);
+    }
+  }
+  const originals = new WeakMap<Message, Message>();
+  const catchup = frames.map(function associate(frame): ClockedContent {
+    const { event } = frame;
+    if (event.op !== "message.upsert" || event.message.role !== "assistant") {
+      return frame;
+    }
+    const { message } = event;
+    const replyTo = parents.get(message.id);
+    if (replyTo === undefined) return frame;
+    const { runStatus } = message;
+    const retarget = runStatus && runStatus.turnID !== replyTo;
+    if (message.replyTo === replyTo && !retarget) return frame;
+    const corrected = {
+      ...message,
+      replyTo,
+      ...(retarget ? { runStatus: { ...runStatus, turnID: replyTo } } : {}),
+    };
+    originals.set(corrected, message);
+    return { ...frame, event: { ...event, message: corrected } };
+  });
+  return {
+    catchup,
+    // A corrected header still represents the original reported revision.
+    sourceMessage(message: Message): Message {
+      return originals.get(message) ?? message;
+    },
+  };
 }
 
 /** Only the in-stream-owned rows participate in a pull's page baseline. */

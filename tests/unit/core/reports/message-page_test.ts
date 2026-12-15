@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
-import type { MessagePage } from "@otk/protocol";
+import { assert, assertEquals, assertStrictEquals } from "@std/assert";
+import type { AssistantMessage, ContentOp, MessagePage } from "@otk/protocol";
 import {
   acquiredHelperLinks,
+  associatePageCatchup,
   attachPageHelpers,
   buildMessagePage,
   enrichPageTurns,
@@ -15,6 +16,8 @@ import {
 import type { MessageFact, SessionID } from "@otk/contract";
 import { knownDerived } from "@otk/protocol";
 import { messageFactToMessage } from "../../../../core/reports/bridge.ts";
+import { reportedPageRead } from "../../../../core/reports/page-read.ts";
+import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
 
 const session: MessagePage["session"] = {
   id: "tstv1-a",
@@ -27,6 +30,138 @@ const session: MessagePage["session"] = {
 const from = { epoch: "publication", seq: 1 };
 const clock = { ...from, seq: 2 };
 const version = { generation: 2, revision: 3 };
+
+Deno.test("first-page catchup keeps native reply associations without changing live replay", async function testCapturedReplyAssociations() {
+  const publication = new TranscriptPublication({
+    replayops: 16,
+    replaybytes: 16_384,
+  });
+  const id = session.id;
+  publication.replay.subscribed(id, true);
+  const start = {
+    clock: publication.replay.clock(id),
+    version: publication.replay.version(id),
+  };
+  const missing: AssistantMessage = {
+    id: "first-reply",
+    sessionID: id,
+    role: "assistant",
+    agent: "build",
+    model: { provider: "test", model: "model" },
+    time: { created: 2 },
+    tokens: {
+      input: null,
+      output: null,
+      reasoning: null,
+      cache: { read: null, write: null },
+    },
+    cost: null,
+    interrupted: false,
+    parts: [],
+  };
+  const runStatus = {
+    turnID: "current-prompt",
+    state: "retrying",
+    at: 4,
+    attempt: 2,
+    cause: "test retry",
+  } as const;
+  const provisional = {
+    ...missing,
+    id: "second-reply",
+    replyTo: "current-prompt",
+    runStatus,
+  };
+  const unproven = { ...missing, id: "unproven-reply" };
+  const outside = { ...missing, id: "outside-cut" };
+  const ops: ContentOp[] = [
+    { op: "message.upsert", message: missing },
+    { op: "part.remove", messageID: missing.id, partID: "old-part" },
+    { op: "message.upsert", message: provisional, restart: true },
+    { op: "message.upsert", message: unproven },
+    { op: "message.upsert", message: outside },
+  ];
+  const original = structuredClone(ops);
+  const items: MessageFact[] = [
+    {
+      id: provisional.id,
+      role: "assistant",
+      replyTo: "parent-b",
+      time: { created: 3 },
+      parts: [],
+    },
+    {
+      id: missing.id,
+      role: "assistant",
+      replyTo: "parent-a",
+      time: { created: 2 },
+      parts: [],
+    },
+    { id: unproven.id, role: "assistant", time: { created: 4 }, parts: [] },
+  ];
+  const acquired = structuredClone(items);
+  const listMessages = reportedPageRead({
+    publication,
+    bridge: () => undefined,
+    read() {
+      for (const op of ops) publication.replay.publish(id, op);
+      return Promise.resolve({
+        session,
+        items,
+        prompt: { id: "current-prompt" },
+      });
+    },
+  });
+  const page = await listMessages(id, {});
+  const frames = original.map((event, index) => ({
+    clock: { ...start.clock, seq: index + 1 },
+    event,
+  }));
+  assertEquals(items, acquired);
+  const replayed = publication.replay.since(id, start)?.events;
+  assert(replayed);
+  assertEquals(replayed, frames);
+  assertEquals(page.from, start.clock);
+  assertEquals(page.clock, frames[4].clock);
+  assertEquals(page.catchup, [
+    {
+      ...frames[0],
+      event: {
+        op: "message.upsert",
+        message: { ...missing, replyTo: "parent-a" },
+      },
+    },
+    frames[1],
+    {
+      ...frames[2],
+      event: {
+        op: "message.upsert",
+        restart: true,
+        message: {
+          ...provisional,
+          replyTo: "parent-b",
+          runStatus: { ...runStatus, turnID: "parent-b" },
+        },
+      },
+    },
+    frames[3],
+    frames[4],
+  ]);
+
+  const { catchup, sourceMessage } = associatePageCatchup(items, replayed);
+  for (const index of [1, 3, 4]) {
+    assertStrictEquals(catchup[index], replayed[index]);
+  }
+  for (const index of [0, 2]) {
+    const { event } = catchup[index];
+    const originalEvent: ContentOp = replayed[index].event;
+    assert(
+      event.op === "message.upsert" && originalEvent.op === "message.upsert",
+    );
+    assertStrictEquals(catchup[index].clock, replayed[index].clock);
+    assertStrictEquals(sourceMessage(event.message), originalEvent.message);
+  }
+});
 
 Deno.test("reported question anchors keep native call order and prompt association", function testQuestionAnchors() {
   const fact: MessageFact = {

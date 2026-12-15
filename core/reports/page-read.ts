@@ -10,6 +10,7 @@ import {
 import { messageFactToMessage, type ReportBridge } from "./bridge.ts";
 import { omitUndefined } from "./capability-data.ts";
 import {
+  associatePageCatchup,
   buildMessagePage,
   enrichPageTurns,
   foldCoveredCatchup,
@@ -116,11 +117,14 @@ export function reportedPageRead(
                 ? publication.overlay(bridge.projectHeldPageMessage(key, fact))
                 : messageFactToMessage(key, fact);
             });
-            const catchup = publication.pageCatchup(sealed.events, recovering);
+            const { catchup, sourceMessage } = associatePageCatchup(
+              native.items,
+              publication.pageCatchup(sealed.events, recovering),
+            );
             const questions = new PageQuestionCut(
               native.items,
               function reported(body) {
-                return bridge?.messageQuestions(body);
+                return bridge?.messageQuestions(sourceMessage(body));
               },
             );
             const coveredCatchup = hadSnapshot ? catchup : catchup.filter(
