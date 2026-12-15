@@ -61,7 +61,11 @@ import { type DigestHeader, DigestNativeDb } from "./digest-db.ts";
 import type { HelperToolRow } from "./digest-db.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { reportedNumber } from "./usage-values.ts";
-import { NativeReadiness } from "./readiness.ts";
+import {
+  type NativeReadAdmission,
+  NativeReadiness,
+  type WaitForNativeRead,
+} from "./readiness.ts";
 import { SessionLists } from "./session-lists.ts";
 import { hydratedFacts } from "./hydrated-facts.ts";
 import { DeliveryIndex } from "@otk/harness";
@@ -123,9 +127,9 @@ export interface OpencodeV1DigestReadiness {
   records?: import("@otk/contract").Storage;
   requestTranscript?(id: string): void;
   wait?<T>(readiness: Promise<T>, join?: boolean): Promise<T>;
-  ioWait?: import("@otk/harness").WaitForNativeRead;
+  ioWait?: WaitForNativeRead;
   retryable?(error: unknown): boolean;
-  admission?: import("@otk/harness").DigestPort["admission"];
+  admission?: NativeReadAdmission;
   work?(elapsedMs: number): void;
   listed?(
     entries: readonly SessionMetadata[],

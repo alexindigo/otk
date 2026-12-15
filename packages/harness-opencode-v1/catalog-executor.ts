@@ -2,13 +2,13 @@
 import {
   type DigestPolicy,
   DigestScheduler,
-  type NativeReadLane,
   type ProviderReaders,
   type ProviderReadKinds,
   type ProviderReadOptions,
   type ProviderReadPort,
   ReadAdmission,
 } from "@otk/harness";
+import type { NativeReadLane } from "./readiness.ts";
 import { Client } from "./client.ts";
 import {
   harnessDb,

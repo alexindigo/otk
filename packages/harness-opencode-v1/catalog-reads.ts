@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { DigestPort, ProviderReaders } from "@otk/harness";
+import type { ProviderReaders } from "@otk/harness";
 import type { SkillOption } from "@otk/protocol";
 import type { Client } from "./client.ts";
 import { type Agent, mapAgents } from "./agents.ts";
@@ -12,13 +12,13 @@ import { mapPermission } from "./map.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import type { SessionMetadata } from "@otk/protocol";
 import { readCatalogFiles } from "./catalog-files.ts";
-import { NativeReadiness } from "./readiness.ts";
+import { type NativeReadAdmission, NativeReadiness } from "./readiness.ts";
 import { readProject, readRepository } from "./project-presentation.ts";
 
 /** Native endpoint knowledge stays with the contributing feature. No retained worker catalog. */
 export function catalogReaders(
   client: Client,
-  admission: DigestPort["admission"],
+  admission: NativeReadAdmission | undefined,
   metadataAdmission = client.admission,
 ): ProviderReaders {
   const metadata = new NativeReadiness(client.wait, metadataAdmission);

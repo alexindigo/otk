@@ -6,8 +6,6 @@ import {
   HarnessError,
   isSessionNotFound,
   markSessionNotFound,
-  type NativeReadLane,
-  type WaitForNativeRead,
 } from "@otk/harness";
 import {
   errorMessage,
@@ -15,7 +13,11 @@ import {
   publicFailureReason,
 } from "@otk/protocol";
 import { finiteResponse } from "./finite-response.ts";
-import { NativeReadiness } from "./readiness.ts";
+import {
+  NativeReadiness,
+  type NativeReadLane,
+  type WaitForNativeRead,
+} from "./readiness.ts";
 import { requestFailureFacts } from "./request-failure.ts";
 import {
   type OperationContext,
