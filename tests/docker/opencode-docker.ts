@@ -460,8 +460,10 @@ function readPrompt(ws: WsClient, sessionID: string) {
   return ws.rpc<MessagePage>("session.messages", { sessionID });
 }
 
+const acpReply = "ACP end of turn";
+
 function answered(page: MessagePage) {
-  return JSON.stringify(page).includes("ACP end of turn");
+  return JSON.stringify(page).includes(acpReply);
 }
 
 function mixedCheckout(
@@ -784,11 +786,22 @@ function mixedCheckout(
         { directory: project, instance: adapter.id },
       );
       assertEquals(session.owner, adapter.id);
+      ws.send({ t: "subscribe", sessionID: session.id });
+      const beforePrompt = ws.frames.length;
       await ws.rpc("session.prompt", {
         sessionID: session.id,
         mode: "normal",
         parts: [{ kind: "text", text: "ACP test prompt" }],
       });
+      assert(
+        await test.step("subscriber receives the fake ACP reply before any transcript read", async function liveReply() {
+          await ws.wait(function carriesReply(frame) {
+            return frame.t === "content" && frame.sessionID === session.id &&
+              ws.frames.indexOf(frame) >= beforePrompt &&
+              JSON.stringify(frame.event).includes(acpReply);
+          }, 10_000);
+        }),
+      );
       await waitFor(
         readPrompt.bind(undefined, ws, session.id),
         answered,
