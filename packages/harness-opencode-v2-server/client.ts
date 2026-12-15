@@ -259,6 +259,7 @@ export class V2Client {
   }
   readonly #effects = new AsyncLocalStorage<{
     operation?: NativeEffect;
+    signal?: AbortSignal;
     dispatched: boolean;
     observation?: boolean;
     failure?: V2HttpFailure;
@@ -288,10 +289,12 @@ export class V2Client {
       fetch: async (input, init) => {
         const effect = this.#effects.getStore();
         signal.throwIfAborted();
+        effect?.signal?.throwIfAborted();
         effect?.operation?.signal.throwIfAborted();
         if (effect && !effect.observation) {
           await effect.operation?.beforeEffect();
           signal.throwIfAborted();
+          effect.signal?.throwIfAborted();
           effect.operation?.signal.throwIfAborted();
           effect.dispatched = true;
         }
@@ -302,7 +305,10 @@ export class V2Client {
             ...(this.#reads.getStore() ? [this.#reads.getStore()!.signal] : []),
             ...(init?.signal ? [init.signal] : []),
             ...(effect
-              ? effect.operation ? [effect.operation.signal] : []
+              ? [
+                ...(effect.operation ? [effect.operation.signal] : []),
+                ...(effect.signal ? [effect.signal] : []),
+              ]
               : [AbortSignal.timeout(requestms)]),
           ]),
         });
@@ -375,13 +381,47 @@ export class V2Client {
     operation?: NativeEffect,
     settled: readonly string[] = [],
   ): Promise<T | undefined> {
+    return await this.#runEffect(run, operation, settled);
+  }
+  /** Best-effort post-admission effect bounded by a finite deadline. */
+  async boundedEffect<T>(
+    run: (api: OpenCodeClient) => Promise<T>,
+    timeoutMs: number,
+    operation?: NativeEffect,
+  ): Promise<T> {
+    const deadline = new AbortController();
+    const timer = setTimeout(
+      () =>
+        deadline.abort(
+          new DOMException("Effect timed out", "TimeoutError"),
+        ),
+      timeoutMs,
+    );
+    try {
+      return (await this.#runEffect(run, operation, [], deadline.signal)) as T;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async #runEffect<T>(
+    run: (api: OpenCodeClient) => Promise<T>,
+    operation: NativeEffect | undefined,
+    settled: readonly string[],
+    deadline?: AbortSignal,
+  ): Promise<T | undefined> {
     this.#checkConnection();
+    deadline?.throwIfAborted();
     operation?.signal.throwIfAborted();
     const context: {
       operation?: NativeEffect;
+      signal?: AbortSignal;
       dispatched: boolean;
       failure?: V2HttpFailure;
-    } = { operation, dispatched: false };
+    } = {
+      operation,
+      ...(deadline ? { signal: deadline } : {}),
+      dispatched: false,
+    };
     try {
       const exchange = this.#own(
         this.#effects.run(context, () => run(this.#api)),
@@ -389,6 +429,7 @@ export class V2Client {
       const result =
         await (operation?.wait ? operation.wait(exchange) : exchange);
       this.signal.throwIfAborted();
+      deadline?.throwIfAborted();
       operation?.signal.throwIfAborted();
       return result;
     } catch (cause) {

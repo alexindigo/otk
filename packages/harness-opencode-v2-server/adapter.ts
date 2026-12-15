@@ -537,6 +537,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       (id, messageID, origin) =>
         this.transcript.submission(id, messageID, origin),
       this.transcript.reader,
+      diagnostic,
     );
     this.providers = new V2Providers(
       () => this.stream.client,
