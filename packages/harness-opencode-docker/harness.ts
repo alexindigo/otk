@@ -17,6 +17,11 @@ import { NeedsRecovery } from "./snapshot.ts";
 import { VerificationUnavailable } from "./verification.ts";
 import type { LoadedContainerTemplate } from "./template.ts";
 import type { TemplateUpdate } from "./template-changes.ts";
+import type { EnvironmentView } from "@otk/contract";
+import {
+  containerEnvironmentView,
+  type ContainerStart,
+} from "./environment-view.ts";
 
 export interface DockerLifecycle {
   startContainer(): Promise<void>;
@@ -26,6 +31,8 @@ export interface DockerLifecycle {
     import("@otk/protocol").ContainerTemplateStatus
   >;
 }
+
+export const dockerDisplayName = "OpenCode";
 
 export function createDockerHarness(
   options: InstancePorts & {
@@ -40,9 +47,23 @@ export function createDockerHarness(
       externalTools: readonly ExternalToolRegistration[],
     ): Harness & { activeSessions?(signal: AbortSignal): Promise<number> };
   },
-): Harness & DockerLifecycle {
+): Harness & DockerLifecycle & {
+  environmentView(instance: string): EnvironmentView | undefined;
+} {
   const { config, statePath, makeInner } = options;
   let capabilitySink: HarnessSink | undefined;
+  let epoch = 0;
+  let place: ContainerStart | undefined;
+  function environmentView(owner: string) {
+    if (!place) return;
+    return containerEnvironmentView({
+      profile: { key: config.instance, home: config.home },
+      instance: owner,
+      status: function status() {
+        return place;
+      },
+    });
+  }
   const callbacks = new InstanceTcpRelays(
     `otk-oc-${config.instance}`,
     () => instance.network,
@@ -50,8 +71,16 @@ export function createDockerHarness(
   );
   const instance = new DockerInstance(config, {
     ...options,
-    status: (status, cause) => {
-      if (status !== "running") callbacks.stop();
+    status: function status(status, cause) {
+      if (status !== "running") {
+        place = undefined;
+        callbacks.stop();
+      } else {
+        const container = instance.runningContainerID;
+        if (container && place?.container !== container) {
+          place = { container, epoch: ++epoch };
+        }
+      }
       options.status?.(status, cause);
       capabilitySink?.capabilitiesChanged?.();
     },
@@ -434,6 +463,7 @@ export function createDockerHarness(
         : { reason },
   });
   return {
+    environmentView,
     startContainer: () => change("start"),
     stopContainer: () => change("stop"),
     applyContainerTemplate: () => change("apply"),

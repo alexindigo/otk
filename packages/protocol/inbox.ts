@@ -514,6 +514,7 @@ export interface InboxRpcMethods {
   };
   "tasks.createSession": {
     params: ({ taskID: string } | { directory: string; name?: string }) & {
+      instance?: string;
       waitFor?: Extract<
         import("./programs.ts").DesiredExecution,
         { mode: "container" }

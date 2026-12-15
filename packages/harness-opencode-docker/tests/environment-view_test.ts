@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import {
+  abortAttachedProcess,
+  containerEnvironmentView,
+  type ContainerStart,
+  launcherReady,
+  signalArgs,
+} from "../environment-view.ts";
+import { processLauncher, processSignaller } from "../process-launcher.ts";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const pgid = 42;
+const call = { signal: new AbortController().signal };
+
+function fixture(missing = 1) {
+  const output = Promise.withResolvers<Deno.CommandStatus>();
+  const input: unknown[] = [];
+  const runs: (readonly string[])[] = [];
+  const spawns: (readonly string[])[] = [];
+  let current: ContainerStart | undefined = {
+    container: "container-id",
+    epoch: 7,
+  };
+  let python = true;
+  const profile = { key: "profile", home: "/home/test" };
+  const runner = {
+    run(args: readonly string[]) {
+      runs.push(args);
+      if (args.includes(processSignaller)) input.push(args.at(-1));
+      const last = args.at(-1);
+      const stdout = last === "python3" && python
+        ? "/usr/bin/python3\n"
+        : last === "HOME"
+        ? "/home/test\n"
+        : "";
+      return Promise.resolve({
+        code: stdout || args.includes(processSignaller) ? 0 : missing,
+        stdout,
+        stderr: "",
+      });
+    },
+    spawn(args: readonly string[]) {
+      spawns.push(args);
+      return {
+        status: output.promise,
+        stdout: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode("out"));
+            controller.close();
+          },
+        }),
+        stderr: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode("otk-process "));
+            controller.enqueue(encoder.encode(`${pgid}\nerr`));
+            controller.close();
+          },
+        }),
+        stdin: new WritableStream<Uint8Array>({
+          write(value) {
+            input.push(decoder.decode(value));
+          },
+          close() {
+            input.push("closed");
+          },
+        }),
+      };
+    },
+  };
+  function status() {
+    return current;
+  }
+  function view(instance = "instance") {
+    return containerEnvironmentView({ profile, status, instance, runner });
+  }
+  return {
+    markStopped() {
+      current = undefined;
+    },
+    markStarted() {
+      current = { epoch: 8, container: "container-id" };
+    },
+    withoutPython() {
+      python = false;
+    },
+    exit() {
+      output.resolve({ code: 0, success: true, signal: null });
+    },
+    view,
+    input,
+    runs,
+    spawns,
+  };
+}
+
+Deno.test("dash command lookup reports a missing executable without treating other exec failures as missing", async function dashWhich() {
+  const process = fixture(127).view().facets.process!;
+  assertEquals(await process.which({ name: "missing" }, call), {});
+  await assertRejects(function missingLookupProgram() {
+    return process.env({ name: "X" }, call);
+  });
+});
+
+Deno.test("container view has epoch/home and uses argv for lookups and stdin for exec input", async function environmentArgv() {
+  const f = fixture();
+  const view = f.view();
+  assertEquals(view.id, "profile");
+  assertEquals(view.epoch, 7);
+  assertEquals(view.facets.home, { path: "/home/test" });
+  const p = view.facets.process!;
+  const name = "$(not a command);";
+  assertEquals(await p.which({ name }, call), {});
+  assertEquals(await p.env({ name }, call), {});
+  assertEquals(await p.env({ name: "HOME" }, call), { value: "/home/test" });
+  assertEquals(f.runs, [
+    [
+      "exec",
+      "-i",
+      "--detach-keys=",
+      "container-id",
+      "sh",
+      "-c",
+      'command -v "$1"',
+      "sh",
+      name,
+    ],
+    ["exec", "-i", "--detach-keys=", "container-id", "printenv", "--", name],
+    ["exec", "-i", "--detach-keys=", "container-id", "printenv", "--", "HOME"],
+  ]);
+  const process = await p.pipe!({
+    argv: ["private-argv"],
+    env: { SECRET: "sentinel" },
+  }, call);
+  const writer = process.stdin.getWriter();
+  await writer.write(encoder.encode("payload"));
+  await writer.close();
+  assertEquals(f.spawns, [[
+    "exec",
+    "-i",
+    "--detach-keys=",
+    "container-id",
+    "python3",
+    "-c",
+    processLauncher,
+  ]]);
+  assertEquals(
+    String(f.input[0]).split("\n")[1],
+    '{"argv":["private-argv"],"env":{"SECRET":"sentinel"}}',
+  );
+  assertEquals(f.input.slice(1), ["payload", "closed"]);
+  assertEquals(await new Response(process.stdout).text(), "out");
+  assertEquals(await new Response(process.stderr).text(), "err");
+  f.exit();
+});
+
+Deno.test("attached run handles expose output and are fenced by instance and epoch", async function handleOwnership() {
+  const f = fixture();
+  const p = f.view().facets.process!;
+  const other = f.view("other-instance").facets.process!;
+  const { handle } = await p.run({
+    argv: ["cat"],
+    stdin: encoder.encode("payload"),
+  }, call);
+  assertEquals(await p.owned({}, call), { items: [handle] });
+  assertEquals(await p.state({ handle }, call), { state: "running" });
+  assertEquals(await other.owned({}, call), { items: [] });
+  const denied = await assertRejects(function foreignHandle() {
+    return other.signal({ handle, signal: "TERM" }, call);
+  });
+  assertEquals(denied, {
+    outcome: "rejected",
+    code: "not-owned",
+    text: "This process is not owned by this instance",
+  });
+  await p.signal({ handle, signal: "TERM" }, call);
+  assertEquals(f.runs.at(-1), [
+    "exec",
+    "--detach-keys=",
+    "container-id",
+    "python3",
+    "-c",
+    processSignaller,
+    `${pgid}`,
+    "TERM",
+  ]);
+  const before = f.runs.length;
+  assertEquals(
+    await assertRejects(function disallowedSignal() {
+      return p.signal({ handle, signal: "STOP" }, call);
+    }),
+    {
+      outcome: "rejected",
+      code: "process-signal",
+      text: "Invalid process signal",
+    },
+  );
+  assertEquals(f.runs.length, before);
+  assertEquals(f.input.includes("payload"), true);
+  f.exit();
+  await Promise.resolve();
+  assertEquals(await p.state({ handle }, call), { state: "exited" });
+  assertEquals(await p.owned({}, call), { items: [] });
+  assertEquals(
+    await new Response((await p.output({ handle }, call)).stdout).text(),
+    "out",
+  );
+  f.markStopped();
+  assertEquals(await p.state({ handle }, call), { state: "stale" });
+  f.markStarted();
+  const next = f.view();
+  assertEquals(next.epoch, 8);
+  assertEquals(await next.facets.process!.state({ handle }, call), {
+    state: "stale",
+  });
+  assertEquals(await p.state({ handle }, call), { state: "stale" });
+});
+
+Deno.test("process-group signal argv admits only the fixed signals and positive numeric groups", function signalCommand() {
+  for (const name of ["TERM", "KILL", "INT", "HUP"]) {
+    assertEquals(signalArgs("container", 42, name), [
+      "exec",
+      "--detach-keys=",
+      "container",
+      "python3",
+      "-c",
+      processSignaller,
+      "42",
+      name,
+    ]);
+  }
+  for (const pgid of [0, -9, NaN, 2.5, "42" as unknown as number]) {
+    assertThrows(function invalidGroup() {
+      signalArgs("container", pgid, "TERM");
+    });
+  }
+  assertThrows(function invalidSignal() {
+    signalArgs("container", 42, "STOP");
+  });
+});
+
+Deno.test("unsupported operations and missing python reject with contract failures", async function processUnavailable() {
+  const f = fixture();
+  const p = f.view().facets.process!;
+  const unsupported = {
+    outcome: "rejected",
+    code: "unsupported",
+    text: "Not supported in this container yet",
+  };
+  assertEquals(
+    await assertRejects(function spawn() {
+      return p.spawn({ argv: ["cat"] }, call);
+    }),
+    unsupported,
+  );
+  assertEquals(
+    await assertRejects(function adopt() {
+      return p.adopt({ pid: 1 }, call);
+    }),
+    unsupported,
+  );
+  f.withoutPython();
+  const dependency = {
+    outcome: "unavailable",
+    code: "dependency-missing",
+    text: "python3 is needed in this container",
+  };
+  assertEquals(
+    await assertRejects(function pipe() {
+      return p.pipe!({ argv: ["cat"] }, call);
+    }),
+    dependency,
+  );
+  assertEquals(
+    await assertRejects(function run() {
+      return p.run({ argv: ["cat"] }, call);
+    }),
+    dependency,
+  );
+  assertEquals(f.spawns, []);
+});
+
+Deno.test("abort initiates stdin closure before requesting process-group termination", async function abortOrder() {
+  const events: string[] = [];
+  const blocked = Promise.withResolvers<void>();
+  await abortAttachedProcess(
+    function close() {
+      events.push("close");
+      return blocked.promise;
+    },
+    function terminate(name) {
+      events.push(name);
+      return Promise.resolve();
+    },
+    blocked.promise,
+    function wait(exited, grace) {
+      assertEquals(exited, blocked.promise);
+      assertEquals(grace, 5_000);
+      events.push("wait");
+      return Promise.resolve(false);
+    },
+  );
+  assertEquals(events, ["close", "TERM", "wait", "KILL"]);
+  blocked.resolve();
+
+  const f = fixture();
+  const signaler = new AbortController();
+  const p = f.view().facets.process!;
+  const proc = await p.pipe!({ argv: ["cat"] }, { signal: signaler.signal });
+  signaler.abort();
+  await Promise.resolve();
+  assertEquals(f.input.slice(1), ["closed", "TERM"]);
+  f.exit();
+  await proc.stdin.abort();
+  assertEquals(f.input.slice(1), ["closed", "TERM"]);
+});
+
+Deno.test("missing and malformed PID lines report launch-failed", async function rejectInvalidPidLine() {
+  for (
+    const line of [
+      "",
+      "otk-process 1\n",
+      "otk-process 0\n",
+      "otk-process 22",
+      "not-a-pid\n",
+      "otk-process 9999999999\n",
+    ]
+  ) {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(line));
+        controller.close();
+      },
+    });
+    assertEquals(
+      await assertRejects(function readPid() {
+        return launcherReady(stream);
+      }),
+      {
+        outcome: "unavailable",
+        code: "launch-failed",
+        text: "Cannot start the container process",
+      },
+    );
+  }
+});

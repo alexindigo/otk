@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import type { HarnessSink } from "@otk/harness";
-import { FailureCause, type RequestEvent } from "@otk/protocol";
+import {
+  FailureCause,
+  OperationFailure,
+  type RequestEvent,
+} from "@otk/protocol";
 import {
   OtkDb,
   Prefs,
@@ -10,6 +14,7 @@ import {
   requestsMigrations,
   sessionOwnersMigrations,
 } from "@otk/store";
+import { awaitServing } from "../../../core/features/program-container-runtime.ts";
 import {
   InstanceRegistry,
   prefsOptions,
@@ -46,6 +51,95 @@ test("instance native readiness requires a connection and a running container", 
   } finally {
     await owner.stop();
   }
+});
+
+function containerInstance() {
+  const instance = new InstanceRegistry({ id: "other", kind: "stub" }, stub())
+    .default;
+  instance.container = { status: "running" };
+  return instance;
+}
+
+test("onServingChange reports only actual serving edges and can unsubscribe", () => {
+  const instance = containerInstance();
+  const changes: boolean[] = [];
+  const unsubscribe = instance.onServingChange((serving) => {
+    assertEquals(serving, instance.serving);
+    changes.push(serving);
+  });
+  instance.connectionState = "connected";
+  instance.connectionState = "connected";
+  instance.connectionState = "reconnecting";
+  instance.container = { status: "stopped" };
+  instance.connectionState = "connected";
+  instance.container = { status: "running" };
+  instance.retirePublications();
+  unsubscribe();
+  assertEquals(changes, [true, false, true, false]);
+
+  const active = containerInstance();
+  const release = active.onServingChange(() => changes.push(true));
+  release();
+  active.connectionState = "connected";
+  assertEquals(changes, [true, false, true, false]);
+});
+
+test("awaitServing resolves for an already serving instance", async () => {
+  const instance = containerInstance();
+  instance.connectionState = "connected";
+  await awaitServing(instance, {
+    signal: new AbortController().signal,
+    timeoutMs: 0,
+  });
+});
+
+test("awaitServing waits for a later serving edge", async () => {
+  const instance = containerInstance();
+  let settled = false;
+  const waiting = awaitServing(instance, {
+    signal: new AbortController().signal,
+    timeoutMs: 0,
+  }).then(() => settled = true);
+  await Promise.resolve();
+  assertEquals(settled, false);
+  instance.connectionState = "connected";
+  await waiting;
+  assertEquals(settled, true);
+});
+
+test("awaitServing times out with the existing unavailable-container failure", async () => {
+  const failure = await assertRejects(
+    () =>
+      awaitServing(containerInstance(), {
+        signal: new AbortController().signal,
+        timeoutMs: 0,
+      }),
+    OperationFailure,
+  );
+  assertEquals(failure.outcome, "rejected");
+  assertEquals(failure.code, "instance.unavailable");
+  assertEquals(
+    failure.facts?.reason,
+    "The selected container is unavailable. No work was sent.",
+  );
+  assertEquals(
+    (failure.cause as Error).message,
+    "Container other has not connected",
+  );
+});
+
+test("awaitServing honors abort both before and during the wait", async () => {
+  const instance = containerInstance();
+  const controller = new AbortController();
+  const options = { signal: controller.signal, timeoutMs: 0 };
+  const waiting = assertRejects(() => awaitServing(instance, options));
+  controller.abort();
+  assertEquals(await waiting, controller.signal.reason);
+  instance.connectionState = "connected";
+  assertEquals(
+    await assertRejects(() => awaitServing(instance, options)),
+    controller.signal.reason,
+  );
 });
 
 test("recorded secondaries attach independently of host bootstrap", async () => {

@@ -146,6 +146,22 @@ holds that port, finish or cancel it first. `host` mode needs no relay. A
 browser on another machine cannot deliver this loopback callback; use a
 provider's device code or paste option when offered.
 
+## Adapter execution inside a container
+
+The runtime exposes the profile's container home and an epoch-scoped process
+view. A new container start advances the in-memory epoch and retires the old
+view. Attached commands use private stdin framing for arguments and environment;
+they do not store per-exec secrets in Podman metadata. Detached spawn and
+process adoption are not supported by this interim view.
+
+OpenCode remains the default instance for new sessions. Antigravity is checked
+in each running profile and can be selected from New session when both adapters
+are connected. Sign in from Settings > Providers for the selected container.
+
+The intended visual change is limited to the open New session menu attached to
+the breadcrumb `+` button in a running multi-adapter profile. The single-adapter
+button and the canonical visual scenes are unchanged.
+
 ## Bind the legacy Other profile to its OTK installation
 
 Existing `instances/other` data is not adopted on startup. Confirm which OTK

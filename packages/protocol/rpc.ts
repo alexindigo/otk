@@ -413,7 +413,12 @@ export interface RpcMethods
       };
   };
   "session.create": {
-    params: { directory: string; title?: string; parentID?: string };
+    params: {
+      directory: string;
+      title?: string;
+      parentID?: string;
+      instance?: string;
+    };
     result: ContentSession;
   };
   "session.prompt": { params: PromptInput; result: PromptReceipt | null };

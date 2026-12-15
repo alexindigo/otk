@@ -25,7 +25,13 @@ const session = {
 const environment = { id: "place", epoch: 1, facets: {} };
 const settings = { option: true };
 
-function fixture(check?: CheckResult, includeCapabilities = true) {
+function fixture(
+  check?: CheckResult,
+  includeCapabilities = true,
+  place = environment as
+    | typeof environment
+    | (() => typeof environment | undefined),
+) {
   const calls: unknown[][] = [];
   const publication = new TranscriptPublication({
     replayops: 30,
@@ -252,7 +258,7 @@ function fixture(check?: CheckResult, includeCapabilities = true) {
         return Promise.resolve(check);
       },
     },
-    environment,
+    environment: place,
     settings,
     sink,
     publication,
@@ -280,6 +286,39 @@ Deno.test("host checks before start, holds retained sessions and detaches", asyn
   ]);
   await harness.core.stop();
   assertEquals(calls.at(-1), ["stop", { intent: "detach" }]);
+});
+
+Deno.test("a hosted adapter detaches and checks again when the place epoch changes", async function hostPlaceEpoch() {
+  let current: typeof environment | undefined;
+  const { harness, calls, sink } = fixture(
+    { state: "present" },
+    true,
+    function place() {
+      return current;
+    },
+  );
+  await harness.core.start(sink);
+  assertEquals(calls, []);
+  current = environment;
+  await harness.placeChanged();
+  await harness.placeChanged();
+  current = { ...environment, epoch: 2 };
+  await harness.placeChanged();
+  current = undefined;
+  await harness.placeChanged();
+  assertEquals(
+    calls.filter(function lifecycle([name]) {
+      return name === "check" || name === "start" || name === "stop";
+    }),
+    [
+      ["check", { environment, settings }],
+      ["start", { environment, settings }],
+      ["stop", { intent: "detach" }],
+      ["check", { environment: { ...environment, epoch: 2 }, settings }],
+      ["start", { environment: { ...environment, epoch: 2 }, settings }],
+      ["stop", { intent: "detach" }],
+    ],
+  );
 });
 
 Deno.test("host treats absent checks as present but refuses missing and unknown dependencies", async function testDependencyOutcomes() {

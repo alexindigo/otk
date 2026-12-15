@@ -1,7 +1,13 @@
 # Report bridge
 
 `createReportBridge` translates adapter reports to the existing sink and
-transcript publication. No adapter is wired to the bridge in this slice.
+transcript publication. `hostContractAdapter` uses the bridge to run Antigravity
+in existing container profiles. It detaches when the container stops and checks
+dependencies again on the next start. OpenCode remains the default.
+
+The `[adapters]` configuration has a `disabled` list of registered adapter
+kinds. It is empty by default. Set `adapters.disabled = ["antigravity-acp"]` to
+skip registration of Antigravity in all profiles.
 
 - The caller supplies the current start generation. Stream IDs are scoped to
   this bridge and prior-generation reports are ignored with a diagnostic.

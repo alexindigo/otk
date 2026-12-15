@@ -26,10 +26,11 @@ export {
   type PathOverride,
 } from "./path-overrides.ts";
 export { SHIPPED_TEMPLATE } from "./templates.ts";
-export { createDockerHarness } from "./harness.ts";
+export { createDockerHarness, dockerDisplayName } from "./harness.ts";
 export type { DockerLifecycle } from "./harness.ts";
 export { NeedsRecovery, recordedDockerConfig } from "./snapshot.ts";
 export { dockerPaths } from "./instance.ts";
 export type { DockerPaths, DockerStatus } from "./instance.ts";
 export type { PodmanRunner } from "./podman.ts";
 export { runPodman } from "./podman.ts";
+export { containerEnvironmentView } from "./environment-view.ts";

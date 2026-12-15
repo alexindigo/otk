@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import type { OtkDb } from "../db.ts";
+import type { FeatureMigrations } from "../migrations.ts";
+
+export const profileInstancesMigrations: FeatureMigrations = {
+  feature: "profile-instances",
+  migrations: [{
+    version: 1,
+    sql: new URL("./migrations/profile-instances/001.sql", import.meta.url),
+  }],
+};
+
+/** A profile slot keeps the same instance identity even across process restarts. */
+export class ProfileInstancesStore {
+  constructor(readonly db: OtkDb) {}
+
+  instanceFor(profile: string, slot: string): string {
+    const db = this.db;
+    return db.write(function getOrRecord() {
+      const recorded = db.connection.prepare(
+        "SELECT instance FROM profile_instances WHERE profile=? AND slot=?",
+      ).get(profile, slot);
+      if (recorded) return String(recorded.instance);
+      const id = crypto.randomUUID();
+      db.connection.prepare(
+        "INSERT INTO profile_instances(profile,slot,instance,created) VALUES (?,?,?,?)",
+      ).run(profile, slot, id, Date.now());
+      return id;
+    });
+  }
+}

@@ -105,6 +105,10 @@ export {
 } from "./features/frecency.ts";
 export { ProjectOrderStore } from "./features/project-order.ts";
 export {
+  profileInstancesMigrations,
+  ProfileInstancesStore,
+} from "./features/profile-instances.ts";
+export {
   type ContainerPathOverride,
   ContainerPathsStore,
   type ContainerPathTarget,

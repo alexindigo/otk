@@ -24,10 +24,30 @@ export type TaskLocation =
   );
 export type CreateSessionIntent =
   & ProjectSelection
+  & { instance?: string }
   & (
     | { kind: "task"; taskID: string }
     | { kind: "project" }
   );
+
+export function sessionAdapterOffers(
+  profile: string | undefined,
+  instances: readonly import("@otk/protocol").HarnessInstance[],
+): { instance: string; label: string }[] {
+  if (!profile) return [];
+  const available = instances.filter(function connectedHere(target) {
+    return target.status === "connected" &&
+      (target.profileID ?? target.id) === profile;
+  });
+  return available.length > 1
+    ? available.map(function offer(target) {
+      return {
+        instance: target.id,
+        label: `New session (${target.displayName ?? target.label})`,
+      };
+    })
+    : [];
+}
 export function pendingCreationKey(target: CreateSessionIntent): string {
   return JSON.stringify([
     target.sidecarId,

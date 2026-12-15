@@ -193,8 +193,18 @@ interface ContainerInspection {
   Mounts: { Type: string; Source: string; Destination: string; RW: boolean }[];
 }
 
-const exited = ({ State }: ContainerInspection) =>
+const exited = ({ State }: Pick<ContainerInspection, "State">) =>
   State.Running === false && ["exited", "stopped"].includes(State.Status);
+
+/** A completed wait can belong to the prior start of the same container ID. */
+export function observedContainerExit(
+  container: Pick<ContainerInspection, "State"> | undefined,
+  result: { code: number; stdout: string },
+): boolean {
+  if (container && exited(container)) return true;
+  return (!container || container.State.Running) && result.code === 0 &&
+    /^\d+$/.test(result.stdout.trim());
+}
 
 export class DockerInstance {
   readonly #config: DockerConfig;
@@ -477,12 +487,10 @@ export class DockerInstance {
         if (container && container.Id !== id) {
           throw new NeedsRecovery("Watcher could not verify its container ID");
         }
-        // A wait failure is not an exit. Even a successful wait can race
-        // with an external start, so re-inspect and never stop a live ID.
-        if (
-          !(container ? exited(container) : result.code === 0 &&
-            /^\d+$/.test(result.stdout.trim()))
-        ) {
+        // A completed wait retires the old place even if an external restart
+        // has already started the same ID. Activation re-verifies that live
+        // container without stopping it.
+        if (!observedContainerExit(container, result)) {
           if (!container) {
             throw new NeedsRecovery(
               "Container disappeared without a confirmed exit",

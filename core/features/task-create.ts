@@ -192,6 +192,7 @@ export function taskCreate(
           },
         },
         params(p): RpcParams<"tasks.createSession"> {
+          const instance = text(p, "instance", true);
           const waitFor = p.waitFor === undefined
             ? undefined
             : object(p.waitFor);
@@ -217,13 +218,18 @@ export function taskCreate(
             }
             : {};
           if (p.taskID !== undefined && p.directory === undefined) {
-            return { taskID: text(p, "taskID")!, ...fence };
+            return {
+              taskID: text(p, "taskID")!,
+              ...fence,
+              ...(instance === undefined ? {} : { instance }),
+            };
           }
           if (p.taskID === undefined && p.directory !== undefined) {
             return {
               directory: projectPath(text(p, "directory")!),
               name: text(p, "name", true),
               ...fence,
+              ...(instance === undefined ? {} : { instance }),
             };
           }
           throw new HarnessError(
@@ -242,10 +248,10 @@ export function taskCreate(
           const execution = ctx.execution;
           const target = ctx.preparePlacedTarget
             ? await ctx.preparePlacedTarget(
-              { directory, waitFor: p.waitFor },
+              { directory, waitFor: p.waitFor, instance: p.instance },
               execution,
             )
-            : ctx.placedTarget({ directory }, execution);
+            : ctx.placedTarget({ directory, instance: p.instance }, execution);
           execution?.requireNativeReady?.(target);
           const current = taskID ? tasks.get(taskID) : undefined;
           if (
