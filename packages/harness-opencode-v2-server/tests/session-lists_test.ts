@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
 import { OperationFailure } from "@otk/protocol";
-import { V2SessionLists } from "../session-lists.ts";
+import type { SessionID } from "@otk/contract";
+import {
+  sessionListFacts,
+  sessionListScope,
+  V2SessionLists,
+} from "../session-lists.ts";
 import { V2Client } from "../client.ts";
 import type { NativeSession } from "../metadata.ts";
 const raw = (id: string): NativeSession => ({
@@ -12,6 +17,31 @@ const raw = (id: string): NativeSession => ({
   time: { created: 1, updated: 2, idle: id === "ses_first" ? 20 : 10 },
   cost: 0,
   tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+});
+
+Deno.test("session list contract keeps root scope and cursor authority", function sessionListBoundary() {
+  const child = "opcv2-ses_child" as SessionID;
+  assertEquals(
+    sessionListScope({
+      workspace: { kind: "directory", path: "/repo" },
+      rootsOnly: true,
+      cursor: "older",
+      query: "example",
+      limit: 7,
+    }),
+    {
+      directory: "/repo",
+      parentID: null,
+      before: "older",
+      query: "example",
+      limit: 7,
+    },
+  );
+  assertEquals(sessionListScope({ parentID: child }).parentID, child);
+  assertEquals(
+    sessionListFacts({ items: [], older: "older", generation: "native" }),
+    { items: [], cursor: "older", sourceGeneration: "native" },
+  );
 });
 
 Deno.test("V2 in-flight session list re-reads after owner reset", async () => {

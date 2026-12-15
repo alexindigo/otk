@@ -75,6 +75,7 @@ export type ToWorker =
     | { t: "catalog"; connection: number }
     | { t: "reader.ready" }
     | { t: "reader.disconnected" }
+    | { t: "reader.storage.changed" }
     | { t: "retained.list"; input: import("@otk/protocol").SessionListInput }
     | { t: "projects"; connection: number; directory?: string }
     | {

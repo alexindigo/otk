@@ -10,13 +10,17 @@ import type {
   PromptReceipt as ContractReceipt,
   PromptSendInput,
   ProviderModelsResult,
+  ReaderReadInput,
   Registration,
   ReportPort,
   SessionFact,
   SessionID,
+  SessionIdentitiesInput,
   SessionModelsResult,
+  SessionsListInput,
   Settings,
   Storage,
+  TranscriptReport,
   UsageReadInput,
 } from "@otk/contract";
 import {
@@ -41,8 +45,12 @@ import {
   type PromptBlocked,
   type PromptInput,
   type PromptReceipt,
+  type SessionMetadata,
 } from "@otk/protocol";
-import { ReaderGenerations } from "../digest/reader-generations.ts";
+import {
+  ReaderGenerations,
+  type ReaderReadResult,
+} from "../digest/reader-generations.ts";
 import {
   createReportBridge,
   messageFactToMessage,
@@ -105,13 +113,26 @@ export interface ContractHostOptions {
   settings: Settings;
   sink?: HarnessSink;
   publication: TranscriptIngress;
+  /** The instance owns worker shutdown, including across placement detach. */
+  startDigest?(): Promise<void>;
   digest?:
     & Pick<
       import("@otk/harness").DigestPort,
       "scope" | "release" | "hydrate"
     >
     & {
+      readMember?(
+        input: ReaderReadInput,
+        signal: AbortSignal,
+      ): Promise<ReaderReadResult>;
       readerStatus?(ready: boolean, replace?: boolean): void;
+      observeRemoval?(id: string, metadata?: SessionMetadata): void;
+      observeMetadata?(row: SessionMetadata, previous?: SessionMetadata): void;
+      observeTranscript?(report: TranscriptReport): void;
+      withRemovalIntent?(
+        id: string,
+        remove: () => Promise<void>,
+      ): Promise<void>;
     };
   bridgeDeps: Pick<
     ReportBridgeOptions,
@@ -241,6 +262,7 @@ function sessionWithRevert(fact: SessionFact): ContentSession {
     revert: revert?.boundaryID !== undefined
       ? {
         boundaryID: revert.boundaryID,
+        sourceOrder: revert.sourceOrder,
         messageIDs: [...revert.messageIDs],
         files: revert.files,
         prompt: revert.prompt && historyEntry(revert.prompt),
@@ -407,6 +429,7 @@ export function hostContractAdapter(
   let life = new AbortController();
   let bridge: ReportBridge | undefined;
   let started = false;
+  let digestConnected = false, replaceDigestSetup = false;
   let reader: ReaderGenerations | undefined;
   let sink = options.sink;
   let placed: EnvironmentView | undefined;
@@ -465,7 +488,12 @@ export function hostContractAdapter(
       bridge.status(value);
       if (!reader && options.digest?.readerStatus) {
         if (value.state === "connected" || value.readerSetupChanged) {
-          options.digest.readerStatus(true, value.readerSetupChanged);
+          options.digest.readerStatus(
+            true,
+            value.readerSetupChanged || replaceDigestSetup || undefined,
+          );
+          digestConnected = true;
+          replaceDigestSetup = false;
         } else if (value.state === "reconnecting") {
           options.digest.readerStatus(false);
         }
@@ -579,15 +607,23 @@ export function hostContractAdapter(
     context: Call,
     fallback: () => Promise<T>,
   ): Promise<T> {
-    const active = reader;
-    if (!active) return await fallback();
-    const result = await active.read({ member, input }, context.signal);
+    const request = { member, input };
+    const pending = reader
+      ? reader.read(request, context.signal)
+      : options.digest?.readMember?.(request, context.signal);
+    if (!pending) return await fallback();
+    const result = await pending;
     return result.served ? result.value as T : await fallback();
   }
 
   async function detach() {
     publication.ownerLost();
     life.abort();
+    if (options.startDigest && digestConnected) {
+      options.digest?.readerStatus?.(false);
+      replaceDigestSetup = true;
+      digestConnected = false;
+    }
     requestPulls.clear();
     try {
       await bridge?.stopTranscript();
@@ -613,6 +649,23 @@ export function hostContractAdapter(
       declaration = undefined;
       cached = undefined;
       epoch++;
+    }
+  }
+
+  async function startDigest(signal: AbortSignal): Promise<void> {
+    const start = options.startDigest;
+    if (!start) return;
+    signal.throwIfAborted();
+    const cancelled = Promise.withResolvers<never>();
+    function abort() {
+      cancelled.reject(signal.reason);
+    }
+    signal.addEventListener("abort", abort, { once: true });
+    try {
+      await Promise.race([start(), cancelled.promise]);
+      signal.throwIfAborted();
+    } finally {
+      signal.removeEventListener("abort", abort);
     }
   }
 
@@ -770,17 +823,28 @@ export function hostContractAdapter(
           )).session;
         },
         async readRepair(id, messageID, signal) {
-          if (adapter.messages.get) {
-            return (await contractResult(
-              adapter.messages.get({ id, messageID }, call(signal)),
-            )).message;
-          }
-          const { items } = await contractResult(
-            adapter.messages.list({ id }, call(signal)),
+          const input = { id, messageID }, context = call(signal);
+          const { message } = await read(
+            "messages.get",
+            input,
+            context,
+            async function readMessage() {
+              if (adapter.messages.get) {
+                return await contractResult(
+                  adapter.messages.get(input, context),
+                );
+              }
+              const { items } = await contractResult(
+                adapter.messages.list({ id }, context),
+              );
+              return {
+                message: items.find(function byMessage(item) {
+                  return item.id === messageID;
+                }),
+              };
+            },
           );
-          return items.find(function byMessage(item) {
-            return item.id === messageID;
-          });
+          return message;
         },
         holdChild: function holdChild(id, held) {
           changeLiveDemand(id, held, childHolds);
@@ -789,6 +853,11 @@ export function hostContractAdapter(
         formsChanged: function formsChanged() {
           if (!life.signal.aborted) notify(formListeners, "forms");
         },
+        retainRemoval: options.digest?.observeRemoval?.bind(options.digest),
+        observeMetadata: options.digest?.observeMetadata?.bind(options.digest),
+        observeTranscript: options.digest?.observeTranscript?.bind(
+          options.digest,
+        ),
         readProjects: adapter.capabilities?.["projects.native"]?.list &&
           function readProjects(signal) {
             return contractResult(
@@ -820,6 +889,7 @@ export function hostContractAdapter(
             call(),
           );
         }
+        await startDigest(life.signal);
         const retainedSessions = adapter.capabilities?.["sessions.live"]
             ?.retainedInventory
           ? (bound.retainedSessions ?? []).filter(acceptsSession)
@@ -926,11 +996,17 @@ export function hostContractAdapter(
       return omitUndefined(publication.replay.since(id, position));
     },
     async identities(ids, signal) {
-      const result = await contractResult(
-        adapter.sessions.identities(
-          { ids: ids as readonly SessionID[] },
-          call(signal),
-        ),
+      const input: SessionIdentitiesInput = {
+        ids: ids as readonly SessionID[],
+      };
+      const context = call(signal);
+      const result = await read(
+        "sessions.identities",
+        input,
+        context,
+        function fallback() {
+          return contractResult(adapter.sessions.identities(input, context));
+        },
       );
       return result.items.map(sessionIdentity);
     },
@@ -952,17 +1028,20 @@ export function hostContractAdapter(
     },
     async listSessions({ directory, parentID, query, before, limit }, signal) {
       const admitted = generation;
-      const result = await contractResult(adapter.sessions.list(
-        omitUndefined({
-          workspace: { kind: "directory", path: directory },
-          parentID: parentID == null ? undefined : parentID as SessionID,
-          rootsOnly: parentID === null ? true as const : undefined,
-          query,
-          cursor: before,
-          limit,
+      const context = call(signal);
+      const input: SessionsListInput = omitUndefined({
+        workspace: { kind: "directory", path: directory },
+        parentID: parentID == null ? undefined : parentID as SessionID,
+        rootsOnly: parentID === null ? true as const : undefined,
+        query,
+        cursor: before,
+        limit,
+      });
+      const result = await contractResult(
+        read("sessions.list", input, context, function listInAdapter() {
+          return adapter.sessions.list(input, context);
         }),
-        call(signal),
-      ));
+      );
       if (admitted !== generation) {
         throw new HarnessError("unavailable", "Session list authority changed");
       }
@@ -1323,6 +1402,11 @@ export function hostContractAdapter(
         },
       }),
       ...additionalCapabilities(ports, declared, {
+        withRemovalIntent(id, remove) {
+          return acceptsSession(id) && options.digest?.withRemovalIntent
+            ? options.digest.withRemovalIntent(id, remove)
+            : remove();
+        },
         call,
         read,
         result: contractResult,

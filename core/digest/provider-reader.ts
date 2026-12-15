@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
   CreateReader,
+  HistoryAttachmentInput,
+  HistoryAttachmentResult,
   HistoryAttachmentsInput,
   HistoryAttachmentsResult,
+  HistoryEntryInput,
+  HistoryEntryResult,
   HistoryListInput,
   HistoryListResult,
   ImagesAttachmentInput,
   ImagesAttachmentResult,
   ImagesListInput,
   ImagesListResult,
+  MessagesGetInput,
+  MessagesGetResult,
   PromptPartFact,
   ReaderReadInput,
   ReaderReportInput,
@@ -16,11 +22,14 @@ import type {
   SessionID,
   SessionIdentitiesInput,
   SessionIdentitiesResult,
+  SessionsListInput,
+  SessionsListResult,
   UsageReadInput,
   UsageReadResult,
 } from "@otk/contract";
 import type {
   DigestSink,
+  HistoryAttachment,
   ProviderReaders,
   ProviderReadKinds,
 } from "@otk/harness";
@@ -30,16 +39,28 @@ import type {
   TurnUsageSnapshot,
 } from "@otk/protocol";
 import {
+  imageListFact,
   imageListInput,
   imagePage,
-  omitUndefined,
 } from "../reports/capability-data.ts";
-import { sessionIdentity, usageSnapshot } from "../reports/hosted-reads.ts";
+import {
+  sessionIdentity,
+  usageReadFacts,
+  usageSnapshot,
+} from "../reports/hosted-reads.ts";
 import type { ReaderReadResult } from "./reader-generations.ts";
 import type { DirtySession } from "@otk/harness";
 import type { ReaderDeliveries } from "./protocol.ts";
 
 export interface NativeReader extends Pick<DigestSink, "detail"> {
+  listSessions?(
+    input: SessionsListInput,
+    signal: AbortSignal,
+  ): Promise<SessionsListResult>;
+  getMessage?(
+    input: MessagesGetInput,
+    signal: AbortSignal,
+  ): Promise<MessagesGetResult>;
   observeDelivery?(dirty: DirtySession): void;
   readerDeliveryScan?(
     limit: number,
@@ -143,6 +164,36 @@ function historyPartFact(part: PromptPart): PromptPartFact {
   };
 }
 
+function recalledAttachment(
+  { ref, part }: HistoryAttachment,
+): HistoryAttachmentsResult["items"][number] {
+  const { name, mime, dataBase64 } = part;
+  return {
+    ref: { message: ref.messageID, part: ref.partID },
+    attachment: { name, mime, dataBase64 },
+  };
+}
+
+async function recalledAttachments(
+  readers: ProviderReaders,
+  refs: HistoryAttachmentsInput["refs"],
+  signal: AbortSignal,
+): Promise<HistoryAttachmentsResult["items"]> {
+  if (!refs.length) return [];
+  const keys = refs.map(function ref({ message, part }) {
+    return { messageID: message, partID: part };
+  });
+  const items = await readers["history.attachments"]!({ refs: keys }, signal);
+  if (
+    items.length !== refs.length ||
+    items.some(({ ref }, index) =>
+      ref.messageID !== keys[index].messageID ||
+      ref.partID !== keys[index].partID
+    )
+  ) throw new Error("Recalled attachment identities changed");
+  return items.map(recalledAttachment);
+}
+
 /** The old transport codecs still chunk the result after the A10 read. */
 export async function readProviderMember<K extends keyof ProviderReadKinds>(
   kind: K,
@@ -150,6 +201,13 @@ export async function readProviderMember<K extends keyof ProviderReadKinds>(
   read: ReaderGateway,
   legacy: () => Promise<ProviderReadKinds[K]["result"]>,
 ): Promise<ProviderReadKinds[K]["result"]> {
+  if (kind === "messages.get") {
+    // This codec carries the contract result unchanged, with no legacy reader.
+    return await read({
+      member: kind,
+      input,
+    }) as ProviderReadKinds[K]["result"];
+  }
   if (
     kind !== "identity.batch" && !providerReadKinds.includes(kind as ReadKind)
   ) {
@@ -383,30 +441,35 @@ export function createProviderReader(
       },
       async read({ member, input }, { signal }) {
         switch (member) {
+          case "messages.get":
+            if (!native.getMessage) break;
+            return await native.getMessage(input as MessagesGetInput, signal);
           case "sessions.identities":
             if (!native.identities) break;
             return await native.identities(
               input as SessionIdentitiesInput,
               signal,
             );
-          case "usage.get": {
-            const { id, turnID } = input as UsageReadInput;
-            const { calls, summary, aggregation } = await native.detail(
-              id,
-              turnID,
+          case "sessions.list":
+            if (!native.listSessions) break;
+            return await native.listSessions(
+              input as SessionsListInput,
               signal,
             );
-            return omitUndefined(
-              {
-                calls: calls.map(
-                  function usageFact({ turnID: _turnID, cost, ...fact }) {
-                    return { ...fact, cost: cost ?? undefined };
-                  },
-                ),
-                aggregation,
-                timing: summary.timing,
-              } satisfies UsageReadResult,
-            );
+          case "usage.get": {
+            const { id, turnID } = input as UsageReadInput;
+            return usageReadFacts(await native.detail(id, turnID, signal));
+          }
+          case "history.entry": {
+            const { id, message } = input as HistoryEntryInput;
+            const [entry] = await native.readers["history.entries"]!({
+              keys: [{ sessionID: id, messageID: message }],
+            }, signal);
+            return entry
+              ? {
+                entry: { ...entry, parts: entry.parts.map(historyPartFact) },
+              } satisfies HistoryEntryResult
+              : {};
           }
           case "history.list": {
             const { workspace } = input as HistoryListInput;
@@ -423,19 +486,20 @@ export function createProviderReader(
           }
           case "history.attachments": {
             const { refs } = input as HistoryAttachmentsInput;
-            const items = await native.readers["history.attachments"]!({
-              refs: refs.map(function ref({ message, part }) {
-                return { messageID: message, partID: part };
-              }),
-            }, signal);
             return {
-              items: items.map(function attachment({ ref, part }) {
-                return {
-                  ref: { message: ref.messageID, part: ref.partID },
-                  attachment: part,
-                };
-              }),
+              items: await recalledAttachments(native.readers, refs, signal),
             } satisfies HistoryAttachmentsResult;
+          }
+          case "history.attachment": {
+            const { ref } = input as HistoryAttachmentInput;
+            const [item] = await recalledAttachments(
+              native.readers,
+              [ref],
+              signal,
+            );
+            return {
+              attachment: item.attachment,
+            } satisfies HistoryAttachmentResult;
           }
           case "images.attachment": {
             const { id, ref, maxBytes } = input as ImagesAttachmentInput;
@@ -453,23 +517,16 @@ export function createProviderReader(
             if (source !== "attached" && source !== "tool") {
               throw new Error("Unsupported image source");
             }
-            const { next, id: _id, items, ...page } = await native
-              .readers["images.list"]!({
+            return imageListFact(
+              await native.readers["images.list"]!({
                 id,
                 before: before &&
                   [before.sequence, before.message, before.part],
                 source: source as "attached" | "tool",
                 filter,
                 limit,
-              }, signal);
-            return {
-              ...page,
-              cursor: next &&
-                { sequence: next[0], message: next[1], part: next[2] },
-              items: items.map(function image({ messageID, partID, ...item }) {
-                return { ...item, message: messageID, part: partID };
-              }),
-            } satisfies ImagesListResult;
+              }, signal),
+            );
           }
         }
         throw new Error("Unregistered foreground reader member");

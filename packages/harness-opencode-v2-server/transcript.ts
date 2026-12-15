@@ -10,7 +10,6 @@ import {
   readTranscriptPage,
 } from "@otk/harness";
 import type {
-  DigestPort,
   HarnessCore,
   TranscriptIngress,
   TranscriptObservation,
@@ -81,20 +80,24 @@ import {
   requestKey,
   type RequestPosition,
   type RequestRetention,
+  retainedRequestMessage,
   V2RequestRetention,
 } from "./request-retention.ts";
 import {
-  type NativeHead,
   type PrefetchInput,
   type PrefetchPage,
   type TranscriptFacts,
   type TranscriptInput,
   TranscriptReads,
 } from "./transcript-reads.ts";
+import type {
+  NativeHead,
+  NativeHeadInput,
+} from "./native-transcript-position.ts";
 import { MessagePrefetchCache } from "./prefetch.ts";
 import type { MessageRecovery } from "./recovery.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
-import type { V2Event } from "./stream.ts";
+import { sessionEventSequence, type V2Event } from "./stream.ts";
 import { revertSession } from "./session-actions.ts";
 import { AgentColors } from "./agent-colors.ts";
 import {
@@ -272,6 +275,13 @@ function decode(token: string): Cursor {
 /** Direct legacy fixtures still exercise the pre-host wire projection. */
 interface LegacyTranscriptFixtureOptions {
   publication: TranscriptIngress;
+  coverage?(
+    sessionID: string,
+    turns: readonly string[],
+    signal: AbortSignal,
+    cutoff: string | undefined,
+    boundary: { messageID: string; created: number },
+  ): Promise<TranscriptFacts["metadata"]>;
   createRecovery(
     options: ConstructorParameters<typeof MessageRecovery>[0],
   ): MessageRecovery;
@@ -541,22 +551,18 @@ export class Transcript {
           work.dirty = false;
           work.targets.clear();
           const cutoff = baseline.raw.revert?.messageID;
-          let head = this.options.digest
-            ? await this.options.digest.read("opcv2.transcript.head", {
-              sessionID: id,
-              cutoff,
-            }, {
-              owner: `v2-history:${id}`,
-              priority: "user",
-              signal,
-            })
-            : null;
+          const nativeHead = await this.options.head?.(
+            { sessionID: id, cutoff },
+            signal,
+          );
+          signal.throwIfAborted();
+          let head = nativeHead ?? null;
           let last: NativeMessage | undefined;
           if (!head) {
             last = (await this.reader.page(
               id,
               1,
-              cutoff ? nativeCursor(cutoff) : undefined,
+              cutoff !== undefined ? nativeCursor(cutoff) : undefined,
               signal,
             )).items.at(-1);
             head = last ? { id: last.id } : null;
@@ -635,13 +641,14 @@ export class Transcript {
               if (defer(point)) continue;
               const checkpoint = work.checkpoint;
               if (checkpoint?.id === point) {
-                const current = head.id === point
-                  ? head
-                  : await this.options.digest?.read("opcv2.transcript.head", {
+                const current = nativeHead?.id === point
+                  ? nativeHead
+                  : await this.options.head?.({
                     sessionID: id,
                     cutoff,
                     messageID: point,
-                  }, { owner: `v2-history:${id}`, priority: "user", signal });
+                  }, signal);
+                signal.throwIfAborted();
                 if (defer(point)) continue;
                 if (
                   current?.id === point && current.seq === checkpoint.seq &&
@@ -670,7 +677,7 @@ export class Transcript {
               (this.#client ?? this.options.client()).service.version !==
                 "2.2.6")
           ) {
-            let cursor: string | undefined = cutoff
+            let cursor: string | undefined = cutoff !== undefined
               ? nativeCursor(cutoff)
               : undefined;
             do {
@@ -743,7 +750,6 @@ export class Transcript {
       & {
         client(): V2Client;
         policy: MessagePolicy;
-        digest?: DigestPort;
         requests?: RequestRetention;
         storage?: () => import("@otk/contract").Storage | undefined;
         /** Keyed native sequence probe: latest message, or one message's. */
@@ -751,13 +757,24 @@ export class Transcript {
           input: { sessionID: string; messageID?: string },
           signal: AbortSignal,
         ): Promise<number | undefined>;
+        head?(
+          input: NativeHeadInput,
+          signal: AbortSignal,
+        ): Promise<NativeHead | null>;
         facts?(
           input: TranscriptInput,
           signal: AbortSignal,
+          messages: Messages,
+          observed?: NativeSession,
+          lane?: "foreground" | "background",
         ): Promise<TranscriptFacts>;
         prefetch?(
           input: PrefetchInput,
-          signal: AbortSignal,
+          request: {
+            signal: AbortSignal;
+            priority: "background";
+            optional: true;
+          },
         ): Promise<PrefetchPage>;
         diagnostic(error: unknown): void;
         /** Live context recovery enriches an existing observation, never an archive read. */
@@ -805,15 +822,15 @@ export class Transcript {
       read: async (id, message, signal) => {
         const work = this.#history.get(id);
         let witness: NativeHead | null = null;
-        if (work && this.options.digest) {
+        if (work && options.head) {
           try {
             // Witness the actual record, not the head (which can already be
             // an idle boundary). A later edit invalidates this handoff.
-            witness = await this.options.digest.read("opcv2.transcript.head", {
+            witness = await options.head({
               sessionID: id,
               cutoff: this.#baselines.get(id)?.raw.revert?.messageID,
               messageID: message,
-            }, { owner: `v2-recovery:${id}`, priority: "user", signal });
+            }, signal);
           } catch (error) {
             signal.throwIfAborted();
             this.options.diagnostic(error);
@@ -877,18 +894,29 @@ export class Transcript {
     messageID: string,
     signal: AbortSignal,
   ): Promise<import("@otk/contract").MessageFact | undefined> {
+    if (messageID.startsWith("request:")) {
+      signal.throwIfAborted();
+      const message = await retainedRequestMessage(
+        this.requests,
+        id,
+        messageID,
+      );
+      signal.throwIfAborted();
+      return message && nativeMessageFact(message);
+    }
     const point = await this.reader.exact(id, messageID, signal);
+    signal.throwIfAborted();
     if (point.state === "absent") return;
     const baseline = await this.#baseline(id, signal);
-    const facts = await this.#facts({
+    signal.throwIfAborted();
+    const { contexts } = await this.#facts({
       sessionID: id,
       messages: [messageID],
       cutoff: baseline.raw.revert?.messageID,
     }, signal);
     signal.throwIfAborted();
-    const context = facts.contexts[messageID];
-    if (!context) return;
-    return nativeMessageFact(mapMessage(point.message, id, context));
+    const context = contexts[messageID];
+    return context && nativeMessageFact(mapMessage(point.message, id, context));
   }
 
   #sourcePart<T extends { text: string }>(
@@ -1118,13 +1146,13 @@ export class Transcript {
     signal: AbortSignal,
     reader = this.reader,
   ): Promise<TranscriptFacts> {
-    if (this.options.facts) return await this.options.facts(input, signal);
-    if (this.options.digest) {
-      return await this.options.digest.read("opcv2.transcript", input, {
-        owner: `v2-transcript:${input.sessionID}`,
-        priority: "user",
+    if (this.options.facts) {
+      return await this.options.facts(
+        input,
         signal,
-      });
+        reader,
+        this.#baselines.get(input.sessionID)?.raw,
+      );
     }
     return await new TranscriptReads(reader, () => undefined).facts(
       input,
@@ -1199,7 +1227,8 @@ export class Transcript {
   #next(id: string, baseline: Baseline, before?: string): void {
     if (
       !before || !this.#cache || this.#boundaryUses.get(id)?.retire ||
-      (!this.options.prefetch && !this.options.digest)
+      (!this.options.prefetch &&
+        !(this.#reports && !this.#legacy && this.options.facts))
     ) return;
     const key = this.#key(id, baseline, before);
     if (this.#cache.get(key) || this.#prefetch.has(key)) return;
@@ -1214,13 +1243,12 @@ export class Transcript {
     const work = { session: id, controller, task: Promise.resolve() };
     this.#prefetch.set(key, work);
     const read = this.options.prefetch
-      ? this.options.prefetch(input, controller.signal)
-      : this.options.digest!.read("opcv2.message.prefetch", input, {
-        owner: `v2-prefetch:${id}`,
+      ? this.options.prefetch(input, {
         priority: "background",
         optional: true,
         signal: controller.signal,
-      });
+      })
+      : this.#prefetchNative(input, controller.signal, baseline.raw);
     work.task = this.#own(
       read.then((value) => {
         if (
@@ -1232,6 +1260,28 @@ export class Transcript {
         if (this.#prefetch.get(key) === work) this.#prefetch.delete(key);
       }),
     );
+  }
+  async #prefetchNative(
+    input: PrefetchInput,
+    signal: AbortSignal,
+    observed: NativeSession,
+  ): Promise<PrefetchPage> {
+    const page = await this.reader.page(
+      input.sessionID,
+      input.limit,
+      input.before,
+      signal,
+      undefined,
+      "background",
+    );
+    const facts = await this.options.facts!(
+      { ...input, messages: page.items.map((message) => message.id) },
+      signal,
+      this.reader,
+      observed,
+      "background",
+    );
+    return { page, facts };
   }
   subscriptions(id: string, count: number, project = true): void {
     ids.decode(id);
@@ -1319,7 +1369,6 @@ export class Transcript {
         shell.controller.abort();
       }
     }
-    if (id) this.options.digest?.release(`v2-prefetch:${id}`);
   }
 
   #releaseBoundary(id?: string): void {
@@ -2517,6 +2566,10 @@ export class Transcript {
             items,
             older: older ?? undefined,
             session: presentation,
+            // API positions and revert event sequences are not target row order.
+            revertCutoff: sequence && cutoff && facts.cutoffOrder !== undefined
+              ? { boundaryID: cutoff, order: facts.cutoffOrder }
+              : undefined,
             prompt,
             questionSteps: facts.questionSteps,
             replyRanges: facts.metadata.boundaries,
@@ -2618,14 +2671,14 @@ export class Transcript {
         );
       }
       publish?.(result);
-      if (!cached && this.options.digest && page.items.length) {
+      if (!cached && this.#legacy?.coverage && page.items.length) {
         const oldest = page.items.reduce((a, b) =>
           (facts!.contexts[a.id]?.order ?? Infinity) <
               (facts!.contexts[b.id]?.order ?? Infinity)
             ? a
             : b
         );
-        const coverage = await this.options.digest.transcriptMetadata(
+        const coverage = await this.#legacy.coverage(
           id,
           turnIDs,
           signal,
@@ -2807,8 +2860,9 @@ export class Transcript {
    * page merging and live publication rather than a second session error store. */
   async failure(
     message: Message,
-    signal: AbortSignal = this.#lifetime.signal,
+    parent: AbortSignal = this.#lifetime.signal,
   ): Promise<void> {
+    const signal = AbortSignal.any([parent, this.#lifetime.signal]);
     const key = requestKey(message.id);
     const previous = await this.requests.get(message.sessionID, key);
     signal.throwIfAborted();
@@ -3132,17 +3186,18 @@ export class Transcript {
     id: string,
     type: string,
     messageID: string | undefined,
+    signal: AbortSignal,
   ): Promise<void> {
     if (type === "session.revert.cleared") await this.requests.cutoff(id, null);
     if (type === "session.revert.staged" && messageID) {
       let seq: number | undefined;
       try {
-        seq = await this.#sequence(id, messageID);
+        seq = await this.#sequence(id, messageID, signal);
       } catch (error) {
-        this.#lifetime.signal.throwIfAborted();
+        signal.throwIfAborted();
         this.options.diagnostic(error);
       }
-      this.#lifetime.signal.throwIfAborted();
+      signal.throwIfAborted();
       await this.requests.cutoff(id, seq ?? null);
     }
     if (type === "session.revert.committed") {
@@ -3165,20 +3220,15 @@ export class Transcript {
   }
   async #sequence(
     id: string,
-    messageID?: string,
-    signal = this.#lifetime.signal,
+    messageID: string | undefined,
+    signal: AbortSignal,
   ): Promise<number | undefined> {
     signal.throwIfAborted();
-    const input = { sessionID: id, ...(messageID ? { messageID } : {}) };
-    if (this.options.sequence) {
-      return await this.options.sequence(input, signal);
-    }
-    if (!this.options.digest) return;
-    return (await this.options.digest.read("opcv2.request.anchor", input, {
-      owner: `v2-request-anchor:${id}`,
-      priority: "attention",
-      signal,
-    })).seq;
+    const input = {
+      sessionID: id,
+      ...(messageID === undefined ? {} : { messageID }),
+    };
+    return await this.options.sequence?.(input, signal);
   }
   #announce(id: string, outcome: Message, position: RequestPosition): void {
     if (!this.#subscriptions.has(id) || this.#lifetime.signal.aborted) return;
@@ -3318,10 +3368,17 @@ export class Transcript {
       }),
     );
   }
-  async event(event: V2Event): Promise<void> {
+  async event(
+    event: V2Event,
+    parent?: AbortSignal,
+  ): Promise<void> {
+    const lifetime = this.#lifetime.signal;
+    const signal = parent ? AbortSignal.any([parent, lifetime]) : lifetime;
     try {
-      await this.#event(event);
+      parent?.throwIfAborted();
+      await this.#event(event, signal);
     } catch (error) {
+      parent?.throwIfAborted();
       const sid = text(event.data.sessionID);
       if (sid && sid !== "global") this.#repairHistory(ids.encode(sid));
       throw error;
@@ -3346,6 +3403,12 @@ export class Transcript {
     if (messageID) {
       if (this.#reports) this.#reports.transcript(id, { changed: [messageID] });
       else this.replay.observeWitness(id, messageID);
+    } else if (
+      this.#reports &&
+      /^session\.(step\.|tool\.(called|success|failed)$|usage\.updated|compaction\.|inbox\.delivered)/
+        .test(type)
+    ) {
+      this.#reports.transcript(id, { changed: [] });
     }
   }
   #compactionID(id: string, event: V2Event, sourceID?: string) {
@@ -3357,7 +3420,7 @@ export class Transcript {
         ? known?.id ?? sourceID
         : sourceID);
   }
-  async #event(event: V2Event): Promise<void> {
+  async #event(event: V2Event, signal: AbortSignal): Promise<void> {
     if (event.type === "agent.updated" || event.type === "config.updated") {
       this.colors?.reset(event.location?.directory);
     }
@@ -3415,15 +3478,13 @@ export class Transcript {
     ) {
       await this.helperEdges.retire(id);
     }
+    const sequence = sessionEventSequence(event, sid);
     const coveredSeq = this.#history.get(id)?.coveredSeq;
     const covered = coveredSeq !== undefined &&
-      event.durable?.aggregateID === sid && event.durable.seq <= coveredSeq &&
+      sequence !== undefined && sequence <= coveredSeq &&
       knownSessionEvent(event.type);
     if (!covered) this.#observeArchiveEvent(id, event);
-    if (
-      !covered && event.durable?.aggregateID === sid &&
-      Number.isSafeInteger(event.durable.seq)
-    ) await this.#advance(id, event.durable.seq);
+    if (!covered && sequence !== undefined) await this.#advance(id, sequence);
     // Inbox cancellation retires a synthetic row, not a durable message body.
     if (
       event.type === "session.inbox.cancelled" && typeof d.inboxID === "string"
@@ -3469,7 +3530,7 @@ export class Transcript {
         requestID = text(d.requestID) ?? text(request.id);
       if (!requestID) return;
       const previous = await this.requests.get(id, requestID);
-      this.#lifetime.signal.throwIfAborted();
+      signal.throwIfAborted();
       if (event.type === "permission.asked" || event.type === "form.created") {
         await this.requests.observe({ id: requestID, sessionID: id, request });
       } else if (
@@ -3482,6 +3543,8 @@ export class Transcript {
           requestID,
           requestOutcome(event, id, requestID, previous?.request),
           previous,
+          undefined,
+          signal,
         );
       }
       return;
@@ -3509,6 +3572,8 @@ export class Transcript {
         outcome.id,
         outcome,
         previous,
+        undefined,
+        signal,
       );
       if (live) {
         live.raw.retry = {
@@ -3546,6 +3611,7 @@ export class Transcript {
         id,
         event.type,
         text(record(revert).messageID),
+        signal,
       );
       if (event.type === "session.revert.committed") {
         this.#confirmRevert(id, event);
@@ -3579,6 +3645,8 @@ export class Transcript {
         outcome.id,
         outcome,
         await this.requests.get(id, outcome.id),
+        undefined,
+        signal,
       );
       this.#repairHistory(id, text(d.messageID) ?? text(d.assistantMessageID));
       return;
@@ -3617,7 +3685,7 @@ export class Transcript {
       const context = {
         order: baseline?.source?.startsWith("api")
           ? (baseline.order ?? 0) + 1
-          : event.durable?.seq ?? ++this.#revisions,
+          : sequence ?? ++this.#revisions,
         replyTo: baseline?.prompt?.id,
       };
       this.#context(baseline, messageID, context);
@@ -3885,7 +3953,7 @@ export class Transcript {
             existing?.context ?? baseline?.contexts.get(messageID) ?? {
               order: baseline?.source?.startsWith("api")
                 ? (baseline.order ?? 0) + 1
-                : event.durable?.seq ?? ++this.#revisions,
+                : sequence ?? ++this.#revisions,
             },
             text(d.parentID) ??
               text(
@@ -4686,16 +4754,11 @@ export class Transcript {
       (async () => {
         do {
           work.dirty = false;
-          const summary = this.options.digest
-            ? await this.options.digest.read("opcv2.helper.progress", {
-              sessionID: child,
-            }, {
-              owner: `v2-helper:${child}`,
-              priority: "user",
-              signal,
-            })
-            : await new TranscriptReads(this.reader, () => undefined)
-              .helperProgress(child, signal);
+          const summary = await new TranscriptReads(
+            this.reader,
+            () => undefined,
+          )
+            .helperProgress(child, signal);
           signal.throwIfAborted();
           if (this.#helperReads.get(child) !== work) return;
           if (work.dirty) continue;

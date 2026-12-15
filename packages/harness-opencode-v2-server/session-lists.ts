@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { SessionsListInput, SessionsListResult } from "@otk/contract";
 import {
   HarnessError,
   type SessionListResult,
@@ -12,7 +13,7 @@ import {
   sessionListKey,
 } from "@otk/protocol";
 import { opencodeV2SessionID as ids } from "./ids.ts";
-import { metadata } from "./metadata.ts";
+import { metadata, reportedSession } from "./metadata.ts";
 import type { V2Client } from "./client.ts";
 import type { V2NativeDb } from "./native-db.ts";
 import { withSessionActivity } from "./recency.ts";
@@ -28,6 +29,44 @@ type ListSource = {
   db: V2NativeDb | undefined;
   check?: () => void;
 };
+
+export function sessionListScope({
+  workspace,
+  parentID,
+  rootsOnly,
+  query,
+  cursor,
+  limit,
+}: SessionsListInput): SessionListInput {
+  const directory = workspace?.path;
+  if (
+    workspace && workspace.kind !== "directory" ||
+    directory === undefined && parentID === undefined
+  ) {
+    throw new HarnessError(
+      "params",
+      "A session directory or parent is required.",
+    );
+  }
+  if (parentID) ids.decode(parentID);
+  return {
+    // Parent-scoped reads ignore directory, including across checkouts.
+    directory: directory ?? "",
+    parentID: parentID ?? (rootsOnly ? null : undefined),
+    query,
+    before: cursor,
+    limit,
+  };
+}
+
+export function sessionListFacts(page: SessionListResult): SessionsListResult {
+  return {
+    items: page.items.map(reportedSession),
+    sourceGeneration: page.generation,
+    ...(page.older === null ? {} : { cursor: page.older }),
+  };
+}
+
 export class V2SessionLists {
   #generation = crypto.randomUUID();
   #pages = new Map<string, SessionListResult>();

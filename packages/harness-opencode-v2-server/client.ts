@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { OpenCode, type OpenCodeClient } from "@opencode/client";
 import type { Call, ContractFailure } from "@otk/contract";
-import {
-  HarnessError,
-  markSessionNotFound,
-  NativeReadiness,
-} from "@otk/harness";
+import { HarnessError, markSessionNotFound } from "@otk/harness";
 import {
   FailureCause,
   type FailureFacts,
@@ -17,6 +13,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { DiscoveredService } from "./discovery.ts";
 import { serviceHeaders } from "./discovery.ts";
 import { requestFailureFacts } from "./request-failure.ts";
+import {
+  NativeReadiness,
+  type NativeReadLane,
+  type WaitForNativeRead,
+} from "./native-readiness.ts";
 
 /** The native dispatch owner only needs cancellation, a fence and I/O waits. */
 interface NativeEffect {
@@ -275,9 +276,9 @@ export class V2Client {
     readonly fetcher: typeof fetch = fetch,
     readonly admission?: (
       signal: AbortSignal,
-      lane: import("@otk/harness").NativeReadLane,
+      lane: NativeReadLane,
     ) => Promise<() => void>,
-    readonly wait: import("@otk/harness").WaitForNativeRead = (
+    readonly wait: WaitForNativeRead = (
       value,
     ) => value,
     readonly lifetime: AbortSignal = signal,
@@ -458,7 +459,7 @@ export class V2Client {
   async read<T>(
     run: (api: OpenCodeClient) => Promise<T>,
     signal: AbortSignal | undefined,
-    lane: import("@otk/harness").NativeReadLane,
+    lane: NativeReadLane,
     bound?: (response: Response) => Response,
   ): Promise<T> {
     this.#checkConnection();

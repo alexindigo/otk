@@ -2,14 +2,25 @@
 import type { Call, Storage } from "@otk/contract";
 import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
 import { providerAreaPath } from "./provider-area.ts";
+import { sqliteRetry } from "./sqlite-lock.ts";
+
+interface StorageWrites {
+  committed?(): void;
+  busy?: { busyms: number; retryms: number };
+  wait?<T>(value: Promise<T>): Promise<T>;
+}
 
 /** Instance state paths are exclusive; each reader uses its instance's area. */
-export function openInstanceStorage(statePath: string, reader: string) {
-  return openReaderStorage(providerAreaPath(statePath, reader));
+export function openInstanceStorage(
+  statePath: string,
+  reader: string,
+  writes?: StorageWrites,
+) {
+  return openReaderStorage(providerAreaPath(statePath, reader), writes);
 }
 
 /** Open the shared adapter/reader record area, never the serving index. */
-export function openReaderStorage(dataDir: string): {
+export function openReaderStorage(dataDir: string, writes?: StorageWrites): {
   storage: Storage;
   close(): void;
 } {
@@ -26,6 +37,17 @@ export function openReaderStorage(dataDir: string): {
     return record;
   }
 
+  async function write(call: Call, effect: () => void): Promise<void> {
+    check(call);
+    if (writes?.busy) {
+      await sqliteRetry(effect, call.signal, writes.busy, writes.wait ?? ready);
+    } else effect();
+  }
+
+  function ready<T>(value: Promise<T>): Promise<T> {
+    return value;
+  }
+
   return {
     storage: {
       async get({ key }, call) {
@@ -38,14 +60,13 @@ export function openReaderStorage(dataDir: string): {
         );
       },
       async put({ key, value }, call) {
-        check(call);
-        records.set(key, encode(value));
-        return await Promise.resolve({});
+        await write(call, () => records.set(key, encode(value)));
+        writes?.committed?.();
+        return {};
       },
       async delete({ key }, call) {
-        check(call);
-        records.delete(key);
-        return await Promise.resolve({});
+        await write(call, () => records.delete(key));
+        return {};
       },
       async scan({ prefix = "", cursor, limit = 64 }, call) {
         check(call);
@@ -61,15 +82,19 @@ export function openReaderStorage(dataDir: string): {
           ...(items.length < rows.length && { cursor: items.at(-1)!.key }),
         });
       },
-      async batch({ writes }, call) {
-        check(call);
-        records.transaction(function writeBatch() {
-          for (const write of writes) {
-            if (write.kind === "delete") records.delete(write.key);
-            else records.set(write.key, encode(write.value));
-          }
+      async batch({ writes: operations }, call) {
+        await write(call, function batch() {
+          records.transaction(function writeBatch() {
+            for (const operation of operations) {
+              if (operation.kind === "delete") records.delete(operation.key);
+              else records.set(operation.key, encode(operation.value));
+            }
+          });
         });
-        return await Promise.resolve({});
+        if (operations.some(({ kind }) => kind === "put")) {
+          writes?.committed?.();
+        }
+        return {};
       },
     },
     close() {

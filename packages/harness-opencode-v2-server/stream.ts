@@ -4,6 +4,7 @@ import { serviceHeaders } from "./discovery.ts";
 import { V2Client } from "./client.ts";
 import { OperationFailure } from "@otk/protocol";
 import type { EventDispatchPressure } from "@otk/harness";
+import type { NativeReadAdmission } from "./native-readiness.ts";
 
 export const V2_SILENCE_MS = 45_000;
 export interface V2Event {
@@ -15,6 +16,19 @@ export interface V2Event {
   location?: { directory: string; [key: string]: unknown };
   durable?: { seq: number; [key: string]: unknown };
 }
+
+/** A durable position belongs to its session aggregate, not the outer event scope. */
+export function sessionEventSequence(
+  event: V2Event,
+  session: string,
+): number | undefined {
+  const { durable } = event;
+  if (
+    durable?.aggregateID === session && Number.isSafeInteger(durable.seq) &&
+    durable.seq >= 0
+  ) return durable.seq;
+}
+
 const record = (x: unknown): x is Record<string, unknown> =>
   !!x && typeof x === "object" && !Array.isArray(x);
 /** Decode only used fields, retaining execution facts across schema drift. */
@@ -44,10 +58,7 @@ export function decodeEvent(value: unknown): V2Event | undefined {
   return value as unknown as V2Event;
 }
 export interface StreamPorts {
-  admission?(
-    signal: AbortSignal,
-    lane: import("@otk/harness").NativeReadLane,
-  ): Promise<() => void>;
+  admission?: NativeReadAdmission;
   discover(signal: AbortSignal): Promise<DiscoveredService>;
   /** Acquire snapshot without publishing. The returned commit is abort-fenced. */
   resync(
@@ -94,10 +105,7 @@ export class V2Stream {
       replaybytes: number;
     },
     readonly fetcher: typeof fetch = fetch,
-    readonly admission?: (
-      signal: AbortSignal,
-      lane: import("@otk/harness").NativeReadLane,
-    ) => Promise<() => void>,
+    readonly admission?: NativeReadAdmission,
   ) {}
   get client(): V2Client {
     if (!this.#client) {
@@ -113,6 +121,9 @@ export class V2Stream {
    * Effects continue to use client, which denotes the reconciled generation. */
   get readClient(): V2Client {
     return this.#readClient ?? this.client;
+  }
+  get readSignal(): AbortSignal | undefined {
+    return (this.#readClient ?? this.#client)?.signal;
   }
   start(): Promise<void> {
     if (this.#lifetime || this.#stopping) {

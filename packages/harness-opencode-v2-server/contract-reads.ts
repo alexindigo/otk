@@ -14,6 +14,7 @@ import type {
   UsageReadResult,
 } from "@otk/contract";
 import type { V2Catalogs } from "./catalogs.ts";
+import type { HistoryReads } from "./history.ts";
 import type { Transcript } from "./transcript.ts";
 import { callRead, refuse } from "./client.ts";
 import { directoryPath } from "./contract-workspace.ts";
@@ -23,9 +24,7 @@ import { questionFact } from "./pending.ts";
 type Catalog = Awaited<ReturnType<V2Catalogs["watch"]>>;
 type Models = Awaited<ReturnType<V2Catalogs["models"]["listModels"]>>;
 type Agent = Awaited<ReturnType<V2Catalogs["agents"]["listAgents"]>>[number];
-type History = NonNullable<
-  Awaited<ReturnType<NonNullable<V2Catalogs["history"]>["entry"]>>
->;
+type History = NonNullable<Awaited<ReturnType<HistoryReads["entry"]>>>;
 type ImageSource = "attached" | "tool";
 type ImageCursor = [number, string, string];
 type ImageIdentity = { messageID: string; partID: string };
@@ -229,11 +228,11 @@ function usageFacts(value: Detail): UsageReadResult {
 export function contractReads(
   transcript: Transcript,
   catalogs: V2Catalogs | undefined,
-  digest: UsageReads | undefined,
+  usage: UsageReads | undefined,
   images: ImageReads | undefined,
+  history: HistoryReads | undefined,
   changed: () => void,
 ): AdapterCapabilities {
-  const history = catalogs?.history;
   return {
     "revert.commit": {
       latest({ id }, { signal }) {
@@ -251,12 +250,12 @@ export function contractReads(
           }),
         ),
     },
-    ...(digest && {
+    ...(usage && {
       usage: {
         get: ({ id, turnID }, call) =>
           callRead(call, async (signal) => {
             ids.decode(id);
-            return usageFacts(await digest.detail(id, turnID, signal));
+            return usageFacts(await usage.detail(id, turnID, signal));
           }),
       },
     }),
@@ -338,7 +337,7 @@ export function contractReads(
                 items: [],
                 count: 0,
                 complete: false,
-                unsupported: true,
+                unsupported: true as const,
               };
             }
             const { items, count, complete, next, unsupported } = await images
@@ -358,16 +357,10 @@ export function contractReads(
               })),
               count,
               complete,
-              unsupported,
-              ...(next
-                ? {
-                  cursor: {
-                    sequence: next[0],
-                    message: next[1],
-                    part: next[2],
-                  },
-                }
-                : {}),
+              ...(next && {
+                next: { sequence: next[0], message: next[1], part: next[2] },
+              }),
+              ...(unsupported && { unsupported }),
             };
           }),
         attachment: ({ id, ref, maxBytes }, call) =>

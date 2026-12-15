@@ -310,6 +310,7 @@ export class Messages {
     cursor?: string,
     signal?: AbortSignal,
     type?: NativeMessage["type"],
+    lane: "bulk" | "background" = "bulk",
   ): Promise<NativePage> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > SCAN_ROWS) {
       throw new RangeError("Invalid message page size");
@@ -323,7 +324,7 @@ export class Messages {
           ...(type ? { type } : {}),
         }, { signal }),
       signal,
-      "bulk",
+      lane,
     );
     return {
       items: [...result.data].reverse(),

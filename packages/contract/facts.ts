@@ -487,6 +487,8 @@ export interface TodoFact {
  */
 export interface RevertFact {
   boundaryID?: string;
+  /** Exact native order of the boundary message, if known. */
+  sourceOrder?: number;
   messageIDs: string[];
   files: { path?: string; additions: number; deletions: number }[];
   prompt?: PromptHistoryFact;

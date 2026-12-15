@@ -479,6 +479,7 @@ export async function start(
       const registration = v2Registration(
         {
           serviceFile: native.serviceFile,
+          nativeDbPath: native.db,
           harness: cfg.harness,
           messages: cfg.messages,
           digest: cfg.digest,
@@ -489,7 +490,7 @@ export async function start(
         "initialService" in native ? native.initialService : undefined,
         (error) => diagnostic("warn", `opencode V2 (${instance.id})`, error),
         fetch,
-        digest.bridge,
+        undefined,
         (pressure) => {
           diagnostics?.dispatch?.(pressure, instance.id);
           diagnostics?.section(
@@ -503,13 +504,49 @@ export async function start(
         },
         descriptorPhase(instance.id),
       );
+      // This path is the native instance's registered host-side database,
+      // including for a container whose data directory is mounted here.
+      function nativeEnvironment(): EnvironmentView | undefined {
+        const view = typeof environment === "function"
+          ? environment()
+          : environment;
+        if (!view) return;
+        const files = view.facets.files;
+        return {
+          ...view,
+          facets: {
+            ...view.facets,
+            files: {
+              async local(input, call) {
+                if (input.path !== native.db && files) {
+                  return await files.local(input, call);
+                }
+                call.signal.throwIfAborted();
+                if (
+                  input.path !== native.db || !isAbsolute(native.db) ||
+                  !(await Deno.lstat(native.db)).isFile
+                ) throw new Error("V2 native database is not a local file");
+                call.signal.throwIfAborted();
+                return { path: native.db };
+              },
+              shared: files
+                ? files.shared.bind(files)
+                : () => Promise.resolve({}),
+            },
+          },
+        };
+      }
       return hostContractAdapter({
         registration,
-        environment,
+        environment: nativeEnvironment,
         settings: {},
         publication: transcript,
         externalTools: toolSignIns,
         digest: digest.bridge,
+        async startDigest() {
+          await digest.bridge.start();
+          descriptorPhase(instance.id)?.("digest-worker-online");
+        },
         adapterStorage: () => digest.bridge.adapterStorage,
         adapter(report, ports) {
           hostedReport = report;

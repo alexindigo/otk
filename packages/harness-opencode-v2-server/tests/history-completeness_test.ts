@@ -19,13 +19,10 @@ import {
   nativeForwardCursor,
   type NativeMessage,
 } from "../messages.ts";
-import {
-  factsFrom,
-  scalarMessage,
-  TranscriptReads,
-} from "../transcript-reads.ts";
+import { factsFrom, scalarMessage } from "../transcript-reads.ts";
+import { readNativeTranscriptHead } from "../native-transcript-position.ts";
 import { requestFailureFacts } from "../request-failure.ts";
-import { test } from "../../../tests/support/resources.ts";
+import { tempDir, test } from "../../../tests/support/resources.ts";
 import { hostedTranscript } from "./hosted-transcript-fixture.ts";
 
 const sessionID = "opcv2-ses_history";
@@ -202,13 +199,11 @@ function useHead(
   x: ReturnType<typeof fixture>,
   head: () => { id: string; seq: number; updated: number },
 ) {
-  x.transcript.options.digest = {
-    read: () => Promise.resolve(head()),
-    release() {},
-  } as unknown as NonNullable<typeof x.transcript.options.digest>;
+  x.transcript.options.head = () => Promise.resolve(head());
 }
-Deno.test("native head is a keyed scalar witness and respects a staged boundary", () => {
-  const db = new DatabaseSync(":memory:");
+test("native head is a keyed scalar witness and respects a staged boundary", async function witness() {
+  const path = `${await tempDir("v2-history-witness-")}/native.db`;
+  const db = new DatabaseSync(path);
   try {
     db.exec(
       "CREATE TABLE session_message(id TEXT,session_id TEXT,seq INTEGER,time_updated INTEGER)",
@@ -217,16 +212,25 @@ Deno.test("native head is a keyed scalar witness and respects a staged boundary"
     insert.run("a", "ses_history", 10, 100);
     insert.run("b", "ses_history", 20, 200);
     insert.run("other", "ses_other", 100, 900);
-    const reader = new TranscriptReads({} as never, () => db);
-    assertEquals(reader.head(sessionID), { id: "b", seq: 20, updated: 200 });
-    assertEquals(reader.head(sessionID, "b"), {
+    const source = {
+      path,
+      files: {
+        local: () => Promise.resolve({ path }),
+        shared: () => Promise.reject(new Error("Unexpected storage lookup")),
+      },
+    };
+    const { signal } = new AbortController();
+    const head = (cutoff?: string) =>
+      readNativeTranscriptHead(source, { sessionID, cutoff }, signal);
+    assertEquals(await head(), { id: "b", seq: 20, updated: 200 });
+    assertEquals(await head("b"), {
       id: "a",
       seq: 10,
       updated: 100,
     });
     db.prepare("UPDATE session_message SET time_updated=201 WHERE id='b'")
       .run();
-    assertEquals(reader.head(sessionID), { id: "b", seq: 20, updated: 201 });
+    assertEquals(await head(), { id: "b", seq: 20, updated: 201 });
   } finally {
     db.close();
   }
@@ -333,10 +337,7 @@ Deno.test("fine recovery alone owns point checkpoints even when history observes
     }
     assertEquals(x.gets, ["recovering"]);
     // Production borrows a scalar SQL head, not the API's already-read body.
-    x.transcript.options.digest = {
-      read: () => Promise.resolve({ id: "recovering", seq: 1, updated: 1 }),
-      release() {},
-    } as unknown as NonNullable<typeof x.transcript.options.digest>;
+    useHead(x, () => ({ id: "recovering", seq: 1, updated: 1 }));
     await x.transcript.check(sessionID);
     assertEquals(
       x.gets,
@@ -358,10 +359,7 @@ Deno.test("completed fine recovery cannot hide a later changed native-head witne
   let updated = 1;
   try {
     x.projection.reset((await x.transcript.page(sessionID)).items);
-    x.transcript.options.digest = {
-      read: () => Promise.resolve({ id: "recovered", seq: 1, updated }),
-      release() {},
-    } as unknown as NonNullable<typeof x.transcript.options.digest>;
+    useHead(x, () => ({ id: "recovered", seq: 1, updated }));
     x.transcript.recovery.touch(sessionID, "recovered", "text");
     x.transcript.recovery.terminal(sessionID, "recovered");
     while (x.transcript.recovery.snapshot(sessionID).length) {
@@ -437,15 +435,12 @@ Deno.test("an advancing native head reuses the exact recovered anchor", async ()
   try {
     x.projection.reset((await x.transcript.page(sessionID)).items);
     x.rows.push(reply("next", 2));
-    x.transcript.options.digest = {
-      read: (_kind: string, input: { messageID?: string }) =>
-        Promise.resolve(
-          input.messageID === "recovered"
-            ? { id: "recovered", seq: 1, updated: 1 }
-            : { id: "next", seq: 2, updated: 2 },
-        ),
-      release() {},
-    } as unknown as NonNullable<typeof x.transcript.options.digest>;
+    x.transcript.options.head = ({ messageID }) =>
+      Promise.resolve(
+        messageID === "recovered"
+          ? { id: "recovered", seq: 1, updated: 1 }
+          : { id: "next", seq: 2, updated: 2 },
+      );
     x.transcript.recovery.touch(sessionID, "recovered", "text");
     x.transcript.recovery.terminal(sessionID, "recovered");
     while (x.transcript.recovery.snapshot(sessionID).length) {

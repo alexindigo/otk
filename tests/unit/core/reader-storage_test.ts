@@ -1,12 +1,46 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
+import { DatabaseSync } from "node:sqlite";
+import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
 import {
   openInstanceStorage,
   openReaderStorage,
 } from "../../../core/digest/reader-storage.ts";
+import { legacyRecordStorage } from "../../../core/reports/legacy-record-storage.ts";
 import { tempDir, test } from "../../support/resources.ts";
 import { importInstanceRecords } from "../../../core/reports/instance-storage.ts";
+
+test("shared storage wakes its reader only once a blocked write has committed", async function testStorageWriteWake() {
+  const path = await tempDir("reader-storage-wake-");
+  let lock: DatabaseSync | undefined;
+  let wakes = 0, waits = 0;
+  const area = openReaderStorage(path, {
+    busy: { busyms: 1000, retryms: 1 },
+    committed() {
+      wakes++;
+    },
+    async wait<T>(readiness: Promise<T>): Promise<T> {
+      waits++;
+      assertEquals(wakes, 0);
+      lock!.exec("ROLLBACK");
+      return await readiness;
+    },
+  });
+  try {
+    lock = new DatabaseSync(join(path, "otk.db"));
+    lock.exec("BEGIN IMMEDIATE");
+    const call = { signal: new AbortController().signal };
+    await area.storage.put({ key: "native/hint", value: "ready" }, call);
+    assertEquals([waits, wakes], [1, 1]);
+    assertEquals(await area.storage.get({ key: "native/hint" }, call), {
+      value: "ready",
+    });
+  } finally {
+    lock?.close();
+    area.close();
+  }
+});
 
 test("adapter and reader share a durable namespace unique to the instance", async function testInstanceStorage() {
   const root = await tempDir("reader-instance-");
@@ -122,5 +156,43 @@ Deno.test("reader records survive generation close inside their own area", async
       reloaded.close();
       await Deno.remove(root, { recursive: true });
     }
+  }
+});
+
+test("legacy provider-scoped settled request records migrate into reader storage via importInstanceRecords", async function testLegacyRequestMigration() {
+  const root = await tempDir("legacy-request-migration-");
+  const legacyDb = new OtkDb(join(root, "serving"), [pluginStorageMigrations], {
+    busyms: 0,
+  });
+  const shared = openInstanceStorage(join(root, "state"), "legacy-provider");
+  const call = { signal: new AbortController().signal };
+  const key = "requests/tst-ses_old/identity/form_legacy";
+  const record = JSON.stringify({
+    version: 1,
+    id: "form_legacy",
+    sessionID: "tst-ses_old",
+    outcome: {
+      id: "request:form_legacy",
+      role: "assistant",
+      time: { created: 10 },
+      parts: [],
+    },
+  });
+  try {
+    const scope = new PluginStore(legacyDb).scope("legacy-provider");
+    scope.set("requests/schema", "1");
+    scope.set(key, record);
+    await importInstanceRecords(
+      legacyRecordStorage(scope),
+      shared.storage,
+      call,
+    );
+    assertEquals(await shared.storage.get({ key }, call), { value: record });
+    assertEquals(await shared.storage.get({ key: "requests/schema" }, call), {
+      value: "1",
+    });
+  } finally {
+    shared.close();
+    legacyDb.close();
   }
 });

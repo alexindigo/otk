@@ -17,6 +17,7 @@ import { selectDigestProvider, type WorkerDigestSink } from "./providers.ts";
 import { reconcileProjectEvidence } from "@otk/harness";
 import type {
   NativeReadLane,
+  ProviderReadCodec,
   ProviderReadCodecs,
   ProviderReaders,
 } from "@otk/harness";
@@ -30,6 +31,7 @@ import {
   type SessionMetadata,
 } from "@otk/protocol";
 import type { FromWorker, ReaderDeliveries, ToWorker } from "./protocol.ts";
+import type { ReaderReadInput } from "@otk/contract";
 import { helper, snapshot, usage, write } from "./storage.ts";
 import { digestRequestPriority, DigestRequests } from "./requests.ts";
 import { sqliteBusy, sqliteRetry } from "./sqlite-lock.ts";
@@ -48,6 +50,7 @@ import { diagnosticsLog } from "../diagnostics-log.ts";
 import { openProviderArea, providerAreaPath } from "./provider-area.ts";
 import { ReaderExecution, resolveReader } from "./reader-execution.ts";
 import { openInstanceStorage } from "./reader-storage.ts";
+import { readerReadCodec } from "./reader-read-codec.ts";
 import { sessionFactToMetadata } from "../reports/bridge.ts";
 import {
   providerReadMember,
@@ -242,9 +245,13 @@ async function publishRead<K extends keyof ProviderReadKinds>(
   message: { kind: K; input: ProviderReadKinds[K]["input"]; id: number },
   signal: AbortSignal,
 ): Promise<void> {
-  const reader = legacyReaders[message.kind], codec = readCodecs[message.kind];
+  const reader = legacyReaders[message.kind],
+    codec =
+      (message.kind === "reader.foreground"
+        ? readerReadCodec
+        : readCodecs[message.kind]) as ProviderReadCodec<K> | undefined;
   const hosted = readerMembers.has(providerReadMember(message.kind));
-  if (!codec || !hosted && !reader) {
+  if (!codec || message.kind !== "reader.foreground" && !hosted && !reader) {
     throw new Error("Provider read not selected");
   }
   function legacy() {
@@ -252,7 +259,15 @@ async function publishRead<K extends keyof ProviderReadKinds>(
     return reader(message.input, signal);
   }
   const turn = execution.getStore()!.turn;
-  const value = hosted
+  async function readMember(input: ReaderReadInput) {
+    if (!readerMembers.has(input.member) || !contractReader) {
+      return { served: false as const };
+    }
+    return await contractReader.read(input, signal, turn);
+  }
+  const value = message.kind === "reader.foreground"
+    ? await readMember(message.input as ReaderReadInput)
+    : hosted
     ? await readProviderMember(
       message.kind,
       message.input,
@@ -268,7 +283,10 @@ async function publishRead<K extends keyof ProviderReadKinds>(
     : await legacy();
   signal.throwIfAborted();
   execution.getStore()?.publishing?.();
-  const chunks = codec.chunks(value, policy.publishrows)[Symbol.iterator]();
+  const chunks = codec.chunks(
+    value as ProviderReadKinds[K]["result"],
+    policy.publishrows,
+  )[Symbol.iterator]();
   let current = chunks.next(), part = 0;
   while (!current.done) {
     const next = chunks.next();
@@ -795,7 +813,11 @@ async function start(
     );
     post({ t: "storage", run: run!, id: 0, state: processStorage.status() });
     readerStorage = await sqliteRetry(
-      () => openInstanceStorage(message.statePath, selected.key),
+      () =>
+        openInstanceStorage(message.statePath, selected.key, {
+          busy: policy,
+          wait,
+        }),
       lifetime.signal,
       policy,
       wait,
@@ -1263,6 +1285,10 @@ function handle(message: ToWorker): void {
   if (message.t === "reader.disconnected") {
     readerReady = false;
     readerInventoryLifetime?.abort();
+    return;
+  }
+  if (message.t === "reader.storage.changed") {
+    startReaderInventory?.();
     return;
   }
   if (message.t === "projects.evidence") {

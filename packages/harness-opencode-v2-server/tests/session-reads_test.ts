@@ -6,9 +6,12 @@ import {
   assertRejects,
 } from "@std/assert";
 import type { SessionID } from "@otk/contract";
+import { IndexStore } from "../../../core/index/store.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { hostedFixture } from "../../../tests/support/hosted-registration.ts";
+import { tempDir, test } from "../../../tests/support/resources.ts";
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import { v2TerminalReader } from "../../../tests/support/v2-terminal-reader.ts";
 import { V2Client, V2MissingSession } from "../client.ts";
 import { registration } from "../registration.ts";
 
@@ -65,6 +68,86 @@ function fixture(respond: (url: URL) => Response) {
 function page(data: unknown[], next?: string) {
   return Response.json({ data, cursor: next ? { next } : {} });
 }
+
+test("managed V2 identity reader preserves contract facts through the bounded worker transport", async function managedIdentities() {
+  const root = await tempDir("managed-identities-");
+  const serviceFile = `${root}/service.json`;
+  const reader = v2TerminalReader(root, serviceFile, new IndexStore());
+  const { db, digest } = reader;
+  const { signal } = new AbortController();
+  let sessionReads = 0;
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === "/api/info") {
+        return Response.json({ version: "2.2.6", pid: 42 });
+      }
+      if (path === "/api/project") {
+        return Response.json([{ id: "p", canonical: "/fixture" }]);
+      }
+      if (path.startsWith("/api/session/")) sessionReads++;
+      return new Response(null, { status: 404 });
+    },
+  );
+  try {
+    db.exec(`
+      INSERT INTO project VALUES ('p','/fixture');
+      INSERT INTO session_v2 VALUES
+        ('ses_root','p','/fixture',NULL,1,2,NULL,NULL,'Parent'),
+        ('ses_child','p','/fixture/child','ses_root',1,2,NULL,NULL,'Child');
+    `);
+    await Deno.writeTextFile(
+      serviceFile,
+      JSON.stringify({
+        url: `http://127.0.0.1:${server.addr.port}`,
+        version: "2.2.6",
+        pid: 42,
+      }),
+    );
+
+    assertEquals(
+      await digest.readMember({
+        member: "identity.batch",
+        input: { ids: [child] },
+      }, signal),
+      { served: false },
+    );
+    assertEquals(reader.starts, 0);
+    assertEquals(
+      await digest.readMember({
+        member: "sessions.identities",
+        input: { ids: [child, missing, parent, child] },
+      }, signal),
+      {
+        served: true,
+        value: {
+          items: [{
+            id: child,
+            workspace: { kind: "directory", path: "/fixture/child" },
+            parentID: parent,
+          }, {
+            id: parent,
+            workspace: { kind: "directory", path: "/fixture" },
+          }],
+        },
+      },
+    );
+    assertEquals(
+      await digest.readMember({
+        member: "sessions.identities",
+        input: { ids: [missing] },
+      }, signal),
+      { served: true, value: { items: [] } },
+    );
+    assertEquals(reader.starts, 1);
+    assertEquals(sessionReads, 0);
+  } finally {
+    await digest.stop();
+    await server.shutdown();
+    db.close();
+  }
+});
 
 Deno.test("V2 contract rename returns authoritative native metadata after one fenced update", async function contractRename() {
   const requests: string[] = [];

@@ -14,14 +14,20 @@ import {
   OpencodeV2TranscriptDigestSink,
   type V2DigestStorage,
 } from "../digest.ts";
-import type { V2Client } from "../client.ts";
+import { V2Client } from "../client.ts";
+import type { SessionID } from "@otk/contract";
+import { IndexStore } from "../../../core/index/store.ts";
 import { cfg } from "../../../tests/support/config.ts";
+import { hostedFixture } from "../../../tests/support/hosted-registration.ts";
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import { v2TerminalReader } from "../../../tests/support/v2-terminal-reader.ts";
 import { OperationFailure } from "@otk/protocol";
 import { join } from "@std/path";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { mapMessage } from "../classify.ts";
 import { toolContent } from "../tool-results.ts";
 import type { NativeMessage } from "../messages.ts";
+import { registration } from "../registration.ts";
 
 Deno.test("V2 upload and inline tool projections share exact native image references", () => {
   const upload = {
@@ -72,6 +78,169 @@ Deno.test("V2 upload and inline tool projections share exact native image refere
     messageID: "msg_tool",
     partID: nativeImageFacts(native)[0].partID,
   });
+});
+
+test("V2 image attachment uses the exact managed worker read or the main HTTP capability", async function attachmentPlacement() {
+  const root = await tempDir("managed-image-attachment-");
+  const serviceFile = join(root, "service.json");
+  const { db, digest } = v2TerminalReader(root, serviceFile, new IndexStore());
+  const { harness, messages, attachments } = cfg();
+  const id = "opcv2-ses_one" as SessionID;
+  const ref = { message: "msg_image", part: "file:0" };
+  const input = { id, ref, maxBytes: 100_000 };
+  const mime = "image/png";
+  const native = {
+    name: "worker.png",
+    mime,
+    dataBase64: "QUJD".repeat(20_000),
+  };
+  const http = { name: "http.png", mime, dataBase64: "AAAA" };
+  const path = "/api/session/ses_one/message/msg_image";
+  const requests: string[] = [];
+  let owner: string | undefined = "ses_one", text = "";
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    function respond(request) {
+      const pathname = new URL(request.url).pathname;
+      if (pathname === "/api/info") {
+        return Response.json({ version: "2.2.7", pid: 42 });
+      }
+      if (pathname === "/api/project") {
+        return Response.json([{ id: "p", canonical: "/repo" }]);
+      }
+      requests.push(pathname);
+      if (pathname !== path) return new Response(null, { status: 404 });
+      return Response.json({
+        data: {
+          id: ref.message,
+          sessionID: owner,
+          type: "user",
+          text,
+          files: [{ name: http.name, mime, data: http.dataBase64 }],
+        },
+      });
+    },
+  );
+  const url = `http://127.0.0.1:${server.addr.port}`;
+  const abort = new AbortController();
+  const { signal } = abort;
+  const client = new V2Client(
+    {
+      endpoint: { url },
+      version: "2.2.7",
+      pid: 42,
+    },
+    harness.requestms,
+    signal,
+  );
+  function host(managed: boolean) {
+    // Keep the adapter's derived-store port in both cases; only the host's
+    // ability to select the managed reader changes.
+    const fixture = hostedFixture(
+      registration,
+      {
+        serviceFile,
+        harness,
+        messages,
+        attachments: { ...attachments, maxbytes: 1024 },
+      },
+      managed ? { digest } : {},
+      testPublication(messages),
+      undefined,
+      undefined,
+      undefined,
+      digest,
+    );
+    Object.defineProperty(fixture.native.stream, "readClient", {
+      value: client,
+    });
+    return fixture.capabilities.images!;
+  }
+  try {
+    db.exec("INSERT INTO project VALUES ('p','/repo')");
+    db.exec(`INSERT INTO session_v2 VALUES
+      ('ses_one','p','/repo',NULL,1,2,NULL,NULL,'Image')`);
+    db.prepare("INSERT INTO session_message VALUES(?,'ses_one','user',1,1,1,?)")
+      .run(
+        ref.message,
+        JSON.stringify({
+          files: [{ name: native.name, mime, data: native.dataBase64 }],
+        }),
+      );
+    await Deno.writeTextFile(
+      serviceFile,
+      JSON.stringify({
+        url,
+        version: "2.2.7",
+        pid: 42,
+      }),
+    );
+
+    assertEquals(
+      await digest.readMember({ member: "images.list", input: {} }, signal),
+      { served: false },
+    );
+    assertEquals(
+      await digest.readMember({ member: "images.attachment", input }, signal),
+      { served: true, value: { attachment: native } },
+    );
+    assertEquals(
+      await digest.readMember({
+        member: "images.attachment",
+        input: { ...input, ref: { ...ref, part: "file:1" } },
+      }, signal),
+      { served: true, value: {} },
+    );
+
+    const legacy = {
+      sessionID: id,
+      messageID: ref.message,
+      partID: ref.part,
+      maxBytes: input.maxBytes,
+    };
+    const readWorker = host(true).attachment;
+    assertEquals(await readWorker(legacy, signal), {
+      kind: "file",
+      source: "upload",
+      ...native,
+    });
+    await assertRejects(
+      () => readWorker({ ...legacy, maxBytes: 2 }, signal),
+      OperationFailure,
+    );
+    assertEquals(requests, [], "a served worker failure must not call HTTP");
+
+    const readMain = host(false).attachment;
+    assertEquals(await readMain(legacy, signal), {
+      kind: "file",
+      source: "upload",
+      ...http,
+    });
+    assertEquals(requests, [path]);
+    assertEquals(await readMain({ ...legacy, partID: "file:1" }, signal), null);
+    owner = "ses_foreign";
+    assertEquals(await readMain(legacy, signal), null);
+    owner = undefined;
+    assertEquals(
+      await readMain(legacy, signal),
+      null,
+      "unqualified versions must prove ownership",
+    );
+    owner = "ses_one";
+    await assertRejects(
+      () => readMain({ ...legacy, maxBytes: 2 }, signal),
+      OperationFailure,
+    );
+    text = "x".repeat(2048);
+    await assertRejects(() => readMain(legacy, signal), OperationFailure);
+    assertEquals(requests, Array(6).fill(path));
+  } finally {
+    abort.abort();
+    await client.join();
+    await digest.stop();
+    await server.shutdown();
+    db.close();
+  }
 });
 
 test("V2 API image reads use a scoped point request without SQL", async () => {

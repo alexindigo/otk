@@ -12,12 +12,18 @@ import {
   questionTurnBoundaries,
   TurnTimingAccumulator,
 } from "@otk/harness";
+import {
+  type NativeTranscriptSource,
+  withNativeTranscriptDb,
+} from "./native-transcript-position.ts";
 import "./read-kinds.ts";
 import {
   type HelperProgress,
   type HelperSummary,
   knownDerived,
   type LatestPrompt,
+  type Message,
+  UsageLedger,
   type UsageMessage,
   type UsageTool,
 } from "@otk/protocol";
@@ -38,6 +44,7 @@ import {
 import { type Messages, type NativeMessage, SCAN_ROWS } from "./messages.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { timingEvidence } from "./turn-timing.ts";
+import { mapMessage } from "./classify.ts";
 
 export interface ScalarMessage {
   images?: DigestImageFact[];
@@ -59,12 +66,6 @@ export interface TranscriptFacts {
   contexts: Record<string, MessageContext>;
   cutoffOrder?: number;
 }
-/** Native completeness witness, not an OTK publication clock. */
-export interface NativeHead {
-  id: string;
-  seq?: number;
-  updated?: number;
-}
 export interface TranscriptInput {
   sessionID: string;
   messages: string[];
@@ -83,14 +84,14 @@ export interface HelperAggregate {
   toolCount: number;
   current?: { name: string; title?: string; startedAt: number };
 }
+
+/** Run a bounded scalar SQL read under the native source owner's permit. */
+export type TranscriptSQL = <T>(
+  read: (sql: Pick<DatabaseSync, "prepare">) => T,
+) => T | undefined | Promise<T | undefined>;
 /** Transient JSON fragments use the existing credited worker channel. */
 function jsonCodec<
-  K extends
-    | "opcv2.transcript"
-    | "opcv2.transcript.head"
-    | "opcv2.message.prefetch"
-    | "opcv2.request.anchor"
-    | "opcv2.helper.progress",
+  K extends "messages.get" | "opcv2.helper.progress",
 >(): ProviderReadCodec<K> {
   return {
     *chunks(value) {
@@ -121,11 +122,8 @@ function jsonCodec<
   };
 }
 export const transcriptReadCodecs: ProviderReadCodecs = {
+  "messages.get": jsonCodec<"messages.get">(),
   "opcv2.helper.progress": jsonCodec<"opcv2.helper.progress">(),
-  "opcv2.transcript": jsonCodec<"opcv2.transcript">(),
-  "opcv2.transcript.head": jsonCodec<"opcv2.transcript.head">(),
-  "opcv2.message.prefetch": jsonCodec<"opcv2.message.prefetch">(),
-  "opcv2.request.anchor": jsonCodec<"opcv2.request.anchor">(),
 };
 function questionCalls(
   content: readonly unknown[],
@@ -325,6 +323,28 @@ export class TranscriptReads {
     readonly source?: () => string,
     readonly observe?: (operation: string) => void,
   ) {}
+  /** Exact body first: only a keyed native 404 can prove point absence. */
+  async readRepair(
+    id: string,
+    messageID: string,
+    signal: AbortSignal,
+    readCutoff: () => Promise<string | undefined>,
+  ): Promise<Message | undefined> {
+    const point = await this.messages.exact(id, messageID, signal);
+    signal.throwIfAborted();
+    if (point.state === "absent") return;
+    const cutoff = await readCutoff();
+    signal.throwIfAborted();
+    const { contexts } = await this.facts({
+      sessionID: id,
+      messages: [messageID],
+      cutoff,
+    }, signal);
+    signal.throwIfAborted();
+    const context = contexts[messageID];
+    if (context) return mapMessage(point.message, id, context);
+  }
+
   /** On-view demand only. Bodies are discarded after each bounded API page;
    * background helper jobs continue to use helperAggregates exclusively. */
   async helperProgress(
@@ -426,8 +446,8 @@ export class TranscriptReads {
     limit: number,
     only?: readonly string[],
     after?: number,
+    sql: Pick<DatabaseSync, "prepare"> | undefined = this.native(),
   ): ScalarMessage[] | undefined {
-    const sql = this.native();
     if (!sql) return;
     const rows = sql.prepare(`SELECT id,type,seq,time_created,
       ${this.#migrationSQL(sql)} AS migrated,
@@ -549,13 +569,19 @@ export class TranscriptReads {
   async facts(
     input: TranscriptInput,
     signal: AbortSignal,
+    readSql: TranscriptSQL = (read) => {
+      const sql = this.native();
+      return sql && read(sql);
+    },
+    fallbackSource?: () => string,
   ): Promise<TranscriptFacts> {
-    const native = this.sqlFacts(input);
+    const native = await readSql((sql) => this.sqlFacts(input, sql));
     if (native) {
       const steps = await this.#sqlQuestionSteps(
         input.sessionID,
         native.metadata.boundaries,
         signal,
+        readSql,
       );
       if (steps.length) {
         native.questionSteps = steps;
@@ -586,43 +612,58 @@ export class TranscriptReads {
         input.messages,
         input.cutoff,
       ),
-      source: this.native()
-        ? `api:fallback:${this.source?.() ?? "sql"}`
-        : this.source?.() ?? "api",
+      source: fallbackSource?.() ??
+        (this.native()
+          ? `api:fallback:${this.source?.() ?? "sql"}`
+          : this.source?.() ?? "api"),
     };
   }
   async #sqlQuestionSteps(
     sessionID: string,
     boundaries: readonly import("@otk/protocol").ReplyBoundary[],
     signal: AbortSignal,
+    readSql: TranscriptSQL,
   ) {
-    const sql = this.native();
-    if (!sql) return [];
     const session = ids.decode(sessionID);
-    const ranges = sql.prepare(
-      `SELECT MIN(seq) AS first,MAX(seq) AS last FROM session_message WHERE session_id=? AND id IN (?,?)`,
-    );
-    const hasQuestion = sql.prepare(
-      `SELECT 1 FROM session_message m WHERE session_id=? AND seq BETWEEN ? AND ? AND type='assistant' AND (
+    function questionRange(
+      sql: Pick<DatabaseSync, "prepare">,
+      firstID: string,
+      lastID: string,
+    ) {
+      const range = sql.prepare(
+        `SELECT MIN(seq) AS first,MAX(seq) AS last FROM session_message WHERE session_id=? AND id IN (?,?)`,
+      ).get(session, firstID, lastID);
+      if (range?.first == null || range.last == null) return;
+      const first = Number(range.first), last = Number(range.last);
+      const hasQuestion = sql.prepare(
+        `SELECT 1 FROM session_message m WHERE session_id=? AND seq BETWEEN ? AND ? AND type='assistant' AND (
       EXISTS(SELECT 1 FROM session_part p WHERE p.session_id=m.session_id AND p.message_id=m.id AND p.type='tool' AND json_valid(p.data) AND json_extract(p.data,'$.name')='question') OR
       EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END,'$.content') p WHERE json_extract(p.value,'$.type')='tool' AND json_extract(p.value,'$.name')='question')
     ) LIMIT 1`,
-    );
+      ).get(session, first, last);
+      if (hasQuestion) return { first, last };
+    }
     const turns: QuestionStep[] = [];
     for (const { turnID, firstID, lastID } of boundaries) {
       signal.throwIfAborted();
       if (!firstID || !lastID) continue;
-      const range = ranges.get(session, firstID, lastID);
-      if (range?.first == null || range.last == null) continue;
-      const first = Number(range.first), last = Number(range.last);
-      if (!hasQuestion.get(session, first, last)) continue;
+      const range = await readSql((sql) => questionRange(sql, firstID, lastID));
+      if (!range) continue;
+      const { first, last } = range;
       let before = last + 1;
       const steps: QuestionStep[] = [];
       while (before > first) {
         signal.throwIfAborted();
-        const batch =
-          this.sqlHeaders(sessionID, before, SCAN_ROWS, undefined, first - 1) ??
-            [];
+        const batch = await readSql((sql) =>
+          this.sqlHeaders(
+            sessionID,
+            before,
+            SCAN_ROWS,
+            undefined,
+            first - 1,
+            sql,
+          )
+        ) ?? [];
         for (const row of batch) {
           if (row.timing) {
             steps.push({
@@ -633,7 +674,9 @@ export class TranscriptReads {
             });
           }
         }
-        if (batch.length < SCAN_ROWS) break;
+        if (batch.length < SCAN_ROWS) {
+          break;
+        }
         before = batch[batch.length - 1].seq;
         await this.yieldRead(signal);
       }
@@ -641,54 +684,10 @@ export class TranscriptReads {
     }
     return turns;
   }
-  /** One index probe of native sequence: the latest message, or one message.
-   * No body, no population. Absent without a source-proven database. */
-  sequence(sessionID: string, messageID?: string): { seq?: number } {
-    const sql = this.native();
-    if (!sql) return {};
-    const sid = ids.decode(sessionID),
-      row = messageID
-        ? sql.prepare(
-          "SELECT seq FROM session_message WHERE session_id=? AND id=?",
-        ).get(sid, messageID)
-        : sql.prepare(
-          "SELECT seq FROM session_message WHERE session_id=? ORDER BY seq DESC LIMIT 1",
-        ).get(sid);
-    return row ? { seq: Number(row.seq) } : {};
-  }
-  head(
-    sessionID: string,
-    cutoff?: string,
-    messageID?: string,
-  ): NativeHead | null {
-    const sql = this.native();
-    if (!sql) return null;
-    const sid = ids.decode(sessionID);
-    const row = messageID !== undefined
-      ? cutoff
-        ? sql.prepare(
-          "SELECT id,seq,time_updated FROM session_message WHERE session_id=? AND id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?)",
-        ).get(sid, messageID, sid, cutoff)
-        : sql.prepare(
-          "SELECT id,seq,time_updated FROM session_message WHERE session_id=? AND id=?",
-        ).get(sid, messageID)
-      : cutoff
-      ? sql.prepare(
-        "SELECT id,seq,time_updated FROM session_message WHERE session_id=? AND seq<(SELECT seq FROM session_message WHERE session_id=? AND id=?) ORDER BY seq DESC LIMIT 1",
-      ).get(sid, sid, cutoff)
-      : sql.prepare(
-        "SELECT id,seq,time_updated FROM session_message WHERE session_id=? ORDER BY seq DESC LIMIT 1",
-      ).get(sid);
-    return row
-      ? {
-        id: String(row.id),
-        seq: Number(row.seq),
-        updated: Number(row.time_updated),
-      }
-      : null;
-  }
-  sqlFacts(input: TranscriptInput): TranscriptFacts | undefined {
-    const sql = this.native();
+  sqlFacts(
+    input: TranscriptInput,
+    sql: Pick<DatabaseSync, "prepare"> | undefined = this.native(),
+  ): TranscriptFacts | undefined {
     if (!sql) return;
     const sid = ids.decode(input.sessionID),
       cutoff = input.cutoff
@@ -866,22 +865,6 @@ export class TranscriptReads {
       return pending?.type === "user" ? text(pending.id) : undefined;
     }
   }
-  async prefetch(
-    input: PrefetchInput,
-    signal: AbortSignal,
-  ): Promise<PrefetchPage> {
-    const page = await this.messages.page(
-      input.sessionID,
-      input.limit,
-      input.before,
-      signal,
-    );
-    const facts = await this.facts({
-      ...input,
-      messages: page.items.map((m) => m.id),
-    }, signal);
-    return { page, facts };
-  }
   /** Background helper acquisition returns at most one scalar aggregate per
    * admitted message, never tool-detail rows or native input/output bodies. */
   helperAggregates(
@@ -1004,4 +987,146 @@ export class TranscriptReads {
     );
     return result;
   }
+}
+
+export async function readNativeUsage(
+  source: NativeTranscriptSource,
+  messages: Messages,
+  id: string,
+  turnID: string,
+  signal: AbortSignal,
+): Promise<ReturnType<UsageLedger["detail"]>> {
+  return await withNativeTranscriptDb(source, signal, function read(sql) {
+    const reads = new TranscriptReads(messages, () => sql);
+    const ledger = new UsageLedger(id, [], "reported");
+    const all: ScalarMessage[] = [];
+    let before: number | undefined;
+    for (;;) {
+      signal.throwIfAborted();
+      const batch = reads.sqlHeaders(id, before, SCAN_ROWS);
+      if (!batch?.length) break;
+      all.push(...batch);
+      if (batch.length < SCAN_ROWS) break;
+      before = batch.at(-1)!.seq;
+    }
+    all.reverse();
+    const turnRows: ScalarMessage[] = [];
+    let currentTurn: string | undefined;
+    let settled = false;
+    for (const row of all) {
+      if (row.type === "user") {
+        if (currentTurn === turnID) settled = true;
+        currentTurn = row.id;
+      } else if (currentTurn === turnID) {
+        if (row.type === "idle") settled = true;
+        else if (row.usage) turnRows.push(row);
+      }
+    }
+    const turnTiming = new TurnTimingAccumulator();
+    for (const row of turnRows) {
+      if (row.timing) {
+        turnTiming.add(
+          settled ? { ...row.timing, terminal: true } : row.timing,
+        );
+      }
+    }
+    const timing = turnTiming.result();
+    for (const row of turnRows) {
+      if (!row.usage) continue;
+      let usage = { ...row.usage, replyTo: turnID };
+      if (settled && row.timing) {
+        const callTiming = new TurnTimingAccumulator();
+        callTiming.add({ ...row.timing, terminal: true });
+        usage = { ...usage, completed: true, timing: callTiming.result() };
+      }
+      ledger.upsert(usage);
+    }
+    const initial = ledger.detail(turnID);
+    const labels = reads.tools(id, initial.calls.map((c) => c.id));
+    if (labels) {
+      for (const row of labels) ledger.tool(row.messageID, row.tool);
+    }
+    const detail = ledger.detail(turnID);
+    if (timing) detail.summary = { ...detail.summary, timing };
+    return detail;
+  });
+}
+
+export async function readNativeImages(
+  source: NativeTranscriptSource,
+  messages: Messages,
+  input: {
+    id: string;
+    source: "attached" | "tool";
+    before?: [number, string, string];
+    filter?: string;
+    limit: number;
+  },
+  signal: AbortSignal,
+): Promise<{
+  items: (DigestImageFact & { messageID: string; created: number })[];
+  count: number;
+  complete: boolean;
+  next?: [number, string, string];
+}> {
+  return await withNativeTranscriptDb(source, signal, function read(sql) {
+    const reads = new TranscriptReads(messages, () => sql);
+    const needle = input.filter?.toLowerCase();
+    const matched: (DigestImageFact & {
+      messageID: string;
+      created: number;
+      seq: number;
+    })[] = [];
+    let before: number | undefined;
+    for (;;) {
+      signal.throwIfAborted();
+      const batch = reads.sqlHeaders(input.id, before, SCAN_ROWS);
+      if (!batch?.length) break;
+      for (const row of batch) {
+        for (const image of row.images ?? []) {
+          if (image.source !== input.source) continue;
+          if (needle && !image.name.toLowerCase().includes(needle)) continue;
+          matched.push({
+            ...image,
+            messageID: row.id,
+            created: row.created,
+            seq: row.seq,
+          });
+        }
+      }
+      if (batch.length < SCAN_ROWS) break;
+      before = batch.at(-1)!.seq;
+    }
+    matched.sort((a, b) =>
+      b.seq - a.seq ||
+      (a.messageID < b.messageID ? 1 : a.messageID > b.messageID ? -1 : 0) ||
+      (a.partID < b.partID ? 1 : a.partID > b.partID ? -1 : 0)
+    );
+    const count = matched.length;
+    const filtered = input.before
+      ? matched.filter((row) => {
+        const [seq, msg, part] = input.before!;
+        if (row.seq !== seq) return row.seq < seq;
+        if (row.messageID !== msg) return row.messageID < msg;
+        return row.partID < part;
+      })
+      : matched;
+    const more = filtered.length > input.limit;
+    const page = filtered.slice(0, input.limit);
+    const last = page.at(-1);
+    return {
+      items: page.map(({ seq: _, ...item }) => item),
+      count,
+      complete: true,
+      ...(more && last
+        ? {
+          next: [last.seq, last.messageID, last.partID] as [
+            number,
+            string,
+            string,
+          ],
+        }
+        : {}),
+    };
+  });
 }

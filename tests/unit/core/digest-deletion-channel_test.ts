@@ -1,10 +1,123 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { cfg } from "../../support/config.ts";
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import { DigestBridge } from "../../../core/digest/bridge.ts";
+import { sessionFactToMetadata } from "../../../core/reports/bridge.ts";
+import type { SessionID } from "@otk/contract";
 import { digestWorkerFault } from "../../support/digest-worker-fault.ts";
 import { resources, tempDir, test } from "../../support/resources.ts";
 import { waitFor } from "../../support/opencode.ts";
+
+Deno.test("hosted removal retains the same intent across a native report or a failed effect", async function hostedDeletionIntent() {
+  const bridge = new DigestBridge({
+    statePath: "/unused",
+    provider: "test",
+    policy: cfg().digest,
+    publish() {},
+  });
+  const phases: unknown[][] = [];
+  const id = "tstv1-owned";
+  let intent: string | undefined;
+  bridge.deleteIntent = async (session, observedIntent, phase, connection) => {
+    await Promise.resolve();
+    if (phase === "begin") intent = observedIntent;
+    assertEquals(observedIntent, intent);
+    phases.push([session, phase, connection]);
+  };
+  bridge.deleted = (connection, session) => {
+    phases.push([session, "observed", connection]);
+    return Promise.resolve();
+  };
+  await bridge.withRemovalIntent(id, function remove() {
+    bridge.observeRemoval(id);
+    return Promise.resolve();
+  });
+  assertEquals(phases, [[id, "begin", 0], [id, "observed", 0], [
+    id,
+    "confirmed",
+    0,
+  ]]);
+  phases.length = 0;
+  await assertRejects(
+    () =>
+      bridge.withRemovalIntent(id, function remove() {
+        return Promise.reject(new Error("Native removal failed"));
+      }),
+    Error,
+    "Native removal failed",
+  );
+  assertEquals(phases, [[id, "begin", 0], [id, "failed", 0]]);
+});
+
+Deno.test("accepted native metadata only schedules derived work after a changed current observation", function reportDigestMetadata() {
+  const owner = new DigestBridge({
+    statePath: "/unused",
+    provider: "test",
+    policy: cfg().digest,
+    publish() {},
+  });
+  const id = "tstv1-observed" as SessionID;
+  const row = sessionFactToMetadata({
+    id,
+    title: "Initial",
+    workspace: { kind: "directory", path: "/work" },
+    activityAuthority: "current",
+  });
+  const observed: unknown[] = [];
+  owner.observe = (_connection, dirty) => observed.push(...dirty);
+  owner.observeMetadata(row);
+  owner.observeMetadata({ ...row }, row);
+  owner.observeMetadata(
+    { ...row, activityAuthority: "stale", title: "Old" },
+    row,
+  );
+  owner.observeMetadata({ ...row, title: "Renamed" }, row);
+  assertEquals(observed, [
+    { sessionID: id, revision: 1, reason: "metadata" },
+    { sessionID: id, revision: 2, reason: "metadata" },
+  ]);
+});
+
+Deno.test("native transcript reports schedule exact changed keys and invalidate unknown ranges", function reportTranscriptChanges() {
+  const owner = new DigestBridge({
+    statePath: "/unused",
+    provider: "test",
+    managedReader: true,
+    policy: cfg().digest,
+    publish() {},
+  });
+  const session = "tstv1-affected" as SessionID;
+  const base = { stream: "test", session };
+  const observed: unknown[] = [];
+  owner.observe = (connection, dirty) => observed.push([connection, dirty]);
+  owner.observeTranscript({
+    ...base,
+    snapshot: { messages: [] },
+  });
+  owner.observeTranscript({
+    ...base,
+    changed: ["m", "m"],
+    endedReplies: ["end"],
+  });
+  owner.observeTranscript({ ...base, invalid: { kind: "compaction" } });
+  assertEquals(observed, [
+    [0, [
+      {
+        sessionID: session,
+        revision: 1,
+        reason: "messages",
+        messages: ["m", "end"],
+      },
+      { sessionID: session, revision: 1, reason: "helper", messages: ["m"] },
+    ]],
+    [0, [{
+      sessionID: session,
+      revision: 2,
+      reason: "messages",
+      messages: undefined,
+    }]],
+  ]);
+});
 
 test("accepted deletions survive a worker restart, coalesce in bounded batches and keep current OTK intent authority without provider health", async () => {
   const root = await tempDir("deletion-channel-");
