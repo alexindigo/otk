@@ -14,6 +14,7 @@ export default function SettingsGroup(props: {
   agent: ComponentProps<typeof AgentPicker>;
   effort?: ComponentProps<typeof EffortControl>;
   owner?: ComponentProps<typeof OwnerIndicator>["owner"];
+  onOpenDrain?: ComponentProps<typeof OwnerIndicator>["onOpenDrain"];
 }) {
   return (
     <div
@@ -34,7 +35,9 @@ export default function SettingsGroup(props: {
         {(effort) => <EffortControl {...effort()} />}
       </Show>
       <Show when={props.owner}>
-        {(owner) => <OwnerIndicator owner={owner()} />}
+        {(owner) => (
+          <OwnerIndicator owner={owner()} onOpenDrain={props.onOpenDrain} />
+        )}
       </Show>
     </div>
   );

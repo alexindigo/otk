@@ -26,12 +26,14 @@ import {
   Show,
 } from "solid-js";
 import { Portal } from "@solidjs/web";
-import { DEFAULT_PREFS, type Preferences } from "@otk/protocol";
+import { DEFAULT_PREFS, instanceLabel, type Preferences } from "@otk/protocol";
 import {
   canRenameProject,
   type CollectionState,
   CommandHub,
   type ConfirmActionOptions,
+  drainCancelInstance,
+  drainTargetInstance,
   FeedbackFailure,
   historyTarget,
   LOCAL_SIDECAR,
@@ -108,6 +110,7 @@ import {
   ContainerTemplates,
   ProgramExecutionSettings,
 } from "../features/program-container-settings.tsx";
+import type { ContainerDrainDialogInput } from "../features/container-drain-dialog.tsx";
 import { ProviderSettings } from "../features/provider-settings.tsx";
 import SessionView, { transcriptStatus } from "../components/SessionView.tsx";
 import Prompt from "../components/Prompt.tsx";
@@ -376,6 +379,46 @@ export default function Shell(
       settings.dispose();
       throw cause;
     }
+  }
+  function openContainerDrain(
+    sidecarId: string,
+    source:
+      | import("@otk/client").ExecutionIndicator
+      | import("@otk/protocol").ExecutionProfile,
+  ) {
+    const drain = source.drain;
+    if (!drain) return;
+    const instance = source.instance;
+    const name = "key" in source
+      ? instanceLabel(undefined, source)
+      : source.name;
+    const cancelTarget = drainCancelInstance(instance, drain);
+    const providerTarget = drainTargetInstance(instance, drain);
+    void commands.run("dialog.open", {
+      id: "container-drain",
+      input: {
+        name,
+        generation: source.generation,
+        status: source.status,
+        drain,
+        liveDrain: () =>
+          instance
+            ? resources.programs(sidecarId).profile(instance)?.drain
+            : undefined,
+        connected: () => resources.connected(sidecarId),
+        onOpenSettings: async () => {
+          if (providerTarget) {
+            resources.chooseProviderInstance(sidecarId, providerTarget);
+          }
+          await commands.run("settings.open");
+        },
+        onCancelDrain: cancelTarget
+          ? async () => {
+            await resources.cancelExecutionDrain(sidecarId, cancelTarget);
+          }
+          : undefined,
+      } satisfies ContainerDrainDialogInput,
+    }).catch(fail);
   }
   const leaveSheet = async () => {
     if (sheet()) await commands.run("layout.panel.toggle");
@@ -1047,6 +1090,7 @@ export default function Shell(
             canOpenProjectSettings: resources.canOpenProjectSettings,
             openProjectSettings,
             executionOwner: resources.executionOwner,
+            openContainerDrain,
             metadataEntry: resources.metadataEntry,
             sessionCollection: resources.sessionCollection,
             holdTaskOrder: resources.holdTaskOrder,
@@ -1335,6 +1379,8 @@ export default function Shell(
                                           undefined,
                                           directory,
                                         )}
+                                        onOpenOwnerDrain={(owner) =>
+                                          openContainerDrain(sidecarId, owner)}
                                         value={drafts.get(key)}
                                         onChange={drafts.writer(key)}
                                         connected={false}
@@ -1597,6 +1643,11 @@ export default function Shell(
                                         actions.selectedEntry() ?? info(),
                                         project()?.directory,
                                       )}
+                                      onOpenOwnerDrain={(owner) =>
+                                        openContainerDrain(
+                                          target.sidecarId,
+                                          owner,
+                                        )}
                                       onStartOwner={(() => {
                                         const entry = actions.selectedEntry() ??
                                           info();
@@ -1800,6 +1851,25 @@ export default function Shell(
                                       LOCAL_SIDECAR,
                                       instance,
                                     )}
+                                  onUpgrade={async (instance) => {
+                                    await resources.upgradeExecutionContainer(
+                                      LOCAL_SIDECAR,
+                                      instance,
+                                    );
+                                  }}
+                                  onDrain={async (instance) => {
+                                    await resources.drainExecutionContainer(
+                                      LOCAL_SIDECAR,
+                                      instance,
+                                    );
+                                  }}
+                                  onCancelDrain={(instance) =>
+                                    resources.cancelExecutionDrain(
+                                      LOCAL_SIDECAR,
+                                      instance,
+                                    )}
+                                  onOpenDrain={(profile) =>
+                                    openContainerDrain(LOCAL_SIDECAR, profile)}
                                   onProject={(project) => {
                                     if (!project.directory) {
                                       return;

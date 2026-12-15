@@ -1,44 +1,36 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ExecutionProfileStatus } from "@otk/protocol";
 import { Show } from "solid-js";
+import ActionButton from "./ActionButton.tsx";
 import { ExecutionLed } from "./ConnectionLight.tsx";
 import { ExecutionRail } from "./DotRail.tsx";
+import {
+  effectiveExecutionStatus,
+  type ExecutionDisplayStatus,
+  executionStatuses,
+} from "./execution-status.ts";
+import { fittedActionControl } from "./fitted-action-control.ts";
 import "./ExecutionStatus.css" with { type: "text" };
 
-export const executionStatuses = {
-  "not-started": { word: "Not started", led: "disconnected" },
-  stopped: { word: "Stopped", led: "disconnected" },
-  starting: { word: "Starting...", led: "connecting", rail: "running" },
-  running: { word: "Running", led: "connected" },
-  reconnecting: { word: "Reconnecting...", led: "connecting", rail: "running" },
-  stopping: {
-    word: "Stopping...",
-    led: "connecting",
-    rail: "running",
-    flow: "start",
-  },
-  "needs-recovery": { word: "Needs recovery", led: "error" },
-  error: { word: "Couldn't start", led: "error" },
-  ready: { word: "Running", led: "connected", rail: "found" },
-} as const satisfies Record<ExecutionProfileStatus | "ready", {
-  word: string;
-  led: "disconnected" | "connecting" | "connected" | "error";
-  rail?: "running" | "found";
-  flow?: "start";
-}>;
+export {
+  effectiveExecutionStatus,
+  type ExecutionDisplayStatus,
+  executionStatuses,
+};
 
 export default function ExecutionStatus(props: {
   status: keyof typeof executionStatuses;
   word?: string;
   meta?: string;
+  help?: string;
+  onClick?(): void;
 }) {
   const status = () => executionStatuses[props.status];
   const rail = () => {
     const value = status();
     return "rail" in value ? value.rail : undefined;
   };
-  return (
-    <div class="otk-execution-status" data-status={props.status} role="status">
+  const body = () => (
+    <>
       <Show
         when={rail()}
         fallback={
@@ -67,6 +59,33 @@ export default function ExecutionStatus(props: {
           <span class="otk-control-label otk-execution-meta">{props.meta}</span>
         </Show>
       </span>
-    </div>
+    </>
+  );
+  return (
+    <Show
+      when={props.onClick}
+      fallback={
+        <div
+          class="otk-execution-status"
+          data-status={props.status}
+          role="status"
+        >
+          {body()}
+        </div>
+      }
+    >
+      <ActionButton
+        action={fittedActionControl(() => ({
+          run: () => props.onClick?.(),
+        }))}
+        class="otk-execution-status otk-execution-status-button"
+        tooltip={props.help}
+        attributes={{
+          "data-status": props.status,
+        }}
+      >
+        {body()}
+      </ActionButton>
+    </Show>
   );
 }

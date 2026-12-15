@@ -6,7 +6,9 @@ import type {
 } from "@otk/client";
 import { Show } from "solid-js";
 import NoticeFrame from "./NoticeFrame.tsx";
-import ExecutionStatus from "./ExecutionStatus.tsx";
+import ExecutionStatus, {
+  effectiveExecutionStatus,
+} from "./ExecutionStatus.tsx";
 import ActionButton from "./ActionButton.tsx";
 import "./ExecutionNotice.css" with { type: "text" };
 
@@ -73,7 +75,10 @@ export function StoppedExecutionNotice(
     <NoticeFrame>
       <div class="otk-execution-notice">
         <ExecutionStatus
-          status={props.owner.status ?? "stopped"}
+          status={effectiveExecutionStatus(
+            props.owner.status ?? "stopped",
+            props.owner.drain,
+          )}
           word={`${props.owner.name} is stopped`}
           meta="Its history is kept here."
         />
