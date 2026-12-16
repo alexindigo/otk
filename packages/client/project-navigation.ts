@@ -23,10 +23,31 @@ export interface ProjectSelection {
   sidecarId: string;
   directory: string;
 }
+export interface DraftRoute extends ProjectSelection {
+  draftID: string;
+}
 export function projectHash(project: ProjectSelection): string {
   return `#project/${encodeURIComponent(project.sidecarId)}/${
     encodeURIComponent(project.directory)
   }`;
+}
+export function draftHash(project: ProjectSelection, draftID: string): string {
+  return `${projectHash(project)}/new/${encodeURIComponent(draftID)}`;
+}
+export function draftRoute(hash: string): DraftRoute | undefined {
+  const match = /^#project\/([^/]+)\/([^/]+)\/new\/([^/]+)$/.exec(hash);
+  if (!match) return;
+  try {
+    const draftID = decodeURIComponent(match[3]);
+    if (!draftID) return;
+    return {
+      sidecarId: decodeURIComponent(match[1]),
+      directory: decodeURIComponent(match[2]),
+      draftID,
+    };
+  } catch {
+    return;
+  }
 }
 export function projectRoute(hash: string): ProjectSelection | undefined {
   const match = /^#project\/([^/]+)\/([^/]+)(?:\/discovered)?$/.exec(hash);

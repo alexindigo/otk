@@ -126,13 +126,12 @@ export function createProjectProjection(o: {
       p.row = undefined;
       p.metadata = undefined;
       p.input = undefined;
-      const present =
-        !!(p.members.size || p.tasks.length || p.record?.inactive ||
-          p.discovered ||
-          p.summary?.hasSessions || p.summary?.locationForms ||
-          p.summary?.dependencies ||
-          (p.summary?.sessionCount ?? 0) > 0 ||
-          p.summary && p.summary.hasSessions === undefined);
+      const present = !!(p.members.size || p.tasks.length || p.record?.added ||
+        p.record?.inactive || p.discovered ||
+        p.summary?.hasSessions || p.summary?.locationForms ||
+        p.summary?.dependencies ||
+        (p.summary?.sessionCount ?? 0) > 0 ||
+        p.summary && p.summary.hasSessions === undefined);
       if (!present && !p.tasks.length) {
         projects.delete(directory);
       }

@@ -204,6 +204,7 @@ export interface PromptRecords {
   bubbles(session: string): LocalPromptRecord[];
   deletedPrompts(session: string): LocalPromptRecord[];
   recoverDeleted(source: LocalPromptRecord, destination: string): boolean;
+  rehome(source: string, destination: string): boolean;
   discardDeleted(source: LocalPromptRecord): boolean;
   restore(saved: readonly PromptRecord[]): void;
   snapshot(): PromptRecord[];
@@ -477,6 +478,23 @@ export function createPromptRecords(options: {
       retainedFrom: promptPartition(source),
       phase: "draft",
     });
+    commit(next);
+    return true;
+  }
+  function rehome(source: string, destination: string): boolean {
+    if (!source || !destination || source === destination) return false;
+    const moving = [...records.values()].filter((row) =>
+      row.session === source && !(row.phase !== "merged" && row.orphanSource)
+    );
+    if (!moving.length) return false;
+    const next = new Map(records);
+    for (const row of moving) {
+      next.set(row.messageID, {
+        ...row,
+        session: destination,
+        retainedFrom: promptPartition(row),
+      });
+    }
     commit(next);
     return true;
   }
@@ -787,6 +805,7 @@ export function createPromptRecords(options: {
     bubbles,
     deletedPrompts,
     recoverDeleted,
+    rehome,
     discardDeleted,
     restore,
     snapshot,

@@ -257,3 +257,61 @@ export function chooseVariant(
   ) return draft;
   return { ...draft, variant };
 }
+
+/** Changing a draft's adapter slot resets agent and variant cleanly without
+ * losing user input or attachments. Passing model=undefined selects the slot's
+ * default model (Contract A14). */
+export function chooseSlot(
+  draft: Draft,
+  slot: string,
+  model?: ModelRef,
+  context?: PromptSelectionContext,
+): Draft {
+  const { agent: _agent, variant: _variant, model: _model, ...rest } = draft;
+  const base: Draft = { ...rest, slot };
+  if (!model) return base;
+  return context ? chooseModel(base, model, context) : { ...base, model };
+}
+
+export interface DraftOfferCapabilities {
+  readonly files?: boolean;
+  readonly images?: boolean;
+  readonly pdf?: boolean;
+  readonly shell?: boolean;
+}
+
+/** Pre-Send validation for a draft against its selected adapter slot. Flags
+ * unsupported chips or modes without deleting user input. */
+export function draftOfferIssues(
+  draft: Readonly<Draft>,
+  capabilities: DraftOfferCapabilities,
+): string[] {
+  const issues: string[] = [];
+  if (draft.mode === "shell" && !capabilities.shell) {
+    issues.push("Shell mode is not supported by the selected adapter.");
+  }
+  let hasFileMention = false;
+  let hasPdf = false;
+  let hasImage = false;
+  for (const chip of draft.chips) {
+    const part = chip.part;
+    if (part.kind !== "file") continue;
+    if (part.source !== "upload") {
+      hasFileMention = true;
+    } else if (part.mime === "application/pdf") {
+      hasPdf = true;
+    } else if (part.mime.startsWith("image/")) {
+      hasImage = true;
+    }
+  }
+  if (hasFileMention && !capabilities.files) {
+    issues.push("@file references are not supported by the selected adapter.");
+  }
+  if (hasPdf && !capabilities.pdf) {
+    issues.push("PDF attachments are not supported by the selected adapter.");
+  }
+  if (hasImage && !capabilities.images) {
+    issues.push("Image attachments are not supported by the selected adapter.");
+  }
+  return issues;
+}

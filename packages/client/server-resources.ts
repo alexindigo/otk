@@ -143,6 +143,13 @@ export interface ProjectSettingsSession {
   readonly signing?: ProjectSigning;
   dispose(): void;
 }
+export interface DraftCatalogBorrower {
+  readonly leases: ReadonlyMap<string, DirectoryCatalogLease>;
+  selected(): DirectoryCatalogLease | undefined;
+  select(instanceID: string | undefined): void;
+  dispose(): void;
+}
+
 export interface ServerResources {
   adapterSettings(id: string): readonly AdapterSetting[] | undefined;
   pendingAdapter(kind: string): boolean | undefined;
@@ -222,6 +229,12 @@ export interface ServerResources {
     directory: string,
     sessionID?: string,
   ): DirectoryCatalogLease;
+  draftCatalogs?(
+    id: string,
+    directory: string,
+    instanceIDs: readonly string[],
+    selectedInstance?: string,
+  ): DraftCatalogBorrower;
   canOpenProjectSettings(target: ProjectSelection): boolean;
   openProjectSettings(
     target: ProjectSettingsTarget,
@@ -1883,6 +1896,41 @@ export function createServerResources(o: {
       const target = catalogTarget(id, sessionID);
       if (target === undefined) throw new Error("Session harness is unknown");
       return catalogs.directoryOwner(id, target).acquire(directory);
+    },
+    draftCatalogs: (id, directory, instanceIDs, selectedInstance) => {
+      live();
+      const leases = new Map<string, DirectoryCatalogLease>();
+      let current = selectedInstance;
+      let disposed = false;
+      for (const instanceID of new Set(instanceIDs)) {
+        const lease = catalogs.directoryOwner(id, instanceID).acquire(
+          directory,
+        );
+        leases.set(instanceID, lease);
+        if (instanceID !== current) {
+          void lease.warm(["models", "agents"]).catch(() => {});
+        }
+      }
+      return {
+        leases,
+        selected: () => (current ? leases.get(current) : undefined),
+        select(instanceID) {
+          if (disposed || current === instanceID) return;
+          current = instanceID;
+          if (current && !leases.has(current)) {
+            leases.set(
+              current,
+              catalogs.directoryOwner(id, current).acquire(directory),
+            );
+          }
+        },
+        dispose() {
+          if (disposed) return;
+          disposed = true;
+          for (const lease of leases.values()) lease.release();
+          leases.clear();
+        },
+      };
     },
     frecencyCatalog: (id, directory) => {
       live();
