@@ -6,6 +6,8 @@ import {
   catalogSnapshotsMigrations,
   Checkouts,
   checkoutsMigrations,
+  computeTargetsMigrations,
+  ComputeTargetsStore,
   Finishes,
   finishesMigrations,
   Frecency,
@@ -106,6 +108,8 @@ import type { SectionObserver } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import type { ProgramContainerRuntime } from "./core/features/program-container-runtime.ts";
 import { SigningBroker } from "./core/features/signing-broker.ts";
+import { TargetBroker } from "./core/features/target-broker.ts";
+import { TargetsFeature } from "./core/features/targets.ts";
 import { SigningPeers } from "./core/peers/pool.ts";
 import { WebSocketPeerTransport } from "./core/peers/websocket.ts";
 import { TerminalHost } from "./core/terminals/host.ts";
@@ -157,6 +161,8 @@ export async function startApplication(
     bindPlaceEpochs?: (epochs: PlaceEpochsStore) => void;
     phase?: StartupPhase;
     signingBroker?: (broker: SigningBroker) => Promise<void>;
+    targetProviders?: ConstructorParameters<typeof TargetsFeature>[1];
+    targetBroker?: (broker: TargetBroker) => Promise<void> | void;
   } = {},
 ): Promise<CoreServer> {
   const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
@@ -203,6 +209,7 @@ export async function startApplication(
       savedBranchesMigrations,
       catalogSnapshotsMigrations,
       heldTranscriptsMigrations,
+      computeTargetsMigrations,
     ], {
       ...cfg.storage,
       diagnostic: (message) => diagnostic("info", message),
@@ -317,10 +324,11 @@ export async function startApplication(
       refresh: () => holder.refresh(),
       sign: (key, data, flags) => holder.sign(key, data, flags),
     });
+    const targetsStore = new ComputeTargetsStore(store);
     const inbox = new InboxFeature(
       {
         projects: new Projects(store),
-        programs: new ProgramStore(store, signing),
+        programs: new ProgramStore(store, signing, targetsStore),
         signing: holder,
         signingPeers,
         tasks,
@@ -432,6 +440,26 @@ export async function startApplication(
       }
     }
     inbox.register(rpc);
+    const targets = new TargetsFeature(
+      targetsStore,
+      options.targetProviders ?? [],
+      {
+        scopeActive(scope) {
+          if (scope.kind !== "program") return true;
+          return inbox.programs?.store.hasActive(principal(), scope.id) ?? true;
+        },
+      },
+    );
+    targets.register(rpc);
+    sources.push(targets);
+    if (options.targetBroker) {
+      const targetBroker = new TargetBroker(targets);
+      sources.push({
+        listen: () => () => {},
+        close: () => targetBroker.close(),
+      });
+      await options.targetBroker(targetBroker);
+    }
     registerPrefs(rpc, backend, prefs);
     registerLayout(
       rpc,

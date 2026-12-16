@@ -72,12 +72,15 @@ import {
   type ProgramTemplate,
 } from "@otk/protocol";
 import type { SigningBroker } from "./core/features/signing-broker.ts";
+import type { TargetBroker } from "./core/features/target-broker.ts";
 import {
   installSigning,
   renderGitSigningWrapper,
   signingProcessOwner,
   signingWrapperVersion,
 } from "@otk/signing";
+import { installTargets, renderTargetsLaunchShim } from "@otk/targets";
+import { createLibvirtLocalProvider } from "@otk/target-libvirt-local";
 import {
   describeContainer,
   describeInstance,
@@ -254,7 +257,11 @@ export async function start(
   let placeEpochs: PlaceEpochsStore;
   let signing: SigningBroker;
   let signingUid: number;
+  let targetBroker: TargetBroker;
   function bindProfile(profile: DockerProfile, recorded = false) {
+    const scope: ExecutionScope = profile.owner.kind === "other"
+      ? { kind: "other", id: OTHER_CONTAINER_PROGRAM }
+      : profile.owner;
     const descriptor = describeContainer(cfg.state.path, profile, env);
     const { digest, makeInner, transcript, publishReads } = v2(descriptor);
     let hosted: ReturnType<typeof hostContractAdapter> | undefined;
@@ -304,6 +311,16 @@ export async function start(
           });
         },
       },
+      targets: {
+        wrapper: renderTargetsLaunchShim(),
+        async open({ home }) {
+          const dir = await installTargets(home, signingUid);
+          return await targetBroker.open({
+            scope,
+            socketPath: dir.socketPath,
+          });
+        },
+      },
       log: (level, message) => diagnostic(level, message),
       status(status, cause) {
         programContainers.publishStatus(descriptor.id, status, cause);
@@ -317,9 +334,6 @@ export async function start(
         });
       },
     });
-    const scope: ExecutionScope = profile.owner.kind === "other"
-      ? { kind: "other", id: OTHER_CONTAINER_PROGRAM }
-      : profile.owner;
     publishReads(lifecycle.core);
     const instance = instances.add(descriptor, lifecycle, digest, transcript);
     const additional = [];
@@ -720,6 +734,10 @@ export async function start(
         signing = broker;
         signingUid = await signingProcessOwner(cfg.state.path);
         await startHostSigning(broker, env.HOME, signingUid, diagnostic);
+      },
+      targetProviders: [createLibvirtLocalProvider()],
+      targetBroker(broker) {
+        targetBroker = broker;
       },
     },
   );

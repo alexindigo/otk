@@ -39,6 +39,7 @@ export default function Settings(props: {
   composer?: import("solid-js").Element;
   transcript?: import("solid-js").Element;
   signing?: import("solid-js").Element;
+  targets?: import("solid-js").Element;
 }): import("solid-js").Element {
   const defaults = () =>
     props.sidecars.find((item) => item.id === LOCAL_SIDECAR)?.defaults;
@@ -220,6 +221,7 @@ export default function Settings(props: {
               </ol>
             </Show>
           </Form>
+          {props.targets}
           {props.signing}
         </div>
       </ScrollRegion>

@@ -19,6 +19,9 @@ dependencyBypasses((source) =>
 // Public library dependencies; each native adapter owns its protocol boundary.
 const allowed: Record<string, readonly string[]> = {
   contract: [],
+  "target-contract": [],
+  targets: [],
+  "target-libvirt-local": ["target-contract"],
   protocol: [],
   content: ["protocol"],
   harness: ["protocol"],
@@ -1032,6 +1035,8 @@ Deno.test("final application entries compose public kit modules and keep reflect
       "@otk/containers",
       "@otk/protocol",
       "@otk/signing", // Main injects the signing port; Docker has no signing-package edge.
+      "@otk/targets",
+      "@otk/target-libvirt-local",
     ],
   );
   assertEquals(imports(await read("web/src/features.ts")), ["@otk/ui"]);
