@@ -51,6 +51,8 @@ export interface TranscriptDemand {
   scope?: ScopeRef;
   sessions: readonly BodyTarget[];
   selected?: BodyTarget;
+  /** Selected session awaiting index readiness: paint LocalCache preview without live RPC. */
+  previewSelected?: BodyTarget;
 }
 export interface TranscriptRange {
   first: string;
@@ -333,6 +335,8 @@ export function createTranscripts(o: {
     const server = target.sidecarId, sessionID = target.sessionID;
     const id = sessionKey(server, sessionID);
     const selected = demand.selected && id === key(demand.selected);
+    const previewSelected = !selected && !!demand.previewSelected &&
+      id === key(demand.previewSelected);
     // Standalone transcript consumers without an entity source keep the legacy
     // scope contract. The application installs the same entity port for every
     // sidecar and adds selection to those canonical verdicts.
@@ -341,7 +345,7 @@ export function createTranscripts(o: {
     const attention = attentionSet.get(server)?.has(sessionID) ?? false;
     if (
       o.entry(server, sessionID)?.deleted ||
-      !selected && verdicts.refused(target) !== undefined
+      !selected && !previewSelected && verdicts.refused(target) !== undefined
     ) {
       resources.get(id)?.owner.temperature("cold", false);
       return;
@@ -351,9 +355,9 @@ export function createTranscripts(o: {
       policy(server)
     ) {
       resource(target).temperature(selected ? "screen" : "warm", !!retained);
-    } else if (selected && !policy(server)) {
-      // Cold boot before welcome: paint cached transcript on frame 0 without
-      // admitting network reads until welcome delivers messagePolicy.
+    } else if (previewSelected || (selected && !policy(server))) {
+      // Cold boot before welcome/index: paint cached transcript on frame 0 without
+      // admitting network reads until live policy and index readiness settle.
       const cache = o.localCache?.(server);
       if (cache) {
         if (cache.principal) principals.set(server, cache.principal);
@@ -367,8 +371,11 @@ export function createTranscripts(o: {
             if (
               stopped || !loaded?.items.length ||
               cache.principal !== expectedPrincipal ||
-              !demand.selected || key(demand.selected) !== id ||
-              policy(server)
+              !(
+                (demand.selected && key(demand.selected) === id &&
+                  !policy(server)) ||
+                (demand.previewSelected && key(demand.previewSelected) === id)
+              )
             ) return;
             owner.seedCachedPreview?.(loaded.items, true);
           });
@@ -548,6 +555,11 @@ export function createTranscripts(o: {
     if (demand.selected && selectedID) {
       warm.set(selectedID, demand.selected);
       priorities.set(selectedID, -Infinity);
+    }
+    const previewID = demand.previewSelected && key(demand.previewSelected);
+    if (demand.previewSelected && previewID && !warm.has(previewID)) {
+      warm.set(previewID, demand.previewSelected);
+      priorities.set(previewID, -Infinity);
     }
     const ordered = [...warm].sort(([a], [b]) => rank(a) - rank(b));
     applying = true;

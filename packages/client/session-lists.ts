@@ -7,16 +7,65 @@ import type {
 } from "@otk/protocol";
 import type { Rpc } from "./rpc.ts";
 import type { ClientIntent } from "./requests.ts";
-import { SESSION_LIST_SIZE, sessionListKey } from "@otk/protocol";
+import {
+  projectSessionHierarchy,
+  SESSION_LIST_SIZE,
+  sessionListKey,
+} from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { createProgress } from "./progress.ts";
 import type { ReadState } from "./collection-state.ts";
 import { actionFeedback, errorFeedback } from "./failure-features.ts";
+import type { CachedProject } from "./local-cache.ts";
 import { reconcileKeyed } from "./reconcile-keyed.ts";
+
+export interface SessionListsCachePort {
+  cached(directory: string): CachedProject | undefined;
+  save?(directory: string, items: readonly SessionStructure[]): void;
+}
+
+/** Combine cached recentSessions and taskSessions into deduplicated preview rows. */
+export function cachedProjectSessionRows(
+  cached: CachedProject | undefined,
+  directory: string,
+): SessionStructure[] {
+  if (!cached) return [];
+  const rows = new Map<string, SessionStructure>();
+  for (const row of cached.recentSessions) rows.set(row.id, row);
+  if (cached.taskSessions) {
+    for (const list of Object.values(cached.taskSessions)) {
+      for (const row of list) {
+        if (!rows.has(row.id)) rows.set(row.id, row);
+      }
+    }
+  }
+  const all = [...rows.values()];
+  const missingHierarchy = all.some((row) => !row.hierarchy);
+  const synthesized = missingHierarchy
+    ? projectSessionHierarchy(
+      all.map((row) => ({
+        id: row.id,
+        directory: row.directory,
+        parentID: row.parentID,
+      })),
+      cached.tasks,
+    )
+    : undefined;
+  const scoped = directory === cached.directory
+    ? all
+    : all.filter((row) => row.directory === directory);
+  return synthesized
+    ? scoped.map((row) =>
+      row.hierarchy ? row : { ...row, hierarchy: synthesized.get(row.id) }
+    )
+    : scoped;
+}
+
 export function createSessionLists(
   rpc: Rpc,
   epoch: () => number,
   factory: StateFactory = createState,
+  cache?: SessionListsCachePort,
 ) {
   const store = factory({ revision: 0 });
   const progress = createProgress(factory);
@@ -35,6 +84,7 @@ export function createSessionLists(
     order?: () => readonly string[];
     dirty?: boolean;
     covered?: boolean;
+    seeded?: boolean;
     retained: Map<string, SessionStructure>;
     started: number;
     replacement?: {
@@ -139,7 +189,15 @@ export function createSessionLists(
         : "empty",
       value: list.items,
     };
-    if (page.load.state === "complete") list.covered = true;
+    if (page.load.state === "complete") {
+      list.covered = true;
+      list.seeded = false;
+      if (
+        (list.input.query ?? "") === "" && list.input.parentID == null
+      ) {
+        cache?.save?.(list.input.directory, list.items);
+      }
+    }
     changed();
     const acquired = list.items;
     const answered = list.readout;
@@ -324,12 +382,26 @@ export function createSessionLists(
           value.input.directory === input.directory &&
           value.input.parentID === input.parentID && value.ready
         );
+        const cachedRows = !previous && (input.query ?? "") === "" &&
+            input.parentID == null && cache
+          ? cachedProjectSessionRows(
+            cache.cached(input.directory),
+            input.directory,
+          )
+          : [];
+        const initialItems = previous?.items ?? cachedRows;
+        const initialStructures = previous?.structures ?? cachedRows;
+        const initialValue = previous
+          ? previous.readout.value
+          : cachedRows.length > 0
+          ? cachedRows
+          : undefined;
         list = {
           input,
-          items: previous?.items ?? [],
-          structures: previous?.structures ?? [],
+          items: initialItems,
+          structures: initialStructures,
           older: null,
-          readout: { tag: "loading", value: previous?.readout.value },
+          readout: { tag: "loading", value: initialValue },
           get ready() {
             return this.readout.value !== undefined;
           },
@@ -338,6 +410,7 @@ export function createSessionLists(
           },
           active: true,
           revision: 0,
+          seeded: !previous && cachedRows.length > 0 ? true : undefined,
           retained: new Map(),
           started: Date.now(),
         };
@@ -457,6 +530,40 @@ export function createSessionLists(
         list.pending = undefined;
         read(list);
       }
+    },
+    seedProject(cached: CachedProject) {
+      let updated = false;
+      for (const list of lists.values()) {
+        if (
+          list.covered || list.items.length > 0 ||
+          (list.input.query ?? "") !== "" || list.input.parentID != null
+        ) continue;
+        const rows = cachedProjectSessionRows(cached, list.input.directory);
+        if (!rows.length) continue;
+        list.items = rows;
+        list.structures = rows;
+        list.seeded = true;
+        list.readout = list.readout.tag === "failed"
+          ? { ...list.readout, value: rows }
+          : { tag: "loading", value: rows };
+        updated = true;
+      }
+      if (updated) changed();
+    },
+    clearSeed() {
+      let updated = false;
+      for (const list of lists.values()) {
+        if (!list.seeded && !list.items.length && !list.covered) continue;
+        list.seeded = false;
+        list.covered = false;
+        list.replacement = undefined;
+        list.items = [];
+        list.structures = [];
+        list.retained.clear();
+        list.readout = { tag: "loading", value: undefined };
+        updated = true;
+      }
+      if (updated) changed();
     },
     stop() {
       stopped = true;

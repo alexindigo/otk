@@ -3,6 +3,7 @@ import {
   type ContainerTerminalStatus,
   instanceLabel,
   resolveHydrationSettings,
+  SESSION_LIST_SIZE,
 } from "@otk/protocol";
 import {
   bindProjectSigning,
@@ -44,10 +45,18 @@ import type {
   MergedMetadata,
 } from "./index.ts";
 import { createInbox, type InboxModel, projectHierarchy } from "./inbox.ts";
-import { LocalCache, selectCachedProjectPreview } from "./local-cache.ts";
+import {
+  LocalCache,
+  type LocalCacheOptions,
+  mergeCachedProjectSessions,
+  patchCachedProject,
+  selectCachedProjectPreview,
+  selectCachedSessionPreview,
+} from "./local-cache.ts";
 import {
   deliveredProjectTasks,
   MetadataHydrator,
+  projectScopesKey,
 } from "./metadata-hydrator.ts";
 import {
   createProjectProjection,
@@ -119,6 +128,7 @@ import { createShellLayout } from "./shell-layout.ts";
 export interface FrameObserver {
   frame?(id: string, frame: ServerFrame, accepted: boolean): void;
   removed?(id: string): void;
+  cache?(id: string, kind: "hydrated" | "cleared"): void;
 }
 type ServerProjectRow = ProjectProjectionRow & {
   sidecarId: string;
@@ -195,6 +205,13 @@ export interface ServerResources {
   cachedProjectPreview?(
     project: ProjectSelection,
     preferred?: string,
+  ): {
+    selection: Selection;
+    destination: import("@otk/protocol").TaskDestination;
+  } | undefined;
+  /** Synchronous LocalCache preview for a session URL before live destination settles. */
+  cachedSessionPreview?(
+    target: Selection,
   ): {
     selection: Selection;
     destination: import("@otk/protocol").TaskDestination;
@@ -421,6 +438,7 @@ export function createServerResources(o: {
   reportOperation?: OperationReportPort;
   layoutStorage?: Parameters<typeof createShellLayout>[0]["storage"];
   approvalStorage?: Storage | null;
+  localCacheOptions?: (id: string) => LocalCacheOptions;
   openExecutionSettings?(
     target: ProjectSelection & { projectID: string },
   ): void | Promise<void>;
@@ -512,10 +530,16 @@ export function createServerResources(o: {
   const localCaches = new Map<string, LocalCache>();
   const hydrators = new Map<string, MetadataHydrator>();
   const historyPendingByServer = new Map<string, Set<string>>();
+  const notifyCache = (id: string, kind: "hydrated" | "cleared") => {
+    for (const observer of observers) observer.cache?.(id, kind);
+  };
   const localCache = (id: string): LocalCache => {
     let cache = localCaches.get(id);
     if (!cache) {
-      cache = new LocalCache(sidecars.connection(id).base.origin);
+      cache = new LocalCache(
+        sidecars.connection(id).base.origin,
+        o.localCacheOptions?.(id),
+      );
       localCaches.set(id, cache);
       if (cache.principal) {
         const expected = cache.principal;
@@ -527,8 +551,18 @@ export function createServerResources(o: {
             projects: roster.projects,
             summaries: roster.summaries,
           });
-          for (const project of roster.projects) {
-            void cache!.loadProject(project.directory);
+          notifyCache(id, "hydrated");
+          const directories = new Set([
+            ...roster.projects.map((project) => project.directory),
+            ...Object.keys(roster.summaries ?? {}),
+          ]);
+          for (const directory of directories) {
+            void cache!.loadProject(directory).then((cached) => {
+              if (stopped || !cached || cache!.principal !== expected) return;
+              inbox(id).seedProjectTasks?.(cached.directory, cached.tasks);
+              listOwners.get(id)?.seedProject?.(cached);
+              notifyCache(id, "hydrated");
+            });
           }
         });
       }
@@ -606,11 +640,17 @@ export function createServerResources(o: {
     if (!model?.state.ready) return;
     const cache = localCaches.get(id);
     if (!cache?.principal) return;
+    const projectLocations = id === LOCAL_SIDECAR
+      ? (shellLayout.state.layout.projectLocations ??
+        cache.roster?.projectLocations)
+      : undefined;
     void cache.saveRoster({
       projects: model.state.inbox.projects,
       summaries: model.state.inbox.summaries ?? {},
-      projectOrder: orders.get(id)?.snapshot(),
-      programs: programReplicas.get(id)?.snapshot?.(),
+      projectOrder: orders.get(id)?.snapshot() ?? cache.roster?.projectOrder,
+      programs: programReplicas.get(id)?.snapshot?.() ??
+        cache.roster?.programs,
+      ...(projectLocations ? { projectLocations } : {}),
     });
   };
   const syncHydrator = (
@@ -829,6 +869,52 @@ export function createServerResources(o: {
           connection.rpc,
           () => connection.viewEpoch,
           factory,
+          {
+            cached(directory) {
+              const cache = localCaches.get(id);
+              if (!cache) return undefined;
+              const resolved = projectOwner(id).resolve(directory);
+              return cache.project(resolved) ?? cache.project(directory);
+            },
+            save(directory, items) {
+              const cache = localCaches.get(id);
+              const expected = cache?.principal;
+              if (stopped || !cache || !expected) return;
+              const targetDir = projectOwner(id).resolve(directory);
+              const summary = inbox(id).state.inbox.summaries?.[targetDir];
+              void cache.loadProject(targetDir).then((existing) => {
+                if (stopped || cache.principal !== expected) return;
+                const limit = Math.max(
+                  existing?.recentLimit ?? 0,
+                  SESSION_LIST_SIZE,
+                );
+                const recentSessions = mergeCachedProjectSessions(
+                  existing?.recentSessions ?? [],
+                  targetDir,
+                  directory,
+                  items,
+                  limit,
+                );
+                return cache.saveProject(
+                  patchCachedProject(
+                    targetDir,
+                    existing,
+                    {
+                      recentSessions,
+                      ...(summary
+                        ? {
+                          lastActivity: summary.lastActivity,
+                          sessionCount: summary.sessionCount,
+                          scopesKey: projectScopesKey(summary),
+                        }
+                        : {}),
+                    },
+                    summary ? projectScopesKey(summary) : targetDir,
+                  ),
+                );
+              }).catch(() => {});
+            },
+          },
         ),
       );
     }
@@ -1342,7 +1428,10 @@ export function createServerResources(o: {
     if (frame.t === "signing" || frame.t === "welcome") {
       signing(id).receive(frame);
     }
-    if (id === LOCAL_SIDECAR && frame.t === "prefs") shellLayout.receive(frame);
+    if (id === LOCAL_SIDECAR && frame.t === "prefs") {
+      shellLayout.receive(frame);
+      persistRoster(id);
+    }
     receiveProviders(id, frame);
     if (
       frame.t === "programs" || frame.t === "welcome" ||
@@ -1375,12 +1464,14 @@ export function createServerResources(o: {
     if (indexFrame && accepted || taskFamiliesPainted) {
       projectIndex(id, frame.t === "index.snapshot");
     }
+    let principalSwitched = false;
     if (frame.t === "welcome") {
       const cache = localCache(id);
-      if (cache.setPrincipal(frame.requests.principal)) {
-        inbox(id).clearSeed?.();
+      principalSwitched = cache.setPrincipal(frame.requests.principal);
+      if (principalSwitched) {
         projectOrder(id).clearSeed?.();
         programs(id).clearSeed?.();
+        listOwners.get(id)?.clearSeed?.();
         hydrators.get(id)?.reset();
       }
       updateHistoryPending(id, frame);
@@ -1394,6 +1485,10 @@ export function createServerResources(o: {
     if (frame.t === "harness") updateHistoryPending(id, frame);
     if (frame.t === "approvals" || frame.t === "harness") projection(id);
     replica.receive(frame);
+    if (principalSwitched) {
+      inbox(id).clearSeed?.();
+      notifyCache(id, "cleared");
+    }
     if (frame.t === "inbox.snapshot") {
       taskWriter(id).restore();
       nameWriter(id).restore();
@@ -1467,7 +1562,15 @@ export function createServerResources(o: {
     receive,
     (id, target) => programs(id).profile(target),
   );
+  const hydrateConfiguredCaches = () => {
+    if (stopped) return;
+    for (const s of sidecars.state.list) {
+      if (!localCaches.has(s.id)) localCache(s.id);
+    }
+  };
+  hydrateConfiguredCaches();
   const stopLinks = sidecars.subscribe(() => {
+    hydrateConfiguredCaches();
     for (const id of sentScopes.keys()) {
       if (!attached(id)) sentScopes.delete(id);
     }
@@ -1785,15 +1888,40 @@ export function createServerResources(o: {
     },
     cachedProjectPreview(project, preferred) {
       const cache = localCaches.get(project.sidecarId);
-      const cached = cache?.project(project.directory);
+      const resolved = projectOwner(project.sidecarId).resolve(
+        project.directory,
+      );
+      const cached = cache?.project(resolved) ??
+        cache?.project(project.directory);
       if (!cached) return undefined;
       const liveTasks = inboxes.get(project.sidecarId)?.state.inbox.tasks
-        .filter((task) => task.directory === project.directory) ?? [];
+        .filter((task) =>
+          task.directory === project.directory || task.directory === resolved
+        ) ?? [];
       const preview = selectCachedProjectPreview(cached, preferred, liveTasks);
       if (!preview) return undefined;
       return {
         selection: {
           sidecarId: project.sidecarId,
+          sessionID: preview.sessionID,
+        },
+        destination: preview.destination,
+      };
+    },
+    cachedSessionPreview(target) {
+      const cache = localCaches.get(target.sidecarId);
+      if (!cache) return undefined;
+      const liveTasks = inboxes.get(target.sidecarId)?.state.inbox.tasks ?? [];
+      const preview = selectCachedSessionPreview(
+        cache.loadedProjects(),
+        target.sessionID,
+        liveTasks,
+        target.rootID,
+      );
+      if (!preview) return undefined;
+      return {
+        selection: {
+          ...target,
           sessionID: preview.sessionID,
         },
         destination: preview.destination,
@@ -2027,11 +2155,12 @@ export function createServerResources(o: {
       const rows = sidecars.state.list.flatMap((s, serverOrder) => {
         const order = projectOrder(s.id);
         const replica = programs(s.id);
-        if (!order.ready || !replica.ready) return [];
+        if (!order.hasData || !(replica.hasData ?? replica.ready)) return [];
         const owner = projectOwner(s.id);
-        return owner.directories().map((directory) => {
+        return owner.directories().flatMap((directory) => {
           const row = owner.row(directory, now)!;
           const slot = order.slot(directory);
+          if (!slot && !order.ready) return [];
           const program = slot ? replica.member(slot.id) : undefined;
           const unsettled = nameWriter(s.id).unsettled(directory) ||
             !!slot &&
@@ -2066,7 +2195,7 @@ export function createServerResources(o: {
             };
             labelledRows.set(row, labelled);
           }
-          return { row: labelled, serverOrder, slot };
+          return [{ row: labelled, serverOrder, slot }];
         });
       });
       return projectHierarchy(orderProjectRows(rows));

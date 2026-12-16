@@ -1,10 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { Page } from "@playwright/test";
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/transcript.ts";
 import { activity } from "../../pages/sessions.ts";
+
+async function clearLocalCache(page: Page): Promise<void> {
+  await page.evaluate(async () => {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith("otk.cache.principal.v1:")) {
+        localStorage.removeItem(key);
+      }
+    }
+    await new Promise<void>((resolve) => {
+      const req = indexedDB.deleteDatabase("otk.cache.v1");
+      req.onsuccess = req.onerror = req.onblocked = () => resolve();
+    });
+  });
+}
 
 test.describe("inbox ownership", () => {
   test.use({ profile: "contract-sessions-inbox" });
@@ -300,6 +315,8 @@ test.describe("server merge", () => {
           closed = true;
         });
       });
+      // Clear browser LocalCache to exercise the uncached cold-load server merge order.
+      await clearLocalCache(page);
       await page.reload();
       await expect.poll(() =>
         page.locator(".otk-project-row").evaluateAll((es) =>

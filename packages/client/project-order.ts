@@ -60,6 +60,7 @@ export function createProjectOrder(factory: StateFactory = createState, io?: {
 }) {
   let of = new Map<string, Slot>();
   let accepted: readonly ProjectOrderEntry[] = [];
+  let seeded = false;
   const clock = factory({ revision: 0, edits: 0 });
   const choices = new Map<string, IntentFlight<ProjectFlight>>();
   let storage: ReturnType<typeof intentWriteThrough<ProjectMove>> | undefined;
@@ -162,7 +163,16 @@ export function createProjectOrder(factory: StateFactory = createState, io?: {
     resolve(): void;
     reject(error: Error): void;
   }>();
+  function resetAuthority() {
+    seeded = accepted.length > 0;
+    clock.update((s) => s.revision = 0);
+    for (const waiter of waiters) {
+      waiter.reject(new Error("Project order connection changed"));
+    }
+    waiters.clear();
+  }
   function reset() {
+    seeded = false;
     accepted = [];
     of = new Map();
     clock.update((s) => s.revision = 0);
@@ -175,6 +185,10 @@ export function createProjectOrder(factory: StateFactory = createState, io?: {
     get ready() {
       return clock.state.revision > 0;
     },
+    get hasData() {
+      void clock.state.edits;
+      return clock.state.revision > 0 || seeded;
+    },
     snapshot(): ProjectOrderFrame | undefined {
       const revision = clock.state.revision;
       if (revision <= 0) return undefined;
@@ -182,11 +196,13 @@ export function createProjectOrder(factory: StateFactory = createState, io?: {
     },
     seed(cached: ProjectOrderFrame) {
       if (clock.state.revision > 0 || accepted.length > 0) return;
+      seeded = true;
       accepted = cached.projects;
       publish();
     },
     clearSeed() {
       if (clock.state.revision > 0) return;
+      seeded = false;
       accepted = [];
       of = new Map();
       publish();
@@ -224,10 +240,11 @@ export function createProjectOrder(factory: StateFactory = createState, io?: {
       return done.promise;
     },
     receive(frame: ServerFrame) {
-      if (frame.t === "welcome") reset();
+      if (frame.t === "welcome") resetAuthority();
       if (
         frame.t !== "projects.order" || frame.revision <= clock.state.revision
       ) return;
+      seeded = false;
       accepted = frame.projects;
       restore();
       publish();

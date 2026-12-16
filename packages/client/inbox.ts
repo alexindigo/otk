@@ -448,6 +448,8 @@ export interface InboxModel {
     summaries?: Record<string, ProjectSummary>;
     tasks?: readonly TaskRecord[];
   }): void;
+  /** Seed frame-0 cached project tasks for a directory before live inbox.snapshot. */
+  seedProjectTasks?(directory: string, tasks: readonly TaskRecord[]): void;
   /** Clear pre-live cached seed (e.g., on principal switch before live baseline). */
   clearSeed?(): void;
   /** Merge background-hydrated project tasks without overwriting fenced live rows. */
@@ -538,12 +540,16 @@ export function createInbox(
     }),
   };
   const clock = factory({ revision: 0 });
+  const seededTaskAnswers = new Map<string, TaskRecord[]>();
   const taskAnswers = new Map<string, TaskRecord[]>();
   const projectTasks = new Map<string, TaskRecord[]>();
   let taskScope: string | undefined;
   const resolveTasks = () => {
     projectTasks.clear();
     const summaries = current.inbox.summaries ?? {};
+    for (const [scope, tasks] of seededTaskAnswers) {
+      projectTasks.set(projectDirectory(scope, summaries), tasks);
+    }
     for (const [scope, tasks] of taskAnswers) {
       projectTasks.set(projectDirectory(scope, summaries), tasks);
     }
@@ -559,9 +565,9 @@ export function createInbox(
   };
   const invalidateProjectTasks = () => {
     taskScope = undefined;
-    if (!projectTasks.size) return;
+    if (!taskAnswers.size && !projectTasks.size) return;
     taskAnswers.clear();
-    projectTasks.clear();
+    resolveTasks();
     advance();
   };
   const entityStates = createEntityStateStore({
@@ -821,6 +827,7 @@ export function createInbox(
     }
     const equal = equalRecordContent(previous, current.inbox);
     if (equal) current.inbox = previous;
+    seededTaskAnswers.clear();
     if (value.epoch !== undefined && value.epoch === currentEpoch?.()) {
       taskScope = currentScope?.();
       if (taskScope) answerTasks(taskScope);
@@ -1089,18 +1096,73 @@ export function createInbox(
           }
           : {}),
       });
+      if (cached.tasks) {
+        const summaries = current.inbox.summaries ?? {};
+        const byProject = new Map<string, TaskRecord[]>();
+        for (const task of cached.tasks) {
+          const leaf = projectDirectory(task.directory, summaries);
+          const list = byProject.get(leaf) ?? [];
+          list.push(task);
+          byProject.set(leaf, list);
+        }
+        for (const [leaf, list] of byProject) {
+          seededTaskAnswers.set(
+            leaf,
+            list.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)),
+          );
+        }
+      }
       resolveTasks();
       advance();
       publish({
         baseline: false,
-        projects: cached.projects.map((p) => p.directory),
+        projects: [
+          ...new Set([
+            ...cached.projects.map((p) => p.directory),
+            ...Object.keys(cached.summaries ?? {}),
+          ]),
+        ],
         sessions: [],
         tasks: !!cached.tasks?.length,
         discovery: false,
       });
     },
+    seedProjectTasks(directory, tasks) {
+      if (current.ready || generation !== undefined) return;
+      const summaries = current.inbox.summaries ?? {};
+      const leaf = projectDirectory(directory, summaries);
+      const sorted = [...tasks].sort((a, b) =>
+        a.order - b.order || a.id.localeCompare(b.id)
+      );
+      const kept = current.inbox.tasks.filter((existing) =>
+        projectDirectory(existing.directory, summaries) !== leaf
+      );
+      const next = [...kept, ...sorted].sort((a, b) =>
+        a.order - b.order || a.id.localeCompare(b.id)
+      );
+      const reconciled = reconcileKeyed(
+        current.inbox.tasks,
+        next,
+        (task) => task.id,
+      );
+      current.inbox = serializableInbox({
+        ...current.inbox,
+        tasks: reconciled,
+      });
+      seededTaskAnswers.set(leaf, sorted);
+      resolveTasks();
+      advance();
+      publish({
+        baseline: false,
+        projects: [leaf],
+        sessions: [],
+        tasks: true,
+        discovery: false,
+      });
+    },
     clearSeed() {
       if (current.ready || generation !== undefined) return;
+      seededTaskAnswers.clear();
       current.inbox = serializableInbox({
         projects: [],
         tasks: [],
@@ -1110,6 +1172,13 @@ export function createInbox(
       });
       invalidateProjectTasks();
       advance();
+      publish({
+        baseline: true,
+        projects: [],
+        sessions: [],
+        tasks: true,
+        discovery: false,
+      });
     },
     mergeProjectTasks(directory, tasks) {
       const incoming = new Map(tasks.map((task) => [task.id, task]));
