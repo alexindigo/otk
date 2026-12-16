@@ -373,4 +373,130 @@ test.describe("synthetic V2 upgrade startup gate", () => {
       (await state.observe<SyntheticObservation>()).browserOperationErrors,
     ).toEqual([]);
   });
+
+  test("transport.v2-synthetic-cold-reload-paints-cache-before-welcome", {
+    tag: ["@transport", "@load", "@isolated"],
+  }, async ({ isolatedState: state, page }) => {
+    test.setTimeout(120_000);
+    const consoleErrors: string[] = [];
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(String(error)));
+    page.on("console", (message) => {
+      if (message.type() === "error") consoleErrors.push(message.text());
+    });
+
+    const initial = await state.observe<SyntheticObservation>();
+    const seed = initial.syntheticV2;
+    const traffic = await wire(page);
+
+    // 1. Prime LocalCache with projects, tasks, active project sessions, and active transcript.
+    await page.goto(`${state.url}/#/local/${seed.sessions.alphaA.id}`);
+    await expectAllSyntheticProjects(page, seed);
+    const openRightPanel = page.getByRole("button", {
+      name: "Open right panel",
+      exact: true,
+    });
+    if (await openRightPanel.isVisible()) {
+      await openRightPanel.click();
+    }
+
+    const taskStrip = page.locator(".otk-task-strip");
+    const taskATab = taskStrip.locator('[data-tab="synth-task-a"]');
+    const taskBTab = taskStrip.locator('[data-tab="synth-task-b"]');
+    await expect(taskATab).toBeVisible();
+    await expect(taskBTab).toBeVisible();
+
+    const sessionARow = page.locator(
+      `[data-session=${JSON.stringify(seed.sessions.alphaA.id)}]`,
+    );
+    const sessionBRow = page.locator(
+      `[data-session=${JSON.stringify(seed.sessions.alphaB.id)}]`,
+    );
+    await expect(sessionARow).toBeVisible();
+    await expect(sessionBRow).toBeVisible();
+
+    const transcript = page.getByRole("region", {
+      name: "Transcript",
+      exact: true,
+    });
+    await expect(transcript).toContainText(seed.sessions.alphaA.prompt);
+    await expect(transcript).toContainText(seed.sessions.alphaA.reply);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+
+    await expect.poll(async () => (await readLocalCacheCounts(page)).sidebar)
+      .toBeGreaterThan(0);
+    await expect.poll(async () =>
+      (await readLocalCacheCounts(page)).transcripts
+    ).toBeGreaterThan(0);
+
+    // 2. Hold WS from welcome onward and reload: cached projects, tasks, and active transcript
+    // must paint from LocalCache BEFORE welcome is delivered.
+    let holdingWelcome = false;
+    traffic.hold((frame) => {
+      if (frame.t === "welcome") holdingWelcome = true;
+      return holdingWelcome;
+    });
+    await page.reload();
+    await expect.poll(() => holdingWelcome).toBe(true);
+
+    await expectAllSyntheticProjects(page, seed);
+    await expect(taskATab).toBeVisible();
+    await expect(taskBTab).toBeVisible();
+    await expect(transcript).toContainText(seed.sessions.alphaA.prompt);
+    await expect(transcript).toContainText(seed.sessions.alphaA.reply);
+    await expect(transcript).not.toContainText("Loading messages...");
+
+    // 3. Deliver welcome + prefs while still holding live inbox/order/programs/sessions.list:
+    // seeded projects, tasks, session rows, and active transcript must stay painted.
+    traffic.hold((frame, request) =>
+      frame.t === "projects.order" ||
+      frame.t === "programs" ||
+      frame.t === "inbox.snapshot" ||
+      frame.t === "load.chunk" ||
+      (frame.t === "request.result" &&
+        (request?.method === "sessions.list" ||
+          request?.method === "tasks.destination" ||
+          request?.method === "session.messages"))
+    );
+    for (const item of traffic.held.splice(0)) {
+      const holdAgain = item.frame.t === "projects.order" ||
+        item.frame.t === "programs" ||
+        item.frame.t === "inbox.snapshot" ||
+        item.frame.t === "load.chunk" ||
+        (item.frame.t === "request.result" &&
+          (item.request?.method === "sessions.list" ||
+            item.request?.method === "tasks.destination" ||
+            item.request?.method === "session.messages"));
+      if (holdAgain) traffic.held.push(item);
+      else item.deliver();
+    }
+
+    await expectAllSyntheticProjects(page, seed);
+    await expect(taskATab).toBeVisible();
+    await expect(taskBTab).toBeVisible();
+    await expect(sessionARow).toBeVisible();
+    await expect(sessionBRow).toBeVisible();
+    await expect(transcript).toContainText(seed.sessions.alphaA.prompt);
+    await expect(transcript).toContainText(seed.sessions.alphaA.reply);
+
+    // 4. Release all live frames and confirm clean authoritative settlement with 0 errors.
+    await watchLoaderFlashes(page);
+    traffic.release();
+    await expectAllSyntheticProjects(page, seed);
+    await expect(taskATab).toBeVisible();
+    await expect(taskBTab).toBeVisible();
+    await expect(sessionARow).toBeVisible();
+    await expect(sessionBRow).toBeVisible();
+    await expect(transcript).toContainText(seed.sessions.alphaA.prompt);
+    await expect(transcript).toContainText(seed.sessions.alphaA.reply);
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+    const flashes = await stopLoaderWatch(page);
+    expect(flashes).toEqual([]);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(
+      (await state.observe<SyntheticObservation>()).browserOperationErrors,
+    ).toEqual([]);
+  });
 });

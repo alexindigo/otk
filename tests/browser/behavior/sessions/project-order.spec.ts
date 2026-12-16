@@ -187,6 +187,18 @@ test("sessions.project-order-no-reorder-on-load", {
   ) {
     eligible = false;
     const before = applied;
+    // Clear browser LocalCache to exercise the uncached cold-load no-reorder contract.
+    await page.evaluate(async () => {
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith("otk.cache.principal.v1:")) {
+          localStorage.removeItem(key);
+        }
+      }
+      await new Promise<void>((resolve) => {
+        const req = indexedDB.deleteDatabase("otk.cache.v1");
+        req.onsuccess = req.onerror = req.onblocked = () => resolve();
+      });
+    });
     await page.reload();
     await expect.poll(() => eligible).toBe(true);
     frame({

@@ -8,7 +8,11 @@ import {
   type SessionStructure,
   type TaskRecord,
 } from "@otk/protocol";
-import type { CachedProject, LocalCache } from "./local-cache.ts";
+import {
+  type CachedProject,
+  type LocalCache,
+  patchCachedProject,
+} from "./local-cache.ts";
 import { isNonRetryableAuthFailure } from "./failures.ts";
 
 export type HydrationStep =
@@ -579,22 +583,13 @@ export class MetadataHydrator {
     existing: CachedProject | undefined,
     patch: Partial<CachedProject>,
   ): Promise<void> {
-    await this.#cache.saveProject({
-      directory,
-      tasks: existing?.tasks ?? [],
-      recentSessions: existing?.recentSessions ?? [],
-      ...(existing?.taskSessions
-        ? { taskSessions: existing.taskSessions }
-        : {}),
-      taskVersion: existing?.taskVersion ?? -1,
-      tasksPageSize: existing?.tasksPageSize ?? 0,
-      tasksComplete: existing?.tasksComplete ?? false,
-      tasksCursor: existing?.tasksCursor ?? null,
-      lastActivity: existing?.lastActivity ?? null,
-      sessionCount: existing?.sessionCount ?? null,
-      scopesKey: existing?.scopesKey ?? projectScopesKey(summary),
-      recentLimit: existing?.recentLimit ?? 0,
-      ...patch,
-    });
+    await this.#cache.saveProject(
+      patchCachedProject(
+        directory,
+        existing,
+        patch,
+        projectScopesKey(summary),
+      ),
+    );
   }
 }

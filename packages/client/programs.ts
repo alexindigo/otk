@@ -141,6 +141,7 @@ export interface ProjectProgram {
 export interface ProgramsReplica {
   pathsEditor?(target: PathEditorTarget): ProgramPathsEditor;
   readonly ready: boolean;
+  readonly hasData?: boolean;
   readonly auto: boolean;
   readonly containerSettings: ProgramsFrame["containerSettings"];
   readonly programs: readonly Readonly<ProgramsFrame["programs"][number]>[];
@@ -298,6 +299,7 @@ export function createPrograms(
 ): ProgramsReplica {
   const clock = factory({ revision: 0, edits: 0 });
   let frame: ProgramsFrame | undefined;
+  let seeded = false;
   let members = new Map<string, ProjectProgram>();
   const pending = new Map<string, IntentFlight<Pending>>();
   const pathEditors = new Map<string, ProgramPathsEditor>();
@@ -388,7 +390,7 @@ export function createPrograms(
     changed();
   }
   function pump() {
-    if (!io || !frame) return;
+    if (!io || !owner.ready) return;
     for (const [key, pair] of pending) {
       if (pair.flight.running) continue;
       pair.flight.running = true;
@@ -433,7 +435,16 @@ export function createPrograms(
     resolve(): void;
     reject(error: Error): void;
   }>();
+  function resetAuthority() {
+    seeded = !!frame;
+    clock.update((s) => s.revision = 0);
+    for (const waiter of waiters) {
+      waiter.reject(new Error("Programs connection changed"));
+    }
+    waiters.clear();
+  }
   function reset() {
+    seeded = false;
     frame = undefined;
     members.clear();
     clock.update((s) => s.revision = 0);
@@ -459,11 +470,17 @@ export function createPrograms(
     get ready() {
       return clock.state.revision > 0;
     },
+    get hasData() {
+      void clock.state.edits;
+      return clock.state.revision > 0 || seeded;
+    },
     get auto() {
-      return clock.state.revision > 0 && !!frame?.auto;
+      void clock.state.edits;
+      return (clock.state.revision > 0 || seeded) && !!frame?.auto;
     },
     get containerSettings() {
       void clock.state.revision;
+      void clock.state.edits;
       return frame?.containerSettings;
     },
     get programs(): ReadonlyArray<Readonly<ProgramsFrame["programs"][number]>> {
@@ -516,6 +533,7 @@ export function createPrograms(
     },
     execution(scope) {
       void clock.state.revision;
+      void clock.state.edits;
       return frame?.execution?.find((entry) =>
         entry.scope.kind === scope.kind && entry.scope.id === scope.id
       );
@@ -525,10 +543,12 @@ export function createPrograms(
     },
     profiles() {
       void clock.state.revision;
+      void clock.state.edits;
       return frame?.profiles ?? [];
     },
     overrides(scope) {
       void clock.state.revision;
+      void clock.state.edits;
       return frame?.execution?.filter((entry) =>
         entry.scope.kind === "project" &&
         entry.setting.mode !== "inherit" &&
@@ -549,6 +569,7 @@ export function createPrograms(
     },
     seed(cached) {
       if (clock.state.revision > 0 || frame) return;
+      seeded = true;
       frame = cached;
       members = new Map(
         Object.entries(cached.members).map(([project, { program, by }]) => [
@@ -560,12 +581,13 @@ export function createPrograms(
     },
     clearSeed() {
       if (clock.state.revision > 0) return;
+      seeded = false;
       frame = undefined;
       members.clear();
       clock.update((s) => s.edits++);
     },
     receive(next: ServerFrame) {
-      if (next.t === "welcome") reset();
+      if (next.t === "welcome") resetAuthority();
       if (next.t === "execution.conflict") {
         const choice = (setting: ExecutionConflict["kept"]) =>
           setting.mode === "inherit"
@@ -606,6 +628,7 @@ export function createPrograms(
       if (next.t !== "programs" || next.revision <= clock.state.revision) {
         return;
       }
+      seeded = false;
       frame = next;
       restore();
       const previous = members;

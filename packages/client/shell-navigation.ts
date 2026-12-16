@@ -381,8 +381,15 @@ export function createShellNavigation(o: {
     retention?: RetentionIntent;
     open?: SessionOpen;
     destination?: TaskDestination;
+    previewed?: true;
     completion: PromiseWithResolvers<boolean>;
   } | undefined;
+  let preConnectProjectPreview: {
+    at: number;
+    target: ProjectSelection;
+    selection: Selection;
+  } | undefined;
+  let deferredView: ShellView | undefined;
   let pendingTask: {
     project: ProjectSelection;
     id: string;
@@ -401,6 +408,8 @@ export function createShellNavigation(o: {
       pendingRoute.completion.resolve(false);
       pendingRoute = undefined;
     }
+    preConnectProjectPreview = undefined;
+    deferredView = undefined;
     pendingTask = undefined;
     if (store.state.pendingSelection || store.state.destinationLoad) {
       store.update((draft) => {
@@ -496,6 +505,16 @@ export function createShellNavigation(o: {
       } else delete draft.destinationLoad;
     });
   };
+  const failDestination = (title: string, context?: string): void => {
+    store.update((draft) => {
+      const resolvedContext = draft.destinationLoad?.context ?? context;
+      draft.destinationLoad = {
+        title: draft.destinationLoad?.title ?? title,
+        phase: "unavailable",
+        ...(resolvedContext ? { context: resolvedContext } : {}),
+      };
+    });
+  };
   // This browser's accepted choices remain authoritative across older preference
   // broadcasts, RPC completion and reconnect. Persistence restores them on reload.
   const acceptedLocations = new Map<string, {
@@ -509,8 +528,15 @@ export function createShellNavigation(o: {
       location.sidecarId === p.sidecarId &&
       presentation(location).directory === presentation(p).directory
     );
+  const cachedLocation = (p: ProjectSelection) =>
+    resources.localCache?.(LOCAL_SIDECAR)?.roster?.projectLocations
+      ?.toReversed().find((location) =>
+        location.sidecarId === p.sidecarId &&
+        presentation(location).directory === presentation(p).directory
+      );
   const lastLocation = (p: ProjectSelection) =>
-    acceptedLocations.get(locationKey(p))?.location ?? persistedLocation(p);
+    acceptedLocations.get(locationKey(p))?.location ?? persistedLocation(p) ??
+      (!locationsReady ? cachedLocation(p) : undefined);
   const remember = (p: ProjectSelection, sessionID?: string) => {
     const key = locationKey(p);
     // A task route can carry extra fields; only persist the project location.
@@ -546,6 +572,36 @@ export function createShellNavigation(o: {
   const releaseLocations = resources.observe({
     removed(id) {
       indexBaselines.delete(id);
+    },
+    cache(id, kind) {
+      if (kind === "cleared") {
+        if (pendingRoute?.previewed && pendingRoute.target.sidecarId === id) {
+          pendingRoute.previewed = undefined;
+          session.open();
+          taskNavigation.accept();
+          project();
+          loadDestination(pendingRoute.target.sessionID);
+        }
+        if (
+          preConnectProjectPreview?.at === revision &&
+          preConnectProjectPreview.target.sidecarId === id
+        ) {
+          const target = preConnectProjectPreview.target;
+          preConnectProjectPreview = undefined;
+          session.open();
+          taskNavigation.accept({ ...presentation(target), kind: "project" });
+          project(target);
+          loadDestination(
+            resources.checkoutLabel(target.sidecarId, target.directory),
+            target.directory,
+          );
+        }
+        return;
+      }
+      if (pendingRoute?.target.sidecarId === id) {
+        previewCachedSessionRoute(pendingRoute);
+      }
+      resolveProject();
     },
     frame(id, frame, accepted) {
       if (
@@ -603,14 +659,17 @@ export function createShellNavigation(o: {
           closedLocation(location);
         }
         if (
-          !remembered && current?.kind === "task" && current.sidecarId === id &&
+          !remembered && !projectPreviewPending() &&
+          current?.kind === "task" && current.sidecarId === id &&
           closedTasks.has(current.taskID)
         ) {
           const target = current;
           guard.release({ draft: "kept" });
           remember(target);
           projectPage(target, "replace");
-        } else if (!pendingRoute && !remembered) {
+        } else if (
+          !pendingRoute && !remembered && !projectPreviewPending()
+        ) {
           reconcileMembership(id);
         }
         if (remembered?.sidecarId === id) previewRemembered(remembered);
@@ -681,6 +740,42 @@ export function createShellNavigation(o: {
       fail,
     );
   };
+  function previewCachedSessionRoute(
+    attempt: NonNullable<typeof pendingRoute>,
+  ): boolean {
+    if (
+      attempt.cause !== "restore" || attempt.destination || attempt.previewed ||
+      attempt.at !== revision || store.state.settings ||
+      session.state.selection
+    ) return false;
+    const cached = resources.cachedSessionPreview?.(attempt.target);
+    if (!cached) return false;
+    attempt.previewed = true;
+    publishSession(attempt.target, cached.destination, false);
+    finishDestination();
+    return true;
+  }
+  function previewCachedProjectRoute(
+    target: ProjectSelection,
+    explicitAttention?: boolean,
+  ): void {
+    if (
+      explicitAttention || session.state.selection ||
+      preConnectProjectPreview?.at === revision
+    ) return;
+    const preferred = lastLocation(target)?.sessionID;
+    const cached = resources.cachedProjectPreview?.(target, preferred);
+    if (!cached) return;
+    const previewSelection = actions.family(cached.selection);
+    preConnectProjectPreview = {
+      at: revision,
+      target,
+      selection: previewSelection,
+    };
+    store.update((draft) => draft.pendingSelection = previewSelection);
+    publishSession(previewSelection, cached.destination, false);
+    finishDestination();
+  }
   function admitSessionRoute(
     target: Selection,
     cause: RouteCause,
@@ -738,7 +833,9 @@ export function createShellNavigation(o: {
       }
     } else if (!alreadyShown) {
       if (previous) session.open();
-      loadDestination(entry?.title ?? target.sessionID);
+      if (!previewCachedSessionRoute(attempt)) {
+        loadDestination(entry?.title ?? target.sessionID);
+      }
     }
     resolveSessionRoute(attempt);
     return attempt.completion.promise;
@@ -1090,10 +1187,20 @@ export function createShellNavigation(o: {
       observePane(store.state.settings ? undefined : pane().session);
     } else matchOpenPane();
   }
+  function replayDeferredView(): void {
+    const replay = deferredView;
+    deferredView = undefined;
+    if (replay) api.observeView(replay);
+  }
   function rememberedPending(): Selection | undefined {
     return resolution?.at === revision && resolution.outcome !== "complete"
       ? resolution.remembered
       : undefined;
+  }
+  function projectPreviewPending(): boolean {
+    return preConnectProjectPreview?.at === revision ||
+      (resolution?.at === revision && resolution.outcome !== "complete" &&
+        !!resolution.previewed);
   }
   function previewRemembered(target: Selection): void {
     // Only show a cached exact destination. Its transcript owner acquires
@@ -1129,7 +1236,15 @@ export function createShellNavigation(o: {
     const retire = () => {
       pendingRoute = undefined;
       failedRoute = { target, cause, retention };
-      finishDestination(true);
+      if (attempt.previewed) {
+        session.open();
+        taskNavigation.accept();
+        project();
+      }
+      failDestination(
+        resources.metadataEntry(id, target.sessionID)?.title ??
+          target.sessionID,
+      );
       attempt.completion.resolve(false);
       settleOpen(attempt.open, false);
     };
@@ -1181,6 +1296,7 @@ export function createShellNavigation(o: {
       makeOpenEligible(attempt.open);
       if (!current()) return;
       pendingRoute = undefined;
+      replayDeferredView();
       if (
         cause === "explicit" && retention && !retention.requested && !deleted &&
         !task?.closed &&
@@ -1329,11 +1445,12 @@ export function createShellNavigation(o: {
       : pendingProject();
     const target = value &&
       { sidecarId: value.sidecarId, directory: value.directory };
-    if (
-      !target || !locationsReady ||
-      (!input && store.state.settings) ||
-      !resources.connected(target.sidecarId)
-    ) return;
+    if (!target || (!input && store.state.settings)) return;
+    const explicitAttention = projectIntent?.attention;
+    if (!locationsReady || !resources.connected(target.sidecarId)) {
+      previewCachedProjectRoute(target, explicitAttention);
+      return;
+    }
     const connection = resources.server(target.sidecarId)?.connectionVersion ??
       0;
     if (
@@ -1345,7 +1462,11 @@ export function createShellNavigation(o: {
       at: revision,
       connection,
       outcome: "pending",
+      ...(preConnectProjectPreview?.at === revision
+        ? { previewed: preConnectProjectPreview.selection }
+        : {}),
     };
+    preConnectProjectPreview = undefined;
     resolution = attempt;
     if (store.state.destinationLoad) {
       resumeDestination(published);
@@ -1363,7 +1484,6 @@ export function createShellNavigation(o: {
       resources.connected(target.sidecarId) &&
       (resources.server(target.sidecarId)?.connectionVersion ?? 0) ===
         connection;
-    const explicitAttention = projectIntent?.attention;
     const preferred = lastLocation(target)?.sessionID;
     if (preferred && !explicitAttention) {
       const remembered = attempt.remembered = {
@@ -1400,13 +1520,22 @@ export function createShellNavigation(o: {
           clearError();
           if (action.kind === "retain") {
             attempt.outcome = "failed";
-            finishDestination(true);
+            if (attempt.previewed) {
+              session.open();
+              taskNavigation.accept({ ...target, kind: "project" });
+              project(target);
+            }
+            failDestination(
+              resources.checkoutLabel(target.sidecarId, target.directory),
+              target.directory,
+            );
             return;
           }
           attempt.outcome = "complete";
           store.update((draft) => delete draft.pendingSelection);
           finishDestination();
           if (id) {
+            const replay = deferredView;
             const pending = pendingProject();
             const mode = pending && projectHash(pending) === projectHash(target)
               ? "replace"
@@ -1417,7 +1546,18 @@ export function createShellNavigation(o: {
             } finally {
               capturedDestination = undefined;
             }
+            if (
+              replay?.selected &&
+              sameSessionIdentity(replay.selected, {
+                sidecarId: target.sidecarId,
+                sessionID: id,
+              })
+            ) {
+              if (pendingRoute) deferredView = replay;
+              else api.observeView(replay);
+            }
           } else {
+            deferredView = undefined;
             if (attempt.remembered || attempt.previewed) {
               session.open();
               taskNavigation.accept({ ...target, kind: "project" });
@@ -1452,7 +1592,15 @@ export function createShellNavigation(o: {
             );
           });
         }
-        finishDestination(true);
+        if (attempt.previewed) {
+          session.open();
+          taskNavigation.accept({ ...target, kind: "project" });
+          project(target);
+        }
+        failDestination(
+          resources.checkoutLabel(target.sidecarId, target.directory),
+          target.directory,
+        );
         fail(error);
       }
     });
@@ -2460,7 +2608,7 @@ export function createShellNavigation(o: {
     if (store.state.project) return { project: store.state.project };
     return { welcome: true };
   }
-  return {
+  const api: ShellNavigation = {
     taskNavigation,
     canOpenPendingCreation: (target) => !!pendingLocation(target),
     openPendingCreation,
@@ -2748,21 +2896,31 @@ export function createShellNavigation(o: {
         (value.selected.sidecarId !== session.state.selection?.sidecarId ||
           value.selected.sessionID !== session.state.selection?.sessionID)
       ) return;
-      if (!value.selected) {
-        const target = store.state.project;
-        if (
-          projectRoute(navigation.current()?.hash ?? "") && target &&
-          value.directory === target.directory &&
-          !value.settings
-        ) {
-          observeProject(target, value.connected);
-          resolveProject();
+      if (
+        !value.selected ||
+        projectPreviewPending() ||
+        !!pendingRoute?.previewed
+      ) {
+        if (!value.selected) {
+          deferredView = undefined;
+          const target = store.state.project;
+          if (
+            projectRoute(navigation.current()?.hash ?? "") && target &&
+            value.directory === target.directory &&
+            !value.settings
+          ) {
+            observeProject(target, value.connected);
+            resolveProject();
+          } else {
+            viewed = "";
+            acknowledging = undefined;
+          }
         } else {
-          viewed = "";
-          acknowledging = undefined;
+          deferredView = value;
         }
         return;
       }
+      deferredView = undefined;
       // Scope/row readiness belongs to the accepted metadata index. Transcript
       // hydration gates seen bookkeeping below, never mounting the project list.
       const indexed = resources.entry(
@@ -2878,4 +3036,5 @@ export function createShellNavigation(o: {
       acceptedLocations.clear();
     },
   };
+  return api;
 }
