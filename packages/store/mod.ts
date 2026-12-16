@@ -151,3 +151,12 @@ export * from "./features/container-drains.ts";
 export * from "./features/held-transcripts.ts";
 export * from "./features/session-directory.ts";
 export * from "./features/provider-signins.ts";
+export {
+  computeTargetsMigrations,
+  ComputeTargetsStore,
+  type StoredComputeTarget,
+  type StoredTargetScope,
+  type StoredTargetScopeGrant,
+  type StoredTargetScopeKind,
+  type StoredTargetUpsertInput,
+} from "./features/compute-targets.ts";

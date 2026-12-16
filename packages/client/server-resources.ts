@@ -10,6 +10,7 @@ import {
   type ProjectSigning,
   type Signing,
 } from "./signing.ts";
+import { createTargets, type Targets, targetScopeChoices } from "./targets.ts";
 import type {
   AdapterSetting,
   CapabilityName,
@@ -244,6 +245,7 @@ export interface ServerResources {
     target: ProjectSelection & { label: string; projectID?: string },
   ): ExecutionEditor | undefined;
   signing(id: string): Signing;
+  targets(id: string): Targets;
   projectSigning(
     target: ProjectSelection & { projectID?: string },
   ): ProjectSigning | undefined;
@@ -776,6 +778,24 @@ export function createServerResources(o: {
       accept: (input) => rpc().call("signing.peers.accept", input),
     });
     signingReplicas.set(id, replica);
+    return replica;
+  }
+  const targetReplicas = new Map<string, Targets>();
+  function targets(id: string): Targets {
+    const existing = targetReplicas.get(id);
+    if (existing) return existing;
+    const rpc = () => sidecars.connection(id).rpc;
+    const replica = createTargets({
+      factory,
+      connected: () => attached(id),
+      scopes: () => targetScopeChoices(programs(id).programs),
+      read: () => rpc().call("targets.list", {}),
+      upsert: (input) => rpc().call("targets.upsert", input),
+      remove: (input) => rpc().call("targets.remove", input),
+      grant: (input) => rpc().call("targets.grant", input),
+      revoke: (input) => rpc().call("targets.revoke", input),
+    });
+    targetReplicas.set(id, replica);
     return replica;
   }
   function programs(id: string) {
@@ -1421,6 +1441,9 @@ export function createServerResources(o: {
     if (frame.t === "signing" || frame.t === "welcome") {
       signing(id).receive(frame);
     }
+    if (frame.t === "targets" || frame.t === "welcome") {
+      targets(id).receive(frame);
+    }
     if (id === LOCAL_SIDECAR && frame.t === "prefs") shellLayout.receive(frame);
     receiveProviders(id, frame);
     if (
@@ -1592,6 +1615,7 @@ export function createServerResources(o: {
       );
     },
     signing,
+    targets,
     projectSigning({ sidecarId, directory, projectID: expected }) {
       const order = projectOrder(sidecarId);
       const liveID = () => order.slot(directory)?.id;
@@ -2239,6 +2263,8 @@ export function createServerResources(o: {
       historyPendingByServer.delete(id);
       signingReplicas.get(id)?.stop();
       signingReplicas.delete(id);
+      targetReplicas.get(id)?.stop();
+      targetReplicas.delete(id);
       programReplicas.get(id)?.stop();
       programReplicas.delete(id);
       orders.get(id)?.stop();
@@ -2426,6 +2452,8 @@ export function createServerResources(o: {
       programReplicas.clear();
       for (const replica of signingReplicas.values()) replica.stop();
       signingReplicas.clear();
+      for (const replica of targetReplicas.values()) replica.stop();
+      targetReplicas.clear();
       for (const order of orders.values()) order.stop();
       orders.clear();
       for (const release of requestSubscriptions.values()) release();

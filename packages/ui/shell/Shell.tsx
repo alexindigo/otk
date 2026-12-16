@@ -163,6 +163,7 @@ import {
   sessionRunning,
 } from "@otk/client";
 import { ProgramSigningPort, SigningSettingsPort } from "./signing.tsx";
+import { TargetSettingsPort } from "./targets.tsx";
 import { entityKey } from "@otk/protocol";
 import { contextTarget } from "../components/context-target.ts";
 import { insertChip } from "../components/prompt/model.ts";
@@ -282,6 +283,7 @@ export default function Shell(
     );
   }
   const localSigning = resources.signing(LOCAL_SIDECAR);
+  const localTargets = resources.targets(LOCAL_SIDECAR);
   createEffect(
     () => settings() && resources.connected(LOCAL_SIDECAR),
     function refreshSigning(ready) {
@@ -2374,6 +2376,9 @@ export default function Shell(
                           });
                         },
                       }}
+                      targets={
+                        <TargetSettingsPort owner={localTargets} fail={fail} />
+                      }
                       signing={
                         <SigningSettingsPort owner={localSigning} fail={fail} />
                       }
