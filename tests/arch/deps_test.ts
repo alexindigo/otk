@@ -20,6 +20,7 @@ dependencyBypasses((source) =>
 const allowed: Record<string, readonly string[]> = {
   contract: [],
   "target-contract": [],
+  targets: [],
   protocol: [],
   content: ["protocol"],
   harness: ["protocol"],
