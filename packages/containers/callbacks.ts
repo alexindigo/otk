@@ -38,21 +38,13 @@ export function relayProviders(
     return {
       ...attempt,
       async status(signal) {
-        try {
-          const status = await attempt.status(signal);
-          if (status !== "pending") close();
-          return status;
-        } catch (error) {
-          if (!signal?.aborted) close();
-          throw error;
-        }
+        const status = await attempt.status(signal);
+        if (status !== "pending") close();
+        return status;
       },
       async complete(code, operation) {
-        try {
-          await attempt.complete(code, operation);
-        } finally {
-          close();
-        }
+        await attempt.complete(code, operation);
+        close();
       },
       async cancel(operation) {
         close();

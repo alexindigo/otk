@@ -35,6 +35,10 @@ import {
   otherSignInMethod,
   providerMethodID,
 } from "./provider-signin-method.ts";
+import {
+  deliverLoopbackCallback,
+  loopbackRedirectTarget,
+} from "./oauth-callback-relay.ts";
 
 function instanceSelector(
   p: Record<string, unknown>,
@@ -118,6 +122,7 @@ function effect<P, R>(lifetime?: "request"): RpcExecutionPolicy<P, R> {
 
 interface Attempt {
   handle: ProviderAttemptHandle;
+  loopbackRelay: boolean;
   owner: string | undefined;
   target: SessionTarget;
   current(): boolean;
@@ -490,15 +495,23 @@ export function registerProviders(
         if (typeof release === "function") release();
       }
       handle.signal.addEventListener("abort", retire, { once: true });
+      const loopbackRelay = handle.info.kind === "oauth" &&
+        handle.info.mode === "auto" &&
+        !handle.info.paste &&
+        !!loopbackRedirectTarget(handle.info.url);
+      const info = loopbackRelay && handle.info.kind === "oauth"
+        ? { ...handle.info, paste: true as const }
+        : handle.info;
       attempts.set(id, {
         handle,
+        loopbackRelay,
         target,
         current,
         record,
         owner: ctx.execution?.principal,
         retire,
       });
-      return { id, info: handle.info };
+      return { id, info };
     },
   });
   rpc.register("providers.status", {
@@ -519,10 +532,10 @@ export function registerProviders(
     params: (p) => ({ ...id(p), code: text(p, "code")! }),
     execution: effect(),
     async handler(ctx, p) {
-      const { handle, target } = owned(ctx, p.id);
+      const { handle, target, loopbackRelay } = owned(ctx, p.id);
       if (
         handle.info.kind !== "oauth" ||
-        (handle.info.mode !== "code" && !handle.info.paste)
+        (handle.info.mode !== "code" && !handle.info.paste && !loopbackRelay)
       ) {
         throw new OperationFailure("rejected", "providers.code", undefined, {
           reason: "This sign-in method does not accept a code.",
@@ -533,7 +546,14 @@ export function registerProviders(
       }
       await ctx.execution?.beforeEffect();
       owned(ctx, p.id);
-      const complete = handle.complete(p.code, ctx.execution);
+      const complete = loopbackRelay
+        ? deliverLoopbackCallback(
+          handle.info.url,
+          p.code,
+          undefined,
+          ctx.execution?.signal,
+        )
+        : handle.complete(p.code, ctx.execution);
       await (ctx.execution?.wait ? ctx.execution.wait(complete) : complete);
       return null;
     },
