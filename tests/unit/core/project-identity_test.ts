@@ -974,3 +974,72 @@ Deno.test("checkout v1 upgrades preserve history without inventing authority and
     Deno.removeSync(directory, { recursive: true });
   }
 });
+
+Deno.test("prepareEvidence slices Git evidence reconciliation across serving turns with reconcileEvidence parity", async () => {
+  const seeds = Array.from(
+    { length: 512 },
+    (_, i) => selfClaim(`/new/w${i}`, "one"),
+  );
+  const sliced = new ProjectIdentity();
+  const direct = new ProjectIdentity();
+  sliced.learn(seeds);
+  direct.learn(seeds);
+  const facts = {
+    directory: "/new/w0",
+    repository: {
+      checkout: "/new/w0",
+      root: "/new",
+      present: true,
+      evidence: "git" as const,
+      remote: { key: "github.com/org/repo", owner: "org" },
+    },
+  };
+  const phases: string[] = [];
+  const plan = await sliced.prepareEvidence(facts, {
+    yieldToIO: (phase) => {
+      phases.push(phase);
+      return Promise.resolve();
+    },
+  });
+  assert(plan);
+  assert(
+    phases.length >= 2,
+    `expected prepareEvidence to yield across multiple serving turns, got ${phases.length}`,
+  );
+  assert(phases.includes("snapshot") || phases.includes("git-evidence"));
+  const slicedChange = sliced.finishPreparedLearn(plan);
+  const directChange = direct.reconcileEvidence(facts);
+  assertEquals(
+    [...slicedChange.directories].sort(),
+    [
+      ...directChange.directories,
+    ].sort(),
+  );
+  assertEquals(sliced.records(), direct.records());
+  assertEquals(sliced.topologies(), direct.topologies());
+
+  // Interleaved mutation invalidates in-flight prepareEvidence cleanly.
+  let mutated = false;
+  const cancelled = await sliced.prepareEvidence(
+    {
+      directory: "/new/w1",
+      repository: {
+        checkout: "/new/w1",
+        root: "/new",
+        present: true,
+        evidence: "git",
+        remote: { key: "github.com/org/other", owner: "org" },
+      },
+    },
+    {
+      yieldToIO: () => {
+        if (!mutated) {
+          mutated = true;
+          sliced.learn([selfClaim("/interleaved", "interleaved")]);
+        }
+        return Promise.resolve();
+      },
+    },
+  );
+  assertEquals(cancelled, undefined);
+});
