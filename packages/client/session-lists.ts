@@ -17,6 +17,7 @@ import { createProgress } from "./progress.ts";
 import type { ReadState } from "./collection-state.ts";
 import { actionFeedback, errorFeedback } from "./failure-features.ts";
 import type { CachedProject } from "./local-cache.ts";
+import { isNonRetryableAuthFailure } from "./failures.ts";
 import { reconcileKeyed } from "./reconcile-keyed.ts";
 
 export interface SessionListsCachePort {
@@ -100,6 +101,7 @@ export function createSessionLists(
     visible?: readonly string[];
     order?: () => readonly string[];
     dirty?: boolean;
+    terminalAuthFailure?: boolean;
     covered?: boolean;
     seeded?: boolean;
     retained: Map<string, SessionStructure>;
@@ -305,6 +307,7 @@ export function createSessionLists(
       stopped || list.pending ||
       more && !retry && !(list.replacement?.older ?? list.older)
     ) return;
+    if (retry) list.terminalAuthFailure = false;
     if (!more && !retry) {
       list.replacement = list.covered && list.items.length
         ? { items: [], older: null, goal: list.items.length }
@@ -344,9 +347,16 @@ export function createSessionLists(
       intent,
       signal: abort.signal,
     }).then((page) => {
-      if (list.pending === pending && !abort.signal.aborted) apply(list, page);
+      if (list.pending === pending && !abort.signal.aborted) {
+        list.terminalAuthFailure = false;
+        apply(list, page);
+      }
     }).catch((error: unknown) => {
       if (list.pending !== pending || abort.signal.aborted) return;
+      if (isNonRetryableAuthFailure(error)) {
+        list.terminalAuthFailure = true;
+        list.dirty = false;
+      }
       const failure = {
         tag: "failed" as const,
         value: list.readout.value,
@@ -372,7 +382,7 @@ export function createSessionLists(
         changed();
         if (list.replacement?.older && list.active) {
           read(list, true);
-        } else if (list.dirty && list.active) {
+        } else if (list.dirty && list.active && !list.terminalAuthFailure) {
           list.dirty = false;
           read(list);
         } else advance(list);
@@ -435,7 +445,7 @@ export function createSessionLists(
         read(list);
       } else if (!list.active) {
         list.active = true;
-        if (list.loading || list.dirty) {
+        if ((list.loading || list.dirty) && !list.terminalAuthFailure) {
           list.dirty = false;
           read(list);
         }
@@ -522,10 +532,14 @@ export function createSessionLists(
           if (list.input.directory !== frame.directory) {
             continue;
           }
+          if (list.terminalAuthFailure) continue;
           list.dirty = true;
           if (!list.active) continue;
           queueMicrotask(() => {
-            if (list.active && list.dirty && !list.pending && !stopped) {
+            if (
+              list.active && list.dirty && !list.pending && !stopped &&
+              !list.terminalAuthFailure
+            ) {
               list.dirty = false;
               read(list);
             }
@@ -555,8 +569,10 @@ export function createSessionLists(
         });
       }
     },
-    refresh() {
+    refresh(clearAuth = true) {
       for (const list of lists.values()) {
+        if (clearAuth) list.terminalAuthFailure = false;
+        if (list.terminalAuthFailure) continue;
         list.dirty = true;
         if (!list.active) continue;
         list.dirty = false;
@@ -598,6 +614,16 @@ export function createSessionLists(
         updated = true;
       }
       if (updated) changed();
+    },
+    clearAuthBlock() {
+      for (const list of lists.values()) {
+        if (!list.terminalAuthFailure) continue;
+        list.terminalAuthFailure = false;
+        list.dirty = true;
+        if (!list.active || list.pending) continue;
+        list.dirty = false;
+        read(list);
+      }
     },
     stop() {
       stopped = true;

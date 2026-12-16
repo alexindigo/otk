@@ -87,6 +87,58 @@ interface ActiveNote {
   deliveries: Map<string, NoteDelivery>;
   dismissed: Set<string>;
 }
+/** Stable deduplication key for active failure notices (same operation/title,
+ * target/project, and error code/message). Returns undefined for non-failures. */
+export function activeFailureSignature(note: Note): string | undefined {
+  if (note.kind !== "error" && note.kind !== "warning") return undefined;
+  const detail = note.detail as
+    | {
+      kind?: string;
+      value?: {
+        action?: string;
+        heading?: string;
+        reason?: string;
+        target?: { label?: string };
+        value?: {
+          code?: string;
+          facts?: {
+            action?: string;
+            actionLabel?: string;
+            reason?: string;
+            target?: {
+              sidecarId?: string;
+              sessionID?: string;
+              directory?: string;
+              label?: string;
+            };
+          };
+        };
+      };
+    }
+    | undefined;
+  const failure = detail?.kind === "failure" ? detail.value : undefined;
+  const facts = failure?.value?.facts;
+  const target = facts?.target ?? note.operation;
+  const sidecar = target?.sidecarId ?? note.sessionRef?.sidecar ?? "";
+  const session = target?.sessionID ?? note.sessionRef?.session ?? "";
+  const directory = target?.directory ?? "";
+  const targetLabel = target?.label ?? failure?.target?.label ??
+    note.location?.project?.name ?? "";
+  const code = failure?.value?.code ?? "";
+  const reason = failure?.reason ?? facts?.reason ?? note.body ?? "";
+  const action = facts?.action ?? facts?.actionLabel ?? failure?.action ?? "";
+  return JSON.stringify([
+    note.kind,
+    note.title,
+    action,
+    sidecar,
+    session,
+    directory,
+    targetLabel,
+    code,
+    reason,
+  ]);
+}
 /** Empty registry: selected policy, channels and command invocation are injected. */
 export class NotificationHub {
   #channels = new Map<string, NotificationChannel>();
@@ -118,7 +170,39 @@ export class NotificationHub {
   current(note: Note): boolean {
     return this.#notes.get(note.id)?.note === note;
   }
+  #activeDuplicate(
+    input: Note,
+    location?: NotificationLocation,
+  ): ActiveNote | undefined {
+    if (input.id.startsWith("notice/")) return undefined;
+    const signature = activeFailureSignature(
+      location ? { ...input, location } : input,
+    );
+    if (!signature) return undefined;
+    for (const active of this.#notes.values()) {
+      if (
+        active.note.id === input.id ||
+        active.note.id.startsWith("notice/") ||
+        !active.deliveries.size
+      ) continue;
+      if (activeFailureSignature(active.note) === signature) return active;
+    }
+    return undefined;
+  }
   publish(input: Note): Note {
+    const location = input.location ??
+      (input.sessionRef && this.locate?.(input.sessionRef, input.operation));
+    // Coalesce identical active failure notices into the existing active slot
+    // so repeated failures update in place instead of flooding the stack.
+    const duplicate = this.#activeDuplicate(input, location);
+    if (duplicate) {
+      return this.#publish(
+        { ...input, id: duplicate.note.id },
+        false,
+        undefined,
+        duplicate,
+      );
+    }
     // A new episode can occupy the same presentation slot. Keep the channel
     // mounted without inheriting the previous episode's dismissal or actions.
     const previous = input.dismissalKey ? this.#notes.get(input.id) : undefined;

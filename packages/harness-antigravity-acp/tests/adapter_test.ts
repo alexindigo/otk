@@ -44,6 +44,7 @@ const updateText = (sessionUpdate: string, text: string) => ({
 function fake(signedOut = false) {
   let created = false;
   let saved = false;
+  let authOut = signedOut;
   const methods: string[] = [], replies: unknown[] = [];
   let cancelled = Promise.withResolvers<void>();
   let started = 0;
@@ -70,7 +71,7 @@ function fake(signedOut = false) {
             },
           };
         }
-        if (signedOut) throw new AcpError(-32000);
+        if (authOut) throw new AcpError(-32000);
         switch (method) {
           case "session/new":
             assertEquals(params.cwd, directory);
@@ -154,7 +155,14 @@ function fake(signedOut = false) {
       }),
     });
   }
-  return { pipe, methods, replies };
+  return {
+    pipe,
+    methods,
+    replies,
+    setSignedOut(value: boolean) {
+      authOut = value;
+    },
+  };
 }
 
 function fixture(peer: ReturnType<typeof fake>) {
@@ -163,10 +171,16 @@ function fixture(peer: ReturnType<typeof fake>) {
     replaybytes: 64 * 1024,
   });
   const states: string[] = [], events: ContentOp[] = [];
+  const problems: Array<{ code: string; text: string } | undefined> = [];
+  const errors: Array<{ code: string; message: string }> = [];
   let arrival = Promise.withResolvers<void>();
   const sink: HarnessSink = {
-    connection(state) {
+    connection(state, problem) {
       states.push(state);
+      problems.push(problem);
+    },
+    error(value) {
+      errors.push(value);
     },
     content(_id, op) {
       events.push(op);
@@ -231,7 +245,7 @@ function fixture(peer: ReturnType<typeof fake>) {
       arrival = Promise.withResolvers<void>();
     }
   }
-  return { adapter, sink, events, states, observe };
+  return { adapter, sink, events, states, problems, errors, observe };
 }
 
 Deno.test("ACP adapter creates, lists, streams, accepts the chosen permission and reopens native history", async () => {
@@ -326,29 +340,64 @@ Deno.test("ACP adapter creates, lists, streams, accepts the chosen permission an
   }
 });
 
-Deno.test("ACP signed-out listing and creation fail without disconnecting the adapter", async () => {
-  const f = fixture(fake(true)), { core } = f.adapter;
+Deno.test("ACP signed-out adapter reports unavailable quietly instead of failing session lists and recovers on sign-in", async () => {
+  const peer = fake(true), f = fixture(peer), { core } = f.adapter;
   await core.start(f.sink);
   try {
-    for (
-      const read of [
-        () => core.listSessions({ directory }),
-        () => core.createSession({ directory }),
-      ]
-    ) {
-      const error = await assertRejects(async () => {
-        await read();
-      }, OperationFailure);
-      assertEquals(error.code, "provider-auth");
-      assertEquals(error.outcome, "rejected");
-      assertEquals(error.cause, undefined);
-      assertEquals(JSON.stringify(error).includes("ProviderAuthError"), false);
-      assertEquals(
-        error.facts?.reason,
-        "Sign in to Antigravity in Settings > Providers",
-      );
-    }
-    assertEquals(f.states, ["connecting", "connected"]);
+    assertEquals(f.states, ["connecting", "unavailable"]);
+    assertEquals(f.problems, [undefined, {
+      code: "provider-auth",
+      text: "Sign in to Antigravity in Settings > Providers",
+    }]);
+    assertEquals(f.errors, []);
+
+    const listed = await core.listSessions({ directory });
+    assertEquals(listed.items, []);
+    assertEquals(listed.older, null);
+    assertEquals(await core.identities([id]), []);
+    assertEquals(f.states, ["connecting", "unavailable"]);
+    assertEquals(f.errors, []);
+
+    const error = await assertRejects(
+      () => core.createSession({ directory }),
+      OperationFailure,
+    );
+    assertEquals(error.code, "provider-auth");
+    assertEquals(error.outcome, "rejected");
+    assertEquals(error.cause, undefined);
+    assertEquals(JSON.stringify(error).includes("ProviderAuthError"), false);
+    assertEquals(
+      error.facts?.reason,
+      "Sign in to Antigravity in Settings > Providers",
+    );
+    assertEquals(f.states, ["connecting", "unavailable"]);
+
+    // Once signed in, the next session list transitions cleanly back to connected.
+    peer.setSignedOut(false);
+    assertEquals((await core.listSessions({ directory })).items, []);
+    assertEquals(f.states, ["connecting", "unavailable", "connected"]);
+    assertEquals(f.problems.at(-1), undefined);
+    const created = await core.createSession({ directory });
+    assertEquals(created.id, id);
+    assertEquals(
+      (await core.listSessions({ directory })).items.map((row) => row.id),
+      [id],
+    );
+
+    // Mid-session auth expiry transitions quietly back to unavailable on listing.
+    peer.setSignedOut(true);
+    assertEquals((await core.listSessions({ directory })).items, []);
+    assertEquals(f.states, [
+      "connecting",
+      "unavailable",
+      "connected",
+      "unavailable",
+    ]);
+    assertEquals(f.problems.at(-1), {
+      code: "provider-auth",
+      text: "Sign in to Antigravity in Settings > Providers",
+    });
+    assertEquals(f.errors, []);
   } finally {
     await core.stop();
   }

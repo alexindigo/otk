@@ -62,16 +62,24 @@ export function agentCapabilities(value: unknown) {
   };
 }
 
+export const PROVIDER_AUTH_PROBLEM: ContractFailure = {
+  outcome: "unavailable",
+  code: "provider-auth",
+  text: "Sign in to Antigravity in Settings > Providers",
+};
+
+export function isProviderAuthError(error: unknown): boolean {
+  return (error instanceof AcpError && error.code === -32000) ||
+    (error instanceof AdapterFailure && error.code === "provider-auth");
+}
+
 export function nativeFailure(
   error: unknown,
   dispatched: boolean,
 ): AdapterFailure {
   if (error instanceof AdapterFailure) return error;
   if (error instanceof AcpError && error.code === -32000) {
-    return new AdapterFailure(
-      "provider-auth",
-      "Sign in to Antigravity in Settings > Providers",
-    );
+    return new AdapterFailure("provider-auth", PROVIDER_AUTH_PROBLEM.text);
   }
   if (
     error instanceof AcpError && [-32601, -32602, -32002].includes(error.code)

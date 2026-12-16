@@ -89,6 +89,22 @@ function unconfirmedSession(): OperationFailure {
   return new OperationFailure("unavailable", "session.unconfirmed", undefined);
 }
 
+/** Whether a failure is a provider sign-in refusal. */
+export function isProviderAuthFailure(error: unknown): boolean {
+  return error instanceof OperationFailure && error.code === "provider-auth";
+}
+
+/** Instance-level auth or unavailability errors do not invalidate sibling sources. */
+export function isUnavailableListFailure(error: unknown): boolean {
+  if (error instanceof OperationFailure) {
+    return error.code === "provider-auth" || error.outcome === "unavailable";
+  }
+  if (error instanceof HarnessError) {
+    return error.code === "unavailable";
+  }
+  return false;
+}
+
 /** Session reads bound to one routed target, through the Directory. */
 export type GuardedReads =
   & Pick<HarnessCore, "getSession" | "listMessages" | "identities">
@@ -125,13 +141,50 @@ export class SessionReads {
     HarnessCore,
     { ids: Set<string>; found: Promise<Set<string>> }
   >();
+  #reportedListFailures = new Set<string>();
 
   constructor(
     readonly standalone: () => Source,
     readonly instances?: InstanceRegistry,
     readonly ownership?: OwnershipMap,
     readonly directory?: SessionDirectory,
+    readonly diagnostic?: (
+      level: "info" | "warn" | "error",
+      message: string,
+    ) => void,
   ) {}
+
+  #listFailureKey(source: Source, error: unknown): string {
+    const id = source.admission?.instanceID ?? "standalone";
+    const code = error instanceof OperationFailure ||
+        error instanceof HarnessError
+      ? error.code
+      : "unavailable";
+    return `${id}:${code}`;
+  }
+
+  #recordListFailure(source: Source, error: unknown): void {
+    const key = this.#listFailureKey(source, error);
+    if (this.#reportedListFailures.has(key)) return;
+    this.#reportedListFailures.add(key);
+    const id = source.admission?.instanceID ?? "standalone";
+    const detail = error instanceof OperationFailure
+      ? error.facts?.reason ?? error.code
+      : error instanceof Error
+      ? error.message
+      : String(error);
+    this.diagnostic?.(
+      "warn",
+      `Session list source ${id} unavailable: ${detail}`,
+    );
+  }
+
+  #clearListFailure(source: Source): void {
+    const prefix = `${source.admission?.instanceID ?? "standalone"}:`;
+    for (const key of this.#reportedListFailures) {
+      if (key.startsWith(prefix)) this.#reportedListFailures.delete(key);
+    }
+  }
 
   #recordMissing(
     source: Source,
@@ -708,7 +761,22 @@ export class SessionReads {
         const aggregate = sources.length > 1;
         const combined = input.before?.startsWith("owners:");
         if (input.before && aggregate !== combined) this.#cursorChanged();
-        if (!aggregate) return await read(sources[0], input.before, signal);
+        if (!aggregate) {
+          try {
+            const page = await read(sources[0], input.before, signal);
+            this.#clearListFailure(sources[0]);
+            return page;
+          } catch (error) {
+            if (
+              !signal?.aborted && typeof parent !== "string" &&
+              isProviderAuthFailure(error)
+            ) {
+              this.#recordListFailure(sources[0], error);
+              return { items: [], older: null, generation: "provider-auth" };
+            }
+            throw error;
+          }
+        }
         return await this.#merged(input, scope, sources, read, signal);
       },
     };
@@ -746,11 +814,23 @@ export class SessionReads {
       next: null as string | null,
       items: [] as SessionListResult["items"],
       visited: new Set<string>(),
+      failed: undefined as unknown,
     }));
     const fill = async (shard: typeof shards[number]) => {
       while (!shard.items.length && shard.position.before !== null) {
         const { before, generation } = shard.position;
-        const page = await read(shard.source, before, signal);
+        let page: SessionListResult;
+        try {
+          page = await read(shard.source, before, signal);
+          this.#clearListFailure(shard.source);
+        } catch (error) {
+          if (signal?.aborted || !isUnavailableListFailure(error)) throw error;
+          shard.failed = error;
+          shard.position.before = null;
+          shard.next = null;
+          this.#recordListFailure(shard.source, error);
+          break;
+        }
         if (generation !== undefined && generation !== page.generation) {
           this.#cursorChanged();
         }
@@ -772,6 +852,18 @@ export class SessionReads {
       }
     };
     await Promise.all(shards.map(fill));
+    if (shards.every((shard) => shard.failed !== undefined)) {
+      if (shards.every((shard) => isProviderAuthFailure(shard.failed))) {
+        return {
+          items: [],
+          older: null,
+          generation: JSON.stringify(
+            shards.map(({ position }) => position.generation),
+          ),
+        };
+      }
+      throw shards[0].failed;
+    }
     const items: SessionListResult["items"] = [];
     const limit = input.limit ?? SESSION_LIST_SIZE;
     while (items.length < limit) {
