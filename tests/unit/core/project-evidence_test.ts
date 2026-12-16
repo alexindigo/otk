@@ -4,6 +4,7 @@ import { savedProjectReactivation } from "../../../core/features/inbox.ts";
 import {
   ProjectEvidenceReconciler,
   projectWatchEvent,
+  rosterDirectoriesChanged,
   settledEvidence,
 } from "../../../core/index/project-evidence.ts";
 
@@ -85,5 +86,74 @@ Deno.test("recovery hints invalidate evidence without adding a roster row", asyn
   } finally {
     await owner.close();
     await Deno.remove(directory);
+  }
+});
+
+Deno.test("rosterDirectoriesChanged detects membership changes independent of rank order", () => {
+  assertEquals(
+    rosterDirectoriesChanged(new Set(["/a", "/b"]), new Set(["/b", "/a"])),
+    false,
+  );
+  assertEquals(
+    rosterDirectoriesChanged(new Set(["/a", "/b"]), new Set(["/a", "/c"])),
+    true,
+  );
+  assertEquals(
+    rosterDirectoriesChanged(new Set(["/a"]), new Set(["/a", "/b"])),
+    true,
+  );
+});
+
+Deno.test("degraded Git watches do not re-queue unchanged directories on roster order ticks", async () => {
+  const root = await Deno.makeTempDir();
+  const missing = `${root}/missing/leaf`;
+  const second = `${root}/missing/second`;
+  const diagnostics: string[] = [];
+  const reads: string[] = [];
+  let settled = Promise.withResolvers<void>();
+  const owner = new ProjectEvidenceReconciler(
+    {
+      evidenceRequest: (directory) => ({ directory }),
+      reconcileEvidence: () => ({ repos: new Set(), directories: new Set() }),
+    },
+    (input) => {
+      reads.push(input.directory);
+      return Promise.resolve({
+        directory: input.directory,
+        directoryPresent: true,
+        repository: null,
+      });
+    },
+    (error) => {
+      diagnostics.push(error instanceof Error ? error.message : String(error));
+    },
+    () => settled.resolve(),
+  );
+  try {
+    owner.roster([missing], true);
+    await settled.promise;
+    assertEquals(reads, [missing]);
+    assertEquals(
+      diagnostics.some((m) => m.includes("Project Git watch unavailable")),
+      true,
+    );
+
+    // Same directory set (rank/order tick) must NOT re-queue the degraded entry.
+    settled = Promise.withResolvers<void>();
+    owner.roster([missing], true);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assertEquals(
+      reads,
+      [missing],
+      "unchanged degraded directory must not be re-queued on roster tick",
+    );
+
+    // Actual directory set change re-reads the degraded entry plus the new one.
+    owner.roster([missing, second], true);
+    await settled.promise;
+    assertEquals(reads, [missing, missing, second]);
+  } finally {
+    await owner.close();
+    await Deno.remove(root, { recursive: true });
   }
 });

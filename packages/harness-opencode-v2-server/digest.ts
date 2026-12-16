@@ -86,6 +86,7 @@ import {
 import { V2ProjectSeeds } from "./project-seeds.ts";
 import {
   observedProjectFacts,
+  packProjectSeedsPayload,
   reportedProjects,
 } from "./project-presentation.ts";
 import type { LocalProjectsResult } from "./local-projects.ts";
@@ -1318,7 +1319,9 @@ export class OpencodeV2DigestSink {
   ): Promise<unknown> | undefined {
     if (request.member === "projects.seeds") {
       const { directory } = (request.input ?? {}) as { directory?: string };
-      return this.readProjectSeeds(signal, directory);
+      return this.readProjectSeeds(signal, directory).then(
+        packProjectSeedsPayload,
+      );
     }
     if (request.member === "sessions.facts") {
       const { ids: wanted } = (request.input ?? {}) as {
