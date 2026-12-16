@@ -440,8 +440,11 @@ export interface InboxChanges {
 export interface InboxModel {
   stop(): void;
   state: InboxState;
-  /** Last accepted task answer for this project in the current connection. */
+  /** Last accepted or retained task answer for this project. */
   projectTasks(directory: string): TaskRecord[] | undefined;
+  /** True when `projectTasks(directory)` is serving cached or retained tasks
+   * while waiting for a fresh live `inbox.snapshot` on this connection. */
+  tasksRevalidating?(directory: string): boolean;
   /** Seed frame-0 cached sidebar metadata before live WS baseline arrives. */
   seed?(cached: {
     projects: readonly ProjectRecord[];
@@ -516,6 +519,18 @@ export interface OpenedMark {
   openedAt?: number;
   pendingOrder?: number;
 }
+/** Demote live per-directory task answers into stale-while-revalidate storage
+ * across reconnects without evicting previously cached sibling directories. */
+export function retainProjectTasks(
+  retained: Map<string, TaskRecord[]>,
+  live: ReadonlyMap<string, TaskRecord[]>,
+  summaries: Readonly<Record<string, ProjectSummary>>,
+): void {
+  for (const [scope, tasks] of live) {
+    retained.set(projectDirectory(scope, summaries), tasks);
+  }
+}
+
 /** Connection-local model; the caller owns routing, clock scheduling and errors. */
 export function createInbox(
   rpc: InboxRpc,
@@ -540,21 +555,29 @@ export function createInbox(
     }),
   };
   const clock = factory({ revision: 0 });
-  const seededTaskAnswers = new Map<string, TaskRecord[]>();
+  const retainedTaskAnswers = new Map<string, TaskRecord[]>();
   const taskAnswers = new Map<string, TaskRecord[]>();
+  const liveProjectTasks = new Map<string, TaskRecord[]>();
   const projectTasks = new Map<string, TaskRecord[]>();
   let taskScope: string | undefined;
   const resolveTasks = () => {
     projectTasks.clear();
+    liveProjectTasks.clear();
     const summaries = current.inbox.summaries ?? {};
-    for (const [scope, tasks] of seededTaskAnswers) {
+    for (const [scope, tasks] of retainedTaskAnswers) {
       projectTasks.set(projectDirectory(scope, summaries), tasks);
     }
     for (const [scope, tasks] of taskAnswers) {
-      projectTasks.set(projectDirectory(scope, summaries), tasks);
+      const leaf = projectDirectory(scope, summaries);
+      liveProjectTasks.set(leaf, tasks);
+      projectTasks.set(leaf, tasks);
     }
   };
   const answerTasks = (scope: string) => {
+    const summaries = current.inbox.summaries ?? {};
+    const leaf = projectDirectory(scope, summaries);
+    retainedTaskAnswers.delete(scope);
+    retainedTaskAnswers.delete(leaf);
     taskAnswers.delete(scope);
     taskAnswers.set(scope, current.inbox.tasks);
     resolveTasks();
@@ -565,7 +588,12 @@ export function createInbox(
   };
   const invalidateProjectTasks = () => {
     taskScope = undefined;
-    if (!taskAnswers.size && !projectTasks.size) return;
+    if (!taskAnswers.size) return;
+    retainProjectTasks(
+      retainedTaskAnswers,
+      taskAnswers,
+      current.inbox.summaries ?? {},
+    );
     taskAnswers.clear();
     resolveTasks();
     advance();
@@ -827,7 +855,6 @@ export function createInbox(
     }
     const equal = equalRecordContent(previous, current.inbox);
     if (equal) current.inbox = previous;
-    seededTaskAnswers.clear();
     if (value.epoch !== undefined && value.epoch === currentEpoch?.()) {
       taskScope = currentScope?.();
       if (taskScope) answerTasks(taskScope);
@@ -1072,6 +1099,10 @@ export function createInbox(
       void clock.state.revision;
       return projectTasks.get(directory);
     },
+    tasksRevalidating(directory) {
+      void clock.state.revision;
+      return projectTasks.has(directory) && !liveProjectTasks.has(directory);
+    },
     seed(cached) {
       if (current.ready || generation !== undefined) return;
       current.inbox = serializableInbox({
@@ -1106,7 +1137,7 @@ export function createInbox(
           byProject.set(leaf, list);
         }
         for (const [leaf, list] of byProject) {
-          seededTaskAnswers.set(
+          retainedTaskAnswers.set(
             leaf,
             list.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)),
           );
@@ -1149,7 +1180,7 @@ export function createInbox(
         ...current.inbox,
         tasks: reconciled,
       });
-      seededTaskAnswers.set(leaf, sorted);
+      retainedTaskAnswers.set(leaf, sorted);
       resolveTasks();
       advance();
       publish({
@@ -1162,7 +1193,11 @@ export function createInbox(
     },
     clearSeed() {
       if (current.ready || generation !== undefined) return;
-      seededTaskAnswers.clear();
+      retainedTaskAnswers.clear();
+      taskAnswers.clear();
+      taskScope = undefined;
+      projectTasks.clear();
+      liveProjectTasks.clear();
       current.inbox = serializableInbox({
         projects: [],
         tasks: [],
@@ -1170,7 +1205,6 @@ export function createInbox(
         finishes: {},
         pathTemplates: [],
       });
-      invalidateProjectTasks();
       advance();
       publish({
         baseline: true,
@@ -1211,11 +1245,21 @@ export function createInbox(
         next,
         (task) => task.id,
       );
-      if (equalRecordContent(current.inbox.tasks, reconciled)) return;
-      current.inbox = serializableInbox({
-        ...current.inbox,
-        tasks: reconciled,
-      });
+      const leafTasks = reconciled.filter((task) =>
+        projectDirectory(task.directory, summaries) === leaf
+      );
+      const hadAnswer = projectTasks.has(leaf);
+      const unchanged = equalRecordContent(current.inbox.tasks, reconciled);
+      if (unchanged && hadAnswer) return;
+      if (!unchanged) {
+        current.inbox = serializableInbox({
+          ...current.inbox,
+          tasks: reconciled,
+        });
+      }
+      if (!liveProjectTasks.has(leaf)) {
+        retainedTaskAnswers.set(leaf, leafTasks);
+      }
       resolveTasks();
       advance();
       publish({

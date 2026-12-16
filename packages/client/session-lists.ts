@@ -62,6 +62,23 @@ export function cachedProjectSessionRows(
     : scoped;
 }
 
+/** Whether an in-flight or queued session list read is a background revalidation
+ * of already-rendered cached or last-good rows (never a cold empty load or
+ * explicit scroll-tail paging). */
+export function isSessionListBackgroundRefresh(list: {
+  covered?: boolean;
+  dirty?: boolean;
+  seeded?: boolean;
+  items: readonly SessionStructure[];
+  readout: ReadState<SessionStructure[]>;
+  replacement?: unknown;
+  pending?: { before?: string };
+}): boolean {
+  if (list.readout.tag !== "loading" && !list.dirty) return false;
+  if (list.pending?.before && !list.replacement) return false;
+  return !!list.covered || (!!list.seeded && list.items.length > 0);
+}
+
 export function createSessionLists(
   rpc: Rpc,
   epoch: () => number,
@@ -439,6 +456,7 @@ export function createSessionLists(
     confirmed: (list: List) =>
       !!list.covered && !list.dirty &&
       (list.readout.tag === "ready" || list.readout.tag === "empty"),
+    refreshing: (list: List) => isSessionListBackgroundRefresh(list),
     progress: (list: List) =>
       progress.display(sessionListKey(list.input), "Loading sessions"),
     structures(
