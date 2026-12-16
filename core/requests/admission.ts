@@ -59,6 +59,7 @@ const interactiveReads: ReadonlySet<string> = new Set<RpcMethod>([
   "file.preview",
   "file.images",
   "terminal.list",
+  "targets.list",
 ]);
 const selectedReads: ReadonlySet<string> = new Set<RpcMethod>([
   "session.children",

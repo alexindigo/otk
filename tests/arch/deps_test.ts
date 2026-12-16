@@ -19,6 +19,7 @@ dependencyBypasses((source) =>
 // Public library dependencies; each native adapter owns its protocol boundary.
 const allowed: Record<string, readonly string[]> = {
   contract: [],
+  "target-contract": [],
   protocol: [],
   content: ["protocol"],
   harness: ["protocol"],

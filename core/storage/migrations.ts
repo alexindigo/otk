@@ -3,6 +3,7 @@ import {
   adapterSettingsMigrations,
   catalogSnapshotsMigrations,
   checkoutsMigrations,
+  computeTargetsMigrations,
   containerDrainsMigrations,
   finishesMigrations,
   frecencyMigrations,
@@ -52,4 +53,5 @@ export const applicationMigrations = [
   catalogSnapshotsMigrations,
   heldTranscriptsMigrations,
   containerDrainsMigrations,
+  computeTargetsMigrations,
 ] as const;
