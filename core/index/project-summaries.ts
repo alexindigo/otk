@@ -661,15 +661,17 @@ export class ProjectSummaries {
   }
   restoreFinishes(placements: Iterable<readonly [string, string?]>): void {
     const leaves = new Set<string>();
-    for (const [id, leaf] of placements) {
-      for (const changed of this.states.restoredFinish(id, leaf)) {
-        leaves.add(changed);
+    this.states.publicationPacket(() => {
+      for (const [id, leaf] of placements) {
+        for (const changed of this.states.restoredFinish(id, leaf)) {
+          leaves.add(changed);
+        }
       }
-    }
-    for (const changed of leaves) {
-      this.ensure(changed);
-      this.#update(changed);
-    }
+      for (const changed of leaves) {
+        this.ensure(changed);
+        this.#update(changed);
+      }
+    });
   }
   /** Re-read one directory's attention from the owner. */
   touch(directory: string): void {

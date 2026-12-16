@@ -84,14 +84,16 @@ export interface CachedProjectPreview {
 }
 
 /** Pick the best cached session + TaskDestination preview for an instant project
- * switch from LocalCache before live navigation.default settles. */
+ * switch from LocalCache or retained in-memory state before live navigation.default settles. */
 export function selectCachedProjectPreview(
   cached: CachedProject | undefined,
   preferred?: string,
   extraTasks: readonly TaskRecord[] = [],
+  extraSessions: readonly SessionStructure[] = [],
 ): CachedProjectPreview | undefined {
-  if (!cached && !extraTasks.length) return undefined;
-  const directory = cached?.directory ?? extraTasks[0]?.directory;
+  if (!cached && !extraTasks.length && !extraSessions.length) return undefined;
+  const directory = cached?.directory ?? extraTasks[0]?.directory ??
+    extraSessions[0]?.directory;
   if (!directory) return undefined;
   const taskMap = new Map<string, TaskRecord>();
   for (const task of cached?.tasks ?? []) taskMap.set(task.id, task);
@@ -106,6 +108,7 @@ export function selectCachedProjectPreview(
       for (const row of list) allSessions.set(row.id, row);
     }
   }
+  for (const row of extraSessions) allSessions.set(row.id, row);
   const ownerTask = (sessionID: string): TaskRecord | undefined =>
     openTasks.find((task) =>
       task.sessions.includes(sessionID) || task.reopenSession === sessionID ||

@@ -1880,3 +1880,99 @@ test("D66/D58/D78/D81: one task publishes its ordered non-root dispositions", ()
   put(1, running(5));
   assertEquals(task()?.helpers?.ids.slice(-2), ["helper-1", "helper-0"]);
 });
+
+test("restoredFinish credits open-task entity and listing immediately before hydration, and removal, promotion, or task close reverses both cleanly", () => {
+  const entries = new Map<string, IndexMetadata>();
+  const closedTasks = new Set<string>();
+  const published: { upserts: EntityState[]; removals: string[] }[] = [];
+  const family = {
+    getMetadata: (id: string) => entries.get(id),
+    ancestors: () => [],
+    descendants: (id: string) => new Set([id]),
+  };
+  const states = new EntityStates(
+    new SessionSupervision(),
+    family,
+    (upserts, removals) =>
+      published.push({ upserts: [...upserts], removals: [...removals] }),
+    new ManualClock(),
+    undefined,
+    () => undefined,
+    (id) =>
+      id === "s-open" || id === "s-close"
+        ? {
+          kind: "assigned",
+          taskID: id === "s-open" ? "t-open" : "t-close",
+          taskDirectory: "/repo",
+          rootID: id,
+        }
+        : undefined,
+    () => "/repo",
+    (taskID) => closedTasks.has(taskID),
+    () => true,
+  );
+  states.project("/repo", ["/repo"]);
+  const projectKey = entityKey("project", "/repo");
+  const openTaskID = taskEntityID("task", "t-open");
+  const openTaskKey = entityKey("task", openTaskID);
+  const closeTaskID = taskEntityID("task", "t-close");
+  const closeTaskKey = entityKey("task", closeTaskID);
+
+  // 1. Pre-hydration restoredFinish turns BOTH project and task yellow + lists task.
+  assertEquals(states.restoredFinish("s-open", "/repo"), ["/repo"]);
+  states.checkout("/repo", 0);
+  assertEquals(states.get(projectKey)?.state, "finished");
+  assertEquals(states.get(projectKey)?.counts.unseen, 1);
+  assertEquals(states.get(openTaskKey)?.state, "finished");
+  assertEquals(states.get(openTaskKey)?.counts.unseen, 1);
+  assertEquals([...states.listed("/repo")], [openTaskID]);
+
+  // Idempotent repeat does not double-count.
+  assertEquals(states.restoredFinish("s-open", "/repo"), []);
+  assertEquals(states.get(openTaskKey)?.counts.unseen, 1);
+
+  // 2. Explicit removal reverses both checkout and task tallies + listing.
+  assertEquals(states.restoredFinish("s-open"), ["/repo"]);
+  states.checkout("/repo", 0);
+  assertEquals(states.get(projectKey)?.state, "none");
+  assertEquals(states.get(projectKey)?.counts.unseen, 0);
+  assertEquals(states.get(openTaskKey), undefined);
+  assertEquals([...states.listed("/repo")], []);
+
+  // 3. Direct promotion to live supervision (unseen -> no double count; seen -> clears both).
+  assertEquals(states.restoredFinish("s-open", "/repo"), ["/repo"]);
+  states.checkout("/repo", 0);
+  assertEquals(states.get(openTaskKey)?.state, "finished");
+  const liveUnseen: IndexMetadata = {
+    ...base,
+    id: "s-open",
+    directory: "/repo",
+    activity: { terminal: 100, outcome: "succeeded" },
+  };
+  entries.set(liveUnseen.id, liveUnseen);
+  states.member(liveUnseen.id, "/repo");
+  states.session(liveUnseen, 0, 100);
+  assertEquals(states.get(projectKey)?.state, "finished");
+  assertEquals(states.get(projectKey)?.counts.unseen, 1);
+  assertEquals(states.get(openTaskKey)?.state, "finished");
+  assertEquals(states.get(openTaskKey)?.counts.unseen, 1);
+
+  // Marking seen clears both cleanly.
+  states.session(liveUnseen, 100, 100);
+  assertEquals(states.get(projectKey)?.state, "none");
+  assertEquals(states.get(projectKey)?.counts.unseen, 0);
+  assertEquals(states.get(openTaskKey)?.state, "none");
+  assertEquals(states.get(openTaskKey)?.counts.unseen, 0);
+
+  // 4. Task close while unhydrated reverses both checkout and task tallies cleanly.
+  assertEquals(states.restoredFinish("s-close", "/repo"), ["/repo"]);
+  states.checkout("/repo", 0);
+  assertEquals(states.get(projectKey)?.state, "finished");
+  assertEquals(states.get(closeTaskKey)?.state, "finished");
+  closedTasks.add("t-close");
+  states.membershipChanged(["s-close"]);
+  assertEquals(states.get(projectKey)?.state, "none");
+  assertEquals(states.get(projectKey)?.counts.unseen, 0);
+  assertEquals(states.get(closeTaskKey), undefined);
+  assertEquals([...states.listed("/repo")], [openTaskID]);
+});

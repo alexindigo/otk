@@ -27,6 +27,26 @@ import type { ClientTabs, TabInput } from "./tabs.ts";
 
 const noSessionRows: SessionListRow[] = [];
 
+/** Whether a project's session collection is revalidating already-covered or
+ * cached content without letting an uncovered empty secondary worktree scope
+ * downgrade `projectContents` back to `"loading"`. */
+export function isCollectionRefreshing(
+  tasksKnown: boolean,
+  primaryDirectory: string,
+  lists: readonly {
+    input: { directory: string };
+    confirmed: boolean;
+    refreshing: boolean;
+  }[],
+): boolean {
+  if (!tasksKnown || !lists.length) return false;
+  if (lists.every((page) => page.confirmed || page.refreshing)) return true;
+  const primary = lists.find((page) =>
+    page.input.directory === primaryDirectory
+  );
+  return !!primary && (primary.confirmed || primary.refreshing);
+}
+
 export function createServerSessionRows(o: {
   preview?(
     project: ProjectSelection,
@@ -154,9 +174,15 @@ export function createServerSessionRows(o: {
     const tasksKnown =
       inbox(p.sidecarId).projectTasks(input.directory) !== undefined;
     const answered = tasksKnown && lists.every((page) => owner.confirmed(page));
-    const refreshing = tasksKnown &&
-      lists.length > 0 &&
-      lists.every((page) => owner.confirmed(page) || owner.refreshing(page));
+    const refreshing = isCollectionRefreshing(
+      tasksKnown,
+      input.directory,
+      lists.map((page) => ({
+        input: page.input,
+        confirmed: owner.confirmed(page),
+        refreshing: owner.refreshing(page),
+      })),
+    );
     const failed = lists.map((list) => list.readout).find((read) =>
       read.tag === "failed"
     );
