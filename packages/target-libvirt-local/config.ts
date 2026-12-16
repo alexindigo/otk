@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { isAbsolute, normalize } from "@std/path";
+import { isAbsolute } from "@std/path";
+import { validateSshHost, validateWorkspacePath } from "@otk/target-ssh-core";
 
 export type LibvirtUri = "qemu:///session" | "qemu:///system";
 
@@ -52,17 +53,14 @@ export function validateLibvirtTargetConfig(
   }
 
   const workspaceRaw = optionalNonEmptyString(raw, "workspace");
-  if (!workspaceRaw || !isAbsolute(workspaceRaw)) {
+  if (!workspaceRaw) {
     throw new Error("workspace must be an absolute path inside the guest");
   }
-  const workspace = normalize(workspaceRaw).replace(/\/+$/, "") || "/";
-  if (workspace === "/tmp" || workspace.startsWith("/tmp/")) {
-    throw new Error("workspace must be disk-backed, never under /tmp");
-  }
+  const workspace = validateWorkspacePath(workspaceRaw);
 
   const host = optionalNonEmptyString(raw, "host");
-  if (host && /[\s\0]/.test(host)) {
-    throw new Error("host must not contain whitespace");
+  if (host) {
+    validateSshHost(host);
   }
 
   let port: number | undefined;

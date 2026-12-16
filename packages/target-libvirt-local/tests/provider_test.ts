@@ -3,20 +3,23 @@ import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { decodeBase64 } from "@std/encoding/base64";
 import { createHash } from "node:crypto";
 import type { TargetRecord } from "@otk/target-contract";
+import { decodeRemotePosixScript } from "@otk/target-ssh-core";
 import {
-  buildRemoteExecCommand,
-  buildSshArgs,
   createLibvirtLocalProvider,
   parseDomainState,
   parseDomifaddrOutput,
   parseSnapshotListOutput,
-  resolveGuestSubdir,
-  shellQuote,
   type SshProcess,
   validateLibvirtTargetConfig,
 } from "../mod.ts";
 
-Deno.test("validateLibvirtTargetConfig validates URIs, workspace, user, port, and optional SSH fields", () => {
+function extractNonce(script: string): string {
+  const match = /otk_nonce='([a-f0-9]+)'/.exec(script);
+  assert(match, "expected otk_nonce in remote exec script");
+  return match[1];
+}
+
+Deno.test("validateLibvirtTargetConfig validates URIs, workspace, host, user, port, and optional SSH fields", () => {
   const session = validateLibvirtTargetConfig({
     domain: "iput-dev",
     workspace: "/home/tester/iput/",
@@ -67,6 +70,13 @@ Deno.test("validateLibvirtTargetConfig validates URIs, workspace, user, port, an
       workspace: "/home/tester/work",
     })
   );
+  assertThrows(() =>
+    validateLibvirtTargetConfig({
+      domain: "vm",
+      host: "root@evil.example",
+      workspace: "/home/tester/work",
+    })
+  );
 });
 
 Deno.test("virsh parsers handle domain states, domifaddr tables, and snapshot names", () => {
@@ -88,57 +98,11 @@ Deno.test("virsh parsers handle domain states, domifaddr tables, and snapshot na
   );
 });
 
-Deno.test("SSH helpers enforce disk-backed TMPDIR, quoting, and workspace-bounded sync subdirs", () => {
-  assertEquals(shellQuote("it's safe"), "'it'\\''s safe'");
-  const remote = buildRemoteExecCommand("/home/tester/work", {
-    argv: ["pytest", "-k", "a b"],
-    cwd: "/home/tester/work/repo",
-    env: { FOO: "bar baz" },
-  });
-  assert(remote.startsWith("/bin/sh -c '"));
-  assert(remote.includes("TMPDIR="));
-  assert(remote.includes("/home/tester/work/tmp"));
-  assert(remote.includes("export FOO="));
-  assert(remote.includes("bar baz"));
-  assert(remote.includes("cd "));
-  assert(remote.includes("/home/tester/work/repo"));
-  assert(remote.includes("exec "));
-  assert(remote.includes("pytest"));
-
-  const cfg = validateLibvirtTargetConfig({
-    domain: "iput",
-    workspace: "/home/tester/work",
-    sshKeyPath: "/home/user/.ssh/id_ed25519",
-  });
-  const argsAcceptNew = buildSshArgs(cfg, "192.168.122.10", remote);
-  assert(argsAcceptNew.includes("-F"));
-  assert(argsAcceptNew.includes("/dev/null"));
-  assert(argsAcceptNew.includes("IdentitiesOnly=yes"));
-  assert(argsAcceptNew.includes("StrictHostKeyChecking=accept-new"));
-
-  const cfgPinned = validateLibvirtTargetConfig({
-    ...cfg,
-    knownHosts: "/home/user/.ssh/known_hosts",
-    port: 2200,
-  });
-  const argsPinned = buildSshArgs(cfgPinned, "192.168.122.10", remote);
-  assert(argsPinned.includes("StrictHostKeyChecking=yes"));
-  assert(argsPinned.includes("UserKnownHostsFile=/home/user/.ssh/known_hosts"));
-  assert(argsPinned.includes("2200"));
-
-  assertEquals(
-    resolveGuestSubdir("/home/tester/work", "sub/dir"),
-    "/home/tester/work/sub/dir",
-  );
-  assertThrows(() => resolveGuestSubdir("/home/tester/work", "../escape"));
-  assertThrows(() => resolveGuestSubdir("/home/tester/work", "/etc"));
-});
-
-Deno.test("LibvirtLocalProvider executes status, lifecycle, snapshots, streaming exec/abort, sync, and SHA-256 pull", async () => {
+Deno.test("LibvirtLocalProvider executes status, lifecycle, snapshots, streaming exec/abort, sync, and SHA-256 pull via target-ssh-core", async () => {
   const virshCalls: string[][] = [];
   const sshCalls: string[][] = [];
   let running = false;
-  let killed = false;
+  let aborted = false;
   let syncedData = new Uint8Array();
   const remoteFile = new TextEncoder().encode("libvirt-pull-payload-987654\n");
 
@@ -173,10 +137,12 @@ Deno.test("LibvirtLocalProvider executes status, lifecycle, snapshots, streaming
       }
       return Promise.resolve({ code: 0, stdout: "", stderr: "" });
     },
-    ssh(args, options): SshProcess {
+    ssh(args): SshProcess {
       sshCalls.push([...args]);
-      const cmd = args.at(-1) ?? "";
-      if (options.stdin === "piped") {
+      const wrapped = args.at(-1) ?? "";
+      const script = decodeRemotePosixScript(wrapped) ?? wrapped;
+
+      if (script.includes("tar -x --no-same-owner")) {
         const chunks: Uint8Array[] = [];
         const stdin = new WritableStream<Uint8Array>({
           write(chunk) {
@@ -198,11 +164,12 @@ Deno.test("LibvirtLocalProvider executes status, lifecycle, snapshots, streaming
           stderr: new ReadableStream({ start: (c) => c.close() }),
           status: Promise.resolve({ code: 0 }),
           kill() {
-            killed = true;
+            aborted = true;
           },
         };
       }
-      if (cmd.includes("cat --")) {
+
+      if (script.includes("exec cat --")) {
         return {
           stdout: new ReadableStream({
             start(c) {
@@ -213,10 +180,55 @@ Deno.test("LibvirtLocalProvider executes status, lifecycle, snapshots, streaming
           stderr: new ReadableStream({ start: (c) => c.close() }),
           status: Promise.resolve({ code: 0 }),
           kill() {
-            killed = true;
+            aborted = true;
           },
         };
       }
+
+      const nonce = extractNonce(script);
+      if (script.includes("'sleep' '5'")) {
+        let resolveStatus!: (v: { code: number; signal?: string }) => void;
+        let closeOut!: () => void;
+        let closeErr!: (trail: string) => void;
+        const status = new Promise<{ code: number; signal?: string }>((r) => {
+          resolveStatus = r;
+        });
+        const stdout = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(new TextEncoder().encode("waiting\n"));
+            closeOut = () => c.close();
+          },
+        });
+        const stderr = new ReadableStream<Uint8Array>({
+          start(c) {
+            closeErr = (trail) => {
+              c.enqueue(new TextEncoder().encode(trail));
+              c.close();
+            };
+          },
+        });
+        const finishAbort = () => {
+          if (aborted) return;
+          aborted = true;
+          closeOut();
+          closeErr(`\nOTK-EXIT:${nonce}:143:SIGTERM\n`);
+          resolveStatus({ code: 143, signal: "SIGTERM" });
+        };
+        return {
+          stdin: new WritableStream<Uint8Array>({
+            close() {
+              finishAbort();
+            },
+          }),
+          stdout,
+          stderr,
+          status,
+          kill() {
+            finishAbort();
+          },
+        };
+      }
+
       const stdout = new ReadableStream<Uint8Array>({
         start(c) {
           c.enqueue(new TextEncoder().encode("ok-out\n"));
@@ -225,16 +237,19 @@ Deno.test("LibvirtLocalProvider executes status, lifecycle, snapshots, streaming
       });
       const stderr = new ReadableStream<Uint8Array>({
         start(c) {
-          c.enqueue(new TextEncoder().encode("ok-err\n"));
+          c.enqueue(
+            new TextEncoder().encode(`ok-err\n\nOTK-EXIT:${nonce}:0:\n`),
+          );
           c.close();
         },
       });
       return {
+        stdin: new WritableStream<Uint8Array>(),
         stdout,
         stderr,
         status: Promise.resolve({ code: 0 }),
         kill() {
-          killed = true;
+          aborted = true;
         },
       };
     },
@@ -273,20 +288,28 @@ Deno.test("LibvirtLocalProvider executes status, lifecycle, snapshots, streaming
     execEvents.find((e) => e.t === "stdout")?.d,
     "b2stb3V0Cg==",
   );
+  assertEquals(
+    new TextDecoder().decode(
+      decodeBase64(execEvents.find((e) => e.t === "stderr")!.d),
+    ),
+    "ok-err\n",
+  );
   assertEquals(execEvents.at(-1), { t: "exit", code: 0 });
 
-  // Abort signal triggers proc.kill("SIGTERM").
+  // In-flight abort closes stdin EOF and receives SIGTERM exit event.
   const ac = new AbortController();
-  ac.abort();
+  const abortEvents = [];
   for await (
-    const _ of provider.exec(target, {
+    const ev of provider.exec(target, {
       argv: ["sleep", "5"],
       signal: ac.signal,
     })
   ) {
-    // drain
+    abortEvents.push(ev);
+    if (ev.t === "stdout") ac.abort();
   }
-  assertEquals(killed, true);
+  assertEquals(aborted, true);
+  assertEquals(abortEvents.at(-1), { t: "exit", code: 143, signal: "SIGTERM" });
 
   // Sync pipes bytes directly without host temp extraction.
   const tarBytes = new TextEncoder().encode("fake-tar-stream");
