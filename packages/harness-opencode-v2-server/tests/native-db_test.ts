@@ -5,6 +5,7 @@ import {
   hasIndexPrefix,
   idleMessagePredicateSql,
   isQualifyingIdleMessage,
+  projectSeedsPageSql,
   qualifyingIdlePredicateSql,
   shellRootCandidateSql,
   V2NativeDb,
@@ -538,6 +539,70 @@ Deno.test("V2 qualifying-idle ignores trailing empty succeeded idle after failed
         /\bSCAN session_message\b/.test(plan),
         false,
         `qualifying-idle must use index seeks only:\n${plan}`,
+      );
+    } finally {
+      db.close();
+    }
+  } finally {
+    writer.close();
+    Deno.removeSync(root, { recursive: true });
+  }
+});
+
+Deno.test("V2 project seeds page materializes directory slice before evaluating message recency", () => {
+  const root = Deno.makeTempDirSync({ prefix: "v2-projects-page-" });
+  const file = root + "/native.db";
+  const writer = new DatabaseSync(file);
+  try {
+    writer.exec(`
+      CREATE TABLE project(id TEXT PRIMARY KEY, worktree TEXT);
+      INSERT INTO project VALUES ('p', '/dir-a');
+      CREATE TABLE session_v2(
+        id TEXT PRIMARY KEY,
+        project_id TEXT,
+        directory TEXT,
+        parent_id TEXT,
+        time_created INTEGER,
+        time_updated INTEGER,
+        path TEXT
+      );
+      CREATE TABLE session_message(
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        type TEXT,
+        seq INTEGER,
+        time_created INTEGER,
+        data TEXT
+      );
+      INSERT INTO session_v2 VALUES
+        ('ses_a', 'p', '/dir-a', NULL, 10, 10, ''),
+        ('ses_b', 'p', '/dir-b', NULL, 20, 20, ''),
+        ('ses_c', 'p', '/dir-c', NULL, 30, 30, '');
+      INSERT INTO session_message VALUES
+        ('m_a', 'ses_a', 'assistant', 1, 100, '{"time":{"completed":150}}'),
+        ('m_b', 'ses_b', 'assistant', 1, 200, '{invalid-json'),
+        ('m_c', 'ses_c', 'assistant', 1, 300, '{"time":{"completed":350}}');
+    `);
+    const db = new V2NativeDb(file);
+    try {
+      const sql = projectSeedsPageSql(db.columns, db.messageClocks, false);
+      assertEquals(sql.includes("WITH page AS MATERIALIZED"), true);
+      const plan = db.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(
+        "",
+        1,
+      ).map((r) => String(r.detail)).join("\n");
+      assertEquals(plan.includes("MATERIALIZE page"), true, plan);
+      // Page 1 (limit 1) must only evaluate sessionRecencySql for /dir-a,
+      // never scanning /dir-b's session_message rows outside the page.
+      const page1 = db.projects("", 1);
+      assertEquals(
+        page1.map((row) => [row.directory, row.sessionCount, row.lastActivity]),
+        [["/dir-a", 1, 150]],
+      );
+      const page3 = db.projects("/dir-b", 1);
+      assertEquals(
+        page3.map((row) => [row.directory, row.sessionCount, row.lastActivity]),
+        [["/dir-c", 1, 350]],
       );
     } finally {
       db.close();

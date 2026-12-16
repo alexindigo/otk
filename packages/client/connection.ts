@@ -259,6 +259,7 @@ export class SidecarConnection {
   #policy?: ClientRequestPolicy;
   #stopped = false;
   #welcomed = false;
+  #reloading = false;
   #subscriptions = new Map<string, () => TranscriptPosition | undefined>();
   #harnesses?: HarnessRoster;
   #principal?: string;
@@ -904,7 +905,24 @@ export class SidecarConnection {
           health.identity,
         ));
       } else this.#publishReached(this.#continuity);
+      this.#wakeReconnect();
     } else this.#scheduleCheck(this.#continuity, outage.since, attempts);
+  }
+  #wakeReconnect(): void {
+    if (
+      !shouldWakeReconnect({
+        reloading: this.#reloading,
+        stopped: this.#stopped,
+        welcomed: this.#welcomed,
+        connecting: this.#controller !== undefined,
+        retryPending: this.#retry !== undefined,
+        attempt: this.#attempt,
+      })
+    ) return;
+    clearTimeout(this.#retry);
+    this.#retry = undefined;
+    this.#attempt = 0;
+    void this.connect();
   }
   #stopChecks(): void {
     this.#cancelCheck?.();
@@ -981,6 +999,7 @@ export class SidecarConnection {
     }
     if (!this.options.reload) return;
     this.#publish(refused(this.#continuity));
+    this.#reloading = true;
     try {
       await this.options.reload(spend);
     } catch (cause) {
@@ -991,6 +1010,8 @@ export class SidecarConnection {
           ? cause.message
           : "Your work could not be saved for Reload. This page has not reloaded.",
       ));
+    } finally {
+      this.#reloading = false;
     }
   }
   async login(input: { username: string; password: string }): Promise<void> {
@@ -1031,4 +1052,19 @@ export class SidecarConnection {
     this.requests.stop();
     void this.http.stop();
   }
+}
+
+/** Decide whether a reachable health probe should cancel backoff and wake WS connect immediately. */
+export function shouldWakeReconnect(state: {
+  reloading: boolean;
+  stopped: boolean;
+  welcomed: boolean;
+  connecting: boolean;
+  retryPending: boolean;
+  attempt: number;
+}): boolean {
+  if (state.reloading || state.stopped || state.welcomed || state.connecting) {
+    return false;
+  }
+  return state.retryPending || state.attempt > 0;
 }

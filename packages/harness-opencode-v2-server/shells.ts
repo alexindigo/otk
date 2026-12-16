@@ -9,6 +9,7 @@ import {
 } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { interrupt } from "./interrupt.ts";
+import { runBoundedConcurrency } from "./startup-chunks.ts";
 import type { V2Event } from "./stream.ts";
 
 type Location = { directory: string; workspaceID?: string };
@@ -116,19 +117,27 @@ export class V2Shells {
     signal: AbortSignal,
     lane: Parameters<V2Client["read"]>[2] = "background",
   ): Promise<RunningShell[]> {
-    const rows: RunningShell[] = [];
-    for (const location of locations) {
-      const result = await client.read(
-        (api) => api.shell.list({ location }, { signal }),
-        signal,
-        lane,
-      );
-      for (const info of result.data) {
-        const shell = this.#map(info, location);
-        if (shell) rows.push(shell);
-      }
-    }
-    return rows;
+    const perLocation: RunningShell[][] = Array.from(
+      { length: locations.length },
+      () => [],
+    );
+    await runBoundedConcurrency(
+      locations.map((location, index) => ({ location, index })),
+      8,
+      async ({ location, index }) => {
+        const result = await client.read(
+          (api) => api.shell.list({ location }, { signal }),
+          signal,
+          lane,
+        );
+        for (const info of result.data) {
+          const shell = this.#map(info, location);
+          if (shell) perLocation[index].push(shell);
+        }
+      },
+      signal,
+    );
+    return perLocation.flat();
   }
   replace(rows: readonly RunningShell[]): void {
     this.clear();

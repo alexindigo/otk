@@ -83,6 +83,32 @@ export function idleMessagePredicateSql(
     : `FROM session_message m WHERE m.session_id=s.id AND m.type='idle' AND m.time_created=${timeExpr}`;
 }
 
+/** Materialize the bounded directory slice first so sessionRecencySql runs once per row, not O(P x N). */
+export function projectSeedsPageSql(
+  columns: ReadonlySet<string>,
+  messageClocks: boolean,
+  scoped: boolean,
+): string {
+  const path = columns.has("path") ? "s.path" : "NULL AS path";
+  const groupPath = columns.has("path") ? ",s.path" : "";
+  return `WITH page AS MATERIALIZED (` +
+    `SELECT DISTINCT directory FROM session_v2 WHERE directory>? ` +
+    (scoped ? "AND directory=? " : "") +
+    `ORDER BY directory LIMIT ?` +
+    `) ` +
+    `SELECT directory,` +
+    `CASE WHEN COUNT(DISTINCT project_id)=1 THEN MIN(project_id) END AS project_id,` +
+    `json_group_array(json_object('projectID',project_id,'path',path)) AS owners,` +
+    `SUM(count) AS count,MAX(latest) AS latest ` +
+    `FROM (` +
+    `SELECT s.project_id,s.directory,${path},COUNT(*) AS count,MAX(${
+      sessionRecencySql(columns, messageClocks)
+    }) AS latest FROM session_v2 s ` +
+    `WHERE s.directory IN (SELECT directory FROM page) ` +
+    `GROUP BY s.project_id,s.directory${groupPath}` +
+    `) GROUP BY directory ORDER BY directory`;
+}
+
 /** Read-only native metadata owner; the application opens it in the digest worker.
  * Never creates or migrates native data. */
 export class V2NativeDb {
@@ -506,15 +532,11 @@ export class V2NativeDb {
   })[] {
     this.observe?.("project-seeds");
     return this.db.prepare(
-      `SELECT directory,CASE WHEN COUNT(DISTINCT project_id)=1 THEN MIN(project_id) END AS project_id,json_group_array(json_object('projectID',project_id,'path',path)) AS owners,SUM(count) AS count,MAX(latest) AS latest FROM (SELECT project_id,directory,${
-        this.columns.has("path") ? "path" : "NULL AS path"
-      },COUNT(*) AS count,MAX(${
-        sessionRecencySql(this.columns, this.messageClocks)
-      }) AS latest FROM session_v2 s WHERE directory>? ${
-        directory === undefined ? "" : "AND directory=?"
-      } GROUP BY project_id,directory${
-        this.columns.has("path") ? ",path" : ""
-      }) GROUP BY directory ORDER BY directory LIMIT ?`,
+      projectSeedsPageSql(
+        this.columns,
+        this.messageClocks,
+        directory !== undefined,
+      ),
     )
       .all(
         ...(directory === undefined

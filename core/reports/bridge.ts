@@ -1129,8 +1129,11 @@ export function createReportBridge(
   let requestFeeds: readonly string[] = [];
   let declaredRequestKinds = new Set<string>();
   const requestDeclarationCuts = new Map<string, number>();
+  const heldChildren = new Set<SessionID>();
   const helpers = new ReportedHelperProgress({
     retain: function retain(id, held) {
+      if (held) heldChildren.add(id);
+      else heldChildren.delete(id);
       holdChild?.(id, held);
     },
     publish: function publish(link, summary) {
@@ -1219,6 +1222,7 @@ export function createReportBridge(
     reverts.release();
     reportedReverts.clear();
     repair?.release();
+    heldChildren.clear();
     helpers.clear();
     delivery.clear();
     pending.clear();
@@ -1679,18 +1683,28 @@ export function createReportBridge(
   function publishTranscript(
     session: SessionID,
     event: Parameters<Publication["publish"]>[1],
+    fromSnapshot = false,
   ): void {
     if (publication.subscribed(session)) {
       publication.publish(session, event);
       return;
     }
     publication.retain(session, event);
-    publication.replay.delivery.record({
-      sessionID: session,
-      operation: event.op,
-      state: "unsubscribed",
-      ...(event.op === "message.upsert" ? { messageID: event.message.id } : {}),
-    });
+    if (
+      shouldRecordUnsubscribedReceipt({
+        fromSnapshot,
+        helperHeld: heldChildren.has(session),
+      })
+    ) {
+      publication.replay.delivery.record({
+        sessionID: session,
+        operation: event.op,
+        state: "unsubscribed",
+        ...(event.op === "message.upsert"
+          ? { messageID: event.message.id }
+          : {}),
+      });
+    }
   }
   function track(
     session: SessionID,
@@ -1945,6 +1959,7 @@ export function createReportBridge(
   async function stopTranscript(): Promise<void> {
     retirePageEdits();
     await repair?.stop();
+    heldChildren.clear();
     helpers.clear();
   }
 
@@ -2012,6 +2027,7 @@ export function createReportBridge(
     view: Transcript,
     repairing = false,
     replacing?: MessageFact,
+    fromSnapshot = false,
   ): boolean {
     const known = knownMessages(session);
     if (
@@ -2106,7 +2122,7 @@ export function createReportBridge(
     // An offscreen edit is normally retention-only, but this exact body was
     // acquired by a page and must be numbered into that page's capture.
     if (replacing) publication.publish(session, upsert);
-    else publishTranscript(session, upsert);
+    else publishTranscript(session, upsert, fromSnapshot);
     if (message.parts.length || replacing) {
       const { id, sourceOrder, time: { created } } = message;
       liveHelperLinks(session, id, message.parts, undefined, {
@@ -2160,19 +2176,27 @@ export function createReportBridge(
       messages.get(input.session) ?? new Map(),
       input.snapshot,
     );
-    transcriptChanges({
-      ...input,
-      snapshot: undefined,
-      upsert: undefined,
-      remove: removals,
-    }, view);
+    transcriptChanges(
+      {
+        ...input,
+        snapshot: undefined,
+        upsert: undefined,
+        remove: removals,
+      },
+      view,
+      true,
+    );
     publication.checkpoint(input.session);
     for (const fact of input.snapshot.messages) {
-      publishMessage(input.session, fact, view);
+      publishMessage(input.session, fact, view, false, undefined, true);
     }
     helpers.confirm(input.session);
   }
-  function transcriptChanges(input: TranscriptReport, view: Transcript): void {
+  function transcriptChanges(
+    input: TranscriptReport,
+    view: Transcript,
+    fromSnapshot = false,
+  ): void {
     for (const fact of input.upsert?.messages ?? []) {
       publishMessage(input.session, fact, view);
     }
@@ -2218,11 +2242,15 @@ export function createReportBridge(
     for (const { message, part } of input.remove?.parts ?? []) {
       view.parts.delete(key(message, part));
       view.settling.delete(key(message, part));
-      publishTranscript(input.session, {
-        op: "part.remove",
-        messageID: message,
-        partID: part,
-      });
+      publishTranscript(
+        input.session,
+        {
+          op: "part.remove",
+          messageID: message,
+          partID: part,
+        },
+        fromSnapshot,
+      );
       messages.get(input.session)?.get(message)?.parts.delete(part);
       messages.get(input.session)?.get(message)?.revisions?.delete(part);
       helpers.part(input.session, message, undefined, part);
@@ -2239,10 +2267,14 @@ export function createReportBridge(
           view.settling.delete(id);
         }
       }
-      publishTranscript(input.session, {
-        op: "message.remove",
-        messageID: message,
-      });
+      publishTranscript(
+        input.session,
+        {
+          op: "message.remove",
+          messageID: message,
+        },
+        fromSnapshot,
+      );
       messages.get(input.session)?.delete(message);
       helpers.remove(input.session, message);
       liveHelperLinks(input.session, message, []);
@@ -3421,4 +3453,13 @@ export function createReportBridge(
     attachHelpers,
     messageQuestions,
   };
+}
+
+/** Internal helper-hold snapshots and helper-held updates carry no browser
+ * viewer expectation and must not emit unsubscribed delivery receipts. */
+export function shouldRecordUnsubscribedReceipt(options: {
+  fromSnapshot: boolean;
+  helperHeld: boolean;
+}): boolean {
+  return !options.fromSnapshot && !options.helperHeld;
 }

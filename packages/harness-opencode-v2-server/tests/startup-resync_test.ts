@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import type { Admission } from "@otk/contract";
+import { DatabaseSync } from "node:sqlite";
+import type { Admission, SessionID } from "@otk/contract";
+import { DigestBridge } from "../../../core/digest/bridge.ts";
+import { v2DigestBinding } from "../../../core/digest/providers.ts";
 import { registration } from "../registration.ts";
+import { hydrateResyncOwners } from "../resync-owners.ts";
 import { runBoundedConcurrency } from "../startup-chunks.ts";
 import { hostedFixture } from "../../../tests/support/hosted-registration.ts";
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
@@ -138,4 +142,479 @@ test("V2 resync reads locations in parallel with bounded concurrency on the acti
     await host.core.stop();
     await server.shutdown();
   }
+});
+
+test("V2 resync reads project seeds and non-active retained owners through the digest worker without main-thread DB opens or per-owner HTTP storms", async () => {
+  const root = await tempDir("v2-worker-resync-");
+  const dbPath = `${root}/opencode.db`;
+  const statePath = `${root}/state`;
+  await Deno.mkdir(statePath, { recursive: true });
+  const writer = new DatabaseSync(dbPath);
+  writer.exec(`
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE project(id TEXT PRIMARY KEY, worktree TEXT);
+    INSERT INTO project VALUES ('repo-a', '/repo-a');
+    CREATE TABLE worktree(project_id TEXT, directory TEXT, strategy TEXT);
+    INSERT INTO worktree VALUES ('repo-a', '/repo-a/wt-1', 'git');
+    CREATE TABLE session_v2(
+      id TEXT PRIMARY KEY,
+      project_id TEXT,
+      directory TEXT,
+      parent_id TEXT,
+      time_created INTEGER,
+      time_updated INTEGER,
+      time_busy INTEGER,
+      time_idle INTEGER,
+      idle_outcome TEXT,
+      title TEXT,
+      path TEXT
+    );
+    CREATE TABLE session_message(
+      id TEXT PRIMARY KEY,
+      session_id TEXT,
+      type TEXT,
+      seq INTEGER,
+      time_created INTEGER,
+      data TEXT
+    );
+    INSERT INTO session_v2 VALUES
+      ('ses_parent', 'repo-a', '/repo-a', NULL, 10, 100, 15, 100, 'succeeded', 'Parent', ''),
+      ('ses_idle_1', 'repo-a', '/repo-a', 'ses_parent', 20, 110, 25, 110, 'succeeded', 'Idle 1', ''),
+      ('ses_idle_2', 'repo-a', '/repo-a', NULL, 30, 120, 35, 120, 'succeeded', 'Idle 2', ''),
+      ('ses_idle_3', 'repo-a', '/repo-a', NULL, 40, 130, 45, 130, 'succeeded', 'Idle 3', ''),
+      ('ses_idle_4', 'repo-a', '/repo-a', NULL, 50, 140, 55, 140, 'succeeded', 'Idle 4', ''),
+      ('ses_idle_5', 'repo-a', '/repo-a', NULL, 60, 150, 65, 150, 'succeeded', 'Idle 5', ''),
+      ('ses_active', 'repo-a', '/repo-a', NULL, 70, 160, 75, NULL, NULL, 'Active', '');
+    INSERT INTO session_message VALUES
+      ('m_active', 'ses_active', 'user', 1, 165, '{}');
+  `);
+  writer.close();
+
+  const httpSessionGets: string[] = [];
+  const httpMessageLists: string[] = [];
+  const phases: string[] = [];
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const url = new URL(request.url);
+      const path = url.pathname;
+      if (path === "/api/info") {
+        return Response.json({ version: "2.2.6", pid: 42 });
+      }
+      if (path === "/api/session/active") {
+        return Response.json({ data: { ses_active: { started: 75 } } });
+      }
+      if (path === "/api/debug/location") {
+        return Response.json([{ directory: "/repo-a" }]);
+      }
+      if (path === "/api/project") {
+        return Response.json([{
+          id: "repo-a",
+          canonical: "/repo-a",
+          name: "Repo A",
+          time: { created: 1, updated: 100, active: 100 },
+          sandboxes: [],
+        }]);
+      }
+      if (
+        path === "/api/shell" || path === "/api/permission/request" ||
+        path === "/api/form"
+      ) {
+        return Response.json({
+          location: {
+            directory: url.searchParams.get("directory") ?? "/repo-a",
+          },
+          data: [],
+        });
+      }
+      const msgMatch = /^\/api\/session\/([^/]+)\/message$/.exec(path);
+      if (msgMatch) {
+        httpMessageLists.push(msgMatch[1]);
+        return Response.json({
+          data: [{
+            id: `m_${msgMatch[1]}`,
+            type: "user",
+            text: "hi",
+            time: { created: 165 },
+          }],
+          cursor: {},
+        });
+      }
+      const sesMatch = /^\/api\/session\/([^/]+)$/.exec(path);
+      if (sesMatch) {
+        httpSessionGets.push(sesMatch[1]);
+        const id = sesMatch[1];
+        return Response.json({
+          data: {
+            id,
+            title: id === "ses_active" ? "Active" : id,
+            projectID: "repo-a",
+            location: { directory: "/repo-a" },
+            time: {
+              created: 70,
+              updated: 160,
+              busy: 75,
+              ...(id === "ses_active" ? {} : { idle: 150 }),
+            },
+            ...(id === "ses_active" ? {} : { outcome: "succeeded" }),
+            cost: 0,
+            tokens: {
+              input: 0,
+              output: 0,
+              reasoning: 0,
+              cache: { read: 0, write: 0 },
+            },
+          },
+        });
+      }
+      if (path === "/api/event") {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  'data: {"type":"server.connected","data":{}}\n\n',
+                ),
+              );
+              request.signal.addEventListener("abort", () => {
+                try {
+                  controller.close();
+                } catch { /* closed */ }
+              }, { once: true });
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    },
+  );
+  const serviceFile = `${root}/service.json`;
+  await Deno.writeTextFile(
+    serviceFile,
+    JSON.stringify({
+      url: `http://127.0.0.1:${server.addr.port}`,
+      version: "2.2.6",
+      pid: 42,
+    }),
+  );
+  const settings = cfg();
+  const bridge = new DigestBridge({
+    ...v2DigestBinding({
+      serviceFile,
+      db: dbPath,
+      requestms: settings.harness.requestms,
+      attachments: settings.attachments,
+    }),
+    statePath,
+    policy: settings.digest,
+    publish() {},
+  });
+  let mainThreadDbOpens = 0;
+  const upserted = new Set<string>();
+  const seedCounts = new Map<string, number>();
+  const retainedSessions = [
+    "opcv2-ses_idle_1",
+    "opcv2-ses_idle_2",
+    "opcv2-ses_idle_3",
+    "opcv2-ses_idle_4",
+    "opcv2-ses_idle_5",
+    "opcv2-ses_active",
+  ] as SessionID[];
+  const host = hostedFixture(
+    registration,
+    {
+      serviceFile,
+      nativeDbPath: dbPath,
+      harness: settings.harness,
+      messages: settings.messages,
+      digest: settings.digest,
+      reader: bridge.readMember.bind(bridge),
+    },
+    {
+      digest: bridge,
+      ownDigest: true,
+      adapterStorage: () => bridge.adapterStorage,
+      environment: {
+        id: "test",
+        epoch: 1,
+        facets: {
+          files: {
+            local({ path }) {
+              if (path === dbPath) mainThreadDbOpens++;
+              return Promise.resolve({ path });
+            },
+            shared: () => Promise.resolve({}),
+          },
+        },
+      },
+    },
+    testPublication(settings.messages),
+    undefined,
+    () => {},
+    fetch,
+    undefined,
+    (phase) => phases.push(phase),
+  );
+  try {
+    await host.core.start(
+      {
+        retainedSessions,
+        connection() {},
+        indexReset() {},
+        indexRemove() {},
+        content() {},
+        invalidate() {},
+        bootstrapComplete() {},
+        indexUpsert(entry: { id: string }) {
+          upserted.add(entry.id);
+        },
+        projectSeeds(
+          seeds: readonly { directory: string; sessionCount: number | null }[],
+        ) {
+          for (const seed of seeds) {
+            if (seed.sessionCount !== null) {
+              seedCounts.set(seed.directory, seed.sessionCount);
+            }
+          }
+        },
+      } as unknown as Parameters<typeof host.core.start>[0],
+    );
+    await waitFor(
+      () => Promise.resolve(phases.includes("v2-generation-ready")),
+      Boolean,
+    );
+    assertEquals(
+      mainThreadDbOpens,
+      0,
+      "project seeds must use the digest worker DB handle, not open SQLite on the main thread",
+    );
+    assertEquals(
+      httpSessionGets,
+      ["ses_active"],
+      "non-active retained owners must batch-hydrate from worker SQL, reserving HTTP for active sessions or DB misses",
+    );
+    assertEquals(
+      httpMessageLists,
+      ["ses_active"],
+      "non-active retained owners must not issue per-session HTTP message.list calls",
+    );
+    for (const id of [...retainedSessions, "opcv2-ses_parent"]) {
+      assert(upserted.has(id), `expected ${id} to be published by resync`);
+    }
+    assertEquals(seedCounts.get("/repo-a"), 7);
+  } finally {
+    await host.core.stop();
+    await server.shutdown();
+  }
+});
+
+test("V2 catalogs and hydrate session reads use stream.readClient before v2-generation-ready", async () => {
+  const root = await tempDir("v2-readclient-early-");
+  const resyncStarted = Promise.withResolvers<void>();
+  const releaseResync = Promise.withResolvers<void>();
+  const phases: string[] = [];
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    async (request) => {
+      const url = new URL(request.url);
+      const path = url.pathname;
+      if (path === "/api/info") {
+        return Response.json({ version: "2.2.6", pid: 42 });
+      }
+      if (path === "/api/session/active") return Response.json({ data: {} });
+      if (path === "/api/debug/location") {
+        resyncStarted.resolve();
+        await releaseResync.promise;
+        return Response.json([]);
+      }
+      if (path === "/api/project") return Response.json([]);
+      if (path === "/api/shell") return Response.json({ data: [] });
+      if (path === "/api/agent") {
+        return Response.json({
+          data: [{
+            id: "build",
+            name: "Build",
+            mode: "primary",
+            description: "Build agent",
+          }],
+        });
+      }
+      if (path === "/api/command") {
+        return Response.json({
+          data: [{
+            name: "review",
+            description: "Review changes",
+          }],
+        });
+      }
+      if (path === "/api/skill") return Response.json({ data: [] });
+      if (path === "/api/session/ses_early") {
+        return Response.json({
+          data: {
+            id: "ses_early",
+            title: "Early hydrate",
+            projectID: "repo-a",
+            location: { directory: "/repo-a" },
+            time: { created: 10, updated: 20, idle: 20 },
+            outcome: "succeeded",
+            cost: 0,
+            tokens: {
+              input: 0,
+              output: 0,
+              reasoning: 0,
+              cache: { read: 0, write: 0 },
+            },
+          },
+        });
+      }
+      if (path === "/api/session/ses_early/message") {
+        return Response.json({
+          data: [{ id: "m1", type: "user", text: "hi", time: { created: 15 } }],
+          cursor: {},
+        });
+      }
+      if (path === "/api/event") {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  'data: {"type":"server.connected","data":{}}\n\n',
+                ),
+              );
+              request.signal.addEventListener("abort", () => {
+                try {
+                  controller.close();
+                } catch { /* closed */ }
+              }, { once: true });
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    },
+  );
+  const serviceFile = `${root}/service.json`;
+  await Deno.writeTextFile(
+    serviceFile,
+    JSON.stringify({
+      url: `http://127.0.0.1:${server.addr.port}`,
+      version: "2.2.6",
+      pid: 42,
+    }),
+  );
+  const settings = cfg();
+  const host = hostedFixture(
+    registration,
+    {
+      serviceFile,
+      harness: settings.harness,
+      messages: settings.messages,
+      digest: settings.digest,
+      catalogs: settings.catalogs,
+    },
+    {},
+    testPublication(settings.messages),
+    undefined,
+    () => {},
+    fetch,
+    undefined,
+    (phase) => phases.push(phase),
+  );
+  try {
+    const starting = host.core.start(
+      {
+        retainedSessions: [],
+        connection() {},
+        indexReset() {},
+        indexRemove() {},
+        content() {},
+        invalidate() {},
+        bootstrapComplete() {},
+        indexUpsert() {},
+      } as unknown as Parameters<typeof host.core.start>[0],
+    );
+    await resyncStarted.promise;
+    assertEquals(phases.includes("v2-generation-ready"), false);
+    const { signal } = new AbortController();
+    const hydrated = await host.native.sessions.get(
+      { id: "opcv2-ses_early" as SessionID, purpose: "hydrate" },
+      { signal },
+    );
+    assertEquals(hydrated.session.title, "Early hydrate");
+    const agents = await host.native.catalogs!.agents.listAgents(
+      "opcv2-ses_early",
+      true,
+      signal,
+    );
+    assertEquals(agents.map((a) => a.id), ["build"]);
+    const commands = await host.native.catalogs!.listCommands(
+      "opcv2-ses_early",
+      signal,
+    );
+    assertEquals(commands.map((c) => c.name), ["review"]);
+    assertEquals(phases.includes("v2-generation-ready"), false);
+    releaseResync.resolve();
+    await starting;
+    await waitFor(
+      () => Promise.resolve(phases.includes("v2-generation-ready")),
+      Boolean,
+    );
+  } finally {
+    releaseResync.resolve();
+    await host.core.stop();
+    await server.shutdown();
+  }
+});
+
+Deno.test("hydrateResyncOwners uses one batched worker read for idle owners and HTTP only for active sessions or DB misses", async () => {
+  let workerCalls = 0;
+  const liveCalls: string[] = [];
+  const makeFacts = (id: string, parentID?: string) => ({
+    id,
+    projectID: "p",
+    location: { directory: "/repo" },
+    title: id,
+    ...(parentID ? { parentID } : {}),
+    time: { created: 1, updated: 2, idle: 2 },
+    activity: 2,
+    outcome: "succeeded" as const,
+  });
+  const result = await hydrateResyncOwners({
+    initialOwners: ["ses_idle", "ses_active", "ses_miss"],
+    active: { ses_active: { started: 3 } },
+    readWorkerFacts(encodedIDs) {
+      workerCalls++;
+      assertEquals(encodedIDs, [
+        "opcv2-ses_idle",
+        "opcv2-ses_active",
+        "opcv2-ses_miss",
+      ]);
+      return Promise.resolve({
+        native: true,
+        items: [
+          makeFacts("ses_idle", "ses_parent"),
+          makeFacts("ses_parent"),
+          makeFacts("ses_active"),
+        ],
+      });
+    },
+    readCached: () => Promise.resolve(undefined),
+    readLive(nativeID) {
+      liveCalls.push(nativeID);
+      return Promise.resolve(makeFacts(nativeID));
+    },
+    signal: new AbortController().signal,
+    diagnostic(error) {
+      throw error;
+    },
+  });
+  assertEquals(workerCalls, 1);
+  assertEquals(liveCalls.sort(), ["ses_active", "ses_miss"]);
+  assertEquals(
+    result.map((row) => row.id).sort(),
+    ["ses_active", "ses_idle", "ses_miss", "ses_parent"],
+  );
 });
