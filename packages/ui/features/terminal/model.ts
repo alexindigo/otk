@@ -48,24 +48,12 @@ function runTarget(id: string, pane: Pane): TerminalRunTarget {
     erase: (count) => pane.renderer!.erase(count),
   };
 }
-export function terminalPrompt(text: string, title: string) {
-  let length = 3;
-  for (const match of text.matchAll(/`+/g)) {
-    length = Math.max(length, match[0].length + 1);
-  }
-  const fence = "`".repeat(length);
-  return {
-    text: fence + "text\n" + text + "\n" + fence,
-    label: ("Terminal: " + title).slice(0, 40),
-  };
-}
-
 /** Session/lifecycle intents; the component only renders this state and slots. */
 export function createTerminalPanel(
   connection: SidecarConnection,
   sessionID: string,
   theme: ThemeEngine,
-  add: (text: string, label: string) => void,
+  add: (text: string) => void | Promise<void>,
   factory: StateFactory = createState,
   box?: TerminalBox,
   rendererFactory = createTerminalRenderer,
@@ -459,8 +447,7 @@ export function createTerminalPanel(
       const id = terminals.state.selected;
       const text = panes.get(id ?? "")?.renderer?.selection() ?? "";
       if (!id || !text) return;
-      const chip = terminalPrompt(text, title(id));
-      add(chip.text, chip.label);
+      return add(text);
     },
     dispose() {
       alive = false;
