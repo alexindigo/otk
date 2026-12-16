@@ -1,12 +1,42 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Message, MessagePage, Part, ReplyBoundary } from "@otk/protocol";
+import type {
+  Message,
+  MessagePage,
+  MessageSnapshotScope,
+  Part,
+  ReplyBoundary,
+} from "@otk/protocol";
 import { RequestFailure } from "./failures.ts";
+import type { RequestOptions } from "./requests.ts";
 type Reply = Extract<Message, { role: "assistant" }>;
 
 /** A partial grouped reply cannot be reconstructed from its visible tail. */
 export function exactReplyBody(messageID: string, boundary?: ReplyBoundary) {
   return boundary?.complete === true && boundary.firstID === messageID &&
     boundary.lastID === messageID;
+}
+
+/** A reply copy-source prefetch requires a live server baseline; clockless
+ * cached previews have no live server contexts yet. */
+export function canPrepareReplyCopySource(input: {
+  selected: boolean;
+  hasBaseline: boolean;
+  syncState: "idle" | "cached" | "live";
+  messageID: string;
+  boundary?: ReplyBoundary;
+}): boolean {
+  return input.selected && input.hasBaseline &&
+    input.syncState !== "cached" &&
+    exactReplyBody(input.messageID, input.boundary);
+}
+
+/** Speculative copy-source reads run in the background so hover/focus prefetch
+ * never enters request custody or projects a generic failure notice. */
+export function snapshotPageRequestOptions(
+  signal: AbortSignal,
+  scope?: MessageSnapshotScope,
+): RequestOptions {
+  return scope?.bodyOnly ? { signal, presentation: "background" } : { signal };
 }
 
 /** Copy source is scoped to one reply, and never enters resident history. */

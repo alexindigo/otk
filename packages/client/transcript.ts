@@ -29,7 +29,11 @@ import {
 import { createState, type StateFactory } from "./state.ts";
 import { RequestFailure, retireFailureOccurrence } from "./failures.ts";
 import { isSessionMissing, type SessionVerdicts } from "./session-verdicts.ts";
-import { createReplyCopySource, exactReplyBody } from "./reply-copy-source.ts";
+import {
+  canPrepareReplyCopySource,
+  createReplyCopySource,
+  snapshotPageRequestOptions,
+} from "./reply-copy-source.ts";
 import { createProgress, type ProgressDisplay } from "./progress.ts";
 import {
   type FailureValue,
@@ -2043,11 +2047,15 @@ export function createTranscript(
         : snapshotLifetime.signal;
       return acquire(
         () =>
-          connection(target.sidecarId).rpc.call("history.messages", {
-            sessionID: target.sessionID,
-            before,
-            ...(scope ? { scope } : {}),
-          }, { signal }),
+          connection(target.sidecarId).rpc.call(
+            "history.messages",
+            {
+              sessionID: target.sessionID,
+              before,
+              ...(scope ? { scope } : {}),
+            },
+            snapshotPageRequestOptions(signal, scope),
+          ),
         signal,
       );
     },
@@ -2076,17 +2084,31 @@ export function createTranscript(
     },
     prepareSource(messageID, text) {
       const message = state.messagesByID[messageID];
-      if (message?.role !== "assistant" || !selected) return;
+      if (message?.role !== "assistant") return;
       const turnID = message.replyTo ?? messageID;
       if (
-        !exactReplyBody(messageID, projection.boundary(turnID)) ||
-        owner.residentSource!(messageID, text) !== undefined
+        !canPrepareReplyCopySource({
+          selected: selected !== undefined,
+          hasBaseline,
+          syncState: state.syncState,
+          messageID,
+          boundary: projection.boundary(turnID),
+        }) || owner.residentSource!(messageID, text) !== undefined
       ) return;
       const epoch = generation;
-      return copySource.prepare(message, text, () =>
-        selected !== undefined &&
-        generation === epoch && state.messagesByID[messageID] === message &&
-        exactReplyBody(messageID, projection.boundary(turnID)));
+      return copySource.prepare(
+        message,
+        text,
+        () =>
+          generation === epoch && state.messagesByID[messageID] === message &&
+          canPrepareReplyCopySource({
+            selected: selected !== undefined,
+            hasBaseline,
+            syncState: state.syncState,
+            messageID,
+            boundary: projection.boundary(turnID),
+          }),
+      );
     },
     get state() {
       void binding.state.revision;

@@ -2,17 +2,29 @@
 import { assertEquals } from "@std/assert";
 import {
   CommandHub,
+  createBranchHistory,
+  createDrafts,
   createEntityStateStore,
+  createTranscript,
   type EntryChanges,
   NotificationHub,
   operationFailure,
-  type SidecarConnection,
+  SidecarConnection,
 } from "@otk/client";
 import {
+  type AssistantMessage,
+  type ClientFrame,
+  coreRequestMetadata,
+  createRequestMetadata,
   DEFAULT_PREFS,
   type EntityState,
   type IndexEntry,
+  type RequestControl,
 } from "@otk/protocol";
+import {
+  fixtureMessagePolicy,
+  fixturePage,
+} from "../../../tests/support/message-pages.ts";
 import {
   applicationNotifications,
   operationReportsDuringStartup,
@@ -380,5 +392,254 @@ Deno.test("toast consumer keeps keyed active/error replacements past old transie
   } finally {
     hub.stop();
     toast.stop();
+  }
+});
+
+Deno.test("speculative bodyOnly copy-source prefetch never emits a global error toast while explicit branch-save errors still surface", async () => {
+  const metadata = createRequestMetadata();
+  for (
+    const method of [
+      "history.messages",
+      "history.prompt",
+      "savedBranches.list",
+      "savedBranches.summary",
+      "savedBranches.read",
+      "savedBranches.importStatus",
+    ] as const
+  ) {
+    assertEquals(
+      metadata.get(method)?.presentation,
+      "feature-owned",
+      `${method} must declare feature-owned presentation`,
+    );
+  }
+  assertEquals(
+    coreRequestMetadata["history.messages"].pending.toLowerCase().includes(
+      "branch",
+    ),
+    false,
+    "history.messages pending label must not fabricate branch-save wording",
+  );
+
+  const globals = {
+    document: Object.assign(new EventTarget(), {
+      querySelector: () => null,
+      createElement: () => ({ remove() {} }),
+      head: { append() {} },
+      documentElement: {},
+      hasFocus: () => true,
+      visibilityState: "visible",
+    }),
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+  };
+  const saved = Object.keys(globals).map((key) =>
+    [key, Object.getOwnPropertyDescriptor(globalThis, key)] as const
+  );
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  }
+
+  const reply: AssistantMessage = {
+    id: "step-reply",
+    sessionID: "tstv1-copy",
+    role: "assistant",
+    replyTo: "prompt-1",
+    model: { provider: "test", model: "test" },
+    agent: "build",
+    tokens: { input: 1, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    cost: 0,
+    interrupted: false,
+    time: { created: 1, completed: 2 },
+    parts: [{ id: "part-reply", kind: "text", synthetic: false, blocks: [] }],
+  };
+  const sent: RequestControl[] = [];
+  const connection = new SidecarConnection("http://example.test", {
+    status() {},
+    frame() {},
+  }, { messages: fixtureMessagePolicy });
+  connection.subscribe = () => {};
+  connection.supports = () => false;
+  connection.send = (frame: ClientFrame) => {
+    if (frame.t !== "request") return;
+    sent.push(frame);
+    if (frame.method === "session.messages") {
+      queueMicrotask(() => {
+        connection.rpc.receive({
+          t: "request.result",
+          ref: frame.ref,
+          seq: 1,
+          outcome: {
+            ok: true,
+            result: fixturePage(reply.sessionID, [reply]),
+          },
+        });
+      });
+      return;
+    }
+    if (
+      frame.method === "history.messages" ||
+      frame.method === "savedBranches.capture"
+    ) {
+      queueMicrotask(() => {
+        connection.rpc.receive({
+          t: "request.result",
+          ref: frame.ref,
+          seq: 1,
+          outcome: {
+            ok: false,
+            error: {
+              code: frame.method === "history.messages"
+                ? "unsupported"
+                : "archive.unavailable",
+              retry: "none",
+              diagnosticID: `diag-${frame.ref.key}`,
+              facts: {
+                reason: frame.method === "history.messages"
+                  ? "Exact message context unavailable"
+                  : "Archive storage unavailable",
+              },
+            },
+          },
+        });
+      });
+    }
+  };
+  connection.requests.connect(
+    { id: crypto.randomUUID(), expiresAt: Date.now() + 60_000 },
+    64,
+  );
+  const entities = createEntityStateStore({ read: () => ({}) });
+  const app = applicationNotifications({
+    commands: new CommandHub(),
+    prefs: () => ({
+      ...DEFAULT_PREFS,
+      "notify.toast": true,
+      "notify.os": false,
+      "notify.sound": false,
+    }),
+    selection: () => undefined,
+    viewing: () => false,
+    entry: () => undefined,
+    observeEntries: () => () => {},
+    entities: () => entities,
+    connection: () => connection,
+  });
+  const transcript = createTranscript(
+    { sidecarId: "local", sessionID: reply.sessionID },
+    () => connection,
+    () => undefined,
+    (read) => read(),
+  );
+  const drafts = createDrafts();
+  const branchHistory = createBranchHistory({
+    storage: null,
+    archive: () => ({
+      list: () => Promise.resolve([]),
+      read: () => Promise.resolve([]),
+      capture: (sessionID, id, _boundary, _created, drafts, signal) =>
+        connection.rpc.call("savedBranches.capture", {
+          profile: crypto.randomUUID(),
+          id,
+          sessionID,
+          drafts: drafts.length,
+        }, { signal }),
+      addDraft: () => Promise.resolve(false),
+      summary: () => Promise.resolve(null),
+      remove: () => Promise.resolve(null),
+      settle: () => Promise.resolve(null),
+      importLegacy: () => Promise.resolve(),
+    }),
+    drafts,
+    attachments: (parts) => Promise.resolve(parts),
+    server: () => "http://example.test",
+    feedback: () => connection.rpc.feedback(reply.sessionID),
+    reportOperation: app.report,
+    page: (_target, before, signal, scope) =>
+      transcript.snapshotPage(before, signal, scope),
+    prompt: () => Promise.resolve(null),
+    source: (_target, ref) =>
+      Promise.resolve({
+        kind: "fixture",
+        preview: ref,
+        bytes: ref.length,
+        truncated: false,
+      }),
+    session: () =>
+      Promise.resolve({
+        id: reply.sessionID,
+        title: "Copy session",
+        directory: "/project",
+        projectID: "p",
+        archived: false,
+        time: { created: 1, updated: 2 },
+        revert: {
+          boundaryID: "prompt-1",
+          messageIDs: ["prompt-1"],
+          files: [],
+        },
+      }),
+  });
+  try {
+    app.receive("local", {
+      t: "welcome",
+      protocol: 1,
+      server: "test",
+      build: "test",
+      capabilities: {},
+    } as never);
+    transcript.temperature("screen");
+    for (let i = 0; i < 40; i++) await Promise.resolve();
+    transcript.projection.boundaries([{
+      turnID: "prompt-1",
+      firstID: reply.id,
+      lastID: reply.id,
+      complete: true,
+    }]);
+    transcript.projection.park([reply.id]);
+
+    // 1. Speculative hover/focus bodyOnly prefetch rejects with `unsupported`:
+    //    resolves silently, emits ZERO global error toasts, and is not retained.
+    let copyPresentation: string | undefined;
+    const stopObserve = connection.requests.observeOperations((state) => {
+      if (state.method === "history.messages") {
+        copyPresentation = state.presentation;
+      }
+    });
+    await transcript.prepareSource?.(reply.id, (part) => part.id);
+    stopObserve();
+    assertEquals(copyPresentation, "background");
+    assertEquals(app.toast.state.items, []);
+    assertEquals(
+      connection.requests.operations(reply.sessionID).filter((op) =>
+        op.state.method === "history.messages"
+      ),
+      [],
+    );
+
+    // 2. Explicit user-triggered branch save failure still surfaces cleanly
+    //    through branch-history's own error reporting (one toast, no duplicate).
+    const saveFailure = await branchHistory.prepare(
+      { sidecarId: "local", sessionID: reply.sessionID },
+      "prompt-1",
+      { boundaryID: "prompt-1", messageIDs: ["prompt-1"], files: [] },
+    ).catch((cause) => cause);
+    assertEquals(saveFailure instanceof RequestFailure, true);
+    assertEquals(
+      app.toast.state.items.map(({ note }) => note.title),
+      ["Saving the earlier conversation failed"],
+    );
+  } finally {
+    transcript.stop();
+    app.stop();
+    entities.stop();
+    connection.stop();
+    for (const [key, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    }
   }
 });

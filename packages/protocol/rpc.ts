@@ -100,14 +100,35 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "session.revertCode": { kind: "mutation", pending: "Reverting code changes" },
   "commands.list": { kind: "read", pending: "Loading commands" },
   "history.list": { kind: "read", pending: "Loading prompt history" },
-  "history.prompt": { kind: "read", pending: "Saving an earlier prompt" },
-  "history.messages": { kind: "read", pending: "Saving an earlier branch" },
-  "savedBranches.list": { kind: "read", pending: "Listing saved branches" },
-  "savedBranches.summary": { kind: "read", pending: "Checking saved branch" },
-  "savedBranches.read": { kind: "read", pending: "Reading saved branch" },
+  "history.prompt": {
+    kind: "read",
+    pending: "Saving an earlier prompt",
+    presentation: "feature-owned",
+  },
+  "history.messages": {
+    kind: "read",
+    pending: "Reading conversation history",
+    presentation: "feature-owned",
+  },
+  "savedBranches.list": {
+    kind: "read",
+    pending: "Listing saved branches",
+    presentation: "feature-owned",
+  },
+  "savedBranches.summary": {
+    kind: "read",
+    pending: "Checking saved branch",
+    presentation: "feature-owned",
+  },
+  "savedBranches.read": {
+    kind: "read",
+    pending: "Reading saved branch",
+    presentation: "feature-owned",
+  },
   "savedBranches.importStatus": {
     kind: "read",
     pending: "Checking saved branch import",
+    presentation: "feature-owned",
   },
   "savedBranches.begin": {
     kind: "mutation",

@@ -2,7 +2,12 @@
 import { assertEquals, assertStrictEquals } from "@std/assert";
 import type { Message, MessagePage } from "@otk/protocol";
 import { RequestFailure } from "../failures.ts";
-import { createReplyCopySource, exactReplyBody } from "../reply-copy-source.ts";
+import {
+  canPrepareReplyCopySource,
+  createReplyCopySource,
+  exactReplyBody,
+  snapshotPageRequestOptions,
+} from "../reply-copy-source.ts";
 
 const reply = {
   id: "one",
@@ -73,4 +78,86 @@ Deno.test("extra bodies, retired replies and unsupported adapters cannot publish
     assertEquals(source.text(reply), undefined);
     assertEquals(publications, 0);
   }
+});
+
+Deno.test("canPrepareReplyCopySource requires a selected live baseline and singleton boundary", () => {
+  const boundary = {
+    turnID: "user",
+    firstID: "one",
+    lastID: "one",
+    complete: true,
+  };
+  assertEquals(
+    canPrepareReplyCopySource({
+      selected: true,
+      hasBaseline: true,
+      syncState: "live",
+      messageID: "one",
+      boundary,
+    }),
+    true,
+  );
+  assertEquals(
+    canPrepareReplyCopySource({
+      selected: true,
+      hasBaseline: false,
+      syncState: "cached",
+      messageID: "one",
+      boundary,
+    }),
+    false,
+  );
+  assertEquals(
+    canPrepareReplyCopySource({
+      selected: true,
+      hasBaseline: false,
+      syncState: "idle",
+      messageID: "one",
+      boundary,
+    }),
+    false,
+  );
+  assertEquals(
+    canPrepareReplyCopySource({
+      selected: true,
+      hasBaseline: true,
+      syncState: "cached",
+      messageID: "one",
+      boundary,
+    }),
+    false,
+  );
+  assertEquals(
+    canPrepareReplyCopySource({
+      selected: false,
+      hasBaseline: true,
+      syncState: "live",
+      messageID: "one",
+      boundary,
+    }),
+    false,
+  );
+  assertEquals(
+    canPrepareReplyCopySource({
+      selected: true,
+      hasBaseline: true,
+      syncState: "live",
+      messageID: "one",
+      boundary: { ...boundary, complete: false },
+    }),
+    false,
+  );
+});
+
+Deno.test("snapshotPageRequestOptions marks speculative bodyOnly reads as background", () => {
+  const { signal } = new AbortController();
+  assertEquals(
+    snapshotPageRequestOptions(signal, { messageIDs: ["one"], bodyOnly: true }),
+    { signal, presentation: "background" },
+  );
+  assertEquals(
+    snapshotPageRequestOptions(signal, { messageIDs: ["one"] }),
+    { signal },
+  );
+  assertEquals(snapshotPageRequestOptions(signal), { signal });
 });
