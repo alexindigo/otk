@@ -449,6 +449,7 @@ export class DockerInstance {
     try {
       this.#targets = await targets.open({
         home: this.#paths.home,
+        control: this.#paths.control,
       });
     } catch (error) {
       this.#warn(error);
