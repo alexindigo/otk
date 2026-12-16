@@ -6,6 +6,24 @@ export type ContextPoint = { x: number; y: number };
 type ResolveTarget = (point?: ContextPoint) => ContextTarget | undefined;
 const targets = new WeakMap<HTMLElement, ResolveTarget>();
 
+/** Translate a completed gesture into the same mouse-context intent at a point. */
+export function contextMenuAtPoint(
+  origin: Pick<HTMLElement, "dispatchEvent">,
+  clientX: number,
+  clientY: number,
+): void {
+  origin.dispatchEvent(
+    new MouseEvent("contextmenu", {
+      bubbles: true,
+      composed: true,
+      cancelable: true,
+      button: 2,
+      clientX,
+      clientY,
+    }),
+  );
+}
+
 /** Declare a target for an imperative surface for exactly its mounted lifetime. */
 export function bindContextTarget(
   element: HTMLElement,

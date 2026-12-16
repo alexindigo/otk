@@ -7,6 +7,11 @@ import {
 import type { ThemeColors } from "../theme/slots.ts";
 import type { GhosttyColor, GhosttyTheme } from "./ghostty/core.ts";
 import { isTerminalUrl } from "./ghostty/terminal-links.ts";
+import {
+  bindContextTarget,
+  contextMenuAtPoint,
+} from "../components/context-target.ts";
+import { linkContext, linkContextAt } from "../features/link-target.ts";
 
 type ReplaySurface = Pick<
   GhosttyTerminalSurface,
@@ -66,6 +71,56 @@ export interface TerminalRenderer {
   linkAt(x: number, y: number): string | undefined;
   dispose(): void;
 }
+/** Open the shared link action menu (copy / open in new tab) instead of navigating directly. */
+export function openTerminalLinkMenu(
+  mount: Pick<HTMLElement, "dispatchEvent">,
+  text: string,
+  point: { clientX: number; clientY: number },
+): boolean {
+  if (!isTerminalUrl(text)) return false;
+  contextMenuAtPoint(mount, point.clientX, point.clientY);
+  return true;
+}
+
+export interface TerminalLinkTargetBinding {
+  activate(text: string, point: { clientX: number; clientY: number }): boolean;
+  release(): void;
+}
+
+/** Bind link context resolution for both right-click and left-click link activation. */
+export function bindTerminalLinkTarget(
+  element: HTMLElement,
+  lookup: (x: number, y: number) => string | undefined,
+): TerminalLinkTargetBinding {
+  let activated: { url: string; x: number; y: number } | undefined;
+  const release = bindContextTarget(element, function terminalLink(point) {
+    if (
+      activated && point &&
+      point.x === activated.x && point.y === activated.y
+    ) {
+      const { url } = activated;
+      activated = undefined;
+      return linkContext(url);
+    }
+    return linkContextAt(lookup, point);
+  });
+  return {
+    activate(
+      text: string,
+      point: { clientX: number; clientY: number },
+    ): boolean {
+      if (!isTerminalUrl(text)) return false;
+      activated = { url: text, x: point.clientX, y: point.clientY };
+      contextMenuAtPoint(element, point.clientX, point.clientY);
+      return true;
+    },
+    release() {
+      activated = undefined;
+      release();
+    },
+  };
+}
+
 export async function createTerminalRenderer(
   mount: HTMLElement,
   ports: {
@@ -74,6 +129,7 @@ export async function createTerminalRenderer(
     resize(cols: number, rows: number): void;
     selection(text: string): void;
     meta(change: TerminalMeta): void;
+    activateLink?(text: string, event: MouseEvent): void;
   },
 ): Promise<TerminalRenderer> {
   const owner: { surface?: GhosttyTerminalSurface } = {};
@@ -87,10 +143,9 @@ export async function createTerminalRenderer(
       ports.selection(owner.surface?.getSelection() ?? ""),
     beforeKey: () => true,
     canActivateLink: isTerminalUrl,
-    onLinkActivate: (text) => {
-      if (isTerminalUrl(text)) {
-        globalThis.open(text, "_blank", "noopener");
-      }
+    onLinkActivate: (text, event) => {
+      if (ports.activateLink) ports.activateLink(text, event);
+      else openTerminalLinkMenu(mount, text, event);
     },
   });
   owner.surface = active;

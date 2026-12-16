@@ -12,10 +12,12 @@ import type { ComposerDockHost } from "../registries/shell.ts";
 import { solidState } from "../state/binding.ts";
 import type { SignInTerminal } from "@otk/protocol";
 import type { ThemeEngine } from "../theme/engine.ts";
-import { createTerminalRenderer, type TerminalRenderer } from "./adapter.ts";
+import {
+  bindTerminalLinkTarget,
+  createTerminalRenderer,
+  type TerminalRenderer,
+} from "./adapter.ts";
 import type { TerminalAttachment } from "@otk/client";
-import { bindContextTarget } from "../components/context-target.ts";
-import { linkContextAt } from "../features/link-target.ts";
 
 export function sessionTerminalTarget(
   session: Pick<SessionPorts, "sessionID">,
@@ -96,15 +98,17 @@ export function mountSignInTerminal(
     renderer?.theme(theme.snapshot().colors);
   }
   const stop = theme.subscribe(updateTheme);
-  const releaseContext = bindContextTarget(element, function signInLink(point) {
-    return linkContextAt((x, y) => renderer?.linkAt(x, y), point);
-  });
+  const links = bindTerminalLinkTarget(
+    element,
+    (x, y) => renderer?.linkAt(x, y),
+  );
   void makeRenderer(element, {
     colors: theme.snapshot().colors,
     input: (bytes) => attached?.input(bytes),
     resize,
     selection() {},
     meta,
+    activateLink: links.activate,
   }).then(function ready(value) {
     if (!alive) return value.dispose();
     renderer = value;
@@ -121,7 +125,7 @@ export function mountSignInTerminal(
   });
   return function unmount() {
     alive = false;
-    releaseContext();
+    links.release();
     stop();
     attached?.close();
     renderer?.dispose();
