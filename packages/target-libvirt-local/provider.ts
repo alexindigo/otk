@@ -16,11 +16,13 @@ import {
 } from "./config.ts";
 import {
   defaultSshSpawner,
+  type KnownHostsStore,
   sshExec,
   sshPull,
   type SshSpawner,
   sshSync,
-} from "./ssh.ts";
+  type SshTargetConnection,
+} from "@otk/target-ssh-core";
 import {
   defaultVirshRunner,
   virshCreateSnapshot,
@@ -37,6 +39,8 @@ import {
 export interface LibvirtProviderPorts {
   readonly virsh?: VirshRunner;
   readonly ssh?: SshSpawner;
+  readonly knownHostsStore?: KnownHostsStore;
+  readonly stateDir?: string;
 }
 
 /** Local libvirt (`qemu:///session` and `qemu:///system`) compute target provider. */
@@ -44,10 +48,14 @@ export class LibvirtLocalProvider implements TargetProvider {
   readonly kind = "libvirt-local";
   readonly #virsh: VirshRunner;
   readonly #ssh: SshSpawner;
+  readonly #knownHostsStore?: KnownHostsStore;
+  readonly #stateDir?: string;
 
   constructor(ports: LibvirtProviderPorts = {}) {
     this.#virsh = ports.virsh ?? defaultVirshRunner;
     this.#ssh = ports.ssh ?? defaultSshSpawner;
+    this.#knownHostsStore = ports.knownHostsStore;
+    this.#stateDir = ports.stateDir;
   }
 
   validateConfig(
@@ -118,13 +126,35 @@ export class LibvirtLocalProvider implements TargetProvider {
     await virshStopDomain(this.#virsh, cfg.uri, cfg.domain, signal);
   }
 
+  #sshConnection(
+    target: TargetRecord,
+    cfg: LibvirtTargetConfig,
+    host: string,
+  ): SshTargetConnection {
+    return {
+      host,
+      sshUser: cfg.sshUser,
+      workspace: cfg.workspace,
+      ...(cfg.port !== undefined ? { port: cfg.port } : {}),
+      ...(cfg.sshKeyPath ? { sshKeyPath: cfg.sshKeyPath } : {}),
+      ...(cfg.knownHosts ? { knownHosts: cfg.knownHosts } : {}),
+      ...(this.#stateDir ? { stateDir: this.#stateDir } : {}),
+      targetKey: target.id,
+    };
+  }
+
   async *exec(
     target: TargetRecord,
     input: TargetExecInput,
   ): AsyncIterable<TargetExecEvent> {
     const cfg = validateLibvirtTargetConfig(target.config);
     const host = await this.#resolveHost(cfg, input.signal);
-    yield* sshExec(this.#ssh, cfg, host, input);
+    yield* sshExec(
+      this.#ssh,
+      this.#sshConnection(target, cfg, host),
+      input,
+      { knownHostsStore: this.#knownHostsStore },
+    );
   }
 
   async sync(
@@ -133,7 +163,12 @@ export class LibvirtLocalProvider implements TargetProvider {
   ): Promise<TargetSyncResult> {
     const cfg = validateLibvirtTargetConfig(target.config);
     const host = await this.#resolveHost(cfg, input.signal);
-    return await sshSync(this.#ssh, cfg, host, input);
+    return await sshSync(
+      this.#ssh,
+      this.#sshConnection(target, cfg, host),
+      input,
+      { knownHostsStore: this.#knownHostsStore },
+    );
   }
 
   async *pull(
@@ -142,7 +177,12 @@ export class LibvirtLocalProvider implements TargetProvider {
   ): AsyncIterable<TargetPullEvent> {
     const cfg = validateLibvirtTargetConfig(target.config);
     const host = await this.#resolveHost(cfg, input.signal);
-    yield* sshPull(this.#ssh, cfg, host, input);
+    yield* sshPull(
+      this.#ssh,
+      this.#sshConnection(target, cfg, host),
+      input,
+      { knownHostsStore: this.#knownHostsStore },
+    );
   }
 
   readonly snapshots: NonNullable<TargetProvider["snapshots"]> = {

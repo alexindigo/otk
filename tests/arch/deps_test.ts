@@ -20,8 +20,9 @@ dependencyBypasses((source) =>
 const allowed: Record<string, readonly string[]> = {
   contract: [],
   "target-contract": [],
+  "target-ssh-core": ["target-contract"],
   targets: [],
-  "target-libvirt-local": ["target-contract"],
+  "target-libvirt-local": ["target-contract", "target-ssh-core"],
   protocol: [],
   content: ["protocol"],
   harness: ["protocol"],

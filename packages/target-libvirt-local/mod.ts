@@ -9,14 +9,7 @@ export {
   LibvirtLocalProvider,
   type LibvirtProviderPorts,
 } from "./provider.ts";
-export {
-  buildRemoteExecCommand,
-  buildSshArgs,
-  resolveGuestSubdir,
-  shellQuote,
-  type SshProcess,
-  type SshSpawner,
-} from "./ssh.ts";
+export type { SshProcess, SshSpawner } from "@otk/target-ssh-core";
 export {
   parseDomainState,
   parseDomifaddrOutput,
