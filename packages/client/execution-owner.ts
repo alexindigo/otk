@@ -3,6 +3,7 @@ import {
   type ExecutionOwnerKind,
   type ExecutionProfileStatus,
   instanceLabel,
+  type ProgramContainerStatus,
   type SessionMetadata,
 } from "@otk/protocol";
 import type { ProgramsReplica } from "./programs.ts";
@@ -14,6 +15,18 @@ export interface ExecutionIndicator {
   status?: ExecutionProfileStatus;
   count?: number;
   source?: string;
+}
+
+/** Report container execution status only from positive instance or profile
+ * evidence; absent state during reconnect never defaults to "stopped". */
+export function resolveExecutionOwnerStatus(
+  kind: Exclude<ExecutionOwnerKind, "host-default">,
+  instanceStatus: ProgramContainerStatus | undefined,
+  profileStatus: ExecutionProfileStatus | undefined,
+): ExecutionProfileStatus | undefined {
+  if (kind === "host-custom") return undefined;
+  return (instanceStatus === "restarting" ? "reconnecting" : instanceStatus) ??
+    profileStatus;
 }
 
 export function executionIndicator(
@@ -47,11 +60,7 @@ export function executionIndicator(
         },
         profile,
       ),
-    status: kind === "host-custom"
-      ? undefined
-      : (status === "restarting" ? "reconnecting" : status) ??
-        profile?.status ??
-        "stopped",
+    status: resolveExecutionOwnerStatus(kind, status, profile?.status),
     count: kind === "host-custom"
       ? project?.explicitHostSessions
       : profile?.sessions,

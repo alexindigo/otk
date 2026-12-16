@@ -46,6 +46,8 @@ import type {
 } from "./index.ts";
 import { createInbox, type InboxModel, projectHierarchy } from "./inbox.ts";
 import {
+  cachedCapabilityDeclared,
+  type CachedServerCapabilities,
   LocalCache,
   type LocalCacheOptions,
   mergeCachedProjectSessions,
@@ -423,6 +425,26 @@ export interface ServerResources {
   stop(): void;
 }
 
+/** Capture last-known server and per-instance capabilities for LocalCache
+ * cold-reload and reconnect admission before live welcome settles. */
+export function snapshotServerCapabilities(
+  state: Pick<SidecarState, "capabilities" | "roster"> | undefined,
+): CachedServerCapabilities | undefined {
+  if (!state) return undefined;
+  if (state.roster && state.roster.instances.length > 0) {
+    const instances: Record<string, readonly CapabilityName[]> = {};
+    for (const item of state.roster.instances) {
+      instances[item.id] = [...item.capabilities];
+    }
+    return {
+      capabilities: [...state.capabilities],
+      defaultInstance: state.roster.default,
+      instances,
+    };
+  }
+  return { capabilities: [...state.capabilities] };
+}
+
 /** Connection-local resources and projections; consumers observe frames after reduction. */
 export function createServerResources(o: {
   sidecars(
@@ -530,6 +552,33 @@ export function createServerResources(o: {
   const localCaches = new Map<string, LocalCache>();
   const hydrators = new Map<string, MetadataHydrator>();
   const historyPendingByServer = new Map<string, Set<string>>();
+  const capabilityClock = factory({ revision: 0 });
+  const bumpCapabilities = () => {
+    capabilityClock.update((draft) => {
+      draft.revision++;
+    });
+  };
+  const welcomedServers = new Set<string>();
+  const cachedCapabilities = new Map<string, CachedServerCapabilities>();
+  const knownSessionOwners = new Map<string, Map<string, string>>();
+  const rememberSessionOwners = (
+    id: string,
+    owners: Iterable<readonly [string, string]>,
+    overwrite = true,
+  ) => {
+    let table = knownSessionOwners.get(id);
+    let changed = false;
+    for (const [sessionID, owner] of owners) {
+      if (!owner) continue;
+      if (!table) knownSessionOwners.set(id, table = new Map());
+      if (!overwrite && table.has(sessionID)) continue;
+      if (table.get(sessionID) !== owner) {
+        table.set(sessionID, owner);
+        changed = true;
+      }
+    }
+    if (changed) bumpCapabilities();
+  };
   const notifyCache = (id: string, kind: "hydrated" | "cleared") => {
     for (const observer of observers) observer.cache?.(id, kind);
   };
@@ -545,6 +594,10 @@ export function createServerResources(o: {
         const expected = cache.principal;
         void cache.loadRoster().then((roster) => {
           if (stopped || !roster || cache!.principal !== expected) return;
+          if (roster.serverCapabilities && !welcomedServers.has(id)) {
+            cachedCapabilities.set(id, roster.serverCapabilities);
+            bumpCapabilities();
+          }
           if (roster.projectOrder) projectOrder(id).seed(roster.projectOrder);
           if (roster.programs) programs(id).seed?.(roster.programs);
           inbox(id).seed?.({
@@ -559,6 +612,13 @@ export function createServerResources(o: {
           for (const directory of directories) {
             void cache!.loadProject(directory).then((cached) => {
               if (stopped || !cached || cache!.principal !== expected) return;
+              if (cached.sessionOwners) {
+                rememberSessionOwners(
+                  id,
+                  Object.entries(cached.sessionOwners),
+                  false,
+                );
+              }
               inbox(id).seedProjectTasks?.(cached.directory, cached.tasks);
               listOwners.get(id)?.seedProject?.(cached);
               notifyCache(id, "hydrated");
@@ -644,6 +704,8 @@ export function createServerResources(o: {
       ? (shellLayout.state.layout.projectLocations ??
         cache.roster?.projectLocations)
       : undefined;
+    const serverCapabilities = snapshotServerCapabilities(server(id)) ??
+      cache.roster?.serverCapabilities;
     void cache.saveRoster({
       projects: model.state.inbox.projects,
       summaries: model.state.inbox.summaries ?? {},
@@ -651,6 +713,7 @@ export function createServerResources(o: {
       programs: programReplicas.get(id)?.snapshot?.() ??
         cache.roster?.programs,
       ...(projectLocations ? { projectLocations } : {}),
+      ...(serverCapabilities ? { serverCapabilities } : {}),
     });
   };
   const syncHydrator = (
@@ -895,12 +958,21 @@ export function createServerResources(o: {
                   items,
                   limit,
                 );
+                const sessionOwners: Record<string, string> = {};
+                for (const row of recentSessions) {
+                  const owner = o.index.getMetadata(id, row.id)?.owner ??
+                    knownSessionOwners.get(id)?.get(row.id);
+                  if (owner) sessionOwners[row.id] = owner;
+                }
                 return cache.saveProject(
                   patchCachedProject(
                     targetDir,
                     existing,
                     {
                       recentSessions,
+                      ...(Object.keys(sessionOwners).length
+                        ? { sessionOwners }
+                        : {}),
                       ...(summary
                         ? {
                           lastActivity: summary.lastActivity,
@@ -1007,11 +1079,15 @@ export function createServerResources(o: {
     const value = server(id);
     return value?.status === "connected" || value?.attaching === true;
   };
-  const harnessFor = (id: string, sessionID?: string) => {
-    const roster = server(id)?.roster;
-    const owner = sessionID
-      ? o.index.getMetadata(id, sessionID)?.owner
+  const resolveSessionOwner = (id: string, sessionID?: string) =>
+    sessionID
+      ? o.index.getMetadata(id, sessionID)?.owner ??
+        knownSessionOwners.get(id)?.get(sessionID)
       : undefined;
+  const harnessFor = (id: string, sessionID?: string) => {
+    void capabilityClock.state.revision;
+    const roster = server(id)?.roster;
+    const owner = resolveSessionOwner(id, sessionID);
     if (sessionID && !owner && roster && roster.instances.length > 1) return;
     return instance(roster, owner);
   };
@@ -1033,10 +1109,25 @@ export function createServerResources(o: {
     id: string,
     capability: CapabilityName,
     sessionID?: string,
-  ): boolean =>
-    (server(id)?.roster
+  ): boolean => {
+    void capabilityClock.state.revision;
+    const state = server(id);
+    if (
+      !welcomedServers.has(id) &&
+      !state?.roster &&
+      !state?.capabilities.length
+    ) {
+      return cachedCapabilityDeclared(
+        cachedCapabilities.get(id),
+        capability,
+        sessionID,
+        resolveSessionOwner(id, sessionID),
+      );
+    }
+    return (state?.roster
       ? harnessFor(id, sessionID)?.capabilities
-      : server(id)?.capabilities)?.includes(capability) ?? false;
+      : state?.capabilities)?.includes(capability) ?? false;
+  };
   const advertised = (
     id: string,
     capability: CapabilityName,
@@ -1466,9 +1557,13 @@ export function createServerResources(o: {
     }
     let principalSwitched = false;
     if (frame.t === "welcome") {
+      welcomedServers.add(id);
       const cache = localCache(id);
       principalSwitched = cache.setPrincipal(frame.requests.principal);
       if (principalSwitched) {
+        cachedCapabilities.delete(id);
+        knownSessionOwners.delete(id);
+        bumpCapabilities();
         projectOrder(id).clearSeed?.();
         programs(id).clearSeed?.();
         listOwners.get(id)?.clearSeed?.();
@@ -1482,7 +1577,10 @@ export function createServerResources(o: {
       projections.get(id)?.reset();
       inbox(id).entities.stale(true);
     }
-    if (frame.t === "harness") updateHistoryPending(id, frame);
+    if (frame.t === "harness") {
+      updateHistoryPending(id, frame);
+      persistRoster(id);
+    }
     if (frame.t === "approvals" || frame.t === "harness") projection(id);
     replica.receive(frame);
     if (principalSwitched) {
@@ -1530,6 +1628,22 @@ export function createServerResources(o: {
   function projectIndex(id: string, baseline: boolean) {
     const changes = o.index.changes(id)!;
     if (!baseline && !changes.ids.length && !changes.structural) return;
+    if (baseline) {
+      rememberSessionOwners(
+        id,
+        [...o.index.partition(id)].flatMap((row) =>
+          row.owner ? [[row.id, row.owner] as const] : []
+        ),
+      );
+    } else if (changes.metadata.length) {
+      rememberSessionOwners(
+        id,
+        changes.metadata.flatMap((sessionID) => {
+          const owner = o.index.getMetadata(id, sessionID)?.owner;
+          return owner ? [[sessionID, owner] as const] : [];
+        }),
+      );
+    }
     requests(id).retireSessions((session) =>
       !!o.index.get(id, session)?.deleted
     );
@@ -2238,6 +2352,9 @@ export function createServerResources(o: {
     add: (url, label) => sidecars.add(url, label),
     remove(id) {
       sentScopes.delete(id);
+      welcomedServers.delete(id);
+      cachedCapabilities.delete(id);
+      knownSessionOwners.delete(id);
       hydrators.get(id)?.stop();
       hydrators.delete(id);
       localCaches.get(id)?.close();

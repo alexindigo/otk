@@ -170,6 +170,8 @@ export default function SessionView(props: {
   activity: PromptProps["activity"];
   deliveryVerdict?: PromptProps["deliveryVerdict"];
   onStop: PromptProps["onStop"];
+  /** Whether normal prompts can enter the durable Prompt Ledger while reconnecting. */
+  canEnqueue?: boolean;
 }): Element {
   const writeDraft = props.onDraft;
   const sessionPorts = useSessionPorts();
@@ -1483,6 +1485,7 @@ export default function SessionView(props: {
                       collapsed={props.composerCollapsed}
                       onJoin={props.onJoinComposer}
                       suspended={suspended() || !!props.onStartOwner}
+                      canEnqueue={props.canEnqueue}
                       context={props.latestPrompt}
                       activity={props.activity}
                       deliveryVerdict={props.deliveryVerdict}

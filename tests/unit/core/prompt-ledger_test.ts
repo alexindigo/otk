@@ -22,6 +22,7 @@ import {
   type PromptReceipt,
 } from "@otk/protocol";
 import {
+  admitKnownLedgerSession,
   blockedReason,
   contentFact,
   failureFact,
@@ -923,4 +924,79 @@ test("a restarted ledger hands a restored selection wait once when the session i
   await until(() => world.posts.length, (n) => n > 0);
   await until(() => world.posts.length, () => false);
   assertEquals(world.posts, [messageID]);
+});
+
+test("2.320 admitKnownLedgerSession and enqueue admit known persistent sessions without calling native identities while connecting", async () => {
+  const db = new OtkDb(await fixture(), [
+    promptLedgerMigrations,
+    sessionOwnersMigrations,
+  ], { busyms: 5000 });
+  db.connection.exec(
+    "CREATE TABLE task_sessions (task TEXT NOT NULL, session TEXT NOT NULL UNIQUE, position INTEGER NOT NULL, PRIMARY KEY(task, session))",
+  );
+  db.connection.prepare(
+    "INSERT INTO task_sessions (task, session, position) VALUES (?, ?, ?)",
+  ).run("t-1", "tstv1-known-db", 0);
+  let identityCalls = 0;
+  const native = stub({
+    prompt: {
+      prompt: () => Promise.reject(new Error("harness still connecting")),
+      abort: () => Promise.resolve(),
+    },
+  });
+  native.core.identities = () => {
+    identityCalls++;
+    return Promise.reject(new Error("harness connecting"));
+  };
+  const instances = InstanceRegistry.standalone(native);
+  const ownership = new OwnershipMap(new SessionOwners(db), () => {});
+  const index = new IndexStore();
+  const rpc = new RpcRegistry(native, db);
+  rpc.bindSessions(instances, ownership);
+  const ledger = new PromptLedger(rpc, index);
+  const admission = ownership.scope(instances.default.publication());
+  try {
+    assertEquals(
+      admitKnownLedgerSession({
+        sessionID: "tstv1-unknown",
+        admission,
+        inLedger: false,
+        db,
+      }),
+      "unknown",
+    );
+    assertEquals(
+      admitKnownLedgerSession({
+        sessionID: "tstv1-deleted",
+        admission,
+        metadata: { id: "tstv1-deleted", deleted: { at: 1, how: "otk" } },
+        inLedger: false,
+        db,
+      }),
+      "rejected",
+    );
+    const messageID = "msg_knownpersistentsess01";
+    const result = await rpc.prepare("session.outbox.enqueue", {
+      sessionID: "tstv1-known-db",
+      messageID,
+      mode: "normal",
+      parts: [{ kind: "text", text: "queued while connecting" }],
+    }).run();
+    assertEquals(result, {
+      messageID,
+      state: { phase: "admitted" },
+    });
+    assertEquals(
+      identityCalls,
+      0,
+      "known persistent session must enqueue without blocking on native identities()",
+    );
+    assertEquals(
+      ownership.get("tstv1-known-db"),
+      instances.default.descriptor.id,
+    );
+  } finally {
+    ledger.close();
+    db.close();
+  }
 });

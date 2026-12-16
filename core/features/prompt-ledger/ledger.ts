@@ -36,9 +36,12 @@ import {
 import {
   type BranchScope,
   type LedgerRow,
+  type OtkDb,
   PromptLedgerStore,
+  type SessionDirectory,
   type StoreWrite,
 } from "@otk/store";
+import type { SessionAdmission } from "../../index/ownership.ts";
 import type { IndexStore } from "../../index/store.ts";
 import type { RequestCoordinator } from "../../requests/coordinator.ts";
 import {
@@ -370,6 +373,63 @@ export function failureFact(
   return { type: "lost", evidence: "no-receipt" };
 }
 
+const persistentSessionTables = [
+  ["task_sessions", "session"],
+  ["held_transcript_sessions", "session_id"],
+  ["session_seen", "session"],
+  ["session_finishes", "session"],
+] as const;
+
+const availableSessionTables = new WeakMap<
+  OtkDb,
+  readonly (readonly [string, string])[]
+>();
+
+function knownInPersistentStore(db: OtkDb, sessionID: string): boolean {
+  let tables = availableSessionTables.get(db);
+  if (!tables) {
+    const check = db.connection.prepare(
+      "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+    );
+    tables = persistentSessionTables.filter(([table]) => !!check.get(table));
+    availableSessionTables.set(db, tables);
+  }
+  for (const [table, column] of tables) {
+    if (
+      db.connection.prepare(`SELECT 1 FROM ${table} WHERE ${column}=? LIMIT 1`)
+        .get(sessionID)
+    ) return true;
+  }
+  return false;
+}
+
+/** Admit a session already proven in OTK's persistent index, directory, or
+ * store without blocking on native `identities()` reads while a harness is
+ * still connecting. */
+export function admitKnownLedgerSession(input: {
+  sessionID: string;
+  admission: SessionAdmission;
+  metadata?: { id: string; parentID?: string; deleted?: unknown };
+  directory?: Pick<SessionDirectory, "verdict">;
+  inLedger: boolean;
+  db: OtkDb;
+}): "admitted" | "rejected" | "unknown" {
+  const { sessionID, admission, metadata, directory, inLedger, db } = input;
+  const verdict = directory?.verdict({
+    instanceID: admission.instanceID,
+    sessionID,
+  });
+  if (verdict && verdict.state !== "live") return "rejected";
+  if (!admission.allows(sessionID)) return "rejected";
+  if (metadata?.deleted) return "rejected";
+  const proven = !!metadata || inLedger || (verdict?.generation ?? 0) > 0 ||
+    knownInPersistentStore(db, sessionID);
+  if (!proven) return "unknown";
+  return admission.claim(sessionID, metadata?.parentID)
+    ? "admitted"
+    : "rejected";
+}
+
 /** The Prompt Ledger: the one owner of every prompt after Send. The store
  * holds custody; the scheduler decides; adapters only report facts. The sets
  * below track work in flight, never the prompt or its state. */
@@ -622,24 +682,43 @@ export class PromptLedger implements FrameSource {
             ? "shell"
             : "prompt",
         );
-        // Session IDs are globally owner-qualified. On a cold singleton, prove
-        // the ID rather than letting the ledger establish the native owner.
+        // Session IDs are globally owner-qualified. On a cold singleton, admit
+        // sessions already proven in OTK's persistent index/directory/store
+        // without blocking on native `identities()` while the harness connects.
         if (
           target.sessionAdmission &&
           !target.sessionAdmission.owns(input.sessionID)
         ) {
-          const reading = ctx.sessionReads.for(target).identities(
-            [input.sessionID],
-            ctx.execution?.signal,
-          );
-          const rows = await (ctx.execution?.wait?.(reading) ?? reading);
-          if (
-            !rows.some((row) =>
-              row.id === input.sessionID &&
-              target.sessionAdmission!.claim(row.id, row.parentID)
-            )
-          ) {
+          const verdict = admitKnownLedgerSession({
+            sessionID: input.sessionID,
+            admission: target.sessionAdmission,
+            metadata: this.index.getMetadata(input.sessionID) ??
+              ctx.sessionMetadata?.(input.sessionID),
+            directory: ctx.sessionReads.directory,
+            inLedger: this.#sessions.has(input.sessionID) ||
+              this.#store.live(input.sessionID).length > 0,
+            db,
+          });
+          if (verdict === "rejected") {
             throw new HarnessError("session", "That session is not available.");
+          }
+          if (verdict === "unknown") {
+            const reading = ctx.sessionReads.for(target).identities(
+              [input.sessionID],
+              ctx.execution?.signal,
+            );
+            const rows = await (ctx.execution?.wait?.(reading) ?? reading);
+            if (
+              !rows.some((row) =>
+                row.id === input.sessionID &&
+                target.sessionAdmission!.claim(row.id, row.parentID)
+              )
+            ) {
+              throw new HarnessError(
+                "session",
+                "That session is not available.",
+              );
+            }
           }
         }
         const { afterRecall, ...rest } = input;

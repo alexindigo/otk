@@ -340,7 +340,10 @@ export {
   type SigningPickerIntent,
   type SigningPickerView,
 } from "./signing.ts";
-export type { ExecutionIndicator } from "./execution-owner.ts";
+export {
+  type ExecutionIndicator,
+  resolveExecutionOwnerStatus,
+} from "./execution-owner.ts";
 export type {
   PendingCreationTarget,
   PendingTaskMember,

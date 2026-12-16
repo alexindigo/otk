@@ -20,6 +20,8 @@ export type { PromptCompletion, PromptSource } from "@otk/client";
 export interface PromptProps {
   owner?: import("@otk/client").ExecutionIndicator;
   sendingUnavailable?: boolean;
+  /** Whether normal prompt sends can enter the durable Prompt Ledger while reconnecting. */
+  canEnqueue?: boolean;
   value: Draft;
   connected: boolean;
   activity(): import("@otk/client").SessionActivity;
@@ -117,6 +119,8 @@ export interface PromptFeature {
     handled: boolean,
   ): void | Promise<void>;
   enabled?(): boolean | undefined;
+  /** True when the current draft requires a live connected harness (not offline ledger admission). */
+  requiresConnection?(): boolean;
   label?(): string;
   placeholder?(): string;
   beforeInput?(): Element;
