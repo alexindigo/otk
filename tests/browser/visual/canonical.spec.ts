@@ -491,7 +491,7 @@ async function captureCanonical(
       });
     case "settings-program-auto-held":
     case "settings-templates-held":
-      return await shot(["project-settings"], async () => {
+      return await shot(["project-settings", "settings-rows"], async () => {
         const auto = scene === "settings-program-auto-held";
         const held = await holdChoice(
           page,

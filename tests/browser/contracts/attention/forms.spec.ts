@@ -182,9 +182,12 @@ test(
     }).check();
     await expect(
       dock.locator(
-        '[data-field="regions"] .otk-choice-frame.is-selected svg > path',
+        '[data-field="regions"] .otk-choice-frame.is-selected .otk-choice-mark .otk-checkbox-dot',
       ),
     ).toHaveCount(2);
+    await expect(
+      dock.locator('[data-field="regions"] .otk-choice-mark > circle'),
+    ).toHaveCount(0);
     await expect(mode.locator(".otk-choice-mark > rect")).toHaveCount(0);
     const geometry = await dock.evaluate((element) => {
       const fields = Array.from(

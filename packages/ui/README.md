@@ -1378,10 +1378,10 @@ marks retain the same geometry. The row's selection binding still owns ARIA.
 Binary buttons use the same state-binding module's `toggle({on, class?})`, which
 owns `is-on` and `aria-pressed` together. Shared theme paint supplies the
 on-state accent, without selection classes, orientation, pointer or underline.
-Checkbox borrows TaskMarker's artwork over a native input, keeping the same
-checked/focus semantics in settings and typed forms; disclosures retain expanded
-semantics. Panel tabs and question choices remain collection selections with
-their marks.
+Checkbox shares CheckboxMarkIcon with multi-select ChoiceFrame over a native
+input, keeping the same checked/focus semantics in settings and typed forms;
+disclosures retain expanded semantics. Panel tabs and question choices remain
+collection selections with their marks.
 
 Package units live in `tests/`; real browser/app tests remain at repository
 level. Builds/tests run inside the project's assigned VM. License: LGPL-3.0-only

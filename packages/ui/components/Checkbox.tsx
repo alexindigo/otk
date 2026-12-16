@@ -2,7 +2,7 @@
 import { tooltip } from "./tooltip.ts";
 import type { ComponentProps } from "@solidjs/web";
 import { nativeAttributes } from "./native-attributes.ts";
-import TaskMarker from "./TaskMarker.tsx";
+import { CheckboxMarkIcon } from "./ChromeIcons.tsx";
 import "./Checkbox.css" with { type: "text" };
 
 /** Native checked/focus semantics with the same artwork as question choices. */
@@ -10,10 +10,11 @@ export default function Checkbox(
   props: ComponentProps<"input"> & { tooltip?: string },
 ) {
   const native = nativeAttributes(() => props, ["class", "tooltip"]);
+  const checked = () => props.checked === true;
   return (
-    <span class="otk-checkbox">
-      <span aria-hidden="true">
-        <TaskMarker done={props.checked === true} />
+    <span class={["otk-checkbox", { "is-checked": checked() }]}>
+      <span class="otk-checkbox-mark-slot" aria-hidden="true">
+        <CheckboxMarkIcon checked={checked()} class="otk-checkbox-mark" />
       </span>
       <input
         {...native.attributes}

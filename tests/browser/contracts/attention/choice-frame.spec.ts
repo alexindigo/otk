@@ -32,6 +32,15 @@ test("attention.choice-frame-label-description-editor-and-selection", {
     await frames.first().click();
     await expect(frames.first()).toHaveClass(/is-selected/);
     await expect(frames.first()).toHaveAttribute("aria-pressed", "true");
+    await expect(
+      frames.first().locator(".otk-choice-mark .otk-checkbox-dot"),
+    ).toHaveCount(1);
+    await expect(
+      frames.first().locator(".otk-choice-mark .otk-checkbox-dot"),
+    ).toHaveCSS("fill", "rgb(255, 255, 255)");
+    await expect(
+      frames.nth(1).locator(".otk-choice-mark .otk-checkbox-dot"),
+    ).toHaveCount(0);
     await dock.getByRole("textbox", { name: "Custom answer" }).fill(
       "Preserve the source",
     );
