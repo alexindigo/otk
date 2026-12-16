@@ -94,19 +94,17 @@ export class ExternalToolSignIns {
     if (entry.pending) return entry.pending;
     const lifetime = this.#lifetime.signal;
     const generation = this.#generation;
-    const timeout = AbortSignal.timeout(5_000);
-    const signal = AbortSignal.any([lifetime, timeout]);
     const publishChecking = entry.state !== "checking";
     entry.state = "checking";
     const settle = async () => {
       let state: ToolEvidence = "unavailable";
       try {
-        state = await tool.probe(signal);
+        state = await tool.probe(lifetime);
       } catch {
         /* Status is unknown; raw diagnostics may contain credentials. */
       }
       if (lifetime.aborted || generation !== this.generation()) return;
-      entry.state = timeout.aborted ? "unavailable" : state;
+      entry.state = state;
       if (entry.state === "signed-in" || entry.state === "signed-out") {
         entry.lastGood = entry.state;
       }
