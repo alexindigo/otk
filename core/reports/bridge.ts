@@ -77,35 +77,39 @@ import type {
   HelperSummary,
   Message,
   Part,
+  QuestionRequest,
   RunStatus,
   SessionMetadata,
   SupervisionEvidence,
   ToolCall,
   ToolResult,
+  TranscriptVersion,
 } from "@otk/protocol";
 
-type Publication = Pick<
-  TranscriptIngress,
-  | "checkpoint"
-  | "publish"
-  | "retain"
-  | "replay"
-  | "subscribed"
-  | "open"
-  | "observePart"
-  | "replaceFullPoint"
-  | "append"
-  | "partEnded"
-  | "replyOpened"
-  | "replyEnded"
-  | "sessionEnded"
-  | "invalidate"
-  | "release"
-  | "resetClock"
-  | "disconnect"
-  | "discardText"
-  | "observeOutput"
->;
+type Publication =
+  & Pick<
+    TranscriptIngress,
+    | "checkpoint"
+    | "publish"
+    | "retain"
+    | "replay"
+    | "subscribed"
+    | "open"
+    | "observePart"
+    | "replaceFullPoint"
+    | "append"
+    | "partEnded"
+    | "replyOpened"
+    | "replyEnded"
+    | "sessionEnded"
+    | "invalidate"
+    | "release"
+    | "resetClock"
+    | "disconnect"
+    | "discardText"
+    | "observeOutput"
+  >
+  & Partial<Pick<TranscriptIngress, "part">>;
 type Diagnostic = {
   report: string;
   error?: unknown;
@@ -129,7 +133,9 @@ export interface ReportBridgeOptions {
   readQuestions?(id: SessionID, signal?: AbortSignal): Promise<void>;
   retainRemoval?(id: SessionID, metadata?: SessionMetadata): void;
   observeMetadata?(row: SessionMetadata, previous?: SessionMetadata): void;
-  observeTranscript?(report: TranscriptReport): void;
+  observeTranscript?(report: TranscriptReport, row?: SessionMetadata): void;
+  observeAttention?(id: SessionID): void;
+  observeProjectPopulation?(directory: string): void;
   readProjects?(signal: AbortSignal): Promise<NativeProjectListResult>;
   agentColor?(
     id: SessionID,
@@ -175,7 +181,12 @@ export interface ReportBridge extends ReportPort {
   deliveryFor(
     input: { session: SessionID; correlation: string },
   ): Delivery | undefined;
-  requestViews(session: string): RequestUpsert[];
+  requestViews(session?: string): RequestUpsert[];
+  uncoveredRequestSessions(session: string, kind: RequestView): SessionID[];
+  listQuestions(
+    session: SessionID,
+    signal?: AbortSignal,
+  ): Promise<QuestionRequest[]>;
   requestsCovered(
     session: string,
     kind: "permission" | "question" | "form",
@@ -191,13 +202,19 @@ export interface ReportBridge extends ReportPort {
     signal?: AbortSignal,
   ): Promise<void> | undefined;
   mergeListed(items: readonly SessionMetadata[]): SessionMetadata[];
+  observeDurableRemoval(session: SessionID): void;
   hasTranscriptSnapshot(id: SessionID): boolean;
   capturePageEdits(id: SessionID, epoch: string): PageEdits;
   projectHeldPageMessage(id: SessionID, fact: MessageFact): Message;
   recovery(id: SessionID, retry?: boolean): MessagePage["recovering"];
   releaseViewer(id: SessionID): void;
+  acquireViewer(id: SessionID): void;
   stopTranscript(): Promise<void>;
   observeSessionRevert(fact: SessionFact, held: boolean): SessionFact;
+  observePageRevert(
+    fact: SessionFact,
+    held: boolean,
+  ): TranscriptVersion | undefined;
   attachHelpers(page: MessagePage): void;
   messageQuestions(message: Message): MessageFact["questions"];
 }
@@ -286,7 +303,7 @@ function activityEvidence(
           : undefined,
         terminalObservedLive: terminal.observedLive,
         legacyAcknowledgement: terminal.acknowledgement,
-        terminalFailure: terminal.failure,
+        terminalFailure: omitUndefined(terminal.failure),
       })
       : {}),
   };
@@ -321,7 +338,7 @@ export function sessionFactToMetadata(fact: SessionFact): SessionMetadata {
   const errorState = fact.failure &&
     (fact.cleared?.includes("failure")
       ? { revision: fact.failure.revision, observations: [] }
-      : structuredClone(fact.failure));
+      : omitUndefined(fact.failure));
   return {
     id: fact.id,
     parentID: fact.parentID,
@@ -432,6 +449,7 @@ export function refreshStreamingIdentity(
 export function messageFactToMessage(
   sessionID: SessionID,
   fact: MessageFact,
+  projectPart = partFactToPart,
 ): Message {
   const { id, source, sourceOrder } = fact;
   const base = {
@@ -441,7 +459,7 @@ export function messageFactToMessage(
     sessionID,
     time: { created: fact.time.created },
     parts: fact.parts.map(function convert(part) {
-      return partFactToPart(part, fact.role, fact.time.created);
+      return projectPart(part, fact.role, fact.time.created);
     }),
   };
   const model = fact.model &&
@@ -543,7 +561,7 @@ function runStatusFor(
       at,
       state: "failed",
       cause,
-      ...(failure ? { failure } : {}),
+      ...(failure ? { failure: omitUndefined(failure) } : {}),
     };
   }
   if (state === "retrying" && attempt !== undefined && cause !== undefined) {
@@ -731,6 +749,29 @@ export function partFactToPart(
         status: fact.status as Extract<Part, { kind: "compaction" }>["status"],
       };
     case "external": {
+      const activity = fact.activity
+        ? (() => {
+          const { bodyLinks: _bodyLinks, ...rest } = fact.activity;
+          return {
+            ...rest,
+            layout: activityLayout(fact.activity.layout),
+            category: activityCategory(fact.activity.category),
+            tone: fact.activity.tone === "error"
+              ? "error" as const
+              : "normal" as const,
+            direction: fact.activity.direction === "outgoing"
+              ? "outgoing" as const
+              : undefined,
+            work: fact.activity.work?.kind === "shell"
+              ? { kind: "shell" as const }
+              : undefined,
+            completion: fact.activity.completion?.placement === "footer"
+              ? { placement: "footer" as const }
+              : undefined,
+            body: activityBody(fact.activity),
+          };
+        })()
+        : undefined;
       const part = omitUndefined<Extract<Part, { kind: "external" }>>({
         ...base,
         kind: "external",
@@ -739,26 +780,7 @@ export function partFactToPart(
         content: fact.content,
         runAttempt: fact.runAttempt,
         failure: fact.publicFailure,
-        activity: fact.activity && {
-          ...fact.activity,
-          layout: activityLayout(fact.activity.layout),
-          category: activityCategory(fact.activity.category),
-          tone: fact.activity.tone === "error" ? "error" : "normal",
-          direction: fact.activity.direction === "outgoing"
-            ? "outgoing"
-            : undefined,
-          work: fact.activity.work?.kind === "shell"
-            ? { kind: "shell" }
-            : undefined,
-          completion: fact.activity.completion?.placement === "footer"
-            ? { placement: "footer" }
-            : undefined,
-          body: fact.activity.body === undefined
-            ? undefined
-            : fact.activity.work?.kind === "shell"
-            ? [{ b: "code", text: fact.activity.body }]
-            : markdown(fact.activity.body),
-        },
+        activity,
       });
       // The existing compaction projection includes a detail slot in every state.
       if (part.activity?.category === "compaction") {
@@ -773,6 +795,21 @@ export function partFactToPart(
       break;
   }
   return { ...base, kind: "unknown", label: fact.label ?? kind };
+}
+
+function activityBody(activity: NonNullable<PartFact["activity"]>) {
+  if (activity.body === undefined && !activity.bodyLinks?.length) return;
+  if (activity.work?.kind === "shell" && activity.body !== undefined) {
+    return [{ b: "code" as const, text: activity.body }];
+  }
+  const blocks = markdown(activity.body ?? "");
+  for (const { href, label } of activity.bodyLinks ?? []) {
+    blocks.push({
+      b: "paragraph",
+      inline: [{ i: "link", href, inline: [{ i: "text", text: label }] }],
+    });
+  }
+  return blocks;
 }
 
 function activityLayout(value: string): "boundary" | "row" {
@@ -889,8 +926,21 @@ interface TrackedPart {
   identity: TextPartIdentity;
   text: string;
   open: boolean;
+  repaired?: boolean;
   applied: Map<number, string>;
   settled?: StreamingTextPart;
+}
+
+function admitAppendOffset(
+  part: TrackedPart,
+  offset: number,
+): "append" | "continue" | "restart" | undefined {
+  if (part.open) {
+    return offset === part.text.length ? "append" : undefined;
+  }
+  if (offset === part.text.length) return "continue";
+  if (offset === 0 && !part.repaired) return "restart";
+  return undefined;
 }
 type FinalParts = NonNullable<TranscriptReport["final"]>;
 type FinalPart = FinalParts[number];
@@ -931,6 +981,8 @@ interface Transcript {
   parts: Map<string, TrackedPart>;
   settling: Map<string, FinalPart | undefined>;
   invalid: boolean;
+  unkeyedInvalid: boolean;
+  blockedGaps: Set<string>;
   snapshot: boolean;
 }
 interface PageEdit {
@@ -981,6 +1033,27 @@ function retireLivePermission(
   const owners = state.livePermissions.get(key);
   if (stream !== undefined) owners?.delete(stream);
   if (stream === undefined || !owners?.size) state.livePermissions.delete(key);
+}
+
+function retireRequestStream(state: RequestState, stream: StreamID): boolean {
+  let affected = false;
+  for (const key of state.present.keys()) {
+    if (state.live.get(key)?.stream === stream) {
+      state.live.delete(key);
+      affected = true;
+    }
+  }
+  for (const [key, owners] of state.livePermissions) {
+    if (!owners.has(stream)) continue;
+    retireLivePermission(state, key, stream);
+    affected = true;
+  }
+  for (const [kind, coverage] of state.coverage) {
+    if (coverage.stream !== stream) continue;
+    state.coverage.set(kind, { authority: "unknown" });
+    if (coverage.authority !== "unknown") affected = true;
+  }
+  return affected;
 }
 
 type MessageOrder = Pick<Message, "id" | "time" | "sourceOrder">;
@@ -1103,6 +1176,8 @@ export function createReportBridge(
     retainRemoval,
     observeMetadata,
     observeTranscript,
+    observeAttention,
+    observeProjectPopulation,
     readProjects,
     readRepair,
     agentColor,
@@ -1121,13 +1196,22 @@ export function createReportBridge(
   >();
   const transcripts = new Map<SessionID, Transcript>();
   const pageEdits = new Map<SessionID, Set<PageEditOwner>>();
+  const messageVersions = new Map<string, number>();
+  function messageVersionKey(session: SessionID, id: string): string {
+    return JSON.stringify([session, id]);
+  }
+  function bumpMessageVersion(session: SessionID, id: string): void {
+    const k = messageVersionKey(session, id);
+    messageVersions.set(k, (messageVersions.get(k) ?? 0) + 1);
+  }
   const messages = new Map<SessionID, Map<string, KnownMessage>>();
   const questions = new WeakMap<
     Message,
     NonNullable<MessageFact["questions"]>
   >();
   const endedParts = new Map<SessionID, Set<string>>();
-  const deleted = new Set<SessionID>();
+  const deleted = new Set<string>();
+  const deletionCuts = new Map<SessionID, number>();
   const suspended = new Set<SessionID>();
   const replies = new Map<SessionID, ReplyProgress>();
   const helperActivityStreams = new Map<SessionID, StreamID>();
@@ -1152,6 +1236,7 @@ export function createReportBridge(
     sink.index,
     legacyPackets,
   );
+  let requestSourceEpoch = 0;
   let stopRequestRoutes: (() => void) | undefined;
   const cuts = new WeakMap<RequestToken, RequestCut>();
   const capabilities = new Set<string>();
@@ -1178,13 +1263,13 @@ export function createReportBridge(
     ? new TranscriptRepair({
       policy: recoveryPolicy,
       wanted: function wanted(session) {
-        return publication.subscribed(session) && !suspended.has(session);
+        return publication.subscribed(session) && !deleted.has(session);
       },
       read: function read({ session, messageID }, signal) {
         return readRepair(session, messageID, signal);
       },
-      apply: function apply({ session }, fact) {
-        return applyRepair(session, fact);
+      apply: function apply({ session }, fact, parts) {
+        return applyRepair(session, fact, parts);
       },
       settled: settledReplyFact,
       publish: function publish(
@@ -1244,6 +1329,7 @@ export function createReportBridge(
     messages.clear();
     endedParts.clear();
     deleted.clear();
+    deletionCuts.clear();
     suspended.clear();
     replies.clear();
     helperActivityStreams.clear();
@@ -1276,11 +1362,12 @@ export function createReportBridge(
     log({ report, stream: id, dropped: ++dropped });
   }
   function open(
-    _input: Parameters<ReportPort["open"]>[0],
+    input: Parameters<ReportPort["open"]>[0],
   ): { stream: StreamID } {
     const stream = `s${++serial}`;
     try {
       synchronizeStart();
+      if (input.instanceRestarted) requestSourceEpoch++;
       streams.set(stream, {
         generation: generation!,
         sessions: new Set(),
@@ -1311,6 +1398,7 @@ export function createReportBridge(
         stopRequestRoutes?.();
         stopRequestRoutes = undefined;
       }
+      const requestRefresh: SessionID[] = [];
       for (const id of owner.sessions) {
         retirePageEdits(id, stream);
         const indexed = metadata.get(id), view = transcripts.get(id);
@@ -1319,7 +1407,7 @@ export function createReportBridge(
           indexed.value = {
             ...row,
             activityAuthority: "stale",
-            ...(legacyPackets && row.activity?.work
+            ...(row.activity?.work
               ? {
                 activity: {
                   ...row.activity,
@@ -1328,18 +1416,12 @@ export function createReportBridge(
               }
               : {}),
           };
+          requestRoutes.streamClosed(id);
           sink.indexUpsert(indexed.value);
         }
         const request = pending.get(id);
-        if (request) {
-          for (const key of request.livePermissions.keys()) {
-            retireLivePermission(request, key, stream);
-          }
-          for (const [kind, coverage] of request.coverage) {
-            if (coverage.stream === stream) {
-              request.coverage.set(kind, { authority: "unknown" });
-            }
-          }
+        if (request && retireRequestStream(request, stream)) {
+          requestRefresh.push(id);
           projectRequestAttention(id, request);
         }
         if (view?.stream === stream) {
@@ -1349,7 +1431,22 @@ export function createReportBridge(
         }
         if (helperActivityStreams.get(id) === stream) helpers.unavailable(id);
       }
-      refreshRequests?.([...owner.sessions]);
+      if (refreshRequests && requestRefresh.length) {
+        // A synchronous native restart owns its replacement inventory. Do not
+        // start reads from the closing evidence before that restart is visible.
+        const source = requestSourceEpoch;
+        queueMicrotask(function refreshRetiredRequests() {
+          if (
+            source !== requestSourceEpoch ||
+            owner.generation !== startGeneration()
+          ) return;
+          try {
+            refreshRequests(requestRefresh);
+          } catch (error) {
+            log({ report: "close", stream, error });
+          }
+        });
+      }
     } catch (error) {
       log({ report: "close", stream, error });
     }
@@ -1441,23 +1538,39 @@ export function createReportBridge(
       const previous = upserts.get(id) ?? sink.index?.getMetadata(id) ??
         metadata.get(id)?.value;
       upserts.delete(id);
-      stream.sessions.delete(id);
-      metadata.delete(id);
-      retireDeletedTranscript(id);
-      pending.delete(id);
-      requestRoutes.remove(id);
+      retireSessionRoutes(id);
       if (retainRemoval) retainRemoval(id, previous);
       else sink.indexRemove(id);
     }
+    function refreshSessionRequestProjection(value: SessionMetadata): void {
+      requestRoutes.refresh(value.id, value.activityAuthority);
+      if (!pending.has(value.id as SessionID)) {
+        projectRequestAttention(
+          value.id,
+          requestState(value.id as SessionID),
+          false,
+        );
+      }
+    }
     if (input.complete?.authority === "current") {
       const rows: SessionMetadata[] = [];
+      const resetRows: SessionMetadata[] = [];
       for (const id of input.complete.ids) {
+        if (deleted.has(id)) continue;
         const row = metadata.get(id)?.value;
         if (row) rows.push(row);
+        const reported = upserts.get(id);
+        if (reported) {
+          requestRoutes.recordAuthority(id, reported.activityAuthority);
+          resetRows.push(reported);
+        }
         stream.sessions.add(id);
         upserts.delete(id);
       }
       sink.indexReset(rows);
+      for (const value of resetRows) {
+        refreshSessionRequestProjection(value);
+      }
     }
     const rows = [...upserts.values()];
     const previous = rows.map(function prior(value) {
@@ -1468,14 +1581,7 @@ export function createReportBridge(
     for (const [position, value] of rows.entries()) {
       if (!batch) sink.indexUpsert(value);
       observeMetadata?.(value, previous[position]);
-      requestRoutes.refresh(value.id, value.activityAuthority);
-      if (!pending.has(value.id as SessionID)) {
-        projectRequestAttention(
-          value.id,
-          requestState(value.id as SessionID),
-          false,
-        );
-      }
+      refreshSessionRequestProjection(value);
       if (
         previous[position] && !previous[position]?.directory && value.directory
       ) {
@@ -1483,8 +1589,26 @@ export function createReportBridge(
       }
     }
   }
+  function retireSessionRoutes(id: SessionID): void {
+    for (const stream of streams.values()) stream.sessions.delete(id);
+    metadata.delete(id);
+    retireDeletedTranscript(id);
+    pending.delete(id);
+    requestRoutes.remove(id);
+  }
+  function observeDurableRemoval(id: SessionID): void {
+    try {
+      synchronizeStart();
+      // The worker has already committed the tombstone in the index.
+      if (!deleted.has(id)) retireSessionRoutes(id);
+    } catch (error) {
+      log({ report: "durable removal", error });
+    }
+  }
   function retireDeletedTranscript(id: SessionID): void {
     deleted.add(id);
+    deletionCuts.set(id, ++position);
+    routeReads.delete(id);
     retirePageEdits(id);
     publication.sessionEnded(id, "deleted");
     publication.release(id);
@@ -1504,10 +1628,15 @@ export function createReportBridge(
   function mergeListed(items: readonly SessionMetadata[]): SessionMetadata[] {
     synchronizeStart();
     const index = sink.index;
-    if (!index) return [...items];
+    if (!index) {
+      return items.filter(function live(row) {
+        return !deleted.has(row.id);
+      });
+    }
     const rows: SessionMetadata[] = [];
     index.publicationPacket(function applyList() {
       for (const next of items) {
+        if (deleted.has(next.id)) continue;
         const previous = index.getMetadata(next.id);
         const row = mergeSessionMetadata(previous, next, true);
         if (row !== previous) {
@@ -1535,6 +1664,7 @@ export function createReportBridge(
       helperActivityStreams.set(session, streamID);
       helpers.activity(fact);
       projectActivity(fact);
+      observeAttention?.(session);
       if (state === "busy" && reply) publication.replyOpened(session, reply);
       if (state === "idle" || state === "ended") {
         repair?.terminal(session, state === "ended" ? reply : undefined);
@@ -1646,6 +1776,11 @@ export function createReportBridge(
       message.role !== "assistant" || !isAssistantTerminal(message)
     ) return;
     if (
+      attempt === undefined && start.attempt !== undefined &&
+      start.at !== undefined && message.time.completed !== undefined &&
+      message.time.completed >= start.at
+    ) return;
+    if (
       hasRestartEvidence(
         {
           attempt: start.attempt,
@@ -1687,7 +1822,24 @@ export function createReportBridge(
     session: SessionID,
     fact: MessageFact,
   ): Message {
-    const message = messageFactToMessage(session, fact);
+    const message = messageFactToMessage(
+      session,
+      fact,
+      function pagePart(part, role, now) {
+        if (
+          role === "assistant" && !fact.terminal &&
+          fact.time.completed === undefined &&
+          (part.kind === "text" || part.kind === "reasoning")
+        ) {
+          const owned = publication.part?.(session, fact.id, part.id);
+          if (
+            owned?.kind === part.kind && owned.stream?.mode === "appendable" &&
+            !owned.stream.recovering
+          ) return owned;
+        }
+        return partFactToPart(part, role, now);
+      },
+    );
     const retry = currentRetryOverCompletion(
       session,
       message,
@@ -1746,7 +1898,8 @@ export function createReportBridge(
       });
     for (const entry of rows) {
       if (
-        entry.status === "idle" || active.has(entry.id as SessionID) ||
+        entry.status === "idle" || deleted.has(entry.id) ||
+        active.has(entry.id as SessionID) ||
         ("deleted" in entry && entry.deleted)
       ) continue;
       const row = sink.index?.getMetadata(entry.id) ??
@@ -1774,11 +1927,12 @@ export function createReportBridge(
     if (!ids.length) return;
     const requested = new Set(ids);
     const signal = stream.life.signal;
+    const cut = position;
     void readOutcomes({ ids }, { signal }).then(function apply(result) {
       synchronizeStart();
       if (signal.aborted) return;
       for (const { id, terminal } of result.items) {
-        if (!requested.has(id) || !terminal) continue;
+        if (!requested.has(id) || !terminal || retiredSince(id, cut)) continue;
         const row = sink.index?.getMetadata(id) ?? metadata.get(id)?.value;
         if (!row) continue;
         projectActivity({
@@ -1790,6 +1944,9 @@ export function createReportBridge(
     }).catch(function failed(error) {
       if (!signal.aborted) log({ report: "sessions.live.outcomes", error });
     });
+  }
+  function retiredSince(id: SessionID, cut: number): boolean {
+    return deleted.has(id) || (deletionCuts.get(id) ?? 0) > cut;
   }
   function sessionBootstrap(
     bootstrapped: true | undefined,
@@ -1805,6 +1962,12 @@ export function createReportBridge(
       const stream = accept(input.stream, "sessions");
       if (!stream) return;
       const publishSessions = function publishSessions() {
+        // Only native streamed upserts may lift a deletion fence.
+        const removals = input.remove && new Set(input.remove);
+        for (const { id } of input.upsert ?? []) {
+          // An upsert in a removal packet only supplies the tombstone's route.
+          if (!removals?.has(id)) deleted.delete(id);
+        }
         sessionIndex(input, stream);
         sessionActivity(input.activity ?? [], stream, input.stream);
         reconcileCompleteActivity(input);
@@ -1886,9 +2049,27 @@ export function createReportBridge(
       identity,
       text: fact.text ?? "",
       open: false,
+      repaired: mode === "full-point" && !ended,
       applied: new Map(),
     });
     return projectedPart;
+  }
+  function ensureTrackedParts(
+    session: SessionID,
+    fact: MessageFact,
+    view: Transcript,
+  ): void {
+    const message = messageFactToMessage(session, fact);
+    if (message.role !== "assistant") return;
+    const terminal = isAssistantTerminal(message);
+    const mode = terminal ? "terminal" : "live";
+    for (let i = 0; i < fact.parts.length; i++) {
+      const part = message.parts[i];
+      if (part.kind !== "text" && part.kind !== "reasoning") continue;
+      const id = key(fact.id, fact.parts[i].id);
+      if (view.parts.has(id)) continue;
+      track(session, view, fact.id, fact.parts[i], part, mode);
+    }
   }
   function knownMessages(session: SessionID): Map<string, KnownMessage> {
     let known = messages.get(session);
@@ -1967,6 +2148,9 @@ export function createReportBridge(
             const id = item.id;
             if (!current() || owner.pending.get(id) !== edit) continue;
             if (!edit.applied) {
+              const versionBefore = messageVersions.get(
+                messageVersionKey(session, id),
+              ) ?? 0;
               let fact: MessageFact | undefined;
               try {
                 fact = readRepair
@@ -1980,7 +2164,12 @@ export function createReportBridge(
               }
               signal?.throwIfAborted();
               if (!current() || owner.pending.get(id) !== edit) continue;
-              if (!edit.applied) {
+              const versionAfter = messageVersions.get(
+                messageVersionKey(session, id),
+              ) ?? 0;
+              if (versionAfter !== versionBefore) {
+                edit.applied = true;
+              } else if (!edit.applied) {
                 if (fact?.id === id) {
                   const view = transcripts.get(session)!;
                   edit.applied = publishMessage(
@@ -2106,6 +2295,15 @@ export function createReportBridge(
     helpers.links(id, []);
   }
 
+  function acquireViewer(id: SessionID): void {
+    if (!streams.size || !suspended.has(id)) return;
+    for (const [key, part] of transcripts.get(id)?.parts ?? []) {
+      if (!part.open) continue;
+      const [messageID, partID]: [string, string] = JSON.parse(key);
+      repair?.request(id, messageID, partID, true);
+    }
+  }
+
   async function stopTranscript(): Promise<void> {
     retirePageEdits();
     await repair?.stop();
@@ -2160,14 +2358,58 @@ export function createReportBridge(
     );
   }
 
-  function applyRepair(session: SessionID, fact: MessageFact): boolean {
+  function resolveGap(view: Transcript, message: string, part?: string): void {
+    if (part !== undefined) {
+      if (!view.blockedGaps.delete(key(message, part))) return;
+    } else {
+      let removed = false;
+      const prefix = `[${JSON.stringify(message)},`;
+      for (const id of view.blockedGaps) {
+        if (id.startsWith(prefix)) {
+          view.blockedGaps.delete(id);
+          removed = true;
+        }
+      }
+      if (!removed) return;
+    }
+    if (!view.unkeyedInvalid && view.blockedGaps.size === 0) {
+      view.invalid = false;
+    }
+  }
+
+  function applyRepair(
+    session: SessionID,
+    fact: MessageFact,
+    parts?: ReadonlySet<string>,
+  ): boolean | "pending" {
     const view = transcripts.get(session);
     if (
-      !view || suspended.has(session) || deleted.has(session) ||
+      !view || (!parts && suspended.has(session)) || deleted.has(session) ||
       !publication.subscribed(session)
     ) return false;
-    if (!publishMessage(session, fact, view, true)) return false;
+    if (!publishMessage(session, fact, view, true, false, undefined, parts)) {
+      return false;
+    }
+    if (
+      parts && fact.role === "assistant" && !fact.terminal &&
+      fact.time.completed === undefined
+    ) {
+      const covered = new Set(fact.parts.map(function identity(part) {
+        return part.id;
+      }));
+      const missing: string[] = [];
+      for (const id of parts) {
+        if (covered.has(id)) view.blockedGaps.delete(key(fact.id, id));
+        else missing.push(id);
+      }
+      if (missing.length) {
+        for (const id of missing) view.blockedGaps.add(key(fact.id, id));
+        return "pending";
+      }
+    }
     view.invalid = false;
+    view.unkeyedInvalid = false;
+    view.blockedGaps.clear();
     return true;
   }
   function publishMessage(
@@ -2177,12 +2419,16 @@ export function createReportBridge(
     repairing = false,
     fromSnapshot = false,
     replacing?: MessageFact,
+    repairedParts?: ReadonlySet<string>,
   ): boolean {
     const known = knownMessages(session);
     if (
       !replacing && fact.revision !== undefined &&
       fact.revision === known.get(fact.id)?.revision
-    ) return false;
+    ) {
+      if (!repairing) ensureTrackedParts(session, fact, view);
+      return false;
+    }
     const message = messageFactToMessage(session, fact);
     if (message.role !== "context" && message.agent !== undefined) {
       const color = agentColor?.(session, message.agent);
@@ -2279,6 +2525,20 @@ export function createReportBridge(
         upsert,
         fromSnapshot || !isCompactionDelta(message, known.has(message.id)),
       );
+      if (repairedParts && message.role === "assistant") {
+        for (const part of message.parts) {
+          if (
+            repairedParts.has(part.id) &&
+            (part.kind === "text" || part.kind === "reasoning")
+          ) {
+            publishTranscript(session, {
+              op: "part.upsert",
+              messageID: message.id,
+              part,
+            });
+          }
+        }
+      }
     }
     if (message.parts.length || replacing) {
       const { id, sourceOrder, time: { created } } = message;
@@ -2292,7 +2552,13 @@ export function createReportBridge(
     for (const part of message.parts) {
       settleTrackedPart(session, view, message.id, part.id);
     }
-    if (terminal && !repairing) repair?.terminal(session, fact.id);
+    if (terminal && !repairing) {
+      if (fact.parts.length) {
+        repair?.supersede(session, fact.id);
+        resolveGap(view, fact.id);
+      }
+      repair?.terminal(session, fact.id);
+    }
     const parts = replacing
       ? new Set<string>()
       : known.get(message.id)?.parts ?? new Set<string>();
@@ -2315,6 +2581,8 @@ export function createReportBridge(
     resumeTranscript(input.session, view, input.snapshot);
     repair?.release(input.session);
     view.invalid = false;
+    view.unkeyedInvalid = false;
+    view.blockedGaps.clear();
     view.snapshot = true;
     const range = snapshotRange(input.snapshot);
     const included = new Map(input.snapshot.messages.map(function parts(fact) {
@@ -2342,6 +2610,7 @@ export function createReportBridge(
     }, view);
     publication.checkpoint(input.session);
     for (const fact of input.snapshot.messages) {
+      bumpMessageVersion(input.session, fact.id);
       publishMessage(input.session, fact, view, false, true);
     }
     helpers.confirm(input.session);
@@ -2353,7 +2622,18 @@ export function createReportBridge(
       }),
     );
     for (const fact of input.upsert?.messages ?? []) {
-      publishMessage(input.session, fact, view);
+      bumpMessageVersion(input.session, fact.id);
+      if (publishMessage(input.session, fact, view)) {
+        const terminal = fact.role === "assistant" &&
+          (fact.terminal === true || fact.time.completed !== undefined);
+        if (!terminal) {
+          for (const part of fact.parts) {
+            repair?.supersede(input.session, fact.id, part.id);
+            resolveGap(view, fact.id, part.id);
+          }
+          repair?.checkpoint(input.session, fact);
+        }
+      }
     }
     for (const { message, part } of input.upsert?.parts ?? []) {
       const previous = messages.get(input.session)?.get(message);
@@ -2361,6 +2641,7 @@ export function createReportBridge(
         part.revision !== undefined &&
         part.revision === previous?.revisions?.get(part.id)
       ) continue;
+      bumpMessageVersion(input.session, message);
       const body = partFactToPart(part, previous?.role, now());
       const projected =
         previous?.role === "user" || previous?.role === "context"
@@ -2387,6 +2668,8 @@ export function createReportBridge(
         },
       );
       settleTrackedPart(input.session, view, message, part.id);
+      repair?.supersede(input.session, message, part.id);
+      resolveGap(view, message, part.id);
       helpers.part(input.session, message, part, part.id);
       const known = knownMessages(input.session);
       const owner = known.get(message) ??
@@ -2397,6 +2680,9 @@ export function createReportBridge(
       known.set(message, owner);
     }
     for (const { message, part } of input.remove?.parts ?? []) {
+      bumpMessageVersion(input.session, message);
+      repair?.supersede(input.session, message, part);
+      resolveGap(view, message, part);
       view.parts.delete(key(message, part));
       view.settling.delete(key(message, part));
       publishTranscript(input.session, {
@@ -2410,6 +2696,9 @@ export function createReportBridge(
       liveHelperLinks(input.session, message, [], part);
     }
     for (const message of input.remove?.messages ?? []) {
+      bumpMessageVersion(input.session, message);
+      repair?.supersede(input.session, message);
+      resolveGap(view, message);
       for (const id of view.parts.keys()) {
         if (id.startsWith(`[${JSON.stringify(message)},`)) {
           view.parts.delete(id);
@@ -2465,18 +2754,20 @@ export function createReportBridge(
       const partKey = key(append.message, append.part);
       const part = view.parts.get(partKey);
       if (part?.applied.get(append.offset) === append.text) continue;
-      if (
-        part && !endedParts.get(session)?.has(partKey) &&
-        append.offset === (part.open ? part.text.length : 0)
-      ) {
-        if (!part.open) {
+      const admission = part && !endedParts.get(session)?.has(partKey)
+        ? admitAppendOffset(part, append.offset)
+        : undefined;
+      if (part && admission) {
+        if (admission !== "append") {
+          const base = admission === "continue" ? part.text : "";
+          const combined = base + append.text;
           const seed = publication.open(
             session,
             append.message,
             part.identity,
-            append.text,
+            combined,
           );
-          part.text = "";
+          part.text = base;
           publishTranscript(session, {
             op: "part.upsert",
             messageID: append.message,
@@ -2486,9 +2777,11 @@ export function createReportBridge(
           !publication.append(session, append.message, append.part, append.text)
         ) {
           view.invalid = true;
+          view.unkeyedInvalid = true;
         }
         if (!view.invalid) {
           part.open = true;
+          part.repaired = false;
           part.applied.set(append.offset, append.text);
           part.text += append.text;
           continue;
@@ -2504,6 +2797,7 @@ export function createReportBridge(
       // No previous identity is an unknown transcript change (G4). Match
       // existing recovery rather than assuming a text/reasoning kind from an ID.
       view.invalid = true;
+      view.blockedGaps.add(partKey);
       transcriptInvalid(session);
       repair?.request(session, append.message, append.part);
       log({ report: "transcript.append", stream: view.stream, session });
@@ -2571,6 +2865,10 @@ export function createReportBridge(
         messageID: message,
         part: finished,
       });
+      if (canonical) {
+        repair?.supersede(session, message, part);
+        resolveGap(view, message, part);
+      }
       view.settling.delete(id);
       tracked.open = false;
     }
@@ -2585,7 +2883,7 @@ export function createReportBridge(
     if (failure) {
       publication.publish(session, {
         op: "session.error",
-        errorState: structuredClone(failure),
+        errorState: omitUndefined(failure),
         error: sessionErrorMessage(failure),
       });
     }
@@ -2664,10 +2962,14 @@ export function createReportBridge(
         ...reportedReverts.get(fact.id),
       };
     }
-    if (reverts.observe(fact.id, fact.revert, "pull", false)) {
-      sink.invalidate(publication.invalidate(fact.id));
-    }
+    observePageRevert(fact, false);
     return fact;
+  }
+  function observePageRevert(fact: SessionFact, held: boolean) {
+    if (!reverts.observe(fact.id, fact.revert, "pull", held)) return;
+    const invalidation = publication.invalidate(fact.id);
+    sink.invalidate(invalidation);
+    return invalidation.version;
   }
   function transcriptDelivered(
     session: SessionID,
@@ -2698,7 +3000,10 @@ export function createReportBridge(
       const stream = accept(input.stream, "transcript");
       const { session } = input;
       if (!stream || deleted.has(session)) return;
-      observeTranscript?.(input);
+      observeTranscript?.(
+        input,
+        sink.index?.getMetadata(session) ?? metadata.get(session)?.value,
+      );
       stream.sessions.add(session);
       let view = transcripts.get(session);
       const replace = view !== undefined && view.stream !== input.stream;
@@ -2721,6 +3026,8 @@ export function createReportBridge(
           parts: new Map(kept),
           settling: new Map(),
           invalid: false,
+          unkeyedInvalid: false,
+          blockedGaps: new Set(),
           snapshot: false,
         };
         transcripts.set(session, view);
@@ -2736,7 +3043,18 @@ export function createReportBridge(
         publication.replyEnded(session, reply);
       }
       for (const { message, part } of input.repair ?? []) {
-        repair?.request(session, message, part);
+        repair?.requestReported(session, message, part);
+      }
+      for (const { message, lastOutput } of input.clocks ?? []) {
+        if (!Number.isFinite(lastOutput)) continue;
+        publishTranscript(session, {
+          op: "message.clock",
+          messageID: message,
+          lastOutput,
+        });
+      }
+      if (input.metadataIncomplete) {
+        publishTranscript(session, { op: "stream.reconcile" });
       }
       // A staged tail also trims held rows. Cut once before publishing the
       // matching state so its event uses the post-invalidation clock.
@@ -2746,6 +3064,7 @@ export function createReportBridge(
         !input.state?.cleared?.includes("revert");
       if (stagedTail) {
         view.invalid = true;
+        view.unkeyedInvalid = true;
         transcriptInvalid(session, input.invalid);
       }
       transcriptState(input, stagedTail);
@@ -2755,6 +3074,7 @@ export function createReportBridge(
           captureEdit(session, input.stream, input.invalid.from))
       ) {
         view.invalid = true;
+        view.unkeyedInvalid = true;
         transcriptInvalid(session, input.invalid);
       }
       transcriptDelivered(session, input.delivered ?? []);
@@ -2926,14 +3246,18 @@ export function createReportBridge(
     stream: StreamID | undefined,
   ): void {
     const index = sink.index;
-    if (!readSession || !index || !stream || !streams.has(stream)) return;
+    if (
+      !readSession || !index || !stream || !streams.has(stream) ||
+      deleted.has(session)
+    ) return;
+    const streamID = stream;
     const missing = [session, ...index.ancestors(session)].find(
       function missingRow(id) {
         const row = index.getMetadata(id);
         return !row || id === session && !row.directory;
       },
     );
-    if (!missing) return;
+    if (!missing || deleted.has(missing)) return;
     const earlier = routeReads.get(missing);
     if (earlier?.task || earlier && earlier.after > now()) return;
     const attempt = {
@@ -2944,15 +3268,24 @@ export function createReportBridge(
     const signal = routes.signal;
     routeReads.set(missing, attempt);
     attempt.task = Promise.resolve().then(function readMissing() {
-      return readSession(missing as SessionID, signal);
-    }).then(function admit(fact) {
       if (
-        signal.aborted || !accept(stream!, "request-route") ||
+        signal.aborted || startGeneration() !== generation ||
+        !streams.has(streamID) || routeReads.get(missing) !== attempt ||
+        deleted.has(session) || deleted.has(missing)
+      ) return;
+      return readSession(missing as SessionID, signal);
+    }).then(function applyRoute(fact) {
+      if (!fact || signal.aborted) return;
+      const owner = accept(streamID, "request-route");
+      if (
+        !owner || routeReads.get(missing) !== attempt || deleted.has(missing) ||
         fact.id !== missing
       ) return;
-      sessions({ stream: stream!, upsert: [fact] });
+      index.publicationPacket(function publishRoute() {
+        sessionIndex({ stream: streamID, upsert: [fact] }, owner);
+      });
     }).catch(function routeFailed(error) {
-      if (!signal.aborted) {
+      if (!signal.aborted && routeReads.get(missing) === attempt) {
         log({ report: "request-route", session: missing as SessionID, error });
       }
     }).finally(function settleRoute() {
@@ -2968,11 +3301,16 @@ export function createReportBridge(
     });
   }
 
-  function listRequestViews(session: string): RequestUpsert[] {
+  function listRequestViews(session?: string): RequestUpsert[] {
     synchronizeStart();
     const index = sink.index;
+    const ids = session === undefined
+      ? [...pending.keys()]
+      : index
+      ? index.descendants(session)
+      : [session];
     const result: RequestUpsert[] = [];
-    for (const id of index ? index.descendants(session) : [session]) {
+    for (const id of ids) {
       if (
         index &&
         (!index.getMetadata(id)?.directory || index.snapshotEntry(id)?.deleted)
@@ -2985,6 +3323,30 @@ export function createReportBridge(
       }
     }
     return result;
+  }
+
+  function uncoveredRequestSessions(
+    session: string,
+    kind: RequestView,
+  ): SessionID[] {
+    synchronizeStart();
+    const index = sink.index;
+    const ids = index
+      ? new Set([session, ...index.descendants(session)])
+      : [session];
+    const uncovered: SessionID[] = [];
+    for (const id of ids) {
+      if (index?.snapshotEntry(id)?.deleted) continue;
+      if (index && id !== session && !index.getMetadata(id)?.directory) {
+        continue;
+      }
+      const state = pending.get(id as SessionID);
+      const covered = state
+        ? requestIsCurrent(state, kind)
+        : initialRequestCoverage(declaredRequestKinds.has(kind)) === "current";
+      if (!covered) uncovered.push(id as SessionID);
+    }
+    return uncovered;
   }
 
   /** Typed absence needs complete coverage: every session in the scope is
@@ -3115,10 +3477,20 @@ export function createReportBridge(
     }
   }
 
+  async function listQuestions(
+    session: SessionID,
+    signal?: AbortSignal,
+  ): Promise<QuestionRequest[]> {
+    await refreshQuestions(session, signal);
+    return listRequestViews(session).flatMap(function question(op) {
+      return op.op === "question.upsert" ? [omitUndefined(op.request)] : [];
+    });
+  }
+
   function requests(report: RequestsReport): void {
     try {
       const stream = accept(report.stream, "requests");
-      if (!stream) return;
+      if (!stream || deleted.has(report.session)) return;
       const input = declaredRequestReport(report);
       if (!input) return;
       const { session } = input;
@@ -3164,7 +3536,8 @@ export function createReportBridge(
           if (
             complete.kind !== undefined && op.op !== `${complete.kind}.upsert`
           ) continue;
-          if (state.live.get(key)?.stream !== input.stream) {
+          const prior = state.live.get(key)?.stream;
+          if (prior && prior !== input.stream && streams.has(prior)) {
             if (!ids.has(op.request.id)) {
               retireLivePermission(state, key, input.stream);
             }
@@ -3179,6 +3552,7 @@ export function createReportBridge(
       }
       if (state.present.size) acquireRequestRoute(session, input.stream);
       projectRequestAttention(session, state);
+      if (input.upsert?.length) observeAttention?.(session);
       if (formChanged) formsChanged?.();
     } catch (error) {
       log({
@@ -3286,7 +3660,10 @@ export function createReportBridge(
     try {
       synchronizeStart();
       const cut = cuts.get(token);
-      if (!cut || session !== cut.session || cut.generation !== generation) {
+      if (
+        !cut || session !== cut.session || cut.generation !== generation ||
+        retiredSince(session, cut.position)
+      ) {
         return;
       }
       const state = requestState(session);
@@ -3569,6 +3946,9 @@ export function createReportBridge(
       if (authority === "current") {
         for (const fact of input.directories?.items ?? []) {
           if (scope === undefined || scope.includes(fact.directory)) {
+            if (!fact.populationUnknown && fact.sessions > 0) {
+              observeProjectPopulation?.(fact.directory);
+            }
             sink.projectDirectoryAuthority?.(
               fact.directory,
               fact.populationUnknown ? "unknown" : "current",
@@ -3613,16 +3993,21 @@ export function createReportBridge(
     applyPulledRequests,
     deliveryFor,
     requestViews: listRequestViews,
+    uncoveredRequestSessions,
+    listQuestions,
     requestsCovered,
     refreshQuestions,
     mergeListed,
+    observeDurableRemoval,
     hasTranscriptSnapshot,
     capturePageEdits,
     projectHeldPageMessage,
     recovery,
     releaseViewer,
+    acquireViewer,
     stopTranscript,
     observeSessionRevert,
+    observePageRevert,
     attachHelpers,
     messageQuestions,
   };

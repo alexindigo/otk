@@ -14,6 +14,7 @@ import {
 import type {
   MessageFact,
   MessagePageFacts,
+  QuestionStepFact,
   SessionAgentFact,
   SessionID,
 } from "@otk/contract";
@@ -30,7 +31,7 @@ export class PageQuestionCut {
   constructor(
     facts: readonly MessageFact[],
     readonly reported: (message: Message) => Questions,
-    readonly native?: MessagePageFacts["questionSteps"],
+    readonly native?: readonly QuestionStepFact[],
   ) {
     for (const fact of facts) this.#steps.set(fact.id, fact.questions);
   }
@@ -40,19 +41,31 @@ export class PageQuestionCut {
     this.#steps.set(message.id, this.reported(message));
   }
 
-  turns(items: readonly Message[]): MessagePage["questionTurns"] {
-    if (this.native) {
+  turns(
+    items: readonly Message[],
+    native = this.native,
+  ): MessagePage["questionTurns"] {
+    if (native?.length) {
       const visible = new Set(items.map(function id(item) {
         return item.id;
       }));
-      return questionTurnBoundaries(this.native.flatMap((step) => {
+      const nativeIDs = new Set(native.map(function id(step) {
+        return step.messageID;
+      }));
+      const retained = native.flatMap((step) => {
         if (!this.#steps.has(step.messageID)) return [step];
         if (!visible.has(step.messageID)) return [];
-        const latest = this.#replaced.has(step.messageID)
-          ? this.#steps.get(step.messageID) ?? step
-          : step;
-        return [latest];
-      }));
+        if (!this.#replaced.has(step.messageID)) return [step];
+        const replacement = this.#steps.get(step.messageID);
+        return replacement ? [replacement] : [];
+      });
+      return questionTurnBoundaries([
+        ...retained,
+        ...items.flatMap((item) => {
+          const step = !nativeIDs.has(item.id) && this.#steps.get(item.id);
+          return step ? [step] : [];
+        }),
+      ]);
     }
     const steps: NonNullable<Questions>[] = [];
     for (const item of items) {
@@ -174,6 +187,24 @@ export function attachPageHelpers(
   });
 }
 
+/** A cold page identifies child references without opening or reading them. */
+export function pageHelperSummaries(
+  page: MessagePage,
+  known: (child: SessionID) => MessagePage["helpers"][string] | undefined,
+): void {
+  const summaries: MessagePage["helpers"] = {};
+  for (
+    const { child } of pageHelperLinks(page.sessionID as SessionID, page.items)
+  ) {
+    summaries[child] = known(child) ?? {
+      state: "unavailable",
+      revision: 0,
+      progress: { state: "unavailable" },
+    };
+  }
+  attachPageHelpers(page, summaries);
+}
+
 export function enrichPageTurns(
   page: MessagePage,
   summaries: Partial<
@@ -202,6 +233,18 @@ export function pageTurnBoundaries(
   return turns;
 }
 
+export function reportedAgentColors(
+  visible: ReadonlySet<string> | undefined,
+  agents: readonly SessionAgentFact[],
+): Record<string, AgentColor> {
+  return Object.fromEntries(agents.flatMap(function color({ id, color }) {
+    return (visible === undefined || visible.has(id)) && color &&
+        (color === "accent" || color === "secondary" || color.startsWith("#"))
+      ? [[id, color as AgentColor]]
+      : [];
+  }));
+}
+
 export function pageAgentColors(
   items: readonly Message[],
   agents: readonly SessionAgentFact[],
@@ -209,12 +252,7 @@ export function pageAgentColors(
   const visible = new Set(items.flatMap(function agent(message) {
     return "agent" in message && message.agent ? [message.agent] : [];
   }));
-  return Object.fromEntries(agents.flatMap(function color({ id, color }) {
-    return visible.has(id) && color &&
-        (color === "accent" || color === "secondary" || color.startsWith("#"))
-      ? [[id, color as AgentColor]]
-      : [];
-  }));
+  return reportedAgentColors(visible, agents);
 }
 
 /** A captured header can predate the native proof of its causal parent. */

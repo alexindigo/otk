@@ -87,7 +87,10 @@ export async function callAction<T>(
   try {
     return await run({
       ...effect,
-      key: operation && { key: operation.intent },
+      key: operation && {
+        key: operation.intent,
+        ...(operation.origin ? { origin: operation.origin } : {}),
+      },
       async beforeEffect() {
         await effect.beforeEffect();
         signal.throwIfAborted();

@@ -15,7 +15,11 @@ import {
   processStorage,
 } from "@otk/store";
 import { selectDigestProvider, type WorkerDigestSink } from "./providers.ts";
-import { reconcileProjectEvidence } from "@otk/harness";
+import { helperObservation } from "./helper-observation.ts";
+import {
+  persistedProjectIdentities,
+  reconcileProjectEvidence,
+} from "@otk/harness";
 import type {
   NativeReadLane,
   ProviderReadCodec,
@@ -65,6 +69,7 @@ import {
   currentInstanceInventory,
   missingReaderSessions,
 } from "./reader-inventory.ts";
+import { ReaderCommitCoordinator } from "./reader-commit.ts";
 
 let progress: DigestProgress | undefined;
 let diagnostics = false;
@@ -89,6 +94,7 @@ let contractReader: ReaderExecution | undefined;
 let startReaderInventory: ((readyEdge?: boolean) => void) | undefined;
 let readerInventoryLifetime: AbortController | undefined;
 let readerReady = false;
+let helperOnMessages = false;
 let readerMembers: ReadonlySet<string>;
 let readerStorage: ReturnType<typeof openInstanceStorage> | undefined;
 let readCodecs: ProviderReadCodecs = {};
@@ -167,6 +173,8 @@ function nativeWait<T>(
     : readiness;
 }
 let inventoryRevision = 0, inventoryComplete = 0;
+let observedDuringScan: Set<string> | undefined;
+let commitCoordinator: ReaderCommitCoordinator | undefined;
 let starting: Promise<void> | undefined;
 let batches: DigestBatch | undefined;
 let cachedReplay:
@@ -277,9 +285,9 @@ async function publishRead<K extends keyof ProviderReadKinds>(
   if (!codec || message.kind !== "reader.foreground" && !hosted && !reader) {
     throw new Error("Provider read not selected");
   }
-  function legacy() {
+  function legacy(input = message.input) {
     if (!reader) throw new Error("Legacy provider read not selected");
-    return reader(message.input, signal);
+    return reader(input, signal);
   }
   const turn = execution.getStore()!.turn;
   async function readMember(input: ReaderReadInput) {
@@ -288,22 +296,43 @@ async function publishRead<K extends keyof ProviderReadKinds>(
     }
     return await contractReader.read(input, signal, turn);
   }
+  async function readProvider(input: ProviderReadKinds[K]["input"]) {
+    return hosted
+      ? await readProviderMember(
+        message.kind,
+        input,
+        async function read(request) {
+          const value = await contractReader!.read(request, signal, turn);
+          if (!value.served) {
+            throw new Error("Reader did not serve declared member");
+          }
+          return value.value;
+        },
+        () => legacy(input),
+      )
+      : await legacy(input);
+  }
   const value = message.kind === "reader.foreground"
     ? await readMember(message.input as ReaderReadInput)
-    : hosted
-    ? await readProviderMember(
-      message.kind,
-      message.input,
-      async function read(input) {
-        const value = await contractReader!.read(input, signal, turn);
-        if (!value.served) {
-          throw new Error("Reader did not serve declared member");
-        }
-        return value.value;
-      },
-      legacy,
+    : message.kind === "identity.batch" &&
+        (message.input as ProviderReadKinds["identity.batch"]["input"])
+          .persistedFirst
+    ? await persistedProjectIdentities(
+      db!.connection,
+      (message.input as ProviderReadKinds["identity.batch"]["input"]).ids,
+      policy.batch,
+      (missing) =>
+        readProvider(
+          {
+            ...(message.input as ProviderReadKinds["identity.batch"]["input"]),
+            ids: [...missing],
+            persistedFirst: false,
+          } as ProviderReadKinds[K]["input"],
+        ) as Promise<
+          ProviderReadKinds["identity.batch"]["result"]
+        >,
     )
-    : await legacy();
+    : await readProvider(message.input);
   signal.throwIfAborted();
   execution.getStore()?.publishing?.();
   const chunks = codec.chunks(
@@ -558,6 +587,7 @@ async function admitCatalog(
       ) => [row.id, row]),
     );
     for (const entry of chunk) {
+      observedDuringScan?.add(entry.id);
       const row = saved.get(entry.id);
       progress?.row(
         entry.id,
@@ -680,6 +710,7 @@ async function start(
   }, 1000);
   try {
     const selected = selectDigestProvider(message.provider, message.native);
+    helperOnMessages = selected.helperOnMessages ?? false;
     readerMembers = new Set(message.readerMembers ?? selected.readerMembers);
     readCodecs = selected.reads;
     isolatedReads = selected.isolatedReads;
@@ -690,9 +721,12 @@ async function start(
           sql: providerDb!.connection,
           placements: db!.connection,
           transaction: function transactReader(callback) {
-            return db!.transaction(function lockProjection() {
-              return providerDb!.transaction(callback);
-            });
+            return commitCoordinator!.transact(
+              callback,
+              function invalidateUncommitted(sessionID) {
+                sink!.invalidate(sessionID, 0);
+              },
+            );
           },
           read: (id) => {
             const row = store!.summary([id])[0];
@@ -720,8 +754,11 @@ async function start(
               after = rows.at(-1)!.id;
             }
           },
-          write: (metadata, delta, checkpoint) =>
-            write(store!, selected.key, metadata, delta, checkpoint),
+          write: (metadata, delta, checkpoint) => {
+            observedDuringScan?.add(metadata.id);
+            commitCoordinator?.recordWrite(metadata.id);
+            return write(store!, selected.key, metadata, delta, checkpoint);
+          },
           publish,
           publishAll,
           diagnostic: (sessionID, error) =>
@@ -807,6 +844,11 @@ async function start(
       wait,
     );
     store = new DigestStore(db);
+    commitCoordinator = new ReaderCommitCoordinator(
+      db,
+      providerDb,
+      selected.key,
+    );
     // A prior owner reported failed storage. Opening an existing database is a
     // read, so do not publish healthy until this replacement commits a probe.
     if (message.storageRecovery) {
@@ -830,6 +872,9 @@ async function start(
     ({ sink, legacyReaders } = create());
     connection = message.connection ?? 0;
     sink.connection(connection);
+    commitCoordinator.reconcile(function reconcileUncommitted(sessionID) {
+      sink!.invalidate(sessionID, 0);
+    });
     const selectedSink = sink;
     const dataDir = providerAreaPath(message.statePath, selected.key);
     let discovered: SessionMetadata[] = [];
@@ -841,6 +886,7 @@ async function start(
     let scanCursor: string | undefined;
     let initialScan = !!message.managedReader &&
       !!selectedSink.readerInitialScan;
+    let terminalsComplete = false;
     let discoveryScan = false;
     let readerWake = 0, readerDrained = 0;
     contractReader = new ReaderExecution(
@@ -868,6 +914,15 @@ async function start(
               if (row.activity) delete row.activity.delivered;
             }
           }
+          if (
+            input.complete?.authority === "current" &&
+            input.complete.scope &&
+            typeof input.complete.scope === "object" &&
+            "kind" in input.complete.scope &&
+            input.complete.scope.kind === "terminals"
+          ) {
+            terminalsComplete = true;
+          }
           completeInventory = currentInstanceInventory(input.complete);
         },
         sourceChanged() {
@@ -893,6 +948,7 @@ async function start(
     const commitCompleteInventory = async function commitCompleteInventory(
       present: ReadonlySet<string>,
       cut: Map<string, number>,
+      observed: ReadonlySet<string> | undefined,
       signal: AbortSignal,
     ): Promise<void> {
       const ids = [...cut.keys()];
@@ -902,6 +958,7 @@ async function start(
           present,
           cut,
           store!.summary(ids.slice(offset, offset + policy.batch)),
+          observed,
         );
         if (missing.length) {
           store!.markDeleted(missing, Date.now(), "provider");
@@ -925,6 +982,7 @@ async function start(
             discovered = [];
             completeInventory = undefined;
             if (reconcileRetained && scanCursor === undefined) {
+              observedDuringScan = new Set();
               inventoryCut = await captureInventoryCut(signal);
             }
             const { cursor, done: complete } = await contractReader!.scan(
@@ -937,9 +995,11 @@ async function start(
               await commitCompleteInventory(
                 completeInventory,
                 inventoryCut,
+                observedDuringScan,
                 signal,
               );
               inventoryCut = undefined;
+              observedDuringScan = undefined;
             }
             const entries = discovered;
             await admitCatalog(entries, signal, {
@@ -969,6 +1029,7 @@ async function start(
       const admitted = connection;
       const wake = readerWake;
       const startup = initialScan;
+      let failed = false;
       void scheduler!.execute(
         (signal, turn) =>
           execution.run({ signal, turn }, async () => {
@@ -1022,6 +1083,7 @@ async function start(
         signal,
         "attention",
       ).catch(function initialScanFailed(error) {
+        failed = true;
         if (!signal.aborted) {
           post({
             t: "error",
@@ -1035,9 +1097,10 @@ async function start(
         if (readerInventoryLifetime === owner) {
           readerInventoryLifetime = undefined;
         }
-        // A disconnected generation will be joined and replaced, not resumed.
-        if (!signal.aborted) {
-          if (startup) {
+        // A disconnected generation is never resumed; start a fresh drain if a
+        // readiness-only reconnect arrived while this aborted owner was unwinding.
+        if (!signal.aborted && !failed) {
+          if (startup && terminalsComplete) {
             initialScan = false;
             post({
               t: "reader.initial.complete",
@@ -1045,9 +1108,11 @@ async function start(
               id: 0,
               connection: admitted,
             });
-          } else readerDrained = wake;
-          drainReaderInventory();
+          } else if (!startup) readerDrained = wake;
+          if (!initialScan || readerWake !== wake) drainReaderInventory();
           scheduler?.discoveryChanged();
+        } else if (signal.aborted && readerReady && !lifetime.signal.aborted) {
+          drainReaderInventory();
         }
       });
     };
@@ -1297,9 +1362,15 @@ function handle(message: ToWorker): void {
     startReaderInventory?.(true);
     return;
   }
-  if (message.t === "reader.disconnected") {
+  if (
+    message.t === "reader.disconnected" || message.t === "reader.connecting"
+  ) {
     readerReady = false;
     readerInventoryLifetime?.abort();
+    if (message.t === "reader.connecting" && message.connection > connection) {
+      connection = message.connection;
+      sink.connection(connection);
+    }
     return;
   }
   if (message.t === "reader.storage.changed") {
@@ -1436,6 +1507,7 @@ function handle(message: ToWorker): void {
               }
               db!.transaction(() => {
                 for (const dirty of message.sessions) {
+                  observedDuringScan?.add(dirty.sessionID);
                   if (dirty.reason === "delivery") continue;
                   let row = store!.summary([dirty.sessionID])[0];
                   if (!row && dirty.metadata?.id === dirty.sessionID) {
@@ -1446,13 +1518,16 @@ function handle(message: ToWorker): void {
                     });
                     row = store!.summary([dirty.sessionID])[0];
                   }
-                  if (
-                    dirty.reason === "helper" || dirty.reason === "helper-hint"
-                  ) {
+                  const helper = helperObservation(
+                    helperOnMessages,
+                    dirty.reason,
+                    row,
+                  );
+                  if (helper) {
                     if (
                       sink!.requestHelper(
                         dirty.sessionID,
-                        dirty.reason === "helper",
+                        helper === "changed",
                       )
                     ) {
                       const identity = {
@@ -1464,16 +1539,20 @@ function handle(message: ToWorker): void {
                         interruptible: true,
                       };
                       if (
-                        dirty.reason !== "helper-hint" ||
+                        helper === "changed" ||
                         !scheduler!.promote(identity, "visible")
                       ) {
                         scheduler!.enqueue(
                           identity,
                           "visible",
-                          dirty.reason === "helper" ? dirty : undefined,
+                          helper === "changed" ? dirty : undefined,
                         );
                       }
                     }
+                  }
+                  if (
+                    dirty.reason === "helper" || dirty.reason === "helper-hint"
+                  ) {
                     if (!row) inventoryRevision++;
                     continue;
                   }

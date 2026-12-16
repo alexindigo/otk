@@ -1,25 +1,148 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { OpencodeV1Config } from "./config.ts";
-import {
-  boundImageResponse,
-  HarnessError,
-  markSessionNotFound,
-  type NativeReadLane,
-  type WaitForNativeRead,
-} from "@otk/harness";
+import type {
+  Call,
+  ContractFailure,
+  Operation,
+  PublicFailureFact,
+} from "@otk/contract";
 import {
   errorMessage,
-  type FailureCause,
+  type FailureFacts,
+  NativeError,
+  NativeOperationFailure,
   publicFailureReason,
-} from "@otk/protocol";
+} from "./native-failures.ts";
 import { finiteResponse } from "./finite-response.ts";
-import { NativeReadiness } from "./readiness.ts";
-import { requestFailureFacts } from "./request-failure.ts";
 import {
-  type OperationContext,
-  OperationFailure,
-  type PublicFailure,
-} from "@otk/protocol";
+  NativeReadiness,
+  type NativeReadLane,
+  type WaitForNativeRead,
+} from "./readiness.ts";
+import { requestFailureFacts } from "./request-failure.ts";
+
+/** Native writes borrow the host's cancellation, progress, and checkpoints. */
+export interface NativeOperation {
+  readonly signal: AbortSignal;
+  readonly key?: { key: string; origin?: Operation["origin"] };
+  progress(value: { phase: "running"; code: "prompt-attempted" }): void;
+  beforeEffect(): Promise<void>;
+  beforePrompt?(): Promise<void>;
+  checkpoint(
+    kind: string,
+    receipt: {
+      kind: "session-boundary";
+      value: { sessionID: string; messageID: string | null };
+    },
+  ): Promise<void>;
+  wait?<T>(readiness: Promise<T>): Promise<T>;
+}
+
+export function refuseAction(code: string, reason: string): never {
+  throw new NativeOperationFailure("rejected", code, undefined, { reason });
+}
+
+export function unknownAction(code: string): never {
+  throw new NativeOperationFailure("unknown", code, undefined);
+}
+
+export function imageTooLarge(): never {
+  throw new NativeOperationFailure("rejected", "image-too-large", undefined);
+}
+
+/** Stop an oversized native image response before collecting its JSON. */
+function boundImageResponse(response: Response, limit: number): Response {
+  if (!response.body) return response;
+  let bytes = 0;
+  const bounded = response.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, output) {
+        if ((bytes += chunk.length) > limit) imageTooLarge();
+        output.enqueue(chunk);
+      },
+    }),
+  );
+  return new Response(bounded, {
+    status: response.status,
+    headers: response.headers,
+  });
+}
+
+export function promptEffect(
+  operation?: NativeOperation,
+): NativeOperation | undefined {
+  if (!operation) return;
+  return {
+    ...operation,
+    async beforeEffect() {
+      await operation.beforeEffect();
+      await operation.beforePrompt?.();
+      operation.progress({ phase: "running", code: "prompt-attempted" });
+    },
+  };
+}
+
+function effectFailure(error: unknown, dispatched: boolean): ContractFailure {
+  const known = error instanceof NativeOperationFailure ||
+    error instanceof NativeError;
+  const absent = isSessionNotFound(error);
+  const outcome = error instanceof NativeOperationFailure
+    ? error.outcome === "unavailable" && dispatched ? "unknown" : error.outcome
+    : dispatched
+    ? "unknown"
+    : absent || known && ["params", "unsupported"].includes(error.code)
+    ? "rejected"
+    : "unavailable";
+  return {
+    code: known ? error.code : `native.${outcome}`,
+    outcome,
+    ...(error instanceof NativeOperationFailure &&
+      { diagnosticID: error.diagnosticID }),
+    text: known
+      ? error.facts?.reason ?? error.message
+      : "The native action could not be completed.",
+    ...(known && error.facts || absent && outcome === "rejected"
+      ? {
+        facts: {
+          ...(known && error.facts),
+          ...(absent && outcome === "rejected" && { sessionAbsent: true }),
+        },
+      }
+      : {}),
+  };
+}
+
+export async function callAction<T>(
+  call: Call,
+  invoke: (operation: NativeOperation) => Promise<T>,
+): Promise<T> {
+  const { signal, operation } = call;
+  signal.throwIfAborted();
+  let dispatched = false;
+  try {
+    return await invoke({
+      signal,
+      key: operation && { key: operation.intent, origin: operation.origin },
+      async beforeEffect() {
+        await operation?.beforeEffect();
+        signal.throwIfAborted();
+        dispatched = true;
+      },
+      async checkpoint(kind, receipt) {
+        await operation?.checkpoint({ kind, data: receipt.value });
+      },
+      progress(value) {
+        operation?.progress({ text: value.code });
+      },
+      wait<T>(until: Promise<T>) {
+        return operation?.wait({ until }) ?? until;
+      },
+    });
+  } catch (error) {
+    if (!dispatched) signal.throwIfAborted();
+    throw effectFailure(error, dispatched);
+  }
+}
 
 export interface NativeRequestOptions {
   lane: NativeReadLane;
@@ -28,21 +151,24 @@ export interface NativeRequestOptions {
   query?: Record<string, string | number | undefined>;
   signal?: AbortSignal;
   classification?: "read" | "effect" | "stream";
-  operation?: OperationContext;
+  operation?: Pick<NativeOperation, "signal" | "beforeEffect" | "wait">;
   maxResponseBytes?: number;
 }
-export class NativeRequestFailure extends OperationFailure {
-  readonly failure: PublicFailure;
+export class NativeRequestFailure extends NativeOperationFailure {
+  readonly failure: PublicFailureFact;
   constructor(
     outcome: "unknown" | "unavailable" | "rejected",
     readonly original: unknown,
     code: string,
   ) {
+    const facts = original instanceof HttpFailure ? original.facts : undefined;
+    const absent = outcome === "rejected" && original instanceof HttpFailure &&
+      original.status === 404 && original.detail.missing === "session";
     super(
       outcome,
       code,
       original,
-      original instanceof HttpFailure ? original.facts : undefined,
+      absent ? { ...facts, sessionAbsent: true } : facts,
     );
     this.failure = {
       code,
@@ -52,15 +178,22 @@ export class NativeRequestFailure extends OperationFailure {
         ? "same-intent"
         : "new-intent",
       diagnosticID: this.diagnosticID,
-      facts: this.facts,
+      facts,
     };
   }
 }
+
+/** A missing message or an unavailable connection proves no session absence. */
+export function isSessionNotFound(error: unknown): boolean {
+  return error instanceof NativeOperationFailure &&
+    error.outcome === "rejected" && error.facts?.sessionAbsent === true;
+}
+
 function classifyNative(
   cause: unknown,
   classification: NativeRequestOptions["classification"],
-): OperationFailure {
-  if (cause instanceof OperationFailure) return cause;
+): NativeOperationFailure {
+  if (cause instanceof NativeOperationFailure) return cause;
   if (
     cause instanceof HttpFailure &&
     (cause.status >= 400 && cause.status < 500 ||
@@ -76,11 +209,7 @@ function classifyNative(
       : cause.status === 404
       ? "resource.missing"
       : "native.rejected";
-    const failure = new NativeRequestFailure("rejected", cause, code);
-    // Native's own verdict that the session does not exist (not a message).
-    return cause.status === 404 && cause.detail.missing === "session"
-      ? markSessionNotFound(failure)
-      : failure;
+    return new NativeRequestFailure("rejected", cause, code);
   }
   return classification === "effect"
     ? new NativeRequestFailure("unknown", cause, "native.unknown")
@@ -151,8 +280,7 @@ function displayMessage(
   void identities;
   return fallback;
 }
-export class HttpFailure extends HarnessError {
-  override readonly facts: FailureCause["facts"];
+export class HttpFailure extends NativeError {
   constructor(
     readonly status: number,
     readonly detail: {
@@ -164,22 +292,39 @@ export class HttpFailure extends HarnessError {
     },
     original?: unknown,
     publicReason?: string,
-    facts?: FailureCause["facts"],
+    facts?: FailureFacts,
   ) {
-    super(`harness_${status}`, detail.message.slice(0, 1024));
-    this.facts = facts ?? {
-      reason: publicFailureReason(publicReason ?? detail.message),
-      status,
-    };
+    super(
+      `harness_${status}`,
+      detail.message.slice(0, 1024),
+      facts ?? {
+        reason: publicFailureReason(publicReason ?? detail.message),
+        status,
+      },
+    );
     this.cause = original;
   }
 }
+/** A streaming body prevents Fetch from replaying an effect after a lost reply. */
+function singleUseEffectBody(
+  json: string | undefined,
+): ReadableStream<Uint8Array> {
+  return new ReadableStream({
+    start(controller) {
+      if (json !== undefined) {
+        controller.enqueue(new TextEncoder().encode(json));
+      }
+      controller.close();
+    },
+  });
+}
+
 export class Client {
   readonly readiness: NativeReadiness;
   failureFacts(
     raw: unknown,
     status?: number,
-  ): import("@otk/protocol").FailureFacts {
+  ): FailureFacts {
     const authorization = this.cfg.password
       ? `Basic ${btoa(`${this.cfg.username}:${this.cfg.password}`)}`
       : "";
@@ -262,12 +407,18 @@ export class Client {
       if (options.classification === "effect") {
         await options.operation?.beforeEffect();
       }
+      const method = options.method || "GET";
+      const json = options.body === undefined
+        ? undefined
+        : JSON.stringify(options.body);
+      const body = options.classification === "effect" &&
+          !["GET", "HEAD"].includes(method.toUpperCase())
+        ? singleUseEffectBody(json)
+        : json;
       return this.fetcher(this.url(path, options.query), {
-        method: options.method || "GET",
+        method,
         headers,
-        body: options.body === undefined
-          ? undefined
-          : JSON.stringify(options.body),
+        body,
         signal,
       }).then((value) =>
         options.classification !== "stream"

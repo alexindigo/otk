@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
-import type { Harness } from "@otk/harness";
+import { DirectoryCatalogs, type Harness } from "@otk/harness";
 interface SocketEvent {
   method: string;
   params: Record<string, unknown>;
@@ -24,22 +22,19 @@ export interface CatalogWatchObservation {
  * The synchronous watch acquisition is characterized in the adapter; no owner,
  * cache, response or cancellation behavior is substituted by this observer. */
 export function observeCatalogWatches(backend: Harness) {
-  assert(
-    backend instanceof OpencodeV1Adapter ||
-      backend instanceof OpencodeV2ServerAdapter,
-  );
   const port = backend.capabilities.catalogs;
   assert(port);
   const records: CatalogWatchObservation[] = [];
-  const catalogs = backend instanceof OpencodeV2ServerAdapter
-    ? backend.catalogs?.catalogs
-    : backend.catalogs;
-  assert(catalogs);
+  const catalogs = DirectoryCatalogs.prototype;
   const originalWatch = port.watch, originalAcquire = catalogs.acquire;
   let entering: CatalogWatchObservation | undefined;
-  catalogs.acquire = (directory, subscription, fileMode) => {
+  catalogs.acquire = function observeAcquire(
+    directory,
+    subscription,
+    fileMode,
+  ) {
     const lease = originalAcquire.call(
-        catalogs,
+        this,
         directory,
         subscription,
         fileMode,

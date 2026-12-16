@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  DirectoryCatalogs as Catalogs,
-  type ProviderReadPort,
-} from "@otk/harness";
-import type { DirectoryCatalogKinds } from "@otk/protocol";
+import { DirectoryCatalogs as Catalogs } from "./directory-catalogs.ts";
+import type { DirectoryCatalogKinds } from "./catalog-facts.ts";
+import type { ScheduledCatalogReads } from "./catalog-executor.ts";
 import type { PendingQuestions } from "./pending-questions.ts";
 import type { Envelope } from "./types.ts";
-export type { CatalogContributions, CatalogLease } from "@otk/harness";
-import type { DirectoryCatalogOptions as CatalogOptions } from "@otk/harness";
+export type {
+  CatalogContributions,
+  CatalogLease,
+} from "./directory-catalogs.ts";
+import type { DirectoryCatalogOptions as CatalogOptions } from "./directory-catalogs.ts";
 
 const nativeCatalogEvents: Record<
   string,
@@ -27,46 +28,33 @@ export interface DirectoryCatalogOptions extends CatalogOptions {
 }
 /** Native invalidation and pending authority wrap the shared volatile owner. */
 export class DirectoryCatalogs extends Catalogs {
-  constructor(reads: ProviderReadPort, options: DirectoryCatalogOptions) {
+  constructor(reads: ScheduledCatalogReads, options: DirectoryCatalogOptions) {
     super(reads, {
       ...options,
       contributions: {
         models: {
-          read: (directory, signal, owner, intent, warm, onAdmitted) =>
+          read: (directory, signal, owner, intent, warm) =>
             reads.read("catalog.models", { directory }, {
               owner,
               signal,
               priority: intent === "warm" ? "background" : "user",
               ...(intent === "warm" ? { optional: true } : {}),
               warm,
-              catalog: true,
-              onAdmitted,
             }),
         },
-        project: (directory, signal, owner, intent, _, onAdmitted) =>
+        project: (directory, signal, owner, intent) =>
           reads.read("catalog.project", { directory }, {
             owner,
             signal,
             priority: intent === "warm" ? "background" : "user",
-            catalog: true,
-            onAdmitted,
           }),
-        repository: (directory, signal, owner, intent, _, onAdmitted) =>
+        repository: (directory, signal, owner, intent) =>
           reads.read("catalog.repository", { directory }, {
             owner,
             signal,
             priority: intent === "warm" ? "background" : "user",
-            catalog: true,
-            onAdmitted,
           }),
-        questions: async (
-          directory,
-          signal,
-          owner,
-          _intent,
-          _promotion,
-          onAdmitted,
-        ) => {
+        questions: async (directory, signal, owner) => {
           for (;;) {
             const capture = options.questions?.capture(directory);
             try {
@@ -76,7 +64,6 @@ export class DirectoryCatalogs extends Catalogs {
                 {
                   owner,
                   priority: "attention",
-                  onAdmitted,
                   signal,
                 },
               );

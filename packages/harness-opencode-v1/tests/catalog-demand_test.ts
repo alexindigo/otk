@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { DirectoryCatalogs } from "../catalogs.ts";
-import type { ProviderReadOptions, ProviderReadPort } from "@otk/harness";
+import type {
+  CatalogReadOptions,
+  ScheduledCatalogReads,
+} from "../catalog-executor.ts";
 
 Deno.test("V1 model consumer notifies the parked warm attempt without cancelling it", async () => {
   const calls: [string, string, boolean | undefined, boolean][] = [];
   const parked = Promise.withResolvers<void>();
   const models = { providers: [], defaultState: "unknown" as const };
   const catalogs = new DirectoryCatalogs({
-    read(kind: string, _input: unknown, options: ProviderReadOptions) {
+    read(kind: string, _input: unknown, options: CatalogReadOptions) {
       calls.push([kind, options.priority, options.optional, !!options.warm]);
       if (kind !== "catalog.models") return Promise.resolve([]);
       if (options.warm) {
@@ -26,7 +29,7 @@ Deno.test("V1 model consumer notifies the parked warm attempt without cancelling
       return Promise.resolve(models);
     },
     release() {},
-  } as unknown as ProviderReadPort, { pending: 4 });
+  } as unknown as ScheduledCatalogReads, { pending: 4 });
   const view = catalogs.acquire("/project");
   try {
     const warm = catalogs.demand("/project", {
@@ -67,7 +70,7 @@ Deno.test("retaining agent decoration does not retain file discovery demand", as
     {
       read: () => Promise.resolve({ physical: "/p", items: [] }),
       release() {},
-    } as unknown as ProviderReadPort,
+    } as unknown as ScheduledCatalogReads,
     {
       pending: 8,
       contributions: {

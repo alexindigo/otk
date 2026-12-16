@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError, imageEncodedLimit } from "@otk/harness";
+import { NativeError as HarnessError } from "./native-failures.ts";
+import { imageEncodedLimit } from "./image-reads.ts";
+import type { NativeReadLane } from "./readiness.ts";
 import type { Client } from "./client.ts";
 import type { Info, RawPart } from "./types.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
@@ -29,7 +31,7 @@ export class Messages {
     before?: string,
     directory: string | undefined = this.directory(id),
     signal?: AbortSignal,
-    foreground = false,
+    lane: NativeReadLane = "interactive",
   ): Promise<{
     items: NativeMessage[];
     next?: string;
@@ -40,11 +42,7 @@ export class Messages {
     }
     const response = await this.client.request(
       `/session/${encodeURIComponent(ids.decode(id))}/message`,
-      {
-        lane: foreground ? "control" : "interactive",
-        query: { directory, limit, before },
-        signal,
-      },
+      { lane, query: { directory, limit, before }, signal },
     );
     const items: NativeMessage[] = await this.client.wait(response.json());
     const next = response.headers.get("x-next-cursor") ?? undefined;

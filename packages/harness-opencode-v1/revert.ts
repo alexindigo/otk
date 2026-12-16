@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { RevertCapability } from "@otk/harness";
-import type {
-  ContentSession,
-  OperationContext,
-  RestoreCapability,
-} from "@otk/protocol";
-import { type Client, HttpFailure, NativeRequestFailure } from "./client.ts";
+import {
+  type Client,
+  HttpFailure,
+  type NativeOperation,
+  NativeRequestFailure,
+} from "./client.ts";
 import type { BoundaryIdle } from "./boundary-idle.ts";
 import type { Directory } from "./directory.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
+import type { NativeSessionRead } from "./session-metadata.ts";
+
+type SessionRead = Promise<NativeSessionRead>;
+type ReadSession = (id: string, signal?: AbortSignal) => SessionRead;
 
 /** True only for a typed, definitively-not-applied HTTP 409 session.busy refusal. */
 export function isV1Busy409(cause: unknown): boolean {
@@ -26,7 +29,7 @@ type IdleObserver = (
 async function runV1BoundaryUntilIdle(
   id: string,
   observeIdle: IdleObserver | undefined,
-  operation: OperationContext | undefined,
+  operation: NativeOperation | undefined,
   post: (signal?: AbortSignal) => Promise<void>,
 ): Promise<void> {
   const observation = observeIdle?.(id);
@@ -59,11 +62,11 @@ async function runV1BoundaryUntilIdle(
 export function revert(
   client: Client,
   directory: Directory,
-  getSession: (id: string, signal?: AbortSignal) => Promise<ContentSession>,
+  getSession: ReadSession,
   observeIdle?: IdleObserver,
-): RevertCapability {
+) {
   return {
-    async revert(id, messageID, operation) {
+    async revert(id: string, messageID: string, operation?: NativeOperation) {
       const path = `/session/${encodeURIComponent(ids.decode(id))}/revert`;
       await runV1BoundaryUntilIdle(
         id,
@@ -93,9 +96,11 @@ export function revert(
 export function restore(
   client: Client,
   directory: Directory,
-  getSession: (id: string, signal?: AbortSignal) => Promise<ContentSession>,
+  getSession: ReadSession,
   observeIdle?: IdleObserver,
-): RestoreCapability {
+): {
+  restore(id: string, operation?: NativeOperation): SessionRead;
+} {
   return {
     async restore(id, operation) {
       const path = `/session/${encodeURIComponent(ids.decode(id))}/unrevert`;

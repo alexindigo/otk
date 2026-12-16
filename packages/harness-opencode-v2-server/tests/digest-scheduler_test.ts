@@ -921,3 +921,111 @@ test("no-viewer pause drains the current slice, parks cursors and admits essenti
   assertEquals(seen, ["chunk", "page", "chunk", "settled", "resume"]);
   await scheduler.stop();
 });
+
+test("aborted wait releases a granted resource before throwing", async () => {
+  const scheduler = new DigestScheduler({ ...policy, cpu: 1 }, {
+    freeMemory: () => 1000,
+    sleep: () => Promise.resolve(),
+  });
+  const granted = Promise.withResolvers<() => void>();
+  const waiter = new AbortController();
+  let released = 0;
+  const run = scheduler.execute(
+    async (_signal, turn) => {
+      const release = await turn.wait(
+        granted.promise,
+        "io",
+        (done) => done(),
+      );
+      release();
+    },
+    waiter.signal,
+    "interactive",
+  );
+  await scheduler.tick();
+  granted.resolve(() => {
+    released++;
+  });
+  // Flush the value settlement microtask so outcome holds the release callback,
+  // then abort before the scheduler re-admits the turn.
+  await Promise.resolve();
+  await Promise.resolve();
+  waiter.abort(new DOMException("Cancelled", "AbortError"));
+  await Promise.resolve();
+  while (await scheduler.tick()) { /* resume cancelled turn */ }
+  let rejected = false;
+  try {
+    await run;
+  } catch {
+    rejected = true;
+  }
+  assertEquals(rejected, true);
+  assertEquals(released, 1);
+  await scheduler.stop();
+});
+
+test("earlier duty sleep completion does not erase a later extended duty deadline", async () => {
+  let now = 0;
+  const sleeps: { ms: number; done: PromiseWithResolvers<void> }[] = [];
+  const scheduler = new DigestScheduler(
+    { ...policy, cpu: 0.5, idlems: 0 },
+    {
+      now: () => now,
+      freeMemory: () => 1000,
+      sleep: (ms, signal) => {
+        const done = Promise.withResolvers<void>();
+        signal.addEventListener("abort", () => done.reject(signal.reason), {
+          once: true,
+        });
+        sleeps.push({ ms, done });
+        return done.promise;
+      },
+    },
+  );
+  const ran: string[] = [];
+  scheduler.register({
+    identity: "test-v1",
+    close() {},
+    step(job) {
+      ran.push(job.sessionID);
+      return Promise.resolve(undefined);
+    },
+  });
+  scheduler.setScope("viewer", { sessions: [] });
+  // Charge 100ms of background CPU -> #dutyUntil = 100, arming sleep #1 for 100ms.
+  // A second charge of 50ms in the same turn extends #dutyUntil to 150 while sleep #1 is active.
+  const first = scheduler.execute(
+    (_signal, turn) => {
+      turn.charge(100);
+      turn.charge(50);
+      return Promise.resolve();
+    },
+    new AbortController().signal,
+    "background",
+  );
+  await scheduler.tick();
+  await first;
+  assertEquals(sleeps.length, 1);
+  assertEquals(sleeps[0].ms, 100);
+  scheduler.enqueue(
+    { provider: "test-v1", sessionID: "bg-job", updated: 1 },
+    "background",
+  );
+  // First sleep fires at t=100; 50ms of CPU debt must remain until t=150.
+  now = 100;
+  sleeps[0].done.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assertEquals(await scheduler.tick(), false);
+  assertEquals(ran, []);
+  assertEquals(sleeps.length, 2);
+  assertEquals(sleeps[1].ms, 50);
+  // Once t=150 is reached and the second sleep completes, background work runs.
+  now = 150;
+  sleeps[1].done.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+  assertEquals(await scheduler.tick(), true);
+  assertEquals(ran, ["bg-job"]);
+  await scheduler.stop();
+});

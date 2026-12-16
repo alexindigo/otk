@@ -704,21 +704,29 @@ export async function desktopScene(
           exact: true,
         }),
       });
-      return await shot({ "program-execution": row }, async () => {
-        const held = await holdChoice(page, "execution.set");
-        await failedReview();
-        await act("disconnect");
-        await button("Settings").click();
-        const picker = row.getByRole("button", { name: /New sessions run on/ });
-        await expect(picker).toContainText("Container: Code review (Debian)");
-        await picker.click();
-        await page.getByRole("option", { name: "Host", exact: true }).click();
-        await held().toMatchObject({
-          scope: { kind: "program" },
-          mode: "host",
-        });
-        await blur();
+      const appearance = page.getByRole("region", {
+        name: "Appearance settings",
       });
+      return await shot(
+        { "program-execution": row, "settings-rows": appearance },
+        async () => {
+          const held = await holdChoice(page, "execution.set");
+          await failedReview();
+          await act("disconnect");
+          await button("Settings").click();
+          const picker = row.getByRole("button", {
+            name: /New sessions run on/,
+          });
+          await expect(picker).toContainText("Container: Code review (Debian)");
+          await picker.click();
+          await page.getByRole("option", { name: "Host", exact: true }).click();
+          await held().toMatchObject({
+            scope: { kind: "program" },
+            mode: "host",
+          });
+          await blur();
+        },
+      );
     }
     case "settings-template-changes": {
       const section = page.getByRole("region", {

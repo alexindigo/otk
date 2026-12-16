@@ -2,26 +2,26 @@
 import type {
   ActivityFact,
   NativeProjectListResult,
+  PromptPartFact,
   RequestFact,
   SessionFact,
   SessionID,
   TerminalEvidenceFact,
 } from "@otk/contract";
 import type { terminalFacts } from "./db-hints.ts";
-import type { mapIndex, mapPermission, mapSession } from "./map.ts";
+import type { mapPermission } from "./map.ts";
 import type { mapQuestion } from "./questions.ts";
-import type { OpencodeV1Adapter } from "./adapter.ts";
+import type { readLocalProjects } from "./local-projects.ts";
+import type { HistoryPart } from "./history-types.ts";
+import type {
+  NativeSessionMetadata,
+  NativeSessionRead,
+} from "./session-metadata.ts";
 
 type ProjectSeeds = NonNullable<
-  Awaited<
-    ReturnType<
-      NonNullable<NonNullable<OpencodeV1Adapter["digest"]>["projects"]>
-    >
-  >
+  Awaited<ReturnType<typeof readLocalProjects>>
 >["projects"];
 type TerminalEvidence = ReturnType<typeof terminalFacts>;
-type SessionMetadata = ReturnType<typeof mapIndex>;
-type ContentSession = ReturnType<typeof mapSession>;
 type PermissionRequest = ReturnType<typeof mapPermission>;
 type QuestionRequest = ReturnType<typeof mapQuestion>;
 
@@ -40,7 +40,7 @@ export function terminalFact(
   };
 }
 
-export function sessionFact(row: SessionMetadata): SessionFact {
+export function sessionFact(row: NativeSessionMetadata): SessionFact {
   const id = row.id as SessionID;
   const activityOnly = row.timeCreated === 0 && !row.title && !row.projectID;
   const evidence = row.activity;
@@ -63,6 +63,9 @@ export function sessionFact(row: SessionMetadata): SessionFact {
         archived: row.archived,
       }
       : {}),
+    ...(row.taskCreateMarker !== undefined && {
+      creationKey: row.taskCreateMarker,
+    }),
     workspace: { kind: "directory", path: row.directory },
     updated: row.timeUpdated || undefined,
     checkoutRoot: row.checkoutRoot,
@@ -106,7 +109,8 @@ export function sessionFact(row: SessionMetadata): SessionFact {
   };
 }
 
-export function sessionReadFact(row: ContentSession): SessionFact {
+export function sessionReadFact(row: NativeSessionRead): SessionFact {
+  const revert = row.revert;
   return {
     id: row.id as SessionID,
     parentID: row.parentID as SessionID | undefined,
@@ -117,7 +121,26 @@ export function sessionReadFact(row: ContentSession): SessionFact {
     updated: row.time.updated,
     archived: row.archived,
     error: row.error,
+    failure: row.errorState,
+    selection: row.selection,
+    revert: revert && {
+      ...revert,
+      prompt: revert.prompt && {
+        ...revert.prompt,
+        parts: revert.prompt.parts.map(historyPartFact),
+      },
+    },
+    revertCommitted: row.revertCommitted,
   };
+}
+
+function historyPartFact(part: HistoryPart): PromptPartFact {
+  if (part.kind !== "file" || part.source !== "path") return part;
+  const { range, ...file } = part;
+  if (!range) return file;
+  return range.end === undefined
+    ? { ...file, from: range.start }
+    : { ...file, range: { start: range.start, end: range.end } };
 }
 
 export function permissionFact(

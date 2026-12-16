@@ -2,9 +2,15 @@
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import type { DigestPort, Harness } from "@otk/harness";
-import { DigestNativeDb, OpencodeV1Adapter } from "@otk/harness-opencode-v1";
+import {
+  DigestNativeDb,
+  registration as v1Registration,
+} from "@otk/harness-opencode-v1";
 import { registration, V2NativeDb } from "@otk/harness-opencode-v2-server";
-import { hostedFixture } from "../../support/hosted-registration.ts";
+import {
+  hostedFixture,
+  hostedRegistration,
+} from "../../support/hosted-registration.ts";
 import {
   entityKey,
   type IndexMetadata,
@@ -36,10 +42,7 @@ import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { cfg, fixture } from "../../support/config.ts";
 import { ManualClock } from "../../support/manual-clock.ts";
 import { bounded, test } from "../../support/resources.ts";
-import {
-  testPublication,
-  withTestReports,
-} from "../../support/transcript-publication.ts";
+import { testPublication } from "../../support/transcript-publication.ts";
 
 const root = "tstv1-main";
 const task = taskEntityID("session", root);
@@ -331,33 +334,31 @@ for (const pin of ["1.19.3", "2.2.6"]) {
         }
         return Promise.resolve();
       },
-      ...(v1 ? {} : {
-        managedReader: true,
-        observeReaderInitialComplete(listener: () => void) {
-          readerInitialListeners.add(listener);
-          return () => {
-            readerInitialListeners.delete(listener);
-          };
-        },
-        readerStatus(ready: boolean) {
-          readerActive = ready;
-          if (!ready) return;
-          void (async () => {
-            entered.resolve();
-            await release.promise;
-            if (!readerActive) return;
-            const admission = ownership.scope(instance.publication());
-            if (admission.claim(history.id)) {
-              f.index.upsertMetadata({
-                ...history,
-                activity: { ...run(20), terminalOrigin: "historical" },
-              });
-            }
-            if (history.parentID) delivery.resolve(history.parentID);
-            for (const listener of [...readerInitialListeners]) listener();
-          })();
-        },
-      }),
+      managedReader: true,
+      observeReaderInitialComplete(listener: () => void) {
+        readerInitialListeners.add(listener);
+        return () => {
+          readerInitialListeners.delete(listener);
+        };
+      },
+      readerStatus(ready: boolean) {
+        readerActive = ready;
+        if (!ready) return;
+        void (async () => {
+          entered.resolve();
+          await release.promise;
+          if (!readerActive) return;
+          const admission = ownership.scope(instance.publication());
+          if (admission.claim(history.id)) {
+            f.index.upsertMetadata({
+              ...history,
+              activity: { ...run(20), terminalOrigin: "historical" },
+            });
+          }
+          if (history.parentID) delivery.resolve(history.parentID);
+          for (const listener of [...readerInitialListeners]) listener();
+        })();
+      },
       read: (async function read(kind: string, input: unknown) {
         if (kind === "supervision.terminals") {
           if ((input as { after: string }).after) return [];
@@ -391,6 +392,25 @@ for (const pin of ["1.19.3", "2.2.6"]) {
       const route = new URL(request.url).pathname;
       if (route === "/global/health" || route === "/api/info") {
         return Response.json({ healthy: true, version: pin, pid: 42 });
+      }
+      if (v1 && route === "/experimental/session") return Response.json([]);
+      if (v1 && route === "/session/status") return Response.json({});
+      if (v1 && (route === "/permission" || route === "/question")) {
+        return Response.json([]);
+      }
+      if (v1 && route.startsWith("/session/")) {
+        const rawID = route.slice("/session/".length);
+        const entry = rows.find(({ id }) => id === prefix + rawID);
+        if (entry) {
+          queried.push(entry.id);
+          return Response.json({
+            id: rawID,
+            projectID: entry.projectID,
+            directory: entry.directory,
+            title: entry.title,
+            time: { created: 1, updated: 21 },
+          });
+        }
       }
       if (route === "/api/session/active") return Response.json({ data: {} });
       if (route === "/api/debug/location") return Response.json([]);
@@ -452,7 +472,13 @@ for (const pin of ["1.19.3", "2.2.6"]) {
     );
     const publication = testPublication(settings.messages);
     const adapter = v1
-      ? withTestReports(OpencodeV1Adapter, settings, publication, fetch, digest)
+      ? hostedRegistration(
+        v1Registration(settings, fetch),
+        settings.messages,
+        publication,
+        undefined,
+        digest,
+      )
       : hostedFixture(
         registration,
         {

@@ -2,7 +2,7 @@
 // Addendum 4, rule 3: V1's no-admission outcomes are returned, never thrown,
 // so no adapter wrapper can record them as failures.
 import { assertEquals, assertRejects } from "@std/assert";
-import { OperationFailure } from "@otk/protocol";
+import { NativeOperationFailure as OperationFailure } from "../native-failures.ts";
 import { nativeBusy, prompt, refusedBusy } from "../prompt.ts";
 import type { Client } from "../client.ts";
 import type { Directory } from "../directory.ts";

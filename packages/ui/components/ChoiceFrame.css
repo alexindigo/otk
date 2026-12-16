@@ -79,8 +79,8 @@
 .otk-choice-frame.is-selected .otk-choice-mark > rect {
   fill: currentColor;
 }
-.otk-choice-frame.is-selected .otk-choice-mark > path {
-  stroke: var(--otk-accent-on);
+.otk-choice-mark .otk-checkbox-dot {
+  fill: var(--otk-cta-label);
 }
 .otk-choice-frame.is-selected .otk-choice-editor,
 .otk-choice-editor:focus {

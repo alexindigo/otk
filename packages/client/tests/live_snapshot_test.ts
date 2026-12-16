@@ -3,8 +3,9 @@ import { assertEquals } from "@std/assert";
 import { mapMessage } from "@otk/harness-opencode-v1";
 import { markdown } from "@otk/content";
 import { emptyContent, reduce } from "@otk/client";
+import { hostedMessage } from "../../../tests/support/hosted-registration.ts";
 const header = (completed?: number) =>
-  mapMessage({
+  hostedMessage(mapMessage({
     id: "reply",
     sessionID: "session",
     role: "assistant",
@@ -12,7 +13,7 @@ const header = (completed?: number) =>
     providerID: "fixture",
     modelID: "model",
     time: { created: 1, ...(completed === undefined ? {} : { completed }) },
-  });
+  }));
 Deno.test("older buffered live frames cannot replace a newer current-text snapshot", () => {
   const part = {
     kind: "text" as const,

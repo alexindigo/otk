@@ -3,7 +3,7 @@ import { assert, assertEquals } from "@std/assert";
 import { agentColors, agents } from "../agents.ts";
 import { Client } from "../client.ts";
 import { sessionDirectory } from "../directory.ts";
-import { mapPart } from "../map.ts";
+import { mapPart } from "./hosted-transcript.ts";
 
 Deno.test("agent catalog and transcript colours carry neutral roles, literal colours or absence", async () => {
   const raw = [

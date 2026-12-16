@@ -220,7 +220,7 @@ export class StreamBuffers {
       ) return;
       if (
         replacement && !active.recovering && text === active.stream.text &&
-        (!fullPoint || active.released)
+        (!fullPoint || (active.released && active.lineBatch.text === text))
       ) {
         active.shell = shell;
         return;

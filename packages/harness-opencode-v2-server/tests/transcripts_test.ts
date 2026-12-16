@@ -1911,3 +1911,294 @@ Deno.test("V2 reported step.ended without a live baseline reports activity ended
     await t.stop();
   }
 });
+
+Deno.test("V2 contract page aligns replyRanges and questionSteps with mapped explicit native parent replyTo", async () => {
+  const id = "opcv2-ses_parent_align";
+  const rows: NativeMessage[] = [
+    {
+      id: "msg_u1",
+      type: "user",
+      time: { created: 1 },
+      text: "First prompt",
+      files: [],
+    },
+    {
+      id: "msg_u2",
+      type: "user",
+      time: { created: 2 },
+      text: "Second prompt",
+      files: [],
+    },
+    {
+      id: "msg_a1",
+      type: "assistant",
+      agent: "build",
+      model: { id: "m", providerID: "p" },
+      time: { created: 3, completed: 4 },
+      content: [{
+        type: "tool",
+        id: "call_q",
+        name: "question",
+        executed: false,
+        time: { created: 3, ran: 3, completed: 4 },
+        state: {
+          status: "completed",
+          input: {},
+          content: [{ type: "text", text: "ok" }],
+        },
+      }],
+    },
+  ];
+  const api = {
+    session: {
+      inbox: { list: () => Promise.resolve([]) },
+      get: () =>
+        Promise.resolve({
+          id: "ses_parent_align",
+          projectID: "p",
+          location: { directory: "/project" },
+          time: { created: 1, updated: 4 },
+        }),
+    },
+    message: {
+      list: () => Promise.resolve({ data: [...rows].reverse(), cursor: {} }),
+    },
+  };
+  const client = {
+    service: { version: "2.2.6" },
+    failureFacts: requestFailureFacts,
+    read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+  } as unknown as V2Client;
+  const t = legacyTranscriptFixture({
+    publication: testPublication(),
+    client: () => client,
+    policy: { ...policy, prefetchbytes: 0 },
+    diagnostic() {},
+    content() {},
+    invalidated() {},
+    facts: () =>
+      Promise.resolve({
+        source: "sql:fixture",
+        contexts: {
+          msg_u1: { order: 1 },
+          msg_u2: { order: 2 },
+          // Explicit native parent is msg_u1, while scalar boundary keyed msg_a1 to msg_u2.
+          msg_a1: { order: 3, replyTo: "msg_u1", nativeParent: "msg_u1" },
+        },
+        questionSteps: [{
+          messageID: "msg_a1",
+          turnID: "msg_u2",
+          timing: {
+            start: 3,
+            end: 4,
+            terminal: true,
+            source: "native",
+            busy: [{ start: 3, end: 4 }],
+            waits: [],
+          },
+          questions: [{ callID: "call_q", askedAt: 3 }],
+        }],
+        metadata: {
+          boundaries: [{
+            turnID: "msg_u2",
+            firstID: "msg_a1",
+            lastID: "msg_a1",
+            complete: true,
+          }],
+        },
+      }),
+  });
+  try {
+    t.start();
+    const page = await t.listFacts(
+      id,
+      undefined,
+      new AbortController().signal,
+    );
+    const ranges = page.page?.replyRanges ?? [];
+    assertEquals(
+      ranges.find((r) => r.turnID === "msg_u1")?.firstID,
+      "msg_a1",
+    );
+    assertEquals(
+      ranges.some((r) => r.turnID === "msg_u2" && r.firstID === "msg_a1"),
+      false,
+    );
+    assertEquals(page.page?.questionSteps?.[0]?.turnID, "msg_u1");
+  } finally {
+    await t.stop();
+  }
+});
+
+Deno.test("V2 page read rechecks session presentation if observe clears it during final revision read", async () => {
+  const id = "opcv2-ses_pres_race";
+  const rawSession = {
+    id: "ses_pres_race",
+    title: "Initial",
+    projectID: "p",
+    location: { directory: "/project" },
+    time: { created: 1, updated: 4 },
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+  };
+  const api = {
+    session: {
+      inbox: { list: () => Promise.resolve([]) },
+      get: () => Promise.resolve(rawSession),
+    },
+    message: {
+      list: () => Promise.resolve({ data: [], cursor: {} }),
+    },
+  };
+  const client = {
+    service: { version: "2.2.6" },
+    failureFacts: requestFailureFacts,
+    read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+  } as unknown as V2Client;
+  const t = legacyTranscriptFixture({
+    publication: testPublication(),
+    client: () => client,
+    policy: { ...policy, prefetchbytes: 0 },
+    diagnostic() {},
+    content() {},
+    invalidated() {},
+    facts: () =>
+      Promise.resolve({
+        source: "sql:fixture",
+        contexts: {},
+        metadata: { boundaries: [] },
+      }),
+  });
+  let revisionCalls = 0;
+  const origRevision = t.requests.revision.bind(t.requests);
+  t.requests.revision = async (sessionID: string) => {
+    const rev = await origRevision(sessionID);
+    revisionCalls++;
+    // Second call is the final revision check after owner.presentation was populated.
+    if (revisionCalls === 2) {
+      t.observe({
+        ...rawSession,
+        title: "Updated Title",
+        time: { created: 1, updated: 5 },
+      });
+    }
+    return rev;
+  };
+  try {
+    t.start();
+    const page = await t.listFacts(
+      id,
+      undefined,
+      new AbortController().signal,
+    );
+    assertEquals(page.page?.session?.id, id);
+    assertEquals(page.page?.session?.title, "Updated Title");
+  } finally {
+    await t.stop();
+  }
+});
+
+Deno.test("V2 cancelled page read does not map or repopulate #live when there are no pending child lookups", async () => {
+  const id = "opcv2-ses_abort_map";
+  const rows: NativeMessage[] = [
+    {
+      id: "msg_a1",
+      type: "assistant",
+      agent: "build",
+      model: { id: "m", providerID: "p" },
+      time: { created: 2 },
+      content: [{
+        type: "tool",
+        id: "call_1",
+        name: "task",
+        executed: false,
+        time: { created: 2 },
+        state: { status: "running", input: {}, metadata: {} },
+      }],
+    },
+    {
+      id: "msg_a2",
+      type: "assistant",
+      agent: "build",
+      model: { id: "m", providerID: "p" },
+      time: { created: 3 },
+      content: [{ type: "text", text: "still streaming" }],
+    },
+  ];
+  const api = {
+    session: {
+      inbox: { list: () => Promise.resolve([]) },
+      get: () =>
+        Promise.resolve({
+          id: "ses_abort_map",
+          projectID: "p",
+          location: { directory: "/project" },
+          time: { created: 1, updated: 4 },
+        }),
+    },
+    message: {
+      list: () => Promise.resolve({ data: [...rows].reverse(), cursor: {} }),
+    },
+  };
+  const client = {
+    service: { version: "2.2.6" },
+    failureFacts: requestFailureFacts,
+    read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+  } as unknown as V2Client;
+  const t = legacyTranscriptFixture({
+    publication: testPublication(),
+    client: () => client,
+    policy: { ...policy, prefetchbytes: 0 },
+    diagnostic() {},
+    content() {},
+    invalidated() {},
+    facts: () =>
+      Promise.resolve({
+        source: "sql:fixture",
+        contexts: {
+          msg_a1: { order: 1 },
+          msg_a2: { order: 2 },
+        },
+        metadata: { boundaries: [] },
+      }),
+  });
+  const abortController = new AbortController();
+  let childCalls = 0;
+  t.helperEdges.child = () => {
+    childCalls++;
+    return Promise.resolve(undefined);
+  };
+  try {
+    t.start();
+    const origFacts = t.options.facts!;
+    t.options.facts = async (...args) => {
+      const result = await origFacts(...args);
+      abortController.abort(new DOMException("Cancelled", "AbortError"));
+      return result;
+    };
+    await assertRejects(() =>
+      t.listFacts(id, undefined, abortController.signal)
+    );
+    assertEquals(childCalls, 0);
+    // Delayed delta for msg_a2 must NOT find msg_a2 in #live (must not emit part.upsert).
+    const ops: { op: string; messageID?: string }[] = [];
+    t.publication.bind((_sid, op) => ops.push(op), (part) => part);
+    t.subscriptions(id, 1);
+    await t.event({
+      type: "session.message.content.updated",
+      created: 10,
+      data: {
+        sessionID: "ses_abort_map",
+        messageID: "msg_a2",
+        index: 0,
+        text: "stale delta",
+      },
+    });
+    assertEquals(
+      ops.some((op) => op.op === "part.upsert" && op.messageID === "msg_a2"),
+      false,
+    );
+  } finally {
+    await t.stop();
+  }
+});

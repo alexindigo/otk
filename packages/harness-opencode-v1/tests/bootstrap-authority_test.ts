@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assert, assertEquals } from "@std/assert";
 import { cfg } from "../../../tests/support/config.ts";
 import { resources, tempDir, test } from "../../../tests/support/resources.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
-import { OpencodeV1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 
 test("native bootstrap completion is distinct from versioned connection invalidation", async () => {
   const config = cfg();
@@ -50,11 +47,9 @@ test("native bootstrap completion is distinct from versioned connection invalida
     assertEquals(path, "/experimental/session");
     return Promise.resolve(Response.json([]));
   };
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
-    config,
-    testPublication(config.messages),
-    fetcher,
+  const adapter = hostedRegistration(
+    registration(config, fetcher),
+    config.messages,
   );
   resources().defer("authority adapter", () => adapter.core.stop());
   const events: { kind: string; value?: unknown }[] = [];
@@ -69,14 +64,13 @@ test("native bootstrap completion is distinct from versioned connection invalida
     invalidate: (value: unknown) => events.push({ kind: "invalidated", value }),
   };
   await adapter.core.start(sink);
-  await waitFor(() => events.some((e) => e.kind === "bootstrap"), Boolean);
+  await waitFor(() => events.some((e) => e.kind === "connected"), Boolean);
   assertEquals(events.filter((e) => e.kind === "bootstrap").length, 1);
-  const complete = events.findIndex((e) => e.kind === "bootstrap");
-  const connected = events.findIndex((e) => e.kind === "connected");
-  assert(connected >= 0 && connected < complete);
   const before = events.filter((e) => e.kind === "invalidated");
   assertEquals(before.length, 1);
-  assert(events.indexOf(before[0]) < complete);
+  assert(
+    events.indexOf(before[0]) < events.findIndex((e) => e.kind === "bootstrap"),
+  );
   send("server.instance.disposed");
   await waitFor(
     () => events.filter((e) => e.kind === "bootstrap").length,

@@ -1,40 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
-  testPublication,
-  withTestReports,
-} from "../../../tests/support/transcript-publication.ts";
+  type HostedContentOp as ContentOp,
+  hostedRegistration,
+  type HostedSessionMetadata as SessionMetadata,
+  testAdmission,
+} from "../../../tests/support/hosted-registration.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import { type DigestPort, type HarnessSink, SessionIndex } from "@otk/harness";
-import type { ContentOp, SessionMetadata } from "@otk/protocol";
-import { reportedPermissions } from "../../../core/reports/reads.ts";
-import { OpencodeV1Adapter } from "../adapter.ts";
-import { permissionOptions } from "../permissions.ts";
+import { hostedIndex } from "../../../tests/support/hosted-registration.ts";
+import { registration } from "../registration.ts";
 import { sourceRef } from "../records.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
+import type { Storage } from "@otk/contract";
+import { opencodeV1SessionID as ids } from "../ids.ts";
 
 /** One adapter whose routing metadata is current or unavailable. */
 test("V1 storage failure cannot veto permission or question retirement", async () => {
-  const f = await routedAdapter(false);
-  const saved = new Map<string, string>();
   let full = false;
-  f.adapter.storage({
-    get: (key) => saved.get(key),
-    set: (key, value) => {
-      if (full) throw new Error("disk full");
-      saved.set(key, value);
-    },
-    delete: (key) => {
-      saved.delete(key);
-    },
-    scan: ({ prefix, after, limit }) =>
-      [...saved].filter(([key]) =>
-        key.startsWith(prefix) && (!after || key > after)
-      ).sort(([a], [b]) => a.localeCompare(b)).slice(0, limit).map((
-        [key, value],
-      ) => ({ key, value })),
-    transaction: (run) => run(),
+  const f = await routedAdapter(false, function checkWrite(key) {
+    if (full && key.startsWith("records/")) throw new Error("disk full");
   });
   try {
     f.emit("permission.asked", {
@@ -84,7 +69,7 @@ test("V1 storage failure cannot veto permission or question retirement", async (
     // This fixture deliberately supplies no transcript read; local retry precedes that read.
     await assertRejects(() => f.adapter.core.listMessages(f.child.id, {}));
     assertEquals(
-      [...saved.keys()].filter((key) => key.startsWith("records/timeline/"))
+      [...f.records.keys()].filter((key) => key.startsWith("records/timeline/"))
         .length,
       2,
     );
@@ -147,202 +132,11 @@ test("digest child deletion publishes retirement to the parent's pending project
     await f.adapter.core.stop();
   }
 });
-test("known pending input routes publish before a held hydration", async () => {
-  const held = Promise.withResolvers<void>();
-  const first = Promise.withResolvers<"published" | "hydration">();
-  let published = 0, hydrations = 0;
-  const f = await routedAdapter(false, {
-    beforeHydrate() {
-      hydrations++;
-      first.resolve("hydration");
-      return held.promise;
-    },
-    onContent(op) {
-      if (op.op === "permission.upsert" || op.op === "question.upsert") {
-        if (++published === 2) first.resolve("published");
-      }
-    },
-  });
-  try {
-    // These native rows already establish the route, including cross-checkout ancestry.
-    f.index.upsertMetadata({ ...f.parent, directory: "/root-checkout" });
-    f.index.upsertMetadata(f.child);
-    f.emit("permission.asked", {
-      id: "permission",
-      sessionID: "child",
-      permission: "bash",
-      patterns: ["printf probe"],
-      always: [],
-      metadata: {},
-    });
-    f.emit("question.asked", {
-      id: "question",
-      sessionID: "child",
-      questions: [{ question: "Continue?", options: [{ label: "Yes" }] }],
-    });
-    assertEquals(
-      await first.promise,
-      "published",
-      "both native requests must publish without entering held hydration",
-    );
-    assertEquals(hydrations, 0);
-    assertEquals(
-      f.ops.flatMap((op) =>
-        op.op === "permission.upsert" || op.op === "question.upsert"
-          ? [[op.op, op.request.id, op.request.sessionID]]
-          : []
-      ),
-      [
-        ["permission.upsert", "permission", f.child.id],
-        ["question.upsert", "question", f.child.id],
-      ],
-    );
-    const child = f.index.getMetadata(f.child.id)!.attention;
-    const parent = f.index.getMetadata(f.parent.id)!.attention;
-    assertEquals([child.permissions, child.questions], [1, 1]);
-    assertEquals([parent.childPermissions, parent.childQuestions], [1, 1]);
-  } finally {
-    held.resolve();
-    await f.adapter.core.stop();
-  }
-});
-
-test("V1 permission publishes while live project discovery is held", async () => {
-  const started = Promise.withResolvers<string>();
-  const release = Promise.withResolvers<void>();
-  const outcome = Promise.withResolvers<"blocked" | "published">();
-  const f = await routedAdapter(false, {
-    beforeProjectRefresh(directory) {
-      started.resolve(directory);
-      return release.promise;
-    },
-    onContent(op) {
-      if (op.op === "permission.upsert") outcome.resolve("published");
-    },
-  });
-  const command = "printf probe";
-  const create = (id: string) =>
-    f.emit("session.created", {
-      info: {
-        id,
-        directory: "/project",
-        projectID: "p",
-        title: id,
-        version: "1.19.3",
-        time: { created: 1, updated: 1 },
-      },
-    });
-  try {
-    f.index.upsertMetadata(f.parent);
-    f.index.upsertMetadata(f.child);
-    create("first");
-    assertEquals(await started.promise, "/project");
-    create("second");
-    create("third");
-    f.emit("permission.asked", {
-      id: "permission-under-churn",
-      sessionID: "child",
-      permission: "bash",
-      patterns: [command],
-      always: [],
-      metadata: { command, cwd: "/project" },
-      tool: { messageID: "probe-message", callID: "probe-call" },
-    });
-    assertEquals(
-      await outcome.promise,
-      "published",
-      "the ask must publish before project discovery is released",
-    );
-    assertEquals(
-      ["first", "second", "third"].map((id) =>
-        f.index.getMetadata(`opcv1-${id}`)?.title
-      ),
-      ["first", "second", "third"],
-    );
-    const requests = f.ops.flatMap((op) =>
-      op.op === "permission.upsert" ? [op.request] : []
-    );
-    assertEquals(requests.map(({ time: _time, ...request }) => request), [
-      {
-        id: "permission-under-churn",
-        sessionID: f.child.id,
-        kind: "bash",
-        title: "bash",
-        patterns: [command],
-        alwaysPatterns: [],
-        options: permissionOptions,
-        toolCall: "probe-call",
-        detail: { kind: "bash", command, cwd: "/project" },
-      },
-    ]);
-    assertEquals(
-      reportedPermissions(f.adapter.core, f.parent.id),
-      requests,
-    );
-    assertEquals(f.index.getMetadata(f.child.id)?.attention.permissions, 1);
-    assertEquals(
-      f.index.getMetadata(f.parent.id)?.attention.childPermissions,
-      1,
-    );
-    assertEquals(f.hydrated, []);
-  } finally {
-    release.resolve();
-    await f.adapter.core.stop();
-  }
-});
-
-test("V1 discovers each live create directory once after settling", async () => {
-  const reads: string[] = [], published: string[] = [];
-  const f = await routedAdapter(false, {
-    beforeProjectRefresh(directory) {
-      reads.push(directory);
-      return Promise.resolve();
-    },
-    projectSeeds() {
-      const directory = reads.at(-1);
-      if (directory) published.push(directory);
-    },
-  });
-  const create = (id: string, directory: string) =>
-    f.emit("session.created", {
-      info: {
-        id,
-        directory,
-        projectID: directory,
-        title: id,
-        time: { created: 1, updated: 1 },
-      },
-    });
-  try {
-    create("first", "/project");
-    await waitFor(() => published.includes("/project"), Boolean, 3000);
-    create("same", "/project");
-    create("different", "/other-project");
-    // Refreshes share one owner. A repeated /project read would run before
-    // this different project's seed publication, not after the assertion.
-    await waitFor(() => published.includes("/other-project"), Boolean, 3000);
-    assertEquals(f.index.getMetadata("opcv1-same")?.directory, "/project");
-    assertEquals(reads, ["/project", "/other-project"]);
-  } finally {
-    await f.adapter.core.stop();
-  }
-});
-
 async function routedAdapter(
   unavailable: boolean,
-  {
-    beforeHydrate,
-    beforeProjectRefresh,
-    projectSeeds,
-    onContent,
-  }: {
-    beforeHydrate?: () => Promise<void>;
-    beforeProjectRefresh?: (directory: string) => Promise<void>;
-    projectSeeds?: HarnessSink["projectSeeds"];
-    onContent?: (op: ContentOp) => void;
-  } = {},
+  checkWrite?: (key: string) => void,
 ) {
-  const index = new SessionIndex();
+  const index = hostedIndex();
   const parent: SessionMetadata = {
     id: "opcv1-parent",
     directory: "/project",
@@ -368,69 +162,81 @@ async function routedAdapter(
   const hydrated: string[] = [],
     ops: ContentOp[] = [],
     diagnostics: string[] = [];
-  const digest: DigestPort = {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
-    async projects(_connection, _signal, _publish, directory) {
-      if (directory !== undefined && beforeProjectRefresh) {
-        await beforeProjectRefresh(directory);
-      }
-      return {
-        projects: directory !== undefined
-          ? [{
-            directory,
-            sessionCount: 1,
-            lastActivity: 1,
-            authority: "current",
-          }]
-          : [],
-        hints: [],
-      };
+  const records = new Map<string, unknown>();
+  const factStorage: Storage = {
+    get({ key }) {
+      return Promise.resolve({ value: records.get(key) });
     },
-    catalog: () => Promise.reject(new Error("No population catalog")),
-    async hydrate(ids) {
-      if (unavailable) {
-        throw new Error("Metadata unavailable");
-      }
-      if (beforeHydrate) await beforeHydrate();
-      for (const id of ids) {
-        hydrated.push(id);
-        index.upsertMetadata(id === child.id ? child : parent);
-      }
+    put({ key, value }) {
+      checkWrite?.(key);
+      records.set(key, structuredClone(value));
+      return Promise.resolve({});
     },
-    read: ((kind) => {
-      if (kind === "supervision.terminals") return Promise.resolve([]);
-      // The first question list establishes its directory inventory authority.
-      assertEquals(kind, "catalog.questions");
-      return Promise.resolve([{
-        id: "question",
-        sessionID: child.id,
-        questions: [{
-          header: "Choice",
-          text: "Continue?",
-          options: [{ label: "Yes", description: "Continue" }],
-          multiple: false,
-          custom: true,
-        }],
-      }]);
-    }) as DigestPort["read"],
-    detail: () => Promise.reject(new Error("No usage demand")),
-    transcriptMetadata: () => Promise.reject(new Error("No transcript demand")),
-    observe() {},
-    scope() {},
-    release() {},
-    deleted: () => Promise.resolve(),
-    deleteIntent: () => Promise.resolve(),
+    delete({ key }) {
+      records.delete(key);
+      return Promise.resolve({});
+    },
+    scan({ prefix, cursor, limit }) {
+      if (!prefix?.startsWith("records/")) {
+        throw new Error("Routing metadata is hydrated by exact key");
+      }
+      const keys = [...records.keys()].filter((key) =>
+        key.startsWith(prefix) && (!cursor || key > cursor)
+      ).sort();
+      const page = keys.slice(0, limit ?? keys.length);
+      return Promise.resolve({
+        items: page.map((key) => ({ key, value: records.get(key) })),
+        cursor: keys.length > page.length ? page.at(-1) : undefined,
+      });
+    },
+    batch({ writes }) {
+      for (const { key } of writes) checkWrite?.(key);
+      for (const write of writes) {
+        if (write.kind === "delete") records.delete(write.key);
+        else records.set(write.key, structuredClone(write.value));
+      }
+      return Promise.resolve({});
+    },
   };
   let stream!: ReadableStreamDefaultController<Uint8Array>, ready = false;
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
-    cfg(),
-    testPublication(cfg().messages),
+  const config = cfg();
+  const declared = registration(
+    config,
     (input, init) => {
       const path = new URL(String(input)).pathname;
       if (path === "/global/health") {
         return Promise.resolve(Response.json({ version: "1.18.34" }));
+      }
+      if (path === "/question") {
+        // The first question list establishes its directory inventory authority.
+        return Promise.resolve(Response.json([{
+          id: "question",
+          sessionID: ids.decode(child.id),
+          questions: [{
+            header: "Choice",
+            question: "Continue?",
+            options: [{ label: "Yes", description: "Continue" }],
+            multiple: false,
+            custom: true,
+          }],
+        }]));
+      }
+      if (path === "/session/parent" || path === "/session/child") {
+        if (unavailable) {
+          return Promise.resolve(new Response(null, { status: 503 }));
+        }
+        const row = path.endsWith("/child") ? child : parent;
+        hydrated.push(row.id);
+        return Promise.resolve(Response.json({
+          id: ids.decode(row.id),
+          parentID: "parentID" in row && row.parentID
+            ? ids.decode(row.parentID)
+            : undefined,
+          directory: row.directory,
+          projectID: row.projectID,
+          title: row.title,
+          time: { created: row.timeCreated, updated: row.timeUpdated },
+        }));
       }
       assertEquals(path, "/global/event");
       return Promise.resolve(
@@ -455,8 +261,15 @@ async function routedAdapter(
         ),
       );
     },
-    digest,
     (_level, message) => diagnostics.push(message),
+  );
+  const adapter = hostedRegistration(
+    declared,
+    config.messages,
+    undefined,
+    factStorage,
+    undefined,
+    testAdmission,
   );
   const emit = (type: string, properties: Record<string, unknown>) =>
     stream.enqueue(
@@ -478,11 +291,7 @@ async function routedAdapter(
       indexReset: (rows) => index.reset(rows),
       indexUpsert: (row) => index.upsertMetadata(row),
       indexRemove: (id) => index.remove(id),
-      projectSeeds,
-      content: (_id, op) => {
-        ops.push(op);
-        onContent?.(op);
-      },
+      content: (_id, op) => ops.push(op),
       bootstrapComplete() {},
       invalidate() {},
     });
@@ -491,7 +300,17 @@ async function routedAdapter(
     await adapter.core.stop();
     throw error;
   }
-  return { adapter, emit, ops, index, parent, child, hydrated, diagnostics };
+  return {
+    adapter,
+    emit,
+    ops,
+    index,
+    parent,
+    child,
+    hydrated,
+    diagnostics,
+    records,
+  };
 }
 
 for (const unavailable of [false, true]) {

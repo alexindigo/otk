@@ -717,7 +717,11 @@ export class SessionReads {
       source: Source,
       before: string | undefined,
       signal?: AbortSignal,
-    ) => {
+    ): Promise<
+      SessionListResult & {
+        sortKeys: Map<string, SortKey>;
+      }
+    > => {
       const listing = () =>
         readSource(
           source,
@@ -729,9 +733,17 @@ export class SessionReads {
       signal?.throwIfAborted();
       const reports = reportedReads(source.core);
       if (!source.admission) {
-        return reports
-          ? { ...page, items: reports.mergeListed(page.items) }
-          : page;
+        const sortKeys = new Map<string, SortKey>(
+          page.items.map((row) => [
+            row.id,
+            { id: row.id, timeUpdated: row.timeUpdated },
+          ]),
+        );
+        return {
+          ...page,
+          items: reports ? reports.mergeListed(page.items) : page.items,
+          sortKeys,
+        };
       }
       if (!source.admission.active()) {
         throw new Error(
@@ -747,11 +759,18 @@ export class SessionReads {
         }
       }
       for (const row of items) await this.#found(source, row.id);
+      const sortKeys = new Map<string, SortKey>(
+        items.map((row) => [
+          row.id,
+          { id: row.id, timeUpdated: row.timeUpdated },
+        ]),
+      );
       return {
         ...page,
         items: (reports?.mergeListed(items) ?? items).map((row) =>
           owned(row, source.admission)
         ),
+        sortKeys,
       };
     };
     return {
@@ -766,7 +785,11 @@ export class SessionReads {
         if (input.before && aggregate !== combined) this.#cursorChanged();
         if (!aggregate) {
           try {
-            const page = await read(sources[0], input.before, signal);
+            const { sortKeys: _sortKeys, ...page } = await read(
+              sources[0],
+              input.before,
+              signal,
+            );
             this.#clearListFailure(sources[0]);
             return page;
           } catch (error) {
@@ -804,7 +827,7 @@ export class SessionReads {
       source: Source,
       before?: string,
       signal?: AbortSignal,
-    ) => Promise<SessionListResult>,
+    ) => Promise<SessionListResult & { sortKeys: Map<string, SortKey> }>,
     signal?: AbortSignal,
   ): Promise<SessionListResult> {
     const prior = input.before
@@ -815,14 +838,14 @@ export class SessionReads {
       source,
       position: { ...prior?.positions[index] } as Position,
       next: null as string | null,
-      items: [] as SessionListResult["items"],
+      items: [] as { row: SessionListResult["items"][number]; key: SortKey }[],
       visited: new Set<string>(),
       failed: undefined as unknown,
     }));
     const fill = async (shard: typeof shards[number]) => {
       while (!shard.items.length && shard.position.before !== null) {
         const { before, generation } = shard.position;
-        let page: SessionListResult;
+        let page: SessionListResult & { sortKeys: Map<string, SortKey> };
         try {
           page = await read(shard.source, before, signal);
           this.#clearListFailure(shard.source);
@@ -847,9 +870,13 @@ export class SessionReads {
           );
         }
         if (before !== undefined) shard.visited.add(before);
-        shard.items = page.items.filter((row) =>
-          !prior || order(row, prior.last) > 0
-        ).sort(order);
+        shard.items = page.items.map((row) => ({
+          row,
+          key: page.sortKeys.get(row.id) ??
+            { id: row.id, timeUpdated: row.timeUpdated },
+        })).filter(({ key }) => !prior || order(key, prior.last) > 0).sort(
+          (a, b) => order(a.key, b.key),
+        );
         shard.next = page.older;
         if (!shard.items.length) shard.position.before = shard.next;
       }
@@ -868,15 +895,18 @@ export class SessionReads {
       throw shards[0].failed;
     }
     const items: SessionListResult["items"] = [];
+    let lastKey: SortKey | undefined;
     const limit = input.limit ?? SESSION_LIST_SIZE;
     while (items.length < limit) {
       const shard = shards.filter(({ items }) =>
         items.length
-      ).sort((a, b) => order(a.items[0], b.items[0]))[0];
+      ).sort((a, b) => order(a.items[0].key, b.items[0].key))[0];
       if (!shard) {
         break;
       }
-      items.push(shard.items.shift()!);
+      const next = shard.items.shift()!;
+      items.push(next.row);
+      lastKey = next.key;
       if (!shard.items.length) {
         shard.position.before = shard.next;
         if (items.length < limit) {
@@ -885,14 +915,13 @@ export class SessionReads {
       }
     }
     const positions = shards.map(({ position }) => position);
-    const last = items.at(-1);
     let older = null;
-    if (last && positions.some(({ before }) => before !== null)) {
+    if (lastKey && positions.some(({ before }) => before !== null)) {
       // A partial shard is read again from its opaque cursor. The global key
       // skips already emitted rows without relying on a mutable shard offset.
       const state = {
         scope,
-        last: { id: last.id, timeUpdated: last.timeUpdated },
+        last: lastKey,
         positions,
       };
       older = `owners:${await requestFingerprint(JSON.stringify(state))}`;

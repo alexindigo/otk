@@ -1,25 +1,63 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type PromptDeliveryCapability, promptPost } from "@otk/protocol";
+import type { Operation, PromptDeliveryFact } from "@otk/contract";
 import { nativeModel, nativeVariant } from "./selection.ts";
 import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
+import type { AttachmentPolicy } from "./native-policies.ts";
+import type { HistoryPart } from "./history-types.ts";
+import { MAX_UPLOAD_BYTES, uploadSize } from "./native-upload.ts";
 import {
-  type AttachmentPolicy,
-  MAX_UPLOAD_BYTES,
-  type OperationContext,
-  OperationFailure,
-  type PromptBlocked,
-  type PromptPart,
-  type PromptReceipt,
-  uploadSize,
-} from "@otk/protocol";
-import { HarnessError, type PromptCapability } from "@otk/harness";
-import { type Client, HttpFailure, NativeRequestFailure } from "./client.ts";
+  NativeError as HarnessError,
+  NativeOperationFailure as OperationFailure,
+} from "./native-failures.ts";
+import {
+  type Client,
+  HttpFailure,
+  type NativeOperation,
+  NativeRequestFailure,
+  promptEffect,
+} from "./client.ts";
 import { Messages } from "./messages.ts";
 import type { Directory } from "./directory.ts";
 import type { RawPromptPart } from "./types.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { attachmentMime } from "./attachment-mime.ts";
-import { submissionID } from "./submission-id.ts";
+import type { NativePromptReceipt, NativeSelection } from "./submission.ts";
+
+interface NativePromptInput extends NativeSelection {
+  sessionID: string;
+  messageID: string;
+  parts: HistoryPart[];
+  mode: "normal" | "shell";
+  delivery?: "queue" | "steer" | "idle";
+}
+
+interface NativePromptBlocked {
+  state: "blocked";
+  messageID: string;
+  blocker: "native-busy" | "selection-needs-idle";
+}
+
+interface NativeWithdrawReceipt {
+  state: "withdrawn" | "started" | "absent" | "unconfirmed";
+}
+
+interface NativePromptActions {
+  findSubmission(
+    sessionID: string,
+    messageID: string,
+    signal: AbortSignal,
+  ): Promise<NativePromptReceipt | undefined>;
+  prompt(
+    input: NativePromptInput,
+    operation?: NativeOperation,
+  ): Promise<NativePromptReceipt | NativePromptBlocked>;
+  abort(id: string, operation?: NativeOperation): Promise<void>;
+  withdraw(
+    id: string,
+    messageID: string,
+    operation?: NativeOperation,
+  ): Promise<NativeWithdrawReceipt>;
+}
 
 // Withdrawal may stop waiting for a launch it does not own. The launch keeps
 // its own cancellation and can still establish the native admission outcome.
@@ -41,17 +79,17 @@ async function observeLaunch(
 /** Native 1.x accepts a prompt straight into history and joins a running
  * loop, so OTK holds Queue until idle. There is no native Steer, and a
  * handed-off prompt cannot be taken back. */
-export const v1PromptDelivery: PromptDeliveryCapability = {
+export const v1PromptDelivery = {
   queue: "after-idle",
   steer: false,
   recall: "before-handoff",
   interruptScope: "session-and-task-jobs",
   commandIdentity: true,
   shellPrompt: true,
-};
+} satisfies PromptDeliveryFact;
 
 /** A no-admission outcome: native runs a reply and V1 has no queue. */
-export function nativeBusy(messageID: string): PromptBlocked {
+export function nativeBusy(messageID: string): NativePromptBlocked {
   return { state: "blocked", messageID, blocker: "native-busy" };
 }
 
@@ -69,16 +107,19 @@ export function prompt(
   submitted?: (
     sessionID: string,
     messageID: string,
-    origin?: import("@otk/protocol").RequestOrigin,
+    origin?: Operation["origin"],
   ) => void | Promise<void>,
   reader: Messages = new Messages(client, directory.cached),
-  dispatched: (sessionID: string, messageID: string) => boolean = () => false,
-): PromptCapability {
+  dispatched: (
+    sessionID: string,
+    messageID: string,
+  ) => boolean | Promise<boolean> = () => false,
+): NativePromptActions {
   const pending = new Map<string, Promise<Response>>();
   const abortNative = async (
     id: string,
     dir: string | undefined,
-    operation?: OperationContext,
+    operation?: NativeOperation,
     signal?: AbortSignal,
   ) => {
     await client.json(`/session/${encodeURIComponent(ids.decode(id))}/abort`, {
@@ -94,7 +135,7 @@ export function prompt(
     sessionID: string,
     messageID: string,
     signal: AbortSignal,
-  ): Promise<PromptReceipt | undefined> {
+  ): Promise<NativePromptReceipt | undefined> {
     const dir = await directory.resolve(sessionID, signal);
     const { info } = await reader.get(sessionID, messageID, signal, dir);
     if (info.role === "user" && info.id === messageID) {
@@ -103,7 +144,10 @@ export function prompt(
   }
   return {
     findSubmission,
-    async prompt(input, operation) {
+    async prompt(
+      input: NativePromptInput,
+      operation?: NativeOperation,
+    ): Promise<NativePromptReceipt | NativePromptBlocked> {
       const dir = await directory.resolve(input.sessionID);
       const parts = await mapPromptParts(input.parts, dir, operation, policy);
       const native = ids.decode(input.sessionID);
@@ -119,13 +163,12 @@ export function prompt(
         // A reply runs: nothing is posted. Returned, never thrown, so no
         // wrapper records it as a failure (addendum 4).
         if (status[native] && status[native].type !== "idle") {
-          return nativeBusy(input.messageID ?? submissionID());
+          return nativeBusy(input.messageID);
         }
       }
-      const origin = operation?.key.origin;
-      const messageID = input.messageID ?? submissionID();
-      const retained = submitted?.(input.sessionID, messageID, origin);
-      if (retained) await (operation?.wait?.(retained) ?? retained);
+      const origin = operation?.key?.origin;
+      const messageID = input.messageID;
+      await submitted?.(input.sessionID, messageID, origin);
       const key = `${input.sessionID}/${messageID}`;
       const request = client.request(
         `/session/${encodeURIComponent(native)}/prompt_async`,
@@ -135,7 +178,7 @@ export function prompt(
           ...(operation
             ? {
               classification: "effect" as const,
-              operation: promptPost(operation),
+              operation: promptEffect(operation),
             }
             : {}),
           query: { directory: dir },
@@ -160,10 +203,14 @@ export function prompt(
       }
       return { messageID, state: "accepted" };
     },
-    async abort(id, operation) {
+    async abort(id: string, operation?: NativeOperation) {
       await abortNative(id, directory.cached(id), operation);
     },
-    async withdraw(id, messageID, operation) {
+    async withdraw(
+      id: string,
+      messageID: string,
+      operation?: NativeOperation,
+    ): Promise<NativeWithdrawReceipt> {
       const request = pending.get(`${id}/${messageID}`);
       const signal = AbortSignal.any([
         AbortSignal.timeout(10_000),
@@ -209,7 +256,7 @@ export function prompt(
             [...replies].some((parent) => users.has(parent))
           ) return { state: "started" };
           if (!users.has(messageID)) {
-            if (!request && !dispatched(id, messageID)) {
+            if (!request && !await dispatched(id, messageID)) {
               return { state: "absent" };
             }
             // HTTP 204 acknowledges the async handler, not the message write.
@@ -250,9 +297,9 @@ export function prompt(
   };
 }
 export async function mapPromptParts(
-  parts: PromptPart[],
+  parts: HistoryPart[],
   directory: string,
-  operation?: OperationContext,
+  operation?: NativeOperation,
   policy?: AttachmentPolicy,
 ): Promise<RawPromptPart[]> {
   try {
@@ -283,7 +330,7 @@ export async function mapPromptParts(
       }
     }
     const result: RawPromptPart[] = new Array(parts.length);
-    const map = async (part: PromptPart): Promise<RawPromptPart> => {
+    const map = async (part: HistoryPart): Promise<RawPromptPart> => {
       operation?.signal.throwIfAborted();
       if (part.kind === "text") return { type: "text", text: part.text };
       if (part.kind === "agent") return { type: "agent", name: part.name };

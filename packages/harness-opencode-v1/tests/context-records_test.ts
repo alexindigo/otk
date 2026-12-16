@@ -1,16 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
+import { hostedNativePages } from "./hosted-native-pages.ts";
 import {
   assert,
   assertEquals,
   assertObjectMatch,
   assertThrows,
 } from "@std/assert";
-import { isRealPrompt, sourceAt } from "@otk/protocol";
-import { deriveMessage, derivePart, mapMessage, mapPart } from "../map.ts";
+import {
+  deriveMessage,
+  derivePart,
+  isRealPrompt,
+  mapMessage,
+  mapPart,
+} from "../map.ts";
 import { reachable } from "./source-support.ts";
 import type { Info, RawPart } from "../types.ts";
 import { Transcript } from "../transcript.ts";
+import { transcriptMessageFact } from "../transcript-facts.ts";
 import { Client } from "../client.ts";
 import { Messages, type NativeMessage } from "../messages.ts";
 import { cfg } from "../../../tests/support/config.ts";
@@ -19,6 +26,7 @@ import {
   eventRecord,
   helperResultDescription,
   parseSourceRef,
+  sourceAt,
 } from "../records.ts";
 import { RecordProjection } from "../records.ts";
 const info: Info = {
@@ -192,6 +200,34 @@ Deno.test("V1 summary and interruption remain source-linked context boundaries",
   );
 });
 
+Deno.test("V1 summary and interruption bodies cross the transcript report boundary", function testBoundaryBodies() {
+  const assistant: Info = {
+    ...info,
+    role: "assistant",
+    agent: "compaction",
+    parentID: "marker",
+    time: { created: 2, completed: 3 },
+  };
+  const raw = { ...text(false), text: "# Native summary\n\n**Exact body**" };
+  const summary = transcriptMessageFact(
+    mapMessage({ ...assistant, summary: true }, [raw]),
+    [raw],
+  );
+  assertEquals(summary.parts[0]?.activity?.body, raw.text);
+  const interrupted = transcriptMessageFact(mapMessage({
+    ...assistant,
+    error: {
+      name: "MessageAbortedError",
+      data: { message: "Stopped by user" },
+    },
+  }));
+  assertEquals(
+    interrupted.parts.find((part) => part.activity?.title === "Interrupted")
+      ?.activity?.body,
+    "Stopped by user",
+  );
+});
+
 Deno.test("V1 compaction marker and summary declare the same boundary key", () => {
   const marker = mapPart({ ...text(false), type: "compaction" });
   assert(marker.kind === "external");
@@ -361,7 +397,7 @@ Deno.test("V1 malformed optional child metadata preserves task and unknown tool 
         },
       };
       const mapped = mapPart(raw);
-      assert(mapped.kind === "tool");
+      assert(mapped.kind === "tool" && mapped.call);
       assertEquals(
         "childSessionID" in mapped.call
           ? mapped.call.childSessionID
@@ -370,7 +406,7 @@ Deno.test("V1 malformed optional child metadata preserves task and unknown tool 
       );
       assertEquals(mapped.call.output, envelope);
       const derived = derivePart(raw);
-      assert(derived.kind === "tool");
+      assert(derived.kind === "tool" && derived.call);
       const ref = parseSourceRef(mapped.call.source!.ref!);
       assertEquals(ref, {
         origin: "message",
@@ -396,7 +432,7 @@ Deno.test("V1 malformed task output is not accepted as a decoded task envelope",
     callID: "call",
     state: { status: "completed", input: {}, output: envelope },
   });
-  assert(mapped.kind === "tool");
+  assert(mapped.kind === "tool" && mapped.call);
   assertEquals(mapped.call.outputContent, undefined);
   assertEquals(mapped.call.output, envelope);
 });
@@ -405,7 +441,7 @@ Deno.test("V1 retained outcomes compose with native history in ten-row pages wit
   const settings = cfg(), retained = new V1RecordRetention();
   for (let i = 13; i <= 32; i++) {
     const id = `question:${i % 2 ? "A" : "a"}${i}`;
-    retained.put({
+    await retained.retain({
       id,
       sessionID: "opcv1-s",
       created: 13,
@@ -438,7 +474,6 @@ Deno.test("V1 retained outcomes compose with native history in ten-row pages wit
     );
   };
   const transcript = new Transcript({
-    publication: testPublication(settings.messages),
     reader,
     raw: () =>
       Promise.resolve({
@@ -458,22 +493,30 @@ Deno.test("V1 retained outcomes compose with native history in ten-row pages wit
         archived: false,
       }),
     decorate: (message) => message,
-    summaries: () => ({}),
     metadata: () => Promise.resolve({ boundaries: [], prompt: { id: "m12" } }),
-    retained: (id, before, limit) => retained.page(id, before, limit),
+    retained: (id, before, limit) => retained.readPage(id, before, limit),
   });
+  const { core } = hostedNativePages(
+    transcript,
+    settings,
+    testPublication(settings.messages),
+  );
   const all: string[] = [];
   let before: string | undefined;
-  do {
-    const page = await transcript.page("opcv1-s", before);
-    assert(page.items.length <= 10);
-    all.push(...page.items.map((message) => message.id));
-    before = page.older ?? undefined;
-    assert(all.length <= 32, "pagination must advance");
-  } while (before);
-  assertEquals(all.length, 32);
-  assertEquals(new Set(all).size, 32);
-  transcript.release();
+  try {
+    do {
+      const page = await core.listMessages("opcv1-s", { before });
+      assert(page.items.length <= 10);
+      all.push(...page.items.map((message) => message.id));
+      before = page.older ?? undefined;
+      assert(all.length <= 32, "pagination must advance");
+    } while (before);
+    assertEquals(all.length, 32);
+    assertEquals(new Set(all).size, 32);
+  } finally {
+    transcript.release();
+    await core.stop();
+  }
   // Retained-only visible pages must not displace the native prompt anchor in
   // independently composed adapters without the application's metadata worker.
   const standaloneReader = new Messages(reader.client, () => "/p");
@@ -486,12 +529,18 @@ Deno.test("V1 retained outcomes compose with native history in ten-row pages wit
     reader: standaloneReader,
     metadata: undefined,
   });
+  const standaloneHost = hostedNativePages(
+    standalone,
+    settings,
+    testPublication(settings.messages),
+  );
   try {
-    const page = await standalone.page("opcv1-s");
+    const page = await standaloneHost.core.listMessages("opcv1-s", {});
     assert(page.items.every((row) => row.role === "context"));
     assertEquals(page.prompt?.id, "m12");
   } finally {
     standalone.release();
+    await standaloneHost.core.stop();
   }
 });
 
