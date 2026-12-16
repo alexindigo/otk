@@ -255,6 +255,7 @@ export class TranscriptRepair {
         (this.options.settled ? this.options.settled(fact) : true)
       ) {
         this.#state(work, "ready");
+        if (this.#work.get(key) === work) this.#work.delete(key);
       } else work.checkpointed = true;
     } catch (error) {
       if (signal.aborted || this.#work.get(key) !== work) return;

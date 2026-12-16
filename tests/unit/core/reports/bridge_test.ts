@@ -2351,3 +2351,82 @@ Deno.test("live part upsert resolving a pending repair gap restores append admis
     publication.stop();
   }
 });
+
+Deno.test("reconnect snapshot with unchanged message revision rebuilds tracked parts for subsequent appends", function testReconnectSameRevisionTracksParts() {
+  const { bridge, publication, stream } = liveFixture();
+  const key = { message: "reply", part: "text" };
+  const part = { kind: "text", id: key.part, text: "hello" };
+  const snapshotMessage = {
+    id: key.message,
+    role: "assistant" as const,
+    revision: "rev-1",
+    time: { created: 1 },
+    parts: [part],
+  };
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({
+      session,
+      stream,
+      snapshot: { messages: [snapshotMessage] },
+    });
+    bridge.status({ state: "reconnecting" });
+    const replacement = bridge.open({}).stream;
+    bridge.transcript({
+      session,
+      stream: replacement,
+      snapshot: { messages: [snapshotMessage] },
+    });
+    bridge.transcript({
+      session,
+      stream: replacement,
+      append: [{ ...key, offset: 5, text: " again" }],
+    });
+    assertEquals(bridge.hasTranscriptSnapshot(session), true);
+    assertEquals(
+      publication.source(key.part, session, key.message),
+      "hello again",
+    );
+  } finally {
+    publication.stop();
+  }
+});
+
+Deno.test("closed tracked part accepts continuing non-zero append offsets from its current text length", function testContinuingAppendOffset() {
+  const key = { message: "reply", part: "text" };
+  const { bridge, publication, stream } = liveFixture();
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({
+      session,
+      stream,
+      snapshot: {
+        messages: [{
+          id: key.message,
+          role: "assistant",
+          revision: "rev-1",
+          time: { created: 1 },
+          parts: [{ kind: "text", id: key.part, text: "hello" }],
+        }],
+      },
+    });
+    // Producer continues appending from the tracked text length 5, then 11.
+    bridge.transcript({
+      session,
+      stream,
+      append: [{ ...key, offset: 5, text: " world" }],
+    });
+    bridge.transcript({
+      session,
+      stream,
+      append: [{ ...key, offset: 11, text: "!" }],
+    });
+    assertEquals(bridge.hasTranscriptSnapshot(session), true);
+    assertEquals(
+      publication.source(key.part, session, key.message),
+      "hello world!",
+    );
+  } finally {
+    publication.stop();
+  }
+});

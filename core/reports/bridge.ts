@@ -181,7 +181,8 @@ export interface ReportBridge extends ReportPort {
   deliveryFor(
     input: { session: SessionID; correlation: string },
   ): Delivery | undefined;
-  requestViews(session: string): RequestUpsert[];
+  requestViews(session?: string): RequestUpsert[];
+  uncoveredRequestSessions(session: string, kind: RequestView): SessionID[];
   listQuestions(
     session: SessionID,
     signal?: AbortSignal,
@@ -925,8 +926,21 @@ interface TrackedPart {
   identity: TextPartIdentity;
   text: string;
   open: boolean;
+  repaired?: boolean;
   applied: Map<number, string>;
   settled?: StreamingTextPart;
+}
+
+function admitAppendOffset(
+  part: TrackedPart,
+  offset: number,
+): "append" | "continue" | "restart" | undefined {
+  if (part.open) {
+    return offset === part.text.length ? "append" : undefined;
+  }
+  if (offset === part.text.length) return "continue";
+  if (offset === 0 && !part.repaired) return "restart";
+  return undefined;
 }
 type FinalParts = NonNullable<TranscriptReport["final"]>;
 type FinalPart = FinalParts[number];
@@ -1520,8 +1534,19 @@ export function createReportBridge(
       if (retainRemoval) retainRemoval(id, previous);
       else sink.indexRemove(id);
     }
+    function refreshSessionRequestProjection(value: SessionMetadata): void {
+      requestRoutes.refresh(value.id, value.activityAuthority);
+      if (!pending.has(value.id as SessionID)) {
+        projectRequestAttention(
+          value.id,
+          requestState(value.id as SessionID),
+          false,
+        );
+      }
+    }
     if (input.complete?.authority === "current") {
       const rows: SessionMetadata[] = [];
+      const resetRows: SessionMetadata[] = [];
       for (const id of input.complete.ids) {
         if (deleted.has(id)) continue;
         const row = metadata.get(id)?.value;
@@ -1529,11 +1554,15 @@ export function createReportBridge(
         const reported = upserts.get(id);
         if (reported) {
           requestRoutes.recordAuthority(id, reported.activityAuthority);
+          resetRows.push(reported);
         }
         stream.sessions.add(id);
         upserts.delete(id);
       }
       sink.indexReset(rows);
+      for (const value of resetRows) {
+        refreshSessionRequestProjection(value);
+      }
     }
     const rows = [...upserts.values()];
     const previous = rows.map(function prior(value) {
@@ -1544,14 +1573,7 @@ export function createReportBridge(
     for (const [position, value] of rows.entries()) {
       if (!batch) sink.indexUpsert(value);
       observeMetadata?.(value, previous[position]);
-      requestRoutes.refresh(value.id, value.activityAuthority);
-      if (!pending.has(value.id as SessionID)) {
-        projectRequestAttention(
-          value.id,
-          requestState(value.id as SessionID),
-          false,
-        );
-      }
+      refreshSessionRequestProjection(value);
       if (
         previous[position] && !previous[position]?.directory && value.directory
       ) {
@@ -2014,9 +2036,27 @@ export function createReportBridge(
       identity,
       text: fact.text ?? "",
       open: false,
+      repaired: mode === "full-point" && !ended,
       applied: new Map(),
     });
     return projectedPart;
+  }
+  function ensureTrackedParts(
+    session: SessionID,
+    fact: MessageFact,
+    view: Transcript,
+  ): void {
+    const message = messageFactToMessage(session, fact);
+    if (message.role !== "assistant") return;
+    const terminal = isAssistantTerminal(message);
+    const mode = terminal ? "terminal" : "live";
+    for (let i = 0; i < fact.parts.length; i++) {
+      const part = message.parts[i];
+      if (part.kind !== "text" && part.kind !== "reasoning") continue;
+      const id = key(fact.id, fact.parts[i].id);
+      if (view.parts.has(id)) continue;
+      track(session, view, fact.id, fact.parts[i], part, mode);
+    }
   }
   function knownMessages(session: SessionID): Map<string, KnownMessage> {
     let known = messages.get(session);
@@ -2364,7 +2404,10 @@ export function createReportBridge(
     if (
       !replacing && fact.revision !== undefined &&
       fact.revision === known.get(fact.id)?.revision
-    ) return false;
+    ) {
+      if (!repairing) ensureTrackedParts(session, fact, view);
+      return false;
+    }
     const message = messageFactToMessage(session, fact);
     if (message.role !== "context" && message.agent !== undefined) {
       const color = agentColor?.(session, message.agent);
@@ -2685,18 +2728,20 @@ export function createReportBridge(
       const partKey = key(append.message, append.part);
       const part = view.parts.get(partKey);
       if (part?.applied.get(append.offset) === append.text) continue;
-      if (
-        part && !endedParts.get(session)?.has(partKey) &&
-        append.offset === (part.open ? part.text.length : 0)
-      ) {
-        if (!part.open) {
+      const admission = part && !endedParts.get(session)?.has(partKey)
+        ? admitAppendOffset(part, append.offset)
+        : undefined;
+      if (part && admission) {
+        if (admission !== "append") {
+          const base = admission === "continue" ? part.text : "";
+          const combined = base + append.text;
           const seed = publication.open(
             session,
             append.message,
             part.identity,
-            append.text,
+            combined,
           );
-          part.text = "";
+          part.text = base;
           publishTranscript(session, {
             op: "part.upsert",
             messageID: append.message,
@@ -2710,6 +2755,7 @@ export function createReportBridge(
         }
         if (!view.invalid) {
           part.open = true;
+          part.repaired = false;
           part.applied.set(append.offset, append.text);
           part.text += append.text;
           continue;
@@ -3229,11 +3275,16 @@ export function createReportBridge(
     });
   }
 
-  function listRequestViews(session: string): RequestUpsert[] {
+  function listRequestViews(session?: string): RequestUpsert[] {
     synchronizeStart();
     const index = sink.index;
+    const ids = session === undefined
+      ? [...pending.keys()]
+      : index
+      ? index.descendants(session)
+      : [session];
     const result: RequestUpsert[] = [];
-    for (const id of index ? index.descendants(session) : [session]) {
+    for (const id of ids) {
       if (
         index &&
         (!index.getMetadata(id)?.directory || index.snapshotEntry(id)?.deleted)
@@ -3246,6 +3297,30 @@ export function createReportBridge(
       }
     }
     return result;
+  }
+
+  function uncoveredRequestSessions(
+    session: string,
+    kind: RequestView,
+  ): SessionID[] {
+    synchronizeStart();
+    const index = sink.index;
+    const ids = index
+      ? new Set([session, ...index.descendants(session)])
+      : [session];
+    const uncovered: SessionID[] = [];
+    for (const id of ids) {
+      if (index?.snapshotEntry(id)?.deleted) continue;
+      if (index && id !== session && !index.getMetadata(id)?.directory) {
+        continue;
+      }
+      const state = pending.get(id as SessionID);
+      const covered = state
+        ? requestIsCurrent(state, kind)
+        : initialRequestCoverage(declaredRequestKinds.has(kind)) === "current";
+      if (!covered) uncovered.push(id as SessionID);
+    }
+    return uncovered;
   }
 
   /** Typed absence needs complete coverage: every session in the scope is
@@ -3892,6 +3967,7 @@ export function createReportBridge(
     applyPulledRequests,
     deliveryFor,
     requestViews: listRequestViews,
+    uncoveredRequestSessions,
     listQuestions,
     requestsCovered,
     refreshQuestions,

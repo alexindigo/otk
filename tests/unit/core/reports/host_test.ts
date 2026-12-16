@@ -10,8 +10,12 @@ import type {
   ReportPort,
   SessionID,
 } from "@otk/contract";
-import type { Harness, HarnessSink } from "@otk/harness";
-import { isSessionNotFound } from "@otk/harness";
+import {
+  type Harness,
+  HarnessError,
+  type HarnessSink,
+  isSessionNotFound,
+} from "@otk/harness";
 import {
   type ContentOp,
   derivedValue,
@@ -31,6 +35,7 @@ import {
   hostContractAdapter,
 } from "../../../../core/reports/host.ts";
 import { usageReadFacts } from "../../../../core/reports/hosted-reads.ts";
+import { declaredMembers } from "../../../../core/reports/legacy-capabilities.ts";
 import { reportedReads } from "../../../../core/reports/reads.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
 
@@ -2910,7 +2915,14 @@ for (const { name, group, members, input, expected, invoke } of readCases) {
     f.declare(members);
     const { signal } = new AbortController();
     assertEquals(await invoke(f, signal), expected);
-    assertEquals(f.captured, [{ name, input, signal }]);
+    if (name === "questions.list") {
+      assertEquals(f.captured.length, 1);
+      assertEquals(f.captured[0].name, name);
+      assertEquals(f.captured[0].input, input);
+      assertEquals(f.captured[0].signal.aborted, false);
+    } else {
+      assertEquals(f.captured, [{ name, input, signal }]);
+    }
     await f.harness.core.stop();
   });
 }
@@ -4159,5 +4171,668 @@ Deno.test("reportedPageRead keeps already-published body page when scalar enrich
     assertEquals(page.items.map((row) => row.id), ["reply"]);
   } finally {
     await harness.core.stop();
+  }
+});
+
+Deno.test("unsupported revert prompt mode does not fail session reads or mutations while explicit history replay rejects", async function testUnsupportedRevertPrompt() {
+  const unsupportedPrompt = {
+    input: "hi",
+    time: 1,
+    mode: "future" as const,
+    parts: [],
+  };
+  const revertedSession = {
+    ...session,
+    revert: {
+      boundaryID: "m1",
+      messageIDs: ["m1"],
+      files: [],
+      prompt: unsupportedPrompt,
+    },
+  };
+  const harness = hostContractAdapter({
+    adapter(report) {
+      return {
+        start() {
+          report.status({
+            capabilities: [
+              "sessions.actions.rename",
+              "sessions.actions.remove",
+              "sessions.actions.fork",
+              "sessions.actions.compact",
+              "history.entry",
+              "history.list",
+              "history.attachment",
+              "history.attachments",
+            ],
+          });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session: revertedSession }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: {
+          "sessions.actions": {
+            rename: () => Promise.resolve({ session: revertedSession }),
+            remove: () => Promise.resolve({}),
+            fork: () => Promise.resolve({ session: revertedSession }),
+            compact: () => Promise.resolve({}),
+          },
+          history: {
+            entry: () => Promise.resolve({ entry: unsupportedPrompt }),
+            list: () => Promise.resolve({ items: [unsupportedPrompt] }),
+            attachment: () =>
+              Promise.resolve({
+                attachment: { name: "a", mime: "text/plain", dataBase64: "" },
+              }),
+            attachments: () => Promise.resolve({ items: [] }),
+          },
+        },
+      };
+    },
+    registration: {
+      kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert() {},
+    });
+    const read = await harness.core.getSession(id);
+    assertEquals(read.revert?.boundaryID, "m1");
+    assertEquals(read.revert?.prompt, undefined);
+    const page = await harness.core.listMessages(id, {});
+    assertEquals(page.session.revert?.boundaryID, "m1");
+    const renamed = await harness.capabilities.sessionActions!.rename(
+      id,
+      "Renamed",
+    );
+    assertEquals(renamed.revert?.boundaryID, "m1");
+    assertEquals(renamed.revert?.prompt, undefined);
+    const err = await assertRejects(
+      () => harness.capabilities.history!.entry(id, "m1"),
+      HarnessError,
+    );
+    assertEquals(err.code, "unsupported");
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("cancelling the first permission pull caller does not abort or suppress a live second caller", async function testSharedPermissionPullCancellation() {
+  const index = new IndexStore();
+  const deferred = Promise.withResolvers<{
+    items: readonly { id: string; kind: "permission" }[];
+  }>();
+  let listCalls = 0;
+  let observedSignal: AbortSignal | undefined;
+  let reportPort!: ReportPort;
+  let stream!: string;
+  const harness = hostContractAdapter({
+    adapter(report) {
+      reportPort = report;
+      return {
+        start() {
+          report.status({
+            capabilities: ["permissions.list", "permissions.reply"],
+          });
+          stream = report.open({}).stream;
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: {
+          permissions: {
+            list(_input, call) {
+              listCalls++;
+              observedSignal = call.signal;
+              return new Promise((resolve, reject) => {
+                call.signal.addEventListener(
+                  "abort",
+                  () => reject(call.signal.reason),
+                  { once: true },
+                );
+                deferred.promise.then(resolve, reject);
+              });
+            },
+            reply: () => Promise.resolve({}),
+          },
+        },
+      };
+    },
+    registration: {
+      kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      index,
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert: (row) => index.upsertMetadata(row),
+    });
+    reportPort.sessions({ stream, upsert: [session] });
+    const controllerA = new AbortController();
+    const controllerB = new AbortController();
+    const first = harness.capabilities.permissions!.listPermissions(
+      id,
+      controllerA.signal,
+    );
+    const second = harness.capabilities.permissions!.listPermissions(
+      id,
+      controllerB.signal,
+    );
+    assertEquals(listCalls, 1);
+    controllerA.abort(new Error("caller A cancelled"));
+    await assertRejects(() => first);
+    assertEquals(observedSignal?.aborted, false);
+    deferred.resolve({ items: [{ id: "per_live", kind: "permission" }] });
+    const rows = await second;
+    assertEquals(rows.map((row) => row.id), ["per_live"]);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("legacyCapabilitiesFor invalidates cache when prompt.delivery values change and reuses when unchanged", async function testPromptDeliveryCacheInvalidation() {
+  const delivery: { queue: "native" | "after-idle" } = { queue: "native" };
+  const harness = hostContractAdapter({
+    adapter(report) {
+      return {
+        start() {
+          report.status({
+            capabilities: ["prompt.send", "prompt.abort", "prompt.delivery"],
+          });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: {
+          prompt: {
+            send: ({ correlation }) =>
+              Promise.resolve({ correlation, state: "accepted" }),
+            abort: () => Promise.resolve({}),
+          },
+          "prompt.delivery": delivery,
+        },
+      };
+    },
+    registration: {
+      kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert() {},
+    });
+    const first = harness.capabilities;
+    const second = harness.capabilities;
+    assertEquals(first, second);
+    assertEquals(first.prompt?.delivery?.queue, "native");
+    delivery.queue = "after-idle";
+    const third = harness.capabilities;
+    assert(third !== first);
+    assertEquals(third.prompt?.delivery?.queue, "after-idle");
+    assertEquals(harness.capabilities, third);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("prompt port remains available when prompt.send is declared without prompt.abort", async function testPromptWithoutAbort() {
+  let abortCalls = 0;
+  const harness = hostContractAdapter({
+    adapter(report) {
+      return {
+        start() {
+          report.status({ capabilities: ["prompt.send"] });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: {
+          prompt: {
+            send: ({ correlation }) =>
+              Promise.resolve({ correlation, state: "accepted" }),
+            abort() {
+              abortCalls++;
+              return Promise.resolve({});
+            },
+          },
+        },
+      };
+    },
+    registration: {
+      kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert() {},
+    });
+    const prompt = harness.capabilities.prompt;
+    assert(prompt);
+    assertEquals(
+      await prompt.prompt({
+        sessionID: id,
+        messageID: "c1",
+        mode: "normal",
+        parts: [{ kind: "text", text: "Hi" }],
+      }),
+      { messageID: "c1", state: "accepted" },
+    );
+    const err = await assertRejects(() => prompt.abort(id), HarnessError);
+    assertEquals(err.code, "unsupported");
+    assertEquals(err.message, "Interrupt is not offered");
+    assertEquals(abortCalls, 0);
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("declaredMembers and host capabilities discover non-enumerable class prototype methods", async function testClassPrototypeCapabilities() {
+  class ClassFiles {
+    find({ query }: { id: SessionID; query: string }) {
+      return Promise.resolve({ items: [{ path: query, directory: false }] });
+    }
+  }
+  const files = new ClassFiles();
+  assertEquals(
+    declaredMembers({ files }, new Set(["files.find"])),
+    ["files.find"],
+  );
+  const harness = hostContractAdapter({
+    adapter(report) {
+      return {
+        start() {
+          report.status({ capabilities: ["files.find"] });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: { files },
+      };
+    },
+    registration: {
+      kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment,
+    settings,
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic: () => {} },
+  });
+  try {
+    await harness.core.start({
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert() {},
+    });
+    assert(harness.capabilities.files);
+    assertEquals(
+      await harness.capabilities.files.findFiles(id, "src/app.ts"),
+      [{ path: "src/app.ts", directory: false }],
+    );
+  } finally {
+    await harness.core.stop();
+  }
+});
+
+Deno.test("in-flight reader-backed history.entry falls back when reader generation is replaced", async function testReaderReplaceFallback() {
+  const reading = Promise.withResolvers<void>();
+  const never = Promise.withResolvers<{ served: false }>();
+  let fallbackCalls = 0;
+  let triggerSourceChanged: (() => void) | undefined;
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "index.background": {
+        setup: () => Promise.resolve({ setup: null }),
+        reads: ["history.entry"],
+      },
+      history: {
+        entry() {
+          fallbackCalls++;
+          return Promise.resolve({
+            entry: {
+              input: "fallback-text",
+              time: 5,
+              mode: "normal",
+              parts: [],
+            },
+          });
+        },
+        list: () => Promise.resolve({ items: [] }),
+        attachment: () =>
+          Promise.resolve({
+            attachment: { name: "a", mime: "text/plain", dataBase64: "" },
+          }),
+        attachments: () => Promise.resolve({ items: [] }),
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    {
+      spawn({ sourceChanged }) {
+        triggerSourceChanged = sourceChanged;
+        return {
+          read(_input, signal) {
+            reading.resolve();
+            return new Promise((resolve, reject) => {
+              signal.addEventListener("abort", () => reject(signal.reason), {
+                once: true,
+              });
+              never.promise.then(resolve, reject);
+            });
+          },
+          close: () => Promise.resolve(),
+          terminate() {},
+        };
+      },
+      report() {},
+    },
+  );
+  try {
+    await f.harness.core.start(f.sink);
+    const history = f.harness.capabilities.history!;
+    const controller = new AbortController();
+    const pending = history.entry(id, "m1", controller.signal);
+    await reading.promise;
+    triggerSourceChanged!();
+    const entry = await pending;
+    assertEquals(entry?.input, "fallback-text");
+    assertEquals(fallbackCalls, 1);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("native live demand reconciles and retries after failed hold or release", async function testLiveDemandRetry() {
+  let holdAttempts = 0;
+  let releaseAttempts = 0;
+  const f = fixture(undefined, true, environment, {
+    "sessions.live": {
+      hold() {
+        holdAttempts++;
+        if (holdAttempts === 1) {
+          return Promise.reject(new Error("transient hold failure"));
+        }
+        return Promise.resolve({});
+      },
+      release() {
+        releaseAttempts++;
+        if (releaseAttempts === 1) {
+          return Promise.reject(new Error("transient release failure"));
+        }
+        return Promise.resolve({});
+      },
+    },
+  });
+  try {
+    await f.harness.core.start({ ...f.sink, retainedSessions: [] });
+    f.declare(["sessions.live.hold", "sessions.live.release"]);
+    f.harness.core.subscriptions(id, 1);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(holdAttempts, 1);
+    // Failed hold must not block a subsequent hold attempt.
+    f.harness.core.subscriptions(id, 1);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(holdAttempts, 2);
+    // Successful hold still deduplicates repeated positive demand.
+    f.harness.core.subscriptions(id, 2);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(holdAttempts, 2);
+    // Failed release must not block a subsequent release attempt.
+    f.harness.core.subscriptions(id, 0);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(releaseAttempts, 1);
+    f.harness.core.subscriptions(id, 0);
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(releaseAttempts, 2);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("stop and start with a new sink routes connection and session reports to the new sink", async function testRestartNewSink() {
+  const f = fixture();
+  const sinkACalls: string[] = [];
+  const sinkBCalls: string[] = [];
+  const sinkA: HarnessSink = {
+    ...f.sink,
+    connection(state) {
+      sinkACalls.push(`connection:${state}`);
+    },
+    indexUpsert(row) {
+      sinkACalls.push(`upsert:${row.id}`);
+    },
+  };
+  const sinkB: HarnessSink = {
+    ...f.sink,
+    connection(state) {
+      sinkBCalls.push(`connection:${state}`);
+    },
+    indexUpsert(row) {
+      sinkBCalls.push(`upsert:${row.id}`);
+    },
+  };
+  try {
+    await f.harness.core.start(sinkA);
+    await f.harness.core.stop();
+    sinkACalls.length = 0;
+    await f.harness.core.start(sinkB);
+    f.reporter.status({ state: "connected" });
+    const stream = f.liveStream();
+    f.reporter.sessions({ stream, upsert: [session] });
+    assertEquals(sinkACalls, []);
+    assert(sinkBCalls.includes("connection:connected"));
+    assert(sinkBCalls.includes(`upsert:${id}`));
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("hosted directory catalog processes changes queued while an earlier pull rejects", async function testCatalogDirtyDuringFailedPull() {
+  let pulls = 0;
+  const secondPull = Promise.withResolvers<{
+    paths: { style: "posix"; separator: "/" };
+    values: {
+      agents: {
+        state: "ready";
+        value: {
+          id: string;
+          name: string;
+          primary: boolean;
+          mention: boolean;
+        }[];
+      };
+    };
+  }>();
+  const delivered: string[] = [];
+  const done = Promise.withResolvers<void>();
+  const f = fixture(undefined, true, environment, {
+    "catalogs.directory": {
+      watch() {
+        pulls++;
+        if (pulls === 1) {
+          return Promise.resolve({
+            paths: { style: "posix", separator: "/" },
+            values: {
+              agents: {
+                state: "ready",
+                value: [{ id: "a", name: "v1", primary: true, mention: false }],
+              },
+            },
+          });
+        }
+        if (pulls === 2) {
+          return secondPull.promise;
+        }
+        return Promise.resolve({
+          paths: { style: "posix", separator: "/" },
+          values: {
+            agents: {
+              state: "ready",
+              value: [{ id: "a", name: "v3", primary: true, mention: false }],
+            },
+          },
+        });
+      },
+      demand: () => Promise.resolve({}),
+      refresh: () => Promise.resolve({}),
+    },
+  });
+  const abort = new AbortController();
+  try {
+    await f.harness.core.start(f.sink);
+    f.declare([
+      "catalogs.directory.watch",
+      "catalogs.directory.demand",
+      "catalogs.directory.refresh",
+    ]);
+    const watch = await f.harness.capabilities.catalogs!.watch(
+      "/work",
+      (value) => {
+        const name = value.values.agents?.value?.[0]?.name ?? "";
+        delivered.push(name);
+        if (name === "v3") done.resolve();
+      },
+      abort.signal,
+    );
+    assertEquals(watch.values.agents?.value?.[0]?.name, "v1");
+    // Notification #1 starts pull #2.
+    f.reporter.status({ changed: ["catalogs.directory"] });
+    await new Promise((r) => setTimeout(r, 10));
+    assertEquals(pulls, 2);
+    // Notification #2 arrives while pull #2 is pending; then pull #2 rejects.
+    f.reporter.status({ changed: ["catalogs.directory"] });
+    secondPull.reject(new Error("transient catalog read failure"));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        done.promise,
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () => reject(new Error("queued catalog update never ran")),
+            200,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+    assertEquals(pulls, 3);
+    assertEquals(delivered, ["v3"]);
+  } finally {
+    abort.abort();
+    await f.harness.core.stop();
   }
 });

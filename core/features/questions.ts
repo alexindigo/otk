@@ -73,6 +73,11 @@ export function register(
         id as Parameters<NonNullable<typeof bridge>["refreshQuestions"]>[0],
         ctx.execution?.signal,
       );
+      await bridge?.ensureRequestCoverage?.(
+        id,
+        "question",
+        ctx.execution?.signal,
+      );
       const retained = bridge?.requestViews(id);
       const rows = retained
         ? retained.flatMap(function question(op) {

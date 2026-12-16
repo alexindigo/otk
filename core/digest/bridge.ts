@@ -1455,13 +1455,17 @@ export class DigestBridge implements DigestPort {
   }
   #scheduleDirty(): void {
     if (
-      this.#running && !this.#stop && this.#dirty.size &&
+      this.#worker && this.#running && !this.#stop && this.#dirty.size &&
       !this.#dirtyScheduled && !this.#dirtyInFlight
     ) {
       this.#dirtyScheduled = true;
       this.#task(() => {
         this.#dirtyScheduled = false;
-        if (!this.#running || this.#stop || this.#dirtyInFlight) return;
+        if (
+          !this.#worker || !this.#running || this.#stop || this.#dirtyInFlight
+        ) {
+          return;
+        }
         const connection = this.#connection;
         const queued = [...this.#dirty.values()].slice(
           0,

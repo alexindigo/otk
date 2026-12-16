@@ -174,3 +174,25 @@ Deno.test("a full-point replacement releases the held line without becoming an a
     buffers.stop();
   }
 });
+
+Deno.test("full point flushes trailing partial line after an ordinary replacement extended the text", () => {
+  const buffers = new StreamBuffers();
+  const part = { kind: "text" as const, id: "p", synthetic: false, blocks: [] };
+  buffers.subscriptions("s", 1);
+  buffers.epoch("s", "epoch");
+  try {
+    buffers.replaceFullPoint("s", "m", part, "abc");
+    assertEquals(
+      buffers.snapshot("p", "s", "m", true)!.part.blocks,
+      markdown("abc"),
+    );
+    buffers.upsert("s", "m", part, "abcdef", true);
+    buffers.replaceFullPoint("s", "m", part, "abcdef");
+    assertEquals(
+      buffers.snapshot("p", "s", "m", true)!.part.blocks,
+      markdown("abcdef"),
+    );
+  } finally {
+    buffers.stop();
+  }
+});

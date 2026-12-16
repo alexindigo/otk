@@ -295,6 +295,19 @@ export function historyEntry(
   };
 }
 
+export function optionalHistoryEntry(
+  fact: Contract.PromptHistoryFact,
+): Legacy.HistoryEntry | undefined {
+  try {
+    return historyEntry(fact);
+  } catch (error) {
+    if (error instanceof HarnessError && error.code === "unsupported") {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
 export function imageListInput(
   { id, before, source, filter, limit }: Legacy.TaskImagePageInput,
 ): Contract.ImagesListInput {
