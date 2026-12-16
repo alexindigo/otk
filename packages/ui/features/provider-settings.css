@@ -52,11 +52,6 @@
   gap: 0.5em;
 }
 
-.otk-provider-device > a.otk-pill {
-  text-decoration: none;
-  border: 1px solid var(--otk-border);
-}
-
 .otk-provider-code {
   font-family: var(--font-mono);
   font-size: var(--text-display);

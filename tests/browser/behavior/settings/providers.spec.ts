@@ -10,6 +10,7 @@ import type { Frame } from "../../fixtures/wire.ts";
 import type { Page } from "@playwright/test";
 import { clipboard, contextMenu, copied, pick } from "../../pages/menus.ts";
 import {
+  clickSignInLink,
   openSignInLinkMenu,
   signInOutput,
 } from "../../pages/provider-sign-in-link.ts";
@@ -576,12 +577,19 @@ test("transport.sign-in-output-shares-link-menu", {
   });
   (await rpc.take("providers.list")).ok([external]);
   await clipboard(page);
-  await openSignInLinkMenu(dialog);
+  let unexpectedPopup = false;
+  const watchPopup = () => {
+    unexpectedPopup = true;
+  };
+  page.on("popup", watchPopup);
+  await clickSignInLink(dialog);
   const menu = contextMenu(page);
   await expect(menu.getByRole("menuitem")).toHaveText([
     "Open link in new tab",
     "Copy link address",
   ]);
+  expect(unexpectedPopup).toBe(false);
+  page.off("popup", watchPopup);
   await expect(dialog.getByRole("menu", { name: "Context menu" }))
     .toBeVisible();
   await info.attach("sign-in-link-menu", {
@@ -591,6 +599,10 @@ test("transport.sign-in-output-shares-link-menu", {
   await pick(page, "Copy link address");
   await copied(page, url);
   await openSignInLinkMenu(dialog);
+  await expect(menu.getByRole("menuitem")).toHaveText([
+    "Open link in new tab",
+    "Copy link address",
+  ]);
   const popup = page.waitForEvent("popup");
   await pick(page, "Open link in new tab");
   const opened = await popup;
@@ -598,6 +610,113 @@ test("transport.sign-in-output-shares-link-menu", {
   await opened.close();
   await expect(dialog).toBeVisible();
 });
+
+test(
+  "transport.oauth-remote-callback-paste-link-actions-and-resilient-polling",
+  {
+    tag: ["@transport", "@isolated"],
+  },
+  async ({ isolatedState, page }) => {
+    const rpc = await fixture(page);
+    const panel = await settings(page, isolatedState.url);
+    const oauth = {
+      id: "openai",
+      name: "OpenAI",
+      methods: [{ kind: "oauth", id: "browser", label: "Browser" }],
+      connections: [],
+    } satisfies ProviderIntegration;
+    const authUrl = `${isolatedState.url}/api/health?redirect_uri=${
+      encodeURIComponent("http://localhost:1455/auth/callback")
+    }`;
+    const pastedCallback =
+      "http://localhost:1455/auth/callback?code=remote-code&state=remote-state";
+    (await rpc.take("providers.list")).ok([oauth]);
+    await panel.getByRole("button", { name: "Add provider" }).click();
+    await page.getByRole("option", { name: /OpenAI/ }).click();
+    const dialog = page.getByRole("dialog", { name: "Connect OpenAI" });
+    await dialog.getByRole("button", { name: "Start sign-in", exact: true })
+      .click();
+    (await rpc.take("providers.start")).ok({
+      id: "oauth-loopback",
+      info: {
+        kind: "oauth",
+        url: authUrl,
+        instructions:
+          "Complete sign-in in your browser, or paste the callback URL below if you are signing in from another device.",
+        mode: "auto",
+        paste: true,
+        expires: Date.now() + 60_000,
+      },
+    });
+
+    // First status poll suffers a transient failure; dialog must stay open without cancelling.
+    (await rpc.take("providers.status")).fail(
+      "transient-status-poll",
+      "Temporary connection interruption.",
+    );
+    await expect(dialog.getByRole("button", { name: "Copy link", exact: true }))
+      .toBeVisible();
+    const openLink = dialog.getByRole("link", {
+      name: "Open in new tab",
+      exact: true,
+    });
+    await expect(openLink).toBeVisible();
+    await expect(openLink).toHaveAttribute("rel", "noopener noreferrer");
+    const callbackInput = dialog.getByLabel("Callback URL", { exact: true });
+    await expect(callbackInput).toBeVisible();
+
+    if (process.env.OTK_OAUTH_REMOTE_SHOTS) {
+      const output = process.env.OTK_OAUTH_REMOTE_SHOTS;
+      for (
+        const [label, theme] of [["dark", "otk-dark"], ["linen", "otk-light"]]
+      ) {
+        await isolatedState.product("prefs.set", {
+          key: "theme",
+          value: theme,
+        });
+        await expect(page.locator("html")).toHaveAttribute(
+          "data-otk-theme",
+          theme,
+        );
+        await page.evaluate(() => document.fonts.ready);
+        await page.screenshot({
+          path: join(output, `oauth-remote-callback-${label}.png`),
+          animations: "disabled",
+        });
+      }
+      await isolatedState.product("prefs.set", {
+        key: "theme",
+        value: "otk-dark",
+      });
+    }
+
+    await clipboard(page);
+    await dialog.getByRole("button", { name: "Copy link", exact: true })
+      .click();
+    await copied(page, authUrl);
+
+    const popup = page.waitForEvent("popup");
+    await openLink.click();
+    const opened = await popup;
+    await expect(opened).toHaveURL(authUrl);
+    await opened.close();
+
+    await callbackInput.fill(pastedCallback);
+    await dialog.getByRole("button", { name: "Complete sign-in", exact: true })
+      .click();
+    const complete = await rpc.take("providers.complete");
+    expect(complete.params).toEqual({
+      id: "oauth-loopback",
+      code: pastedCallback,
+    });
+    complete.ok(null);
+
+    // Next retried status poll completes sign-in (no providers.cancel occurred).
+    (await rpc.take("providers.status")).ok("complete");
+    await expect(dialog.getByText("Connected", { exact: true })).toBeVisible();
+    await expect(page.locator(".otk-toast")).toHaveCount(0);
+  },
+);
 
 test("transport.provider-mismatch-offers-one-other-sign-in-without-toasts", {
   tag: ["@transport", "@isolated"],

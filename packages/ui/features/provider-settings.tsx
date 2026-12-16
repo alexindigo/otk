@@ -46,7 +46,7 @@ import FormField from "../components/FormField.tsx";
 import Select from "../components/Select.tsx";
 import FeedbackStatus from "../components/FeedbackStatus.tsx";
 import TerminalMount from "../components/TerminalMount.tsx";
-import Link from "../components/Link.tsx";
+import LinkActions from "../components/LinkActions.tsx";
 import "./provider-settings.css" with { type: "text" };
 
 interface ServerInput {
@@ -928,14 +928,11 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
                   </>
                 )}
               </Show>
-              <Link
-                class="otk-pill"
-                description="Open the provider's sign-in page in a new tab."
+              <LinkActions
                 href={details().url}
-                newTab
-              >
-                Open sign-in page
-              </Link>
+                targetLabel={input.integration.name}
+                description="Open the provider's sign-in page in a new tab."
+              />
             </div>
             <Show when={details().mode === "code" || details().paste}>
               <Form

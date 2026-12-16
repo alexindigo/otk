@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
-import Link from "./Link.tsx";
+import LinkActions from "./LinkActions.tsx";
 import { For, Show } from "solid-js";
 import type { FormDraft } from "@otk/client";
 import type { FormField as Field, FormValue } from "@otk/protocol";
@@ -299,14 +299,11 @@ export default function FormField(
             fallback={<p>This external address cannot be opened safely.</p>}
           >
             {(url) => (
-              <Link
-                class="otk-pill"
+              <LinkActions
                 href={url()}
+                targetLabel={field().title || field().key}
                 description="External step - open the requested page in a new tab."
-                newTab
-              >
-                Open external step
-              </Link>
+              />
             )}
           </Show>
           <FormToggle

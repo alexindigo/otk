@@ -157,7 +157,9 @@ test(
     await dock.getByRole("textbox", { name: "Environment", exact: true }).fill(
       "production",
     );
-    await expect(dock.getByRole("link", { name: "Open external step" }))
+    await expect(dock.getByRole("button", { name: "Copy link", exact: true }))
+      .toBeVisible();
+    await expect(dock.getByRole("link", { name: "Open in new tab" }))
       .toHaveAttribute("rel", "noopener noreferrer");
     await page.context().route(
       "https://example.com/**",
@@ -168,7 +170,7 @@ test(
         }),
     );
     const opened = page.waitForEvent("popup");
-    await dock.getByRole("link", { name: "Open external step" }).click();
+    await dock.getByRole("link", { name: "Open in new tab" }).click();
     await (await opened).close();
     await expect(dock.getByRole("button", { name: "Review answers" }))
       .toBeDisabled();
