@@ -21,6 +21,7 @@ const allowed: Record<string, readonly string[]> = {
   contract: [],
   "target-contract": [],
   targets: [],
+  "target-libvirt-local": ["target-contract"],
   protocol: [],
   content: ["protocol"],
   harness: ["protocol"],
