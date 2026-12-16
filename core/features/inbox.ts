@@ -60,7 +60,13 @@ import type { ProgramContainerRuntime } from "./program-container-runtime.ts";
 import type { FrameSource } from "../ws/connections.ts";
 import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
-import { pathTemplate, projectPath, scanProjects } from "./project-scan.ts";
+import {
+  assertProjectDirectory,
+  pathTemplate,
+  projectDirectoryParam,
+  projectPath,
+  scanProjects,
+} from "./project-scan.ts";
 import {
   localExecution,
   localResultExecution,
@@ -2006,14 +2012,12 @@ export class InboxFeature implements FrameSource {
           });
         },
       },
-      params: (p) => projectPath(text(p, "directory")!),
+      params: (p) => projectDirectoryParam(p.directory),
       handler: async (ctx, directory) => {
+        await assertProjectDirectory(directory);
         const target = ctx.preparePlacedTarget
           ? await ctx.preparePlacedTarget({ directory }, ctx.execution)
           : ctx.placedTarget({ directory }, ctx.execution);
-        if (!(await Deno.stat(directory)).isDirectory) {
-          throw new HarnessError("params", "Expected a project directory");
-        }
         // The existing Add project entry creates its initial session; empty
         // directory-only tracking is no longer a product operation.
         const session = await nativeEffect(

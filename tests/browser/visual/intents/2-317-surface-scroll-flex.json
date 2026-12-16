@@ -1,0 +1,11 @@
+{
+  "issue": "2.317",
+  "frames": {
+    "cta-save-project@1280": {
+      "scrollbar-thumb": {
+        "expect": "Preserving full child height inside scrollable Surface dialogs restores bottom scroll padding in Project settings, shortening the scrollbar thumb by 6px.",
+        "rects": [[1247, 506, 4, 118]]
+      }
+    }
+  }
+}

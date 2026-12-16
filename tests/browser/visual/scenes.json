@@ -4489,7 +4489,14 @@
       ]
     },
     "cta-save-project@1280": {
-      "scrollbar-thumb": [[1247, 512, 4, 112]],
+      "scrollbar-thumb": [
+        [
+          1247,
+          506,
+          4,
+          118
+        ]
+      ],
       "primary-cta": [
         [
           268,
