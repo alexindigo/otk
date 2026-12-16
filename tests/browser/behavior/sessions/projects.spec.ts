@@ -371,6 +371,8 @@ test.describe("project catalog", () => {
       await expect(page.getByRole("menuitem", { name })).toBeDisabled();
     }
     await page.getByRole("menuitem", { name: "New session" }).click();
+    await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+    await prompt(page, "Track this discovered project");
     await expect(row(empty)).toHaveAttribute("data-source", "tracked");
     expect(
       (await state.observe<{ entries: { directory: string }[] }>()).entries
@@ -433,6 +435,7 @@ test("sessions.project-scan-retires-disconnected-work-current-connection-add", {
   await page.locator(".otk-template-paths button").click();
   await page.locator("dialog[open] button[type=submit]").click();
   await expect(page.locator("dialog[open]")).toHaveCount(0);
+  await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
   await expect(page.locator(".otk-session-view")).toBeVisible();
   await expect(
     page.locator(
@@ -444,4 +447,8 @@ test("sessions.project-scan-retires-disconnected-work-current-connection-add", {
       p.directory === directory
     ),
   ).toBe(true);
+  expect(
+    (await state.observe<{ entries: { id: string; directory: string }[] }>())
+      .entries.filter((e) => e.directory === directory),
+  ).toHaveLength(0);
 });

@@ -1137,6 +1137,7 @@ export function createServerResources(o: {
         }
       },
       inbox: () => inbox(id).state.inbox,
+      inboxReady: () => inbox(id).state.ready,
       entities: () => inbox(id).entities,
       entry: (sessionID) => o.index.getMetadata(id, sessionID),
     });

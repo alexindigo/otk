@@ -672,16 +672,17 @@ inactive marks for affected users without tracking index-only directories.
 Template discovery scans on startup and template edits, fencing retired/closed
 results; snapshots carry these directory names independently of tracked
 projects. Creation and successful action bookkeeping activate projects through
-the existing store owner; viewing visits do not. Add project creates its initial
-session. `Connections` consumes generic `FrameSource`s with welcome snapshots
-and lifetime-bound listeners; it imports no inbox feature. The shipped
-single-user server resolves its current configured auth username (or `local`) at
-use time as the project/seen storage key, including after first-run setup. No
-authentication contract changes are needed. Inbox RPCs are core-owned, not
-optional backend capabilities. Templates expand one `{project}` path segment on
-this server, never a recursive wildcard search. The smaller
-[`example.ts`](./example.ts) is retained as an alternate composition; its
-core-only routes and absence of optional RPCs are covered by the service test.
+the existing store owner; viewing visits do not. Add project tracks the
+directory without eagerly creating a native session. `Connections` consumes
+generic `FrameSource`s with welcome snapshots and lifetime-bound listeners; it
+imports no inbox feature. The shipped single-user server resolves its current
+configured auth username (or `local`) at use time as the project/seen storage
+key, including after first-run setup. No authentication contract changes are
+needed. Inbox RPCs are core-owned, not optional backend capabilities. Templates
+expand one `{project}` path segment on this server, never a recursive wildcard
+search. The smaller [`example.ts`](./example.ts) is retained as an alternate
+composition; its core-only routes and absence of optional RPCs are covered by
+the service test.
 
 `tasks.addSession` validates the session's authoritative project, then applies
 the single-member intent in the task store's transaction; `tasks.removeSession`

@@ -1121,6 +1121,8 @@ export default function Shell(
             revealMessage,
             observeIndex: resources.observeIndex,
             openProject,
+            openProjectDraft: (target) =>
+              navigation.openDraft({ kind: "project", ...target }),
             draftImages,
             showDraft: leaveSheet,
             addToPrompt: (text, label) => {
@@ -1634,45 +1636,55 @@ export default function Shell(
                               };
                               const draftWaitingNotice = () => {
                                 const w = liveWaiting();
-                                if (!w || liveTarget()) return undefined;
-                                if (isWaitingExecution()) {
-                                  return (
-                                    <WaitingExecutionNotice
-                                      member={w}
-                                      fact={resources.programs(
-                                        w.target.sidecarId,
-                                      ).profile(w.profile)?.fact}
-                                      cancel={{
-                                        availability: () => ({
-                                          available: true,
-                                        }),
-                                        subscribe: () => () => {},
-                                        run: () => {
-                                          navigation.cancelCreation(w);
-                                          return Promise.resolve({
-                                            kind: "shown" as const,
-                                          });
-                                        },
-                                      }}
-                                      retry={{
-                                        availability: () =>
-                                          w.phase === "failed"
-                                            ? { available: true }
-                                            : {
-                                              available: false,
-                                              reason:
-                                                "Session creation is in progress",
-                                            },
-                                        subscribe: () => () => {},
-                                        run: () => {
-                                          navigation.retryCreation(w);
-                                          return Promise.resolve({
-                                            kind: "shown" as const,
-                                          });
-                                        },
-                                      }}
-                                    />
-                                  );
+                                if (
+                                  !w || liveTarget() || !isWaitingExecution()
+                                ) {
+                                  return undefined;
+                                }
+                                return (
+                                  <WaitingExecutionNotice
+                                    member={w}
+                                    fact={resources.programs(
+                                      w.target.sidecarId,
+                                    ).profile(w.profile)?.fact}
+                                    cancel={{
+                                      availability: () => ({
+                                        available: true,
+                                      }),
+                                      subscribe: () => () => {},
+                                      run: () => {
+                                        navigation.cancelCreation(w);
+                                        return Promise.resolve({
+                                          kind: "shown" as const,
+                                        });
+                                      },
+                                    }}
+                                    retry={{
+                                      availability: () =>
+                                        w.phase === "failed"
+                                          ? { available: true }
+                                          : {
+                                            available: false,
+                                            reason:
+                                              "Session creation is in progress",
+                                          },
+                                      subscribe: () => () => {},
+                                      run: () => {
+                                        navigation.retryCreation(w);
+                                        return Promise.resolve({
+                                          kind: "shown" as const,
+                                        });
+                                      },
+                                    }}
+                                  />
+                                );
+                              };
+                              const draftSessionNotice = () => {
+                                const w = liveWaiting();
+                                if (
+                                  !w || liveTarget() || isWaitingExecution()
+                                ) {
+                                  return undefined;
                                 }
                                 const issues = conversation.issues();
                                 const hasText = draftHasInput(currentDraft());
@@ -1811,6 +1823,7 @@ export default function Shell(
                                       isDraft={!liveTarget() && !!liveWaiting()}
                                       waitingExecution={isWaitingExecution()}
                                       waitingNotice={draftWaitingNotice()}
+                                      draftNotice={draftSessionNotice()}
                                       sendingUnavailable={draftSendingUnavailable()}
                                       transcriptOverlay={liveTarget()
                                         ? (

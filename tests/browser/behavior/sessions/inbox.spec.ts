@@ -115,6 +115,7 @@ test.describe("inbox ownership", () => {
       const empty = root + "/empty-project";
       await page.locator("input[name=directory]").fill(empty);
       await page.locator("dialog .otk-form button[type=submit]").click();
+      await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
       await expect(page.locator(".otk-session-view")).toBeVisible();
       await expect(page.locator(`[data-project=${JSON.stringify(empty)}]`))
         .toBeVisible();
@@ -123,6 +124,17 @@ test.describe("inbox ownership", () => {
           p.directory === empty
         )?.added,
       ).toBe(true);
+      // Add project tracks the directory without eagerly creating a native session or task.
+      expect(
+        (await state.observe<
+          { entries: { id: string; directory: string }[] }
+        >()).entries.filter((e) => e.directory === empty),
+      ).toHaveLength(0);
+      expect(await state.product("tasks.list", { directory: empty }))
+        .toEqual([]);
+      // Sending the first message in the draft materializes the session and task.
+      await prompt(page, "Start work in added project");
+      await expect(page).toHaveURL(/#\/local\/(?!.*\/new\/)/);
       const created = (await state.observe<
         { entries: { id: string; directory: string }[] }
       >()).entries.find((e) => e.directory === empty)!;

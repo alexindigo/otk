@@ -159,6 +159,8 @@ async function captureCanonical(
   const regions = {
     "connect-dialog": () =>
       page.getByRole("dialog", { name: "Connect Visual provider" }),
+    "add-project-dialog": () =>
+      page.getByRole("dialog", { name: "Add project", exact: true }),
     "primary-cta": () => {
       if (!canonicalCta(scene)) throw new Error(`No CTA locator for ${scene}`);
       return ctaControl(page, scene);
@@ -320,6 +322,7 @@ async function captureCanonical(
     const registered = registry.frames[`${scene}@${width}`];
     const ids: Region[] = ["primary-cta"];
     if (registered["connect-dialog"]) ids.push("connect-dialog");
+    if (registered["add-project-dialog"]) ids.push("add-project-dialog");
     if (registered["settings-scroll-content"]) {
       ids.push("settings-scroll-content");
     }

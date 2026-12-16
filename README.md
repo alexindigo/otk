@@ -452,34 +452,34 @@ directories have none. Their persisted disclosure keeps working, blocked and
 unseen-finished projects visible even when collapsed. Templates default to
 `~/Projects/{project}` and exclude linked Git worktrees. Viewing discovery does
 not track it; creating a session or interacting with one does. Add servers and
-path templates in Settings; Add project creates an initial session. The centre
-provides ordered task tabs. A task starts with one session. + Session creates
-and selects another session in the current task. Opening a task member selects
-its task, including when the member runs in another checkout. Proven unassigned
-sessions retain the legacy preview and mandatory-visibility policy. Tasks share
-one row equally down to 90px, then scroll sideways. Wheel over the strip to
-scroll; edge triangles page with the last fully visible tab becoming the first
-(mirrored going back). Selection and resizing keep the active tab in view. Task
-order changes only through explicit moves. Task breadcrumbs show only the open
-session's complete ancestry, with every title clickable. Crowding compacts
-titles to a whole first word and a fitting tail. The composer header's Subagents
-control lists working, blocked and finished but undelivered helpers, with lamps,
-navigable titles and running times. The meter shows reported token usage and
-whole-session reported cost. The collapsible right panel hosts
-feature-registered views; its collapsed rail keeps their icons available and
-clicking an icon opens that view. Sessions shows the selected project's
-task-grouped parent/child tree with status lights and title search. Switching
-projects restores a valid remembered session in the owning task. Project
-defaults do not reopen a closed task; explicit helper URLs retain the exact
-helper. Click to open an exact session in its task. Panel width (280–480px) and
-selected view persist with its collapsed state per user. Close session releases
-only the view; it keeps membership, the session, and drafts. Closing a helper
-returns to its parent. Close task closes all its member views and hides the tab
-without deleting the saved task. A later explicit open or new supervision event
-reopens that same task and targets the real member. Open a session to stream its
-transcript, send prompts, or press Esc twice to interrupt. Recently visited
-message bodies remain warm until their scope cools. Web assets and fonts are
-bundled locally; no dev server or CDN is used.
+path templates in Settings; Add project tracks the directory and opens a draft
+composer. The centre provides ordered task tabs. A task starts with one
+session. + Session creates and selects another session in the current task.
+Opening a task member selects its task, including when the member runs in
+another checkout. Proven unassigned sessions retain the legacy preview and
+mandatory-visibility policy. Tasks share one row equally down to 90px, then
+scroll sideways. Wheel over the strip to scroll; edge triangles page with the
+last fully visible tab becoming the first (mirrored going back). Selection and
+resizing keep the active tab in view. Task order changes only through explicit
+moves. Task breadcrumbs show only the open session's complete ancestry, with
+every title clickable. Crowding compacts titles to a whole first word and a
+fitting tail. The composer header's Subagents control lists working, blocked and
+finished but undelivered helpers, with lamps, navigable titles and running
+times. The meter shows reported token usage and whole-session reported cost. The
+collapsible right panel hosts feature-registered views; its collapsed rail keeps
+their icons available and clicking an icon opens that view. Sessions shows the
+selected project's task-grouped parent/child tree with status lights and title
+search. Switching projects restores a valid remembered session in the owning
+task. Project defaults do not reopen a closed task; explicit helper URLs retain
+the exact helper. Click to open an exact session in its task. Panel width
+(280–480px) and selected view persist with its collapsed state per user. Close
+session releases only the view; it keeps membership, the session, and drafts.
+Closing a helper returns to its parent. Close task closes all its member views
+and hides the tab without deleting the saved task. A later explicit open or new
+supervision event reopens that same task and targets the real member. Open a
+session to stream its transcript, send prompts, or press Esc twice to interrupt.
+Recently visited message bodies remain warm until their scope cools. Web assets
+and fonts are bundled locally; no dev server or CDN is used.
 
 Text fields retain the browser's native context menu for spelling corrections
 and dictionary lookup, including ContextMenu and Shift+F10. Elsewhere right

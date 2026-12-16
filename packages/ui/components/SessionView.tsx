@@ -174,6 +174,7 @@ export default function SessionView(props: {
   isDraft?: boolean;
   waitingExecution?: boolean;
   waitingNotice?: Element;
+  draftNotice?: Element;
   sendingUnavailable?: boolean;
 }): Element {
   const writeDraft = props.onDraft;
@@ -1467,7 +1468,11 @@ export default function SessionView(props: {
               frameNotice={props.waitingNotice}
               focusNotice={() => noticeControl?.focus()}
               suspended={props.composerSuspended}
-              notice={noticed() ? composerNotice : undefined}
+              notice={noticed()
+                ? composerNotice
+                : props.draftNotice
+                ? () => props.draftNotice!
+                : undefined}
               takeoverNotice={noticed() || !!failures().takeoverFeedback
                 ? takeoverNotice
                 : undefined}

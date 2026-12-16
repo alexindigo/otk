@@ -4,7 +4,7 @@ import type {
   PromptContext,
   PromptRegistry,
 } from "../../registries/prompt.ts";
-import { createEffect, createSignal, onCleanup } from "solid-js";
+import { createEffect, createSignal } from "solid-js";
 import {
   type CatalogOwner,
   catalogReadFeedback,
@@ -127,9 +127,11 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
       let mounted = false;
       let registered: readonly CommandOption[] | undefined;
       const empty: readonly CommandOption[] = [];
+      const supportsCommands = () =>
+        typeof ctx.supports === "function" ? ctx.supports("commands") : true;
       const refresh = () => {
         if (!mounted || !ctx.active()) return;
-        const commands = ctx.props.connected && ctx.supports("commands")
+        const commands = ctx.props.connected && supportsCommands()
           ? activeLease()?.state.catalog?.values.commands?.value ?? empty
           : empty;
         if (commands === registered) return;
@@ -138,24 +140,36 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
       };
       ctx.mount(() => {
         mounted = true;
-        refresh();
+        let subscribed: DirectoryCatalogLease | undefined;
+        let stop: (() => void) | undefined;
+        const syncLease = () => {
+          const lease = activeLease();
+          if (lease !== subscribed) {
+            stop?.();
+            subscribed = lease;
+            stop = lease?.subscribe(refresh);
+          }
+          refresh();
+        };
+        syncLease();
         createEffect(
-          () => [activeLease(), ctx.supports("commands")] as const,
-          ([lease]) => {
-            refresh();
-            const stop = lease?.subscribe(refresh);
-            onCleanup(() => stop?.());
+          () => [activeLease(), supportsCommands()] as const,
+          () => {
+            syncLease();
           },
         );
         return () => {
           mounted = false;
+          stop?.();
+          stop = undefined;
+          subscribed = undefined;
         };
       });
       return {
         async ready() {
           if (
             ctx.props.value.mode !== "normal" ||
-            !ctx.supports("commands") ||
+            !supportsCommands() ||
             !parseCommand(ctx.props.value.input)
           ) return;
           await activeLease()?.ready("commands");
@@ -163,7 +177,7 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
         },
         source: {
           feedback: () => {
-            if (!ctx.supports("commands")) return [];
+            if (!supportsCommands()) return [];
             const feedback = catalogReadFeedback(
               commandView(),
               "commands",
@@ -172,7 +186,7 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
             return feedback ? [feedback] : [];
           },
           revision: () =>
-            `${revision()}:${ctx.supports("commands")}:${
+            `${revision()}:${supportsCommands()}:${
               activeLease()?.state.catalog?.revision ?? ""
             }`,
           trigger(input, caret) {
@@ -181,7 +195,7 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
           },
           options(token, signal) {
             if (signal?.aborted || !ctx.active()) return Promise.resolve([]);
-            if (ctx.supports("commands")) {
+            if (supportsCommands()) {
               void commandView()?.settle().catch(ctx.fail);
             }
             refresh();

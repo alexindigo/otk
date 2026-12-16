@@ -35,6 +35,7 @@ export interface ProjectProjectionRow extends InboxProject {
 export function createProjectProjection(o: {
   entry(id: string): MergedMetadata | undefined;
   inbox?(): InboxSnapshot;
+  inboxReady?(): boolean;
   taskActivity?(): Readonly<Record<string, InboxStatus>>;
   factory?: StateFactory;
   labelChanged?(directory: string, label: string | undefined): void;
@@ -126,7 +127,9 @@ export function createProjectProjection(o: {
       p.row = undefined;
       p.metadata = undefined;
       p.input = undefined;
-      const present = !!(p.members.size || p.tasks.length || p.record?.added ||
+      const addedLive = !!p.record?.added &&
+        (o.inboxReady ? o.inboxReady() : true);
+      const present = !!(p.members.size || p.tasks.length || addedLive ||
         p.record?.inactive || p.discovered ||
         p.summary?.hasSessions || p.summary?.locationForms ||
         p.summary?.dependencies ||

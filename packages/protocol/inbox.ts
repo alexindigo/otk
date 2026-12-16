@@ -19,7 +19,7 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   },
   "inbox.get": { kind: "read", pending: "Loading projects" },
   "projects.list": { kind: "read", pending: "Loading projects" },
-  "projects.add": { kind: "mutation", pending: "Creating project session" },
+  "projects.add": { kind: "mutation", pending: "Adding project" },
   "projects.inactive": { kind: "mutation", pending: "Saving project" },
   "projects.move": {
     kind: "mutation",
@@ -455,7 +455,7 @@ export interface InboxRpcMethods {
   "projects.list": { params: Record<string, never>; result: ProjectRecord[] };
   "projects.add": {
     params: { directory: string };
-    result: ProjectRecord & { sessionID: string };
+    result: ProjectRecord & { sessionID?: string };
   };
   "projects.inactive": {
     params: { directory: string; inactive: boolean };

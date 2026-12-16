@@ -213,6 +213,7 @@ test("metadata feature registrations declare local atomic recovery and volatile 
     "tasks.close",
     "tasks.open",
     "tasks.removeSession",
+    "projects.add",
     "projects.inactive",
     "projects.move",
     "projects.visit",
@@ -278,7 +279,6 @@ test("metadata feature registrations declare local atomic recovery and volatile 
         ...local,
         ...prepared,
         ...reads,
-        "projects.add",
         "tasks.createSession",
       ]),
       new Set(f.registry.methods()),
@@ -655,8 +655,8 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     }
     assertEquals(counts, {
       read: 55,
-      native: 34,
-      local: 41,
+      native: 33,
+      local: 42,
       "prepared-local": 13,
       lease: 3,
     });

@@ -115,6 +115,24 @@ Deno.test("createProjectProjection keeps explicitly added empty projects visible
   projection.inbox(inbox);
   assertEquals(projection.directories(), ["/projects/iput"]);
   assertEquals(projection.row("/projects/iput", 20)?.added, true);
+
+  // Unconfirmed seeded rows stay hidden until live inbox readiness arrives.
+  let ready = false;
+  const gated = createProjectProjection({
+    entry: () => undefined,
+    inboxReady: () => ready,
+  });
+  gated.inbox(inbox);
+  assertEquals(gated.directories(), []);
+  ready = true;
+  gated.inbox(inbox, {
+    baseline: true,
+    projects: [],
+    sessions: [],
+    tasks: false,
+    discovery: false,
+  });
+  assertEquals(gated.directories(), ["/projects/iput"]);
 });
 
 Deno.test("drafts.rehome transfers draft text and PromptRecord custody in place keeping messageID and retainedFrom", () => {

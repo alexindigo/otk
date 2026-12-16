@@ -476,9 +476,16 @@ realContainerTest?.(
     expect(await ownedIDs()).toEqual([]);
     expect(await podman("images", "-aq")).toBe("");
     await seedGitProject(state.directory);
-    const { sessionID } = await state.product("projects.add", {
+    await state.product("projects.add", {
       directory: state.directory,
     });
+    const { session: { id: sessionID } } = await state.product(
+      "tasks.createSession",
+      {
+        directory: state.directory,
+        name: "Container execution fixture",
+      },
+    );
     await state.product("prefs.set", { key: "animationsOff", value: true });
     const observed = await wire(page);
     await openSession(state, page, sessionID);

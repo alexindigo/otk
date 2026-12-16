@@ -4568,6 +4568,9 @@
       ]
     },
     "cta-add-project@1280": {
+      "add-project-dialog": [
+        [440, 244, 320, 24]
+      ],
       "primary-cta": [
         [
           729,
