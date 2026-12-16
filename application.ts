@@ -6,6 +6,7 @@ import {
   AdapterSettingsStore,
   CatalogSnapshots,
   Checkouts,
+  ComputeTargetsStore,
   ContainerDrainsStore,
   Finishes,
   Frecency,
@@ -89,6 +90,8 @@ import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import type { ProgramContainerRuntime } from "./core/features/program-container-runtime.ts";
 import { ContainerDrainCoordinator } from "./core/features/container-drain.ts";
 import { SigningBroker } from "./core/features/signing-broker.ts";
+import { TargetBroker } from "./core/features/target-broker.ts";
+import { TargetsFeature } from "./core/features/targets.ts";
 import { SigningPeers } from "./core/peers/pool.ts";
 import { WebSocketPeerTransport } from "./core/peers/websocket.ts";
 import { TerminalHost } from "./core/terminals/host.ts";
@@ -176,6 +179,8 @@ export async function startApplication(
     bindPlaceEpochs?: (epochs: PlaceEpochsStore) => void;
     phase?: StartupPhase;
     signingBroker?: (broker: SigningBroker) => Promise<void>;
+    targetProviders?: ConstructorParameters<typeof TargetsFeature>[1];
+    targetBroker?: (broker: TargetBroker) => Promise<void> | void;
   } = {},
 ): Promise<CoreServer> {
   const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
@@ -426,6 +431,29 @@ export async function startApplication(
       }
     }
     inbox.register(rpc);
+    const targets = new TargetsFeature(
+      new ComputeTargetsStore(store),
+      options.targetProviders ?? [],
+      {
+        scopeActive(scope) {
+          if (scope.kind !== "program") return true;
+          return inbox.programs?.store.hasActive(principal(), scope.id) ?? true;
+        },
+      },
+    );
+    targets.register(rpc);
+    sources.push({
+      listen: () => () => {},
+      close: () => targets.close(),
+    });
+    if (options.targetBroker) {
+      const targetBroker = new TargetBroker(targets);
+      sources.push({
+        listen: () => () => {},
+        close: () => targetBroker.close(),
+      });
+      await options.targetBroker(targetBroker);
+    }
     registerPrefs(rpc, backend, prefs);
     registerLayout(
       rpc,
