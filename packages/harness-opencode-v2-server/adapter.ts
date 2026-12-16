@@ -39,6 +39,7 @@ import type {
   MessageReads,
   MessagesSnapshotCapability,
   NativeProjectListResult,
+  ReaderReadInput,
   ReportPort,
   SessionFact,
   SessionID,
@@ -116,6 +117,10 @@ import { sessionCreation } from "./session-create.ts";
 import { contractActions } from "./contract-actions.ts";
 import { contractReads } from "./contract-reads.ts";
 import { hydratedFacts, sessionFactsSource } from "./hydrated-facts.ts";
+import {
+  hydrateResyncOwners,
+  type WorkerSessionFactsBatch,
+} from "./resync-owners.ts";
 import { Messages } from "./messages.ts";
 import { localHistory } from "./history.ts";
 import { apiImageAttachment } from "./task-images.ts";
@@ -140,6 +145,11 @@ export interface OpencodeV2ServerConfig {
   admission?: Admission;
   storage?: Storage;
   catalogSnapshots?: import("@otk/contract").CatalogSnapshots;
+  /** Worker-hosted reader keeping persistent SQLite reads off the serving thread. */
+  reader?(
+    input: ReaderReadInput,
+    signal: AbortSignal,
+  ): Promise<{ served: boolean; value?: unknown }>;
 }
 type MetadataRefresh = {
   event: V2Event;
@@ -209,7 +219,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         }
         if (purpose === "hydrate") {
           const raw = await readSessionActivity(
-            this.stream.client,
+            this.stream.readClient,
             ids.decode(id),
             signal,
             "background",
@@ -495,9 +505,9 @@ export class OpencodeV2ServerAdapter implements Adapter {
     this.transcript = new Transcript(transcriptOptions);
     if (config.digest && config.catalogs) {
       this.catalogs = new V2Catalogs(
-        () => this.stream.client,
+        () => this.stream.readClient,
         async (id, signal) =>
-          (await this.stream.client.read(
+          (await this.stream.readClient.read(
             (api) => api.session.get({ sessionID: ids.decode(id) }, { signal }),
             signal,
             "interactive",
@@ -554,7 +564,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       () => this.stream.client,
       config.claude,
       this.catalogs && (async ({ directory }, signal) => {
-        const resolved = directory ?? (await this.stream.client.read(
+        const resolved = directory ?? (await this.stream.readClient.read(
           (api) => api.location.get({}, { signal }),
           signal,
           "interactive",
@@ -905,6 +915,16 @@ export class OpencodeV2ServerAdapter implements Adapter {
     directory?: string,
     lane: "activity" | "background" = "background",
   ): Promise<LocalProjectsResult> {
+    if (this.config.reader) {
+      const result = await this.config.reader(
+        {
+          member: "projects.seeds",
+          input: directory === undefined ? {} : { directory },
+        },
+        signal,
+      );
+      if (result.served) return result.value as LocalProjectsResult;
+    }
     const path = this.config.nativeDbPath;
     const native = path ? this.#nativeTranscript(signal) : undefined;
     return await readLocalProjects(
@@ -940,7 +960,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     for (const key of new Set(keys)) {
       try {
         const raw = await this.#readSessionScalar(
-          this.stream.client,
+          this.stream.readClient,
           ids.decode(key),
           signal,
         );
@@ -1000,7 +1020,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     signal = new AbortController().signal,
   ) {
     const result = await this.#lists.readFrom(input, signal, () => ({
-      client: this.stream.client,
+      client: this.stream.readClient,
       db: undefined,
     }));
     for (const row of result.items) this.#merge(row);
@@ -1018,7 +1038,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     const native = ids.decode(id), result: T[] = [], seen = new Set<string>();
     let cursor: string | undefined;
     do {
-      const page = await this.stream.client.read(
+      const page = await this.stream.readClient.read(
         (api) =>
           api.session.list(
             cursor
@@ -1035,7 +1055,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
             this.#finished.get(ids.encode(item.id)),
           )
           ? await withSessionActivity(
-            this.stream.client,
+            this.stream.readClient,
             item,
             signal,
             "interactive",
@@ -1807,44 +1827,32 @@ export class OpencodeV2ServerAdapter implements Adapter {
     // Resolve those native owners before allowing the captured inventory to
     // decide absence. No per-event location read is needed on the stream path.
     for (const owner of this.pending.unlocatedOwners()) owners.add(owner);
-    const sessions: SessionFacts[] = [];
     const cachedFacts = hydratedFacts(
       this.config.storage,
       sessionFactsSource(client.service),
     );
-    for (const id of owners) {
-      let cached: SessionFacts | undefined;
-      try {
-        cached = await cachedFacts.read(ids.encode(id), signal);
-      } catch (error) {
-        signal.throwIfAborted();
-        this.diagnostic(error);
-      }
-      try {
-        const live = await readSessionActivity(
-          client,
-          id,
-          signal,
-          "activity",
-        );
-        const raw: SessionFacts = cached &&
-            millis(cached.time.idle) === millis(live.time.idle) &&
-            cached.runID === live.runID &&
-            cached.legacyAcknowledgement !== undefined
-          ? { ...live, legacyAcknowledgement: cached.legacyAcknowledgement }
-          : live;
-        sessions.push(raw);
-        if (raw.parentID) owners.add(raw.parentID);
-      } catch (error) {
-        signal.throwIfAborted();
-        if (cached && !(error instanceof V2MissingSession)) {
-          sessions.push(cached);
-          if (cached.parentID) owners.add(cached.parentID);
-        } else {
-          this.diagnostic(error);
+    const reader = this.config.reader;
+    const sessions = await hydrateResyncOwners({
+      initialOwners: owners,
+      active,
+      readWorkerFacts: reader
+        ? async (encodedIDs, readSignal) => {
+          const result = await reader(
+            { member: "sessions.facts", input: { ids: encodedIDs } },
+            readSignal,
+          );
+          return result.served
+            ? result.value as WorkerSessionFactsBatch
+            : undefined;
         }
-      }
-    }
+        : undefined,
+      readCached: (encodedID, readSignal) =>
+        cachedFacts.read(encodedID, readSignal),
+      readLive: (nativeID, readSignal) =>
+        readSessionActivity(client, nativeID, readSignal, "activity"),
+      signal,
+      diagnostic: this.diagnostic,
+    });
     signal.throwIfAborted();
     const transcriptCommit = reconnect
       ? await this.transcript.resync(client, signal)

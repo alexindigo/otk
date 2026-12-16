@@ -1244,8 +1244,11 @@ export function createReportBridge(
   let requestFeeds: readonly string[] = [];
   let declaredRequestKinds = new Set<string>();
   const requestDeclarationCuts = new Map<string, number>();
+  const heldChildren = new Set<SessionID>();
   const helpers = new ReportedHelperProgress({
     retain: function retain(id, held) {
+      if (held) heldChildren.add(id);
+      else heldChildren.delete(id);
       holdChild?.(id, held);
     },
     publish: function publish(link, summary) {
@@ -1336,6 +1339,7 @@ export function createReportBridge(
     reverts.release();
     reportedReverts.clear();
     repair?.release();
+    heldChildren.clear();
     helpers.clear();
     delivery.clear();
     pending.clear();
@@ -1986,18 +1990,28 @@ export function createReportBridge(
     session: SessionID,
     event: Parameters<Publication["publish"]>[1],
     durable = true,
+    fromSnapshot = false,
   ): void {
     if (publication.subscribed(session)) {
       publication.publish(session, event, durable);
       return;
     }
     if (durable) publication.retain(session, event);
-    publication.replay.delivery.record({
-      sessionID: session,
-      operation: event.op,
-      state: "unsubscribed",
-      ...(event.op === "message.upsert" ? { messageID: event.message.id } : {}),
-    });
+    if (
+      shouldRecordUnsubscribedReceipt({
+        fromSnapshot,
+        helperHeld: heldChildren.has(session),
+      })
+    ) {
+      publication.replay.delivery.record({
+        sessionID: session,
+        operation: event.op,
+        state: "unsubscribed",
+        ...(event.op === "message.upsert"
+          ? { messageID: event.message.id }
+          : {}),
+      });
+    }
   }
   function isCompactionDelta(message: Message, existing: boolean): boolean {
     if (message.role !== "context" || message.parts.length !== 1) return false;
@@ -2307,6 +2321,7 @@ export function createReportBridge(
   async function stopTranscript(): Promise<void> {
     retirePageEdits();
     await repair?.stop();
+    heldChildren.clear();
     helpers.clear();
   }
 
@@ -2524,6 +2539,7 @@ export function createReportBridge(
         session,
         upsert,
         fromSnapshot || !isCompactionDelta(message, known.has(message.id)),
+        fromSnapshot,
       );
       if (repairedParts && message.role === "assistant") {
         for (const part of message.parts) {
@@ -2602,12 +2618,16 @@ export function createReportBridge(
       messages.get(input.session) ?? new Map(),
       input.snapshot,
     );
-    transcriptChanges({
-      ...input,
-      snapshot: undefined,
-      upsert: undefined,
-      remove: removals,
-    }, view);
+    transcriptChanges(
+      {
+        ...input,
+        snapshot: undefined,
+        upsert: undefined,
+        remove: removals,
+      },
+      view,
+      true,
+    );
     publication.checkpoint(input.session);
     for (const fact of input.snapshot.messages) {
       bumpMessageVersion(input.session, fact.id);
@@ -2615,7 +2635,11 @@ export function createReportBridge(
     }
     helpers.confirm(input.session);
   }
-  function transcriptChanges(input: TranscriptReport, view: Transcript): void {
+  function transcriptChanges(
+    input: TranscriptReport,
+    view: Transcript,
+    fromSnapshot = false,
+  ): void {
     const finalParts = new Set(
       input.final?.map(function finalPart({ key: part }) {
         return key(part.message, part.part);
@@ -2685,11 +2709,16 @@ export function createReportBridge(
       resolveGap(view, message, part);
       view.parts.delete(key(message, part));
       view.settling.delete(key(message, part));
-      publishTranscript(input.session, {
-        op: "part.remove",
-        messageID: message,
-        partID: part,
-      });
+      publishTranscript(
+        input.session,
+        {
+          op: "part.remove",
+          messageID: message,
+          partID: part,
+        },
+        true,
+        fromSnapshot,
+      );
       messages.get(input.session)?.get(message)?.parts.delete(part);
       messages.get(input.session)?.get(message)?.revisions?.delete(part);
       helpers.part(input.session, message, undefined, part);
@@ -2709,10 +2738,15 @@ export function createReportBridge(
           view.settling.delete(id);
         }
       }
-      publishTranscript(input.session, {
-        op: "message.remove",
-        messageID: message,
-      });
+      publishTranscript(
+        input.session,
+        {
+          op: "message.remove",
+          messageID: message,
+        },
+        true,
+        fromSnapshot,
+      );
       messages.get(input.session)?.delete(message);
       helpers.remove(input.session, message);
       liveHelperLinks(input.session, message, []);
@@ -4011,4 +4045,13 @@ export function createReportBridge(
     attachHelpers,
     messageQuestions,
   };
+}
+
+/** Internal helper-hold snapshots and helper-held updates carry no browser
+ * viewer expectation and must not emit unsubscribed delivery receipts. */
+export function shouldRecordUnsubscribedReceipt(options: {
+  fromSnapshot: boolean;
+  helperHeld: boolean;
+}): boolean {
+  return !options.fromSnapshot && !options.helperHeld;
 }

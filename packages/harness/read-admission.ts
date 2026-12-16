@@ -23,10 +23,23 @@ interface Waiting {
 export class ReadAdmission {
   #foreground = { active: new Set<Waiting>(), waiting: [] as Waiting[] };
   #background = { active: new Set<Waiting>(), waiting: [] as Waiting[] };
-  constructor(readonly preempt?: () => void, readonly maximum = 1) {
+  readonly #laneLimits: Partial<Record<NativeReadLane, number>>;
+  constructor(
+    readonly preempt?: () => void,
+    readonly maximum = 1,
+    laneLimits: Partial<Record<NativeReadLane, number>> = {},
+  ) {
     if (!Number.isSafeInteger(maximum) || maximum <= 0) {
       throw new TypeError("Invalid read admission limit");
     }
+    for (const limit of Object.values(laneLimits)) {
+      if (
+        limit !== undefined && (!Number.isSafeInteger(limit) || limit <= 0)
+      ) {
+        throw new TypeError("Invalid read admission limit");
+      }
+    }
+    this.#laneLimits = { ...laneLimits };
   }
   get optionalActive(): number {
     return [...this.#foreground.active, ...this.#background.active]
@@ -101,7 +114,8 @@ export class ReadAdmission {
     }
   }
   #capacity(lane: NativeReadLane): number {
-    return lane === "interactive" || lane === "catalog" ? this.maximum : 1;
+    return this.#laneLimits[lane] ??
+      (lane === "interactive" || lane === "catalog" ? this.maximum : 1);
   }
   #pump(pool: { active: Set<Waiting>; waiting: Waiting[] }): void {
     while (pool.waiting.length) {
