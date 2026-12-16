@@ -22,6 +22,7 @@ import {
   dockerPaths,
   observedContainerExit,
 } from "../instance.ts";
+import { launchTargetsProgram } from "../targets.ts";
 import type { PodmanRunner } from "../podman.ts";
 import { launchFingerprint, saveSnapshot } from "../snapshot.ts";
 
@@ -192,6 +193,59 @@ Deno.test("docker restores signing before registering a live named container", (
     }
     assertEquals(leases, ["open", "close", "open", "close"]);
     assertSigningFiles();
+  }));
+
+Deno.test("docker mounts /usr/local/bin/otk-target on launch and attaches target broker live on reattach", () =>
+  withFixture(async ({ config, paths }) => {
+    const { runner, calls } = fakeContainer(config);
+    const signal = new AbortController().signal;
+    const wrapper = "#!/bin/sh\n# OTK-managed compute target CLI shim\n";
+    const leases: string[] = [];
+    const ports = {
+      releases,
+      runner,
+      choosePort: () => 41415,
+      fetcher: () => Promise.resolve(info()),
+      targets: {
+        wrapper,
+        open({ home }: { home: string }) {
+          assertEquals(home, paths.home);
+          leases.push("open");
+          return Promise.resolve({
+            close() {
+              leases.push("close");
+              return Promise.resolve();
+            },
+          });
+        },
+      },
+    };
+    const first = new DockerInstance(config, ports);
+    try {
+      await first.start(signal);
+      assert(first.running);
+      const runCall = calls.find(([verb]) => verb === "run");
+      assert(
+        runCall?.includes(
+          `${join(paths.control, "otk-target")}:${launchTargetsProgram}:ro`,
+        ),
+      );
+      assertEquals(leases, ["open"]);
+    } finally {
+      await first.stop();
+    }
+    assertEquals(leases, ["open", "close"]);
+
+    const second = new DockerInstance(config, ports);
+    try {
+      await second.start(signal, false, true);
+      assert(second.running);
+      assertEquals(leases, ["open", "close", "open"]);
+      assertEquals(calls.filter(([verb]) => verb === "run").length, 1);
+    } finally {
+      await second.stop();
+    }
+    assertEquals(leases, ["open", "close", "open", "close"]);
   }));
 
 Deno.test("legacy Other reattaches to its original single-port launch without Podman relaunch", () =>

@@ -25,6 +25,7 @@ import type { ProjectEditRpcMethods } from "./project-edit.ts";
 import type { ProviderRpcMethods } from "./providers.ts";
 import type { TerminalRpcMethods } from "./terminals.ts";
 import type { LocalFileRpcMethods } from "./local-files.ts";
+import type { TargetsRpcMethods } from "./targets.ts";
 import type {
   HistoryAttachment,
   HistoryAttachmentRef,
@@ -370,7 +371,8 @@ export interface RpcMethods
     TerminalRpcMethods,
     LocalFileRpcMethods,
     FormsRpcMethods,
-    SavedBranchesRpcMethods {
+    SavedBranchesRpcMethods,
+    TargetsRpcMethods {
   "storage.reconcile": {
     params: { probes: import("./storage-reconciliation.ts").StorageProbe[] };
     result: import("./storage-reconciliation.ts").StorageReconcileState[];

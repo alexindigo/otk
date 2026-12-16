@@ -388,6 +388,10 @@ export async function validateContainerPath(
       join(home, ".local/share/opencode"),
       "would replace part of the private home or database",
     ],
+    [
+      join(home, ".local/share/otk-targets"),
+      "would replace the compute target broker directory",
+    ],
     [join(home, ".otk-antigravity"), "would replace the private tool profile"],
     [protectedPaths.control, "would expose the instance control directory"],
     [protectedPaths.instances, "would expose OTK instance data"],
