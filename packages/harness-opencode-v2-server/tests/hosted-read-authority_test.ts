@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import { DatabaseSync } from "node:sqlite";
 import { cfg } from "../../../tests/support/config.ts";
 import { hostedFixture } from "../../../tests/support/hosted-registration.ts";
 import {
@@ -191,4 +192,136 @@ test("hosted V2 cold validate-only snapshot reads revert metadata without fetchi
   assertEquals(snapshot.session.revert?.prompt, undefined);
   assertEquals(snapshot.items, []);
   assertEquals(snapshot.revisions, { msg_hidden: 0 });
+});
+
+test("readerless nativeDbPath serves usage detail and attached/tool gallery fallback", async function readerlessUsageAndImagesFallback() {
+  const rootDir = await tempDir("v2-readerless-fallback-");
+  const dbPath = `${rootDir}/native.db`;
+  const db = new DatabaseSync(dbPath);
+  resources().defer("readerless native db", () => db.close());
+  db.exec(`
+    CREATE TABLE project(id TEXT PRIMARY KEY, worktree TEXT);
+    INSERT INTO project VALUES ('project', '/repo');
+    CREATE TABLE session_v2(id TEXT PRIMARY KEY, project_id TEXT, directory TEXT, parent_id TEXT,
+      time_created INTEGER, time_updated INTEGER);
+    INSERT INTO session_v2 VALUES ('ses_usage', 'project', '/repo', NULL, 1, 20);
+    CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER,
+      time_created INTEGER, time_updated INTEGER, data TEXT);
+    CREATE TABLE session_part(message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT,
+      call_id TEXT, data TEXT);
+    INSERT INTO session_message VALUES
+      ('msg_user', 'ses_usage', 'user', 1, 10, 10,
+        '{"text":"inspect image","files":[{"name":"shot.png","mime":"image/png","data":"AAAA"}]}'),
+      ('msg_reply', 'ses_usage', 'assistant', 2, 12, 15,
+        '{"agent":"build","model":{"providerID":"test","id":"m1"},"cost":0.05,"tokens":{"input":10,"output":5,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":12,"completed":15}}'),
+      ('msg_idle', 'ses_usage', 'idle', 3, 16, 16, '{"outcome":"succeeded"}');
+    INSERT INTO session_part VALUES
+      ('msg_reply', 'ses_usage', 0, 'tool', 'call_1',
+        '{"type":"tool","id":"call_1","name":"read","state":{"status":"completed","content":[{"type":"file","name":"out.png","mime":"image/png","uri":"file:///repo/out.png"}]}}');
+  `);
+  const { harness, messages } = cfg();
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === "/api/info") {
+        return Response.json({ version: "2.2.6", pid: 42 });
+      }
+      if (path === "/api/debug/location") return Response.json([]);
+      if (path === "/api/session/active") return Response.json({ data: {} });
+      if (path === "/api/shell") return Response.json({ data: [] });
+      if (path === "/api/project") {
+        return Response.json([{ id: "project", canonical: "/repo" }]);
+      }
+      if (path === "/api/project/project/worktree") return Response.json([]);
+      if (path === "/api/event") {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  'data: {"type":"server.connected","data":{}}\n\n',
+                ),
+              );
+              request.signal.addEventListener("abort", () => {
+                try {
+                  controller.close();
+                } catch { /* closed */ }
+              }, { once: true });
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    },
+  );
+  resources().defer("readerless server", () => server.shutdown());
+  const serviceFile = `${rootDir}/service.json`;
+  await Deno.writeTextFile(
+    serviceFile,
+    JSON.stringify({
+      url: `http://127.0.0.1:${server.addr.port}`,
+      version: "2.2.6",
+      pid: 42,
+    }),
+  );
+  const connected = Promise.withResolvers<void>();
+  const { core, capabilities } = hostedFixture(
+    registration,
+    { serviceFile, nativeDbPath: dbPath, harness, messages },
+    {
+      environment: {
+        id: "test",
+        epoch: 1,
+        facets: {
+          files: {
+            local: ({ path }) => Promise.resolve({ path }),
+            shared: () => Promise.resolve({}),
+          },
+        },
+      },
+    },
+    testPublication(messages),
+  );
+  await core.start({
+    connection(state) {
+      if (state === "connected") connected.resolve();
+    },
+    indexReset() {},
+    indexUpsert() {},
+    indexRemove() {},
+    content() {},
+    invalidate() {},
+    bootstrapComplete() {},
+  });
+  resources().defer("readerless adapter", () => core.stop());
+  await bounded("connected", connected.promise);
+
+  const usage = await capabilities.usage!.getUsage(
+    "opcv2-ses_usage",
+    "msg_user",
+  );
+  assertEquals(usage.calls.length, 1);
+  assertEquals(usage.calls[0].id, "msg_reply");
+  assertEquals(usage.calls[0].tokens.input, 10);
+  assertEquals(usage.calls[0].tokens.output, 5);
+
+  const attached = await capabilities.images!.list({
+    id: "opcv2-ses_usage",
+    source: "attached",
+    limit: 10,
+  });
+  assertEquals(attached.complete, true);
+  assertEquals(attached.count, 1);
+  assertEquals(attached.items.map((item) => item.name), ["shot.png"]);
+
+  const tool = await capabilities.images!.list({
+    id: "opcv2-ses_usage",
+    source: "tool",
+    limit: 10,
+  });
+  assertEquals(tool.complete, true);
+  assertEquals(tool.count, 1);
+  assertEquals(tool.items.map((item) => item.name), ["out.png"]);
 });

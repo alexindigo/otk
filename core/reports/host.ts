@@ -1073,9 +1073,12 @@ export function hostContractAdapter(
     const pending = synchronizing.then(async function synchronize() {
       const bound = sink;
       if (!bound) return;
-      const next = currentPlace();
+      let next = currentPlace();
       if (samePlace(next) && (!next || !life.signal.aborted)) return;
-      if (placed) await detach();
+      if (placed) {
+        await detach();
+        next = currentPlace();
+      }
       if (!next || sink !== bound) {
         bound.connection("reconnecting");
         return;
@@ -1622,15 +1625,7 @@ export function hostContractAdapter(
               : crypto.randomUUID()),
         }),
         call(undefined, operation),
-      )).catch(function createFailure(error) {
-        if (
-          error instanceof OperationFailure && error.outcome === "rejected" &&
-          error.code === "params" && error.facts?.reason
-        ) {
-          throw new HarnessError("params", error.facts.reason);
-        }
-        throw error;
-      });
+      ));
       return contentSession(result.session);
     },
     get findTaskCreateMarker() {

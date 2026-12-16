@@ -886,6 +886,7 @@ async function start(
     let scanCursor: string | undefined;
     let initialScan = !!message.managedReader &&
       !!selectedSink.readerInitialScan;
+    let terminalsComplete = false;
     let discoveryScan = false;
     let readerWake = 0, readerDrained = 0;
     contractReader = new ReaderExecution(
@@ -912,6 +913,15 @@ async function start(
             for (const row of discovered) {
               if (row.activity) delete row.activity.delivered;
             }
+          }
+          if (
+            input.complete?.authority === "current" &&
+            input.complete.scope &&
+            typeof input.complete.scope === "object" &&
+            "kind" in input.complete.scope &&
+            input.complete.scope.kind === "terminals"
+          ) {
+            terminalsComplete = true;
           }
           completeInventory = currentInstanceInventory(input.complete);
         },
@@ -1019,6 +1029,7 @@ async function start(
       const admitted = connection;
       const wake = readerWake;
       const startup = initialScan;
+      let failed = false;
       void scheduler!.execute(
         (signal, turn) =>
           execution.run({ signal, turn }, async () => {
@@ -1072,6 +1083,7 @@ async function start(
         signal,
         "attention",
       ).catch(function initialScanFailed(error) {
+        failed = true;
         if (!signal.aborted) {
           post({
             t: "error",
@@ -1085,9 +1097,10 @@ async function start(
         if (readerInventoryLifetime === owner) {
           readerInventoryLifetime = undefined;
         }
-        // A disconnected generation will be joined and replaced, not resumed.
-        if (!signal.aborted) {
-          if (startup) {
+        // A disconnected generation is never resumed; start a fresh drain if a
+        // readiness-only reconnect arrived while this aborted owner was unwinding.
+        if (!signal.aborted && !failed) {
+          if (startup && terminalsComplete) {
             initialScan = false;
             post({
               t: "reader.initial.complete",
@@ -1095,9 +1108,11 @@ async function start(
               id: 0,
               connection: admitted,
             });
-          } else readerDrained = wake;
-          drainReaderInventory();
+          } else if (!startup) readerDrained = wake;
+          if (!initialScan || readerWake !== wake) drainReaderInventory();
           scheduler?.discoveryChanged();
+        } else if (signal.aborted && readerReady && !lifetime.signal.aborted) {
+          drainReaderInventory();
         }
       });
     };

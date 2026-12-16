@@ -4836,3 +4836,233 @@ Deno.test("hosted directory catalog processes changes queued while an earlier pu
     await f.harness.core.stop();
   }
 });
+
+Deno.test("placeChanged rechecks current placement after detach so stale B is not started", async function testPlaceChangedRechecksAfterDetach() {
+  let place = { id: "A", epoch: 1, facets: {} };
+  const stopGate = Promise.withResolvers<void>();
+  const startedPlaces: string[] = [];
+  const publication = new TranscriptPublication({
+    replayops: 30,
+    replaybytes: 30000,
+  });
+  const hosted = hostContractAdapter({
+    registration: {
+      kind: "fixture",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment: () => place,
+    settings: {},
+    publication,
+    adapter(report) {
+      return {
+        start(input) {
+          startedPlaces.push(input.environment.id);
+          report.status({ state: "connected" });
+          return Promise.resolve({});
+        },
+        async stop() {
+          await stopGate.promise;
+          return {};
+        },
+        retire: () => Promise.resolve({}),
+        sessions: {
+          identities: () => Promise.resolve({ items: [] }),
+          get: () => Promise.resolve({ session }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+      };
+    },
+    bridgeDeps: {
+      now: () => 1,
+      diagnostic() {},
+      recoveryPolicy: { recoveryconcurrency: 1, recoverypending: 4 },
+    },
+  });
+  const noopSink: HarnessSink = {
+    connection() {},
+    indexReset() {},
+    indexUpsert() {},
+    indexRemove() {},
+    content() {},
+    bootstrapComplete() {},
+    invalidate() {},
+  };
+  await hosted.core.start(noopSink);
+  assertEquals(startedPlaces, ["A"]);
+  // Switch to B while A's stop() is blocked.
+  place = { id: "B", epoch: 2, facets: {} };
+  const first = hosted.placeChanged();
+  await Promise.resolve();
+  // While A is detaching, placement advances to C.
+  place = { id: "C", epoch: 3, facets: {} };
+  const second = hosted.placeChanged();
+  stopGate.resolve();
+  await Promise.all([first, second]);
+  assertEquals(startedPlaces, ["A", "C"]);
+  await hosted.core.stop();
+  publication.stop();
+});
+
+Deno.test("createSession preserves OperationFailure rejected outcome for params rejections", async function testCreateSessionPreservesRejectedOutcome() {
+  const f = fixture(undefined, true, environment, {
+    "sessions.create": {
+      create() {
+        return Promise.reject({
+          outcome: "rejected",
+          code: "params",
+          text: "Invalid directory",
+          facts: { status: 400 },
+        });
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  try {
+    const error = await assertRejects(
+      () => f.harness.core.createSession({ directory: "/bad" }),
+    );
+    assert(error instanceof OperationFailure);
+    assertEquals(error.outcome, "rejected");
+    assertEquals(error.code, "params");
+    assertEquals(error.facts?.reason, "Invalid directory");
+    assertEquals(error.facts?.status, 400);
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("hostedProviders allows external terminal sign-in for registered tool routes and hides unlaunchable signIn", async function testHostedExternalSignIn() {
+  const launches: string[] = [];
+  const toolSpec = {
+    command: "fixture-cli",
+    args: ["auth", "login"],
+  };
+  const baseProviders = {
+    list() {
+      return Promise.resolve({
+        items: [{
+          id: "fixture-agent",
+          name: "Fixture",
+          methods: [{
+            kind: "external" as const,
+            id: "fixture-login",
+            label: "Fixture CLI",
+            source: {
+              description: "Uses Fixture CLI",
+              state: "sign-in-needed" as const,
+              signIn: true,
+              toolID: "fixture-tool",
+            },
+          }],
+          connections: [],
+        }],
+      });
+    },
+    start() {
+      throw new Error(
+        "external signIn must not invoke adapter providers.start",
+      );
+    },
+    attempt: () => Promise.resolve({ state: "pending" as const }),
+    complete: () => Promise.resolve({}),
+    cancel: () => Promise.resolve({}),
+    account: () => Promise.resolve({}),
+  };
+  // Without host tools, signIn must NOT be advertised.
+  const withoutTools = fixture(undefined, true, environment, {
+    providers: baseProviders,
+  });
+  await withoutTools.harness.core.start(withoutTools.sink);
+  try {
+    const listed = await withoutTools.harness.capabilities.providers!.list({});
+    const method = listed[0].methods[0];
+    assert(method.kind === "external");
+    assertEquals(method.source?.signIn, undefined);
+  } finally {
+    await withoutTools.harness.core.stop();
+  }
+  // With host tools, signIn is advertised, signIn() returns launch, and start() returns null.
+  const pub = new TranscriptPublication({ replayops: 30, replaybytes: 30000 });
+  const withTools = hostContractAdapter({
+    registration: {
+      kind: "fixture",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment,
+    settings: {},
+    publication: pub,
+    externalTools: {
+      list: () => [],
+      launch(toolID: string) {
+        launches.push(toolID);
+        return toolSpec as never;
+      },
+      refresh: () => undefined,
+      snapshot: () => undefined,
+    } as never,
+    adapter(report) {
+      return {
+        start() {
+          report.status({ state: "connected" });
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          identities: () => Promise.resolve({ items: [] }),
+          get: () => Promise.resolve({ session }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list: () => Promise.resolve({ items: [] }),
+        },
+        capabilities: {
+          providers: baseProviders,
+        },
+      };
+    },
+    bridgeDeps: {
+      now: () => 1,
+      diagnostic() {},
+      recoveryPolicy: { recoveryconcurrency: 1, recoverypending: 4 },
+    },
+  });
+  await withTools.core.start({
+    connection() {},
+    indexReset() {},
+    indexUpsert() {},
+    indexRemove() {},
+    content() {},
+    bootstrapComplete() {},
+    invalidate() {},
+  });
+  try {
+    const listed = await withTools.capabilities.providers!.list({});
+    const method = listed[0].methods[0];
+    assert(method.kind === "external");
+    assertEquals(method.source?.signIn, true);
+    const input = {
+      integrationID: "fixture-agent",
+      kind: "external" as const,
+      methodID: "fixture-login",
+      signIn: true as const,
+    };
+    assertEquals(
+      withTools.capabilities.providers!.signIn?.(input),
+      toolSpec as never,
+    );
+    assertEquals(launches, ["fixture-tool"]);
+    assertEquals(
+      await withTools.capabilities.providers!.start(input),
+      null,
+    );
+  } finally {
+    await withTools.core.stop();
+    pub.stop();
+  }
+});

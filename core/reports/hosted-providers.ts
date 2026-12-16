@@ -15,6 +15,7 @@ type ModelView = NonNullable<Legacy.ProvidersCapability["readAgentModels"]>;
 
 function providerMethod(
   fact: Contract.ProviderMethodFact,
+  canLaunchTool = false,
 ): Legacy.ProviderMethod {
   const { kind, label, command, source } = fact;
   const fields = fact.fields?.map(formField);
@@ -28,13 +29,17 @@ function providerMethod(
   if (kind === "external" && fact.id) {
     const state = source?.state;
     const lastGood = source?.lastGood;
+    const advertisedSignIn = source?.signIn && canLaunchTool && !!source.toolID
+      ? true
+      : undefined;
     return omitUndefined({
       kind: "external",
       id: fact.id,
       label,
       fields,
-      source: source && {
+      source: source && omitUndefined({
         ...source,
+        signIn: advertisedSignIn,
         state: state === "checking"
           ? "checking"
           : state === "signed-in"
@@ -49,7 +54,7 @@ function providerMethod(
           : lastGood === "signed-out"
           ? "signed-out"
           : undefined,
-      },
+      }),
     });
   }
   return {
@@ -88,10 +93,13 @@ function providerConnection(
 
 function providerIntegration(
   fact: Contract.ProviderIntegrationFact,
+  canLaunchTool = false,
 ): Legacy.ProviderIntegration {
   return omitUndefined({
     ...fact,
-    methods: fact.methods.map(providerMethod),
+    methods: fact.methods.map((method) =>
+      providerMethod(method, canLaunchTool)
+    ),
     connections: fact.connections.flatMap(providerConnection),
   });
 }
@@ -288,9 +296,22 @@ export function hostedProviders(
       );
       call.signal.throwIfAborted();
       if (host.tools) observeTools(directory, items);
-      return items.map(providerIntegration);
+      return items.map((item) => providerIntegration(item, !!host.tools));
     },
     start(input, operation) {
+      if (input.kind === "external" && input.signIn) {
+        const key = routeKey(
+          input.directory,
+          input.integrationID,
+          input.methodID,
+        );
+        if (
+          host.tools && host.signal() === routeLife && !routeLife?.aborted &&
+          toolRoutes.has(key)
+        ) {
+          return Promise.resolve(null);
+        }
+      }
       return providerAttempt(
         {
           start: start.bind(ports),

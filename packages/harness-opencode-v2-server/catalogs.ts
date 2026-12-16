@@ -100,6 +100,7 @@ export class CatalogExecutor implements CatalogReadPort {
                 : "interactive",
             ),
             "io",
+            (release) => release(),
           );
           let work: Promise<NativeCatalogReads[K]["result"]> | undefined;
           try {

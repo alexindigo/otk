@@ -2430,3 +2430,127 @@ Deno.test("closed tracked part accepts continuing non-zero append offsets from i
     publication.stop();
   }
 });
+
+Deno.test("numbered retry publishes its completed terminal body even if it arrives before ended", function testNumberedRetryTerminalBeforeEnded() {
+  const { bridge, publication, ops, stream } = liveFixture();
+  const scope = { session, stream };
+  const reply = "msg_retry_completed";
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({
+      ...scope,
+      snapshot: {
+        messages: [{
+          id: reply,
+          role: "assistant",
+          time: { created: 1, completed: 2 },
+          terminal: true,
+          parts: [],
+        }],
+      },
+    });
+    bridge.sessions({
+      stream,
+      activity: [{
+        session,
+        reply,
+        state: "ended",
+        outcome: "error",
+        attempt: 1,
+        at: 2,
+      }],
+    });
+    bridge.sessions({
+      stream,
+      activity: [{ session, reply, state: "busy", attempt: 2, at: 10 }],
+    });
+    ops.length = 0;
+    // Native terminal body of attempt 2 arrives before ended (carries no attempt, completed >= start.at).
+    bridge.transcript({
+      ...scope,
+      upsert: {
+        messages: [{
+          id: reply,
+          role: "assistant",
+          time: { created: 1, completed: 15 },
+          terminal: true,
+          parts: [{ id: "p", kind: "text", text: "finished retry" }],
+        }],
+      },
+    });
+    const published = ops.find((op) =>
+      op.op === "message.upsert" && op.message.id === reply &&
+      op.message.role === "assistant" && op.message.terminal
+    );
+    assert(published, "completed body of current numbered retry must publish");
+  } finally {
+    bridge.close({ stream });
+    publication.stop();
+  }
+});
+
+Deno.test("pageEdits discards point read superseded by a live message removal", async function testPageEditSupersededByRemoval() {
+  const repairGate = Promise.withResolvers<MessageFact | undefined>();
+  const { bridge, publication, ops, stream } = liveFixture(() =>
+    repairGate.promise
+  );
+  const scope = { session, stream };
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({
+      ...scope,
+      snapshot: {
+        messages: [{
+          id: "msg_edit",
+          role: "assistant",
+          time: { created: 1 },
+          parts: [{ id: "p", kind: "text", text: "v1" }],
+        }],
+      },
+    });
+    const edits = bridge.capturePageEdits(
+      session,
+      publication.replay.clock(session).epoch,
+    );
+    // Mark msg_edit as edited on stream -> captures edit.
+    bridge.transcript({
+      ...scope,
+      invalid: { kind: "edit", from: "msg_edit" },
+    });
+    const joining = edits.join(
+      [{
+        id: "msg_edit",
+        role: "assistant",
+        time: { created: 1 },
+        parts: [{ kind: "text", id: "p", text: "v1" }],
+      }],
+      () => Promise.resolve([]),
+    );
+    await Promise.resolve();
+    // While point read is in flight, the stream removes msg_edit.
+    bridge.transcript({
+      ...scope,
+      remove: { messages: ["msg_edit"] },
+    });
+    ops.length = 0;
+    // Older point read resolves with pre-removal body; it must NOT revive msg_edit.
+    repairGate.resolve({
+      id: "msg_edit",
+      role: "assistant",
+      time: { created: 1 },
+      parts: [{ id: "p", kind: "text", text: "stale v2" }],
+    });
+    await joining;
+    edits.release();
+    assertEquals(
+      ops.some((op) =>
+        op.op === "message.upsert" && op.message.id === "msg_edit"
+      ),
+      false,
+    );
+  } finally {
+    repairGate.resolve(undefined);
+    bridge.close({ stream });
+    publication.stop();
+  }
+});

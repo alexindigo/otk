@@ -199,3 +199,51 @@ Deno.test("native head distinguishes unavailable storage, SQL failure and cancel
     await Deno.remove(dir, { recursive: true });
   }
 });
+
+Deno.test("native transcript head supports schemas without session_message.time_updated", async () => {
+  const dir = await Deno.makeTempDir();
+  const file = join(dir, "native.db");
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(`
+      CREATE TABLE session_message (id TEXT, session_id TEXT, seq INTEGER);
+      INSERT INTO session_message VALUES
+        ('msg_1', 'ses_target', 1),
+        ('msg_2', 'ses_target', 2),
+        ('msg_3', 'ses_target', 3);
+    `);
+    const source = { path, files: mapped(file) };
+    const { signal } = new AbortController();
+    assertEquals(
+      await readNativeTranscriptHead(source, { sessionID }, signal),
+      { id: "msg_3", seq: 3 },
+    );
+    assertEquals(
+      await readNativeTranscriptHead(
+        source,
+        { sessionID, cutoff: "msg_3" },
+        signal,
+      ),
+      { id: "msg_2", seq: 2 },
+    );
+    assertEquals(
+      await readNativeTranscriptHead(
+        source,
+        { sessionID, messageID: "msg_2" },
+        signal,
+      ),
+      { id: "msg_2", seq: 2 },
+    );
+    assertEquals(
+      await readNativeTranscriptHead(
+        source,
+        { sessionID, messageID: "msg_1", cutoff: "msg_2" },
+        signal,
+      ),
+      { id: "msg_1", seq: 1 },
+    );
+  } finally {
+    db.close();
+    await Deno.remove(dir, { recursive: true });
+  }
+});
