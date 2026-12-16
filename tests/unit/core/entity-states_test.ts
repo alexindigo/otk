@@ -1110,7 +1110,9 @@ test("the inbox leases one task identity independently of D8, and refreshes its 
   };
   try {
     const task = stores.tasks.create("/p", "Task", ["parent"]);
+    const quietTask = stores.tasks.create("/p", "Quiet", ["quiet"]);
     const parent = { ...base, id: "parent", activity: { terminal: 10 } };
+    const quiet = { ...base, id: "quiet" };
     const child = {
       ...base,
       id: "child",
@@ -1118,13 +1120,21 @@ test("the inbox leases one task identity independently of D8, and refreshes its 
       parentID: "parent",
       activity: { work: keys("run") },
     };
-    index.reset([parent, child]);
+    index.reset([parent, quiet, child]);
     await settle();
+    // Attended open tasks publish connection-wide without an open view; quiet
+    // ("none") tasks stay excluded until a view lists their directory.
     assertEquals(
       Object.values(feature.get().entities ?? {}).filter((v) =>
         v.kind === "task"
-      ),
-      [],
+      ).map((v) => [v.id, v.state]),
+      [[taskEntityID("task", task.id), "finished"]],
+    );
+    assertEquals(
+      feature.get().entities?.[
+        entityKey("task", taskEntityID("task", quietTask.id))
+      ],
+      undefined,
     );
     for (const followParent of [false, true]) {
       const scope = {

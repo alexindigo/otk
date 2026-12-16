@@ -34,6 +34,42 @@ function deliveredTerminal(
       ? !!receipt.runID && receipt.runID === evidence.runID
       : true);
 }
+
+/** Choose the authoritative terminal token for supervision.
+ * Hydrated native metadata with a positive qualifying terminal wins over a
+ * stale higher retained token (e.g. pre-2.315 trailing double-idle rows);
+ * unhydrated rows without native terminal evidence keep retainedTerminal. */
+export function resolveSessionTerminal(
+  retainedTerminal: number,
+  evidence?: Pick<TerminalProjection, "terminal">,
+): number {
+  const nativeTerminal = evidence?.terminal ?? 0;
+  return nativeTerminal > 0 ? nativeTerminal : retainedTerminal;
+}
+
+/** Return the authoritative native terminal when hydrated native evidence
+ * proves an existing retained finish token is stale and higher (e.g. a
+ * pre-2.315 trailing non-qualifying double-idle timestamp). */
+export function staleRetainedFinish(
+  entry: IndexMetadata,
+  retainedTerminal: number | undefined,
+): number | undefined {
+  const evidence = entry.activity;
+  const terminal = evidence?.terminal;
+  if (
+    entry.deleted || !terminal || !Number.isSafeInteger(terminal) ||
+    terminal <= 0 || !retainedTerminal || terminal >= retainedTerminal
+  ) {
+    return undefined;
+  }
+  if (
+    evidence.terminalOrigin === "historical" ||
+    deliveredTerminal(entry, terminal, evidence)
+  ) {
+    return terminal;
+  }
+  return undefined;
+}
 /** Fresh positive evidence as the interpreter counts it; absence is zero. */
 type NativeWorkItem = NonNullable<EvidenceInventory["items"]>[number];
 export type WorkRecord =
@@ -237,7 +273,7 @@ export class SessionSupervision {
   ) {
     const evidence = this.#terminalEvidence(entry);
     const terminal = this.finish?.(entry.id) ??
-      Math.max(retainedTerminal, evidence?.terminal ?? 0);
+      resolveSessionTerminal(retainedTerminal, evidence);
     return this.#interpret(
       entry,
       acknowledged,
