@@ -166,6 +166,9 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
         };
       });
       return {
+        requiresConnection: () =>
+          ctx.props.value.mode === "normal" &&
+          !!parseCommand(ctx.props.value.input),
         async ready() {
           if (
             ctx.props.value.mode !== "normal" ||

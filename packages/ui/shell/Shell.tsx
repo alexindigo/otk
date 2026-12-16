@@ -1826,6 +1826,9 @@ export default function Shell(
                                       waitingNotice={draftWaitingNotice()}
                                       draftNotice={draftSessionNotice()}
                                       sendingUnavailable={draftSendingUnavailable()}
+                                      canEnqueue={!!liveTarget() &&
+                                        !actions.selectedEntry()?.deleted &&
+                                        !draftSendingUnavailable()}
                                       transcriptOverlay={liveTarget()
                                         ? (
                                           <TranscriptToastSlot

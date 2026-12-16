@@ -110,6 +110,9 @@ export interface ComposerFacts extends SessionActivity {
   active: boolean;
   suspended: boolean;
   connected: boolean;
+  /** False when the draft cannot enter the durable Prompt Ledger offline
+   * (e.g. a pending draft session without a server ID, or a slash command). */
+  ledgerAdmittable?: boolean;
   supported: boolean;
   stopSupported: boolean;
   content: boolean;
@@ -129,6 +132,16 @@ export interface ComposerVerdict {
   kind: "send" | "stop" | "none";
   available: boolean;
   reason?: string;
+}
+
+/** Normal prompts can enter the durable Prompt Ledger without waiting on live
+ * transport or native harness readiness; shell/slash/draft sends still require
+ * a connected session. */
+export function canAdmitToPromptLedger(
+  facts: Pick<ComposerFacts, "connected" | "ledgerAdmittable" | "normal">,
+): boolean {
+  return facts.connected ||
+    (facts.ledgerAdmittable !== false && facts.normal !== false);
 }
 
 /** The same live facts decide the affordance and every activation. */
@@ -167,7 +180,7 @@ export function composerAction(
   return verdict(
     kind,
     blocked ??
-      (!facts.connected
+      (!canAdmitToPromptLedger(facts)
         ? kind === "send" ? "Reconnecting - message kept" : "Reconnect to send"
         : !facts.supported
         ? "Sending is not supported here"

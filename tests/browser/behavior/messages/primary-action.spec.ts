@@ -244,13 +244,14 @@ for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     }).toBe(true);
 
     // Prevent reconnection while closing the actual product socket.
+    // A1 (2.320): normal prompt Send stays enabled offline via the browser
+    // held-send queue.
     await page.context().setOffline(true);
     frames.close();
-    await blocked("Reconnecting - message kept", "reconnecting");
+    await expect(send).toBeEnabled();
     await capture("offline");
     await page.context().setOffline(false);
     await expect(send).toBeEnabled();
-    // A refused Enter keeps the exact draft and never inserts a newline.
     await expectPrompt(input, "Keep this draft during the running turn");
     await page.getByRole("button", { name: "Collapse projects", exact: true })
       .click();

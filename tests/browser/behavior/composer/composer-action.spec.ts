@@ -84,33 +84,50 @@ for (const source of ["enter", "click"] as const) {
       };
       await refusal("Write a message");
 
+      // A1 (2.320): normal prompt Send stays enabled while offline, admitting
+      // into the browser held-send queue and pumping once on reconnect; Stop
+      // stays disabled with "Reconnect to stop".
+      await state.queue(["Offline held prompt received"]);
       await input.fill("Keep this draft while disconnected");
       await page.context().setOffline(true);
       frames.close();
-      await expect(button).toBeDisabled();
-      await refusal("Reconnecting - message kept");
+      await expect(button).toBeEnabled();
+      await activate();
+      await expectPrompt(input, "");
+      await expect(
+        page.locator("[data-role=user]").filter({
+          hasText: "Keep this draft while disconnected",
+        }),
+      ).toHaveCount(1);
+      expect(sends()).toHaveLength(0);
+      await expect(stop(page)).toBeDisabled();
+      await expect(stop(page)).toHaveAccessibleDescription(
+        /Reconnect to stop$/,
+      );
       await page.context().setOffline(false);
+      await expect.poll(() => sends().length, { timeout: 25000 }).toBe(1);
+      await reply(state, page, parent.id, "Offline held prompt received");
+      await input.fill("Start held turn after reconnect");
       await expect(button).toBeEnabled({ timeout: 25000 });
-      expect(sends()).toHaveLength(0); // Reconnection does not replay a refusal.
 
       const { gate } = await state.queue(["Held provider reply"], "held");
       await state.queue(["Second draft received"]);
       frames.hold((frame, request) =>
         frame.t === "request.result" &&
         request?.method === "session.outbox.enqueue" &&
-        frame.ref?.key === sends()[0]?.frame.ref?.key
+        frame.ref?.key === sends()[1]?.frame.ref?.key
       );
       try {
         await activate();
         await expect.poll(() => frames.held.length).toBeGreaterThan(0);
-        expect(sends()).toHaveLength(1);
+        expect(sends()).toHaveLength(2);
         await expectPrompt(input, "");
         await expect(button).toHaveAccessibleName("Stop");
         await expect(stop(page)).toBeEnabled();
         if (source === "enter") {
           await activate();
           await expectPrompt(input, "");
-          expect(sends()).toHaveLength(1);
+          expect(sends()).toHaveLength(2);
           expect(stops()).toHaveLength(0);
         }
         // D117: join the local custody handoff, but keep native work held.
@@ -125,7 +142,7 @@ for (const source of ["enter", "click"] as const) {
           }).getByText(waitingLabel),
         ).toBeVisible();
         // Packet 1 holds the second prompt in the durable outbox, not the tab.
-        expect(sends()).toHaveLength(2);
+        expect(sends()).toHaveLength(3);
         expect(JSON.stringify(await messages(state, parent.id)))
           .not.toContain("Second draft while receipt is held");
         expect(stops()).toHaveLength(0);
@@ -134,7 +151,7 @@ for (const source of ["enter", "click"] as const) {
         frames.release();
       }
       await state.release(gate);
-      await expect.poll(() => sends().length).toBe(2);
+      await expect.poll(() => sends().length).toBe(3);
       await expectPrompt(input, "");
       await reply(state, page, parent.id, "Second draft received");
       await expect.poll(async () =>
