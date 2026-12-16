@@ -174,6 +174,12 @@ export class ProjectSummaries {
   leaf(directory: string, repoID?: string, instance?: string): string {
     return this.identity.leaf(directory, repoID, instance);
   }
+  /** All checkout leaves belonging to a project directory, matching EntityStates.#project. */
+  leaves(directory: string): readonly string[] {
+    const leaves = this.#leaves.get(directory);
+    if (!leaves?.size) return [this.leaf(directory)];
+    return [...leaves];
+  }
   sessionLeaf(entry: IndexMetadata): string {
     return this.leaf(entry.directory, entry.projectID, this.instance(entry.id));
   }
