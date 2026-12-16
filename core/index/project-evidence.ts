@@ -34,6 +34,18 @@ export function settledEvidence(
     : "unavailable";
 }
 
+/** True only when the roster membership changed, not on pure rank/order ticks. */
+export function rosterDirectoriesChanged(
+  previous: ReadonlySet<string>,
+  next: ReadonlySet<string>,
+): boolean {
+  if (previous.size !== next.size) return true;
+  for (const directory of next) {
+    if (!previous.has(directory)) return true;
+  }
+  return false;
+}
+
 /** Exact Git inputs, not every file under the project or its worktree store. */
 export function projectWatchEvent(
   directory: string,
@@ -76,6 +88,10 @@ export class ProjectEvidenceReconciler {
   roster(directories: readonly string[], retryDegradedWatch = true): void {
     if (this.#closed) return;
     const keep = new Set(directories);
+    const setChanged = rosterDirectoriesChanged(
+      new Set(this.#entries.keys()),
+      keep,
+    );
     for (const [directory, entry] of this.#entries) {
       if (keep.has(directory)) continue;
       this.#entries.delete(directory);
@@ -90,7 +106,11 @@ export class ProjectEvidenceReconciler {
         const changed =
           JSON.stringify(current.request) !== JSON.stringify(request);
         current.request = request;
-        if (changed || retryDegradedWatch && current.watch.degraded) {
+        if (
+          changed ||
+          (retryDegradedWatch && setChanged && current.watch.degraded &&
+            current.state !== "pending")
+        ) {
           this.#queue(current);
         }
       } else {

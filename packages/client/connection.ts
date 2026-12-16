@@ -219,6 +219,25 @@ function requestStorage(server: string): RequestTrackerOptions["storage"] {
     },
   };
 }
+/** Preserve "OTK is back" outage reachability only while transport is still
+ * reconnecting; clear it once live recovery or an update takes ownership. */
+export function reachedContinuity(
+  previous: ServerContinuity,
+  next: ServerContinuity,
+): ServerContinuity {
+  const { outage } = previous;
+  if (!outage || next.kind === "updated" || next.kind === "live") {
+    return next;
+  }
+  return {
+    ...next,
+    outage: outage.check.kind === "back" ? outage : {
+      since: outage.since,
+      check: { kind: "back", attempts: outage.check.attempts },
+    },
+  };
+}
+
 export class SidecarConnection {
   readonly base: URL;
   readonly attention: RequestLifetimes;
@@ -933,19 +952,8 @@ export class SidecarConnection {
     this.#stopCheckEvents = undefined;
   }
   #publishReached(next: ServerContinuity): void {
-    const { outage } = this.#continuity;
     this.#stopChecks();
-    this.#publish(
-      outage && next.kind !== "updated"
-        ? {
-          ...next,
-          outage: outage.check.kind === "back" ? outage : {
-            since: outage.since,
-            check: { kind: "back", attempts: outage.check.attempts },
-          },
-        }
-        : next,
-    );
+    this.#publish(reachedContinuity(this.#continuity, next));
   }
   dismissOutage(since: number): void {
     if (this.#continuity.outage?.since !== since) return;

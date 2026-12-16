@@ -947,14 +947,34 @@ export class InboxFeature implements FrameSource {
         {
           evidenceRequest: (directory, roster) =>
             identityOwner.evidenceRequest(directory, roster),
-          reconcileEvidence: (facts) => {
-            const change = identityOwner.reconcileEvidence(facts);
-            for (const entry of this.summaries.evidence(change)) {
-              this.index.hierarchy.entry(entry);
-              this.#observe(entry);
+          reconcileEvidence: async (facts, current = () => true) => {
+            while (current()) {
+              const plan = await identityOwner.prepareEvidence(facts, {
+                current,
+              });
+              if (!plan) {
+                if (!current()) {
+                  return { repos: new Set(), directories: new Set() };
+                }
+                continue;
+              }
+              const change = await runServingTurn(() => {
+                if (!current() || !identityOwner.isPreparedLearnCurrent(plan)) {
+                  return undefined;
+                }
+                const applied = identityOwner.finishPreparedLearn(plan);
+                for (const entry of this.summaries.evidence(applied)) {
+                  this.index.hierarchy.entry(entry);
+                  this.#observe(entry);
+                }
+                if (applied.directories.size) {
+                  this.index.hierarchy.invalidate();
+                }
+                return applied;
+              });
+              if (change) return change;
             }
-            if (change.directories.size) this.index.hierarchy.invalidate();
-            return change;
+            return { repos: new Set(), directories: new Set() };
           },
         },
         evidence.read,
