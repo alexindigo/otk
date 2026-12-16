@@ -35,6 +35,7 @@ import { v2DigestBinding } from "./core/digest/providers.ts";
 import type { ServingDiagnostics } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import {
+  adapterKind as v2AdapterKind,
   opencodeV2SessionID,
   registration as v2Registration,
 } from "@otk/harness-opencode-v2-server";
@@ -259,7 +260,10 @@ export async function start(
   let signing: SigningBroker;
   let signingUid: number;
   function bindProfile(profile: DockerProfile, recorded = false) {
-    const descriptor = describeContainer(cfg.state.path, profile, env);
+    const descriptor = {
+      ...describeContainer(cfg.state.path, profile, env),
+      adapterKind: v2AdapterKind,
+    };
     const { digest, attach, transcript } = v2(descriptor);
     let hosted: ReturnType<typeof hostContractAdapter> | undefined;
     const lifecycle = createDockerHarness({

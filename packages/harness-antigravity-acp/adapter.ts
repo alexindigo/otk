@@ -4,6 +4,10 @@ import type {
   AdapterCapabilities,
   Call,
   Context,
+  DirectoryCatalogDemandInput,
+  DirectoryCatalogDemandResult,
+  DirectoryCatalogRefreshResult,
+  DirectoryCatalogWatchResult,
   EnvironmentView,
   MessageFact,
   MessagesListInput,
@@ -41,9 +45,14 @@ import {
   agentCatalog,
   type ConfigCatalog,
   configCatalog,
+  configCatalogEqual,
+  directoryAgentCatalog,
+  mergeConfigCatalog,
   modelCatalog,
+  parseConfigCatalog,
   provider,
   selection,
+  serializeConfigCatalog,
 } from "./catalogs.ts";
 import { nativeList, session, sessionPage } from "./sessions.ts";
 import { permissionRequest, permissionResponse } from "./permissions.ts";
@@ -66,6 +75,8 @@ type Pending = {
   response: PromiseWithResolvers<ReturnType<typeof permissionResponse>>;
 };
 
+const CATALOG_STORAGE_KEY = "catalogs.directory.config";
+
 /** The agent speaks only ACP; publication is a one-way port. */
 export class AntigravityAdapter implements Adapter {
   readonly #records = new Map<SessionID, SessionState>();
@@ -81,6 +92,9 @@ export class AntigravityAdapter implements Adapter {
   #environment?: EnvironmentView;
   #models = false;
   #agents = false;
+  #cachedConfig?: ConfigCatalog;
+  #cachedLoaded = false;
+  #cachedLoad?: Promise<void>;
   #availability: "connecting" | "connected" | "auth-unavailable" = "connecting";
   #bootstrapped = false;
 
@@ -138,6 +152,12 @@ export class AntigravityAdapter implements Adapter {
           });
         },
         reply: (input, call) => this.#replyPermission(input, call),
+      },
+      "catalogs.directory": {
+        watch: (_input, call) => this.#watchDirectoryCatalog(call.signal),
+        demand: (input, call) =>
+          this.#demandDirectoryCatalog(input, call.signal),
+        refresh: (_input, call) => this.#refreshDirectoryCatalog(call.signal),
       },
       "catalogs.session": {
         models: this.#models
@@ -204,6 +224,8 @@ export class AntigravityAdapter implements Adapter {
         await this.#read(peer, "initialize", initialize, call.signal),
       );
       life.signal.throwIfAborted();
+      await this.#ensureCachedCatalog(call.signal);
+      life.signal.throwIfAborted();
       if (this.#native.list) {
         try {
           await peer.call("session/list", {}, this.#signal(call.signal));
@@ -236,6 +258,7 @@ export class AntigravityAdapter implements Adapter {
       state: "connected",
       problem: null,
       runtimeVersion: this.#native?.version,
+      changed: ["catalogs.directory"],
     });
     if (!this.#bootstrapped && this.#stream) {
       this.#bootstrapped = true;
@@ -256,6 +279,7 @@ export class AntigravityAdapter implements Adapter {
     this.context.report.status({
       state: "unavailable",
       problem: PROVIDER_AUTH_PROBLEM,
+      changed: ["catalogs.directory"],
     });
   }
 
@@ -294,6 +318,9 @@ export class AntigravityAdapter implements Adapter {
     this.#records.clear();
     this.#held.clear();
     this.#snapshotted.clear();
+    this.#cachedConfig = undefined;
+    this.#cachedLoaded = false;
+    this.#cachedLoad = undefined;
     this.#generation = crypto.randomUUID();
     life?.abort();
     await peer?.close();
@@ -522,9 +549,109 @@ export class AntigravityAdapter implements Adapter {
       persisted: false,
     };
     this.#records.set(value.id, record);
-    this.#catalogs(config);
+    this.#observeConfig(config);
     this.#publish(record, "idle");
     return { session: { ...value, selection: selection(config) } };
+  }
+
+  async #ensureCachedCatalog(signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (this.#cachedLoaded) return;
+    const storage = this.context.storage;
+    if (!storage) {
+      this.#cachedLoaded = true;
+      return;
+    }
+    if (!this.#cachedLoad) {
+      const life = this.#life;
+      const run = storage.get(
+        { key: CATALOG_STORAGE_KEY },
+        { signal: this.#signal(signal) },
+      ).then((result) => {
+        if (this.#life !== life) return;
+        const parsed = parseConfigCatalog(result.value);
+        if (parsed) {
+          this.#cachedConfig = mergeConfigCatalog(parsed, this.#cachedConfig);
+        }
+        this.#cachedLoaded = true;
+      }, (error) => {
+        if (this.#life !== life) return;
+        this.context.log({
+          text: `ACP directory catalog storage read failed: ${String(error)}`,
+        });
+        this.#cachedLoaded = true;
+      }).finally(() => {
+        if (this.#cachedLoad === run) this.#cachedLoad = undefined;
+      });
+      this.#cachedLoad = run;
+    }
+    await this.#cachedLoad;
+    signal?.throwIfAborted();
+  }
+
+  #observeConfig(catalog: ConfigCatalog) {
+    this.#catalogs(catalog);
+    if (!catalog.model && !catalog.mode) return;
+    const merged = mergeConfigCatalog(this.#cachedConfig, catalog);
+    if (configCatalogEqual(this.#cachedConfig, merged)) return;
+    this.#cachedConfig = merged;
+    const storage = this.context.storage;
+    if (storage) {
+      void storage.put(
+        { key: CATALOG_STORAGE_KEY, value: serializeConfigCatalog(merged) },
+        { signal: this.#signal(undefined) },
+      ).catch((error) => {
+        this.context.log({
+          text: `ACP directory catalog storage write failed: ${String(error)}`,
+        });
+      });
+    }
+    this.context.report.status({ changed: ["catalogs.directory"] });
+  }
+
+  async #watchDirectoryCatalog(
+    signal: AbortSignal,
+  ): Promise<DirectoryCatalogWatchResult> {
+    signal.throwIfAborted();
+    await this.#ensureCachedCatalog(signal);
+    signal.throwIfAborted();
+    if (this.#availability !== "connected") {
+      return {
+        paths: { style: "posix" },
+        values: {
+          models: { state: "unavailable" },
+          agents: { state: "unavailable" },
+        },
+      };
+    }
+    return {
+      paths: { style: "posix" },
+      values: {
+        models: { state: "ready", value: modelCatalog(this.#cachedConfig) },
+        agents: {
+          state: "ready",
+          value: directoryAgentCatalog(this.#cachedConfig),
+        },
+      },
+    };
+  }
+
+  async #demandDirectoryCatalog(
+    input: DirectoryCatalogDemandInput,
+    signal: AbortSignal,
+  ): Promise<DirectoryCatalogDemandResult> {
+    signal.throwIfAborted();
+    if (input.intent !== "warm" && input.intent !== "consumer") return {};
+    await this.#ensureCachedCatalog(signal);
+    return {};
+  }
+
+  async #refreshDirectoryCatalog(
+    signal: AbortSignal,
+  ): Promise<DirectoryCatalogRefreshResult> {
+    signal.throwIfAborted();
+    await this.#ensureCachedCatalog(signal);
+    return {};
   }
 
   #catalogs(catalog: ConfigCatalog) {
@@ -542,6 +669,9 @@ export class AntigravityAdapter implements Adapter {
         "prompt.abort",
         "permissions.list",
         "permissions.reply",
+        "catalogs.directory.watch",
+        "catalogs.directory.demand",
+        "catalogs.directory.refresh",
         ...(models ? ["catalogs.session.models"] : []),
         ...(agents ? ["catalogs.session.agents"] : []),
       ],
@@ -581,7 +711,7 @@ export class AntigravityAdapter implements Adapter {
 
   #setCatalog(record: SessionState, raw: unknown) {
     const catalog = record.config = configCatalog(raw);
-    this.#catalogs(catalog);
+    this.#observeConfig(catalog);
     if (this.#stream) {
       this.context.report.transcript({
         stream: this.#stream,

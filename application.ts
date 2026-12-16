@@ -102,7 +102,11 @@ import type { SessionReferenceUpgrade } from "./core/features/session-ids.ts";
 import { bindInstanceDigests } from "./core/digest/runtime.ts";
 import { digestProgressSource } from "./core/features/digest-progress.ts";
 import { OwnershipMap } from "./core/index/ownership.ts";
-import { PlacementResolver, selectCreateInstance } from "./core/placement.ts";
+import {
+  PlacementResolver,
+  selectCreateInstance,
+  selectCreateSlot,
+} from "./core/placement.ts";
 import { unavailableContainer } from "./core/features/program-container-runtime.ts";
 import type { StartupPhase } from "./core/startup-phases.ts";
 import { applicationMigrations } from "./core/storage/migrations.ts";
@@ -379,10 +383,60 @@ export async function startApplication(
               return id;
             }
             if (desired?.mode === "container") {
-              return await containers.start(
+              const startedID = await containers.start(
                 desired,
-                (id) => execution?.pinInstance?.(id),
+                scope.slot === undefined
+                  ? (id) => execution?.pinInstance?.(id)
+                  : undefined,
               );
+              if (scope.slot !== undefined) {
+                const candidates = containers.instancesFor(desired).flatMap(
+                  function describe(id) {
+                    const runtime = instances.get(id);
+                    return runtime
+                      ? [{
+                        id,
+                        kind: runtime.descriptor.kind,
+                        adapterKind: runtime.descriptor.adapterKind,
+                      }]
+                      : [];
+                  },
+                );
+                const chosen = selectCreateSlot(
+                  scope.slot,
+                  startedID,
+                  candidates,
+                  function usable(id) {
+                    const status = instances.get(id)?.container?.status;
+                    return status !== "error" && status !== "needs-recovery";
+                  },
+                );
+                if (chosen !== startedID) {
+                  return await containers.start(
+                    chosen,
+                    (id) => execution?.pinInstance?.(id),
+                  );
+                }
+                await execution?.pinInstance?.(chosen);
+                return chosen;
+              }
+              return startedID;
+            }
+            if (scope.slot !== undefined && !pinned) {
+              const chosen = selectCreateSlot(
+                scope.slot,
+                instance.descriptor.id,
+                [{
+                  id: instance.descriptor.id,
+                  kind: instance.descriptor.kind,
+                  adapterKind: instance.descriptor.adapterKind,
+                }],
+                function connected(target) {
+                  return instances.get(target)?.nativeReady === true;
+                },
+              );
+              await execution?.pinInstance?.(chosen);
+              return chosen;
             }
             if (!pinned) await execution?.pinInstance?.(instance.descriptor.id);
             return instance.descriptor.id;

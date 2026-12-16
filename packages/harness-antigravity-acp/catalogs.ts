@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
+  DirectoryAgentFact,
   SelectionFact,
   SessionAgentFact,
   SessionModelsResult,
@@ -22,6 +23,29 @@ function choices(raw: unknown): Choice[] {
   });
 }
 
+function parseChoice(raw: unknown): Choice | undefined {
+  const row = object(raw);
+  const id = text(row?.id), name = text(row?.name);
+  if (!id || !name) return undefined;
+  const description = text(row?.description);
+  return description === undefined ? { id, name } : { id, name, description };
+}
+
+function parseSelect(raw: unknown): Select | undefined {
+  const row = object(raw);
+  const configId = text(row?.configId);
+  if (!configId || !Array.isArray(row?.values)) return undefined;
+  const values = row.values.flatMap(function collect(item) {
+    const parsed = parseChoice(item);
+    return parsed ? [parsed] : [];
+  });
+  if (!values.length) return undefined;
+  const selected = text(row.selected);
+  return selected === undefined
+    ? { configId, values }
+    : { configId, selected, values };
+}
+
 export function configCatalog(raw: unknown) {
   const options = object(raw)?.configOptions;
   let model: Select | undefined, mode: Select | undefined;
@@ -38,6 +62,44 @@ export function configCatalog(raw: unknown) {
 }
 
 export type ConfigCatalog = ReturnType<typeof configCatalog>;
+
+export function mergeConfigCatalog(
+  previous: ConfigCatalog | undefined,
+  next: ConfigCatalog | undefined,
+): ConfigCatalog {
+  return {
+    model: next?.model ?? previous?.model,
+    mode: next?.mode ?? previous?.mode,
+  };
+}
+
+export function serializeConfigCatalog(config: ConfigCatalog): {
+  model?: Select;
+  mode?: Select;
+} {
+  return {
+    ...(config.model ? { model: config.model } : {}),
+    ...(config.mode ? { mode: config.mode } : {}),
+  };
+}
+
+export function parseConfigCatalog(raw: unknown): ConfigCatalog | undefined {
+  const row = object(raw);
+  if (!row) return undefined;
+  const model = parseSelect(row.model);
+  const mode = parseSelect(row.mode);
+  if (!model && !mode) return undefined;
+  return { model, mode };
+}
+
+export function configCatalogEqual(
+  left: ConfigCatalog | undefined,
+  right: ConfigCatalog | undefined,
+): boolean {
+  return JSON.stringify(left ? serializeConfigCatalog(left) : null) ===
+    JSON.stringify(right ? serializeConfigCatalog(right) : null);
+}
+
 export function modelCatalog(
   config: ConfigCatalog | undefined,
 ): SessionModelsResult {
@@ -61,6 +123,14 @@ export function agentCatalog(
   config: ConfigCatalog | undefined,
 ): SessionAgentFact[] {
   return config?.mode?.values ?? [];
+}
+
+export function directoryAgentCatalog(
+  config: ConfigCatalog | undefined,
+): DirectoryAgentFact[] {
+  return (config?.mode?.values ?? []).map(function primaryMode(choice) {
+    return { ...choice, primary: true, mention: false };
+  });
 }
 
 export function selection(config: ConfigCatalog | undefined): SelectionFact {

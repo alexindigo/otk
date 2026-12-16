@@ -31,6 +31,7 @@ import {
   PlacementResolver,
   type PlacementScope,
   selectCreateInstance,
+  selectCreateSlot,
 } from "../placement.ts";
 import { OperationFailure } from "@otk/protocol";
 import {
@@ -203,6 +204,25 @@ export class RpcRegistry {
         }
         const id = execution?.instanceID ??
           this.#sessions?.placement.resolve(scope);
+        if (scope.slot !== undefined && !execution?.instanceID) {
+          const runtime = id !== undefined
+            ? this.#sessions?.instances.get(id)
+            : undefined;
+          const candidates = runtime
+            ? [{
+              id: runtime.descriptor.id,
+              kind: runtime.descriptor.kind,
+              adapterKind: runtime.descriptor.adapterKind,
+            }]
+            : [];
+          selectCreateSlot(
+            scope.slot,
+            id ?? "",
+            candidates,
+            (candidate) =>
+              this.#sessions?.instances.get(candidate)?.nativeReady === true,
+          );
+        }
         return this.#namedTarget(id, !!execution?.requireNativeReady);
       },
       preparePlacedTarget: async (scope, execution) => {

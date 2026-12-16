@@ -11,6 +11,8 @@ type NativeSettings = Omit<
   "report" | "admission" | "storage" | "catalogSnapshots"
 >;
 
+export const adapterKind = "opencode-v2-server";
+
 /** Bind the managed service and its existing A10 worker to one registration.
  * Neither construction nor registration starts the native lifetime. */
 export function registration(
@@ -23,7 +25,7 @@ export function registration(
 ): V2Registration {
   return {
     core: 1,
-    kind: "opencode-v2-server",
+    kind: adapterKind,
     displayName: "OpenCode",
     sessionCodes: { mint: "opcv2", accept: ["opcv2"] },
     create(context: Context): OpencodeV2ServerAdapter {

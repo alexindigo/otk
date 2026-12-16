@@ -601,6 +601,11 @@ export class ProgramContainerRuntime {
           new Error(`Unknown container instance: ${id}`),
         );
       }
+      const adapter = typeof desired === "string"
+        ? this.#instances(profile).find(function selects(owner) {
+          return owner.descriptor.id === desired;
+        }) ?? profile.instance
+        : profile.instance;
       const key = typeof desired === "string"
         ? desired
         : profile.instance.descriptor.id;
@@ -613,7 +618,7 @@ export class ProgramContainerRuntime {
       }
       this.#abort.signal.throwIfAborted();
       if (!profile.instance.serving) await profile.lifecycle.startContainer();
-      await awaitServing(profile.instance, {
+      await awaitServing(adapter, {
         signal: this.#abort.signal,
         timeoutMs: startServingTimeoutMs,
       });

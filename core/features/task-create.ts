@@ -20,6 +20,43 @@ import {
   encodeCreatedSession,
 } from "./session-receipts.ts";
 
+const CORRELATION_KEY_PATTERN = /^[0-9a-f-]{36}$/;
+
+export function parseCreateCorrelationKey(
+  value: string | undefined,
+): string | undefined {
+  if (value === undefined) return undefined;
+  const normalized = value.toLowerCase();
+  if (!CORRELATION_KEY_PATTERN.test(normalized)) {
+    throw new HarnessError("params", "Invalid session creation correlation");
+  }
+  return normalized;
+}
+
+export async function findCorrelatedSession(
+  ctx: RpcContext,
+  target: import("../ws/registry.ts").SessionTarget,
+  index: IndexStore,
+  directory: string,
+  correlationKey: string,
+  signal?: AbortSignal,
+): Promise<ContentSession | undefined> {
+  const owner = target.sessionAdmission?.instanceID;
+  const marked = index.snapshotEntries().find(function matchesMarker(row) {
+    return (owner === undefined || row.owner === owner) &&
+      row.directory === directory &&
+      !row.parentID && row.taskCreateMarker === correlationKey;
+  })?.id;
+  const witnessed = marked ??
+    await target.harness.core.findTaskCreateMarker?.(
+      directory,
+      correlationKey,
+      signal ?? new AbortController().signal,
+    );
+  if (!witnessed) return undefined;
+  return await ctx.sessionReads.for(target).getSession(witnessed, signal);
+}
+
 /** The receipt owns the reservation; neither the browser nor native metadata owns membership. */
 export function taskCreate(
   tasks: Tasks,
@@ -201,6 +238,16 @@ export function taskCreate(
         },
         params(p): RpcParams<"tasks.createSession"> {
           const instance = text(p, "instance", true);
+          const slot = text(p, "slot", true);
+          if (instance !== undefined && slot !== undefined) {
+            throw new HarnessError(
+              "params",
+              "Expected at most one adapter selector",
+            );
+          }
+          const correlationKey = parseCreateCorrelationKey(
+            text(p, "correlationKey", true),
+          );
           const waitFor = p.waitFor === undefined
             ? undefined
             : object(p.waitFor);
@@ -225,19 +272,23 @@ export function taskCreate(
               },
             }
             : {};
+          const options = {
+            ...fence,
+            ...(instance === undefined ? {} : { instance }),
+            ...(slot === undefined ? {} : { slot }),
+            ...(correlationKey === undefined ? {} : { correlationKey }),
+          };
           if (p.taskID !== undefined && p.directory === undefined) {
             return {
               taskID: text(p, "taskID")!,
-              ...fence,
-              ...(instance === undefined ? {} : { instance }),
+              ...options,
             };
           }
           if (p.taskID === undefined && p.directory !== undefined) {
             return {
               directory: projectPath(text(p, "directory")!),
               name: text(p, "name", true),
-              ...fence,
-              ...(instance === undefined ? {} : { instance }),
+              ...options,
             };
           }
           throw new HarnessError(
@@ -256,10 +307,18 @@ export function taskCreate(
           const execution = ctx.execution;
           const target = ctx.preparePlacedTarget
             ? await ctx.preparePlacedTarget(
-              { directory, waitFor: p.waitFor, instance: p.instance },
+              {
+                directory,
+                waitFor: p.waitFor,
+                instance: p.instance,
+                slot: p.slot,
+              },
               execution,
             )
-            : ctx.placedTarget({ directory, instance: p.instance }, execution);
+            : ctx.placedTarget(
+              { directory, instance: p.instance, slot: p.slot },
+              execution,
+            );
           await execution?.requireNativeReady?.(target);
           const current = taskID ? tasks.get(taskID) : undefined;
           if (
@@ -267,11 +326,38 @@ export function taskCreate(
           ) {
             throw new HarnessError("params", "The task closed before creation");
           }
+          if (p.correlationKey) {
+            const existing = await findCorrelatedSession(
+              ctx,
+              target,
+              index,
+              directory,
+              p.correlationKey,
+              execution?.signal,
+            );
+            if (existing) {
+              const admitted = admitCreated(target, existing);
+              const existingTask = tasks.list().find(function hasSession(task) {
+                return task.sessions.includes(admitted.id);
+              });
+              if (existingTask) {
+                return { task: existingTask, session: admitted };
+              }
+              return place(
+                ctx,
+                taskID,
+                directory,
+                admitted,
+                name,
+                p.correlationKey,
+              );
+            }
+          }
           const core = target.harness.core;
           const nativeID = core.reserveSessionID?.();
           const correlation: TaskCreateCorrelation = nativeID
             ? { kind: "identity", key: nativeID }
-            : { kind: "marker", key: crypto.randomUUID() };
+            : { kind: "marker", key: p.correlationKey ?? crypto.randomUUID() };
           const receipt = { ...correlation, directory, name };
           await execution?.checkpoint(
             pendingTaskCreate.kind,

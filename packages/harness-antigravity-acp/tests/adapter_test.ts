@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
-import type { Call, InstanceID, PipeInput, Process } from "@otk/contract";
+import type {
+  Call,
+  InstanceID,
+  PipeInput,
+  Process,
+  Storage,
+} from "@otk/contract";
 import {
   type ContentOp,
   type HarnessSink,
@@ -10,6 +16,14 @@ import {
 } from "../../../tests/support/contract-host.ts";
 import { AcpError, AcpPeer } from "../rpc.ts";
 import { AntigravityAdapter, registration } from "../adapter.ts";
+import {
+  configCatalog,
+  configCatalogEqual,
+  directoryAgentCatalog,
+  mergeConfigCatalog,
+  parseConfigCatalog,
+  serializeConfigCatalog,
+} from "../catalogs.ts";
 import { acpArgv } from "../profile.ts";
 import { antigravitySessionID as ids } from "../ids.ts";
 import { permissionResponse } from "../permissions.ts";
@@ -175,7 +189,42 @@ function fake(
   };
 }
 
-function fixture(peer: ReturnType<typeof fake>) {
+function memoryStorage(initial = new Map<string, unknown>()): {
+  storage: Storage;
+  entries: Map<string, unknown>;
+} {
+  const entries = new Map(initial);
+  const storage: Storage = {
+    get({ key }) {
+      return Promise.resolve({ value: entries.get(key) });
+    },
+    put({ key, value }) {
+      entries.set(key, structuredClone(value));
+      return Promise.resolve({});
+    },
+    delete({ key }) {
+      entries.delete(key);
+      return Promise.resolve({});
+    },
+    scan({ prefix }) {
+      const items = [...entries.entries()]
+        .filter(([key]) => !prefix || key.startsWith(prefix))
+        .map(([key, value]) => ({ key, value }));
+      return Promise.resolve({ items });
+    },
+    batch({ writes }) {
+      for (const write of writes) {
+        if (write.kind === "put") {
+          entries.set(write.key, structuredClone(write.value));
+        } else entries.delete(write.key);
+      }
+      return Promise.resolve({});
+    },
+  };
+  return { storage, entries };
+}
+
+function fixture(peer: ReturnType<typeof fake>, storage?: Storage) {
   const ingress = new TranscriptPublication({
     replayops: 128,
     replaybytes: 64 * 1024,
@@ -229,6 +278,7 @@ function fixture(peer: ReturnType<typeof fake>) {
         instanceID: "fake" as InstanceID,
         report,
         log() {},
+        ...(storage ? { storage } : {}),
         clock: {
           now() {
             return { now: 100 };
@@ -543,4 +593,150 @@ Deno.test("content and tool mapping preserve native text, media and partial stat
     "completed",
     "done",
   ]);
+});
+
+Deno.test("ACP directory catalog helpers merge, serialize, parse, compare, and mark primary modes", () => {
+  const full = configCatalog({ configOptions: nativeConfig });
+  assertEquals(directoryAgentCatalog(full), [{
+    id: "ode",
+    name: "Ode",
+    description: undefined,
+    primary: true,
+    mention: false,
+  }]);
+  const modelOnly = configCatalog({ configOptions: [nativeConfig[0]] });
+  const modeOnly = configCatalog({ configOptions: [nativeConfig[1]] });
+  const merged = mergeConfigCatalog(modelOnly, modeOnly);
+  assert(configCatalogEqual(merged, full));
+  const roundTripped = parseConfigCatalog(serializeConfigCatalog(merged));
+  assert(configCatalogEqual(roundTripped, full));
+  assertEquals(parseConfigCatalog(null), undefined);
+  assertEquals(
+    parseConfigCatalog({ model: { configId: "x", values: [] } }),
+    undefined,
+  );
+});
+
+Deno.test("ACP catalogs.directory serves cached configOptions from storage without session/new probes and retains capability across updates", async () => {
+  const store = memoryStorage();
+  const peer = fake();
+  const first = fixture(peer, store.storage);
+  await first.adapter.core.start(first.sink);
+  const controller = new AbortController();
+  const updates: unknown[] = [];
+  try {
+    const catalogs = first.adapter.capabilities.catalogs;
+    assert(catalogs, "Expected hosted directory catalogs capability");
+    const initial = await catalogs.watch(
+      directory,
+      (value) => updates.push(value),
+      controller.signal,
+    );
+    await catalogs.demand(
+      directory,
+      { kinds: ["models", "agents"], intent: "consumer" },
+      controller.signal,
+    );
+    await catalogs.refresh(directory, controller.signal, ["models"]);
+    assertEquals(peer.methods.includes("session/new"), false);
+    assertEquals(initial.values.models?.state, "ready");
+    assertEquals(initial.values.models?.value?.providers, []);
+    assertEquals(initial.values.agents?.state, "ready");
+    assertEquals(initial.values.agents?.value, []);
+
+    // Creating a real session observes configOptions, updates watched catalogs, persists to storage, and retains catalogs.directory.
+    await first.adapter.core.createSession({ directory });
+    assertEquals(
+      peer.methods.filter((method) => method === "session/new").length,
+      1,
+    );
+    assert(
+      first.adapter.capabilities.catalogs,
+      "catalogs.directory retained after status.capabilities update",
+    );
+    await first.adapter.capabilities.catalogs.refresh(
+      directory,
+      controller.signal,
+      ["models", "agents"],
+    );
+    const afterCreate = await first.adapter.capabilities.catalogs.watch(
+      directory,
+      () => {},
+      controller.signal,
+    );
+    assertEquals(afterCreate.values.models?.state, "ready");
+    assertEquals(
+      afterCreate.values.models?.value?.providers[0]?.models.map((m) => m.id),
+      ["fixture-base"],
+    );
+    assertEquals(afterCreate.values.agents?.state, "ready");
+    assertEquals(
+      afterCreate.values.agents?.value?.map((a) => ({
+        id: a.id,
+        primary: a.primary,
+      })),
+      [{ id: "ode", primary: true }],
+    );
+    assert(store.entries.size > 0, "Expected catalog saved to Context.storage");
+  } finally {
+    controller.abort();
+    await first.adapter.core.stop();
+  }
+
+  // Fresh adapter instance hydrates persisted catalog from Context.storage with zero session/new calls.
+  const secondPeer = fake();
+  const second = fixture(secondPeer, store.storage);
+  await second.adapter.core.start(second.sink);
+  const secondController = new AbortController();
+  try {
+    const hydrated = await second.adapter.capabilities.catalogs!.watch(
+      directory,
+      () => {},
+      secondController.signal,
+    );
+    assertEquals(secondPeer.methods.includes("session/new"), false);
+    assertEquals(hydrated.values.models?.state, "ready");
+    assertEquals(
+      hydrated.values.models?.value?.providers[0]?.models.map((m) => m.id),
+      ["fixture-base"],
+    );
+    assertEquals(hydrated.values.agents?.value?.[0]?.primary, true);
+  } finally {
+    secondController.abort();
+    await second.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP catalogs.directory reports quiet unavailable when signed out and transitions to ready on sign-in", async () => {
+  const peer = fake(true);
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  const controller = new AbortController();
+  try {
+    const signedOut = await f.adapter.capabilities.catalogs!.watch(
+      directory,
+      () => {},
+      controller.signal,
+    );
+    assertEquals(signedOut.values.models?.state, "unavailable");
+    assertEquals(signedOut.values.models?.failure, undefined);
+    assertEquals(signedOut.values.agents?.state, "unavailable");
+    assertEquals(signedOut.values.agents?.failure, undefined);
+    assertEquals(f.errors, []);
+    assertEquals(peer.methods.includes("session/new"), false);
+
+    peer.setSignedOut(false);
+    await f.adapter.core.listSessions({ directory });
+    const signedIn = await f.adapter.capabilities.catalogs!.watch(
+      directory,
+      () => {},
+      controller.signal,
+    );
+    assertEquals(signedIn.values.models?.state, "ready");
+    assertEquals(signedIn.values.agents?.state, "ready");
+    assertEquals(f.errors, []);
+  } finally {
+    controller.abort();
+    await f.adapter.core.stop();
+  }
 });
