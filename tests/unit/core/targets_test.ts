@@ -32,15 +32,64 @@ function fakeProvider(
     start?: boolean;
     stop?: boolean;
     snapshots?: boolean;
+    modes?: readonly ("static" | "pool")[];
+    publicKeys?: readonly string[];
   } = {},
 ): TargetProvider {
   return {
     kind,
+    descriptor: {
+      kind,
+      label: `Provider ${kind}`,
+      description: `Test provider ${kind}`,
+      modes: supports.modes ?? ["static"],
+      fields: [
+        {
+          key: "workspace",
+          title: "Workspace",
+          type: "string",
+          required: true,
+        },
+        {
+          key: "host",
+          title: "Host",
+          type: "string",
+        },
+      ],
+      supportedCapabilities: {
+        ...(supports.start || supports.stop
+          ? {
+            lifecycle: {
+              ...(supports.start ? { start: true } : {}),
+              ...(supports.stop ? { stop: true } : {}),
+            },
+          }
+          : {}),
+        ...(supports.snapshots
+          ? {
+            snapshots: {
+              list: true,
+              create: true,
+              revert: true,
+              delete: true,
+            },
+          }
+          : {}),
+      },
+    },
     validateConfig(config) {
       if (typeof config.workspace !== "string" || !config.workspace) {
         return Promise.reject(new Error("workspace is required"));
       }
       return Promise.resolve({ ...config });
+    },
+    publicConfig(config) {
+      const keys = supports.publicKeys ?? ["workspace", "host"];
+      const out: Record<string, unknown> = {};
+      for (const key of keys) {
+        if (config[key] !== undefined) out[key] = config[key];
+      }
+      return out;
     },
     workspaceOf(config) {
       return String(config.workspace ?? "");
@@ -528,6 +577,130 @@ test("targets.upsert request recovery replays the exact upserted target rather t
     );
   } finally {
     await coordinator.stop();
+    feature.close();
+    db.close();
+  }
+});
+
+test("TargetsFeature publishes provider descriptors, enforces allowlist publicConfig, and supports static/pool modes", async () => {
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const store = new ComputeTargetsStore(db);
+  // Seed a Slice 1 row directly without mode metadata and with an internal key.
+  store.upsert({
+    id: "legacy-row",
+    label: "Legacy Target",
+    provider: "unregistered-provider",
+    config: { workspace: "/work", secretToken: "must-never-leak" },
+    capabilities: {},
+  });
+
+  const feature = new TargetsFeature(store, [
+    fakeProvider("pool-vm", {
+      start: true,
+      modes: ["static", "pool"],
+      publicKeys: ["workspace", "host"],
+    }),
+    fakeProvider("static-only", {
+      modes: ["static"],
+      publicKeys: ["workspace"],
+    }),
+  ]);
+  const rpc = new RpcRegistry({ core: {}, capabilities: {} } as Harness, db);
+  feature.register(rpc);
+  try {
+    const snap = feature.snapshot();
+    assertEquals(
+      snap.providers?.map((p) => p.kind),
+      ["pool-vm", "static-only"],
+    );
+    // Unregistered provider rows fail closed (empty public config) and default mode to "static".
+    const legacySummary = snap.targets.find((t) => t.id === "legacy-row");
+    assertEquals(legacySummary?.mode, "static");
+    assertEquals(legacySummary?.config, {});
+
+    // Unsupported mode is rejected.
+    await assertRejects(
+      () =>
+        rpc.dispatch("targets.upsert", {
+          id: "bad-pool",
+          label: "Bad Pool",
+          provider: "static-only",
+          mode: "pool",
+          config: { workspace: "/work" },
+        }),
+      Error,
+      'does not support mode "pool"',
+    );
+
+    // Invalid mode value is rejected.
+    await assertRejects(
+      () =>
+        rpc.dispatch("targets.upsert", {
+          id: "bad-mode",
+          label: "Bad Mode",
+          provider: "pool-vm",
+          mode: "ephemeral",
+          config: { workspace: "/work" },
+        }),
+      Error,
+      'Target mode must be "static" or "pool"',
+    );
+
+    // Pool mode persists cleanly, strips internal/non-public keys on wire, and preserves clean config in TargetRecord.
+    const upserted = await rpc.dispatch("targets.upsert", {
+      id: "build-pool",
+      label: "Build Pool",
+      provider: "pool-vm",
+      mode: "pool",
+      config: {
+        workspace: "/home/tester/work",
+        host: "10.0.0.2",
+        internalTokenRef: "hidden-internal-key",
+      },
+      capabilities: { lifecycle: { start: true } },
+    }) as {
+      revision: number;
+      target: {
+        id: string;
+        mode?: string;
+        config: Record<string, unknown>;
+      };
+    };
+    assertEquals(upserted.target.mode, "pool");
+    assertEquals(upserted.target.config, {
+      workspace: "/home/tester/work",
+      host: "10.0.0.2",
+    });
+    assertEquals("internalTokenRef" in upserted.target.config, false);
+    assertEquals("__otkMode" in upserted.target.config, false);
+
+    // TargetRecord retains internal config needed by provider while keeping __otkMode out of provider config.
+    const record = feature.getTarget("build-pool");
+    assertEquals(record?.mode, "pool");
+    assertEquals(record?.config, {
+      workspace: "/home/tester/work",
+      host: "10.0.0.2",
+      internalTokenRef: "hidden-internal-key",
+    });
+
+    // targets.list includes providers and allowlist-projected targets.
+    const listed = await rpc.dispatch("targets.list", {}) as {
+      providers?: { kind: string }[];
+      targets: { id: string; mode?: string; config: Record<string, unknown> }[];
+    };
+    assertEquals(
+      listed.providers?.map((p) => p.kind),
+      ["pool-vm", "static-only"],
+    );
+    const poolSummary = listed.targets.find((t) => t.id === "build-pool");
+    assertEquals(poolSummary?.mode, "pool");
+    assertEquals(poolSummary?.config, {
+      workspace: "/home/tester/work",
+      host: "10.0.0.2",
+    });
+  } finally {
     feature.close();
     db.close();
   }

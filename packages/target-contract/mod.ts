@@ -3,9 +3,72 @@
 
 export type TargetScopeKind = "program" | "project" | "other";
 
+export type TargetMode = "static" | "pool";
+
 export interface TargetScope {
   readonly kind: TargetScopeKind;
   readonly id: string;
+}
+
+export interface TargetFieldOption {
+  readonly value: string;
+  readonly label: string;
+  readonly description?: string;
+}
+
+export interface TargetFieldCondition {
+  readonly key: string;
+  readonly op: "eq" | "neq";
+  readonly value: string | number | boolean;
+}
+
+interface TargetProviderFieldBase {
+  readonly key: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly required?: boolean;
+  readonly hidden?: boolean;
+  readonly when?: readonly TargetFieldCondition[];
+}
+
+export type TargetProviderField =
+  | (TargetProviderFieldBase & {
+    readonly type: "string";
+    readonly format?: "email" | "uri" | "date" | "date-time";
+    readonly minLength?: number;
+    readonly maxLength?: number;
+    readonly pattern?: string;
+    readonly placeholder?: string;
+    readonly default?: string;
+    readonly options?: readonly TargetFieldOption[];
+    readonly custom?: boolean;
+  })
+  | (TargetProviderFieldBase & {
+    readonly type: "number" | "integer";
+    readonly minimum?: number;
+    readonly maximum?: number;
+    readonly default?: number;
+  })
+  | (TargetProviderFieldBase & {
+    readonly type: "boolean";
+    readonly default?: boolean;
+  })
+  | (TargetProviderFieldBase & {
+    readonly type: "multiselect";
+    readonly options: readonly TargetFieldOption[];
+    readonly minItems?: number;
+    readonly maxItems?: number;
+    readonly custom?: boolean;
+    readonly default?: readonly string[];
+  });
+
+export interface TargetProviderDescriptor {
+  readonly kind: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly modes: readonly TargetMode[];
+  readonly fields: readonly TargetProviderField[];
+  readonly supportedCapabilities: TargetCapabilities;
 }
 
 export type TargetState =
@@ -37,6 +100,7 @@ export interface TargetRecord {
   readonly id: string;
   readonly label: string;
   readonly provider: string;
+  readonly mode?: TargetMode;
   readonly config: Readonly<Record<string, unknown>>;
   readonly capabilities: TargetCapabilities;
   readonly revision: number;
@@ -163,6 +227,7 @@ export interface TargetSnapshot {
 
 export interface TargetProvider {
   readonly kind: string;
+  readonly descriptor: TargetProviderDescriptor;
   validateConfig(
     config: Readonly<Record<string, unknown>>,
     options?: {
@@ -170,6 +235,9 @@ export interface TargetProvider {
       readonly signal?: AbortSignal;
     },
   ): Promise<Readonly<Record<string, unknown>>>;
+  publicConfig(
+    config: Readonly<Record<string, unknown>>,
+  ): Record<string, unknown>;
   workspaceOf(config: Readonly<Record<string, unknown>>): string;
   status(target: TargetRecord, signal?: AbortSignal): Promise<TargetStatus>;
   exec(

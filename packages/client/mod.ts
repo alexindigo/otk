@@ -332,12 +332,17 @@ export {
 } from "./signing.ts";
 export {
   createTargets,
+  type TargetCapabilitiesDraft,
+  type TargetCapabilityControlView,
+  type TargetCapabilityKey,
   type TargetFormDraft,
   type TargetGrantView,
+  type TargetOptionView,
   type TargetRowView,
   type Targets,
   type TargetScopeChoice,
   type TargetSettingsView,
+  type TargetSummaryDetail,
 } from "./targets.ts";
 export type { ExecutionIndicator } from "./execution-owner.ts";
 export type {

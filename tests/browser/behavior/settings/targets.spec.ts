@@ -25,11 +25,13 @@ test("settings.targets-live-management", {
   await expect(targets.getByText("No compute targets configured."))
     .toBeVisible();
 
-  // Add a target live without restarting OTK or containers.
+  // Add a target live using dynamically rendered provider fields.
   const formSection = targets.getByRole("region", {
     name: "Add target",
     exact: true,
   });
+  await expect(formSection.getByRole("button", { name: /^Provider:/ }))
+    .toBeVisible();
   await formSection.getByLabel("Target ID").fill("iput");
   await formSection.getByLabel("Label").fill("iput VM");
   await formSection.getByLabel("VM domain").fill("arch-iput");
@@ -43,22 +45,44 @@ test("settings.targets-live-management", {
   await expect(row).toContainText("arch-iput");
   await expect(row).toContainText("/home/tester/iput");
 
-  // Edit the target live.
+  // Edit the target live: Provider select must be disabled (static, not interactive trigger),
+  // and enabling only snapshot list must stay narrow across subsequent label-only edits.
   await row.getByRole("button", { name: "Edit", exact: true }).click();
   const editSection = targets.getByRole("region", {
     name: "Edit target",
     exact: true,
   });
   await expect(editSection).toBeVisible();
+  await expect(editSection.getByRole("button", { name: /^Provider:/ }))
+    .toHaveCount(0);
   await editSection.getByLabel("Label").fill("iput Dev VM");
-  await editSection.getByRole("switch", {
-    name: "Allow snapshots",
+  const snapList = editSection.getByRole("switch", {
+    name: "Allow snapshot list",
     exact: true,
-  }).check();
+  });
+  const snapCreate = editSection.getByRole("switch", {
+    name: "Allow snapshot create",
+    exact: true,
+  });
+  await snapList.check();
+  await expect(snapList).toBeChecked();
+  await expect(snapCreate).not.toBeChecked();
   await editSection.getByRole("button", { name: "Save target", exact: true })
     .click();
   await expect(row).toContainText("iput Dev VM");
-  await expect(row).toContainText("snapshots");
+  await expect(row).toContainText("snapshots (list)");
+  await expect(page.locator('[data-note][data-kind="error"]')).toHaveCount(0);
+
+  // Reopen Edit and perform a label-only edit: unlisted snapshot flags MUST stay off.
+  await row.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(editSection).toBeVisible();
+  await expect(snapList).toBeChecked();
+  await expect(snapCreate).not.toBeChecked();
+  await editSection.getByLabel("Label").fill("iput Dev VM 2");
+  await editSection.getByRole("button", { name: "Save target", exact: true })
+    .click();
+  await expect(row).toContainText("iput Dev VM 2");
+  await expect(row).toContainText("snapshots (list)");
   await expect(page.locator('[data-note][data-kind="error"]')).toHaveCount(0);
 
   // Toggle container scope grant ON live.

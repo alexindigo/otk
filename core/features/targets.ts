@@ -2,9 +2,12 @@
 import { HarnessError } from "@otk/harness";
 import type {
   ComputeTargetSummary,
+  FormField,
   ServerFrame,
   TargetCapabilitiesView,
   TargetGrantInput,
+  TargetMode,
+  TargetProviderDescriptor as ProtocolTargetProviderDescriptor,
   TargetScope,
   TargetsFrame,
   TargetsSnapshot,
@@ -18,6 +21,8 @@ import type {
 import type {
   TargetCapabilities,
   TargetProvider,
+  TargetProviderDescriptor,
+  TargetProviderField,
   TargetRecord,
 } from "@otk/target-contract";
 import {
@@ -147,6 +152,101 @@ export function intersectProviderCapabilities(
   return out;
 }
 
+export function validateTargetMode(value: unknown): TargetMode {
+  if (value === undefined) return "static";
+  if (value === "static" || value === "pool") return value;
+  throw new HarnessError(
+    "params",
+    'Target mode must be "static" or "pool"',
+  );
+}
+
+function toProtocolField(field: TargetProviderField): FormField {
+  const base = {
+    key: field.key,
+    ...(field.title !== undefined ? { title: field.title } : {}),
+    ...(field.description !== undefined
+      ? { description: field.description }
+      : {}),
+    ...(field.required !== undefined ? { required: field.required } : {}),
+    ...(field.hidden !== undefined ? { hidden: field.hidden } : {}),
+    ...(field.when !== undefined
+      ? { when: field.when.map((w) => ({ ...w })) }
+      : {}),
+  };
+  switch (field.type) {
+    case "string":
+      return {
+        ...base,
+        type: "string",
+        ...(field.format !== undefined ? { format: field.format } : {}),
+        ...(field.minLength !== undefined
+          ? { minLength: field.minLength }
+          : {}),
+        ...(field.maxLength !== undefined
+          ? { maxLength: field.maxLength }
+          : {}),
+        ...(field.pattern !== undefined ? { pattern: field.pattern } : {}),
+        ...(field.placeholder !== undefined
+          ? { placeholder: field.placeholder }
+          : {}),
+        ...(field.default !== undefined ? { default: field.default } : {}),
+        ...(field.options !== undefined
+          ? { options: field.options.map((o) => ({ ...o })) }
+          : {}),
+        ...(field.custom !== undefined ? { custom: field.custom } : {}),
+      };
+    case "number":
+    case "integer":
+      return {
+        ...base,
+        type: field.type,
+        ...(field.minimum !== undefined ? { minimum: field.minimum } : {}),
+        ...(field.maximum !== undefined ? { maximum: field.maximum } : {}),
+        ...(field.default !== undefined ? { default: field.default } : {}),
+      };
+    case "boolean":
+      return {
+        ...base,
+        type: "boolean",
+        ...(field.default !== undefined ? { default: field.default } : {}),
+      };
+    case "multiselect":
+      return {
+        ...base,
+        type: "multiselect",
+        options: field.options.map((o) => ({ ...o })),
+        ...(field.minItems !== undefined ? { minItems: field.minItems } : {}),
+        ...(field.maxItems !== undefined ? { maxItems: field.maxItems } : {}),
+        ...(field.custom !== undefined ? { custom: field.custom } : {}),
+        ...(field.default !== undefined ? { default: [...field.default] } : {}),
+      };
+  }
+}
+
+/** Map a pure target-contract provider descriptor to the wire protocol descriptor. */
+export function toProtocolProviderDescriptor(
+  descriptor: TargetProviderDescriptor,
+): ProtocolTargetProviderDescriptor {
+  const caps: TargetCapabilitiesView = {};
+  if (descriptor.supportedCapabilities.lifecycle) {
+    caps.lifecycle = { ...descriptor.supportedCapabilities.lifecycle };
+  }
+  if (descriptor.supportedCapabilities.snapshots) {
+    caps.snapshots = { ...descriptor.supportedCapabilities.snapshots };
+  }
+  return {
+    kind: descriptor.kind,
+    label: descriptor.label,
+    ...(descriptor.description !== undefined
+      ? { description: descriptor.description }
+      : {}),
+    modes: [...descriptor.modes],
+    fields: descriptor.fields.map(toProtocolField),
+    supportedCapabilities: caps,
+  };
+}
+
 function upsertParams(raw: Record<string, unknown>): TargetUpsertInput {
   const id = validateTargetID(text(raw, "id")!);
   const label = text(raw, "label")!.trim();
@@ -157,9 +257,10 @@ function upsertParams(raw: Record<string, unknown>): TargetUpsertInput {
   if (!provider) {
     throw new HarnessError("params", "Target provider must not be empty");
   }
+  const mode = validateTargetMode(raw.mode);
   const config = object(raw.config);
   const capabilities = validateTargetCapabilities(raw.capabilities);
-  return { id, label, provider, config, capabilities };
+  return { id, label, provider, mode, config, capabilities };
 }
 
 function grantParams(raw: Record<string, unknown>): TargetGrantInput {
@@ -189,6 +290,13 @@ export function parseTargetSummaryReceipt(
     throw new TypeError("Invalid target-upserted receipt");
   }
   const config = { ...object(raw.config) };
+  const mode = raw.mode === undefined
+    ? "static"
+    : raw.mode === "static" || raw.mode === "pool"
+    ? raw.mode
+    : (() => {
+      throw new TypeError("Invalid target-upserted receipt");
+    })();
   const capabilities = validateTargetCapabilities(raw.capabilities);
   const { revision, createdAt, updatedAt } = raw;
   if (
@@ -201,6 +309,7 @@ export function parseTargetSummaryReceipt(
     id,
     label,
     provider,
+    mode,
     config,
     capabilities,
     revision,
@@ -233,12 +342,28 @@ function targetsResource() {
   return { resource: "targets" };
 }
 
+const INTERNAL_MODE_KEY = "__otkMode";
+
+export function targetModeFromStored(row: StoredComputeTarget): TargetMode {
+  return row.config[INTERNAL_MODE_KEY] === "pool" ? "pool" : "static";
+}
+
+function stripInternalConfigKeys(
+  config: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  if (!(INTERNAL_MODE_KEY in config)) return { ...config };
+  const out = { ...config };
+  delete out[INTERNAL_MODE_KEY];
+  return out;
+}
+
 export function storedToTargetRecord(row: StoredComputeTarget): TargetRecord {
   return {
     id: row.id,
     label: row.label,
     provider: row.provider,
-    config: row.config,
+    mode: targetModeFromStored(row),
+    config: stripInternalConfigKeys(row.config),
     capabilities: row.capabilities as TargetCapabilities,
     revision: row.revision,
     createdAt: row.createdAt,
@@ -248,12 +373,15 @@ export function storedToTargetRecord(row: StoredComputeTarget): TargetRecord {
 
 export function storedToTargetSummary(
   row: StoredComputeTarget,
+  provider?: TargetProvider,
 ): ComputeTargetSummary {
+  const cleanConfig = stripInternalConfigKeys(row.config);
   return {
     id: row.id,
     label: row.label,
     provider: row.provider,
-    config: { ...row.config },
+    mode: targetModeFromStored(row),
+    config: provider ? provider.publicConfig(cleanConfig) : {},
     capabilities: row.capabilities as TargetCapabilitiesView,
     revision: row.revision,
     createdAt: row.createdAt,
@@ -340,8 +468,9 @@ export class TargetsFeature implements FrameSource {
   }
 
   #summary(row: StoredComputeTarget): ComputeTargetSummary {
+    const provider = this.#providers.get(row.provider);
     return {
-      ...storedToTargetSummary(row),
+      ...storedToTargetSummary(row, provider),
       capabilities: this.#effectiveCapabilities(row),
     };
   }
@@ -353,9 +482,16 @@ export class TargetsFeature implements FrameSource {
     };
   }
 
+  providerDescriptors(): ProtocolTargetProviderDescriptor[] {
+    return [...this.#providers.values()]
+      .sort((a, b) => a.kind.localeCompare(b.kind))
+      .map((provider) => toProtocolProviderDescriptor(provider.descriptor));
+  }
+
   #readBody(): {
     targets: ComputeTargetSummary[];
     grants: TargetsFrame["grants"];
+    providers: ProtocolTargetProviderDescriptor[];
   } {
     const targets = this.store.list().map((row) => this.#summary(row));
     const grants = this.store.grants().map((grant) => ({
@@ -363,7 +499,8 @@ export class TargetsFeature implements FrameSource {
       targetID: grant.targetID,
       grantedAt: grant.grantedAt,
     }));
-    return { targets, grants };
+    const providers = this.providerDescriptors();
+    return { targets, grants, providers };
   }
 
   #isScopeActive(scope: TargetScope): boolean {
@@ -404,6 +541,7 @@ export class TargetsFeature implements FrameSource {
 
   registerProvider(provider: TargetProvider): void {
     this.#providers.set(provider.kind, provider);
+    this.#queue();
   }
 
   provider(kind: string): TargetProvider | undefined {
@@ -558,10 +696,19 @@ export class TargetsFeature implements FrameSource {
             `Cannot change provider for existing target ${input.id}`,
           );
         }
+        const mode = input.mode ?? "static";
+        if (!provider.descriptor.modes.includes(mode)) {
+          throw new HarnessError(
+            "params",
+            `Provider ${input.provider} does not support mode "${mode}"`,
+          );
+        }
         let validatedConfig: Readonly<Record<string, unknown>>;
         try {
           validatedConfig = await provider.validateConfig(input.config, {
-            existing: existing?.config,
+            existing: existing
+              ? stripInternalConfigKeys(existing.config)
+              : undefined,
             signal: ctx.execution?.signal ?? ctx.request?.signal,
           });
         } catch (error) {
@@ -570,6 +717,9 @@ export class TargetsFeature implements FrameSource {
             error instanceof Error ? error.message : String(error),
           );
         }
+        const persistedConfig = mode === "pool"
+          ? { ...validatedConfig, [INTERNAL_MODE_KEY]: "pool" }
+          : validatedConfig;
         const capabilities = intersectProviderCapabilities(
           input.capabilities,
           provider,
@@ -583,12 +733,14 @@ export class TargetsFeature implements FrameSource {
               `Cannot change provider for existing target ${input.id}`,
             );
           }
-          previousConfig = current?.config;
+          previousConfig = current
+            ? stripInternalConfigKeys(current.config)
+            : undefined;
           const stored = this.store.upsert({
             id: input.id,
             label: input.label,
             provider: input.provider,
-            config: validatedConfig,
+            config: persistedConfig,
             capabilities: capabilities as Record<string, unknown>,
           }, tx);
           return this.#summary(stored);

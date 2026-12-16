@@ -11,7 +11,9 @@ import type {
   TargetSyncResult,
 } from "@otk/target-contract";
 import {
+  LIBVIRT_LOCAL_DESCRIPTOR,
   type LibvirtTargetConfig,
+  publicLibvirtTargetConfig,
   validateLibvirtTargetConfig,
 } from "./config.ts";
 import {
@@ -46,6 +48,7 @@ export interface LibvirtProviderPorts {
 /** Local libvirt (`qemu:///session` and `qemu:///system`) compute target provider. */
 export class LibvirtLocalProvider implements TargetProvider {
   readonly kind = "libvirt-local";
+  readonly descriptor = LIBVIRT_LOCAL_DESCRIPTOR;
   readonly #virsh: VirshRunner;
   readonly #ssh: SshSpawner;
   readonly #knownHostsStore?: KnownHostsStore;
@@ -62,6 +65,12 @@ export class LibvirtLocalProvider implements TargetProvider {
     config: Readonly<Record<string, unknown>>,
   ): Promise<Readonly<Record<string, unknown>>> {
     return Promise.resolve(validateLibvirtTargetConfig(config));
+  }
+
+  publicConfig(
+    config: Readonly<Record<string, unknown>>,
+  ): Record<string, unknown> {
+    return publicLibvirtTargetConfig(config);
   }
 
   workspaceOf(config: Readonly<Record<string, unknown>>): string {

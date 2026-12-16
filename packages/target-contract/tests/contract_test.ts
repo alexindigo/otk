@@ -4,6 +4,8 @@ import {
   type TargetCapabilities,
   TargetError,
   type TargetExecEvent,
+  type TargetMode,
+  type TargetProviderDescriptor,
   type TargetPullEvent,
   type TargetRecord,
   type TargetScope,
@@ -13,14 +15,29 @@ import {
 
 Deno.test("target-contract exports pure structural types for providers and broker", () => {
   const scope: TargetScope = { kind: "program", id: "prog-1" };
+  const mode: TargetMode = "static";
   const capabilities: TargetCapabilities = {
     lifecycle: { start: true, stop: false },
     snapshots: { list: true, create: true, revert: false, delete: false },
+  };
+  const descriptor: TargetProviderDescriptor = {
+    kind: "libvirt-local",
+    label: "Local libvirt VM",
+    description: "Test descriptor",
+    modes: ["static"],
+    fields: [{
+      key: "workspace",
+      title: "Workspace",
+      type: "string",
+      required: true,
+    }],
+    supportedCapabilities: capabilities,
   };
   const record: TargetRecord = {
     id: "vm-1",
     label: "Build VM",
     provider: "libvirt-local",
+    mode,
     config: { uri: "qemu:///session", domain: "vm-1" },
     capabilities,
     revision: 1,
@@ -39,6 +56,8 @@ Deno.test("target-contract exports pure structural types for providers and broke
     size: 0,
   };
   assertEquals(scope.kind, "program");
+  assertEquals(descriptor.modes, ["static"]);
+  assertEquals(record.mode, "static");
   assertEquals(status.state, "running");
   assertEquals(execEvent.t, "exit");
   assertEquals(pullEvent.t, "end");

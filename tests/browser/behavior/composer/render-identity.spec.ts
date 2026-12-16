@@ -821,6 +821,7 @@ async function eventMatrix(
       revision: (current?.revision ?? 0) + i + 1,
       targets: [],
       grants: [],
+      providers: current?.providers ?? [],
     };
   });
   add(
