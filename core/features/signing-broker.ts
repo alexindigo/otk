@@ -5,6 +5,7 @@ import type { DesiredSigning, SigningKeyRef } from "@otk/protocol";
 import {
   captureOwnedSocket,
   openRestrictedAgent,
+  publicKeyFileFingerprint,
   type SigningDirectory,
   signingKeyType,
   signingSocketName,
@@ -173,6 +174,140 @@ export function chooseSigningKey(
   throw new Error(`Signing key ${requested} is not allowed by ${scope}`);
 }
 
+const MAX_HOST_PUBLIC_KEY_BYTES = 16 * 1024;
+
+export interface HostPublicKeyPorts {
+  realPath(path: string): Promise<string>;
+  stat(
+    path: string,
+  ): Promise<Pick<Deno.FileInfo, "isFile" | "size"> & { isSymlink?: boolean }>;
+  readFile(path: string): Promise<Uint8Array>;
+}
+
+export interface SigningBrokerPorts {
+  realPath(path: string): Promise<string>;
+  observedCommon(root: string): Promise<string | undefined>;
+  hostSshDir?: string;
+  stat?: HostPublicKeyPorts["stat"];
+  readFile?: HostPublicKeyPorts["readFile"];
+}
+
+function strictlyWithinDirectory(directory: string, path: string): boolean {
+  const rest = relative(directory, path);
+  return rest !== "" && !isAbsolute(rest) && rest !== ".." &&
+    !rest.startsWith("../");
+}
+
+function defaultHostSshDir(): string | undefined {
+  const home = Deno.env.get("HOME");
+  return home && isAbsolute(home) ? join(home, ".ssh") : undefined;
+}
+
+/** Resolve a host-side ~/.ssh/*.pub reference to its SHA256 fingerprint. */
+export async function resolveHostPublicKeyFingerprint(
+  keyPath: string,
+  hostSshDir: string | undefined,
+  ports: HostPublicKeyPorts = {
+    realPath: Deno.realPath,
+    stat: Deno.lstat,
+    readFile: Deno.readFile,
+  },
+): Promise<string> {
+  if (
+    !hostSshDir ||
+    !absoluteCheckoutPath(hostSshDir) ||
+    /[\r\n]/.test(hostSshDir)
+  ) {
+    throw new Error("Host SSH directory is unavailable");
+  }
+  if (
+    !absoluteCheckoutPath(keyPath) ||
+    /[\r\n]/.test(keyPath) ||
+    !keyPath.endsWith(".pub") ||
+    !strictlyWithinDirectory(hostSshDir, keyPath)
+  ) {
+    throw new Error(`Signing key path is not allowed: ${keyPath}`);
+  }
+  let resolvedSshDir: string;
+  let resolvedFile: string;
+  try {
+    [resolvedSshDir, resolvedFile] = await Promise.all([
+      ports.realPath(hostSshDir),
+      ports.realPath(keyPath),
+    ]);
+  } catch {
+    throw new Error(`Cannot resolve host signing key: ${keyPath}`);
+  }
+  if (
+    !strictlyWithinDirectory(resolvedSshDir, resolvedFile) ||
+    !resolvedFile.endsWith(".pub")
+  ) {
+    throw new Error(`Signing key path is not allowed: ${keyPath}`);
+  }
+  let info: Pick<Deno.FileInfo, "isFile" | "size"> & { isSymlink?: boolean };
+  try {
+    info = await ports.stat(resolvedFile);
+  } catch {
+    throw new Error(`Cannot resolve host signing key: ${keyPath}`);
+  }
+  if (
+    !info.isFile || info.isSymlink || info.size > MAX_HOST_PUBLIC_KEY_BYTES
+  ) {
+    throw new Error(`Invalid host signing key file: ${keyPath}`);
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = await ports.readFile(resolvedFile);
+  } catch {
+    throw new Error(`Cannot resolve host signing key: ${keyPath}`);
+  }
+  if (bytes.byteLength > MAX_HOST_PUBLIC_KEY_BYTES) {
+    throw new Error(`Invalid host signing key file: ${keyPath}`);
+  }
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new Error(`Invalid host signing key file: ${keyPath}`);
+  }
+  try {
+    return await publicKeyFileFingerprint(text);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : "invalid key";
+    throw new Error(`Invalid host signing key ${keyPath}: ${detail}`);
+  }
+}
+
+type RequestedSigningKey =
+  | { kind: "fingerprint"; value: string }
+  | { kind: "host-path"; path: string }
+  | { kind: "outdated" }
+  | { kind: "invalid" };
+
+function parseRequestedKey(params: URLSearchParams): RequestedSigningKey {
+  const fingerprints = params.getAll("fingerprint");
+  const keyPaths = params.getAll("keyPath");
+  if (fingerprints.length === 0 && keyPaths.length === 0) {
+    return { kind: "outdated" };
+  }
+  if (fingerprints.length + keyPaths.length !== 1) {
+    return { kind: "invalid" };
+  }
+  if (keyPaths.length === 1) {
+    return { kind: "host-path", path: keyPaths[0] };
+  }
+  const requested = fingerprints[0];
+  if (requested.startsWith("host-path:")) {
+    return { kind: "host-path", path: requested.slice("host-path:".length) };
+  }
+  if (
+    requested === "default" || /^SHA256:[A-Za-z0-9+/]{43}$/.test(requested)
+  ) {
+    return { kind: "fingerprint", value: requested };
+  }
+  return { kind: "invalid" };
+}
+
 export async function answerSigningRequest(
   request: Request,
   profile: SigningProfile,
@@ -181,7 +316,7 @@ export async function answerSigningRequest(
     key: Uint8Array,
     sign: (data: Uint8Array, flags: number) => Promise<Uint8Array>,
   ) => Promise<string>,
-  ports: Parameters<typeof admitSigningCheckout>[2] = {
+  ports: SigningBrokerPorts = {
     realPath: Deno.realPath,
     observedCommon: observeGitCommon,
   },
@@ -196,16 +331,14 @@ export async function answerSigningRequest(
   ) {
     return reply("error", "Unknown signing broker operation");
   }
-  const requested = url.searchParams.get("fingerprint");
-  if (requested === null) {
+  const requested = parseRequestedKey(url.searchParams);
+  if (requested.kind === "outdated") {
     return reply(
       "error",
       'Outdated Git signing wrapper. Use "Apply template changes" on the program row in Settings.',
     );
   }
-  if (
-    requested !== "default" && !/^SHA256:[A-Za-z0-9+/]{43}$/.test(requested)
-  ) {
+  if (requested.kind === "invalid") {
     return reply("error", "Invalid Git signing fingerprint");
   }
   try {
@@ -223,7 +356,18 @@ export async function answerSigningRequest(
     if (!desired) {
       return reply("error", `no OTK signing key selected for ${checkout.root}`);
     }
-    const ref = chooseSigningKey(desired, requested);
+    const effectiveFingerprint = requested.kind === "host-path"
+      ? await resolveHostPublicKeyFingerprint(
+        requested.path,
+        ports.hostSshDir !== undefined ? ports.hostSshDir : defaultHostSshDir(),
+        {
+          realPath: ports.realPath,
+          stat: ports.stat ?? Deno.lstat,
+          readFile: ports.readFile ?? Deno.readFile,
+        },
+      )
+      : requested.value;
+    const ref = chooseSigningKey(desired, effectiveFingerprint);
     const key = policy.pin(ref);
     if (!key) {
       return reply(

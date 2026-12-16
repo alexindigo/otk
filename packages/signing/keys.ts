@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { encodeBase64 } from "@std/encoding/base64";
+import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import { encodeBase64Url } from "@std/encoding/base64url";
 import { concat, SshReader, sshText } from "./wire.ts";
 
@@ -79,6 +79,35 @@ export function signingKeyType(blob: Uint8Array): PublicKey["type"] {
 export async function fingerprint(keyBlob: Uint8Array): Promise<string> {
   const hash = await crypto.subtle.digest("SHA-256", new Uint8Array(keyBlob));
   return `SHA256:${encodeBase64(hash).replace(/=+$/, "")}`;
+}
+
+/** Parse a single-key OpenSSH .pub file and return its SHA256 fingerprint. */
+export async function publicKeyFileFingerprint(text: string): Promise<string> {
+  if (text.includes("\0")) throw new Error("Invalid SSH public key");
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
+  if (lines.length === 0) {
+    throw new Error("SSH public key file contains no key");
+  }
+  if (lines.length > 1) {
+    throw new Error("SSH public key file contains more than one key");
+  }
+  const [type, encoded] = lines[0].split(/[ \t]+/);
+  if (!type || !encoded || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
+    throw new Error("Invalid SSH public key");
+  }
+  let blob: Uint8Array;
+  try {
+    blob = decodeBase64(encoded);
+  } catch {
+    throw new Error("Invalid SSH public key");
+  }
+  if (signingKeyType(blob) !== type) {
+    throw new Error("SSH public key type mismatch");
+  }
+  return await fingerprint(blob);
 }
 
 function leftPad(bytes: Uint8Array, length: number): Uint8Array<ArrayBuffer> {

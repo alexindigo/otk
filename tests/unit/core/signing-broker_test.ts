@@ -1,11 +1,31 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { encodeBase64 } from "@std/encoding/base64";
+import { join } from "@std/path";
+import { fingerprint, renderGitSigningWrapper } from "@otk/signing";
 import {
   admitSigningCheckout,
   answerSigningRequest,
   chooseSigningKey,
+  resolveHostPublicKeyFingerprint,
   signingProject,
 } from "../../../core/features/signing-broker.ts";
+
+function sshStringBytes(bytes: Uint8Array): Uint8Array {
+  const out = new Uint8Array(4 + bytes.length);
+  new DataView(out.buffer).setUint32(0, bytes.length);
+  out.set(bytes, 4);
+  return out;
+}
+
+function ed25519KeyBlob(fill: number): Uint8Array {
+  const type = sshStringBytes(new TextEncoder().encode("ssh-ed25519"));
+  const pub = sshStringBytes(new Uint8Array(32).fill(fill));
+  const out = new Uint8Array(type.length + pub.length);
+  out.set(type, 0);
+  out.set(pub, type.length);
+  return out;
+}
 
 Deno.test("broker admits a linked worktree only through its verified checkout and common directory", async () => {
   const mount = "/home/tester/projects";
@@ -163,4 +183,384 @@ Deno.test("chooseSigningKey matches only the effective set and refuses ambiguous
     Error,
     "multiple holders in program docs",
   );
+});
+
+Deno.test("resolveHostPublicKeyFingerprint admits only single-key ~/.ssh/*.pub regular files <= 16 KiB", async () => {
+  const root = await Deno.makeTempDir({ dir: Deno.env.get("TMPDIR") });
+  const hostSsh = join(root, "host-home/.ssh");
+  const outside = join(root, "outside");
+  const siblingSsh = join(root, "host-home/.ssh-other");
+  try {
+    await Deno.mkdir(join(hostSsh, "sub"), { recursive: true });
+    await Deno.mkdir(outside, { recursive: true });
+    await Deno.mkdir(siblingSsh, { recursive: true });
+
+    const blobA = ed25519KeyBlob(11);
+    const blobB = ed25519KeyBlob(22);
+    const fpA = await fingerprint(blobA);
+    const lineA = `ssh-ed25519 ${encodeBase64(blobA)} alex@host\n`;
+    const lineB = `ssh-ed25519 ${encodeBase64(blobB)} second@host\n`;
+
+    const validPub = join(hostSsh, "alexindigo.pub");
+    const nestedPub = join(hostSsh, "sub/nested.pub");
+    const insideLink = join(hostSsh, "alias.pub");
+    const privateKey = join(hostSsh, "id_ed25519");
+    const privateLink = join(hostSsh, "private-link.pub");
+    const outsidePub = join(outside, "escaped.pub");
+    const escapeLink = join(hostSsh, "escape.pub");
+    const siblingPub = join(siblingSsh, "sibling.pub");
+    const multiPub = join(hostSsh, "multi.pub");
+    const invalidPub = join(hostSsh, "invalid.pub");
+    const hugePub = join(hostSsh, "huge.pub");
+    const dirPub = join(hostSsh, "dir.pub");
+
+    await Deno.writeTextFile(validPub, lineA);
+    await Deno.writeTextFile(nestedPub, lineA);
+    await Deno.symlink(validPub, insideLink);
+    await Deno.writeTextFile(privateKey, lineA);
+    await Deno.symlink(privateKey, privateLink);
+    await Deno.writeTextFile(outsidePub, lineA);
+    await Deno.symlink(outsidePub, escapeLink);
+    await Deno.writeTextFile(siblingPub, lineA);
+    await Deno.writeTextFile(multiPub, `${lineA}${lineB}`);
+    await Deno.writeTextFile(invalidPub, "ssh-ed25519 not-valid\n");
+    await Deno.writeTextFile(
+      hugePub,
+      `${lineA.trimEnd()} ${"x".repeat(16 * 1024)}\n`,
+    );
+    await Deno.mkdir(dirPub);
+
+    assertEquals(await resolveHostPublicKeyFingerprint(validPub, hostSsh), fpA);
+    assertEquals(
+      await resolveHostPublicKeyFingerprint(nestedPub, hostSsh),
+      fpA,
+    );
+    assertEquals(
+      await resolveHostPublicKeyFingerprint(insideLink, hostSsh),
+      fpA,
+    );
+
+    // Rejects private keys (non-.pub), paths outside ~/.ssh/, and symlink escapes
+    await assertRejects(
+      () => resolveHostPublicKeyFingerprint(privateKey, hostSsh),
+      Error,
+      "not allowed",
+    );
+    await assertRejects(
+      () => resolveHostPublicKeyFingerprint(privateLink, hostSsh),
+      Error,
+      "not allowed",
+    );
+    await assertRejects(
+      () => resolveHostPublicKeyFingerprint("/etc/passwd", hostSsh),
+      Error,
+      "not allowed",
+    );
+    await assertRejects(
+      () => resolveHostPublicKeyFingerprint(outsidePub, hostSsh),
+      Error,
+      "not allowed",
+    );
+    await assertRejects(
+      () => resolveHostPublicKeyFingerprint(siblingPub, hostSsh),
+      Error,
+      "not allowed",
+    );
+    await assertRejects(
+      () => resolveHostPublicKeyFingerprint("alexindigo.pub", hostSsh),
+      Error,
+      "not allowed",
+    );
+    await assertRejects(
+      () => resolveHostPublicKeyFingerprint(escapeLink, hostSsh),
+      Error,
+      "not allowed",
+    );
+
+    // Rejects directories, > 16 KiB files, multi-key files, invalid keys, and missing files
+    await assertRejects(
+      () => resolveHostPublicKeyFingerprint(dirPub, hostSsh),
+      Error,
+      "Invalid host signing key file",
+    );
+    await assertRejects(
+      () => resolveHostPublicKeyFingerprint(hugePub, hostSsh),
+      Error,
+      "Invalid host signing key file",
+    );
+    await assertRejects(
+      () => resolveHostPublicKeyFingerprint(multiPub, hostSsh),
+      Error,
+      "more than one key",
+    );
+    await assertRejects(
+      () => resolveHostPublicKeyFingerprint(invalidPub, hostSsh),
+      Error,
+      "Invalid host signing key",
+    );
+    await assertRejects(
+      () =>
+        resolveHostPublicKeyFingerprint(
+          join(hostSsh, "missing.pub"),
+          hostSsh,
+        ),
+      Error,
+      "Cannot resolve host signing key",
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("container wrapper + broker resolves missing host ~/.ssh/*.pub and enforces signing policy", async () => {
+  const root = await Deno.makeTempDir({ dir: Deno.env.get("TMPDIR") });
+  const containerHome = join(root, "container-home");
+  const socketDir = join(containerHome, ".local/share/otk-signing");
+  const hostSsh = join(root, "host-home/.ssh");
+  const virtualHostSsh = join(root, "host-only-view/.ssh");
+  const outside = join(root, "outside");
+  const repo = join(root, "work/repo");
+  const wrapperPath = join(root, "git-ssh-sign");
+  const abort = new AbortController();
+  let server: Deno.HttpServer<Deno.UnixAddr> | undefined;
+  try {
+    await Deno.mkdir(socketDir, { recursive: true });
+    await Deno.mkdir(hostSsh, { recursive: true });
+    await Deno.mkdir(outside, { recursive: true });
+    await Deno.mkdir(repo, { recursive: true });
+
+    const allowedBlob = ed25519KeyBlob(31);
+    const deniedBlob = ed25519KeyBlob(42);
+    const withdrawnBlob = ed25519KeyBlob(53);
+    const allowedFp = await fingerprint(allowedBlob);
+    const deniedFp = await fingerprint(deniedBlob);
+    const withdrawnFp = await fingerprint(withdrawnBlob);
+    const allowedLine = `ssh-ed25519 ${encodeBase64(allowedBlob)}`;
+    const deniedLine = `ssh-ed25519 ${encodeBase64(deniedBlob)}`;
+    const withdrawnLine = `ssh-ed25519 ${encodeBase64(withdrawnBlob)}`;
+
+    const outsidePub = join(outside, "outside.pub");
+    await Deno.writeTextFile(
+      join(hostSsh, "alexindigo.pub"),
+      `${allowedLine} alex@host\n`,
+    );
+    await Deno.writeTextFile(
+      join(hostSsh, "other.pub"),
+      `${deniedLine} other@host\n`,
+    );
+    await Deno.writeTextFile(
+      join(hostSsh, "withdrawn.pub"),
+      `${withdrawnLine} withdrawn@host\n`,
+    );
+    await Deno.writeTextFile(
+      join(hostSsh, "id_ed25519"),
+      `${allowedLine} private\n`,
+    );
+    await Deno.writeTextFile(
+      join(hostSsh, "multi.pub"),
+      `${allowedLine}\n${deniedLine}\n`,
+    );
+    await Deno.writeTextFile(outsidePub, `${allowedLine}\n`);
+    await Deno.symlink(outsidePub, join(hostSsh, "escape.pub"));
+
+    // Paths as configured in .git/config: absent inside container, resolved on host
+    const allowedPub = join(virtualHostSsh, "alexindigo.pub");
+    const deniedPub = join(virtualHostSsh, "other.pub");
+    const withdrawnPub = join(virtualHostSsh, "withdrawn.pub");
+    const privateKey = join(virtualHostSsh, "id_ed25519");
+    const multiPub = join(virtualHostSsh, "multi.pub");
+    const escapeLink = join(virtualHostSsh, "escape.pub");
+    const missingOutsidePub = join(root, "host-only-view/outside.pub");
+
+    await Deno.writeTextFile(
+      wrapperPath,
+      renderGitSigningWrapper("container"),
+      { mode: 0o700 },
+    );
+    const git = async (...args: string[]) => {
+      const out = await new Deno.Command("git", {
+        args: ["-C", repo, ...args],
+        env: {
+          PATH: Deno.env.get("PATH") ?? "/usr/bin:/bin",
+          HOME: containerHome,
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_CONFIG_NOSYSTEM: "1",
+        },
+        clearEnv: true,
+      }).output();
+      assertEquals(out.code, 0, new TextDecoder().decode(out.stderr));
+    };
+    await git("init", "-q");
+    const realRepo = await Deno.realPath(repo);
+    const realCommon = await Deno.realPath(join(repo, ".git"));
+
+    const allowedRef = { holderID: "local", fingerprint: allowedFp };
+    const withdrawnRef = { holderID: "local", fingerprint: withdrawnFp };
+    const policy = {
+      project: (checkout: { root: string }) =>
+        checkout.root === realRepo ? "repo" : undefined,
+      desired: () => ({
+        source: { kind: "project", id: "repo" } as const,
+        key: { ...allowedRef, allowed: [allowedRef, withdrawnRef] },
+      }),
+      pin: (ref: { holderID: string; fingerprint: string }) =>
+        ref.fingerprint === allowedFp ? allowedBlob : undefined,
+      sign() {
+        throw new Error("must not sign in unit test");
+      },
+    };
+    const profile = {
+      directory: { path: socketDir, async validate() {} },
+      mounts: [join(root, "work")],
+    };
+    const seenKeyPaths: (string | null)[] = [];
+    const brokerPorts = {
+      realPath: (path: string) =>
+        Deno.realPath(
+          path === virtualHostSsh || path.startsWith(`${virtualHostSsh}/`)
+            ? hostSsh + path.slice(virtualHostSsh.length)
+            : path,
+        ),
+      observedCommon: (candidate: string) =>
+        Promise.resolve(candidate === realRepo ? realCommon : undefined),
+      hostSshDir: virtualHostSsh,
+    };
+    server = Deno.serve({
+      transport: "unix",
+      path: join(socketDir, "b-0123456789"),
+      signal: abort.signal,
+      onListen() {},
+    }, function answer(request) {
+      const url = new URL(request.url);
+      if (url.pathname !== "/ready") {
+        seenKeyPaths.push(url.searchParams.get("keyPath"));
+      }
+      return answerSigningRequest(
+        request,
+        profile,
+        policy,
+        () => Promise.resolve("a-0123456789"),
+        brokerPorts,
+      );
+    });
+
+    const runDefaultKey = () =>
+      new Deno.Command("/bin/sh", {
+        args: [wrapperPath, "--default-key"],
+        cwd: repo,
+        env: {
+          HOME: containerHome,
+          PATH: Deno.env.get("PATH") ?? "/usr/bin:/bin",
+          TMPDIR: root,
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_CONFIG_NOSYSTEM: "1",
+        },
+        clearEnv: true,
+      }).output();
+
+    // Allowed host ~/.ssh/alexindigo.pub (absent in container) -> forwarded via keyPath -> succeeds
+    await git("config", "user.signingKey", allowedPub);
+    const ok = await runDefaultKey();
+    assertEquals(ok.code, 0, new TextDecoder().decode(ok.stderr));
+    assertEquals(new TextDecoder().decode(ok.stdout), `key::${allowedLine}\n`);
+    assertEquals(seenKeyPaths.at(-1), allowedPub);
+
+    // Direct /sign request via both keyPath and fingerprint=host-path:... succeeds
+    for (
+      const query of [
+        `keyPath=${encodeURIComponent(allowedPub)}`,
+        `fingerprint=${encodeURIComponent(`host-path:${allowedPub}`)}`,
+      ]
+    ) {
+      const signReply = await (await answerSigningRequest(
+        new Request(
+          `http://otk-signing/sign?root=${encodeURIComponent(repo)}&common=${
+            encodeURIComponent(join(repo, ".git"))
+          }&${query}`,
+        ),
+        profile,
+        policy,
+        () => Promise.resolve("a-0123456789"),
+        brokerPorts,
+      )).text();
+      assertEquals(signReply, `sign\na-0123456789\n${allowedLine}\n`);
+    }
+
+    // Rejects conflicting fingerprint + keyPath parameters and direct /etc/passwd probe
+    const conflictReply = await (await answerSigningRequest(
+      new Request(
+        `http://otk-signing/sign?root=${encodeURIComponent(repo)}&common=${
+          encodeURIComponent(join(repo, ".git"))
+        }&fingerprint=default&keyPath=${encodeURIComponent(allowedPub)}`,
+      ),
+      profile,
+      policy,
+      () => Promise.resolve("a-0123456789"),
+      brokerPorts,
+    )).text();
+    assertEquals(conflictReply, "error\nInvalid Git signing fingerprint\n");
+
+    const passwdReply = await (await answerSigningRequest(
+      new Request(
+        `http://otk-signing/sign?root=${encodeURIComponent(repo)}&common=${
+          encodeURIComponent(join(repo, ".git"))
+        }&keyPath=${encodeURIComponent("/etc/passwd")}`,
+      ),
+      profile,
+      policy,
+      () => Promise.resolve("a-0123456789"),
+      brokerPorts,
+    )).text();
+    assertEquals(
+      passwdReply.includes("Signing key path is not allowed"),
+      true,
+      passwdReply,
+    );
+
+    // Rejects key not allowed by project policy
+    await git("config", "user.signingKey", deniedPub);
+    const denied = await runDefaultKey();
+    assertEquals(denied.code, 1);
+    assertEquals(
+      new TextDecoder().decode(denied.stderr).includes(
+        `Signing key ${deniedFp} is not allowed by project repo`,
+      ),
+      true,
+    );
+
+    // Rejects withdrawn key
+    await git("config", "user.signingKey", withdrawnPub);
+    const withdrawn = await runDefaultKey();
+    assertEquals(withdrawn.code, 1);
+    assertEquals(
+      new TextDecoder().decode(withdrawn.stderr).includes(
+        "no longer volunteered",
+      ),
+      true,
+    );
+
+    // Rejects private key, path outside ~/.ssh/, symlink escape, and multi-key file through wrapper -> broker
+    for (
+      const [badPath, expectedError] of [
+        [privateKey, "not allowed"],
+        [missingOutsidePub, "not allowed"],
+        [escapeLink, "not allowed"],
+        [multiPub, "more than one key"],
+      ] as const
+    ) {
+      await git("config", "user.signingKey", badPath);
+      const result = await runDefaultKey();
+      assertEquals(result.code, 1);
+      const stderr = new TextDecoder().decode(result.stderr);
+      assertEquals(
+        stderr.includes(expectedError),
+        true,
+        `${badPath}: ${stderr}`,
+      );
+    }
+  } finally {
+    abort.abort();
+    await server?.finished;
+    await Deno.remove(root, { recursive: true });
+  }
 });
