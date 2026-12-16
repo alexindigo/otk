@@ -342,6 +342,15 @@ export {
   type SigningPickerIntent,
   type SigningPickerView,
 } from "./signing.ts";
+export {
+  createTargets,
+  type TargetFormDraft,
+  type TargetGrantView,
+  type TargetRowView,
+  type Targets,
+  type TargetScopeChoice,
+  type TargetSettingsView,
+} from "./targets.ts";
 export type { ExecutionIndicator } from "./execution-owner.ts";
 export * from "./container-drain.ts";
 export type {
