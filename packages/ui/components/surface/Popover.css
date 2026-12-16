@@ -119,7 +119,7 @@
   min-height: 0;
   width: max-content;
   max-width: min(22rem, var(--popover-bound-width));
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
   font: var(--text-ui)/var(--line-ui) var(--font-ui);
 }
 /* Passive help never owns a hit, even where a nested Surface opts into hits. */
@@ -192,6 +192,8 @@
 }
 .otk-popover-panel.otk-popover-tooltip:is([data-help-side="after"], [data-help-side="before"]) {
   align-self: start;
+  min-width: calc-size(max-content, min(size, 14rem,
+    var(--popover-bound-width)));
   max-width: min(22rem, var(--popover-bound-width),
     calc(100% - 2 * var(--popover-gutter)));
 }

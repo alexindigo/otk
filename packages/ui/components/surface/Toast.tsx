@@ -23,7 +23,7 @@ export default function Toast(props: {
   onSettled(() => bindToastHold(card, (held) => props.onHold?.(held)));
   const dismiss = () => (
     <button
-      {...tooltip("This notification - remove it from the stack.")}
+      {...tooltip("Dismiss this notification.")}
       type="button"
       class="otk-icon-button otk-toast-close"
       aria-label="Dismiss notification"

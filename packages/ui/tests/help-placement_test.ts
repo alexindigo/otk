@@ -3,6 +3,7 @@ import { assertEquals } from "@std/assert";
 import {
   chooseHelpSide,
   placeHelp,
+  popoverGutter,
 } from "../components/surface/help-placement.ts";
 
 const viewport = { left: 0, right: 100, top: 0, bottom: 100 };
@@ -120,4 +121,74 @@ Deno.test("help rejects a clear wrapper when its painted card covers the anchor"
     true,
   );
   assertEquals(panel.dataset.helpSide, "below");
+});
+
+Deno.test("help insets viewport bounds by --popover-gutter so edge-hugging inline placements fall through", () => {
+  const rightAnchor = { left: 76, right: 90, top: 30, bottom: 40 };
+  const anchor = {
+    ownerDocument: {
+      defaultView: {
+        getComputedStyle: () => ({
+          getPropertyValue: (name: string) =>
+            name === "--popover-gutter" ? "8px" : "",
+        }),
+      },
+      documentElement: { clientWidth: 100, clientHeight: 100 },
+      querySelectorAll: () => [],
+    },
+    getBoundingClientRect: () => rightAnchor,
+    contains: () => false,
+  };
+  const panel = {
+    dataset: { helpSide: "" },
+    contains: () => false,
+  };
+  const faces = {
+    // Fits within raw [0, 100], but encroaches into the 8px right gutter (> 92).
+    after: { left: 90, right: 98, top: 30, bottom: 40 },
+    // Fits cleanly within inset [8, 92].
+    before: { left: 20, right: 70, top: 30, bottom: 40 },
+    above: { left: 20, right: 80, top: 10, bottom: 20 },
+    below: { left: 20, right: 80, top: 50, bottom: 60 },
+  };
+  const face = {
+    getBoundingClientRect: () =>
+      faces[panel.dataset.helpSide as keyof typeof faces],
+  };
+  assertEquals(
+    placeHelp(
+      panel as unknown as HTMLElement,
+      anchor as unknown as HTMLElement,
+      face as unknown as HTMLElement,
+    ),
+    true,
+  );
+  assertEquals(panel.dataset.helpSide, "before");
+
+  // Mirror on the left edge: "before" encroaching past left gutter (< 8) falls through to "above".
+  faces.before = { left: 4, right: 60, top: 30, bottom: 40 };
+  panel.dataset.helpSide = "";
+  assertEquals(
+    placeHelp(
+      panel as unknown as HTMLElement,
+      anchor as unknown as HTMLElement,
+      face as unknown as HTMLElement,
+    ),
+    true,
+  );
+  assertEquals(panel.dataset.helpSide, "above");
+  assertEquals(
+    popoverGutter(
+      panel as unknown as HTMLElement,
+      {
+        getComputedStyle: () =>
+          ({
+            getPropertyValue: () => "calc(8 * var(--otk-unit))",
+            marginTop: "10px",
+          }) as unknown as CSSStyleDeclaration,
+      },
+    ),
+    10,
+  );
+  assertEquals(popoverGutter(panel as unknown as HTMLElement, undefined), 0);
 });
