@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import type { Targets } from "@otk/client";
+import TargetSettings from "../features/target-settings.tsx";
+import { ownedAction, useCommandPorts } from "../keyboard/context.tsx";
+
+type Failure = (cause: unknown) => void;
+
+export function TargetSettingsPort(props: { owner: Targets; fail: Failure }) {
+  const owner = props.owner;
+  const { commands } = useCommandPorts();
+  const edit = ownedAction("Edit compute target", owner.startEdit, {
+    arguments: { type: "string" },
+  });
+  const cancelEdit = ownedAction(
+    "Cancel compute target edit",
+    owner.cancelEdit,
+  );
+  const remove = ownedAction("Remove compute target", owner.remove, {
+    arguments: { type: "string" },
+  });
+  return (
+    <TargetSettings
+      settings={owner.settings}
+      onEditDraft={owner.editDraft}
+      editAction={(id) =>
+        commands.control(edit.commandId, id, {
+          target: {
+            label: owner.settings?.targets.find((item) => item.id === id)
+              ?.label,
+          },
+          shown: () => owner.settings?.draft.editingID === id,
+          unshown: "Could not open target editor.",
+          recovery: "Select the target and try again.",
+        })}
+      cancelEditAction={commands.control(cancelEdit.commandId, undefined, {
+        target: { label: owner.settings?.draft.editingID ?? "target" },
+        shown: () => owner.settings?.draft.editingID === undefined,
+        unshown: "Could not cancel editing.",
+        recovery: "Try again.",
+      })}
+      onSave={async () => {
+        await owner.save();
+      }}
+      removeAction={(id) =>
+        commands.control(remove.commandId, id, {
+          target: {
+            label: owner.settings?.targets.find((item) => item.id === id)
+              ?.label,
+          },
+          shown: () => !owner.settings?.targets.some((item) => item.id === id),
+          unshown: "The compute target was not removed.",
+          recovery: "Check the targets list and try again.",
+        })}
+      onGrant={(scope, targetID, granted) =>
+        void owner.setGrant(scope, targetID, granted).catch(props.fail)}
+    />
+  );
+}

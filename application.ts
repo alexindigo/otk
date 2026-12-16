@@ -451,10 +451,7 @@ export async function startApplication(
       },
     );
     targets.register(rpc);
-    sources.push({
-      listen: () => () => {},
-      close: () => targets.close(),
-    });
+    sources.push(targets);
     if (options.targetBroker) {
       const targetBroker = new TargetBroker(targets);
       sources.push({

@@ -2,9 +2,11 @@
 import { HarnessError } from "@otk/harness";
 import type {
   ComputeTargetSummary,
+  ServerFrame,
   TargetCapabilitiesView,
   TargetGrantInput,
   TargetScope,
+  TargetsFrame,
   TargetsSnapshot,
   TargetUpsertInput,
 } from "@otk/protocol";
@@ -24,6 +26,7 @@ import {
   metadataReceipt,
   readExecution,
 } from "../requests/policies.ts";
+import type { FrameSource } from "../ws/connections.ts";
 import { object, text } from "../ws/params.ts";
 import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
 
@@ -265,11 +268,11 @@ export interface TargetsFeatureHooks {
 }
 
 /** Server-owned compute targets registry, live scope grants, and RPC surface. */
-export class TargetsFeature {
+export class TargetsFeature implements FrameSource {
   readonly #providers = new Map<string, TargetProvider>();
-  readonly #listeners = new Set<(snapshot: TargetsSnapshot) => void>();
+  readonly #listeners = new Set<(frame: ServerFrame) => void>();
   #knownGrants = new Set<string>();
-  #snapshot?: TargetsSnapshot;
+  #frame?: TargetsFrame;
   #body?: string;
   #closed = false;
   #queued = false;
@@ -332,7 +335,7 @@ export class TargetsFeature {
     });
   }
 
-  #publish(notify = true): TargetsSnapshot {
+  #publish(notify = true): TargetsFrame {
     const targets = this.store.list().map((row) => this.#summary(row));
     const grants = this.store.grants().map((grant) => ({
       scope: { ...grant.scope },
@@ -356,24 +359,30 @@ export class TargetsFeature {
     }
     const body = { targets, grants };
     const serialized = JSON.stringify(body);
-    if (this.#snapshot && serialized === this.#body) return this.#snapshot;
+    if (this.#frame && serialized === this.#body) return this.#frame;
     this.#body = serialized;
-    const next: TargetsSnapshot = {
-      revision: (this.#snapshot?.revision ?? 0) + 1,
+    const next: TargetsFrame = {
+      t: "targets",
+      revision: (this.#frame?.revision ?? 0) + 1,
       ...body,
     };
-    this.#snapshot = next;
+    this.#frame = next;
     if (notify && !this.#closed) {
       for (const listener of this.#listeners) listener(next);
     }
     return next;
   }
 
-  snapshot(): TargetsSnapshot {
-    return this.#snapshot ?? this.#publish(false);
+  snapshot(): TargetsFrame {
+    return this.#frame ?? this.#publish(false);
   }
 
-  listenSnapshot(listener: (snapshot: TargetsSnapshot) => void): () => void {
+  snapshotData(): TargetsSnapshot {
+    const { t: _t, ...rest } = this.snapshot();
+    return rest;
+  }
+
+  listen(listener: (frame: ServerFrame) => void): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
   }
@@ -428,7 +437,10 @@ export class TargetsFeature {
     rpc.register("targets.list", {
       execution: readExecution(targetsResource),
       params: () => null,
-      handler: () => this.#publish(false),
+      handler: () => {
+        const { t: _t, ...data } = this.#publish(false);
+        return data;
+      },
     });
 
     rpc.register("targets.upsert", {

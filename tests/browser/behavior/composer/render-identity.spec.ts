@@ -814,6 +814,15 @@ async function eventMatrix(
       discarded: { holderID: "isolated-render-test", fingerprint: "test-key" },
     };
   });
+  add("targets", function targetsFrame(i) {
+    const current = captured("targets").at(-1);
+    return {
+      t: "targets",
+      revision: (current?.revision ?? 0) + i + 1,
+      targets: [],
+      grants: [],
+    };
+  });
   add(
     "execution.conflict",
     (i) => ({
@@ -1088,6 +1097,7 @@ async function eventMatrix(
     "execution.conflict": true,
     "signing": true,
     "signing.conflict": true,
+    "targets": true,
     "storage": true,
     "catalog.snapshot": true,
     "catalog.chunk": true,

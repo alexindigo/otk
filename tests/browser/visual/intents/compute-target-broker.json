@@ -1,0 +1,53 @@
+{
+  "issue": "compute-target-broker/slice1",
+  "frames": {
+    "cta-activate-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "Adding the Targets section to Settings shifts and shortens the Settings scrollbar thumb.",
+        "rects": [[1224, 171, 4, 290]]
+      }
+    },
+    "cta-add-server@1280": {
+      "scrollbar-thumb": {
+        "expect": "Adding the Targets section to Settings shifts and shortens the Settings scrollbar thumb.",
+        "rects": [[1224, 419, 4, 370]]
+      },
+      "settings-scroll-content": {
+        "expect": "Adding the Targets section below Add server shifts scrolled Settings content and displays the new Targets section."
+      },
+      "primary-cta": {
+        "expect": "Adding the Targets section below Add server shifts the Add server button upward within the scrolled Settings viewport."
+      }
+    },
+    "cta-complete-sign-in@1280": {
+      "scrollbar-thumb": {
+        "expect": "Adding the Targets section to Settings shifts and shortens the Settings scrollbar thumb.",
+        "rects": [[1224, 166, 4, 285]]
+      }
+    },
+    "cta-connect-provider@1280": {
+      "scrollbar-thumb": {
+        "expect": "Adding the Targets section to Settings shifts and shortens the Settings scrollbar thumb.",
+        "rects": [[1224, 166, 4, 285]]
+      }
+    },
+    "cta-remove-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "Adding the Targets section to Settings shifts and shortens the Settings scrollbar thumb.",
+        "rects": [[1224, 166, 4, 285]]
+      }
+    },
+    "cta-rename-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "Adding the Targets section to Settings shifts and shortens the Settings scrollbar thumb.",
+        "rects": [[1224, 166, 4, 285]]
+      }
+    },
+    "cta-start-sign-in@1280": {
+      "scrollbar-thumb": {
+        "expect": "Adding the Targets section to Settings shifts and shortens the Settings scrollbar thumb.",
+        "rects": [[1224, 166, 4, 285]]
+      }
+    }
+  }
+}
