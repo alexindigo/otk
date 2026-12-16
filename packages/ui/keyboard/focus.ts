@@ -82,6 +82,25 @@ export interface FocusOwner {
   start(target: Document, hasSession?: () => boolean): () => void;
 }
 
+/** Decide whether a queued composer focus request may take focus from the active element. */
+export function canTransferComposerFocus(
+  event: ComposerFocusEvent,
+  active: Element | null,
+  from: Element | null | undefined,
+  composer: HTMLElement | undefined,
+  isEmpty: boolean,
+): boolean {
+  const explicit = event === "terminal-add" || event === "explicit";
+  if (
+    active !== composer && nativeTextField(active) &&
+    !(explicit && active === from)
+  ) {
+    return false;
+  }
+  return event === "visible" || isEmpty || active === composer ||
+    active === from;
+}
+
 /** One shell lifetime owns focus handoff and lends conditional return leases. */
 export function createFocusOwner(): FocusOwner {
   const items = new Map<HTMLElement, SelectionItem>();
@@ -147,13 +166,16 @@ export function createFocusOwner(): FocusOwner {
     }
     if (!foreground() || protectedFocus()) return;
     const active = doc.activeElement;
-    if (active !== home?.()?.element && nativeTextField(active)) {
-      pending = undefined;
-      return;
-    }
-    const allowed = intent.event === "visible" || empty(active) ||
-      active === home?.()?.element || active === intent.from;
-    if (!allowed) {
+    const composer = home?.()?.element;
+    if (
+      !canTransferComposerFocus(
+        intent.event,
+        active,
+        intent.from,
+        composer,
+        empty(active),
+      )
+    ) {
       pending = undefined;
       return;
     }
@@ -212,13 +234,13 @@ export function createFocusOwner(): FocusOwner {
       // focus after the palette closes. Dismissing the picker still returns
       // to its trigger; only independent editors veto the handoff.
       const active = doc?.activeElement ?? null;
-      if (
-        !releasedFocus && nativeTextField(active) && active !== origin &&
-        active !== home?.()?.element
-      ) return;
-      if (origin !== home?.()?.element) {
+      const shouldRestore = !!origin && origin !== home?.()?.element &&
+        (releasedFocus || !nativeTextField(active) || active === origin ||
+          active === home?.()?.element);
+      if (shouldRestore) {
         focusControl(origin, options);
       }
+      if (pending) afterFocusLayout(tryComposer);
     },
     takeoverOpened(target) {
       const current = interaction, view = revision;

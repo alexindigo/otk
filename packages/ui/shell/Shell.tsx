@@ -166,7 +166,7 @@ import { ProgramSigningPort, SigningSettingsPort } from "./signing.tsx";
 import { TargetSettingsPort } from "./targets.tsx";
 import { entityKey } from "@otk/protocol";
 import { contextTarget } from "../components/context-target.ts";
-import { insertChip } from "../components/prompt/model.ts";
+import { applyPastedText } from "../components/prompt/paste.ts";
 import {
   createTerminalConnectionOwner,
   mountSignInTerminal,
@@ -1127,22 +1127,21 @@ export default function Shell(
               navigation.openDraft({ kind: "project", ...target }),
             draftImages,
             showDraft: leaveSheet,
-            addToPrompt: (text, label) => {
+            addToPrompt: (text) => {
               const command = "prompt.insert-terminal-selection";
-              const args = { text, label };
+              const args = { text };
               if (commands.enabled(command, undefined, args)) {
-                void commands.run(command, args).catch(fail);
-                return;
+                return commands.run(command, args).catch(fail);
               }
               const write = drafts.writer(draftKey());
               write((current) =>
-                insertChip(
+                applyPastedText(
                   current,
+                  text,
                   current.input.length,
                   current.input.length,
-                  label,
-                  { kind: "text", text },
-                )
+                  toggles.state.prefs.pasteSummary,
+                ).draft
               );
             },
             project,

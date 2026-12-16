@@ -1,13 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { ComposerFocusEvent } from "../../keyboard/focus.ts";
 import type { PromptRegistry } from "../../registries/prompt.ts";
 import { serverPath } from "../../components/prompt/attachments.ts";
-import {
-  inlineChip,
-  insertChip,
-  pasteLabel,
-  replaceDraftRange,
-} from "@otk/client";
-import { summarizePaste } from "../../components/prompt/paste.ts";
+import { type Draft, inlineChip, insertChip } from "@otk/client";
+import { applyPastedText } from "../../components/prompt/paste.ts";
 async function resolvePastedPath(
   ctx: {
     supports(capability: "files"): boolean;
@@ -34,6 +30,9 @@ export function registerPastePrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "paste",
     ports: [
+      "commands",
+      "mount",
+      "focus",
       "acceptFiles",
       "selection",
       "prefs",
@@ -44,46 +43,46 @@ export function registerPastePrompt(prompt: PromptRegistry): void {
       "active",
       "settleDraft",
     ],
-    create: (ctx) => ({
-      async paste(event) {
-        const data = event.clipboardData;
-        if (!data) return;
-        event.preventDefault();
-        if (data.files.length) return ctx.acceptFiles(Array.from(data.files));
-        const text = data.getData("text/plain").replace(/\r\n?/g, "\n"),
-          { start, end } = ctx.selection();
-        const summarized = summarizePaste(text, ctx.prefs().pasteSummary);
-        let prior: import("@otk/client").Draft;
-        const newChipCaret = (draft: import("@otk/client").Draft) => {
-          const chip = draft.chips.find((chip) =>
-            !prior.chips.some((old) => old.id === chip.id)
-          );
-          return chip && inlineChip(chip) ? chip.end + 1 : undefined;
-        };
+    create: (ctx) => {
+      const insertPastedText = async (
+        rawText: string,
+        focusEvent?: ComposerFocusEvent,
+      ) => {
+        const text = rawText.replace(/\r\n?/g, "\n");
+        const { start, end } = ctx.selection();
+        let caret: number | undefined;
         const draft = ctx.change(
           (current) => {
-            prior = current;
-            return summarized
-              ? insertChip(current, start, end, pasteLabel(text.trim()), {
-                kind: "text",
-                text: text.trim(),
-              })
-              : replaceDraftRange(current, start, end, text).draft;
+            const applied = applyPastedText(
+              current,
+              text,
+              start,
+              end,
+              ctx.prefs().pasteSummary,
+            );
+            caret = applied.caret;
+            return applied.draft;
           },
-          summarized ? newChipCaret : start + text.length,
+          () => caret,
         );
+        if (focusEvent) ctx.focus(focusEvent);
         const path = serverPath(text);
         const matches = await resolvePastedPath(ctx, path);
         if (!ctx.active()) return;
-        if (path && matches.some((file) => file.path === path)) {
+        if (
+          path && caret !== undefined &&
+          matches.some((file) => file.path === path)
+        ) {
+          const insertedStart = caret - text.length;
+          let prior: Draft;
           ctx.settleDraft(
             (current) => {
               prior = current;
               return current === draft
                 ? insertChip(
                   current,
-                  start,
-                  start + text.length,
+                  insertedStart,
+                  caret!,
                   `@${path}`,
                   {
                     kind: "file",
@@ -93,10 +92,41 @@ export function registerPastePrompt(prompt: PromptRegistry): void {
                 )
                 : current;
             },
-            newChipCaret,
+            (next) => {
+              const chip = next.chips.find((chip) =>
+                !prior.chips.some((old) => old.id === chip.id)
+              );
+              return chip && inlineChip(chip) ? chip.end + 1 : undefined;
+            },
           );
         }
-      },
-    }),
+      };
+      ctx.mount?.(() =>
+        ctx.commands.register<{ text: string }, void>({
+          id: "prompt.insert-terminal-selection",
+          title: "Insert terminal selection in the draft",
+          category: "Prompt",
+          userFacing: false,
+          arguments: {
+            type: "object",
+            properties: { text: { type: "string" } },
+          },
+          run: (_context, { text }) => {
+            void insertPastedText(text, "terminal-add");
+          },
+        })
+      );
+      return {
+        async paste(event) {
+          const data = event.clipboardData;
+          if (!data) return;
+          event.preventDefault();
+          if (data.files.length) {
+            return ctx.acceptFiles(Array.from(data.files));
+          }
+          await insertPastedText(data.getData("text/plain"));
+        },
+      };
+    },
   });
 }
