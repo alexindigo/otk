@@ -58,9 +58,11 @@ export default function ComposerTakeovers(
   props: {
     children?: (suspended: () => boolean) => Element;
     notice?: () => Element;
+    frameNotice?: Element;
     takeoverNotice?: () => Element;
     focusNotice?(): void;
     hasDraft?: boolean;
+    hideDestination?: boolean;
     suspended?: boolean;
   },
 ): Element {
@@ -141,6 +143,7 @@ export default function ComposerTakeovers(
         hidden={!hasComposer() && !active() && !hidden().length &&
           link() === "none"}
         data-composer-layout={layout()}
+        data-waiting-execution={props.hideDestination ? "" : undefined}
         data-composer-stacked={activeTakeovers().length > 1
           ? "true"
           : undefined}
@@ -258,6 +261,7 @@ export default function ComposerTakeovers(
             <ComposerFrame
               hidden={layout() !== "prompt"}
               contentHidden={!hasComposer()}
+              notice={props.frameNotice}
               takeover={active()}
               inert={suspended()}
             >

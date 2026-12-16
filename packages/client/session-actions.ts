@@ -161,6 +161,17 @@ export interface SessionActions {
   family(selection: Selection): Selection;
   child(id: string): Selection;
 }
+/** Directory cached on a created or warm transcript before index delivery. */
+export function cachedSessionDirectory(
+  session: Partial<Pick<ClientSession, "transcripts">>,
+  target: Selection,
+): string | undefined {
+  const created = session.transcripts?.createdInfo?.(target);
+  if (created?.id === target.sessionID) return created.directory;
+  const cached = session.transcripts?.get(target)?.state.info;
+  return cached?.id === target.sessionID ? cached.directory : undefined;
+}
+
 /** Session-bound operations capture their target before asynchronous resolution. */
 export function createSessionActions(o: {
   resources: ServerResources;
@@ -507,6 +518,8 @@ export function createSessionActions(o: {
       selected?.id === target.sessionID &&
       session.state.selection?.sidecarId === target.sidecarId
     ) return selected.directory;
+    const cached = cachedSessionDirectory(session, target);
+    if (cached) return cached;
     return (await resources.sidecars.connection(target.sidecarId).rpc.call(
       "session.get",
       { sessionID: target.sessionID },

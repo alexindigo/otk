@@ -43,18 +43,32 @@ test("menus.palette-project-and-slash-share-native-create-command", {
   await expect(page.locator(palette)).toBeVisible();
   await page.locator("input[name=command-search]").fill("New session");
   await page.locator('[data-command="session.new"]').click();
-  await expect(page).not.toHaveURL(new RegExp(seed.id + "$"));
+  await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
   await expect(page.locator(palette)).toHaveCount(0);
   await expect(prompt(page)).toBeVisible();
+  await state.queue(["ok"]);
+  await prompt(page).fill("Materialize from palette");
+  await prompt(page).press("Enter");
+  await expect(page).toHaveURL(/#\/local\/(?!.*\/new\/)/);
   const first = page.url();
   await newSessionInTask(page).click();
+  await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+  await state.queue(["ok"]);
+  await prompt(page).fill("Materialize from +");
+  await prompt(page).press("Enter");
+  await expect(page).toHaveURL(/#\/local\/(?!.*\/new\/)/);
   await expect(page).not.toHaveURL(first);
   const second = page.url();
   await prompt(page).fill("/new");
   await expect(page.locator(".otk-autocomplete")).toContainText("/new");
   await page.keyboard.press("Enter");
-  await expect(page).not.toHaveURL(second);
+  await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
   await expectPrompt(prompt(page), "");
+  await state.queue(["ok"]);
+  await prompt(page).fill("Materialize from /new");
+  await prompt(page).press("Enter");
+  await expect(page).toHaveURL(/#\/local\/(?!.*\/new\/)/);
+  await expect(page).not.toHaveURL(second);
   expect(
     (await state.native<{ directory: string }[]>("/session")).filter((row) =>
       row.directory === state.directory

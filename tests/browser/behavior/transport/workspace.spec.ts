@@ -107,13 +107,15 @@ test("transport.incremental-markdown", {
   await seedSessionTask(state, seed.id, "Streaming task");
   await openSession(state, page, seed.id);
   await newSessionInTask(page).click();
-  await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
-  const id = new URL(page.url()).hash.split("/").at(-1)!;
+  await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
   const gate = await state.queue(markdown, "stepped");
   await promptBox(page).fill(
     "Show the scripted markdown",
   );
   await promptBox(page).press("Enter");
+  await expect(page).toHaveURL(/#\/local\/(?!.*\/new\/)/);
+  await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
+  const id = new URL(page.url()).hash.split("/").at(-1)!;
   const lengths = new Set<number>();
   for (let i = 0; i < markdown.length; i++) {
     await state.release(gate.gate);

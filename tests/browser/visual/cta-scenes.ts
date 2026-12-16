@@ -8,6 +8,7 @@ import {
   rightClick,
 } from "../pages/menus.ts";
 import { newSessionInTask, taskCrumb } from "../pages/crumbs.ts";
+import { promptBox } from "../support/prompt.ts";
 import { wire } from "../fixtures/wire.ts";
 import { seed } from "../pages/attention.ts";
 
@@ -97,7 +98,10 @@ async function prepareFailedExecution(page: Page, state: TestState) {
       mode: "host",
     });
     await newSessionInTask(page).click();
+    await promptBox(page).fill("Start container for retry scene");
+    await promptBox(page).press("Enter");
     await expect(ctaControl(page, "cta-retry-execution")).toBeEnabled();
+    await promptBox(page).blur();
   };
 }
 

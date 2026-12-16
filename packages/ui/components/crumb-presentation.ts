@@ -60,7 +60,7 @@ export function crumbPresentation(
       ? "error" as const
       : waiting?.phase === "ready"
       ? "connected" as const
-      : waiting
+      : waiting && waiting.phase !== "draft"
       ? "connecting" as const
       : undefined,
   };

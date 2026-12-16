@@ -43,21 +43,6 @@ export function placeDraftInstances(
   });
 }
 
-export function sessionAdapterOffers(
-  profile: string | undefined,
-  instances: readonly import("@otk/protocol").HarnessInstance[],
-): { instance: string; label: string }[] {
-  const available = placeDraftInstances(profile, instances);
-  return available.length > 1
-    ? available.map(function offer(target) {
-      return {
-        instance: target.id,
-        label: `New session (${target.displayName ?? target.label})`,
-      };
-    })
-    : [];
-}
-
 export function pendingCreationKey(target: CreateSessionIntent): string {
   return JSON.stringify([
     target.sidecarId,

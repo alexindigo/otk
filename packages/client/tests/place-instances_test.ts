@@ -3,7 +3,7 @@ import { assertEquals } from "@std/assert";
 import type { HarnessInstance, HarnessRoster } from "@otk/protocol";
 import { connectionState, unavailableHarnesses } from "../connection.ts";
 import { placeInstanceStatuses, updateHarnesses } from "../harnesses.ts";
-import { sessionAdapterOffers } from "../task-navigation.ts";
+import { placeDraftInstances } from "../task-navigation.ts";
 
 const primary: HarnessInstance = {
   id: "primary",
@@ -38,7 +38,10 @@ Deno.test("a settled unavailable instance remains in its place, but cannot offer
       status: "unavailable",
     },
   ]);
-  assertEquals(sessionAdapterOffers("work", roster.instances), []);
+  assertEquals(
+    placeDraftInstances("work", roster.instances).map((item) => item.id),
+    [primary.id],
+  );
   const connection = {
     label: "Server",
     status: "connected",

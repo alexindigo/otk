@@ -350,10 +350,14 @@ export function bindComposerFooter(
       },
       agent: {
         get provider() {
-          return selection().model.providerName;
+          return selection().model.providerName ??
+            (selection().model.value ? undefined : owner?.activeSlotLabel?.());
         },
         get model() {
-          return selection().model.name;
+          const name = selection().model.name;
+          if (name) return name;
+          const slotLabel = owner?.activeSlotLabel?.();
+          return slotLabel ? `${slotLabel} (default model)` : undefined;
         },
         get unavailable() {
           return selection().model.unavailable;
@@ -370,10 +374,13 @@ export function bindComposerFooter(
         },
         get available() {
           return !ctx.collapsed() && !!owner &&
-            owner.state.models.tag !== "unsupported";
+            (owner.modelPicker().tag === "choices" ||
+              owner.state.models.tag !== "unsupported");
         },
         get phase() {
-          return owner?.state.models.tag ?? "unsupported";
+          return owner?.modelPicker().tag === "choices"
+            ? "ready"
+            : owner?.state.models.tag ?? "unsupported";
         },
         get choices() {
           return owner?.modelPicker().rows ?? [];
@@ -382,8 +389,17 @@ export function bindComposerFooter(
           return owner?.selectedModelKey();
         },
         openIntent: open("model"),
-        onChoose: (model: import("@otk/protocol").ModelRef) =>
-          owner?.pickModel(model),
+        onChoose: (
+          model: import("@otk/protocol").ModelRef,
+          slot?: string,
+          defaultOffer?: true,
+        ) => {
+          if (slot && owner?.pickSlottedModel) {
+            owner.pickSlottedModel(slot, model, defaultOffer);
+          } else {
+            owner?.pickModel(model);
+          }
+        },
         onStar: (model: import("@otk/protocol").ModelRef) => {
           void owner?.toggleFavourite(model).catch(ctx.fail);
         },

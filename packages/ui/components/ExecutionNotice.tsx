@@ -93,3 +93,29 @@ export function StoppedExecutionNotice(
     </NoticeFrame>
   );
 }
+
+export function DraftSessionNotice(props: {
+  message: string;
+  discard?: ActionControl;
+}) {
+  return (
+    <NoticeFrame>
+      <div class="otk-execution-notice">
+        <span>{props.message}</span>
+        <Show when={props.discard}>
+          {(discard) => (
+            <div class="otk-execution-notice-actions">
+              <ActionButton
+                action={discard()}
+                class="otk-action-compact"
+                tooltip="Discard this draft session"
+              >
+                Discard
+              </ActionButton>
+            </div>
+          )}
+        </Show>
+      </div>
+    </NoticeFrame>
+  );
+}

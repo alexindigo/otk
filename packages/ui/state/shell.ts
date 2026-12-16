@@ -722,6 +722,7 @@ export function createShellState(
     reportOperation: o.reportOperation,
   });
   reload.register("helper-composer", navigation.composerReload);
+  reload.register("draft-sessions", navigation.draftReload);
   const reconciliation = connectStorageReconciliation(sidecars);
   // Sends an older version saved become prompt records, which the prompt
   // reconciliation below resolves by native evidence (D123).

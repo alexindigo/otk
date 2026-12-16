@@ -11,12 +11,13 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { seed } from "../../pages/attention.ts";
+import { promptBox } from "../../support/prompt.ts";
 
 test.use({ profile: "sessions-tasks" });
 
 test("sessions.new-session-adapter-menu", {
   tag: ["@sessions", "@menus", "@isolated"],
-}, async function adapterMenu({ isolatedState: state, page }, info) {
+}, async function adapterDraftPicker({ isolatedState: state, page }, info) {
   const stream = await wire(page);
   const assigned = await seed(state, "Assigned session");
   await state.product("tasks.create", {
@@ -88,19 +89,21 @@ test("sessions.new-session-adapter-menu", {
   const first: HarnessInstance = {
     id: profile,
     kind: "first",
+    adapterKind: "first",
     label: "Workbench",
     displayName: composition.primary.displayName,
     place: profile,
     version: "1",
     status: "connected",
     container: { status: "running" },
-    capabilities: [],
+    capabilities: ["prompt", "models", "catalogs"],
   };
   const second: HarnessInstance = {
     ...first,
     id: "another-instance",
     profileID: profile,
-    kind: "second",
+    kind: composition.secondary.kind,
+    adapterKind: composition.secondary.kind,
     displayName: composition.secondary.displayName,
   };
   stream.fault({ t: "harness", state: "connected", target: first });
@@ -115,64 +118,60 @@ test("sessions.new-session-adapter-menu", {
   await expect(button).toBeVisible();
   await expect(button).not.toHaveAttribute("aria-expanded", "false");
   await verifyUnavailableAdapter(page, state, info, stream, second);
+
+  // Even with two connected adapters in the place, `+` is a plain button (no adapter menu).
   stream.fault({ t: "harness", state: "connected", target: second });
-  await expect(button).toHaveAttribute("aria-expanded", "false");
-  await button.focus();
-  await page.keyboard.press("Enter");
-  const menu = page.getByRole("menu", { name: "New session" });
-  const firstRow = menu.getByRole("menuitem", {
-    name: composition.primary.menuLabel,
+  await expect(button).not.toHaveAttribute("aria-expanded", "false");
+  await button.click();
+
+  // Opening a draft creates 0 native sessions and navigates to #project/.../new/<draftID>.
+  await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+  expect(
+    stream.sent.filter(({ frame }) => frame.method === "tasks.createSession"),
+  ).toHaveLength(0);
+
+  // The unified model picker lists both adapters (including A14 default offer).
+  const modelTrigger = page.locator(".otk-model-trigger");
+  await expect(modelTrigger).toBeVisible();
+  await modelTrigger.click();
+  const picker = page.getByRole("listbox", { name: "Choose model" });
+  await expect(picker).toBeVisible();
+  const primaryOffer = picker.getByRole("option", {
+    name: new RegExp(composition.primary.displayName),
+  }).first();
+  const secondaryOffer = picker.getByRole("option", {
+    name: `${composition.secondary.displayName} (default model)`,
   });
-  const secondRow = menu.getByRole("menuitem", {
-    name: composition.secondary.menuLabel,
-  });
-  await expect(menu.getByRole("menuitem")).toHaveText([
-    composition.primary.menuLabel,
-    composition.secondary.menuLabel,
-  ]);
-  await expect(firstRow).toBeFocused();
-  await page.keyboard.press("ArrowDown");
-  await expect(secondRow).toBeFocused();
-  // Fresh publications must update rows without replacing their focus targets.
-  const renamed = `${second.displayName} fixture`;
-  stream.fault({
-    t: "harness",
-    state: "connected",
-    target: { ...second, displayName: renamed },
-  });
-  await expect(menu.getByRole("menuitem", { name: `New session (${renamed})` }))
-    .toBeFocused();
-  stream.fault({ t: "harness", state: "connected", target: second });
-  await expect(secondRow).toBeFocused();
-  if (process.env.OTK_CAPTURE_ADAPTER_MENU === "1") {
-    await page.screenshot({ path: info.outputPath("adapter-menu-dark.png") });
+  await expect(primaryOffer).toBeVisible();
+  await expect(secondaryOffer).toBeVisible();
+
+  if (process.env.OTK_CAPTURE_DRAFT_SCREENSHOTS === "1") {
+    await page.screenshot({ path: info.outputPath("draft-picker-dark.png") });
     await page.keyboard.press("Escape");
     await state.product("prefs.set", { key: "theme", value: "otk-light" });
     await expect(page.locator("html")).toHaveAttribute(
       "data-otk-theme",
       "otk-light",
     );
-    await button.focus();
-    await page.keyboard.press("Enter");
-    await expect(menu).toBeVisible();
-    await expect(firstRow).toBeFocused();
-    await page.keyboard.press("ArrowDown");
-    await expect(secondRow).toBeFocused();
-    await page.screenshot({ path: info.outputPath("adapter-menu-linen.png") });
+    await modelTrigger.click();
+    await expect(secondaryOffer).toBeVisible();
+    await page.screenshot({ path: info.outputPath("draft-picker-linen.png") });
+    await state.product("prefs.set", { key: "theme", value: "otk-dark" });
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-otk-theme",
+      "otk-dark",
+    );
   }
-  await page.keyboard.press("Escape");
-  await expect(menu).not.toBeVisible();
-  await button.focus();
-  await page.keyboard.press("Enter");
-  await expect(firstRow).toBeFocused();
-  await page.keyboard.press("ArrowDown");
-  await expect(secondRow).toBeFocused();
-  await page.keyboard.press("Enter");
-  await expect.poll(function selectedInstance() {
+
+  // Pick the secondary adapter's offer and Send -> tasks.createSession carries slot.
+  await secondaryOffer.click();
+  await promptBox(page).fill("Hello chosen adapter");
+  await promptBox(page).press("Enter");
+  await expect.poll(function selectedSlot() {
     return stream.sent.find(function create({ frame }) {
       return frame.method === "tasks.createSession";
-    })?.frame.params?.instance;
-  }).toBe(second.id);
+    })?.frame.params?.slot;
+  }).toBe(composition.secondary.kind);
 });
 
 async function verifyUnavailableAdapter(

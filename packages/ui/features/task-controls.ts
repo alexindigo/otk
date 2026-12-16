@@ -51,6 +51,9 @@ export function createTaskControls(ports: {
   project?(): { sidecarId: string; directory: string };
   onEmpty(): boolean;
   onOpen?(sessionID: string): boolean | Promise<boolean> | undefined;
+  onCreateDraftTask?(name: string): void;
+  onRenameDraft?(draftID: string, name: string): boolean;
+  onDiscardDraft?(draftID: string): Promise<boolean>;
 }) {
   return {
     run(
@@ -66,7 +69,7 @@ export function createTaskControls(ports: {
       );
     },
     pin: (id: string) => ports.model().pin(id),
-    rename(task?: TaskRecord) {
+    rename(task?: TaskRecord, draft?: { id: string; name: string }) {
       const actions = ports.actions(),
         model = ports.model(),
         signal = ports.signal;
@@ -74,12 +77,17 @@ export function createTaskControls(ports: {
         id: "task-name",
         input: {
           key: ports.project
-            ? JSON.stringify([ports.project(), task?.id])
+            ? JSON.stringify([ports.project(), draft?.id ?? task?.id])
             : undefined,
-          name: task?.name,
+          name: draft?.name ?? task?.name,
           save: async (name: string) => {
-            if (task) await actions.rename(task.id, name);
-            else {
+            if (draft) {
+              ports.onRenameDraft?.(draft.id, name);
+            } else if (task) {
+              await actions.rename(task.id, name);
+            } else if (ports.onCreateDraftTask) {
+              ports.onCreateDraftTask(name);
+            } else {
               const created = await actions.create(name);
               if (
                 !signal.aborted && ports.model() === model &&
@@ -108,7 +116,10 @@ export function createTaskControls(ports: {
       [ids[from], ids[to]] = [ids[to], ids[from]];
       await ports.actions().reorder(ids);
     },
-    close: (id: string) => ports.actions().close(id),
+    close: (id: string, isDraft = false) =>
+      isDraft && ports.onDiscardDraft
+        ? ports.onDiscardDraft(id).then(() => {})
+        : ports.actions().close(id),
     add: (input: { task: TaskRecord; sessionID: string }) =>
       ports.actions().add(input.task, input.sessionID),
   };

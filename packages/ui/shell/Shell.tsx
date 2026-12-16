@@ -30,6 +30,7 @@ import {
   DEFAULT_PREFS,
   instanceLabel,
   type Preferences,
+  randomID,
   resolveHydrationSettings,
 } from "@otk/protocol";
 import {
@@ -37,12 +38,17 @@ import {
   type CollectionState,
   CommandHub,
   type ConfirmActionOptions,
+  type Draft,
+  type DraftChange,
+  draftHasInput,
   drainCancelInstance,
   drainTargetInstance,
+  errorFeedback,
   FeedbackFailure,
   historyTarget,
   LOCAL_SIDECAR,
   operationFailure,
+  pendingCreationKey,
   type ProjectSelection,
   sameView,
   type Selection,
@@ -119,9 +125,10 @@ import type { ContainerDrainDialogInput } from "../features/container-drain-dial
 import { ProviderSettings } from "../features/provider-settings.tsx";
 import SessionView from "../components/SessionView.tsx";
 import { transcriptStatus } from "../components/transcript-status.ts";
-import Prompt from "../components/Prompt.tsx";
-import { WaitingExecutionNotice } from "../components/ExecutionNotice.tsx";
-import { ComposerFrame } from "../components/ComposerTakeovers.tsx";
+import {
+  DraftSessionNotice,
+  WaitingExecutionNotice,
+} from "../components/ExecutionNotice.tsx";
 import Settings from "../components/Settings.tsx";
 import AdapterSettings from "../features/adapter-settings.tsx";
 import { adapterInstanceStatuses, noAppliedAdapters } from "@otk/client";
@@ -143,7 +150,7 @@ import {} from "../components/ChromeIcons.tsx";
 import { SessionProvider } from "../registries/session.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
 import type { ComposerDockHost } from "../registries/shell.ts";
-import { sessionPorts } from "./session-ports.ts";
+import { createConversationPorts } from "./draft-ports.ts";
 import { bindSessionPresentation } from "../state/session-presentation.ts";
 import { ShellProvider } from "./context.tsx";
 import ContextMenu from "../components/ContextMenu.tsx";
@@ -239,7 +246,12 @@ export default function Shell(
     entries,
     tabs: tabsFor,
   } = resources;
-  const draftKey = actions.key;
+  const draftKey = () => {
+    const key = actions.key();
+    if (key) return key;
+    const waiting = navigation.pane().waiting;
+    return waiting ? sessionKey(waiting.target.sidecarId, waiting.id) : "";
+  };
   const draftImages = createDraftImages(
     () => draftKey() || undefined,
     solidState,
@@ -724,6 +736,19 @@ export default function Shell(
     if (status === "setup required" || status === "login required") return;
     return pane().session;
   }
+  function waitingPane() {
+    if (settings()) return;
+    const status = local().status;
+    if (status === "setup required" || status === "login required") return;
+    return pane().waiting;
+  }
+  const conversationScope = createMemo(() => {
+    const target = sessionPane();
+    if (target) return navigation.scopeKeyFor(target);
+    const waiting = waitingPane();
+    if (waiting) return sessionKey(waiting.target.sidecarId, waiting.id);
+    return undefined;
+  });
   createEffect(sessionPane, navigation.observePane);
   const selectedSidecar = createMemo(() =>
     resources.server(session.state.selection?.sidecarId ?? "")
@@ -875,7 +900,7 @@ export default function Shell(
   onCleanup(registerServerCommands(commands, (id) => sidecars.connection(id)));
   onCleanup(registerSessionCommands(commands, {
     available: navigation.available,
-    create: navigation.create,
+    create: navigation.createDraft,
     open: navigation.openSessionInTask,
     pending: {
       canOpen: navigation.canOpenPendingCreation,
@@ -1316,7 +1341,34 @@ export default function Shell(
                                         LOCAL_SIDECAR && adaptersOff()
                                     ? openAdapterSettings
                                     : undefined}
-                                  onCreateSession={navigation.dispatchCreate}
+                                  onCreateSession={(intent) => {
+                                    navigation.openDraft(intent);
+                                    return Promise.resolve();
+                                  }}
+                                  draftTabs={navigation.taskNavigation
+                                    .draftTabs?.(owner)}
+                                  selectedDraftID={waitingPane()?.target
+                                      .kind === "new-task"
+                                    ? waitingPane()?.id
+                                    : undefined}
+                                  onCreateDraftTask={(name) =>
+                                    navigation.openDraft({
+                                      kind: "new-task",
+                                      sidecarId: owner.sidecarId,
+                                      directory: owner.directory,
+                                      draftID: randomID(),
+                                      name,
+                                    })}
+                                  onSelectDraft={(draft) =>
+                                    navigation.openPendingCreation({
+                                      sidecarId: draft.target.sidecarId,
+                                      creationKey: pendingCreationKey(
+                                        draft.target,
+                                      ),
+                                      pendingID: draft.id,
+                                    })}
+                                  onRenameDraft={navigation.renameDraft}
+                                  onDiscardDraft={navigation.discardDraft}
                                   actions={resources.taskActions(owner)}
                                 />
                                 <ProgressStatus
@@ -1334,108 +1386,6 @@ export default function Shell(
                                 />
                               </>
                             )}
-                          </Show>
-                          <Show
-                            when={pane().waiting?.id}
-                            keyed
-                          >
-                            {(id) => {
-                              // The composer ports can run during teardown.
-                              // Their identity outlives this selection read.
-                              const initial = pane().waiting!;
-                              const { sidecarId, directory } = initial.target;
-                              const key = sessionKey(sidecarId, id);
-                              const pending = () => {
-                                const current = pane().waiting;
-                                return current?.id === id ? current : initial;
-                              };
-                              const unavailable = (): Promise<never> =>
-                                Promise.reject(
-                                  new Error(
-                                    "The session has not opened yet",
-                                  ),
-                                );
-                              return (
-                                <section
-                                  class="otk-waiting-session"
-                                  aria-label="New session"
-                                >
-                                  <ComposerFrame
-                                    notice={
-                                      <WaitingExecutionNotice
-                                        member={pending()}
-                                        fact={resources.programs(
-                                          pending().target.sidecarId,
-                                        ).profile(pending().profile)?.fact}
-                                        cancel={{
-                                          availability: () => ({
-                                            available: true,
-                                          }),
-                                          subscribe: () => () => {},
-                                          run: () => {
-                                            navigation.cancelCreation(initial);
-                                            return Promise.resolve({
-                                              kind: "shown",
-                                            });
-                                          },
-                                        }}
-                                        retry={{
-                                          availability: () => ({
-                                            available: true,
-                                          }),
-                                          subscribe: () => () => {},
-                                          run: () => {
-                                            navigation.retryCreation(initial);
-                                            return Promise.resolve({
-                                              kind: "shown",
-                                            });
-                                          },
-                                        }}
-                                      />
-                                    }
-                                  >
-                                    <SessionProvider
-                                      ports={{
-                                        supports: () => false,
-                                        rpc: unavailable,
-                                        sessionID: () => id,
-                                        directory: () =>
-                                          Promise.resolve(directory),
-                                        entry: () => undefined,
-                                        permissions: () => [],
-                                        questions: () => [],
-                                        prefs: () => toggles.state.prefs,
-                                        dirty: () => {},
-                                        act: (action) => action(),
-                                        send: unavailable,
-                                        history: () => Promise.resolve([]),
-                                        attachments: unavailable,
-                                      }}
-                                    >
-                                      <Prompt
-                                        owner={resources.executionOwner(
-                                          sidecarId,
-                                          undefined,
-                                          directory,
-                                        )}
-                                        onOpenOwnerDrain={(owner) =>
-                                          openContainerDrain(sidecarId, owner)}
-                                        value={drafts.get(key)}
-                                        onChange={drafts.writer(key)}
-                                        connected={false}
-                                        sendingUnavailable
-                                        activity={() => ({
-                                          running: false,
-                                          unstarted: 0,
-                                        })}
-                                        onSubmit={unavailable}
-                                        onStop={unavailable}
-                                      />
-                                    </SessionProvider>
-                                  </ComposerFrame>
-                                </section>
-                              );
-                            }}
                           </Show>
                           <Show when={destinationLoad()}>
                             {(load) => (
@@ -1466,7 +1416,7 @@ export default function Shell(
                             )}
                           </Show>
                           <Show
-                            when={sessionPane()}
+                            when={conversationScope()}
                             keyed
                             fallback={
                               <ProjectPaneScope
@@ -1558,65 +1508,232 @@ export default function Shell(
                               </ProjectPaneScope>
                             }
                           >
-                            {(target) => {
-                              const composer = navigation.composer(target);
-                              const ports = sessionPorts({
-                                target,
+                            {(scopeKey) => {
+                              const liveTarget = () => sessionPane();
+                              const liveWaiting = () => waitingPane();
+                              const activeKey = () => {
+                                const t = liveTarget();
+                                if (t) {
+                                  return sessionKey(t.sidecarId, t.sessionID);
+                                }
+                                const w = liveWaiting();
+                                return w
+                                  ? sessionKey(w.target.sidecarId, w.id)
+                                  : scopeKey;
+                              };
+                              const currentDraft = () =>
+                                drafts.get(activeKey());
+                              const writeDraft = (change: DraftChange): Draft =>
+                                drafts.writer(activeKey())(change);
+                              const composer = createMemo(() => {
+                                const t = liveTarget();
+                                return t ? navigation.composer(t) : undefined;
+                              });
+                              const conversation = createConversationPorts({
+                                scopeKey,
+                                liveTarget,
+                                liveWaiting,
+                                draft: currentDraft,
                                 resources,
                                 actions,
                                 session,
                                 guard,
                                 liveClock,
-                                mountDraftImageComposer: (composer) =>
-                                  draftImages.mount(
-                                    sessionKey(
-                                      target.sidecarId,
-                                      target.sessionID,
-                                    ),
-                                    composer,
-                                  ),
+                                mountDraftImageComposer: (composerOwner) =>
+                                  draftImages.mount(activeKey(), composerOwner),
                                 prefs: () => toggles.state.prefs,
                                 tabs: () => {
                                   const owner = project();
                                   return owner ? tabsFor(owner) : undefined;
                                 },
+                                onDraftSend: async (
+                                  waiting,
+                                  input,
+                                  origin,
+                                  capture,
+                                ) => {
+                                  const issues = conversation.issues();
+                                  if (issues.length) {
+                                    fail(
+                                      errorFeedback(issues[0], {
+                                        actionLabel: "Sending prompt",
+                                      }),
+                                    );
+                                    return {
+                                      kind: "refused",
+                                      reason: issues[0],
+                                    };
+                                  }
+                                  let outcome:
+                                    import("@otk/client").SendOutcome = {
+                                      kind: "refused",
+                                      reason: "Not sent",
+                                    };
+                                  await navigation.sendDraft(
+                                    waiting.id,
+                                    async (createdSelection) => {
+                                      outcome = await actions.send(
+                                        createdSelection,
+                                        input,
+                                        origin,
+                                        capture,
+                                      );
+                                    },
+                                    conversation.capabilities(),
+                                  );
+                                  return outcome;
+                                },
                               });
+                              const ports = conversation.ports;
                               const presentation = bindSessionPresentation({
                                 rollback: revert,
                                 history: branchHistory,
                                 feedback: ports.feedback,
                                 retry: () => commands.run("session.retry"),
-                                failures: () => ({
-                                  target: {
-                                    ...target,
-                                    directory: info()?.directory,
-                                    label: info()?.title,
-                                  },
-                                  diagnostics: session.state.content.errorState,
-                                  transcript: session.transcript?.state ??
-                                    { messageIDs: [] },
-                                  pageFailure: session.state.error,
-                                  ledger: ports.ledger,
-                                }),
+                                failures: () => {
+                                  const t = liveTarget();
+                                  return {
+                                    target: t
+                                      ? {
+                                        ...t,
+                                        directory: info()?.directory,
+                                        label: info()?.title,
+                                      }
+                                      : {
+                                        sidecarId: liveWaiting()?.target
+                                          .sidecarId ?? "",
+                                        sessionID: liveWaiting()?.id ??
+                                          scopeKey,
+                                        directory: liveWaiting()?.target
+                                          .directory,
+                                        label: "New session",
+                                      },
+                                    diagnostics: t
+                                      ? session.state.content.errorState
+                                      : undefined,
+                                    transcript: t
+                                      ? session.transcript?.state ??
+                                        { messageIDs: [] }
+                                      : { messageIDs: [] },
+                                    pageFailure: t
+                                      ? session.state.error
+                                      : undefined,
+                                    ledger: ports.ledger,
+                                  };
+                                },
                               });
+                              const isWaitingExecution = () => {
+                                const w = liveWaiting();
+                                return !!w && !liveTarget() && (
+                                  w.phase === "waiting" ||
+                                  w.phase === "pending" ||
+                                  w.phase === "failed" ||
+                                  w.phase === "ready" ||
+                                  (w.phase === "creating" && !!w.reason)
+                                );
+                              };
+                              const draftWaitingNotice = () => {
+                                const w = liveWaiting();
+                                if (!w || liveTarget()) return undefined;
+                                if (isWaitingExecution()) {
+                                  return (
+                                    <WaitingExecutionNotice
+                                      member={w}
+                                      fact={resources.programs(
+                                        w.target.sidecarId,
+                                      ).profile(w.profile)?.fact}
+                                      cancel={{
+                                        availability: () => ({
+                                          available: true,
+                                        }),
+                                        subscribe: () => () => {},
+                                        run: () => {
+                                          navigation.cancelCreation(w);
+                                          return Promise.resolve({
+                                            kind: "shown" as const,
+                                          });
+                                        },
+                                      }}
+                                      retry={{
+                                        availability: () =>
+                                          w.phase === "failed"
+                                            ? { available: true }
+                                            : {
+                                              available: false,
+                                              reason:
+                                                "Session creation is in progress",
+                                            },
+                                        subscribe: () => () => {},
+                                        run: () => {
+                                          navigation.retryCreation(w);
+                                          return Promise.resolve({
+                                            kind: "shown" as const,
+                                          });
+                                        },
+                                      }}
+                                    />
+                                  );
+                                }
+                                const issues = conversation.issues();
+                                const hasText = draftHasInput(currentDraft());
+                                if (!issues.length && !hasText) {
+                                  return undefined;
+                                }
+                                return (
+                                  <DraftSessionNotice
+                                    message={issues[0] ??
+                                      "Unsent draft session"}
+                                    discard={hasText
+                                      ? {
+                                        availability: () => ({
+                                          available: true,
+                                        }),
+                                        subscribe: () => () => {},
+                                        run: async () => {
+                                          await navigation.discardDraft(w.id);
+                                          return { kind: "shown" as const };
+                                        },
+                                      }
+                                      : undefined}
+                                  />
+                                );
+                              };
+                              const draftSendingUnavailable = () => {
+                                const w = liveWaiting();
+                                if (!w || liveTarget()) return false;
+                                return w.phase === "waiting" ||
+                                  w.phase === "creating" ||
+                                  w.phase === "pending" ||
+                                  w.phase === "failed" ||
+                                  conversation.issues().length > 0;
+                              };
                               return (
                                 <Show
-                                  when={session.state.view !== "deleted" &&
-                                    session.state.catalogReady !== false}
+                                  when={!liveTarget() ||
+                                    (session.state.view !== "deleted" &&
+                                      session.state.catalogReady !== false)}
                                   fallback={
-                                    <Show when={session.state.deleted}>
+                                    <Show
+                                      when={liveTarget() &&
+                                        session.state.deleted}
+                                    >
                                       {(entry) => (
                                         <DeletedSession
                                           title={entry().title}
-                                          ref={contextTarget(() => ({
-                                            kind: "session",
-                                            area: true,
-                                            data: {
-                                              ...target,
-                                              title: entry().title,
-                                              directory: entry().directory,
-                                            },
-                                          }))}
+                                          ref={contextTarget(() => {
+                                            const t = liveTarget();
+                                            return t
+                                              ? {
+                                                kind: "session",
+                                                area: true,
+                                                data: {
+                                                  ...t,
+                                                  title: entry().title,
+                                                  directory: entry().directory,
+                                                },
+                                              }
+                                              : undefined;
+                                          })}
                                           notice={
                                             <>
                                               {entry().deleted?.how === "otk"
@@ -1641,14 +1758,21 @@ export default function Shell(
                                           )}
                                           retained={guard.retained()}
                                           draft={draft()}
-                                          recoveries={deletedRecoveries(target)}
-                                          recoveryPending={deletedRecoveries(
-                                              target,
-                                            )
-                                              .some((row) =>
-                                                row.id ===
-                                                  navigation.state
-                                                    .recoveringPrompt
+                                          recoveries={(() => {
+                                            const t = liveTarget();
+                                            return t
+                                              ? deletedRecoveries(t)
+                                              : [];
+                                          })()}
+                                          recoveryPending={(() => {
+                                              const t = liveTarget();
+                                              return t
+                                                ? deletedRecoveries(t)
+                                                : [];
+                                            })()
+                                              .some((row) => row.id ===
+                                                navigation.state
+                                                  .recoveringPrompt
                                               )
                                             ? {
                                               cancel: navigation
@@ -1660,15 +1784,18 @@ export default function Shell(
                                               draft().editor
                                             ? "Your unsent draft is retained. This session can no longer receive messages."
                                             : undefined}
-                                          copy={() =>
+                                          copy={() => {
+                                            const t = liveTarget();
+                                            if (!t) return;
                                             void commands.run(
                                               "session.title.copy",
                                               {
-                                                ...target,
+                                                ...t,
                                                 title: entry().title,
                                                 directory: entry().directory,
                                               },
-                                            ).catch(fail)}
+                                            ).catch(fail);
+                                          }}
                                           close={() =>
                                             void commands.run("session.close")
                                               .catch(
@@ -1681,29 +1808,50 @@ export default function Shell(
                                 >
                                   <SessionProvider ports={ports}>
                                     <SessionView
-                                      transcriptOverlay={
-                                        <TranscriptToastSlot
-                                          mount={mountTranscriptLayer}
-                                        />
-                                      }
+                                      isDraft={!liveTarget() && !!liveWaiting()}
+                                      waitingExecution={isWaitingExecution()}
+                                      waitingNotice={draftWaitingNotice()}
+                                      sendingUnavailable={draftSendingUnavailable()}
+                                      transcriptOverlay={liveTarget()
+                                        ? (
+                                          <TranscriptToastSlot
+                                            mount={mountTranscriptLayer}
+                                          />
+                                        )
+                                        : undefined}
                                       draftRecoveries={drafts
                                         .orphanRecoveries()}
-                                      draftRecoveryDestination={draftKey()}
-                                      executionOwner={resources.executionOwner(
-                                        target.sidecarId,
-                                        actions.selectedEntry() ?? info(),
-                                        project()?.directory,
-                                      )}
-                                      onOpenOwnerDrain={(owner) =>
-                                        openContainerDrain(
-                                          target.sidecarId,
-                                          owner,
-                                        )}
+                                      draftRecoveryDestination={activeKey()}
+                                      executionOwner={(() => {
+                                        const t = liveTarget();
+                                        if (t) {
+                                          return resources.executionOwner(
+                                            t.sidecarId,
+                                            actions.selectedEntry() ?? info(),
+                                            project()?.directory,
+                                          );
+                                        }
+                                        const w = liveWaiting();
+                                        return w
+                                          ? resources.executionOwner(
+                                            w.target.sidecarId,
+                                            undefined,
+                                            w.target.directory,
+                                          )
+                                          : undefined;
+                                      })()}
+                                      onOpenOwnerDrain={(owner) => {
+                                        const sid = liveTarget()?.sidecarId ??
+                                          liveWaiting()?.target.sidecarId;
+                                        if (sid) openContainerDrain(sid, owner);
+                                      }}
                                       onStartOwner={(() => {
+                                        const t = liveTarget();
+                                        if (!t) return undefined;
                                         const entry = actions.selectedEntry() ??
                                           info();
                                         const status = resources.executionOwner(
-                                          target.sidecarId,
+                                          t.sidecarId,
                                           entry,
                                         )?.status;
                                         return entry?.owner &&
@@ -1715,7 +1863,7 @@ export default function Shell(
                                             subscribe: () => () => {},
                                             run: async () => {
                                               await resources.controlExecution(
-                                                target.sidecarId,
+                                                t.sidecarId,
                                                 "start",
                                                 { instance: entry.owner! },
                                               );
@@ -1725,114 +1873,262 @@ export default function Shell(
                                           : undefined;
                                       })()}
                                       dockHost={dockHost}
-                                      initialLoad={initialLoad()}
-                                      presence={session.state.presence}
+                                      initialLoad={liveTarget()
+                                        ? initialLoad()
+                                        : undefined}
+                                      presence={liveTarget()
+                                        ? session.state.presence
+                                        : "empty"}
                                       projectLabel={project() &&
                                         resources.checkoutLabel(
                                           project()!.sidecarId,
                                           project()!.directory,
                                         )}
                                       work={work}
-                                      sidecarId={target.sidecarId}
-                                      revert={session.state.content.revert}
-                                      rollback={revert}
+                                      sidecarId={liveTarget()?.sidecarId ??
+                                        liveWaiting()?.target.sidecarId}
+                                      revert={liveTarget()
+                                        ? session.state.content.revert
+                                        : null}
+                                      rollback={liveTarget()
+                                        ? revert
+                                        : undefined}
                                       presentation={presentation}
-                                      branchHistory={branchHistory}
-                                      strip={revert.strip(
-                                        session.state.content,
-                                      )}
-                                      busy={sessionRunning(
-                                        resources.inbox(target.sidecarId)
-                                          .entities,
-                                        entityKey("session", target.sessionID),
-                                      )}
+                                      branchHistory={liveTarget()
+                                        ? branchHistory
+                                        : undefined}
+                                      strip={liveTarget()
+                                        ? revert.strip(session.state.content)
+                                        : undefined}
+                                      busy={(() => {
+                                        const t = liveTarget();
+                                        return t
+                                          ? sessionRunning(
+                                            resources.inbox(t.sidecarId)
+                                              .entities,
+                                            entityKey("session", t.sessionID),
+                                          )
+                                          : false;
+                                      })()}
                                       onOpenChild={(id) =>
                                         void commands.run("session.child", id)
                                           .catch(
                                             fail,
                                           )}
-                                      permissions={session.state.content
-                                        .permissions}
+                                      permissions={liveTarget()
+                                        ? session.state.content.permissions
+                                        : []}
                                       prefs={toggles.state.prefs}
-                                      info={info()}
+                                      info={liveTarget() ? info() : undefined}
                                       label={selectedSidecar()?.label ||
+                                        resources.server(
+                                          liveWaiting()?.target.sidecarId ??
+                                            "",
+                                        )?.label ||
                                         "Server"}
-                                      transcript={session.transcript}
-                                      onPaintFailure={resources.connected(
-                                          target.sidecarId,
-                                        )
-                                        ? (witness) => {
-                                          const connection = sidecars
-                                            .connection(target.sidecarId);
-                                          if (connection.connected) {
-                                            connection.send({
-                                              t: "transcript.paint-failed",
-                                              witness,
-                                            });
+                                      transcript={liveTarget()
+                                        ? session.transcript
+                                        : undefined}
+                                      onPaintFailure={(() => {
+                                        const t = liveTarget();
+                                        return t &&
+                                            resources.connected(t.sidecarId)
+                                          ? (witness) => {
+                                            const current = liveTarget();
+                                            if (!current) return;
+                                            const connection = sidecars
+                                              .connection(current.sidecarId);
+                                            if (connection.connected) {
+                                              connection.send({
+                                                t: "transcript.paint-failed",
+                                                witness,
+                                              });
+                                            }
                                           }
-                                        }
+                                          : undefined;
+                                      })()}
+                                      latestPrompt={liveTarget()
+                                        ? session.state.latestPrompt
                                         : undefined}
-                                      latestPrompt={session.state.latestPrompt}
-                                      continuity={session.state.continuity}
-                                      usageOwner={session.usage}
-                                      entry={actions.selectedEntry()}
-                                      openUsage={resources.declares(
-                                          target.sidecarId,
-                                          "usage",
-                                          target.sessionID,
-                                        ) &&
-                                          actions.eligibility(target).live
-                                        ? (turnID) => {
-                                          const turn = { ...target, turnID };
-                                          const release = session.usage.retain(
-                                            turn,
+                                      continuity={liveTarget()
+                                        ? session.state.continuity
+                                        : "ready"}
+                                      usageOwner={liveTarget()
+                                        ? session.usage
+                                        : undefined}
+                                      entry={liveTarget()
+                                        ? actions.selectedEntry()
+                                        : undefined}
+                                      openUsage={(() => {
+                                        const t = liveTarget();
+                                        return t &&
+                                            resources.declares(
+                                              t.sidecarId,
+                                              "usage",
+                                              t.sessionID,
+                                            ) &&
+                                            actions.eligibility(t).live
+                                          ? (turnID) => {
+                                            const current = liveTarget();
+                                            if (!current) return () => {};
+                                            const turn = {
+                                              ...current,
+                                              turnID,
+                                            };
+                                            const release = session.usage
+                                              .retain(turn);
+                                            void session.usage.load(turn);
+                                            return release;
+                                          }
+                                          : undefined;
+                                      })()}
+                                      usageError={(turnID) => {
+                                        const t = liveTarget();
+                                        return t
+                                          ? session.usage.error({
+                                            ...t,
+                                            turnID,
+                                          })
+                                          : undefined;
+                                      }}
+                                      catalog={liveTarget()
+                                        ? session.models?.state.value
+                                        : undefined}
+                                      loading={liveTarget()
+                                        ? session.state.loading
+                                        : false}
+                                      paging={liveTarget()
+                                        ? session.state.paging
+                                        : false}
+                                      exhausted={liveTarget()
+                                        ? session.state.exhausted
+                                        : true}
+                                      draft={currentDraft()}
+                                      composerCollapsed={composer()
+                                        ?.collapsed() ?? false}
+                                      onJoinComposer={() => composer()?.open()}
+                                      composerSuspended={(() => {
+                                        const t = liveTarget();
+                                        return t ? composerSuspended(t) : false;
+                                      })()}
+                                      connected={(() => {
+                                        const t = liveTarget();
+                                        if (t) {
+                                          return resources.linked(
+                                            t.sidecarId,
+                                            t.sessionID,
                                           );
-                                          void session.usage.load(turn);
-                                          return release;
                                         }
-                                        : undefined}
-                                      usageError={(turnID) =>
-                                        session.usage.error({
-                                          ...target,
-                                          turnID,
-                                        })}
-                                      catalog={session.models?.state.value}
-                                      loading={session.state.loading}
-                                      paging={session.state.paging}
-                                      exhausted={session.state.exhausted}
-                                      draft={draft()}
-                                      composerCollapsed={composer.collapsed()}
-                                      onJoinComposer={composer.open}
-                                      composerSuspended={composerSuspended(
-                                        target,
-                                      )}
-                                      connected={resources.linked(
-                                        target.sidecarId,
-                                        target.sessionID,
-                                      )}
+                                        const w = liveWaiting();
+                                        return w
+                                          ? resources.connected(
+                                            w.target.sidecarId,
+                                          )
+                                          : false;
+                                      })()}
                                       onOlder={() =>
                                         commands.run("session.older")}
-                                      onDraft={drafts.writer(draftKey())}
-                                      captureSend={(draft) =>
-                                        drafts.captureSend(draftKey(), draft)}
-                                      onPrompt={(
+                                      onDraft={writeDraft}
+                                      captureSend={(value) =>
+                                        drafts.captureSend(activeKey(), value)}
+                                      onPrompt={async (
                                         parts,
                                         _mode,
                                         selection,
                                         capture,
                                         mode,
-                                      ) =>
-                                        actions.prompt(
-                                          parts,
-                                          selection,
-                                          capture,
-                                          mode,
-                                          target,
-                                        ).then(() => {})}
-                                      activity={() => actions.activity(target)}
-                                      deliveryVerdict={(input) =>
-                                        actions.deliveryVerdict(target, input)}
-                                      onStop={() => actions.stop(target)}
+                                      ) => {
+                                        const t = liveTarget();
+                                        if (t) {
+                                          await actions.prompt(
+                                            parts,
+                                            selection,
+                                            capture,
+                                            mode,
+                                            t,
+                                          );
+                                          return;
+                                        }
+                                        const w = liveWaiting();
+                                        if (!w) return;
+                                        const issues = conversation.issues();
+                                        if (issues.length) {
+                                          fail(
+                                            errorFeedback(issues[0], {
+                                              actionLabel: "Sending prompt",
+                                            }),
+                                          );
+                                          return;
+                                        }
+                                        await navigation.sendDraft(
+                                          w.id,
+                                          async (
+                                            createdSelection,
+                                            rehomedDraft,
+                                          ) => {
+                                            const promptSelection = {
+                                              ...selection,
+                                              ...(rehomedDraft.model
+                                                ? { model: rehomedDraft.model }
+                                                : {}),
+                                              ...(rehomedDraft.agent
+                                                ? { agent: rehomedDraft.agent }
+                                                : {}),
+                                              ...(Object.hasOwn(
+                                                  rehomedDraft,
+                                                  "variant",
+                                                )
+                                                ? {
+                                                  variant: rehomedDraft.variant,
+                                                }
+                                                : {}),
+                                            };
+                                            await actions.prompt(
+                                              parts,
+                                              promptSelection,
+                                              capture,
+                                              mode,
+                                              createdSelection,
+                                            );
+                                          },
+                                          conversation.capabilities(),
+                                        );
+                                      }}
+                                      activity={() => {
+                                        const t = liveTarget();
+                                        return t
+                                          ? actions.activity(t)
+                                          : { running: false, unstarted: 0 };
+                                      }}
+                                      deliveryVerdict={(input) => {
+                                        const t = liveTarget();
+                                        if (t) {
+                                          return actions.deliveryVerdict(
+                                            t,
+                                            input,
+                                          );
+                                        }
+                                        const w = liveWaiting();
+                                        return {
+                                          target: {
+                                            sidecarId: w?.target.sidecarId ??
+                                              "",
+                                            sessionID: w?.id ?? scopeKey,
+                                          },
+                                          steer: {
+                                            visible: false,
+                                            available: false,
+                                            reason: "No active turn to steer",
+                                            label: "Steer",
+                                            tooltip: "Steer current run",
+                                          },
+                                        };
+                                      }}
+                                      onStop={() => {
+                                        const t = liveTarget();
+                                        if (t) return actions.stop(t);
+                                        return Promise.resolve();
+                                      }}
                                     />
                                   </SessionProvider>
                                 </Show>
@@ -2127,12 +2423,11 @@ export default function Shell(
                     sidecars.state.list.find((entry) => entry.id === id)}
                   entities={resources.entities}
                   detail={permissionNotificationDetail}
-                  onMore={() =>
-                    void saveLayout({
-                      rightCollapsed: false,
-                      rightView: "sessions",
-                    })
-                      .catch(fail)}
+                  onMore={() => void saveLayout({
+                    rightCollapsed: false,
+                    rightView: "sessions",
+                  })
+                    .catch(fail)}
                 />
               </Portal>
             </Show>

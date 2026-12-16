@@ -26,30 +26,7 @@ test("transport.created-before-index", {
       !!request.params?.sessionID && request.params.sessionID !== seed.id
   );
   await newSessionInTask(page).click();
-  await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
-  const id = new URL(page.url()).hash.split("/").at(-1)!;
-  const heldDestination = () =>
-    frames.held.find(({ request }) =>
-      request?.method === "tasks.destination" &&
-      request.params?.sessionID === id
-    );
-  await expect.poll(heldDestination).toBeDefined();
-  // Placement succeeded; unresolved metadata belongs to the new route, not
-  // the old conversation. Its draft is kept and checked after navigating back.
-  await expect(input).toHaveCount(0);
-  await expect(
-    page.getByRole("status", { name: "" }).filter({
-      hasText: "Loading...",
-    }).first(),
-  ).toBeVisible();
-
-  // Replay only the destination's original frame; index delivery stays held.
-  holdDestination = false;
-  const destination = heldDestination()!;
-  frames.held.splice(frames.held.indexOf(destination), 1);
-  destination.deliver();
-  await expectPrompt(input, "");
-
+  await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
   const prompt = "Show the scripted markdown before index delivery";
   await state.queue([
     "# Streaming\n\n",
@@ -59,6 +36,23 @@ test("transport.created-before-index", {
   ]);
   await input.fill(prompt);
   await input.press("Enter");
+  await expect(page).toHaveURL(/#\/local\/(?!.*\/new\/)/);
+  await expect(page).not.toHaveURL(new RegExp(`${seed.id}$`));
+  const id = new URL(page.url()).hash.split("/").at(-1)!;
+  const heldDestination = () =>
+    frames.held.find(({ request }) =>
+      request?.method === "tasks.destination" &&
+      request.params?.sessionID === id
+    );
+  await expect.poll(heldDestination).toBeDefined();
+
+  // Replay only the destination's original frame; index delivery stays held.
+  holdDestination = false;
+  const destination = heldDestination()!;
+  frames.held.splice(frames.held.indexOf(destination), 1);
+  destination.deliver();
+  await expectPrompt(input, "");
+
   await expect(page.locator(".otk-text pre")).toHaveText("const otk = 1;\n");
   await expect.poll(async () =>
     receivedPrompt(
@@ -79,7 +73,7 @@ test("transport.created-before-index", {
   const requests = frames.sent.slice(start).map(({ frame }) => frame);
   expect(requests.filter((frame) => frame.method === "tasks.createSession"))
     .toEqual([expect.objectContaining({
-      params: { taskID: task.id },
+      params: expect.objectContaining({ taskID: task.id }),
     })]);
   expect(requests.filter((frame) => frame.method === "session.outbox.enqueue"))
     .toEqual([expect.objectContaining({
@@ -135,6 +129,11 @@ test("transport.new-session-held-loads", {
     const previous = page.url();
     hold();
     await newSessionInTask(page).click();
+    await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+    await state.queue(["ok"]);
+    await promptBox(page).fill(`First for ${mode}`);
+    await promptBox(page).press("Enter");
+    await expect(page).toHaveURL(/#\/local\/(?!.*\/new\/)/);
     await expect(page).not.toHaveURL(previous);
     const pending = page.url(),
       pendingID = new URL(pending).hash.split("/").at(-1)!;
@@ -158,12 +157,17 @@ test("transport.new-session-held-loads", {
         await page.locator('[data-command="session.new"]').click();
       } else await page.keyboard.press("Enter");
     }
+    await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+    await state.queue(["ok"]);
+    await input.fill(`Second for ${mode}`);
+    await input.press("Enter");
+    await expect(page).toHaveURL(/#\/local\/(?!.*\/new\/)/);
     await expect(page).not.toHaveURL(pending);
     const creates = frames.sent.filter(({ frame }) =>
       frame.method === "tasks.createSession"
     );
     expect(creates).toHaveLength(before + 2);
-    expect(creates.at(-1)!.frame.params).toEqual({
+    expect(creates.at(-1)!.frame.params).toMatchObject({
       taskID: task.id,
     });
     expect(
@@ -184,11 +188,20 @@ test("transport.new-session-held-loads", {
   const previous = page.url();
   hold();
   await newSessionInTask(page).click();
+  await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+  await state.queue(["ok"]);
+  await promptBox(page).fill("Before held placement");
+  await promptBox(page).press("Enter");
+  await expect(page).toHaveURL(/#\/local\/(?!.*\/new\/)/);
   await expect(page).not.toHaveURL(previous);
   await expect.poll(() => frames.held.length).toBeGreaterThanOrEqual(2);
   await promptBox(page).fill("/new");
   await expect(page.locator(".otk-autocomplete")).toContainText("/new");
+  await promptBox(page).press("Enter");
+  await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
   holdPlacement = true;
+  await state.queue(["ok"]);
+  await promptBox(page).fill("Held placement prompt");
   await promptBox(page).press("Enter");
   await expect.poll(() =>
     frames.held.filter(({ request }) =>

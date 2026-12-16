@@ -324,6 +324,9 @@ async function captureCanonical(
       ids.push("settings-scroll-content");
     }
     if (registered["scrollbar-thumb"]) ids.push("scrollbar-thumb");
+    if (registered.sidebar) ids.push("sidebar");
+    if (registered["task-crumbs"]) ids.push("task-crumbs");
+    if (registered["composer-frame"]) ids.push("composer-frame");
     return await shot(ids, () =>
       openCtaScene(
         page,

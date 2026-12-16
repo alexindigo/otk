@@ -6,6 +6,7 @@ import {
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
+import { promptBox } from "../../support/prompt.ts";
 
 for (const kind of ["permission", "question"] as const) {
   test.describe(kind, () => {
@@ -110,32 +111,25 @@ test.describe("long task", () => {
     await page.locator(".otk-task-new").click();
     await page.locator('input[name="taskName"]').fill("perf");
     await page.locator('.otk-form button[type="submit"]').click();
+    await expect(page.locator("dialog[open]")).toHaveCount(0);
+    await expect(page.getByRole("tab", { name: "perf" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await promptBox(page).fill("Run forty-second task");
+    await promptBox(page).press("Enter");
     await expect.poll(async () =>
       (await state.observe<{ calls: number }>()).calls
     ).toBe(1);
-    const form = page.locator(".otk-form");
-    await expect(form).toHaveAttribute("aria-busy", "true");
-    const bounds = await form.boundingBox();
     const observations: unknown[] = [], start = performance.now();
     const inspect = async () => {
-      await expect(form).toHaveAttribute("aria-busy", "true");
-      await expect(form).toContainText("Creating task");
-      await expect(form.locator("input[name=taskName]")).toHaveJSProperty(
-        "readOnly",
-        true,
-      );
-      await expect(form.locator("input[name=taskName]")).toHaveValue("perf");
-      await expect(form.locator("[role=alert],[disabled],[aria-disabled=true]"))
-        .toHaveCount(0);
-      expect(await form.boundingBox()).toEqual(bounds);
+      await expect(page.getByRole("button", { name: "Send", exact: true }))
+        .toBeDisabled();
       expect(await state.product("tasks.list", { directory: state.directory }))
         .toEqual([]);
-      observations.push({ elapsed: performance.now() - start, bounds });
+      observations.push({ elapsed: performance.now() - start });
     };
     await throughDuration(16_000, inspect);
-    await form.evaluate((element) =>
-      (element as HTMLFormElement).requestSubmit()
-    );
     frames.close();
     await expect.poll(() =>
       frames.sent.some(({ frame }) => frame.t === "request.resume")
@@ -148,7 +142,6 @@ test.describe("long task", () => {
       lease: state.lease.lease,
       action: "release",
     });
-    await expect(page.locator("input[name=taskName]")).toHaveCount(0);
     const tasks = await state.product("tasks.list", {
       directory: state.directory,
     });
@@ -187,11 +180,12 @@ test.describe("background task", () => {
     await page.locator(".otk-task-new").click();
     await page.locator("input[name=taskName]").fill("Background perf");
     await page.locator('.otk-form button[type="submit"]').click();
-    await expect(page.locator(".otk-form")).toHaveAttribute(
-      "aria-busy",
-      "true",
-    );
-    await page.locator('dialog[open] button[aria-label^="Close "]').click();
+    await expect(page.locator("dialog[open]")).toHaveCount(0);
+    await promptBox(page).fill("Run background task");
+    await promptBox(page).press("Enter");
+    await expect.poll(async () =>
+      (await state.observe<{ calls: number }>()).calls
+    ).toBe(1);
     await openSession(state, page, "tstv1-globnotes");
     await state.product("layout.patch", {
       leftCollapsed: true,

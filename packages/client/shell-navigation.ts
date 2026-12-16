@@ -69,7 +69,6 @@ import {
   type PendingCreationTarget,
   type PendingTaskMember,
   placeDraftInstances,
-  sessionAdapterOffers,
   sessionCreationOffer,
   type TaskNavigation,
 } from "./task-navigation.ts";
@@ -255,6 +254,7 @@ export interface ShellNavigation {
   confirmFork(target: Selection, through?: ForkReplyBoundary): Promise<void>;
   available(input?: ProjectSelection): boolean;
   create(input?: ProjectSelection): Promise<void>;
+  createDraft(input?: ProjectSelection): Promise<void>;
   dispatchCreate(intent: CreateSessionIntent): Promise<void>;
   openDraft(
     intent: CreateSessionIntent,
@@ -267,6 +267,7 @@ export interface ShellNavigation {
     deliver?: (selection: Selection, draft: Draft) => Promise<void>,
     capabilities?: DraftOfferCapabilities,
   ): Promise<Selection | undefined>;
+  scopeKeyFor(selection: Selection): string;
   readonly draftReload: ReloadOwner;
   recoverDeletedPrompt(
     target: Selection,
@@ -280,7 +281,6 @@ export interface ShellNavigation {
   createOffer(): {
     intent: CreateSessionIntent;
     label: string;
-    adapters?: ReturnType<typeof sessionAdapterOffers>;
   } | undefined;
   showSettings(): void;
   closeSettings(): void;
@@ -336,9 +336,14 @@ export function createShellNavigation(o: {
     at: number;
     dismiss?: void | (() => void);
     recovery?: DeletedRecovery;
+    lastSend?: {
+      deliver?: (selection: Selection, draft: Draft) => Promise<void>;
+      capabilities?: DraftOfferCapabilities;
+    };
   };
   const creations = new Map<string, PendingCreation>();
   const draftRedirects = new Map<string, Selection>();
+  const adoptedScopeKeys = new Map<string, string>();
   let recoveryController: AbortController | undefined;
   // History can reopen a task without recording a new explicit D76 open.
   type RouteCause = "default" | "explicit" | "history" | "restore";
@@ -1900,22 +1905,35 @@ export function createShellNavigation(o: {
     const at = revision;
     const messageID = o.drafts.prompts?.draft(draftKey)?.messageID;
     const controller = pending.controller = new AbortController();
+    pending.lastSend = { deliver, capabilities };
     pending.dismiss?.();
+    const containerLabel = profile
+      ? profile.label && profile.templateLabel
+        ? `${profile.label}: ${profile.templateLabel}`
+        : profile.label || profile.templateLabel || pending.row.label
+      : pending.row.label;
     pending.row = {
       ...pending.row,
+      ...(built.waitForContainer
+        ? { label: containerLabel, profile: profile?.key }
+        : {}),
       phase: built.waitForContainer ? "waiting" : "creating",
       reason: undefined,
       ...(slot ? { slot } : {}),
       ...(messageID ? { messageID } : {}),
     };
+    if (built.waitForContainer && execution?.desired.mode === "container") {
+      pending.waitFor = execution.desired;
+    }
     taskNavigation.waiting(target, pending.row);
+    const taskID = target.kind === "task" ? target.taskID : undefined;
     const rpc = resources.sidecars.connection(sidecarId).rpc;
     try {
       const result = await rpc.call(
         "tasks.createSession",
         built.params,
         {
-          owner: target.kind === "task" ? target.taskID : directory,
+          owner: taskID ?? directory,
           signal: controller.signal,
           presentation: "feature-owned",
         },
@@ -1936,6 +1954,7 @@ export function createShellNavigation(o: {
       const selection: Selection = { sidecarId, sessionID: created.id };
       const targetSessionKey = sessionKey(sidecarId, created.id);
       o.drafts.rehome?.(draftKey, targetSessionKey);
+      adoptedScopeKeys.set(targetSessionKey, draftKey);
       draftRedirects.set(draftID, selection);
       creations.delete(key);
       taskNavigation.waiting(target);
@@ -1969,9 +1988,45 @@ export function createShellNavigation(o: {
         ? cause.failure.facts?.reason
         : failure
         ? failure.text
-        : undefined) ?? "Couldn't create the session.";
+        : undefined) ??
+        (built.waitForContainer
+          ? "The container is unavailable."
+          : "Couldn't create the session.");
       pending.row = { ...pending.row, phase: "failed", reason };
       taskNavigation.waiting(target, pending.row);
+      if (built.waitForContainer) {
+        pending.dismiss = o.reportOperation?.(
+          operationNotice(
+            "error",
+            `Couldn't start the ${pending.row.label} container`,
+            {
+              cause,
+              facts: {
+                actionLabel: "Creating session",
+                target: { sidecarId, directory, label: "New session" },
+                reason:
+                  `${reason} Nothing ran on the host; the new session waits for Retry.`,
+              },
+              taskID,
+              pendingCreation: {
+                sidecarId,
+                creationKey: key,
+                pendingID: pending.row.id,
+              },
+            },
+          ),
+        );
+      } else if (o.reportOperation) {
+        pending.dismiss = o.reportOperation(operationFailure(cause, {
+          facts: {
+            actionLabel: "Creating session",
+            target: { sidecarId, directory },
+          },
+          taskID,
+        }));
+      } else if (at === revision) {
+        fail(cause);
+      }
       return undefined;
     }
   }
@@ -2415,7 +2470,16 @@ export function createShellNavigation(o: {
     },
     retryCreation(waiting) {
       const pending = activeCreation(waiting);
-      if (pending?.row.phase === "failed") void runWaiting(pending);
+      if (pending?.row.phase !== "failed") return;
+      if (pending.lastSend) {
+        void sendDraft(
+          pending.row.id,
+          pending.lastSend.deliver,
+          pending.lastSend.capabilities,
+        );
+      } else {
+        void runWaiting(pending);
+      }
     },
     composer,
     composerReload: {
@@ -2506,6 +2570,10 @@ export function createShellNavigation(o: {
     renameDraft,
     discardDraft,
     sendDraft,
+    scopeKeyFor(selection: Selection): string {
+      const key = sessionKey(selection.sidecarId, selection.sessionID);
+      return adoptedScopeKeys.get(key) ?? key;
+    },
     draftReload,
     recoverDeletedPrompt,
     cancelDeletedRecovery,
@@ -2518,21 +2586,7 @@ export function createShellNavigation(o: {
           return !item.applied;
         })
       ) return;
-      const execution = resources.projectExecutionTarget(intent);
-      const profile = resources.programs(intent.sidecarId).profile(
-        execution?.targetProfile,
-      );
-      const roster = resources.sidecars.state.list.find(
-        function sameServer(server) {
-          return server.id === intent.sidecarId;
-        },
-      )?.roster;
-      const adapters = sessionAdapterOffers(
-        profile?.status === "running" ? profile.instance : undefined,
-        roster?.instances ?? [],
-      );
-      const offer = sessionCreationOffer(intent);
-      return adapters.length ? { ...offer, adapters } : offer;
+      return sessionCreationOffer(intent);
     },
     fail,
     clearError,
@@ -2595,6 +2649,25 @@ export function createShellNavigation(o: {
       if (!input && store.state.destinationLoad) return false;
       const target = taskNavigation.creation(input) ?? creationTarget(input);
       return !!target && resources.connected(target.sidecarId);
+    },
+    async createDraft(input) {
+      if (!input && store.state.destinationLoad) return;
+      const captured = taskNavigation.creation(input);
+      if (captured) {
+        if (!resources.connected(captured.sidecarId)) return;
+        openDraft(captured);
+        return;
+      }
+      if (taskNavigation.follow()?.kind === "task") return;
+      const target = creationTarget(input);
+      if (!target || !resources.connected(target.sidecarId)) return;
+      const sidecarId = target.sidecarId, intent = revision;
+      const directory = "directory" in target
+        ? target.directory
+        : await actions.directory(target);
+      if (intent === revision) {
+        openDraft({ kind: "project", sidecarId, directory });
+      }
     },
     async create(input) {
       if (!input && store.state.destinationLoad) return;

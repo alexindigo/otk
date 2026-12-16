@@ -26,6 +26,9 @@ export function bindComposerSelection(
     onToolCompleted: ctx.onToolCompleted,
     modelCatalog: ctx.modelCatalog,
     directoryCatalog: ctx.directoryCatalog,
+    activeDirectoryCatalog: ctx.activeDirectoryCatalog,
+    slottedModels: ctx.slottedModels,
+    activeSlot: ctx.activeSlot,
     load: {
       agents: (signal) =>
         ctx.rpc(

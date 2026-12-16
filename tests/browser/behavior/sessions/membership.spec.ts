@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { newSessionInTask } from "../../pages/crumbs.ts";
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
@@ -25,6 +26,9 @@ test("sessions.create-in-task-retains-concurrent-authoritative-membership", {
   await expect(page.locator(".otk-prompt")).toBeVisible();
   frames.hold((frame) => ["inbox.snapshot", "inbox.patch"].includes(frame.t));
   await newSessionInTask(page).click();
+  await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+  await promptBox(page).fill("Create concurrent member");
+  await promptBox(page).press("Enter");
   await expect.poll(async () =>
     (await state.observe<{ creates: number }>()).creates
   ).toBe(1);

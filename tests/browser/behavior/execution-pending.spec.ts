@@ -4,6 +4,7 @@ import { expect } from "../fixtures/evidence.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { openSession, wire } from "../fixtures/wire.ts";
 import { newSessionInTask } from "../pages/crumbs.ts";
+import { promptBox } from "../support/prompt.ts";
 
 test.use({ profile: "messages-private-home" });
 
@@ -54,6 +55,8 @@ test("sessions.execution-waits-and-retries-without-falling-back", {
   );
   await state.product("execution.set", { scope, mode: "host" });
   await newSessionInTask(page).click();
+  await promptBox(page).fill("Start container session");
+  await promptBox(page).press("Enter");
   const pane = page.getByRole("region", { name: "New session", exact: true });
   const crumb = page.locator('[data-task-member][aria-current="true"]');
   await expect(pane.getByText(`Starting ${instance}...`, { exact: true }))
@@ -127,8 +130,8 @@ test("sessions.execution-waits-and-retries-without-falling-back", {
       frame.params
     ),
   ).toEqual([
-    { taskID: task.id, waitFor },
-    { taskID: task.id, waitFor },
+    { taskID: task.id, waitFor, correlationKey: pendingID },
+    { taskID: task.id, waitFor, correlationKey: pendingID },
   ]);
   await expect(failure).toBeVisible();
   await expect(crumb).toHaveAttribute("data-task-member", pendingID!);
@@ -177,6 +180,8 @@ test("sessions.execution-pending-does-not-hide-an-explicit-selection", {
   );
   await state.product("execution.set", { scope, mode: "host" });
   await newSessionInTask(page).click();
+  await promptBox(page).fill("Start container session in background");
+  await promptBox(page).press("Enter");
 
   const waiting = page.getByRole("region", {
     name: "New session",

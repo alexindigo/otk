@@ -10,6 +10,7 @@ import {
 } from "../../pages/crumbs.ts";
 import { seed } from "../../pages/attention.ts";
 import { cssLength } from "../../pages/css-length.ts";
+import { promptBox } from "../../support/prompt.ts";
 
 test.use({ profile: "sessions-tasks" });
 
@@ -235,6 +236,11 @@ test("sessions.task-members-keep-working-root-visible", {
     await expect(more(page)).toHaveCount(0);
     const top = await transcriptTop(page);
     await newSessionInTask(page).click();
+    await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+    expect((await storage())?.length).toBe(1);
+    await state.queue(["ok"]);
+    await promptBox(page).fill("Materialize member 2");
+    await promptBox(page).press("Enter");
     await expect.poll(async () => (await storage())?.length).toBe(2);
     const ids = (await storage())!;
     const [old, added] = ids;
@@ -317,6 +323,10 @@ test(
     });
     const sent = frames.sent.length;
     await newSessionInTask(page).click();
+    await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+    await state.queue(["ok"]);
+    await promptBox(page).fill("Create via +");
+    await promptBox(page).press("Enter");
     const members = async () =>
       (await state.product("tasks.list", {
         directory: state.directory,
@@ -330,6 +340,10 @@ test(
     );
     await expect(tab).toHaveAttribute("aria-selected", "true");
     await page.keyboard.press("Control+Alt+n");
+    await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+    await state.queue(["ok"]);
+    await promptBox(page).fill("Create via shortcut");
+    await promptBox(page).press("Enter");
     await expect.poll(async () => (await members()).length).toBe(3);
     await expect(taskCrumb(page, (await members())[2])).toHaveAttribute(
       "aria-current",
@@ -339,6 +353,10 @@ test(
       .click();
     await page.locator("input[name=command-search]").fill("New session");
     await page.locator('[data-command="session.new"]').click();
+    await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+    await state.queue(["ok"]);
+    await promptBox(page).fill("Create via palette");
+    await promptBox(page).press("Enter");
     await expect.poll(async () => (await members()).length).toBe(4);
     await expect(taskCrumb(page, (await members())[3])).toHaveAttribute(
       "aria-current",
@@ -352,7 +370,7 @@ test(
         frame.method === "tasks.createSession" ||
         frame.method === "tasks.addSession" ||
         frame.method === "session.create"
-      ).map(({ frame }) => [frame.method, frame.params]),
+      ).map(({ frame }) => [frame.method, { taskID: frame.params?.taskID }]),
     ).toEqual([
       ["tasks.createSession", { taskID: task.id }],
       ["tasks.createSession", { taskID: task.id }],

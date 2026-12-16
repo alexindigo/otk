@@ -1,0 +1,34 @@
+{
+  "issue": "U10 / Client-side draft sessions: failed container launch after Send in unified draft SessionView",
+  "frames": {
+    "cta-retry-execution@1280": {
+      "sidebar": {
+        "expect": "Opening a draft route pushes history so the Back arrow in the sidebar header becomes enabled.",
+        "rects": [
+          [0, 0, 248, 800]
+        ]
+      },
+      "task-crumbs": {
+        "expect": "The draft breadcrumb row shows the active New session draft crumb.",
+        "rects": [
+          [248, 48, 984, 40]
+        ]
+      },
+      "primary-cta": {
+        "expect": "The Retry CTA aligns inside the unified ComposerFrame notice slot."
+      },
+      "composer-frame": {
+        "expect": "The draft composer retains the prompt text that triggered Send and shows the agent picker control.",
+        "rects": [
+          [368, 368, 744, 14],
+          [368, 382, 668, 37],
+          [1103, 382, 9, 37],
+          [368, 419, 744, 78],
+          [368, 497, 691, 33],
+          [1091, 497, 21, 33],
+          [368, 530, 744, 16]
+        ]
+      }
+    }
+  }
+}

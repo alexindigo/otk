@@ -4,10 +4,12 @@ import type {
   PromptContext,
   PromptRegistry,
 } from "../../registries/prompt.ts";
-import { createSignal } from "solid-js";
+import { createEffect, createSignal, onCleanup } from "solid-js";
 import {
+  type CatalogOwner,
   catalogReadFeedback,
   createHarnessCommands,
+  type DirectoryCatalogLease,
   type DraftSendCapture,
   type SendOutcome,
 } from "@otk/client";
@@ -83,6 +85,7 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
       "supports",
       "own",
       "directoryCatalog",
+      "activeDirectoryCatalog",
       "fail",
       "change",
       "settleDraft",
@@ -91,7 +94,22 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
       "nextSelection",
     ],
     create: (ctx) => {
-      const catalog = ctx.directoryCatalog?.view("commands");
+      const views = new WeakMap<
+        DirectoryCatalogLease,
+        CatalogOwner<import("@otk/protocol").DirectoryCatalogKinds["commands"]>
+      >();
+      const activeLease = () =>
+        ctx.activeDirectoryCatalog?.() ?? ctx.directoryCatalog;
+      const commandView = () => {
+        const lease = activeLease();
+        if (!lease) return undefined;
+        let cached = views.get(lease);
+        if (!cached) {
+          cached = lease.view("commands");
+          views.set(lease, cached);
+        }
+        return cached;
+      };
       const [revision, setRevision] = createSignal(0);
       ctx.mount(() =>
         ctx.commands.subscribe(() => setRevision((value) => value + 1))
@@ -110,12 +128,10 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
       let registered: readonly CommandOption[] | undefined;
       const empty: readonly CommandOption[] = [];
       const refresh = () => {
-        if (
-          !mounted || !ctx.props.connected || !ctx.supports("commands") ||
-          !ctx.active()
-        ) return;
-        const commands = ctx.directoryCatalog?.state.catalog?.values.commands
-          ?.value ?? empty;
+        if (!mounted || !ctx.active()) return;
+        const commands = ctx.props.connected && ctx.supports("commands")
+          ? activeLease()?.state.catalog?.values.commands?.value ?? empty
+          : empty;
         if (commands === registered) return;
         registered = commands;
         owner.update(commands);
@@ -123,29 +139,41 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
       ctx.mount(() => {
         mounted = true;
         refresh();
-        const stop = ctx.directoryCatalog?.subscribe(refresh);
+        createEffect(
+          () => [activeLease(), ctx.supports("commands")] as const,
+          ([lease]) => {
+            refresh();
+            const stop = lease?.subscribe(refresh);
+            onCleanup(() => stop?.());
+          },
+        );
         return () => {
           mounted = false;
-          stop?.();
         };
       });
       return {
         async ready() {
           if (
             ctx.props.value.mode !== "normal" ||
+            !ctx.supports("commands") ||
             !parseCommand(ctx.props.value.input)
           ) return;
-          await ctx.directoryCatalog?.ready("commands");
+          await activeLease()?.ready("commands");
           refresh();
         },
         source: {
           feedback: () => {
-            const feedback = catalogReadFeedback(catalog, "commands", ctx.fail);
+            if (!ctx.supports("commands")) return [];
+            const feedback = catalogReadFeedback(
+              commandView(),
+              "commands",
+              ctx.fail,
+            );
             return feedback ? [feedback] : [];
           },
           revision: () =>
-            `${revision()}:${
-              ctx.directoryCatalog?.state.catalog?.revision ?? ""
+            `${revision()}:${ctx.supports("commands")}:${
+              activeLease()?.state.catalog?.revision ?? ""
             }`,
           trigger(input, caret) {
             const token = trigger(input, caret);
@@ -153,7 +181,9 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
           },
           options(token, signal) {
             if (signal?.aborted || !ctx.active()) return Promise.resolve([]);
-            void catalog?.settle().catch(ctx.fail);
+            if (ctx.supports("commands")) {
+              void commandView()?.settle().catch(ctx.fail);
+            }
             refresh();
             // A registered spelling owns its token even when it cannot run.
             // No completion leaves refusal and draft custody to typed submit.

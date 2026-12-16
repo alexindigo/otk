@@ -3,6 +3,7 @@ import type { InboxBaseline, ServerFrame, TaskRecord } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
+import { promptBox } from "../../support/prompt.ts";
 
 test.use({ profile: "sessions-tasks" });
 test("sessions.task-create-receipt-before-publication", {
@@ -40,6 +41,18 @@ test("sessions.task-create-receipt-before-publication", {
   });
   try {
     await page.locator('dialog button[type="submit"]').click();
+    // Save creates a client-side draft tab with 0 server tasks until Send.
+    await expect(page.locator("dialog[open]")).toHaveCount(0);
+    await expect(page.getByRole("tab", { name: "Publication-safe task" }))
+      .toHaveAttribute("aria-selected", "true");
+    expect(
+      transport.sent.filter(({ frame }) =>
+        frame.method === "tasks.createSession"
+      ),
+    ).toHaveLength(0);
+    await state.queue(["ok"]);
+    await promptBox(page).fill("Materialize publication-safe task");
+    await promptBox(page).press("Enter");
     await expect.poll(() => {
       const key = transport.sent.find(({ frame }) =>
         frame.method === "tasks.createSession"
@@ -58,7 +71,6 @@ test("sessions.task-create-receipt-before-publication", {
     await expect(page.locator("dialog [role=alert]")).toHaveCount(0);
     // D98/D112: the receipt confirms optimistic paint. The real task must
     // be selected before held Inbox publication or a recovery read arrives.
-    await expect(page.locator("dialog[open]")).toHaveCount(0);
     const task =
       (await state.product("tasks.list", { directory: state.directory })).find((
         task,

@@ -66,6 +66,9 @@ export interface TranscriptsOwner {
     sidecarId: string,
     receipt: import("@otk/protocol").ContentSession,
   ): void;
+  createdInfo?(
+    target: BodyTarget,
+  ): import("@otk/protocol").ContentSession | undefined;
   setDemand(value: TranscriptDemand): void;
   interact(scope: ScopeRef): void;
   preload(
@@ -156,6 +159,10 @@ export function createTranscripts(o: {
   const resources = new Map<
     string,
     { target: BodyTarget; owner: TranscriptOwner }
+  >();
+  const createdReceipts = new Map<
+    string,
+    import("@otk/protocol").ContentSession
   >();
   const scopes = new Map<string, Scope>(),
     policies = new Map<string, MessagePolicy>();
@@ -567,8 +574,13 @@ export function createTranscripts(o: {
   return {
     created(sidecarId, receipt) {
       if (!stopped) {
-        resource({ sidecarId, sessionID: receipt.id }).created(receipt);
+        const target = { sidecarId, sessionID: receipt.id };
+        createdReceipts.set(key(target), receipt);
+        resource(target).created(receipt);
       }
+    },
+    createdInfo(target) {
+      return createdReceipts.get(key(target));
     },
     attachServer,
     setDemand(value) {
@@ -700,6 +712,7 @@ export function createTranscripts(o: {
         if (value.target.sidecarId === server) {
           value.owner.stop();
           resources.delete(id);
+          createdReceipts.delete(id);
         }
       }
       for (const [id, scope] of scopes) {
@@ -726,6 +739,7 @@ export function createTranscripts(o: {
       if (timer !== undefined) clock.clear(timer);
       for (const value of resources.values()) value.owner.stop();
       resources.clear();
+      createdReceipts.clear();
       scopes.clear();
       policies.clear();
       priorities.clear();

@@ -171,6 +171,10 @@ export default function SessionView(props: {
   activity: PromptProps["activity"];
   deliveryVerdict?: PromptProps["deliveryVerdict"];
   onStop: PromptProps["onStop"];
+  isDraft?: boolean;
+  waitingExecution?: boolean;
+  waitingNotice?: Element;
+  sendingUnavailable?: boolean;
 }): Element {
   const writeDraft = props.onDraft;
   const sessionPorts = useSessionPorts();
@@ -904,7 +908,7 @@ export default function SessionView(props: {
             }]}
             tabindex={-1}
             ref={(element) => focusHome = element}
-            aria-label="Session"
+            aria-label={props.isDraft ? "New session" : "Session"}
             aria-busy={busyReading() ? "true" : "false"}
           >
             {props.displayMenu}
@@ -1459,6 +1463,8 @@ export default function SessionView(props: {
             </div>
             <ComposerTakeovers
               hasDraft={draftHasInput(props.draft)}
+              hideDestination={props.waitingExecution}
+              frameNotice={props.waitingNotice}
               focusNotice={() => noticeControl?.focus()}
               suspended={props.composerSuspended}
               notice={noticed() ? composerNotice : undefined}
@@ -1485,6 +1491,7 @@ export default function SessionView(props: {
                       collapsed={props.composerCollapsed}
                       onJoin={props.onJoinComposer}
                       suspended={suspended() || !!props.onStartOwner}
+                      sendingUnavailable={props.sendingUnavailable}
                       context={props.latestPrompt}
                       activity={props.activity}
                       deliveryVerdict={props.deliveryVerdict}

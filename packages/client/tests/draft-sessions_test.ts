@@ -31,6 +31,7 @@ import {
 } from "../mod.ts";
 import { createProjectProjection } from "../project-projection.ts";
 import { promptPartition } from "../prompt-record.ts";
+import { cachedSessionDirectory } from "../session-actions.ts";
 import { shellFixture } from "./shell-fixture.ts";
 
 Deno.test("draftHash and draftRoute encode/decode draft URLs and stay disjoint from projectRoute", () => {
@@ -618,4 +619,39 @@ Deno.test("ShellNavigation draft lifecycle: openDraft, empty GC, reload + orphan
   } finally {
     nav.stop();
   }
+});
+
+Deno.test("cachedSessionDirectory resolves created receipt or warm transcript directory before index", () => {
+  const fromCreated = cachedSessionDirectory(
+    {
+      transcripts: {
+        createdInfo: (target: { sessionID: string }) =>
+          target.sessionID === "tstv1-created"
+            ? { id: "tstv1-created", directory: "/repo/created" }
+            : undefined,
+        get: () => undefined,
+      } as unknown as import("../session.ts").ClientSession["transcripts"],
+    },
+    { sidecarId: "local", sessionID: "tstv1-created" },
+  );
+  assertEquals(fromCreated, "/repo/created");
+  const cached = cachedSessionDirectory(
+    {
+      transcripts: {
+        get: (target: { sessionID: string }) =>
+          target.sessionID === "tstv1-new"
+            ? { state: { info: { id: "tstv1-new", directory: "/repo/work" } } }
+            : undefined,
+      } as unknown as import("../session.ts").ClientSession["transcripts"],
+    },
+    { sidecarId: "local", sessionID: "tstv1-new" },
+  );
+  assertEquals(cached, "/repo/work");
+  assertEquals(
+    cachedSessionDirectory(
+      {},
+      { sidecarId: "local", sessionID: "tstv1-missing" },
+    ),
+    undefined,
+  );
 });

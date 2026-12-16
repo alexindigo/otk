@@ -23,6 +23,7 @@ import {
   agentIdentity,
   chooseAgent,
   chooseModel,
+  chooseSlot,
   chooseVariant,
   effectiveSelection,
   type PromptChoices,
@@ -30,12 +31,17 @@ import {
   type PromptSelectionContext,
 } from "./prompt-selection.ts";
 import {
+  DEFAULT_MODEL_SENTINEL,
+  mergedModelGroups,
   modelGroups,
   modelKey,
   type ModelPickerGroup,
+  type SlottedModelCatalog,
 } from "./model-groups.ts";
 import {
+  migrateModelPreferences,
   recordRecentModel,
+  slottedModelKey,
   toggleFavouriteModel,
 } from "./model-preferences.ts";
 
@@ -91,6 +97,12 @@ export interface ComposerSelectionOptions {
   /** Borrow the session's catalog; only standalone consumers create their own. */
   modelCatalog?: ModelCatalogOwner;
   directoryCatalog?: DirectoryCatalogLease;
+  /** Reactive directory catalog getter (for draft slot switching & draft->session). */
+  activeDirectoryCatalog?(): DirectoryCatalogLease | undefined;
+  /** Unified U10 slotted model catalogs across adapters in a draft's place. */
+  slottedModels?(): readonly SlottedModelCatalog[];
+  /** Active adapter slot kind for the current draft. */
+  activeSlot?(): string | undefined;
 }
 export interface ComposerSelection {
   state: ComposerSelectionState;
@@ -111,10 +123,12 @@ export interface ComposerSelection {
   agentPicker(): ComposerPicker<AgentOption>;
   modelPicker(): ComposerPicker<ModelPickerGroup>;
   selectedModelKey(): string | undefined;
+  activeSlotLabel?(): string | undefined;
   catalogKnown(): boolean;
   chooseAgent(name: string): void;
   chooseModel(model: ModelRef): void;
   pickModel(model: ModelRef): void;
+  pickSlottedModel?(slot: string, model: ModelRef, defaultOffer?: true): void;
   chooseVariant(variant: string | undefined): void;
   cycleAgent(delta: number): Promise<void>;
   cycleVariant(): void;
@@ -201,46 +215,96 @@ export function createComposerSelection(
   });
   const connect = (next = options.connection()) => {
     if (!alive) return;
+    const hasSlotted = slottedSources().length > 0;
+    const effective = {
+      ...next,
+      agents: hasSlotted ? false : next.agents,
+      models: hasSlotted ? false : next.models,
+    };
     if (
-      connection && Object.is(next.key, connection.key) &&
-      next.connected === connection.connected &&
-      next.agents === connection.agents && next.models === connection.models
+      connection && Object.is(effective.key, connection.key) &&
+      effective.connected === connection.connected &&
+      effective.agents === connection.agents &&
+      effective.models === connection.models
     ) return;
-    connection = { ...next };
+    connection = { ...effective };
     generation++;
     changed();
     invalidated = new Promise<void>((resolve) => {
       changed = resolve;
     });
     update((value) => {
-      value.connected = next.connected;
+      value.connected = effective.connected;
     });
     agents.connect({
-      key: next.key,
-      connected: next.connected,
-      available: next.agents,
+      key: effective.key,
+      connected: effective.connected,
+      available: effective.agents,
     });
     models.connect(
-      borrowedModels
-        ? undefined
-        : { key: next.key, connected: next.connected, available: next.models },
+      borrowedModels ? undefined : {
+        key: effective.key,
+        connected: effective.connected,
+        available: effective.models,
+      },
     );
   };
-  const context = (): PromptSelectionContext => ({
-    context: options.context(),
-    agents: state.agents.value ?? [],
-    catalog: state.models.value,
-  });
+  const slottedSources = () => options.slottedModels?.() ?? [];
+  const resolvedSlot = () => {
+    const sources = slottedSources();
+    if (!sources.length) return undefined;
+    const explicit = options.draft().slot ?? options.activeSlot?.();
+    if (explicit && sources.some((item) => item.slot === explicit)) {
+      return explicit;
+    }
+    return sources[0]?.slot;
+  };
+  const activeSlottedCatalog = () => {
+    const slot = resolvedSlot();
+    return slot
+      ? slottedSources().find((item) => item.slot === slot)
+      : undefined;
+  };
+  const context = (): PromptSelectionContext => {
+    const activeLease = options.activeDirectoryCatalog?.();
+    const leaseAgents = activeLease?.state.catalog?.values.agents?.value
+      ?.filter((agent) => agent.primary);
+    const leaseModels = activeLease?.state.catalog?.values.models?.value;
+    const slotted = activeSlottedCatalog();
+    return {
+      context: options.context(),
+      agents: leaseAgents ?? state.agents.value ?? [],
+      catalog: slotted?.catalog ?? leaseModels ?? state.models.value,
+    };
+  };
   const selection = (draft = options.draft()) =>
     effectiveSelection(draft, context());
-  const agentPicker = () => picker(catalogChoices(state.agents) ?? []);
-  const modelPicker = () =>
-    picker(modelGroups(
-      catalogChoices(state.models),
+  const agentPicker = () => {
+    const activeLease = options.activeDirectoryCatalog?.();
+    const leaseAgents = activeLease?.state.catalog?.values.agents?.value
+      ?.filter((agent) => agent.primary);
+    return picker(leaseAgents ?? catalogChoices(state.agents) ?? []);
+  };
+  const modelPicker = () => {
+    const sources = slottedSources();
+    if (sources.length) {
+      const slot = resolvedSlot();
+      const currentModel = selection().model.value;
+      return picker(mergedModelGroups(
+        sources,
+        migrateModelPreferences(options.prefs.get()["models.favourite"]),
+        migrateModelPreferences(options.prefs.get()["models.recent"]),
+        { slot, model: currentModel },
+      ));
+    }
+    return picker(modelGroups(
+      options.activeDirectoryCatalog?.()?.state.catalog?.values.models?.value ??
+        catalogChoices(state.models),
       options.prefs.get()["models.favourite"],
       options.prefs.get()["models.recent"],
       selection().model.value,
     ));
+  };
   const ready = async () => {
     while (alive) {
       connect();
@@ -310,8 +374,23 @@ export function createComposerSelection(
     selection,
     agentPicker,
     modelPicker,
-    catalogKnown: () => catalogChoices(state.models) !== undefined,
+    catalogKnown: () =>
+      slottedSources().length > 0 ||
+      options.activeDirectoryCatalog?.()?.state.catalog?.values.models
+          ?.value !== undefined ||
+      catalogChoices(state.models) !== undefined,
+    activeSlotLabel: () => activeSlottedCatalog()?.label,
     selectedModelKey: () => {
+      const sources = slottedSources();
+      if (sources.length) {
+        const slot = resolvedSlot();
+        const model = selection().model.value;
+        if (!slot) return undefined;
+        return slottedModelKey(
+          slot,
+          model ?? { provider: slot, model: DEFAULT_MODEL_SENTINEL },
+        );
+      }
       const model = selection().model.value;
       return model && modelKey(model);
     },
@@ -337,6 +416,17 @@ export function createComposerSelection(
       ) {
         owner.chooseModel(model);
       }
+    },
+    pickSlottedModel(slot, model, defaultOffer) {
+      if (!alive) return;
+      const source = slottedSources().find((item) => item.slot === slot);
+      const nextContext: PromptSelectionContext = {
+        ...context(),
+        catalog: source?.catalog,
+      };
+      options.change((draft) =>
+        chooseSlot(draft, slot, defaultOffer ? undefined : model, nextContext)
+      );
     },
     chooseVariant(variant) {
       if (alive) {

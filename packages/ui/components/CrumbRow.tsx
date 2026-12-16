@@ -83,7 +83,11 @@ export default function CrumbRow(props: {
         {(item, compact, scrolling) => {
           const waiting = () => {
             const row = item();
-            return "waiting" in row ? row.waiting.phase : undefined;
+            if (!("waiting" in row)) return undefined;
+            const phase = row.waiting.phase;
+            return phase === "waiting" || phase === "creating"
+              ? "pending"
+              : phase;
           };
           const native = nativeAttributes(() =>
             location({

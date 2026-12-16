@@ -10,6 +10,7 @@ import { expect } from "../fixtures/evidence.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { openSession, wire } from "../fixtures/wire.ts";
 import { newSessionInTask } from "../pages/crumbs.ts";
+import { promptBox } from "../support/prompt.ts";
 
 test.use({ profile: "messages-private-home" });
 
@@ -418,6 +419,8 @@ test("settings.execution-boards-across-themes", {
     frame.t === "request.result" && request?.method === "tasks.createSession"
   );
   await newSessionInTask(page).click();
+  await promptBox(page).fill("Start board container");
+  await promptBox(page).press("Enter");
   const pane = page.getByRole("region", { name: "New session", exact: true });
   const waitingReply = () =>
     stream.held.find(({ request }) => request?.method === "tasks.createSession")
@@ -449,7 +452,7 @@ test("settings.execution-boards-across-themes", {
   await expect.poll(() =>
     stream.sent.find(({ frame }) => frame.method === "tasks.createSession")
       ?.frame.params
-  ).toEqual({ taskID: task.id, waitFor: desired });
+  ).toMatchObject({ taskID: task.id, waitFor: desired });
   for (const theme of themes) {
     await paint(theme);
     await expect(pane.getByRole("button", { name: "Retry", exact: true }))

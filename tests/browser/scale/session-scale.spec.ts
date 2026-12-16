@@ -393,6 +393,12 @@ test(
       await expect(page.locator(".otk-project-tabs")).toContainText(
         "Scale pending task",
       );
+      await promptBox(page).fill("Materialize scale task");
+      await promptBox(page).press("Enter");
+      await expect.poll(async () =>
+        (await state.product("tasks.list", { directory: state.directory }))
+          .some((t) => t.name === "Scale pending task")
+      ).toBe(true);
       const actionTask =
         (await state.product("tasks.list", { directory: state.directory }))
           .find((t) => t.name === "Scale pending task");
