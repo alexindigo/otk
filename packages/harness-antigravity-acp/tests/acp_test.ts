@@ -7,6 +7,7 @@ import {
   expectText,
   initialize,
   isProviderAuthError,
+  isSessionNotFoundError,
   nativeFailure,
   PROVIDER_AUTH_PROBLEM,
 } from "../acp.ts";
@@ -69,6 +70,9 @@ Deno.test("ACP auth failure reuses native provider rejection for both reads and 
     true,
   );
   assertEquals(isProviderAuthError(new AcpError(-32602)), false);
+  assertEquals(isSessionNotFoundError(new AcpError(-32002)), true);
+  assertEquals(isSessionNotFoundError(new AcpError(-32000)), false);
+  assertEquals(isSessionNotFoundError(new Error("missing")), false);
   assertEquals(PROVIDER_AUTH_PROBLEM.outcome, "unavailable");
   assertEquals(PROVIDER_AUTH_PROBLEM.code, "provider-auth");
 });

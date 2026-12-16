@@ -30,6 +30,7 @@ import {
   expectText,
   initialize,
   isProviderAuthError,
+  isSessionNotFoundError,
   nativeFailure,
   object,
   PROVIDER_AUTH_PROBLEM,
@@ -56,6 +57,8 @@ type SessionState = {
   turn?: Transcript;
   activating?: Promise<void>;
   snapshot?: Promise<void>;
+  fresh?: boolean;
+  persisted?: boolean;
 };
 type Pending = {
   session: SessionID;
@@ -353,10 +356,45 @@ export class AntigravityAdapter implements Adapter {
         "unavailable",
       );
     }
-    return nativeList(
+    const source = nativeList(
       (params) => this.#read(peer, "session/list", params, signal),
       directory,
     );
+    const records = this.#records;
+    return (async function* () {
+      for await (const row of source) {
+        const existing = records.get(row.id);
+        if (existing) {
+          existing.fresh = false;
+          existing.persisted = true;
+        }
+        yield row;
+      }
+    })();
+  }
+
+  #listWithRecords(directory?: string, signal?: AbortSignal) {
+    const peer = this.#active();
+    const listed = this.#list(directory, signal);
+    const records = this.#records;
+    return (async function* () {
+      const seen = new Set<SessionID>();
+      for await (const row of listed) {
+        seen.add(row.id);
+        yield row;
+      }
+      for (const record of records.values()) {
+        if (
+          record.persisted || record.loaded !== peer ||
+          seen.has(record.value.id)
+        ) continue;
+        if (
+          directory !== undefined &&
+          record.value.workspace?.path !== directory
+        ) continue;
+        yield { ...record.value };
+      }
+    })();
   }
 
   async #listSessions(input: SessionsListInput, signal: AbortSignal) {
@@ -366,7 +404,7 @@ export class AntigravityAdapter implements Adapter {
       result = await sessionPage(
         input,
         generation,
-        this.#list(input.workspace?.path, signal),
+        this.#listWithRecords(input.workspace?.path, signal),
       );
     } catch (error) {
       signal.throwIfAborted();
@@ -390,6 +428,17 @@ export class AntigravityAdapter implements Adapter {
     const keys = new Set(idsToFind.filter((id) => ids.is(id)));
     const items: SessionIdentityFact[] = [];
     if (!keys.size) return { items };
+    this.#active();
+    signal.throwIfAborted();
+    if (this.#availability !== "auth-unavailable") {
+      for (const id of [...keys]) {
+        const record = this.#records.get(id);
+        if (!record) continue;
+        keys.delete(id);
+        items.push({ id: record.value.id, workspace: record.value.workspace });
+      }
+      if (!keys.size) return { items };
+    }
     try {
       for await (const value of this.#list(undefined, signal)) {
         if (keys.delete(value.id)) {
@@ -426,7 +475,7 @@ export class AntigravityAdapter implements Adapter {
       if (value.id !== id) continue;
       const prior = this.#records.get(id);
       if (prior) return prior;
-      const record = { value };
+      const record: SessionState = { value, persisted: true };
       this.#records.set(id, record);
       return record;
     }
@@ -464,11 +513,18 @@ export class AntigravityAdapter implements Adapter {
       updatedAt: new Date(this.#now()).toISOString(),
     });
     value.created = value.updated;
-    const record = { value, loaded: peer, config: configCatalog(result) };
+    const config = configCatalog(result);
+    const record: SessionState = {
+      value,
+      loaded: peer,
+      config,
+      fresh: true,
+      persisted: false,
+    };
     this.#records.set(value.id, record);
-    this.#catalogs(record.config);
+    this.#catalogs(config);
     this.#publish(record, "idle");
-    return { session: { ...value, selection: selection(record.config) } };
+    return { session: { ...value, selection: selection(config) } };
   }
 
   #catalogs(catalog: ConfigCatalog) {
@@ -598,6 +654,7 @@ export class AntigravityAdapter implements Adapter {
       await operation?.beforeEffect();
       await this.#applySelection(peer, record, input, signal);
       dispatched = true;
+      record.fresh = false;
       const pending = peer.call("session/prompt", {
         sessionId: ids.decode(id),
         prompt: blocks,
@@ -771,6 +828,8 @@ export class AntigravityAdapter implements Adapter {
         "ACP history replay is unavailable",
       );
     }
+    signal.throwIfAborted();
+    if (record.fresh && record.loaded === this.#peer) return [];
     const lifetime = new AbortController(),
       channel = this.#signal(AbortSignal.any([signal, lifetime.signal]), false);
     const generation = this.#generation;
@@ -792,12 +851,34 @@ export class AntigravityAdapter implements Adapter {
       agentCapabilities(
         await this.#read(peer, "initialize", initialize, signal),
       );
-      const raw = await this.#read(
-        peer,
-        "session/load",
-        this.#setup(record.value),
-        signal,
-      );
+      let raw: unknown;
+      try {
+        raw = await peer.call(
+          "session/load",
+          this.#setup(record.value),
+          this.#signal(signal),
+        );
+        if (this.#availability === "auth-unavailable") this.#reportConnected();
+      } catch (error) {
+        signal.throwIfAborted();
+        if (
+          isSessionNotFoundError(error) &&
+          record.loaded === this.#peer && !record.persisted
+        ) {
+          if (generation !== this.#generation) {
+            throw new AdapterFailure(
+              "native.unavailable",
+              "ACP history changed generation",
+              "unavailable",
+            );
+          }
+          return [];
+        }
+        if (isProviderAuthError(error)) this.#reportAuthUnavailable();
+        throw nativeFailure(error, false);
+      }
+      record.fresh = false;
+      record.persisted = true;
       if (!record.config) this.#setCatalog(record, raw);
       replay.end();
       if (generation !== this.#generation) {
