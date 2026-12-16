@@ -641,7 +641,15 @@ export class SidecarConnection {
         }
         try {
           if (delivery.frame) receive(delivery.frame, attachment);
-          else watchSilence();
+          else {
+            watchSilence();
+            if (
+              shouldDeferUnreachableGrace({
+                welcomed: this.#welcomed,
+                recovered: attachment.recovered,
+              })
+            ) this.#deferGrace();
+          }
         } catch (cause) {
           if (delivery.credit === undefined) throw cause;
           this.#retire();
@@ -666,6 +674,13 @@ export class SidecarConnection {
           frame.epoch < this.#view.epoch
         ) return;
         watchSilence();
+        if (
+          shouldDeferUnreachableGrace({
+            welcomed: this.#welcomed,
+            recovered: attachment.recovered,
+            frameType: frame.t,
+          })
+        ) this.#deferGrace();
         if (frame.t === "ping") {
           socket.send(JSON.stringify({ t: "pong" }));
           return;
@@ -707,6 +722,15 @@ export class SidecarConnection {
           attachment.confirmsViews = frame.viewAcknowledgements;
           if (!current()) return;
           this.#welcomed = true;
+          this.#cancelAttachment?.();
+          this.#cancelAttachment = undefined;
+          if (
+            shouldDeferUnreachableGrace({
+              welcomed: this.#welcomed,
+              recovered: attachment.recovered,
+              frameType: frame.t,
+            })
+          ) this.#deferGrace();
           this.#principal = frame.requests.principal;
           this.#publishHarnesses(harnesses);
           this.http.policy(this.#policy);
@@ -964,6 +988,11 @@ export class SidecarConnection {
     this.#grace?.();
     this.#grace = undefined;
   }
+  #deferGrace(): void {
+    if (this.#grace === undefined) return;
+    this.#clearGrace();
+    this.#startGrace();
+  }
   #retire(): void {
     this.#selectionGeneration++;
     this.#page = "waiting";
@@ -1075,4 +1104,14 @@ export function shouldWakeReconnect(state: {
     return false;
   }
   return state.retryPending || state.attempt > 0;
+}
+
+/** Decide whether an active socket event on a welcomed connection should defer
+ * the startup unreachable grace timer while baseline frames stream. */
+export function shouldDeferUnreachableGrace(state: {
+  welcomed: boolean;
+  recovered: boolean;
+  frameType?: ServerFrame["t"];
+}): boolean {
+  return state.welcomed && !state.recovered && state.frameType !== "ping";
 }
