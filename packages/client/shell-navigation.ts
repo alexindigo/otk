@@ -672,7 +672,12 @@ export function createShellNavigation(o: {
         ) {
           reconcileMembership(id);
         }
-        if (remembered?.sidecarId === id) previewRemembered(remembered);
+        if (remembered?.sidecarId === id && previewRemembered(remembered)) {
+          if (resolution?.at === revision) {
+            resolution.previewed = actions.family(remembered);
+          }
+          finishDestination();
+        }
       }
     },
   });
@@ -1202,15 +1207,15 @@ export function createShellNavigation(o: {
       (resolution?.at === revision && resolution.outcome !== "complete" &&
         !!resolution.previewed);
   }
-  function previewRemembered(target: Selection): void {
+  function previewRemembered(target: Selection): boolean {
     // Only show a cached exact destination. Its transcript owner acquires
     // held content independently of the in-flight project-default proof.
     const row = resources.metadataEntry(target.sidecarId, target.sessionID);
-    if (row?.hierarchy?.ancestry !== "complete" || row.deleted) return;
+    if (row?.hierarchy?.ancestry !== "complete" || row.deleted) return false;
     if (
       !resources.inbox(target.sidecarId).openedMarks().has(target.sessionID)
     ) {
-      return;
+      return false;
     }
     const sessionTarget = actions.family(target);
     if (
@@ -1219,6 +1224,7 @@ export function createShellNavigation(o: {
     ) {
       publishSession(sessionTarget, undefined, false);
     }
+    return true;
   }
   function resolveSessionRoute(
     attempt: NonNullable<typeof pendingRoute>,
@@ -1491,7 +1497,10 @@ export function createShellNavigation(o: {
         sessionID: preferred,
       };
       store.update((draft) => draft.pendingSelection = remembered);
-      previewRemembered(remembered);
+      if (previewRemembered(remembered)) {
+        attempt.previewed = actions.family(remembered);
+        finishDestination();
+      }
     }
     if (!explicitAttention && !session.state.selection) {
       const cached = resources.cachedProjectPreview?.(target, preferred);
@@ -1625,6 +1634,7 @@ export function createShellNavigation(o: {
       ) {
         advanceIntent();
         closeSettings();
+        session.open();
         loadDestination(
           resources.checkoutLabel(target.sidecarId, target.directory),
           target.directory,

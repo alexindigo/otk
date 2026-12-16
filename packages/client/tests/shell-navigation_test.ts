@@ -10,6 +10,7 @@ import * as client from "@otk/client";
 import {
   type AssistantMessage,
   DEFAULT_PREFS,
+  entityKey,
   projectSessionHierarchy,
   type RpcMethod,
   type RpcParams,
@@ -3756,6 +3757,126 @@ Deno.test("2.314 seen acknowledgement falls back to indexed directory during cac
         terminal: 50,
       }]],
     );
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("2.320 previewRemembered and cachedProjectPreview switch-back clear destinationLoad immediately while navigation.default is in flight", async () => {
+  const f = fixture("");
+  const projectA = { sidecarId: "local", directory: "/alpha" };
+  const projectB = { sidecarId: "local", directory: "/beta" };
+  const taskA = shellTask("t-a", ["tstv1-a"], "/alpha");
+  const rowA = {
+    ...shellEntry("tstv1-a", "/alpha"),
+    hierarchy: projectSessionHierarchy(
+      [shellEntry("tstv1-a", "/alpha")],
+      [taskA],
+    ).get("tstv1-a")!,
+  };
+  const pendingDefaultA1 = Promise.withResolvers<
+    { destination: string | null; taskDestination?: TaskDestination }
+  >();
+  const pendingDefaultA2 = Promise.withResolvers<
+    { destination: string | null; taskDestination?: TaskDestination }
+  >();
+  try {
+    // 1. previewRemembered hit clears destinationLoad immediately.
+    f.resources.receive("local", {
+      t: "prefs",
+      prefs: {
+        ...DEFAULT_PREFS,
+        shellLayout: {
+          ...DEFAULT_PREFS.shellLayout,
+          projectLocations: [{
+            sidecarId: "local",
+            directory: "/alpha",
+            sessionID: rowA.id,
+          }],
+        },
+      },
+    });
+    f.resources.scope(projectA);
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      epoch: f.resources.sidecars.connection("local").viewEpoch,
+      generation: "g-preview-1",
+      revision: 1,
+      inbox: {
+        ...f.resources.inbox("local").state.inbox,
+        tasks: [taskA],
+        entities: {
+          [entityKey("session", rowA.id)]: {
+            kind: "session",
+            id: rowA.id,
+            state: "none",
+            previous: "none",
+            counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+            opened: true,
+            openedAt: 1,
+          },
+        },
+      },
+    });
+    f.entries("local", [rowA]);
+    f.resources.projectSession = () => pendingDefaultA1.promise;
+
+    f.navigation.openProject(projectA);
+    assertEquals(f.session.state.selection?.sessionID, rowA.id);
+    assertEquals(f.navigation.state.destinationLoad, undefined);
+    assertEquals(f.navigation.destinationLoad(), undefined);
+
+    // If navigation.default later rejects, Retry hero still surfaces cleanly.
+    pendingDefaultA1.reject(new Error("default failed"));
+    await settled();
+    assertEquals(f.navigation.destinationLoad()?.phase, "unavailable");
+
+    // 2. Switch-back B -> A after A's entry is retired from index and state.inbox.tasks moved to B:
+    // cachedProjectPreview succeeds from retained projectTasks and clears destinationLoad immediately.
+    const rowB = shellEntry("tstv1-b", "/beta");
+    const taskB = shellTask("t-b", [rowB.id], "/beta");
+    f.resources.projectSession = () =>
+      Promise.resolve({
+        destination: rowB.id,
+        taskDestination: {
+          directory: "/beta",
+          hierarchy: projectSessionHierarchy([rowB], [taskB]).get(rowB.id)!,
+          task: taskB,
+        },
+      });
+    f.navigation.openProject(projectB);
+    await settled();
+    f.resources.scope(projectB);
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      epoch: f.resources.sidecars.connection("local").viewEpoch,
+      generation: "g-preview-1",
+      revision: 2,
+      inbox: {
+        ...f.resources.inbox("local").state.inbox,
+        tasks: [taskB],
+      },
+    });
+    f.entries("local", [rowB]);
+    f.resources.projectSession = () => pendingDefaultA2.promise;
+
+    f.navigation.openProject(projectA);
+    assertEquals(f.session.state.selection?.sessionID, rowA.id);
+    assertEquals(f.navigation.state.destinationLoad, undefined);
+    assertEquals(f.navigation.destinationLoad(), undefined);
+    assertEquals(f.navigation.pane().session?.sessionID, rowA.id);
+
+    pendingDefaultA2.resolve({
+      destination: rowA.id,
+      taskDestination: {
+        directory: "/alpha",
+        hierarchy: rowA.hierarchy,
+        task: taskA,
+      },
+    });
+    await settled();
+    assertEquals(f.session.state.selection?.sessionID, rowA.id);
+    assertEquals(f.navigation.destinationLoad(), undefined);
   } finally {
     f.stop();
   }

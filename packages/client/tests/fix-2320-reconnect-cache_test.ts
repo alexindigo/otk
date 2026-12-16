@@ -438,3 +438,316 @@ Deno.test("2.320 SessionLists refreshing() returns false during explicit scroll-
     lists.stop();
   }
 });
+
+Deno.test("2.320 cachedProjectPreview succeeds on switch-back from retained projectTasks and listOwner rows without localCache when state.inbox.tasks is scoped to the departing project", async () => {
+  const pendingLists: {
+    directory: string;
+    intentKey: string;
+    resolve(page: unknown): void;
+  }[] = [];
+  let seq = 0;
+  let viewEpoch = 1;
+  const store = createState({
+    list: [{
+      id: "local",
+      baseUrl: "",
+      label: "Local",
+      status: "connected",
+      harness: "connected",
+      capabilities: ["prompt"],
+    } as SidecarState],
+  });
+  const conn = {
+    base: new URL("http://127.0.0.1:1502/"),
+    get viewEpoch() {
+      return viewEpoch;
+    },
+    hydrationSettings: {
+      enabled: false,
+      maxProjects: 0,
+      maxTasks: 0,
+      maxTaskSessions: 0,
+      maxRecentSessions: 0,
+      concurrency: 1,
+      delayMs: 0,
+    },
+    attention: new RequestLifetimes(),
+    requests: { clientID: "c-preview" },
+    rpc: {
+      intent: () => ({ clientID: "c-preview", key: `list-${++seq}` }),
+      call: (
+        method: string,
+        params: unknown,
+        opts?: { intent?: { key: string } },
+      ) => {
+        if (method === "sessions.list") {
+          const deferred = Promise.withResolvers<unknown>();
+          pendingLists.push({
+            directory: (params as { directory: string }).directory,
+            intentKey: opts?.intent?.key ?? "",
+            resolve: deferred.resolve,
+          });
+          return deferred.promise;
+        }
+        return Promise.resolve(undefined);
+      },
+      ownsFailure: () => false,
+    },
+    view() {
+      viewEpoch++;
+    },
+    send() {},
+  } as unknown as SidecarConnection;
+
+  let receive!: (id: string, frame: ServerFrame) => boolean | void;
+  const resources = createServerResources({
+    index: createIndex(),
+    sidecars: (onFrame) => {
+      receive = onFrame;
+      return {
+        state: store.state,
+        subscribe: store.subscribe,
+        connection: () => conn,
+        start() {},
+        stop() {},
+        add: () => Promise.resolve("local"),
+        remove() {},
+      } as unknown as ClientSidecars;
+    },
+  });
+  const projectA = { sidecarId: "local", directory: "/alpha" };
+  const projectB = { sidecarId: "local", directory: "/beta" };
+  try {
+    // Visit project A first: receive live tasks + session list rows (no LocalCache).
+    resources.scope(projectA);
+    receive("local", {
+      t: "inbox.snapshot",
+      epoch: viewEpoch,
+      generation: "g-a",
+      revision: 1,
+      inbox: {
+        projects: [
+          { directory: "/alpha", added: true, inactive: false, lastVisit: 2 },
+          { directory: "/beta", added: true, inactive: false, lastVisit: 1 },
+        ],
+        tasks: [
+          task("t-a", "/alpha"),
+          task("t-foreign", "/foreign"),
+        ],
+        seen: {},
+        finishes: {},
+        pathTemplates: [],
+        summaries: {
+          "/alpha": summary("/alpha"),
+          "/beta": summary("/beta"),
+        },
+      },
+    });
+    resources.sessionCollection(projectA);
+    const readA = pendingLists.findLast((r) => r.directory === "/alpha")!;
+    readA.resolve({
+      items: [{
+        id: "tstv1-t-a",
+        directory: "/alpha",
+        title: "Alpha Session",
+        timeCreated: 10,
+      }, {
+        id: "tstv1-unassigned-a",
+        directory: "/alpha",
+        title: "Alpha Unassigned",
+        timeCreated: 20,
+      }],
+      older: null,
+      load: {
+        id: readA.intentKey,
+        scope: { kind: "project-sessions", directory: "/alpha" },
+        boundary: { kind: "page", limit: 20 },
+        generation: "g-a",
+        revision: 1,
+        state: "complete",
+      },
+    });
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+
+    // Switch to project B: state.inbox.tasks is now scoped strictly to /beta.
+    resources.scope(projectB);
+    receive("local", {
+      t: "inbox.snapshot",
+      epoch: viewEpoch,
+      generation: "g-a",
+      revision: 2,
+      inbox: {
+        projects: [
+          { directory: "/alpha", added: true, inactive: false, lastVisit: 2 },
+          { directory: "/beta", added: true, inactive: false, lastVisit: 3 },
+        ],
+        tasks: [task("t-b", "/beta")],
+        seen: {},
+        finishes: {},
+        pathTemplates: [],
+        summaries: {
+          "/alpha": summary("/alpha"),
+          "/beta": summary("/beta"),
+        },
+      },
+    });
+    assertEquals(
+      resources.inbox("local").state.inbox.tasks.map((t) => t.directory),
+      ["/beta"],
+    );
+
+    // Switch back B -> A: cachedProjectPreview succeeds from projectTasks + listOwner rows even without LocalCache.
+    const previewPreferred = resources.cachedProjectPreview?.(
+      projectA,
+      "tstv1-t-a",
+    );
+    assertEquals(previewPreferred?.selection.sessionID, "tstv1-t-a");
+    assertEquals(previewPreferred?.destination.task?.id, "t-a");
+
+    // Also resolves an unassigned preferred session known only from in-memory listOwner rows.
+    const previewUnassigned = resources.cachedProjectPreview?.(
+      projectA,
+      "tstv1-unassigned-a",
+    );
+    assertEquals(previewUnassigned?.selection.sessionID, "tstv1-unassigned-a");
+    assertEquals(previewUnassigned?.destination.task, undefined);
+
+    // Foreign tasks outside owner.scopes(resolved) are excluded.
+    const previewForeign = resources.cachedProjectPreview?.(
+      projectA,
+      "tstv1-t-foreign",
+    );
+    assertEquals(previewForeign?.selection.sessionID, "tstv1-t-a");
+  } finally {
+    resources.stop();
+  }
+});
+
+Deno.test("2.320 multi-scope projectContents keeps covered primary scope out of loading when a secondary worktree scope is uncovered and empty", async () => {
+  const pendingLists: {
+    directory: string;
+    intentKey: string;
+    resolve(page: unknown): void;
+  }[] = [];
+  let seq = 0;
+  let viewEpoch = 1;
+  const store = createState({
+    list: [{
+      id: "local",
+      baseUrl: "",
+      label: "Local",
+      status: "connected",
+      harness: "connected",
+      capabilities: ["prompt"],
+    } as SidecarState],
+  });
+  const conn = {
+    base: new URL("http://127.0.0.1:1502/"),
+    get viewEpoch() {
+      return viewEpoch;
+    },
+    hydrationSettings: {
+      enabled: false,
+      maxProjects: 0,
+      maxTasks: 0,
+      maxTaskSessions: 0,
+      maxRecentSessions: 0,
+      concurrency: 1,
+      delayMs: 0,
+    },
+    attention: new RequestLifetimes(),
+    requests: { clientID: "c-wt" },
+    rpc: {
+      intent: () => ({ clientID: "c-wt", key: `wt-${++seq}` }),
+      call: (
+        method: string,
+        params: unknown,
+        opts?: { intent?: { key: string } },
+      ) => {
+        if (method === "sessions.list") {
+          const deferred = Promise.withResolvers<unknown>();
+          pendingLists.push({
+            directory: (params as { directory: string }).directory,
+            intentKey: opts?.intent?.key ?? "",
+            resolve: deferred.resolve,
+          });
+          return deferred.promise;
+        }
+        return Promise.resolve(undefined);
+      },
+      ownsFailure: () => false,
+    },
+    view() {
+      viewEpoch++;
+    },
+    send() {},
+  } as unknown as SidecarConnection;
+
+  let receive!: (id: string, frame: ServerFrame) => boolean | void;
+  const resources = createServerResources({
+    index: createIndex(),
+    sidecars: (onFrame) => {
+      receive = onFrame;
+      return {
+        state: store.state,
+        subscribe: store.subscribe,
+        connection: () => conn,
+        start() {},
+        stop() {},
+        add: () => Promise.resolve("local"),
+        remove() {},
+      } as unknown as ClientSidecars;
+    },
+  });
+  const project = { sidecarId: "local", directory: "/repo" };
+  try {
+    resources.scope(project);
+    receive("local", {
+      t: "inbox.snapshot",
+      epoch: viewEpoch,
+      generation: "g-wt",
+      revision: 1,
+      inbox: {
+        projects: [
+          { directory: "/repo", added: true, inactive: false, lastVisit: 1 },
+        ],
+        tasks: [],
+        seen: {},
+        finishes: {},
+        pathTemplates: [],
+        summaries: {
+          "/repo": {
+            ...summary("/repo"),
+            scopes: ["/repo", "/repo.wt1"],
+          },
+        },
+      },
+    });
+    // Before primary resolves, projectContents stays "loading".
+    assertEquals(resources.projectContents(project), "loading");
+
+    // Primary scope resolves (empty), while secondary worktree scope remains uncovered & pending.
+    const primaryRead = pendingLists.findLast((r) => r.directory === "/repo")!;
+    primaryRead.resolve({
+      items: [],
+      older: null,
+      load: {
+        id: primaryRead.intentKey,
+        scope: { kind: "project-sessions", directory: "/repo" },
+        boundary: { kind: "page", limit: 20 },
+        generation: "g-wt",
+        revision: 1,
+        state: "complete",
+      },
+    });
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+
+    assertEquals(
+      resources.projectContents(project),
+      "empty",
+      "uncovered empty secondary worktree must not downgrade covered primary scope to loading",
+    );
+  } finally {
+    resources.stop();
+  }
+});

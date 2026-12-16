@@ -2112,17 +2112,31 @@ export function createServerResources(o: {
     },
     cachedProjectPreview(project, preferred) {
       const cache = localCaches.get(project.sidecarId);
-      const resolved = projectOwner(project.sidecarId).resolve(
+      const owner = projectOwner(project.sidecarId);
+      const resolved = owner.resolve(project.directory);
+      const scopes = new Set([
         project.directory,
-      );
+        resolved,
+        ...owner.scopes(resolved),
+      ]);
       const cached = cache?.project(resolved) ??
         cache?.project(project.directory);
-      if (!cached) return undefined;
-      const liveTasks = inboxes.get(project.sidecarId)?.state.inbox.tasks
-        .filter((task) =>
-          task.directory === project.directory || task.directory === resolved
-        ) ?? [];
-      const preview = selectCachedProjectPreview(cached, preferred, liveTasks);
+      const inboxModel = inboxes.get(project.sidecarId);
+      const projectTaskSource = inboxModel?.projectTasks(resolved) ??
+        inboxModel?.projectTasks(project.directory) ??
+        (cached ? inboxModel?.state.inbox.tasks : undefined) ?? [];
+      const liveTasks = projectTaskSource.filter((task) =>
+        scopes.has(task.directory)
+      );
+      const liveRows = listOwners.get(project.sidecarId)?.peek([...scopes]) ??
+        [];
+      if (!cached && !liveTasks.length && !liveRows.length) return undefined;
+      const preview = selectCachedProjectPreview(
+        cached,
+        preferred,
+        liveTasks,
+        liveRows,
+      );
       if (!preview) return undefined;
       return {
         selection: {
@@ -2343,7 +2357,8 @@ export function createServerResources(o: {
     metadataEntry: (id, sessionID) => projectOwner(id).entry(sessionID),
     projectContents: (p) => {
       const { state } = sessionCollection(p);
-      if (inbox(p.sidecarId).projectTasks(p.directory) === undefined) {
+      const resolved = projectOwner(p.sidecarId).resolve(p.directory);
+      if (inbox(p.sidecarId).projectTasks(resolved) === undefined) {
         return "loading";
       }
       return state.value?.some((row) => row.kind === "session" || !!row.group)

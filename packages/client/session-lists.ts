@@ -453,6 +453,22 @@ export function createSessionLists(
       return list;
     },
     more: (list: List) => read(list, true),
+    /** Read-only snapshot of in-memory root session rows across directories without triggering reads. */
+    peek(directories: readonly string[]): SessionStructure[] {
+      const scopes = new Set(directories);
+      const rows = new Map<string, SessionStructure>();
+      for (const list of lists.values()) {
+        if (
+          !scopes.has(list.input.directory) ||
+          (list.input.query ?? "") !== "" ||
+          list.input.parentID != null
+        ) continue;
+        for (const row of list.structures) {
+          if (!rows.has(row.id)) rows.set(row.id, row);
+        }
+      }
+      return [...rows.values()];
+    },
     confirmed: (list: List) =>
       !!list.covered && !list.dirty &&
       (list.readout.tag === "ready" || list.readout.tag === "empty"),

@@ -268,7 +268,7 @@ export class EntityStates {
   #own = new Map<string, EntityCounts>();
   #restoredFinishes = new Map<
     string,
-    { checkout: string; bucket: "direct" | "unlisted" }
+    { checkout: string; bucket: "direct" | "unlisted"; task?: string }
   >();
   #unlistedCheckoutFinishes = new Map<
     string,
@@ -525,10 +525,25 @@ export class EntityStates {
   membershipChanged(roots: Iterable<string>): void {
     const upserts: EntityState[] = [], removals: string[] = [];
     const dirty = new Set<string>(), projects = new Set<string>();
+    const seenRestored = new Set<string>();
+    const reconcileRestored = (id: string) => {
+      if (seenRestored.has(id) || this.#own.has(id)) return;
+      const existing = this.#restoredFinishes.get(id);
+      if (!existing) return;
+      seenRestored.add(id);
+      for (
+        const changed of this.#applyRestoredFinish(id, existing.checkout, dirty)
+      ) {
+        this.#checkout(changed, upserts);
+      }
+    };
     for (const root of roots) {
+      reconcileRestored(root);
       for (const id of this.family.descendants(root)) {
         if (this.#own.has(id)) {
           this.#reassign(id, this.#contribution(id), dirty, projects, upserts);
+        } else {
+          reconcileRestored(id);
         }
       }
     }
@@ -707,9 +722,12 @@ export class EntityStates {
       opened !== undefined,
     );
     const upserts: EntityState[] = [], removals: string[] = [];
+    const tasks = new Set<string>(), projects = new Set<string>();
+    const clearedRestored = this.#restoredFinishes.has(entry.id)
+      ? this.#applyRestoredFinish(entry.id, undefined, tasks)
+      : [];
     const contribution = this.#contribution(entry.id);
     const admitted = !this.#own.has(entry.id);
-    const tasks = new Set<string>(), projects = new Set<string>();
     let helperChanged = false;
     const counts = entry.deleted
       ? undefined
@@ -778,6 +796,9 @@ export class EntityStates {
       );
     }
     this.#contribute(entry.id, contribution, tasks, projects, upserts);
+    for (const checkout of clearedRestored) {
+      this.#checkout(checkout, upserts);
+    }
     this.#refreshTasks(tasks, upserts, removals);
     this.#refreshHelperProjects(projects, upserts);
     if (upserts.length || removals.length) this.publish(upserts, removals);
@@ -796,10 +817,16 @@ export class EntityStates {
     this.#retire(id, removals);
     for (const ancestor of ancestors) this.#refresh(ancestor, upserts);
     const tasks = new Set<string>(), projects = new Set<string>();
+    const clearedRestored = this.#restoredFinishes.has(id)
+      ? this.#applyRestoredFinish(id, undefined, tasks)
+      : [];
     const proved = this.#assignmentIdentities.delete(id);
     this.#reassign(id, contribution, tasks, projects, upserts);
     if (proved) this.#reassignDescendants(id, tasks, projects, upserts);
     this.#contribute(id, contribution, tasks, projects, upserts);
+    for (const checkout of clearedRestored) {
+      this.#checkout(checkout, upserts);
+    }
     this.#checkoutOf.delete(id);
     this.#refreshTasks(tasks, upserts, removals);
     this.#refreshHelperProjects(projects, upserts);
@@ -1269,13 +1296,32 @@ export class EntityStates {
   }
   /** Place durable unseen activity without constructing or admitting a row. */
   restoredFinish(id: string, checkout?: string): readonly string[] {
+    const tasks = new Set<string>();
+    const changed = this.#applyRestoredFinish(id, checkout, tasks);
+    if (tasks.size) {
+      const upserts: EntityState[] = [], removals: string[] = [];
+      this.#refreshTasks(tasks, upserts, removals);
+      if (upserts.length || removals.length) this.publish(upserts, removals);
+    }
+    return changed;
+  }
+
+  #applyRestoredFinish(
+    id: string,
+    checkout: string | undefined,
+    tasks: Set<string>,
+  ): readonly string[] {
     let bucket: "direct" | "unlisted" = "unlisted";
+    let task: string | undefined;
     if (checkout !== undefined) {
       if (this.#own.has(id)) return [];
       const member = this.membership(id);
       if (member?.kind === "assigned") {
         if (this.taskClosed(member.taskID)) checkout = undefined;
-        else bucket = "direct";
+        else {
+          bucket = "direct";
+          task = taskEntityID("task", member.taskID);
+        }
       } else if (this.#checkoutHasOpenTasks(checkout)) {
         checkout = undefined;
       }
@@ -1283,7 +1329,8 @@ export class EntityStates {
     const previous = this.#restoredFinishes.get(id);
     if (
       previous?.checkout === checkout &&
-      (checkout === undefined || previous?.bucket === bucket)
+      (checkout === undefined ||
+        (previous?.bucket === bucket && previous?.task === task))
     ) {
       return [];
     }
@@ -1300,10 +1347,22 @@ export class EntityStates {
         previous.bucket,
         -1,
       );
+      if (previous.task) {
+        this.#adjustMembership(previous.task, id, contribution, -1, tasks);
+        this.#list(previous.checkout, previous.task, -1);
+      }
     }
     if (checkout !== undefined) {
-      this.#restoredFinishes.set(id, { checkout, bucket });
+      this.#restoredFinishes.set(id, {
+        checkout,
+        bucket,
+        ...(task ? { task } : {}),
+      });
       this.#addCheckoutContribution(checkout, contribution, bucket, 1);
+      if (task) {
+        this.#adjustMembership(task, id, contribution, 1, tasks);
+        this.#list(checkout, task, 1);
+      }
     } else this.#restoredFinishes.delete(id);
     return [previous?.checkout, checkout].filter((leaf) => leaf !== undefined);
   }
