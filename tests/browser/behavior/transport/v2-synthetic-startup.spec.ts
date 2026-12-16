@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Page } from "@playwright/test";
+import type { ServerFrame } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { throughDuration, wire } from "../../fixtures/wire.ts";
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import type { SyntheticV2Seed } from "../../../support/fixture-control.ts";
 
 interface SyntheticObservation {
@@ -499,4 +501,240 @@ test.describe("synthetic V2 upgrade startup gate", () => {
       (await state.observe<SyntheticObservation>()).browserOperationErrors,
     ).toEqual([]);
   });
+
+  test(
+    "transport.v2-synthetic-inplace-restart-keeps-send-enabled-and-zero-loading-flash",
+    {
+      tag: ["@transport", "@load", "@composer", "@isolated"],
+    },
+    async ({ isolatedState: state, page }) => {
+      test.setTimeout(120_000);
+      const consoleErrors: string[] = [];
+      const pageErrors: string[] = [];
+      page.on("pageerror", (error) => pageErrors.push(String(error)));
+      page.on("console", (message) => {
+        if (message.type() === "error") consoleErrors.push(message.text());
+      });
+
+      const initial = await state.observe<SyntheticObservation>();
+      const seed = initial.syntheticV2;
+
+      // Intercept WS so after in-place restart we can keep harness status at
+      // "connecting" while inbox.snapshot/sessions.list are held, proving:
+      // 1) zero "Loading tasks..." / "Loading sessions..." / row blanking, and
+      // 2) Send stays enabled and admits into server Prompt Ledger before
+      //    harness becomes "connected".
+      let keepHarnessConnecting = false;
+      let holdLiveRefresh = false;
+      const heldFrames: (() => void)[] = [];
+      const enqueueReceipts: { key: string; ok: boolean }[] = [];
+      const enqueueKeys = new Set<string>();
+      await page.routeWebSocket("**/ws", (socket) => {
+        const server = socket.connectToServer();
+        socket.onMessage((message) => {
+          const frame = JSON.parse(String(message));
+          if (
+            frame.t === "request" &&
+            frame.method === "session.outbox.enqueue" &&
+            frame.ref?.key
+          ) {
+            enqueueKeys.add(frame.ref.key);
+          }
+          server.send(message);
+        });
+        server.onMessage((message) => {
+          const frame = JSON.parse(String(message)) as ServerFrame;
+          if (
+            frame.t === "request.result" && frame.ref?.key &&
+            enqueueKeys.has(frame.ref.key)
+          ) {
+            enqueueReceipts.push({
+              key: frame.ref.key,
+              ok: (frame.outcome as { ok: boolean }).ok,
+            });
+          }
+          if (keepHarnessConnecting && frame.t === "welcome") {
+            const patched = {
+              ...frame,
+              harness: "connecting",
+              ...(frame.roster
+                ? {
+                  roster: {
+                    ...frame.roster,
+                    instances: frame.roster.instances.map((item) => ({
+                      ...item,
+                      status: "connecting",
+                    })),
+                  },
+                }
+                : {}),
+            };
+            socket.send(JSON.stringify(patched));
+            return;
+          }
+          if (
+            keepHarnessConnecting && frame.t === "harness" &&
+            (frame.state === "connected" ||
+              frame.target?.status === "connected")
+          ) {
+            heldFrames.push(() => socket.send(message));
+            return;
+          }
+          if (
+            holdLiveRefresh &&
+            (frame.t === "inbox.snapshot" || frame.t === "load.chunk" ||
+              (frame.t === "request.result" &&
+                !enqueueKeys.has(frame.ref?.key ?? "")))
+          ) {
+            heldFrames.push(() => socket.send(message));
+            return;
+          }
+          socket.send(message);
+        });
+      });
+
+      // 1. Open alphaA with right Sessions panel open and wait for settled state.
+      await page.goto(`${state.url}/#/local/${seed.sessions.alphaA.id}`);
+      await expectAllSyntheticProjects(page, seed);
+      const openRightPanel = page.getByRole("button", {
+        name: "Open right panel",
+        exact: true,
+      });
+      if (await openRightPanel.isVisible()) {
+        await openRightPanel.click();
+      }
+      const taskStrip = page.locator(".otk-task-strip");
+      const taskATab = taskStrip.locator('[data-tab="synth-task-a"]');
+      const taskBTab = taskStrip.locator('[data-tab="synth-task-b"]');
+      const sessionARow = page.locator(
+        `[data-session=${JSON.stringify(seed.sessions.alphaA.id)}]`,
+      );
+      const sessionBRow = page.locator(
+        `[data-session=${JSON.stringify(seed.sessions.alphaB.id)}]`,
+      );
+      const transcript = page.getByRole("region", {
+        name: "Transcript",
+        exact: true,
+      });
+      await expect(taskATab).toBeVisible();
+      await expect(taskBTab).toBeVisible();
+      await expect(sessionARow).toBeVisible();
+      await expect(sessionBRow).toBeVisible();
+      await expect(page.locator(".otk-session-loading-row")).toHaveCount(0);
+      await expect(transcript).toContainText(seed.sessions.alphaA.prompt);
+      await expect(transcript).toContainText(seed.sessions.alphaA.reply);
+      await expect(transcript).toHaveAttribute("aria-busy", "false");
+
+      // 2. Start DOM observer for any loading flash or session-row blanking.
+      await page.evaluate(() => {
+        const g = globalThis as typeof globalThis & {
+          rl2Flashes?: string[];
+          rl2Observer?: MutationObserver;
+        };
+        g.rl2Observer?.disconnect();
+        g.rl2Flashes = [];
+        const scan = () => {
+          for (
+            const forbidden of [
+              "Loading tasks...",
+              "Loading sessions...",
+              "Loading messages...",
+            ]
+          ) {
+            if ((document.body.textContent ?? "").includes(forbidden)) {
+              const hit = Array.from(document.querySelectorAll("*")).find(
+                (el) =>
+                  el.children.length === 0 &&
+                  (el.textContent ?? "").includes(forbidden),
+              );
+              const detail = hit
+                ? `${forbidden} (${hit.tagName}.${hit.className})`
+                : forbidden;
+              g.rl2Flashes!.push(detail);
+            }
+          }
+          const rows = document.querySelectorAll(
+            ".otk-project-sessions [data-session]",
+          );
+          if (rows.length === 0) g.rl2Flashes!.push("blank-session-rows");
+        };
+        const observer = new MutationObserver(scan);
+        observer.observe(document.body, {
+          childList: true,
+          subtree: true,
+          characterData: true,
+        });
+        g.rl2Observer = observer;
+      });
+
+      // 3. Perform real in-place OTK server restart while tab stays open,
+      // keeping harness "connecting" and holding live refresh frames.
+      keepHarnessConnecting = true;
+      holdLiveRefresh = true;
+      await state.controller.call("restart", {
+        lease: state.lease.lease,
+        target: "sidecar",
+      });
+
+      // Wait for post-restart welcome + held live refresh frames.
+      await expect.poll(() => heldFrames.length, { timeout: 30_000 })
+        .toBeGreaterThan(0);
+
+      // Tasks, session rows, and transcript must all remain painted!
+      await expect(taskATab).toBeVisible();
+      await expect(taskBTab).toBeVisible();
+      await expect(sessionARow).toBeVisible();
+      await expect(sessionBRow).toBeVisible();
+      await expect(transcript).toContainText(seed.sessions.alphaA.prompt);
+
+      // Send must stay ENABLED while harness is still "connecting" and admit
+      // through the server Prompt Ledger without waiting for harness connected.
+      await state.queue(["Delivered after restart"]);
+      const input = promptBox(page);
+      const send = page.getByRole("button", { name: "Send", exact: true });
+      await input.fill("Queued across restart before harness connected");
+      await expect(send).toBeEnabled();
+      await send.click();
+      await expectPrompt(input, "");
+      await expect(
+        page.locator("[data-role=user]").filter({
+          hasText: "Queued across restart before harness connected",
+        }),
+      ).toBeVisible();
+      await expect.poll(() => enqueueReceipts.some((r) => r.ok), {
+        timeout: 20_000,
+      }).toBe(true);
+
+      // 4. Release held live refresh & harness connected frames and confirm
+      // clean settlement + native delivery with zero loading flashes or row blanking.
+      keepHarnessConnecting = false;
+      holdLiveRefresh = false;
+      for (const deliver of heldFrames.splice(0)) deliver();
+      await expect(
+        page.locator(".otk-server-status[data-connection=local]"),
+      ).toHaveAttribute("aria-label", /: connected;/, { timeout: 30_000 });
+      await expect(transcript).toContainText("Delivered after restart", {
+        timeout: 30_000,
+      });
+      await expect(taskATab).toBeVisible();
+      await expect(taskBTab).toBeVisible();
+      await expect(sessionARow).toBeVisible();
+      await expect(sessionBRow).toBeVisible();
+
+      const flashes = await page.evaluate(() => {
+        const g = globalThis as typeof globalThis & {
+          rl2Flashes?: string[];
+          rl2Observer?: MutationObserver;
+        };
+        g.rl2Observer?.disconnect();
+        return g.rl2Flashes ?? [];
+      });
+      expect(flashes).toEqual([]);
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+      expect(
+        (await state.observe<SyntheticObservation>()).browserOperationErrors,
+      ).toEqual([]);
+    },
+  );
 });

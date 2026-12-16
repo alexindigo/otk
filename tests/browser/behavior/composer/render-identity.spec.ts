@@ -788,8 +788,9 @@ async function eventMatrix(
   const listing = page.getByRole("navigation", { name: "Project sessions" });
   const loadingSlot = ".otk-project-sessions > .otk-session-loading-slot";
   const listStatus = page.locator(`${loadingSlot} [role="status"]`);
-  // Replies to this read are fenced during replay. The request owns just the
-  // progress affordances that switch when the list enters its loading state.
+  // B1 (2.320): bootstrap.complete triggers background sessions.list
+  // revalidation while last-good rows stay painted without mounting
+  // .otk-session-loading-row or flipping aria-busy to true.
   let sendsBeforeBootstrap = wire.sent.length;
   add(
     "bootstrap.complete",
@@ -797,18 +798,14 @@ async function eventMatrix(
       sendsBeforeBootstrap = wire.sent.length;
       return { t: "bootstrap.complete" };
     },
-    [
-      `${loadingSlot} > .otk-pane-state`,
-      ".otk-project-sessions > .otk-session-summary-status",
-    ],
+    [],
     async () => {
       await expect.poll(() =>
         wire.sent.slice(sendsBeforeBootstrap).filter(({ frame }) =>
           frame.method === "sessions.list"
         ).map(({ frame }) => frame.params?.directory)
       ).toContain(await listing.getAttribute("data-session-project"));
-      await expect(listStatus).toHaveCount(1);
-      await expect(listing).toHaveAttribute("aria-busy", "true");
+      await expect(listStatus).toHaveCount(0);
     },
   );
   add(

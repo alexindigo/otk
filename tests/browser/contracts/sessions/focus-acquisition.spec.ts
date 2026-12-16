@@ -89,8 +89,11 @@ test("sessions.focused-row-identity-survives-native-page-acquisition", {
       sessionID: sessions[1].id,
       title: "Focus acquisition renamed",
     });
-    await expect(loading).toBeVisible();
+    // B1 (2.320): background sessions.changed refresh with last-good rows
+    // already painted must not flash "Loading sessions..." while keeping the
+    // reserved loading slot and scroll anchor stable.
     await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+    await expect(loading).toHaveCount(0);
     const measurements: unknown[] = [];
     for (
       const [theme, name] of [["otk-dark", "dark"], ["otk-light", "linen"], [

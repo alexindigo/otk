@@ -154,6 +154,9 @@ export function createServerSessionRows(o: {
     const tasksKnown =
       inbox(p.sidecarId).projectTasks(input.directory) !== undefined;
     const answered = tasksKnown && lists.every((page) => owner.confirmed(page));
+    const refreshing = tasksKnown &&
+      lists.length > 0 &&
+      lists.every((page) => owner.confirmed(page) || owner.refreshing(page));
     const failed = lists.map((list) => list.readout).find((read) =>
       read.tag === "failed"
     );
@@ -164,7 +167,7 @@ export function createServerSessionRows(o: {
       failed
         ? { tag: "failed", cause: failed.cause, value }
         : !answered || !value
-        ? { tag: "loading", value }
+        ? { tag: "loading", value, ...(refreshing ? { refreshing: true } : {}) }
         : { tag: count ? "ready" : "empty", value };
     const entities = input.entities ?? model.entities();
     const scopes = discoveredScopes(input.directory, input.directories);
@@ -213,7 +216,7 @@ export function createServerSessionRows(o: {
     // Native pages on a cold route are not last-good grouped rows. The
     // independent task answer must admit them before the sidebar paints them.
     const visible = tasksKnown
-      ? answered ? rows : facts.beforeAnswer
+      ? answered || refreshing ? rows : facts.beforeAnswer
       : undefined;
     return {
       state: snapshot(visible, facts.count),

@@ -2203,7 +2203,9 @@ export function createServerResources(o: {
       }
       return state.value?.some((row) => row.kind === "session" || !!row.group)
         ? "items"
-        : state.tag === "empty"
+        : state.tag === "empty" ||
+            (state.tag === "loading" && state.refreshing === true &&
+              state.value !== undefined)
         ? "empty"
         : "loading";
     },
