@@ -24,6 +24,7 @@ import type {
 } from "@otk/protocol";
 import type { ThemeEngine } from "../../theme/engine.ts";
 import {
+  bindTerminalLinkTarget,
   createTerminalRenderer,
   type TerminalRenderer,
 } from "../../terminal/adapter.ts";
@@ -390,6 +391,10 @@ export function createTerminalPanel(
     mount(id: string, element: HTMLElement): () => void {
       const pane: Pane = { alive: true, hasTerminalState: false };
       panes.set(id, pane);
+      const links = bindTerminalLinkTarget(
+        element,
+        (x, y) => pane.renderer?.linkAt(x, y),
+      );
       void rendererFactory(element, {
         colors: theme.snapshot().colors,
         input: (bytes, origin) => {
@@ -408,6 +413,7 @@ export function createTerminalPanel(
           }
         },
         meta: () => {},
+        activateLink: links.activate,
       }).then((renderer) => {
         if (!alive || !pane.alive) {
           renderer.dispose();
@@ -424,6 +430,7 @@ export function createTerminalPanel(
       });
       return () => {
         pane.alive = false;
+        links.release();
         pane.detachRun?.();
         pane.attachment?.close();
         pane.renderer?.dispose();

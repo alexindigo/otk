@@ -93,7 +93,7 @@ async function begin(page) {
 async function authorize(page, callbackHost) {
   const d = dialog(page);
   const pending = page.waitForEvent("popup");
-  await d.getByRole("link", { name: "Open sign-in page" }).click();
+  await d.getByRole("link", { name: "Open in new tab" }).click();
   const popup = await pending;
   await expect(popup.getByText("Fixture sign-in accepted")).toBeVisible();
   assert.equal(new URL(popup.url()).hostname, callbackHost);
@@ -108,7 +108,7 @@ try {
   await pickProvider(one, "otk-fixture");
   await onlyMethod(one);
   await button(dialog(one), "Start sign-in").click();
-  await expect(dialog(one).getByRole("link", { name: "Open sign-in page" }))
+  await expect(dialog(one).getByRole("link", { name: "Open in new tab" }))
     .toBeVisible();
   await portState("busy");
 
@@ -179,7 +179,7 @@ try {
 
   // Modal abandonment must release the listening port without completing auth.
   await begin(two);
-  await expect(dialog(two).getByRole("link", { name: "Open sign-in page" }))
+  await expect(dialog(two).getByRole("link", { name: "Open in new tab" }))
     .toBeVisible();
   await portState("busy");
   await two.keyboard.press("Escape");

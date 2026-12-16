@@ -1,0 +1,16 @@
+{
+  "issue": "oauth-remote-callback: explicit Copy link and Open in new tab controls in provider sign-in dialog",
+  "frames": {
+    "cta-complete-sign-in@1280": {
+      "connect-dialog": {
+        "expect": "Replace the single Open sign-in page link with side-by-side Copy link and Open in new tab pills.",
+        "rects": [
+          [404, 207, 472, 235],
+          [404, 442, 308, 40],
+          [839, 442, 37, 40],
+          [404, 482, 472, 111]
+        ]
+      }
+    }
+  }
+}

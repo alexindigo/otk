@@ -204,7 +204,7 @@ test.describe("typed request controls", () => {
     await assertHelp(page, "typed form");
     await form.getByRole("button", { name: "Override value" }).click();
     await assertHelp(page, "typed form with an override");
-    const external = form.getByRole("link", { name: "Open external step" });
+    const external = form.getByRole("link", { name: "Open in new tab" });
     await expect(external).toHaveAccessibleDescription(/open.*new tab/i);
   });
 });

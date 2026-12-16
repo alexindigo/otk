@@ -6,7 +6,11 @@ import {
   type OperationReport,
 } from "../failure-features.ts";
 import { RequestFailure } from "../failures.ts";
-import { createProviderControls, externalProviderView } from "../providers.ts";
+import {
+  createProviderControls,
+  externalProviderView,
+  statusPollRetryDelay,
+} from "../providers.ts";
 import { Rpc } from "../rpc.ts";
 import { createState } from "../state.ts";
 
@@ -270,4 +274,197 @@ Deno.test("external provider view offers sign-in until the source is usable", ()
   }, integration);
   assertEquals(signed.label, "Signed in");
   assertEquals(signed.complete, true);
+});
+
+Deno.test("statusPollRetryDelay retries transient errors until expiry or terminal attempt loss", () => {
+  const attempt = {
+    kind: "oauth",
+    url: "https://example.test/auth",
+    instructions: "Sign in",
+    mode: "auto",
+    expires: 10_000,
+  } as const;
+  assertEquals(
+    statusPollRetryDelay(new Error("network blip"), attempt, 5_000),
+    1_500,
+  );
+  assertEquals(
+    statusPollRetryDelay(
+      new RequestFailure({
+        code: "transport.unavailable",
+        retry: "same-intent",
+        diagnosticID: "blip",
+      }),
+      attempt,
+      9_999,
+    ),
+    1_500,
+  );
+  assertEquals(
+    statusPollRetryDelay(new Error("network blip"), attempt, 10_000),
+    undefined,
+  );
+  assertEquals(
+    statusPollRetryDelay(
+      new RequestFailure({
+        code: "providers.attempt",
+        retry: "new-intent",
+        diagnosticID: "gone",
+      }),
+      attempt,
+      5_000,
+    ),
+    undefined,
+  );
+});
+
+Deno.test("OAuth status polling retries transient failures without cancelling the server attempt", async () => {
+  const rpc = new Rpc(() => {});
+  let statusCalls = 0;
+  let cancelCalls = 0;
+  const completed = Promise.withResolvers<void>();
+  const reports: OperationReport[] = [];
+  const info = {
+    kind: "oauth",
+    url:
+      "https://example.test/auth?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fcb",
+    instructions: "Sign in",
+    mode: "auto",
+    paste: true,
+    expires: Date.now() + 60_000,
+  } as const;
+  Object.assign(rpc, {
+    start(method: string) {
+      if (method === "providers.start") {
+        return {
+          result: Promise.resolve({ id: "attempt-1", info }),
+          release() {},
+        };
+      }
+      return { result: Promise.resolve(null), release() {} };
+    },
+    call(method: string) {
+      if (method === "providers.cancel") {
+        cancelCalls++;
+        return Promise.resolve(null);
+      }
+      if (method === "providers.status") {
+        statusCalls++;
+        if (statusCalls === 1) {
+          return Promise.reject(
+            new RequestFailure({
+              code: "transport.unavailable",
+              retry: "same-intent",
+              diagnosticID: "transient-status-1",
+            }),
+          );
+        }
+        return Promise.resolve("complete");
+      }
+      return Promise.resolve(null);
+    },
+  });
+  const controls = createProviderControls(
+    rpc,
+    createState,
+    { instance: "host" },
+    {
+      report: (report) => {
+        reports.push(report);
+      },
+    },
+  );
+  const signIn = controls.signIn(
+    { integrationID: "openai" },
+    () => completed.resolve(),
+    "OpenAI",
+  );
+  try {
+    await signIn.connect({
+      kind: "oauth",
+      integrationID: "openai",
+      methodID: "browser",
+    });
+    await Promise.resolve();
+    assertEquals(statusCalls, 1);
+    assertEquals(cancelCalls, 0);
+    assertEquals(signIn.state.phase, "waiting");
+    assertEquals(signIn.state.attempt, info);
+    assertEquals(reports.length, 0);
+    await completed.promise;
+    assertEquals(statusCalls, 2);
+    assertEquals(cancelCalls, 0);
+    assertEquals(signIn.state.phase, "complete");
+    assertEquals(signIn.state.attempt, undefined);
+    assertEquals(reports.length, 0);
+  } finally {
+    signIn.dispose();
+  }
+});
+
+Deno.test("OAuth status polling marks the attempt expired when a transient error hits after expiry", async () => {
+  const rpc = new Rpc(() => {});
+  let cancelCalls = 0;
+  const reports: OperationReport[] = [];
+  const settled = Promise.withResolvers<void>();
+  Object.assign(rpc, {
+    start(method: string) {
+      if (method === "providers.start") {
+        return {
+          result: Promise.resolve({
+            id: "attempt-expired",
+            info: {
+              kind: "oauth",
+              url: "https://example.test/auth",
+              instructions: "Sign in",
+              mode: "auto",
+              expires: Date.now() - 10,
+            },
+          }),
+          release() {},
+        };
+      }
+      return { result: Promise.resolve(null), release() {} };
+    },
+    call(method: string) {
+      if (method === "providers.cancel") {
+        cancelCalls++;
+        return Promise.resolve(null);
+      }
+      if (method === "providers.status") {
+        return Promise.reject(new Error("offline"));
+      }
+      return Promise.resolve(null);
+    },
+  });
+  const controls = createProviderControls(
+    rpc,
+    createState,
+    { instance: "host" },
+    {
+      report: (report) => {
+        reports.push(report);
+        settled.resolve();
+      },
+    },
+  );
+  const signIn = controls.signIn(
+    { integrationID: "openai" },
+    () => {},
+    "OpenAI",
+  );
+  try {
+    await signIn.connect({
+      kind: "oauth",
+      integrationID: "openai",
+      methodID: "browser",
+    });
+    await settled.promise;
+    assertEquals(cancelCalls, 0);
+    assertEquals(signIn.state.phase, "expired");
+    assertEquals(signIn.state.attempt, undefined);
+    assertEquals(reports.length, 1);
+  } finally {
+    signIn.dispose();
+  }
 });

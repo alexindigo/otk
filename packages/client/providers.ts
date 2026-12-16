@@ -21,7 +21,7 @@ import {
 import { createState, type StateFactory } from "./state.ts";
 import type { Operation } from "./requests.ts";
 import type { Rpc } from "./rpc.ts";
-import { RequestReleased } from "./failures.ts";
+import { RequestFailure, RequestReleased } from "./failures.ts";
 import {
   operationFailure,
   type OperationReportPort,
@@ -286,6 +286,27 @@ export interface ProviderSignIn {
   dispose(): void;
 }
 
+/** Retry transient OAuth/command status polling errors until terminal state or expiry. */
+export function statusPollRetryDelay(
+  cause: unknown,
+  attempt: ProviderAttemptInfo | undefined,
+  now: number = Date.now(),
+): number | undefined {
+  if (
+    cause instanceof RequestFailure &&
+    cause.failure.code === "providers.attempt"
+  ) {
+    return undefined;
+  }
+  const expires = attempt && attempt.kind !== "terminal"
+    ? attempt.expires
+    : undefined;
+  if (expires !== undefined && now >= expires) {
+    return undefined;
+  }
+  return 1_500;
+}
+
 function createProviderSignIn(
   rpc: Rpc,
   target: ProviderLocation & ProviderDialogTarget & { integrationID?: string },
@@ -447,16 +468,31 @@ function createProviderSignIn(
         );
       }
     } catch (cause) {
-      if (!controller.signal.aborted) {
-        const failed = id;
-        id = undefined;
-        if (failed) cancel(failed);
-        start?.release();
-        store.update((s) => {
-          s.phase = "failed";
-          delete s.attempt;
-        });
+      if (controller.signal.aborted) return;
+      const delay = statusPollRetryDelay(cause, store.state.attempt);
+      if (delay !== undefined) {
+        timer = setTimeout(() => void poll(), delay);
+        return;
+      }
+      id = undefined;
+      start?.release();
+      const terminal = cause instanceof RequestFailure &&
+        cause.failure.code === "providers.attempt";
+      store.update((s) => {
+        s.phase = terminal ? "failed" : "expired";
+        delete s.attempt;
+      });
+      if (terminal) {
         fail("providers.status", cause);
+      } else {
+        const reason = "The provider sign-in attempt expired.";
+        fail(
+          "providers.status",
+          new FailureCause(reason, {
+            reason,
+            recovery: "Start sign-in again.",
+          }),
+        );
       }
     }
   };

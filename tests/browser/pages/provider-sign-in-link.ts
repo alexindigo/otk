@@ -23,8 +23,7 @@ export async function signInOutput(page: Page, url: string) {
   });
 }
 
-/** Right-click the painted link, using the known output row and live cell size. */
-export async function openSignInLinkMenu(dialog: Locator) {
+async function signInLinkHit(dialog: Locator) {
   const terminal = dialog.getByRole("region", { name: "Sign-in terminal" });
   const output = terminal.getByRole("img");
   await expect(output).toHaveAccessibleName(/Opening browser to sign in/);
@@ -35,5 +34,17 @@ export async function openSignInLinkMenu(dialog: Locator) {
     const rowHeight = parseFloat(height);
     return { x: parseFloat(left) + 2, y: parseFloat(top) - rowHeight / 2 };
   });
+  return { output, position };
+}
+
+/** Right-click the painted link, using the known output row and live cell size. */
+export async function openSignInLinkMenu(dialog: Locator) {
+  const { output, position } = await signInLinkHit(dialog);
   await output.click({ button: "right", position });
+}
+
+/** Left-click the painted link, using the known output row and live cell size. */
+export async function clickSignInLink(dialog: Locator) {
+  const { output, position } = await signInLinkHit(dialog);
+  await output.click({ button: "left", position });
 }
