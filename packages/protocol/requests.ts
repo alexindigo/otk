@@ -8,6 +8,7 @@ import type { CoreRequestReceipts } from "./rpc.ts";
 import type { SessionActionsRequestReceipts } from "./capabilities/session-actions.ts";
 import type { ProjectEditRequestReceipts } from "./project-edit.ts";
 import type { TerminalRequestReceipts } from "./terminals.ts";
+import type { TargetsRequestReceipts } from "./targets.ts";
 import { isSessionID } from "./session-id.ts";
 import type { ModelRef } from "./content.ts";
 /** Additive request services. Wire composition selects these at activation. */
@@ -232,7 +233,8 @@ export interface RequestReceipts
     CoreRequestReceipts,
     SessionActionsRequestReceipts,
     TerminalRequestReceipts,
-    ProjectEditRequestReceipts {}
+    ProjectEditRequestReceipts,
+    TargetsRequestReceipts {}
 export type ReceiptData = {
   [K in keyof RequestReceipts]: { kind: K; value: RequestReceipts[K] };
 }[keyof RequestReceipts];

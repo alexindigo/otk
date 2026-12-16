@@ -90,12 +90,15 @@ import {
   type ProgramTemplate,
 } from "@otk/protocol";
 import type { SigningBroker } from "./core/features/signing-broker.ts";
+import type { TargetBroker } from "./core/features/target-broker.ts";
 import {
   installSigning,
   renderGitSigningWrapper,
   signingProcessOwner,
   signingWrapperVersion,
 } from "@otk/signing";
+import { installTargets, renderTargetsCliWrapper } from "@otk/targets";
+import { createLibvirtLocalProvider } from "@otk/target-libvirt-local";
 import {
   describeContainer,
   describeInstance,
@@ -390,7 +393,11 @@ async function compose(
   let placeEpochs: PlaceEpochsStore;
   let signing: SigningBroker;
   let signingUid: number;
+  let targetBroker: TargetBroker;
   function bindProfile(profile: DockerProfile, recorded = false) {
+    const scope: ExecutionScope = profile.owner.kind === "other"
+      ? { kind: "other", id: OTHER_CONTAINER_PROGRAM }
+      : profile.owner;
     const descriptor = {
       ...describeContainer(cfg.state.path, profile, env),
       adapterKind: hostAdapterKinds.second.kind,
@@ -450,6 +457,16 @@ async function compose(
           });
         },
       },
+      targets: {
+        wrapper: renderTargetsCliWrapper(),
+        async open({ home }) {
+          const dir = await installTargets(home, signingUid);
+          return await targetBroker.open({
+            scope,
+            socketPath: dir.socketPath,
+          });
+        },
+      },
       log: (level, message) => diagnostic(level, message),
       status(status, cause) {
         programContainers.publishStatus(descriptor.id, status, cause);
@@ -463,9 +480,6 @@ async function compose(
         });
       },
     });
-    const scope: ExecutionScope = profile.owner.kind === "other"
-      ? { kind: "other", id: OTHER_CONTAINER_PROGRAM }
-      : profile.owner;
     const instance = primary
       ? instances.add(descriptor, lifecycle, primary.digest, primary.transcript)
       : new InstanceRuntime(descriptor, lifecycle);
@@ -955,6 +969,10 @@ async function compose(
         signing = broker;
         signingUid = await signingProcessOwner(cfg.state.path);
         await startHostSigning(broker, env.HOME, signingUid, diagnostic);
+      },
+      targetProviders: [createLibvirtLocalProvider()],
+      targetBroker(broker) {
+        targetBroker = broker;
       },
     },
   );

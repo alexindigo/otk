@@ -49,6 +49,7 @@ export default function Settings(props: {
     onSave(next: HydrationSettings): Promise<void> | void;
   };
   signing?: import("solid-js").Element;
+  targets?: import("solid-js").Element;
   adapters?: import("solid-js").Element;
 }): import("solid-js").Element {
   const defaults = () =>
@@ -288,6 +289,7 @@ export default function Settings(props: {
               </ol>
             </Show>
           </Form>
+          {props.targets}
           {props.signing}
         </div>
       </ScrollRegion>
