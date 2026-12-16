@@ -34,9 +34,13 @@ checkout_request() {
   common=$(git rev-parse --path-format=absolute --git-common-dir) || fail 'cannot find Git common directory'
   find_broker
   requested=$(requested_fingerprint) || exit 1
+  case "$requested" in
+    host-path:*) param="keyPath=\${requested#host-path:}" ;;
+    *) param="fingerprint=$requested" ;;
+  esac
   result=$(curl -q --silent --show-error --noproxy '*' --max-time 10 -G \
     --unix-socket "$broker" --data-urlencode "root=$root" \
-    --data-urlencode "common=$common" --data-urlencode "fingerprint=$requested" \
+    --data-urlencode "common=$common" --data-urlencode "$param" \
     "http://otk-signing/$1") || fail 'broker unavailable'
   { IFS= read -r decision; IFS= read -r detail; IFS= read -r key || :; } <<OTK_SIGNING_REPLY
 $result
@@ -59,7 +63,10 @@ requested_fingerprint() {
     *)
       path=$(git config --includes --type=path --get user.signingKey) ||
         fail "cannot resolve user.signingKey: $reference"
-      [ -f "$path" ] || fail "cannot resolve user.signingKey: $reference"
+      if [ ! -f "$path" ]; then
+        printf 'host-path:%s\\n' "$path"
+        return
+      fi
       info=$(ssh-keygen -E sha256 -lf "$path" 2>/dev/null) ;;
   esac || fail "cannot resolve user.signingKey: $reference"
   case "$info" in
