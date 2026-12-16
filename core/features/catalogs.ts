@@ -21,6 +21,74 @@ import { readExecution } from "../requests/policies.ts";
 import { capability } from "./session-capability.ts";
 export { createCatalogCodecs } from "@otk/protocol";
 type Kind = keyof DirectoryCatalogKinds & keyof CatalogChunkKinds;
+export type CatalogPublicationAction = "publish" | "receipt-only" | "skip";
+
+function shouldEmitCatalogKind(
+  current: DirectoryCatalog | undefined,
+  catalog: DirectoryCatalog,
+  kind: Kind,
+): boolean {
+  const value = catalog.values[kind];
+  const before = current?.values[kind];
+  return value !== undefined &&
+    value.value !== undefined &&
+    (value.state === "ready" || value.transferState === "refreshing") &&
+    !(current?.generation === catalog.generation &&
+      before?.revision === value.revision &&
+      before.state === value.state &&
+      before.transferState === value.transferState);
+}
+
+function sameCatalogPublicationState(
+  current: DirectoryCatalog,
+  next: DirectoryCatalog,
+): boolean {
+  if (
+    current.generation !== next.generation ||
+    current.revision !== next.revision
+  ) return false;
+  const currentKeys = Object.keys(current.values) as Kind[];
+  const nextKeys = Object.keys(next.values) as Kind[];
+  if (currentKeys.length !== nextKeys.length) return false;
+  for (const kind of nextKeys) {
+    if (!Object.hasOwn(current.values, kind)) return false;
+    const before = current.values[kind];
+    const after = next.values[kind];
+    if (
+      before?.revision !== after?.revision ||
+      before?.state !== after?.state ||
+      before?.transferState !== after?.transferState ||
+      (before?.value !== undefined) !== (after?.value !== undefined) ||
+      before?.failure?.code !== after?.failure?.code ||
+      before?.failure?.diagnosticID !== after?.failure?.diagnosticID
+    ) return false;
+  }
+  return true;
+}
+
+/** Decide whether a watched catalog snapshot should publish frames, return receipt only, or be skipped as stale or duplicate. */
+export function decideCatalogPublication(
+  current: DirectoryCatalog | undefined,
+  next: DirectoryCatalog,
+  source: "initial" | "listener",
+): CatalogPublicationAction {
+  const emittable = (Object.keys(next.values) as Kind[]).some((kind) =>
+    shouldEmitCatalogKind(current, next, kind)
+  );
+  if (current) {
+    if (current.generation !== next.generation) {
+      return source === "initial" ? "skip" : "publish";
+    }
+    if (next.revision < current.revision) return "skip";
+    if (next.revision === current.revision) {
+      if (sameCatalogPublicationState(current, next)) return "skip";
+      if (source === "initial" && !emittable) return "skip";
+    }
+  }
+  if (source === "listener") return "publish";
+  return emittable ? "publish" : "receipt-only";
+}
+
 /** Feature-owned wire projection; acquisition remains the harness's directory owner. */
 export function registerCatalogs(
   rpc: RpcRegistry,
@@ -104,14 +172,10 @@ export function registerCatalogs(
       let current: DirectoryCatalog | undefined;
       const versions = new Map<Kind, number>();
       const emitKind = <K extends Kind>(catalog: DirectoryCatalog, kind: K) => {
-        const value = catalog.values[kind], before = current?.values[kind];
+        const value = catalog.values[kind];
         if (
           !value || value.value === undefined ||
-          (value.state !== "ready" && value.transferState !== "refreshing") ||
-          (current?.generation === catalog.generation &&
-            before?.revision === value.revision &&
-            before.state === value.state &&
-            before.transferState === value.transferState)
+          !shouldEmitCatalogKind(current, catalog, kind)
         ) return;
         const codec = codecs[kind] as CatalogCodec<K> | undefined;
         if (!codec) throw new Error("Missing selected catalog codec");
@@ -170,17 +234,37 @@ export function registerCatalogs(
           await port.watch(directory, () => {}, request.signal, files),
         );
       }
-      const value = await port.watch(directory, (catalog) => {
-        if (
-          request.signal.aborted || target.sessionAdmission?.active() === false
-        ) return;
-        publish({ t: "catalog.snapshot", catalog: metadata(catalog) });
+      const publishCatalog = (
+        catalog: DirectoryCatalog,
+      ): CatalogPublication => {
+        const snapshot = metadata(catalog);
+        publish({ t: "catalog.snapshot", catalog: snapshot });
         for (const kind of Object.keys(catalog.values) as Kind[]) {
           emitKind(catalog, kind);
         }
         current = catalog;
+        return snapshot;
+      };
+      const value = await port.watch(directory, (catalog) => {
+        if (
+          request.signal.aborted || target.sessionAdmission?.active() === false
+        ) return;
+        if (decideCatalogPublication(current, catalog, "listener") === "skip") {
+          return;
+        }
+        publishCatalog(catalog);
       }, request.signal);
-      return metadata(value);
+      if (
+        request.signal.aborted || target.sessionAdmission?.active() === false
+      ) {
+        return metadata(current ?? value);
+      }
+      const action = decideCatalogPublication(current, value, "initial");
+      if (action === "publish") return publishCatalog(value);
+      if (action === "skip") return metadata(current!);
+      const receipt = metadata(value);
+      current = value;
+      return receipt;
     },
   });
   rpc.register("catalogs.demand", {
