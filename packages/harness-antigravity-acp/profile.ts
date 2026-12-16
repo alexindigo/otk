@@ -2,11 +2,15 @@
 import type { Call, CheckInput, CheckResult } from "@otk/contract";
 
 const program = `
-import json, os, pathlib, shutil, stat, subprocess, sys, tempfile
+import json, os, pathlib, shutil, signal, stat, subprocess, sys, tempfile
 
 # Older agy versions ignore GEMINI_HOME and use $HOME/.gemini.
 CREDENTIAL = pathlib.PurePath('.gemini', 'antigravity-cli', 'antigravity-oauth-token')
 PROFILE_HOME = 'profile'
+
+def terminate(signum, _frame):
+    signal.signal(signum, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
 
 def owned_directory(parent, name, create=False):
     if create:
@@ -66,13 +70,22 @@ def probe(executable, root, fd, relative_path):
         home = pathlib.Path(scratch)
         copy_credential(fd, relative_path, home / CREDENTIAL)
         env = dict(environment(home, home / CREDENTIAL.parts[0]), TMPDIR=scratch)
-        output = subprocess.run([executable, 'usage', '--json'], env=env, cwd=scratch,
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=3.5)
+        with subprocess.Popen(
+            [executable, 'usage', '--json'], env=env, cwd=scratch,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as child:
+            try:
+                stdout, stderr = child.communicate()
+            except BaseException:
+                if child.poll() is None:
+                    child.kill()
+                child.wait()
+                raise
         negative = b'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.'
-        if output.returncode == 1 and not output.stdout and output.stderr.strip() == negative:
+        if child.returncode == 1 and not stdout and stderr.strip() == negative:
             return 'signed-out'
-        if output.returncode == 0:
-            value = json.loads(output.stdout)
+        if child.returncode == 0:
+            value = json.loads(stdout)
             if value.get('status') == 'SUCCESS' and value.get('command', {}).get('name') == 'usage' and isinstance(value['command'].get('data', {}).get('groups'), list):
                 return 'signed-in'
         return 'unavailable'
@@ -92,6 +105,7 @@ def main():
             if action in ('acp', 'login'):
                 launch(executable, action, fd, private_home)
             elif action == 'probe':
+                signal.signal(signal.SIGTERM, terminate)
                 print(probe(executable, root, fd, pathlib.PurePath(PROFILE_HOME) / CREDENTIAL))
                 return 0
             return 1

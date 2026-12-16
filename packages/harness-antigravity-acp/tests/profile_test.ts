@@ -148,3 +148,77 @@ else:
     }
   });
 }
+
+Deno.test("Antigravity probe has no artificial timeout and cleans up child and scratch dir on SIGTERM", async function testProbeSigtermCleanup() {
+  const home = await Deno.makeTempDir({
+    dir: Deno.env.get("TMPDIR"),
+    prefix: "agy-sigterm-",
+  });
+  try {
+    const [command, flag, script, ...rest] = agyArgv("probe", home);
+    assertEquals([command, flag, ...rest], ["python3", "-c", "probe", home]);
+    assertEquals(script.includes("timeout="), false);
+
+    const marker = `${home}/child.pid`;
+    await Deno.writeTextFile(
+      `${home}/agy`,
+      `#!/usr/bin/python3
+import os, signal
+tmp = ${JSON.stringify(`${marker}.tmp`)}
+with open(tmp, 'w') as fh:
+    fh.write(str(os.getpid()))
+os.replace(tmp, ${JSON.stringify(marker)})
+signal.pause()
+`,
+      { mode: 0o700 },
+    );
+
+    const watcher = Deno.watchFs(home);
+    const child = new Deno.Command(command, {
+      args: [flag, script, ...rest],
+      clearEnv: true,
+      env: { PATH: `${home}:/usr/bin:/bin`, HOME: home },
+      stdin: "null",
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+
+    let childPid: number | undefined;
+    try {
+      for await (const _event of watcher) {
+        try {
+          childPid = Number((await Deno.readTextFile(marker)).trim());
+          break;
+        } catch (error) {
+          if (!(error instanceof Deno.errors.NotFound)) throw error;
+        }
+      }
+    } finally {
+      watcher.close();
+    }
+    assert(childPid !== undefined && Number.isInteger(childPid));
+
+    child.kill("SIGTERM");
+    const output = await child.output();
+    assertEquals(output.code, 143);
+
+    const remaining: string[] = [];
+    for await (const entry of Deno.readDir(`${home}/.otk-antigravity`)) {
+      if (entry.name.startsWith("probe-")) remaining.push(entry.name);
+    }
+    assertEquals(remaining, []);
+    const probeDead = await new Deno.Command("python3", {
+      args: [
+        "-c",
+        "import os, sys\ntry:\n os.kill(int(sys.argv[1]), 0)\nexcept ProcessLookupError:\n sys.exit(0)\nsys.exit(1)\n",
+        String(childPid),
+      ],
+      stdin: "null",
+      stdout: "null",
+      stderr: "null",
+    }).output();
+    assert(probeDead.success);
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});
