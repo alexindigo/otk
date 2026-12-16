@@ -15,7 +15,10 @@ import {
   readStartupPathMaterializations,
   startApplication,
 } from "./application.ts";
-import { registration as containerAdapter } from "@otk/harness-antigravity-acp";
+import {
+  agyArgv as standaloneSignInCommand,
+  registration as containerAdapter,
+} from "@otk/harness-antigravity-acp";
 import type { EnvironmentView, InstanceID } from "@otk/contract";
 import { hostEnvironmentFiles } from "./core/files/environment.ts";
 import { hostContractAdapter } from "./core/reports/host.ts";
@@ -116,6 +119,8 @@ async function startHostSigning(
   }
 }
 let memo: ServiceConfig | undefined;
+export { standaloneSignInCommand };
+
 export function config(): ServiceConfig {
   return memo ??= loadConfig({
     defaultsPath: fromFileUrl(new URL("./defaults/otk.toml", import.meta.url)),
@@ -269,6 +274,7 @@ export async function start(
     const lifecycle = createDockerHarness({
       config: descriptor.docker,
       statePath: cfg.state.path,
+      credentialCommand: standaloneSignInCommand,
       attachOnly: true,
       recordPlaceEpoch: placeEpochs.record.bind(placeEpochs),
       async initialConfig() {
@@ -472,7 +478,8 @@ export async function start(
       let hostedReport:
         | Parameters<Parameters<typeof hostContractAdapter>[0]["adapter"]>[0]
         | undefined;
-      const toolDefinitions = externalTools ?? hostExternalTools();
+      const toolDefinitions = externalTools ??
+        hostExternalTools(standaloneSignInCommand);
       const toolSignIns = placeToolSignIns(
         toolDefinitions,
         function epoch() {
