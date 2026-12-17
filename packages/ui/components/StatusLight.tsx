@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./StatusLight.css" with { type: "text" };
-import { createEffect, createSignal, onCleanup } from "solid-js";
+import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import {
   LIGHT_STATES,
   lightDescription,
   type LightState,
+  showRunningRing,
 } from "./status-light.ts";
 import StateShape from "./StateShape.tsx";
 const BLINK_DURATION_MS = 250;
@@ -13,6 +14,7 @@ const BLINK_DURATION_MS = 250;
 export default function StatusLight(props: {
   state: LightState;
   small?: boolean;
+  running?: boolean;
   label?: string;
   dependencies?: number;
   /** Explicit animation input for standalone consumers. Application callers
@@ -20,9 +22,10 @@ export default function StatusLight(props: {
   event?: string | number;
 }): import("solid-js").Element {
   const state = () => props.state;
+  const ring = () => showRunningRing(state(), props.running);
   const [blink, setBlink] = createSignal(false);
   const description = () =>
-    props.label ?? lightDescription(state(), props.dependencies);
+    props.label ?? lightDescription(state(), props.dependencies, props.running);
   let timer: ReturnType<typeof setTimeout> | undefined;
   createEffect(() => [props.event, state()] as const, (next, previous) => {
     if (!previous || next.every((value, i) => value === previous[i])) return;
@@ -41,11 +44,15 @@ export default function StatusLight(props: {
       style={{ "--lamp-blink-duration": `${BLINK_DURATION_MS}ms` }}
       data-state={state()}
       data-small={props.small || undefined}
+      data-running={ring() ? "true" : undefined}
       data-blink={blink() || undefined}
       role="img"
       aria-label={description()}
       title={description()}
     >
+      <Show when={ring()}>
+        <span class="otk-lamp-orbit" aria-hidden="true" />
+      </Show>
       <span class="otk-lamp-glow" aria-hidden="true" />
       <span class="otk-lamp-body" aria-hidden="true" />
       <StateShape

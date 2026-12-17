@@ -17,6 +17,7 @@ import {
   combinedLamp,
   createEntityStateStore,
   type EntityStateStore,
+  entityWorking,
 } from "./entity-state.ts";
 import { createStableOrder } from "./stable-order.ts";
 import { sessionTitle } from "./session-title.ts";
@@ -362,12 +363,14 @@ export function createTabs(
     const rows = launchers.map(({ task, roots, key }): TaskTab => {
       const entity = stale ? undefined : replica.get(key);
       const status = entity?.state ?? "none",
-        dependencies = entity?.dependencies;
+        dependencies = entity?.dependencies,
+        working = entityWorking(entity);
       const previous = taskRows.get(task.id);
       if (
         previous && sameTask(previous.task, task) &&
         previous.title === task.name &&
         previous.status === status && previous.dependencies === dependencies &&
+        !!previous.lamp.working === working &&
         sameItems(previous.sessions, roots)
       ) return previous;
       changed = true;
@@ -378,7 +381,7 @@ export function createTabs(
         title: task.name,
         sessions: roots.slice(),
         status,
-        lamp: { state: status },
+        lamp: working ? { state: status, working: true } : { state: status },
         dependencies,
       };
     });
@@ -416,6 +419,7 @@ export function createTabs(
     ) || undefined;
     if (
       aggregate?.count === count && aggregate.status === publication.state &&
+      !!aggregate.lamp.working === !!publication.working &&
       aggregate.dependencies === dependencies &&
       aggregate.sessions.every((id) => roots.has(id))
     ) return aggregate;
@@ -581,10 +585,13 @@ export function createTabs(
         const value = replica.isStale
           ? undefined
           : replica.get(entityKey("session", id));
+        const working = entityWorking(value);
         return {
           id,
           title: sessionTitle(id, byID.get(id)?.title),
-          lamp: { state: value?.state ?? "none" },
+          lamp: working
+            ? { state: value?.state ?? "none", working: true }
+            : { state: value?.state ?? "none" },
           dependencies: value?.dependencies,
         };
       }) ?? [];
