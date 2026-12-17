@@ -15,10 +15,10 @@ import { createSessionTree } from "./session-tree.ts";
 import type { TabInput } from "./tabs.ts";
 import type { MergedMetadata } from "./index.ts";
 import {
+  createProjectDirectoryIndex,
   type InboxChanges,
   type InboxProject,
   type InboxStatus,
-  projectDirectory,
 } from "./inbox.ts";
 import { createState, type StateFactory } from "./state.ts";
 import { checkoutLabel, projectLabel } from "./project-names.ts";
@@ -81,9 +81,10 @@ export function createProjectProjection(o: {
   };
   let catalog: readonly MergedMetadata[] | undefined;
   let summaries: Readonly<Record<string, ProjectSummary>> = {};
+  let directoryIndex = createProjectDirectoryIndex(summaries);
   const resolve = (directory: string, repoID?: string): string => {
     void clock.state.revision;
-    return projectDirectory(directory, summaries, repoID);
+    return directoryIndex.resolve(directory, repoID);
   };
   const facts = (directory: string) => {
     void clock.state.keys[directory];
@@ -297,6 +298,7 @@ export function createProjectProjection(o: {
       const dirty = new Set<string>();
       const repos = new Set<string>();
       summaries = next.summaries ?? {};
+      directoryIndex = createProjectDirectoryIndex(summaries);
       for (
         const directory of !changes || changes.baseline
           ? new Set([...projects.keys(), ...Object.keys(next.summaries ?? {})])
