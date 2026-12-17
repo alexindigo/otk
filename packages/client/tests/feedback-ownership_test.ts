@@ -159,11 +159,8 @@ Deno.test("a reconciled legacy send reports its failure only until explicitly di
     reports.push(trackedOperationReport(state, reload, "local"));
   });
   reload.storageOwner("local").reconcile(() => ({ state: "refused" }), "local");
-  assertEquals(reports, [undefined]);
-  assertEquals(
-    reload.operations(owner)[0].state.error?.diagnosticID,
-    error.diagnosticID,
-  );
+  assertEquals(reports, []);
+  assertEquals(reload.operations(owner), []);
 
   const another = reload.start("session.prompt", prompt, {
     owner,

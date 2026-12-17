@@ -61,7 +61,12 @@ import { ProjectPrograms } from "./programs.ts";
 import { ExecutionFailure } from "../requests/failures.ts";
 import type { ProgramContainerRuntime } from "./program-container-runtime.ts";
 import type { FrameSource } from "../ws/connections.ts";
-import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
+import {
+  isMissingSessionError,
+  optionalSessionDirectory,
+  type RpcContext,
+  type RpcRegistry,
+} from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import {
   assertProjectDirectory,
@@ -1495,7 +1500,8 @@ export class InboxFeature implements FrameSource {
   ): Promise<OpenedWrite> {
     const hierarchy = this.index.hierarchy;
     const input: OpenedWrite = { sessionID, opened };
-    const before = opened ? hierarchy.node(sessionID)?.membership : undefined;
+    if (!opened) return input;
+    const before = hierarchy.node(sessionID)?.membership;
     const taskRevision = this.#publication.taskRevision;
     const legacy = !task && before?.kind === "assigned"
       ? this.#tasks.get(before.taskID)
@@ -1506,10 +1512,15 @@ export class InboxFeature implements FrameSource {
       id: legacy.id,
       closeRevision: legacy.closeRevision ?? 0,
     });
-    await ctx.sessionDirectory(sessionID);
-    if (!opened) return input;
+    const directory = await optionalSessionDirectory(ctx, sessionID);
+    if (directory === undefined) return input;
     if (hierarchy.node(sessionID)?.ancestry !== "complete") {
-      await prepareTaskHierarchy(ctx, this.index, sessionID);
+      try {
+        await prepareTaskHierarchy(ctx, this.index, sessionID);
+      } catch (error) {
+        if (isMissingSessionError(error)) return input;
+        throw error;
+      }
     }
     const member = hierarchy.node(sessionID)?.membership;
     if (member?.kind === "assigned") {
@@ -2275,11 +2286,16 @@ export class InboxFeature implements FrameSource {
         // never turn into an acknowledgement of the current execution.
         const value = this.states.get(entityKey("session", id));
         const matching = value?.terminal === terminal && value?.runID === runID;
-        const entries = (runID || value?.runID) && !matching
+        let entries = (runID || value?.runID) && !matching
           ? []
           : [{ sessionID: id, terminal, runID }];
-        if (!entries.length) await ctx.sessionDirectory(id);
-        await this.#validateAcknowledgement(ctx, entries);
+        try {
+          if (!entries.length) await ctx.sessionDirectory(id);
+          await this.#validateAcknowledgement(ctx, entries);
+        } catch (error) {
+          if (!isMissingSessionError(error)) throw error;
+          entries = [];
+        }
         return localWrite(
           ctx,
           (tx) => acknowledgeSessions(s.seen, principal, entries, tx)[0] ?? 0,
