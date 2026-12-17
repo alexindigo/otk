@@ -11,7 +11,11 @@ import {
 import { referenced } from "../native-source.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { mapMessage, mapTool, partID } from "../map.ts";
-import { factsFrom, scalarMessage } from "../transcript-reads.ts";
+import {
+  factsFrom,
+  resolveTurnSelection,
+  scalarMessage,
+} from "../transcript-reads.ts";
 import { Messages, type NativeMessage } from "../messages.ts";
 import { toolImagePartID } from "../image-reads.ts";
 import { MessagePrefetchCache } from "../prefetch.ts";
@@ -686,6 +690,10 @@ Deno.test("V2 all native message kinds are context or controls, never fake real 
   );
 });
 Deno.test("V2 real-user anchors and selection follow seq, not copied clocks or fork IDs", () => {
+  const planAssistant = (key: string) => ({
+    ...assistant(key),
+    agent: "plan",
+  });
   const rows = [
     {
       type: "agent-switched",
@@ -694,16 +702,16 @@ Deno.test("V2 real-user anchors and selection follow seq, not copied clocks or f
       time: { created: 1 },
     } as NativeMessage,
     user("msg_fork_9"),
-    assistant("msg_fork_10"),
+    planAssistant("msg_fork_10"),
     {
       type: "synthetic",
       id: "msg_fork_11",
       text: "generated",
       time: { created: 1 },
     } as NativeMessage,
-    assistant("msg_fork_12"),
+    planAssistant("msg_fork_12"),
     user("msg_fork_13"),
-    assistant("msg_fork_14"),
+    planAssistant("msg_fork_14"),
   ];
   const facts = factsFrom(
     rows.map((r, i) => scalarMessage(r, i)),
@@ -728,6 +736,109 @@ Deno.test("V2 real-user anchors and selection follow seq, not copied clocks or f
     "msg_fork_13",
     "msg_fork_14",
   ]);
+});
+Deno.test("resolveTurnSelection prefers actual following assistant turn and falls back to prior switch", () => {
+  const switched = {
+    agent: "plan",
+    model: { providerID: "google", id: "gemini-4-neon", variant: "high" },
+  };
+  const following = {
+    agent: "build",
+    model: { providerID: "openrouter", id: "~google/gemini-neon-latest" },
+  };
+  assertEquals(resolveTurnSelection(switched, following), following);
+  assertEquals(resolveTurnSelection(switched, undefined), switched);
+  assertEquals(resolveTurnSelection(switched, { agent: "build" }), {
+    agent: "build",
+    model: switched.model,
+  });
+});
+
+Deno.test("V2 fallback factsFrom prefers actual assistant turn model/agent over older switch rows", () => {
+  const rows: NativeMessage[] = [
+    {
+      type: "agent-switched",
+      id: "msg_sw_agent",
+      agent: "plan",
+      time: { created: 1 },
+    },
+    {
+      type: "model-switched",
+      id: "msg_sw_model",
+      model: { providerID: "google", id: "gemini-4-neon", variant: "high" },
+      time: { created: 2 },
+    },
+    user("msg_user_actual"),
+    {
+      ...assistant("msg_asst_actual", 3),
+      agent: "build",
+      model: {
+        providerID: "openrouter",
+        id: "~google/gemini-neon-latest",
+      },
+    },
+  ];
+  const facts = factsFrom(
+    rows.map((r, i) => scalarMessage(r, i)),
+    ["msg_user_actual", "msg_asst_actual"],
+  );
+  assertEquals(facts.contexts.msg_user_actual.agent, "build");
+  assertEquals(facts.contexts.msg_user_actual.model, {
+    providerID: "openrouter",
+    id: "~google/gemini-neon-latest",
+    variant: undefined,
+  });
+  assertEquals(facts.metadata.prompt, {
+    id: "msg_user_actual",
+    agent: "build",
+    model: {
+      provider: "openrouter",
+      model: "~google/gemini-neon-latest",
+    },
+    variant: undefined,
+  });
+
+  // Switch after the assistant turn updates metadata.prompt, not the completed turn context.
+  const withPostSwitch: NativeMessage[] = [
+    ...rows,
+    {
+      type: "model-switched",
+      id: "msg_sw_post",
+      model: { providerID: "anthropic", id: "claude-4", variant: "low" },
+      time: { created: 4 },
+    },
+  ];
+  const afterSwitch = factsFrom(
+    withPostSwitch.map((r, i) => scalarMessage(r, i)),
+    ["msg_user_actual"],
+  );
+  assertEquals(afterSwitch.contexts.msg_user_actual.model, {
+    providerID: "openrouter",
+    id: "~google/gemini-neon-latest",
+    variant: undefined,
+  });
+  assertEquals(afterSwitch.metadata.prompt, {
+    id: "msg_user_actual",
+    agent: "build",
+    model: { provider: "anthropic", model: "claude-4" },
+    variant: "low",
+  });
+
+  // Pending user turn without an assistant falls back to the latest prior switch.
+  const withPending: NativeMessage[] = [
+    ...withPostSwitch,
+    user("msg_user_pending"),
+  ];
+  const pending = factsFrom(
+    withPending.map((r, i) => scalarMessage(r, i)),
+    ["msg_user_pending"],
+  );
+  assertEquals(pending.contexts.msg_user_pending.agent, "plan");
+  assertEquals(pending.contexts.msg_user_pending.model, {
+    providerID: "anthropic",
+    id: "claude-4",
+    variant: "low",
+  });
 });
 Deno.test("V2 cursor native reader omits order on continuation and bounds every request", async () => {
   const requests: unknown[] = [];

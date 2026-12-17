@@ -26,24 +26,39 @@ function sameModel(left?: Model, right?: Model): boolean {
     left.model === right.model;
 }
 
-/** Omitted fields keep their applied value unless the caller records a reset. */
+/** Whether the caller edited a selection field, or omitted edit tracking. */
+export function selectionFieldEdited(
+  request: Pick<SelectionRequest, "selectionEdits">,
+  field: SelectionField,
+): boolean {
+  return request.selectionEdits === undefined ||
+    request.selectionEdits.includes(field);
+}
+
+/** Omitted or unedited fields keep their applied value unless the caller records a reset. */
 export function planSelection(
   applied: AppliedSelection,
   request: SelectionRequest,
 ): SelectionPlan {
-  const agent = request.agent === applied.agent ? undefined : request.agent;
-  const model = request.model && !sameModel(request.model, applied.model)
+  const agentEdited = selectionFieldEdited(request, "agent");
+  const modelEdited = selectionFieldEdited(request, "model");
+  const variantEdited = selectionFieldEdited(request, "variant");
+  const agent = agentEdited && request.agent !== applied.agent
+    ? request.agent
+    : undefined;
+  const model = modelEdited && request.model &&
+      !sameModel(request.model, applied.model)
     ? { provider: request.model.provider, model: request.model.model }
     : undefined;
-  const follows = request.variant !== undefined ||
-    request.selectionEdits?.includes("variant") || !!model ||
-    agent !== undefined && request.model !== undefined;
+  const follows = (variantEdited && request.variant !== undefined) ||
+    Boolean(request.selectionEdits?.includes("variant")) || !!model ||
+    agent !== undefined && modelEdited && request.model !== undefined;
   const variant: VariantChoice = !follows
     ? { kind: "keep" }
     : request.variant === undefined
     ? { kind: "default" }
     : { kind: "set", value: request.variant };
-  const defaultsFrom = agent ?? applied.agent ?? request.agent;
+  const defaultsFrom = agent ?? applied.agent;
   return {
     ...(agent === undefined ? {} : { agent }),
     ...(model ? { model } : {}),

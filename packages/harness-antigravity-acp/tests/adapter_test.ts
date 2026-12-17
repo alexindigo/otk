@@ -41,10 +41,26 @@ const updateText = (sessionUpdate: string, text: string) => ({
   content: { type: "text", text },
 });
 
-function fake(signedOut = false) {
+function fake(
+  signedOut = false,
+  options: { extraModels?: string[] } = {},
+) {
   let created = false;
   let saved = false;
+  let currentModel = "fixture-base";
+  const currentConfig = () => [
+    {
+      ...nativeConfig[0],
+      currentValue: currentModel,
+      options: [
+        ...nativeConfig[0].options,
+        ...(options.extraModels ?? []).map((value) => ({ value, name: value })),
+      ],
+    },
+    nativeConfig[1],
+  ];
   const methods: string[] = [], replies: unknown[] = [];
+  const configCalls: { configId: string; value: string }[] = [];
   let cancelled = Promise.withResolvers<void>();
   let started = 0;
   function pipe(input: PipeInput, call: Call) {
@@ -75,7 +91,13 @@ function fake(signedOut = false) {
           case "session/new":
             assertEquals(params.cwd, directory);
             created = true;
-            return { sessionId, configOptions: nativeConfig };
+            return { sessionId, configOptions: currentConfig() };
+          case "session/set_config_option": {
+            const set = raw as { configId: string; value: string };
+            configCalls.push({ configId: set.configId, value: set.value });
+            if (set.configId === "selected-model") currentModel = set.value;
+            return { configOptions: currentConfig() };
+          }
           case "session/list":
             return {
               sessions: created
@@ -89,10 +111,15 @@ function fake(signedOut = false) {
               );
               await update(updateText("agent_message_chunk", "Fixture end"));
             }
-            return { configOptions: nativeConfig };
+            return { configOptions: currentConfig() };
           case "session/resume":
-            return { configOptions: nativeConfig };
+            return { configOptions: currentConfig() };
           case "session/prompt": {
+            if (params.prompt?.[0]?.text === "No tool") {
+              await update(updateText("agent_message_chunk", "ok"));
+              saved = true;
+              return { stopReason: "end_turn" };
+            }
             if (params.prompt?.[0]?.text === "Wait for cancel") {
               await update(updateText("agent_message_chunk", "Waiting"));
               await cancelled.promise;
@@ -154,7 +181,7 @@ function fake(signedOut = false) {
       }),
     });
   }
-  return { pipe, methods, replies };
+  return { pipe, methods, replies, configCalls };
 }
 
 function fixture(peer: ReturnType<typeof fake>) {
@@ -383,4 +410,38 @@ Deno.test("content and tool mapping preserve native text, media and partial stat
     "completed",
     "done",
   ]);
+});
+
+Deno.test("ACP adapter honors selectionEdits and skips unedited composer fields", async () => {
+  const peer = fake(false, { extraModels: ["fixture-next"] });
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.core.createSession({ directory });
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-unedited",
+      agent: "stale-agent",
+      model: { provider: "antigravity", model: "fixture-next" },
+      selectionEdits: [],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(peer.configCalls, []);
+
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-edited",
+      agent: "stale-agent",
+      model: { provider: "antigravity", model: "fixture-next" },
+      selectionEdits: ["model"],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(peer.configCalls, [
+      { configId: "selected-model", value: "fixture-next" },
+    ]);
+  } finally {
+    await f.adapter.core.stop();
+  }
 });

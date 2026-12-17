@@ -789,3 +789,82 @@ Deno.test("a session without a model compares against native's own choice, so na
     { providerID: "fake", id: "gpt-scripted" },
   );
 });
+
+Deno.test("full composer payload with selectionEdits: [] never switches native session model/agent", async () => {
+  const actual = {
+    providerID: "openrouter",
+    id: "~google/gemini-neon-latest",
+  };
+  const stale = { provider: "google", model: "gemini-4-neon" };
+  const client = {
+    read: () => {
+      throw new Error("no native read expected");
+    },
+  } as unknown as V2Client;
+  const session = {
+    id: "ses_x",
+    agent: "build",
+    model: actual,
+    location: { directory: "/repo" },
+  } as NativeSession;
+  assertEquals(
+    await selectionChanges(client, session, {
+      agent: "plan",
+      model: stale,
+      variant: "high",
+      selectionEdits: [],
+    }, undefined),
+    {},
+  );
+  assertEquals(
+    await selectionChanges(client, session, {
+      agent: "build",
+      model: stale,
+      variant: "high",
+      selectionEdits: ["model"],
+    }, undefined),
+    { model: { providerID: "google", id: "gemini-4-neon", variant: "high" } },
+  );
+
+  // Prompt submission and command/action submission both honor selectionEdits: [].
+  const f = fixture();
+  await f.prompt.prompt({
+    sessionID: "opcv2-ses_root",
+    mode: "normal",
+    agent: "plan",
+    model: stale,
+    variant: "high",
+    selectionEdits: [],
+    parts: [{ kind: "text", text: "Keep native model" }],
+  }, f.operation);
+  assertEquals(
+    f.calls.filter(({ path }) =>
+      path.endsWith("/model") || path.endsWith("/agent")
+    ),
+    [],
+  );
+
+  const cmd = fixture();
+  await selectAction(
+    cmd.client,
+    {
+      id: "ses_root",
+      agent: "build",
+      model: actual,
+      location: { directory: "/repo" },
+    } as NativeSession,
+    {
+      agent: "plan",
+      model: stale,
+      variant: "high",
+      selectionEdits: [],
+    },
+    cmd.operation,
+  );
+  assertEquals(
+    cmd.calls.filter(({ path }) =>
+      path.endsWith("/model") || path.endsWith("/agent")
+    ),
+    [],
+  );
+});
