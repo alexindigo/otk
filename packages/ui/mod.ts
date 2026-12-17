@@ -101,6 +101,7 @@ export {
   LIGHT_STATES,
   type LightState,
   sessionLight,
+  showRunningRing,
 } from "./components/status-light.ts";
 export { default as Settings } from "./components/Settings.tsx";
 export { default as VisualSettings } from "./components/VisualSettings.tsx";

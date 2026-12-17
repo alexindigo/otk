@@ -8,6 +8,7 @@ import {
   exactCount,
   folderName,
   lamp,
+  lampRunning,
   observeLiveSeconds,
 } from "@otk/client";
 import "./ProjectTabs.css" with { type: "text" };
@@ -156,6 +157,7 @@ function Tab(props: {
                 small
                 dependencies={item().dependencies}
                 state={lamp(item().lamp)}
+                running={lampRunning(item().lamp)}
               />
             }
           >

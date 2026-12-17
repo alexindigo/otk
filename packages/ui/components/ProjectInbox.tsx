@@ -24,7 +24,12 @@ import {
   type Program,
   UNKNOWN_REPOSITORY,
 } from "@otk/protocol";
-import { type EntityStateStore, label as stateLabel, lamp } from "@otk/client";
+import {
+  type EntityStateStore,
+  label as stateLabel,
+  lamp,
+  lampRunning,
+} from "@otk/client";
 import ProgressStatus from "./ProgressStatus.tsx";
 import PaneState from "./PaneState.tsx";
 import "./ProjectInbox.css" with { type: "text" };
@@ -1074,6 +1079,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
     });
     const state = () =>
       lamp(props.entities?.(sidecarId), entityKey("program", program));
+    const running = () =>
+      lampRunning(props.entities?.(sidecarId), entityKey("program", program));
     const target = { sidecarId, id: program };
     const key = section.value.key;
     const context = () => ({ kind: "program", data: target });
@@ -1112,7 +1119,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           compact={collapsed()}
           controls={id}
           status={state()}
-          light={() => <StatusLight state={state()} />}
+          light={() => <StatusLight state={state()} running={running()} />}
           unsettled={props.programs?.(sidecarId).unsettledProgram?.(program)
             ? {
               settled: "var(--otk-fg-2)",
@@ -1228,7 +1235,12 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
           "data-rollup": status(),
           "data-unseen-count": unseenCount(),
         }}
-        leading={() => <StatusLight state={status()} />}
+        leading={() => (
+          <StatusLight
+            state={status()}
+            running={lampRunning(archive(), key())}
+          />
+        )}
       />
     );
   }
@@ -1409,6 +1421,7 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
               >
                 <StatusLight
                   state={status()}
+                  running={lampRunning(entities(), key())}
                   dependencies={project().dependencies}
                 />
               </SidebarLampAction>

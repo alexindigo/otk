@@ -13,6 +13,7 @@ import {
   type EntityStateStore,
   label as stateLabel,
   lamp,
+  lampRunning,
   type MergedEntry,
   projectGroups,
   sessionKey,
@@ -168,6 +169,10 @@ export default function Sidebar(
                             <ChromeMeta class="otk-row-status">
                               <StatusLight
                                 state={lamp(
+                                  entities(entry().sidecarId),
+                                  entityKey("session", entry().id),
+                                )}
+                                running={lampRunning(
                                   entities(entry().sidecarId),
                                   entityKey("session", entry().id),
                                 )}

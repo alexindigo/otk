@@ -9,6 +9,7 @@ import {
   type AttentionRequest,
   type EntityStateStore,
   lamp,
+  lampRunning,
 } from "@otk/client";
 export interface TakeoverHeading {
   title: string;
@@ -34,6 +35,10 @@ export default function TakeoverHeader(
       <div class="otk-takeover-header">
         <StatusLight
           state={lamp(
+            props.heading.entities ?? session?.entities?.(),
+            props.heading.entityKey,
+          )}
+          running={lampRunning(
             props.heading.entities ?? session?.entities?.(),
             props.heading.entityKey,
           )}
