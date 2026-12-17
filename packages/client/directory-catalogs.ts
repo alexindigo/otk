@@ -27,7 +27,7 @@ export interface DirectoryCatalogLease {
   ready(kind?: keyof DirectoryCatalogKinds): Promise<void>;
   retainFiles?(): () => void;
   warm(kinds: readonly (keyof DirectoryCatalogKinds)[]): Promise<void>;
-  refresh(): Promise<void>;
+  refresh(kind?: keyof DirectoryCatalogKinds): Promise<void>;
   view<K extends keyof DirectoryCatalogKinds>(
     kind: K,
     project?: (value: DirectoryCatalogKinds[K]) => DirectoryCatalogKinds[K],
@@ -40,6 +40,8 @@ export interface ClientDirectoryCatalogs {
     options?: { inline?: boolean },
   ): DirectoryCatalogLease;
   receive(frame: ServerFrame): void;
+  reconnect?(): void;
+  hasWatchFailure?(): boolean;
   stop(): void;
 }
 type Kind = keyof DirectoryCatalogKinds & keyof CatalogChunkKinds;
@@ -116,6 +118,31 @@ export function isTransientCatalogFailure(
 }
 
 /** One demanded directory resource; volatile values and builders leave with its final borrower. */
+/** Decide whether a catalog demand waiter has settled and should stop waiting. */
+export function catalogDemandWaitSettled(state: {
+  active: boolean;
+  alive: boolean;
+  hasWatchFailure: boolean;
+  hasReadFailure: boolean;
+  kindState: CatalogValue<unknown>["state"] | undefined;
+}): boolean {
+  return !state.active || !state.alive || state.hasWatchFailure ||
+    state.hasReadFailure || state.kindState === undefined ||
+    state.kindState !== "digesting";
+}
+
+/** Decide whether an existing catalog demand reservation can satisfy a new demand call. */
+export function shouldReuseCatalogDemand(
+  previous: { intent: CatalogDemandIntent; work?: Promise<void> } | undefined,
+  intent: CatalogDemandIntent,
+  state: CatalogValue<unknown>["state"],
+): boolean {
+  if (!previous) return false;
+  if (state === "ready") return true;
+  if (!previous.work && state === "digesting") return false;
+  return previous.intent === "consumer" || intent === "warm";
+}
+
 /** A kind's failure as the notice sees it: the sidecar's published failure
  * (one identity across its retries) wins over this tab's read attempt. */
 export function kindFailure(
@@ -214,17 +241,16 @@ export function createDirectoryCatalogs(o: {
       if (!value) continue; // Only harness-advertised kinds can be requested.
       if (r.readFailures.has(kind)) continue; // Only explicit Retry re-admits it.
       const previous = r.demands.get(kind);
-      if (
-        previous &&
-        (previous.intent === "consumer" || intent === "warm" ||
-          value.state === "ready")
-      ) {
+      if (shouldReuseCatalogDemand(previous, intent, value.state)) {
         // Warm-up can batch kinds, but a finished kind never waits for its peers.
-        if (previous.work && value.state !== "ready") {
-          joined.push(previous.work);
-          reservations.set(kind, previous);
+        if (previous!.work && value.state !== "ready") {
+          joined.push(previous!.work);
+          reservations.set(kind, previous!);
         }
         continue;
+      }
+      if (previous && !previous.work && value.state === "digesting") {
+        r.staging.delete(kind as Kind);
       }
       const reservation = { intent };
       r.demands.set(kind, reservation);
@@ -574,19 +600,20 @@ export function createDirectoryCatalogs(o: {
           kind ? demand(resource, [kind], "consumer", active) : resource.work,
           released.promise,
         ]);
-        if (
-          !kind || !active() || !resource.alive ||
-          resource.readFailures.has(kind) ||
-          !resource.current.catalog?.values[kind] ||
-          resource.current.catalog.values[kind]?.state !== "digesting"
-        ) return;
+        const settled = () =>
+          catalogDemandWaitSettled({
+            active: active(),
+            alive: resource.alive,
+            hasWatchFailure: resource.current.watchFailure !== undefined,
+            hasReadFailure: kind ? resource.readFailures.has(kind) : false,
+            kindState: kind
+              ? resource.current.catalog?.values[kind]?.state
+              : undefined,
+          });
+        if (!kind || settled()) return;
         await new Promise<void>((resolve) => {
           const stop = subscribe(() => {
-            if (
-              !active() || !resource.alive ||
-              resource.readFailures.has(kind) ||
-              resource.current.catalog?.values[kind]?.state !== "digesting"
-            ) {
+            if (settled()) {
               stop();
               resolve();
             }
@@ -671,7 +698,7 @@ export function createDirectoryCatalogs(o: {
         },
         warm: (kinds) =>
           alive ? demand(resource, kinds, "warm") : Promise.resolve(),
-        refresh: () => retry(),
+        refresh: (kind) => retry(kind),
         view<K extends keyof DirectoryCatalogKinds>(
           kind: K,
           project?: (
@@ -781,6 +808,20 @@ export function createDirectoryCatalogs(o: {
         const r = resources.get(frame.directory);
         if (r) chunk(r, frame);
       }
+    },
+    reconnect() {
+      if (stopped) return;
+      for (const r of resources.values()) {
+        r.retired.clear();
+        watch(r);
+        r.notify();
+      }
+    },
+    hasWatchFailure() {
+      for (const r of resources.values()) {
+        if (r.current.watchFailure) return true;
+      }
+      return false;
     },
     stop() {
       stopped = true;

@@ -350,6 +350,25 @@ const missingMessage = () =>
     retry: "none",
     diagnosticID: randomID(),
   });
+export type SupersededReadResolution =
+  | { kind: "schedule-successor" }
+  | { kind: "clear-loading-retained" }
+  | { kind: "clear-loading-missing" }
+  | { kind: "noop" };
+
+/** Decide how a superseded transcript read settles so loading is never orphaned without a successor. */
+export function decideSupersededReadResolution(input: {
+  witnessAdvanced: boolean;
+  loading: boolean;
+  hasContentOrBaseline: boolean;
+}): SupersededReadResolution {
+  if (input.witnessAdvanced) return { kind: "schedule-successor" };
+  if (!input.loading) return { kind: "noop" };
+  return input.hasContentOrBaseline
+    ? { kind: "clear-loading-retained" }
+    : { kind: "clear-loading-missing" };
+}
+
 /** A read failure's notice cause: what failed, whatever the attempt. The
  * Session Directory's refusal carries its revision, and a dismissal is stored
  * on the Directory against it. */
@@ -1102,9 +1121,30 @@ export function createTranscript(
       version: result.version,
     }, witnessOwner());
     if (key) observeWitness({ ...result, owner: key });
-    // Even an identical or stale reply can settle a read that never consumed
-    // an invalidation already seen while it was in flight.
-    if (!observedWitness || !witnessAdvanced(observedWitness, consumed)) return;
+    const advanced = !!(observedWitness &&
+      witnessAdvanced(observedWitness, consumed));
+    const resolution = decideSupersededReadResolution({
+      witnessAdvanced: advanced,
+      loading: state.loading,
+      hasContentOrBaseline: hasBaseline || state.messageIDs.length > 0,
+    });
+    if (resolution.kind === "noop") return;
+    if (resolution.kind === "clear-loading-retained") {
+      setState((draft) => {
+        draft.loading = false;
+        draft.continuity = "ready";
+      });
+      return;
+    }
+    if (resolution.kind === "clear-loading-missing") {
+      missing = true;
+      setState((draft) => {
+        draft.loading = false;
+        draft.continuity = "missing";
+        draft.load = undefined;
+      });
+      return;
+    }
     const request = load;
     if (scheduledWake?.request === request) return;
     const wake = scheduledWake = { request };

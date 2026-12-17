@@ -76,6 +76,14 @@ export function sameSessionIdentity(
     shown.sessionID === requested.sessionID;
 }
 
+/** Key a session's directory catalog lease by both owner instance and directory. */
+export function sessionCatalogLeaseKey(
+  entry: Pick<IndexEntry, "directory" | "owner"> | undefined,
+): string | undefined {
+  if (!entry?.directory) return undefined;
+  return JSON.stringify([entry.owner ?? "", entry.directory]);
+}
+
 export type SessionState =
   & Pick<
     TranscriptState,
@@ -169,12 +177,12 @@ export function createSession(
   let release: (() => void) | undefined,
     models: CatalogBinding<ModelCatalog> | undefined;
   let catalog: ReturnType<NonNullable<typeof catalogs>>,
-    catalogPath: string | undefined;
+    catalogKey: string | undefined;
   const releaseCatalog = () => {
     catalog?.directory.release();
     catalog?.frecency.release();
     catalog = undefined;
-    catalogPath = undefined;
+    catalogKey = undefined;
   };
   let external: TranscriptDemand | undefined, version = 0, stopped = false;
   const indexed = new Set<string>();
@@ -283,10 +291,11 @@ export function createSession(
     }
     resource?.selected(!!ready);
     let folderChanged = false;
-    if (ready && data?.directory && data.directory !== catalogPath) {
+    const nextCatalogKey = sessionCatalogLeaseKey(data);
+    if (ready && data?.directory && nextCatalogKey !== catalogKey) {
       releaseCatalog();
       catalog = catalogs?.(selected!, data.directory);
-      catalogPath = data.directory;
+      catalogKey = nextCatalogKey;
       folderChanged = true;
     }
     if (ready && (!models || folderChanged)) {
@@ -422,7 +431,12 @@ export function createSession(
       if (frame.t === "index.snapshot" || frame.t === "index.patch") {
         const reduced = metadataChanges?.(server);
         const changes = reduced?.revision === frame.rev ? reduced : undefined;
-        if (!changes || changes.structural) bind();
+        const catalogChanged = selected?.sidecarId === server &&
+          sessionCatalogLeaseKey(
+              entry(selected.sidecarId, selected.sessionID),
+            ) !==
+            catalogKey;
+        if (!changes || changes.structural || catalogChanged) bind();
         else if (
           selected?.sidecarId === server &&
           changes.ids.includes(selected.sessionID)
