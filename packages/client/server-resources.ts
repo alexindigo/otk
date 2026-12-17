@@ -140,6 +140,10 @@ import {
 } from "./failure-features.ts";
 import { RequestReleased } from "./failures.ts";
 import { createShellLayout } from "./shell-layout.ts";
+import {
+  type AdapterToggleOutcome,
+  parseAdapterUnprovenFailure,
+} from "./adapter-settings.ts";
 
 export interface FrameObserver {
   frame?(id: string, frame: ServerFrame, accepted: boolean): void;
@@ -178,7 +182,11 @@ export interface DraftCatalogBorrower {
 export interface ServerResources {
   adapterSettings(id: string): readonly AdapterSetting[] | undefined;
   pendingAdapter(kind: string): boolean | undefined;
-  setAdapter(kind: string, enabled: boolean): Promise<void>;
+  setAdapterSetting(
+    kind: string,
+    enabled: boolean,
+    force?: boolean,
+  ): Promise<AdapterToggleOutcome>;
   providerControls(
     id: string,
     scope?: ProviderDialogTarget,
@@ -625,28 +633,39 @@ export function createServerResources(o: {
   function pendingAdapter(kind: string) {
     return adapters.state.pending[kind];
   }
-  async function setAdapter(kind: string, enabled: boolean) {
+  async function setAdapter(
+    kind: string,
+    enabled: boolean,
+    force = false,
+  ): Promise<AdapterToggleOutcome> {
     const row = adapterSettings(LOCAL_SIDECAR)?.find(function matches(item) {
       return item.kind === kind;
     });
     if (
       !row || row.locked || pendingAdapter(kind) !== undefined ||
       !connected(LOCAL_SIDECAR)
-    ) return;
+    ) return { kind: "failed" };
     adapters.update(function request(draft) {
       draft.pending[kind] = enabled;
     });
     try {
-      await sidecars.connection(LOCAL_SIDECAR).rpc.call("adapters.set", {
-        kind,
-        enabled,
-      });
+      await sidecars.connection(LOCAL_SIDECAR).rpc.call(
+        "adapters.set",
+        { kind, enabled, ...(force ? { force: true } : {}) },
+        { presentation: "feature-owned" },
+      );
+      return { kind: "ok" };
     } catch (cause) {
+      if (!force) {
+        const unproven = parseAdapterUnprovenFailure(cause);
+        if (unproven) return { kind: "unproven", ...unproven };
+      }
       o.reportOperation?.(
         operationFailure(cause, {
           facts: { actionLabel: "Saving adapter setting" },
         }),
       );
+      return { kind: "failed" };
     } finally {
       adapters.update(function settle(draft) {
         delete draft.pending[kind];
@@ -2157,7 +2176,7 @@ export function createServerResources(o: {
   const api: ServerResources = {
     adapterSettings,
     pendingAdapter,
-    setAdapter,
+    setAdapterSetting: setAdapter,
     projectExecutionTarget({ sidecarId, directory }) {
       const id = projectOrder(sidecarId).slot(directory)?.id;
       const replica = programs(sidecarId);

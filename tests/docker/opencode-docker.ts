@@ -6,6 +6,7 @@ import {
   assertStringIncludes,
 } from "@std/assert";
 import {
+  type AdapterSettingsSnapshot,
   type ContentSession,
   decodePeerMessage,
   type HistoryEntry,
@@ -31,7 +32,7 @@ import {
   SHIPPED_TEMPLATE,
 } from "@otk/containers";
 import type { HarnessSink } from "@otk/harness";
-import { TerminalSocket } from "@otk/client";
+import { RequestFailure, TerminalSocket } from "@otk/client";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { dirname, fromFileUrl, join } from "@std/path";
@@ -958,31 +959,38 @@ function mixedCheckout(
     }
     if (adapterCase === "toggle") {
       const kind = composition.secondary.kind;
+      const sidecarPID = app.process.pid;
+      const [container] = await containerIDs();
+      assert(container);
+      const containerState = function containerState() {
+        return podman(
+          "inspect",
+          "--format",
+          "{{.State.Running}} {{.State.StartedAt}}",
+          container,
+        );
+      };
+      const running = await containerState();
+      assert(running.startsWith("true "));
       const list = () =>
         ws.rpc<SessionListPage>("sessions.list", {
           directory: project,
           parentID: null,
         });
-      const restart = async function restart() {
-        await ws.close();
-        await app.restart();
-        ws = await connect();
-      };
-      const expectAdapterAbsent = async function expectAdapterAbsent() {
-        const welcome = await ws.wait(function roster(frame) {
-          return frame.t === "welcome";
-        });
-        assert(welcome.t === "welcome");
-        assert(
-          !welcome.roster?.instances.some(function secondary(row) {
-            return row.kind === kind;
-          }),
+      const expectSetting = async function expectSetting(enabled: boolean) {
+        const { items } = await ws.rpc<AdapterSettingsSnapshot>(
+          "adapters.list",
+          {},
         );
+        const setting = items.find((row) => row.kind === kind);
+        assert(setting);
+        assertEquals([setting.enabled, setting.applied], [enabled, enabled]);
       };
-      await expectAdapterAbsent();
+      await expectSetting(false);
+      const firstEnable = ws.frames.length;
       await ws.rpc("adapters.set", { kind, enabled: true });
-      await restart();
-      const adapter = await adapterReady(ws, one.owner);
+      await expectSetting(true);
+      const adapter = await adapterReady(ws, one.owner, firstEnable);
       const { session } = await ws.rpc<{ session: ContentSession }>(
         "tasks.createSession",
         {
@@ -1000,9 +1008,27 @@ function mixedCheckout(
         answered,
         10_000,
       );
-      await ws.rpc("adapters.set", { kind, enabled: false });
-      await restart();
-      await expectAdapterAbsent();
+      await ws.rpc("sessions.acknowledge", {
+        scope: "subtree",
+        sessionID: session.id,
+      });
+      const disable = ws.frames.length;
+      try {
+        await ws.rpc("adapters.set", { kind, enabled: false });
+      } catch (cause) {
+        if (
+          !(cause instanceof RequestFailure) ||
+          cause.failure.code !== "adapter.unproven"
+        ) throw cause;
+        // The reply was read, but the adapter may not be able to prove idle.
+        await ws.rpc("adapters.set", { kind, enabled: false, force: true });
+      }
+      await expectSetting(false);
+      await ws.wait(function removed(frame) {
+        return ws.frames.indexOf(frame) >= disable && frame.t === "harness" &&
+          !!frame.roster &&
+          !frame.roster.instances.some((row) => row.id === adapter.id);
+      });
       await waitFor(list, function primaryListed(page) {
         return page.items.some(function matches(row) {
           return row.id === one.id;
@@ -1013,15 +1039,23 @@ function mixedCheckout(
           return row.id === session.id;
         }),
       );
+      const reenable = ws.frames.length;
       await ws.rpc("adapters.set", { kind, enabled: true });
-      await restart();
-      assertEquals((await adapterReady(ws, one.owner)).id, adapter.id);
+      await expectSetting(true);
+      assertEquals(
+        (await adapterReady(ws, one.owner, reenable)).id,
+        adapter.id,
+      );
       const restored = await waitFor(
         readPrompt.bind(undefined, ws, session.id),
         answered,
         10_000,
       );
       assertEquals(restored.session.id, session.id);
+      assertEquals(app.process.pid, sidecarPID);
+      assertEquals(await containerIDs(), [container]);
+      assertEquals(await containerState(), running);
+      await ws.close();
       return;
     }
     if (adapterCase === "present") {
@@ -1605,7 +1639,7 @@ Deno.test(
 );
 
 Deno.test(
-  "the container adapter returns the same session after off and on restarts",
+  "the container adapter returns the same session after toggling live",
   function adapterToggle(test) {
     return mixedCheckout(false, test, "toggle");
   },

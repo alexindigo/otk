@@ -130,7 +130,9 @@ import {
   WaitingExecutionNotice,
 } from "../components/ExecutionNotice.tsx";
 import Settings from "../components/Settings.tsx";
-import AdapterSettings from "../features/adapter-settings.tsx";
+import AdapterSettings, {
+  type AdapterUnprovenInput,
+} from "../features/adapter-settings.tsx";
 import { adapterInstanceStatuses, noAppliedAdapters } from "@otk/client";
 import Setup from "../components/Setup.tsx";
 import type { ThemeEngine } from "../theme/engine.ts";
@@ -373,6 +375,21 @@ export default function Shell(
     (report) => notifications.report(report),
   );
   const keyboard = createKeyboard(commands, fail, isMacKeyboard());
+  async function setAdapter(kind: string, enabled: boolean) {
+    const outcome = await resources.setAdapterSetting(kind, enabled);
+    if (outcome.kind !== "unproven") return;
+    await commands.run("dialog.open", {
+      id: "adapter-unproven-confirm",
+      input: {
+        kind,
+        enabled,
+        reason: outcome.reason,
+        unproven: outcome.unproven,
+        pending: () => resources.pendingAdapter(kind) !== undefined,
+        confirm: () => resources.setAdapterSetting(kind, enabled, true),
+      } satisfies AdapterUnprovenInput,
+    });
+  }
   async function openProjectSettings(
     target: ProjectSelection & { projectID?: string; nativeProjectID?: string },
     ready?: () => void,
@@ -2165,7 +2182,7 @@ export default function Shell(
                               statuses={adapterStatuses}
                               pending={resources.pendingAdapter}
                               connected={resources.connected(LOCAL_SIDECAR)}
-                              set={resources.setAdapter}
+                              set={setAdapter}
                             />
                           )}
                         </Show>

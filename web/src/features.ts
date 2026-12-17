@@ -3,6 +3,7 @@ import {
   browserThemeEnvironment,
   createUiRegistries,
   registerActivityPanel,
+  registerAdapterDialogs,
   registerAgentPart,
   registerAttachmentsPrompt,
   registerAutoApprovePrompt,
@@ -104,6 +105,7 @@ export function applicationUi(): UiRegistries {
   registerGlobalForms(ui.global);
   registerCommandDialogs(ui.dialogs);
   registerProjectDialogs(ui.dialogs);
+  registerAdapterDialogs(ui.dialogs);
   registerProviderDialogs(ui.dialogs);
   registerTaskDialogs(ui.dialogs);
   registerSessionsPanel(ui.panels);
