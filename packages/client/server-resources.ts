@@ -465,6 +465,19 @@ export function shouldFetchColdProjectTasks(input: {
   return input.welcomed && input.attached && !input.hasProjectTasks;
 }
 
+/** Resolve the catalog routing target, returning undefined pre-welcome before
+ * roster or server capabilities arrive so no route-less host partition forms. */
+export function resolveCatalogTarget(input: {
+  welcomed: boolean;
+  hasRoster: boolean;
+  hasCapabilities: boolean;
+  rosteredTarget: string | undefined;
+}): string | undefined {
+  if (input.hasRoster) return input.rosteredTarget;
+  if (!input.welcomed && !input.hasCapabilities) return undefined;
+  return "";
+}
+
 export function selectEagerCacheDirectories(input: {
   sidecarId: string;
   roster: Pick<CachedRoster, "projects" | "summaries" | "projectLocations">;
@@ -1391,13 +1404,20 @@ export function createServerResources(o: {
     return instance(roster, owner);
   };
   // Use the captured target, except for a legacy welcome with no named roster.
+  // Before welcome (when only LocalCache capabilities are present), return
+  // undefined so no route-less "host" partition is created prematurely.
   const catalogTarget = (
     id: string,
     sessionID?: string,
   ): string | undefined => {
-    const roster = server(id)?.roster;
-    if (!roster) return "";
-    return harnessFor(id, sessionID)?.id;
+    const state = server(id);
+    const roster = state?.roster;
+    return resolveCatalogTarget({
+      welcomed: welcomedServers.has(id),
+      hasRoster: !!roster,
+      hasCapabilities: (state?.capabilities.length ?? 0) > 0,
+      rosteredTarget: roster ? harnessFor(id, sessionID)?.id : undefined,
+    });
   };
   const linked = (id: string, sessionID?: string): boolean =>
     connected(id) &&
@@ -1416,6 +1436,7 @@ export function createServerResources(o: {
       !state?.roster &&
       !state?.capabilities.length
     ) {
+      if (capability === "catalogs") return false;
       return cachedCapabilityDeclared(
         cachedCapabilities.get(id),
         capability,
@@ -1860,6 +1881,7 @@ export function createServerResources(o: {
     let principalSwitched = false;
     if (frame.t === "welcome") {
       welcomedServers.add(id);
+      bumpCapabilities();
       const cache = localCache(id);
       principalSwitched = cache.setPrincipal(frame.requests.principal);
       if (principalSwitched) {
@@ -1868,7 +1890,6 @@ export function createServerResources(o: {
         hydratedCacheProjects.delete(id);
         requestedCacheDirectories.delete(id);
         requestedCacheSessions.delete(id);
-        bumpCapabilities();
         projectOrder(id).clearSeed?.();
         programs(id).clearSeed?.();
         listOwners.get(id)?.clearSeed?.();

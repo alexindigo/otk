@@ -76,6 +76,25 @@ export function sameSessionIdentity(
     shown.sessionID === requested.sessionID;
 }
 
+/** Key a session's directory catalog lease by both owner instance and directory. */
+export function sessionCatalogLeaseKey(
+  entry: Pick<IndexEntry, "directory" | "owner"> | undefined,
+): string | undefined {
+  if (!entry?.directory) return undefined;
+  return JSON.stringify([entry.owner ?? "", entry.directory]);
+}
+
+/** Key a session's catalog binding by acquisition state, owner instance, and
+ * directory so an unacquired pre-welcome fallback never locks out post-welcome
+ * directory catalog binding. */
+export function sessionCatalogBindingKey(
+  acquired: boolean,
+  entry: Pick<IndexEntry, "directory" | "owner"> | undefined,
+): string | undefined {
+  const lease = sessionCatalogLeaseKey(entry);
+  return lease === undefined ? undefined : JSON.stringify([acquired, lease]);
+}
+
 export type SessionState =
   & Pick<
     TranscriptState,
@@ -169,12 +188,17 @@ export function createSession(
   let release: (() => void) | undefined,
     models: CatalogBinding<ModelCatalog> | undefined;
   let catalog: ReturnType<NonNullable<typeof catalogs>>,
-    catalogPath: string | undefined;
+    catalogKey: string | undefined;
+  const catalogClock = factory({ revision: 0 });
+  const bumpCatalog = () =>
+    catalogClock.update((draft) => {
+      draft.revision++;
+    });
   const releaseCatalog = () => {
     catalog?.directory.release();
     catalog?.frecency.release();
     catalog = undefined;
-    catalogPath = undefined;
+    catalogKey = undefined;
   };
   let external: TranscriptDemand | undefined, version = 0, stopped = false;
   const indexed = new Set<string>();
@@ -247,9 +271,11 @@ export function createSession(
     // session. Keep its borrowed ports alive; their own generation fences
     // handle the reconnect. Retire them only when this selection actually ends.
     if (!selected || selected.metadataOnly || data?.deleted) {
+      const hadModels = !!models || !!catalog;
       models?.dispose();
       models = undefined;
       releaseCatalog();
+      if (hadModels) bumpCatalog();
     }
     const preview = !ready && selected && !selected.metadataOnly &&
         !data?.deleted
@@ -283,11 +309,24 @@ export function createSession(
     }
     resource?.selected(!!ready);
     let folderChanged = false;
-    if (ready && data?.directory && data.directory !== catalogPath) {
-      releaseCatalog();
-      catalog = catalogs?.(selected!, data.directory);
-      catalogPath = data.directory;
-      folderChanged = true;
+    if (ready && data?.directory) {
+      const desiredKey = sessionCatalogBindingKey(!!catalogs, data);
+      if (desiredKey !== catalogKey) {
+        if (catalog) {
+          releaseCatalog();
+          catalog = catalogs?.(selected!, data.directory);
+          catalogKey = sessionCatalogBindingKey(!!catalog, data);
+          folderChanged = true;
+        } else {
+          const nextCatalog = catalogs?.(selected!, data.directory);
+          const nextKey = sessionCatalogBindingKey(!!nextCatalog, data);
+          if (nextKey !== catalogKey) {
+            catalog = nextCatalog;
+            catalogKey = nextKey;
+            folderChanged = true;
+          }
+        }
+      }
     }
     if (ready && (!models || folderChanged)) {
       const target = selected!, sidecar = connection(target.sidecarId);
@@ -340,6 +379,10 @@ export function createSession(
         }),
       );
       models.connect();
+      if (catalog) {
+        void catalog.directory.warm(["models"]).catch(() => {});
+      }
+      bumpCatalog();
     }
     sync();
   };
@@ -370,9 +413,11 @@ export function createSession(
     resource?.selected(false);
     release = undefined;
     resource = undefined;
+    const hadModels = !!models || !!catalog;
     models?.dispose();
     models = undefined;
     releaseCatalog();
+    if (hadModels) bumpCatalog();
     selected = value;
     // The shell replaces scope demand through its binding; standalone consumers use a selected scope.
     if (external) external = { ...external, selected: value };
@@ -388,14 +433,17 @@ export function createSession(
     },
     get models() {
       void store.state.selection;
+      void catalogClock.state.revision;
       return models;
     },
     get directoryCatalog() {
       void store.state.selection;
+      void catalogClock.state.revision;
       return catalog?.directory;
     },
     get frecencyCatalog() {
       void store.state.selection;
+      void catalogClock.state.revision;
       return catalog?.frecency;
     },
     subscribe: store.subscribe,
@@ -422,7 +470,13 @@ export function createSession(
       if (frame.t === "index.snapshot" || frame.t === "index.patch") {
         const reduced = metadataChanges?.(server);
         const changes = reduced?.revision === frame.rev ? reduced : undefined;
-        if (!changes || changes.structural) bind();
+        const catalogChanged = selected?.sidecarId === server &&
+          sessionCatalogBindingKey(
+              !!catalogs,
+              entry(selected.sidecarId, selected.sessionID),
+            ) !==
+            catalogKey;
+        if (!changes || changes.structural || catalogChanged) bind();
         else if (
           selected?.sidecarId === server &&
           changes.ids.includes(selected.sessionID)

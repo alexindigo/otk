@@ -122,6 +122,34 @@ export function kindFailure(
   return read;
 }
 
+/** Merge active demands and failed demand records across a reconnect/rewatch,
+ * promoting `"consumer"` over `"warm"` when both intents exist for a kind. */
+export function collectReconnectDemands(
+  demands: ReadonlyMap<
+    keyof DirectoryCatalogKinds,
+    { intent: CatalogDemandIntent }
+  >,
+  readFailures: ReadonlyMap<
+    keyof DirectoryCatalogKinds,
+    { operation: "demand" | "refresh"; intent?: CatalogDemandIntent }
+  >,
+): Array<readonly [keyof DirectoryCatalogKinds, CatalogDemandIntent]> {
+  const merged = new Map<keyof DirectoryCatalogKinds, CatalogDemandIntent>();
+  const add = (
+    kind: keyof DirectoryCatalogKinds,
+    intent: CatalogDemandIntent,
+  ) => {
+    const existing = merged.get(kind);
+    if (!existing || intent === "consumer") merged.set(kind, intent);
+  };
+  for (const [kind, value] of demands) add(kind, value.intent);
+  for (const [kind, failure] of readFailures) {
+    if (failure.operation !== "demand") continue;
+    add(kind, failure.intent ?? "warm");
+  }
+  return [...merged];
+}
+
 export function createDirectoryCatalogs(o: {
   watch(
     directory: string,
@@ -346,9 +374,7 @@ export function createDirectoryCatalogs(o: {
     r.current.watchFailure = undefined;
     r.controller.abort();
     r.controller = new AbortController();
-    const demands = [...r.demands].map(([kind, value]) =>
-      [kind, value.intent] as const
-    );
+    const demands = collectReconnectDemands(r.demands, r.readFailures);
     r.demands.clear();
     r.readFailures.clear();
     r.refreshes.clear();
