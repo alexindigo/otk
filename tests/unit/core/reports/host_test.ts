@@ -1318,6 +1318,7 @@ Deno.test("contract hosting: deferred providers make a start-bound attempt and o
                   description: "External",
                   state: "signed-out",
                   lastGood: "signed-in",
+                  signOut: true,
                 },
               },
               { kind: "future", label: "Future" },
@@ -1414,6 +1415,9 @@ Deno.test("contract hosting: deferred providers make a start-bound attempt and o
     }),
     ["key", "oauth", "command", "external", "external"],
   );
+  const external = row.methods[3];
+  assert(external.kind === "external");
+  assertEquals(external.source?.signOut, undefined);
   const method = row.methods[4];
   assert(method.kind === "external");
   assertEquals(method.source?.reason, "Requires a newer OTK");

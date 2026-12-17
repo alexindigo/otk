@@ -305,6 +305,41 @@ export function registerProviders(
       return null;
     },
   });
+  rpc.register("providers.tool.signOut", {
+    legacyCapability: "externalTools",
+    execution: effect(),
+    params: (p) => ({ ...dialogSelector(p), toolID: text(p, "toolID")! }),
+    async handler(ctx, { toolID, ...selector }) {
+      const { target, check } = await providerDialog(ctx, selector);
+      const tools = capability(target, "externalTools");
+      if (!tools.signOut) {
+        throw new OperationFailure(
+          "rejected",
+          "providers.tool.signOut",
+          undefined,
+          { reason: "This tool cannot sign out from Settings." },
+        );
+      }
+      await ctx.execution?.beforeEffect();
+      check();
+      try {
+        const pending = tools.signOut(toolID, ctx.execution?.signal);
+        await (ctx.execution?.wait?.(pending) ?? pending);
+      } catch (cause) {
+        if (cause instanceof OperationFailure) throw cause;
+        throw new OperationFailure(
+          "rejected",
+          "providers.tool.signOut",
+          undefined,
+          {
+            reason:
+              "Could not sign out of this tool. Check its status and try again.",
+          },
+        );
+      }
+      return null;
+    },
+  });
   rpc.register("providers.watch", {
     legacyCapability: "providers",
     params: instanceSelector,

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { HarnessInstance, ProviderIntegration } from "@otk/protocol";
+import type {
+  ExternalToolRow,
+  HarnessInstance,
+  ProviderIntegration,
+} from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { Frame } from "../../fixtures/wire.ts";
@@ -26,14 +30,17 @@ const provider: ProviderIntegration = {
   }],
 };
 
-async function fixture(page: Page) {
+async function fixture(page: Page, externalTools = false) {
   const target: HarnessInstance = {
     id: "host",
     label: "Host",
     kind: "external",
     version: "fake",
     status: "connected",
-    capabilities: ["providers"],
+    capabilities: externalTools
+      ? ["providers", "externalTools"]
+      : ["providers"],
+    providerGeneration: "fixture-generation",
   };
   const requests: {
     method: string;
@@ -78,8 +85,14 @@ async function fixture(page: Page) {
   return {
     changed: () => changed(),
     async take(method: string) {
-      await expect.poll(() => requests[0]?.method).toBe(method);
-      const { params, settle } = requests.shift()!;
+      const index = () =>
+        externalTools
+          ? requests.findIndex((request) => request.method === method)
+          : requests[0]?.method === method
+          ? 0
+          : -1;
+      await expect.poll(index).toBeGreaterThanOrEqual(0);
+      const [{ params, settle }] = requests.splice(index(), 1);
       return {
         params,
         ok: (result: unknown) => settle({ ok: true, result }),
@@ -360,6 +373,171 @@ test("transport.external-provider-keeps-reference-and-reports-source-state", {
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await expect(row.getByText("Connected", { exact: true })).toBeVisible();
 });
+
+test("transport.standalone-tool-sign-out-and-switch-wait-for-updated-status", {
+  tag: ["@transport", "@isolated"],
+}, async ({ isolatedState, page }) => {
+  const rpc = await fixture(page, true);
+  const panel = await settings(page, isolatedState.url);
+  const signedIn: ExternalToolRow = {
+    id: "fixture-tool",
+    name: "Example CLI",
+    source: {
+      description: "Uses the CLI's own sign-in.",
+      state: "signed-in",
+      signIn: true,
+      signOut: true,
+    },
+  };
+  const signedOut: ExternalToolRow = {
+    ...signedIn,
+    source: { ...signedIn.source, state: "signed-out" },
+  };
+  (await rpc.take("providers.list")).ok([]);
+  (await rpc.take("providers.tools")).ok([signedIn]);
+  const row = panel.getByRole("article", { name: signedIn.name });
+  const actions = row.getByRole("button", {
+    name: `Tool actions for ${signedIn.name}`,
+  });
+  const signIn = row.getByRole("button", { name: "Sign in", exact: true });
+
+  await actions.click();
+  await page.getByRole("menuitem", { name: "Sign out", exact: true }).click();
+  const confirm = page.getByRole("dialog", {
+    name: `Sign out: ${signedIn.name}`,
+  });
+  await expect(
+    confirm.getByText(/Your conversation history will not be deleted/),
+  )
+    .toBeVisible();
+  await confirm.getByRole("button", { name: "Sign out", exact: true }).click();
+  const logout = await rpc.take("providers.tool.signOut");
+  expect(logout.params).toMatchObject({
+    generation: "fixture-generation",
+    toolID: signedIn.id,
+  });
+  await page.keyboard.press("Escape");
+  await expect(confirm).toBeVisible();
+  logout.ok(null);
+  (await rpc.take("providers.list")).ok([]);
+  (await rpc.take("providers.tools")).ok([signedOut]);
+  await expect(confirm).toBeHidden();
+  await expect(signIn).toBeVisible();
+
+  rpc.changed();
+  (await rpc.take("providers.list")).ok([]);
+  (await rpc.take("providers.tools")).ok([signedIn]);
+  await actions.click();
+  await page.getByRole("menuitem", { name: "Switch account", exact: true })
+    .click();
+  const switching = page.getByRole("dialog", {
+    name: `Switch account: ${signedIn.name}`,
+  });
+  await switching.getByRole("button", { name: "Switch account", exact: true })
+    .click();
+  (await rpc.take("providers.tool.signOut")).ok(null);
+  (await rpc.take("providers.list")).ok([]);
+  const tools = await rpc.take("providers.tools");
+  await expect(switching).toBeVisible();
+  tools.ok([signedOut]);
+  const login = await rpc.take("providers.start");
+  expect(login.params).toMatchObject({ kind: "tool", toolID: signedIn.id });
+  await expect(
+    page.getByRole("dialog", { name: `Sign in to ${signedIn.name}` }),
+  )
+    .toBeVisible();
+  login.ok(null);
+  (await rpc.take("providers.list")).ok([]);
+  (await rpc.take("providers.tools")).ok([signedOut]);
+});
+
+test(
+  "transport.provider-backed-tool-offers-account-actions-in-settings-and-connect",
+  {
+    tag: ["@transport", "@isolated"],
+  },
+  async ({ isolatedState, page }) => {
+    const rpc = await fixture(page);
+    const method = {
+      kind: "external" as const,
+      id: "external-login",
+      label: "Example CLI",
+      source: {
+        toolID: "fixture-tool",
+        description: "Uses the CLI's own sign-in.",
+        state: "signed-in" as const,
+        signIn: true,
+        signOut: true,
+      },
+    };
+    const external: ProviderIntegration = {
+      ...provider,
+      methods: [method],
+      connections: [{
+        kind: "credential",
+        id: "fixture-reference",
+        label: "Saved reference",
+        method: method.id,
+        needsAuth: false,
+      }],
+    };
+    const panel = await settings(page, isolatedState.url);
+    (await rpc.take("providers.list")).ok([external]);
+    const actions = panel.getByRole("button", {
+      name: `Provider actions for ${external.name}`,
+    });
+    const connect = page.getByRole("dialog", {
+      name: `Connect ${external.name}`,
+    });
+    await actions.click();
+    await expect(page.getByRole("menuitem", { name: "Sign out", exact: true }))
+      .toBeVisible();
+    await page.getByRole("menuitem", { name: "Connect another account" })
+      .click();
+    await expect(
+      connect.getByRole("button", { name: "Switch account", exact: true }),
+    ).toBeVisible();
+    await connect.getByRole("button", { name: "Sign out", exact: true })
+      .click();
+    const confirm = page.getByRole("dialog", {
+      name: `Sign out: ${method.label}`,
+    });
+    await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(confirm).toBeHidden();
+
+    await actions.click();
+    await page.getByRole("menuitem", { name: "Switch account", exact: true })
+      .click();
+    const switching = page.getByRole("dialog", {
+      name: `Switch account: ${method.label}`,
+    });
+    await switching.getByRole("button", { name: "Switch account", exact: true })
+      .click();
+    const logout = await rpc.take("providers.tool.signOut");
+    expect(logout.params).toMatchObject({
+      generation: "fixture-generation",
+      toolID: method.source.toolID,
+    });
+    logout.ok(null);
+    (await rpc.take("providers.list")).ok([{
+      ...external,
+      methods: [{
+        ...method,
+        source: { ...method.source, state: "signed-out" },
+      }],
+      connections: [{ ...external.connections[0], needsAuth: true }],
+    }]);
+    await expect(connect.getByRole("button", { name: "Sign in", exact: true }))
+      .toBeVisible();
+    await expect(connect.getByRole("button", { name: "Sign out", exact: true }))
+      .toHaveCount(0);
+    await connect.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(
+      panel.getByRole("article", { name: external.name })
+        .getByText("Sign-in needed", { exact: true }),
+    ).toBeVisible();
+  },
+);
 
 test("transport.sign-in-output-shares-link-menu", {
   tag: ["@transport", "@isolated"],
