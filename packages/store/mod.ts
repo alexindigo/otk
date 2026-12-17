@@ -144,6 +144,7 @@ export {
   type SigningKeyRecord,
   signingMigrations,
   type SigningSourceRecord,
+  type SigningSshHostRecord,
   SigningStore,
 } from "./features/signing.ts";
 export * from "./features/catalog-snapshots.ts";
