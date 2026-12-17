@@ -140,6 +140,16 @@ export interface ComposerSelection {
   ): Promise<void>;
 }
 
+/** Resolve the composer's currently active directory catalog lease, falling back to the initial lease. */
+export function resolveActiveDirectoryCatalog(
+  options: Pick<
+    ComposerSelectionOptions,
+    "activeDirectoryCatalog" | "directoryCatalog"
+  >,
+): DirectoryCatalogLease | undefined {
+  return options.activeDirectoryCatalog?.() ?? options.directoryCatalog;
+}
+
 /** Session-owned next-prompt data and intents, independent of UI and transport. */
 export function createComposerSelection(
   options: ComposerSelectionOptions,
@@ -174,7 +184,7 @@ export function createComposerSelection(
   const store = (options.factory ?? createState)({ revision: 0 });
   const state: ComposerSelectionState = {
     get pending() {
-      const directory = options.directoryCatalog?.state;
+      const directory = resolveActiveDirectoryCatalog(options)?.state;
       return catalogPending(state.agents) || catalogPending(state.models) ||
         (state.connected && !!directory && !directory.catalog &&
           !directory.watchFailure);
@@ -355,20 +365,42 @@ export function createComposerSelection(
     },
     openAgents() {
       connect();
+      const active = resolveActiveDirectoryCatalog(options);
+      if (active && active !== options.directoryCatalog) {
+        if (active.state.catalog?.values.agents?.value === undefined) {
+          void active.ready("agents").catch(() => {});
+        }
+        return;
+      }
       if (state.agents.tag === "first-loading") void agents.settle();
     },
     openModels() {
       connect();
+      const active = resolveActiveDirectoryCatalog(options);
+      if (active && active !== options.directoryCatalog) {
+        if (active.state.catalog?.values.models?.value === undefined) {
+          void active.ready("models").catch(() => {});
+        }
+        return;
+      }
       // A complete publication is usable throughout its refresh. Only the
       // first publication needs consumer promotion; opening never joins I/O.
       if (state.models.tag === "first-loading") void models.settle();
     },
     refreshAgents() {
       connect();
+      const active = resolveActiveDirectoryCatalog(options);
+      if (active && active !== options.directoryCatalog) {
+        return active.refresh("agents");
+      }
       return agents.refresh();
     },
     refreshModels() {
       connect();
+      const active = resolveActiveDirectoryCatalog(options);
+      if (active && active !== options.directoryCatalog) {
+        return active.refresh("models");
+      }
       return models.refresh();
     },
     selection,

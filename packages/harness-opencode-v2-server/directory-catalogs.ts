@@ -51,6 +51,7 @@ interface KindState {
   work?: Promise<unknown>;
   intent: CatalogDemandIntent;
   demanded?: boolean;
+  subscriberDemanded?: boolean;
   acquisition?: AbortController;
   promotion?: AbortController;
 }
@@ -73,11 +74,29 @@ interface Resource {
   fileController: AbortController;
 }
 
+/** Decide whether a directory catalog kind transition should publish to subscribers. */
+export function shouldPublishCatalogKind(
+  kind: keyof DirectoryCatalogKinds,
+  state: {
+    fileObservers: number;
+    subscriptions: number;
+    subscriberDemanded?: boolean;
+  },
+): boolean {
+  if (kind !== "files") return true;
+  return state.fileObservers > 0 ||
+    (state.subscriptions > 0 && state.subscriberDemanded === true);
+}
+
 function shouldPublishKind(
   resource: Resource,
   kind: keyof DirectoryCatalogKinds,
 ): boolean {
-  return kind !== "files" || resource.fileObservers > 0;
+  return shouldPublishCatalogKind(kind, {
+    fileObservers: resource.fileObservers,
+    subscriptions: resource.subscriptions,
+    subscriberDemanded: resource.kinds.get(kind)?.subscriberDemanded,
+  });
 }
 export interface CatalogLease {
   snapshot(): DirectoryCatalog;
@@ -332,7 +351,12 @@ export class DirectoryCatalogs {
         this.invalidate(directory, selected);
         await detached(
           Promise.all(
-            selected.map((kind) => read(kind, "consumer")),
+            selected.map((kind) =>
+              kind === "files" && value.subscriptions > 0 &&
+                value.fileObservers === 0
+                ? this.#get(value, kind, "consumer", true)
+                : read(kind, "consumer")
+            ),
           ),
           signal,
         );
@@ -343,7 +367,18 @@ export class DirectoryCatalogs {
         for (const listener of listeners) value.listeners.delete(listener);
         listeners.clear();
         if (files) this.#releaseFiles(value, observe);
-        if (subscription) value.subscriptions--;
+        if (
+          subscription && --value.subscriptions === 0 && value.fileRefs === 0
+        ) {
+          const fileItem = value.kinds.get("files");
+          if (fileItem?.subscriberDemanded) {
+            value.filesRevision = Math.max(
+              value.filesRevision,
+              fileItem.state.revision + 1,
+            );
+            value.kinds.delete("files");
+          }
+        }
         if (--value.refs === 0) this.#retire(value);
       },
     };
@@ -368,8 +403,13 @@ export class DirectoryCatalogs {
       await detached(
         Promise.all(
           demand.kinds.map((kind) =>
-            kind !== "files" && resource?.subscriptions
-              ? this.#get(resource, kind, demand.intent)
+            resource?.subscriptions
+              ? this.#get(
+                resource,
+                kind,
+                demand.intent,
+                kind === "files" ? true : undefined,
+              )
               : lease.get(kind, signal, demand.intent)
           ),
         ),
@@ -487,6 +527,7 @@ export class DirectoryCatalogs {
     resource: Resource,
     kind: K,
     intent?: CatalogDemandIntent,
+    subscriberDemanded?: boolean,
   ): Promise<DirectoryCatalogKinds[K]> {
     const contribution: Acquire<K> | { read: Acquire<K> } | undefined =
       this.#contributions[kind];
@@ -526,6 +567,7 @@ export class DirectoryCatalogs {
       else item.acquisition?.abort(promoted);
     }
     item.demanded = true;
+    if (subscriberDemanded) item.subscriberDemanded = true;
     if (
       kind === "files" && intent && !item.work && resource.observation?.degraded
     ) {

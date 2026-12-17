@@ -159,6 +159,19 @@ function definitiveRejection(error: unknown): error is OperationFailure {
 }
 
 /** Server-owned approvals, independent of browser connections/subscriptions. */
+/** Decide whether late-admitted index rows include entries not yet published in this socket's approvals snapshot. */
+export function hasUnpublishedApprovalEntries(
+  current: ReadonlySet<string>,
+  published: ReadonlySet<string>,
+  rows?: readonly string[],
+): boolean {
+  const candidates = rows ?? current;
+  for (const id of candidates) {
+    if (current.has(id) && !published.has(id)) return true;
+  }
+  return false;
+}
+
 export class PermissionFeature implements FrameSource {
   // Standalone feature consumers supply an already-usable capability. Application
   // composition supplies the initial connecting state before starting the native.
@@ -237,23 +250,86 @@ export class PermissionFeature implements FrameSource {
     _id: string,
     entries: () => ReadonlySet<string>,
   ): FrameSource {
-    return {
-      snapshot: () => ({
+    const listeners = new Set<(frame: ServerFrame) => void>();
+    let publishedEntries = new Set<string>();
+    let publishedSelected: string | undefined;
+    const capture = (
+      currentEntries: ReadonlySet<string>,
+      selected?: string,
+    ) => {
+      publishedEntries = new Set(currentEntries);
+      publishedSelected = selected;
+    };
+    const emitCurrent = () => {
+      if (!listeners.size) return;
+      const currentView = view();
+      const currentEntries = entries();
+      const frame: ServerFrame = {
         t: "approvals",
-        approvals: this.#scoped(this.get(), view(), entries()),
-      }),
-      listen: (listener) =>
-        this.listen((frame) => {
+        approvals: this.#scoped(this.get(), currentView, currentEntries),
+      };
+      capture(currentEntries, currentView.selected);
+      for (const listener of [...listeners]) listener(frame);
+    };
+    return {
+      snapshot: () => {
+        const currentView = view();
+        const currentEntries = entries();
+        capture(currentEntries, currentView.selected);
+        return {
+          t: "approvals",
+          approvals: this.#scoped(this.get(), currentView, currentEntries),
+        };
+      },
+      entriesChanged: (rows) => {
+        const currentEntries = entries();
+        const currentSelected = view().selected;
+        if (
+          hasUnpublishedApprovalEntries(
+            currentEntries,
+            publishedEntries,
+            rows,
+          ) ||
+          currentSelected !== publishedSelected
+        ) {
+          emitCurrent();
+        }
+      },
+      viewChanged: () => {
+        const currentEntries = entries();
+        const currentSelected = view().selected;
+        if (
+          currentSelected !== publishedSelected ||
+          hasUnpublishedApprovalEntries(currentEntries, publishedEntries)
+        ) {
+          emitCurrent();
+        }
+      },
+      listen: (listener) => {
+        listeners.add(listener);
+        const stop = this.listen((frame) => {
           if (frame.t === "approvals") {
+            const currentView = view();
+            const currentEntries = entries();
+            capture(currentEntries, currentView.selected);
             listener({
               ...frame,
-              approvals: this.#scoped(frame.approvals, view(), entries()),
+              approvals: this.#scoped(
+                frame.approvals,
+                currentView,
+                currentEntries,
+              ),
             });
           } else if (frame.t === "approval.activity") {
             const sessions = frame.sessions.filter((id) => entries().has(id));
             if (sessions.length) listener({ ...frame, sessions });
           }
-        }),
+        });
+        return () => {
+          listeners.delete(listener);
+          stop();
+        };
+      },
     };
   }
   #listeners = new Set<(frame: ServerFrame) => void>();

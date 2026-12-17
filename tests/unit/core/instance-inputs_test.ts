@@ -167,7 +167,11 @@ test("equal native input IDs route by their issued owner, and location forms agg
     a.clear();
     a.sink().connection("connected");
     const reconnected = await feature.snapshot();
-    assertEquals(reconnected, { t: "forms.pending", requests: [fb] });
+    if (reconnected.t !== "forms.pending") {
+      throw new Error("Expected form inventory");
+    }
+    assertEquals(reconnected.requests, [fb]);
+    assertEquals((reconnected.revision ?? 0) > (frame.revision ?? 0), true);
     assertEquals(feature.locations(), { "/shared": 1 });
     await rpc.dispatch("form.cancel", { requestID: fb.id });
     await rpc.dispatch("question.reject", { requestID: qa.id });

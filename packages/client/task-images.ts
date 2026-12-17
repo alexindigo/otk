@@ -45,6 +45,34 @@ export interface TaskImages {
   dispose(): void;
 }
 
+export type TaskImagesListAction =
+  | { kind: "empty" }
+  | { kind: "unsupported" }
+  | { kind: "ready" }
+  | { kind: "follow-up"; delayMs: number };
+
+/** Classify task-image list settlement and bounded follow-up scheduling when coverage is incomplete. */
+export function classifyTaskImagesList(
+  groups: readonly Pick<ImageGroup, "unsupported" | "complete" | "items">[],
+  followUpAttempt: number,
+  maxFollowUps: number,
+  followUpDelayMs: number,
+): TaskImagesListAction {
+  if (groups.length === 0) return { kind: "empty" };
+  if (groups.every((g) => g.unsupported)) return { kind: "unsupported" };
+  if (groups.some((g) => !g.complete)) {
+    if (followUpAttempt < maxFollowUps) {
+      return { kind: "follow-up", delayMs: followUpDelayMs };
+    }
+    return groups.some((g) => g.items.length > 0)
+      ? { kind: "ready" }
+      : { kind: "empty" };
+  }
+  return groups.some((g) => g.items.length > 0)
+    ? { kind: "ready" }
+    : { kind: "empty" };
+}
+
 /** Paged image metadata only. It never acquires or subscribes to transcript bodies. */
 type ImageRead = (
   input: Input,
@@ -54,12 +82,16 @@ export function createTaskImages(
   options:
     & {
       factory?: StateFactory;
+      followUpDelayMs?: number;
+      maxFollowUps?: number;
     }
     & ({ read: ImageRead; rpc?: never } | {
       rpc: Pick<Rpc, "call">;
       read?: never;
     }),
 ): TaskImages {
+  const followUpDelayMs = options.followUpDelayMs ?? 250;
+  const maxFollowUps = options.maxFollowUps ?? 10;
   const readPage: ImageRead = options.read ??
     ((input, signal) => options.rpc!.call("images.list", input, signal));
   const binding = (options.factory ?? createState)({ revision: 0 });
@@ -80,6 +112,14 @@ export function createTaskImages(
     members: readonly ImageMember[] = [],
     closed = false;
   let inflight: Promise<void> | undefined, refreshAgain = false;
+  let followUpTimer: ReturnType<typeof setTimeout> | undefined;
+  let followUpAttempt = 0;
+  const clearFollowUp = () => {
+    if (followUpTimer !== undefined) {
+      clearTimeout(followUpTimer);
+      followUpTimer = undefined;
+    }
+  };
   const order = (groups: ImageGroup[]) =>
     groups.sort((a, b) =>
       compareDiscovery(
@@ -118,11 +158,13 @@ export function createTaskImages(
   function load(next = members, reset = false, retry?: Input[]): Promise<void> {
     if (closed) return Promise.resolve();
     members = next;
+    clearFollowUp();
     if (reset) {
       scope.abort();
       scope = new AbortController();
       inflight = undefined;
       refreshAgain = false;
+      followUpAttempt = 0;
       publish({ selected: undefined });
     }
     if (inflight) {
@@ -156,17 +198,29 @@ export function createTaskImages(
             ...(keep ? { items: old.items, next: old.next } : {}),
           }];
         }));
-        replaceGroups(
+        const action = classifyTaskImagesList(
           groups,
-          groups.length > 0 && groups.every((g) => g.unsupported)
-            ? { tag: "unsupported" }
-            : groups.some((g) => !g.complete)
-            ? { tag: "loading", value: groups }
-            : {
-              tag: groups.some((g) => g.items.length > 0) ? "ready" : "empty",
-              value: groups,
-            },
+          followUpAttempt,
+          maxFollowUps,
+          followUpDelayMs,
         );
+        if (action.kind === "follow-up") {
+          replaceGroups(groups, { tag: "loading", value: groups });
+          followUpAttempt++;
+          clearFollowUp();
+          followUpTimer = setTimeout(() => {
+            followUpTimer = undefined;
+            if (!closed && !signal.aborted) void load(members, false);
+          }, action.delayMs);
+        } else {
+          followUpAttempt = 0;
+          replaceGroups(
+            groups,
+            action.kind === "unsupported"
+              ? { tag: "unsupported" }
+              : { tag: action.kind, value: groups },
+          );
+        }
       } catch (error) {
         if (signal.aborted) return;
         const outcome: ReadState<ImageGroup[]> = {
@@ -272,6 +326,12 @@ export function createTaskImages(
         members.map((m) => m.id).join("\n");
       members = next;
       if (changed) return load(next, true);
+      if (next.length === 0 && value.list.tag === "loading") {
+        clearFollowUp();
+        followUpAttempt = 0;
+        replaceGroups([], { tag: "empty", value: [] });
+        return;
+      }
       if (!value.list.value) return;
       replaceGroups(
         rows().flatMap((g) => {
@@ -350,6 +410,7 @@ export function createTaskImages(
     },
     dispose() {
       closed = true;
+      clearFollowUp();
       scope.abort();
     },
   };

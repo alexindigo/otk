@@ -10,6 +10,7 @@ import {
   type TargetUpsertInput,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
+import { createWelcomeEpochWaiters } from "./welcome-waiters.ts";
 
 type Receipt = { revision: number };
 
@@ -221,13 +222,14 @@ export function createTargets(ports: TargetsPorts): Targets {
     draft: emptyTargetDraft(),
     loading: false,
   });
-  const waiters = new Set<{ revision: number; finish(): void }>();
+  const waiters = createWelcomeEpochWaiters();
 
   function receive(frame: ServerFrame): void {
     if (frame.t === "welcome") {
       update(function reset(draft) {
         delete draft.frame;
       });
+      waiters.onWelcome();
       return;
     }
     if (
@@ -236,11 +238,7 @@ export function createTargets(ports: TargetsPorts): Targets {
     update(function publish(draft) {
       draft.frame = frame;
     });
-    for (const waiter of waiters) {
-      if (frame.revision < waiter.revision) continue;
-      waiters.delete(waiter);
-      waiter.finish();
-    }
+    waiters.notify(frame.revision);
   }
 
   async function refresh(): Promise<void> {
@@ -270,13 +268,10 @@ export function createTargets(ports: TargetsPorts): Targets {
     update(function admit(draft) {
       draft.changes[key] = optimistic;
     });
+    const startedEpoch = waiters.epoch();
     try {
       const { revision } = await effect(input);
-      if ((state.frame?.revision ?? 0) < revision) {
-        const settled = Promise.withResolvers<void>();
-        waiters.add({ revision, finish: settled.resolve });
-        await settled.promise;
-      }
+      await waiters.wait(startedEpoch, revision, state.frame?.revision ?? 0);
       return true;
     } finally {
       update(function settle(draft) {
@@ -368,8 +363,7 @@ export function createTargets(ports: TargetsPorts): Targets {
   }
 
   function stop(): void {
-    for (const waiter of waiters) waiter.finish();
-    waiters.clear();
+    waiters.stop();
   }
 
   return {

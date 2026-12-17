@@ -3,6 +3,7 @@ import {
   type CapabilityName,
   type CommandOption,
   createCatalogCodecs,
+  type HarnessState,
   LEGACY_CATALOG_INSTANCE,
   type PublicFailure,
   type ServerFrame,
@@ -75,6 +76,24 @@ function catalogDiagnostic(cause: unknown): void {
   console.warn("Catalog read failed", cause);
 }
 
+/** Record latest per-instance harness states and return keys that transitioned into connected. */
+export function harnessReconnectCatalogTargets(
+  entries: readonly (readonly [string, HarnessState])[],
+  previousStates: Map<string, HarnessState>,
+): string[] {
+  const reconnected: string[] = [];
+  for (const [key, next] of entries) {
+    const previous = previousStates.get(key);
+    previousStates.set(key, next);
+    if (
+      previous !== undefined && previous !== "connected" && next === "connected"
+    ) {
+      reconnected.push(key);
+    }
+  }
+  return reconnected;
+}
+
 export function createServerCatalogs(o: {
   factory: StateFactory;
   index: Pick<ClientIndex, "getMetadata">;
@@ -99,6 +118,7 @@ export function createServerCatalogs(o: {
       r.value++;
     });
   const catalogs = new Map<string, Map<string, ClientDirectoryCatalogs>>();
+  const harnessStates = new Map<string, Map<string, HarnessState>>();
   const frecencies = new Map<
     string,
     ReturnType<typeof createFrecencyCatalogs>
@@ -228,8 +248,42 @@ export function createServerCatalogs(o: {
     },
     receive(id: string, frame: ServerFrame) {
       const partition = catalogs.get(id);
+      let states = harnessStates.get(id);
+      if (!states) harnessStates.set(id, states = new Map());
       if (frame.t === "welcome") {
+        states.clear();
+        const initialHarness = server(id)?.harness;
+        if (initialHarness) states.set(LEGACY_CATALOG_INSTANCE, initialHarness);
+        for (const item of frame.roster?.instances ?? []) {
+          states.set(item.id, item.status);
+        }
         for (const owner of partition?.values() ?? []) owner.receive(frame);
+      } else if (frame.t === "harness") {
+        const updates: Array<readonly [string, HarnessState]> = [];
+        if (frame.target) {
+          updates.push([frame.target.id, frame.target.status]);
+        } else {
+          updates.push([LEGACY_CATALOG_INSTANCE, frame.state]);
+          const roster = server(id)?.roster;
+          if (roster) {
+            for (const item of roster.instances) {
+              updates.push([item.id, item.status]);
+            }
+          }
+        }
+        const reconnected = new Set(
+          harnessReconnectCatalogTargets(updates, states),
+        );
+        for (const [key, next] of updates) {
+          const owner = partition?.get(key);
+          if (!owner) continue;
+          if (
+            reconnected.has(key) ||
+            (next === "connected" && owner.hasWatchFailure?.())
+          ) {
+            owner.reconnect?.();
+          }
+        }
       } else if (
         frame.t === "catalog.snapshot" || frame.t === "catalog.chunk"
       ) {
@@ -244,6 +298,7 @@ export function createServerCatalogs(o: {
     remove(id: string) {
       for (const owner of catalogs.get(id)?.values() ?? []) owner.stop();
       catalogs.delete(id);
+      harnessStates.delete(id);
       frecencies.get(id)?.stop();
       frecencies.delete(id);
     },
@@ -262,6 +317,7 @@ export function createServerCatalogs(o: {
       }
       for (const owner of frecencies.values()) owner.stop();
       catalogs.clear();
+      harnessStates.clear();
       frecencies.clear();
     },
   };

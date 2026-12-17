@@ -55,6 +55,7 @@ import { DigestProgress } from "./progress.ts";
 import { diagnosticsLog } from "../diagnostics-log.ts";
 import { openProviderArea, providerAreaPath } from "./provider-area.ts";
 import { ReaderExecution, resolveReader } from "./reader-execution.ts";
+import { decideManagedInitialScanSettlement } from "./reader-settlement.ts";
 import { openInstanceStorage } from "./reader-storage.ts";
 import { readerReadCodec } from "./reader-read-codec.ts";
 import { sessionFactToMetadata } from "../reports/bridge.ts";
@@ -94,6 +95,13 @@ let contractReader: ReaderExecution | undefined;
 let startReaderInventory: ((readyEdge?: boolean) => void) | undefined;
 let readerInventoryLifetime: AbortController | undefined;
 let readerReady = false;
+let readerInitialRetryTimer: ReturnType<typeof setTimeout> | undefined;
+function clearReaderInitialRetry(): void {
+  if (readerInitialRetryTimer !== undefined) {
+    clearTimeout(readerInitialRetryTimer);
+    readerInitialRetryTimer = undefined;
+  }
+}
 let helperOnMessages = false;
 let readerMembers: ReadonlySet<string>;
 let readerStorage: ReturnType<typeof openInstanceStorage> | undefined;
@@ -889,6 +897,8 @@ async function start(
     let terminalsComplete = false;
     let discoveryScan = false;
     let readerWake = 0, readerDrained = 0;
+    let initialRetryAttempt = 0;
+    const maxInitialRetries = 3;
     contractReader = new ReaderExecution(
       resolveReader([{
         name: selected.key,
@@ -1029,7 +1039,9 @@ async function start(
       const admitted = connection;
       const wake = readerWake;
       const startup = initialScan;
+      clearReaderInitialRetry();
       let failed = false;
+      let scanDone = false;
       void scheduler!.execute(
         (signal, turn) =>
           execution.run({ signal, turn }, async () => {
@@ -1076,6 +1088,7 @@ async function start(
                 await yieldChunk(signal);
               }
               if (page.done) {
+                scanDone = true;
                 return;
               }
             }
@@ -1097,22 +1110,51 @@ async function start(
         if (readerInventoryLifetime === owner) {
           readerInventoryLifetime = undefined;
         }
-        // A disconnected generation is never resumed; start a fresh drain if a
-        // readiness-only reconnect arrived while this aborted owner was unwinding.
-        if (!signal.aborted && !failed) {
-          if (startup && terminalsComplete) {
-            initialScan = false;
-            post({
-              t: "reader.initial.complete",
-              run: run!,
-              id: 0,
-              connection: admitted,
-            });
-          } else if (!startup) readerDrained = wake;
-          if (!initialScan || readerWake !== wake) drainReaderInventory();
+        const settlement = decideManagedInitialScanSettlement({
+          aborted: signal.aborted,
+          lifetimeAborted: lifetime.signal.aborted,
+          readerReady,
+          failed,
+          startup,
+          done: scanDone,
+          terminalsComplete,
+          retryAttempt: initialRetryAttempt,
+          maxRetries: maxInitialRetries,
+          retryMs: policy.retryms,
+          wakeAdvanced: readerWake !== wake,
+        });
+        if (!signal.aborted && !failed && !startup) readerDrained = wake;
+        if (settlement.kind === "complete") {
+          initialScan = false;
+          initialRetryAttempt = 0;
+          post({
+            t: "reader.initial.complete",
+            run: run!,
+            id: 0,
+            connection: admitted,
+          });
+          if (readerWake !== wake) drainReaderInventory();
           scheduler?.discoveryChanged();
-        } else if (signal.aborted && readerReady && !lifetime.signal.aborted) {
+        } else if (settlement.kind === "retry") {
+          initialRetryAttempt++;
+          clearReaderInitialRetry();
+          readerInitialRetryTimer = setTimeout(
+            function retryManagedInitialScan() {
+              readerInitialRetryTimer = undefined;
+              if (
+                readerReady && !lifetime.signal.aborted &&
+                connection === admitted
+              ) {
+                drainReaderInventory();
+              }
+            },
+            settlement.delayMs,
+          );
+        } else if (settlement.kind === "drain") {
           drainReaderInventory();
+          if (!signal.aborted && !failed) scheduler?.discoveryChanged();
+        } else if (!signal.aborted && !failed) {
+          scheduler?.discoveryChanged();
         }
       });
     };
@@ -1304,6 +1346,7 @@ async function start(
   }
 }
 async function stop(message: ToWorker): Promise<void> {
+  clearReaderInitialRetry();
   clearInterval(storageTimer);
   stopStorage?.();
   clearInterval(progressTimer);
@@ -1366,6 +1409,7 @@ function handle(message: ToWorker): void {
     message.t === "reader.disconnected" || message.t === "reader.connecting"
   ) {
     readerReady = false;
+    clearReaderInitialRetry();
     readerInventoryLifetime?.abort();
     if (message.t === "reader.connecting" && message.connection > connection) {
       connection = message.connection;
