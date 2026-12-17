@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { For, Show } from "solid-js";
-import type {
-  ActionControl,
-  TargetCapabilityKey,
-  TargetFormDraft,
-  TargetSettingsView,
+import {
+  type ActionControl,
+  remaining,
+  type TargetCapabilityKey,
+  type TargetFormDraft,
+  type TargetSettingsView,
 } from "@otk/client";
 import type { FormValue, TargetScope } from "@otk/protocol";
 import ActionButton from "../components/ActionButton.tsx";
@@ -12,6 +13,8 @@ import FeedbackStatus from "../components/FeedbackStatus.tsx";
 import Form, { FormInput, FormSelect } from "../components/Form.tsx";
 import FormField from "../components/FormField.tsx";
 import { SettingsToggle } from "../components/PreferenceControls.tsx";
+import TimeText from "../components/TimeText.tsx";
+import { sidebarTime } from "../state/sidebar-time.ts";
 
 export default function TargetSettings(props: {
   settings: TargetSettingsView | undefined;
@@ -29,8 +32,10 @@ export default function TargetSettings(props: {
   cancelEditAction: ActionControl;
   onSave(): Promise<void>;
   removeAction(id: string): ActionControl;
+  destroyForkAction(id: string): ActionControl;
   onGrant(scope: TargetScope, targetID: string, granted: boolean): void;
 }) {
+  const now = sidebarTime(30_000);
   return (
     <section class="otk-project-settings" aria-label="Targets">
       <header>
@@ -114,6 +119,58 @@ export default function TargetSettings(props: {
                 )}
               </For>
             </section>
+            <Show when={settings().forks.length > 0}>
+              <section class="otk-sidecar-card" aria-label="Active forks">
+                <header>
+                  <h3>Active forks</h3>
+                </header>
+                <For
+                  each={settings().forks}
+                  keyed={(fork) => fork.id}
+                >
+                  {(fork) => (
+                    <article
+                      class="otk-sidecar-card"
+                      data-target-fork={fork().id}
+                      aria-label={fork().label}
+                    >
+                      <div class="otk-control-row">
+                        <strong class="otk-control-label">
+                          {fork().label}
+                        </strong>
+                        <span class="otk-control-label">
+                          <code>{fork().id}</code>
+                        </span>
+                        <ActionButton
+                          action={props.destroyForkAction(fork().id)}
+                          tooltip={`Destroy ephemeral fork ${fork().label}.`}
+                          busy={!settings().connected || fork().destroying}
+                          pendingLabel="Destroying..."
+                        >
+                          Destroy
+                        </ActionButton>
+                      </div>
+                      <p class="otk-muted">
+                        {fork().summaryLine}
+                        {" - "}
+                        <Show
+                          when={fork().ttlExpiresAt > now()}
+                          fallback="Expired"
+                        >
+                          Expires in{" "}
+                          <TimeText
+                            time={remaining(
+                              fork().ttlExpiresAt - now(),
+                              "minute",
+                            )}
+                          />
+                        </Show>
+                      </p>
+                    </article>
+                  )}
+                </For>
+              </section>
+            </Show>
             <section
               class="otk-sidecar-card"
               aria-label={settings().draft.editingID

@@ -296,3 +296,78 @@ Deno.test("draftFromTarget and buildUpsertInput preserve every snapshot capabili
     snapshots: { list: true, create: true, revert: false, delete: false },
   });
 });
+
+Deno.test("createTargets projects active forks with pool/provider/scope labels and dispatches destroyFork", async () => {
+  const destroyed: string[] = [];
+  const owner = createTargets({
+    connected: () => true,
+    scopes: () => targetScopeChoices([{ id: "prog-1", name: "Main" }]),
+    destroyFork(input) {
+      destroyed.push(input.id);
+      owner.receive({
+        t: "targets",
+        revision: 2,
+        providers: [providerB],
+        targets: [{
+          id: "pool-1",
+          label: "Cloud Pool",
+          provider: "fake-beta",
+          mode: "pool",
+          config: { region: "sfo3", tokenRef: "DO_TOKEN" },
+          capabilities: {},
+          revision: 1,
+          createdAt: 100,
+          updatedAt: 100,
+        }],
+        grants: [],
+        forks: [],
+      });
+      return Promise.resolve({ revision: 2 });
+    },
+  });
+
+  owner.receive({
+    t: "targets",
+    revision: 1,
+    providers: [providerB],
+    targets: [{
+      id: "pool-1",
+      label: "Cloud Pool",
+      provider: "fake-beta",
+      mode: "pool",
+      config: { region: "sfo3", tokenRef: "DO_TOKEN" },
+      capabilities: {},
+      revision: 1,
+      createdAt: 100,
+      updatedAt: 100,
+    }],
+    grants: [],
+    forks: [{
+      id: "f-a1b2c3d4e5f6",
+      poolID: "pool-1",
+      provider: "fake-beta",
+      state: "ready",
+      ownerScope: { kind: "program", id: "prog-1" },
+      label: "Feature Fork",
+      ttlExpiresAt: 500_000,
+      createdAt: 100,
+      updatedAt: 100,
+    }],
+  });
+
+  assertEquals(owner.settings?.forks.length, 1);
+  const fork = owner.settings!.forks[0];
+  assertEquals(fork.id, "f-a1b2c3d4e5f6");
+  assertEquals(fork.poolLabel, "Cloud Pool");
+  assertEquals(fork.providerLabel, "Beta Pool");
+  assertEquals(fork.ownerLabel, "Program: Main");
+  assertEquals(fork.ttlExpiresAt, 500_000);
+  assertEquals(fork.destroying, false);
+
+  const ok = await owner.destroyFork("f-a1b2c3d4e5f6");
+  assertEquals(ok, true);
+  assertEquals(destroyed, ["f-a1b2c3d4e5f6"]);
+  assertEquals(owner.settings?.forks, []);
+
+  owner.stop();
+});

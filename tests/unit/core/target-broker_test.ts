@@ -1484,3 +1484,431 @@ test("real Python otk-target CLI round-trips via broker.json + Bearer auth, v1 c
     db.close();
   }
 });
+
+function createFakePoolProvider() {
+  let seq = 0;
+  const live = new Map<
+    string,
+    {
+      readonly instanceID: string;
+      readonly installID: string;
+      readonly externalRef: string;
+      readonly workspace: string;
+      readonly destroyMeta: Record<string, unknown>;
+    }
+  >();
+  let execStarted: (() => void) | undefined;
+  let execAborted = false;
+  const provider: TargetProvider = {
+    kind: "fake-pool-vm",
+    descriptor: {
+      kind: "fake-pool-vm",
+      label: "Fake Pool VM",
+      modes: ["static", "pool"],
+      fields: [
+        {
+          key: "workspace",
+          title: "Workspace",
+          type: "string",
+          required: true,
+        },
+      ],
+      supportedCapabilities: {
+        lifecycle: { start: true, stop: true },
+      },
+    },
+    validateConfig(config) {
+      return Promise.resolve({ ...config });
+    },
+    publicConfig(config) {
+      return { workspace: config.workspace ?? "/home/tester/work" };
+    },
+    workspaceOf(config) {
+      return String(config.workspace ?? "/home/tester/work");
+    },
+    status(target) {
+      return Promise.resolve({
+        id: target.id,
+        state: "running",
+        workspace: String(target.config.workspace ?? "/home/tester/work"),
+      });
+    },
+    async *exec(target, input): AsyncIterable<TargetExecEvent> {
+      if (input.argv[0] === "wait") {
+        yield { t: "stdout", d: encodeBase64("waiting\n") };
+        execStarted?.();
+        await new Promise<void>((resolve) => {
+          if (input.signal?.aborted) {
+            execAborted = true;
+            resolve();
+            return;
+          }
+          input.signal?.addEventListener("abort", () => {
+            execAborted = true;
+            resolve();
+          }, { once: true });
+        });
+        yield {
+          t: "error",
+          code: "cancelled",
+          message: "Target operation cancelled",
+        };
+        return;
+      }
+      yield {
+        t: "stdout",
+        d: encodeBase64(`fork=${target.id} cmd=${input.argv.join(" ")}\n`),
+      };
+      yield { t: "exit", code: 0 };
+    },
+    sync(_target, input) {
+      return input.stream.cancel().then(() => ({
+        bytes: 0,
+        destination: "/work",
+      }));
+    },
+    async *pull(): AsyncIterable<TargetPullEvent> {
+      yield { t: "end", sha256: "0".repeat(64), size: 0 };
+    },
+    start() {
+      return Promise.resolve();
+    },
+    stop() {
+      return Promise.resolve();
+    },
+    pool: {
+      fork(pool, input) {
+        const externalRef = `pool-ext-${++seq}`;
+        const workspace = `/home/tester/forks/${input.instanceID}`;
+        const destroyMeta = {
+          provider: "fake-pool-vm",
+          poolID: pool.id,
+          instanceID: input.instanceID,
+          installID: input.installID,
+          externalRef,
+        };
+        live.set(externalRef, {
+          instanceID: input.instanceID,
+          installID: input.installID,
+          externalRef,
+          workspace,
+          destroyMeta,
+        });
+        return Promise.resolve({
+          externalRef,
+          config: { workspace, externalRef },
+          destroyMeta,
+        });
+      },
+      destroy(_destroyMeta, externalRef) {
+        live.delete(externalRef);
+        return Promise.resolve();
+      },
+      listManaged(_pool, installID) {
+        return Promise.resolve(
+          [...live.values()]
+            .filter((entry) => entry.installID === installID)
+            .map((entry) => ({
+              instanceID: entry.instanceID,
+              externalRef: entry.externalRef,
+              destroyMeta: entry.destroyMeta,
+            })),
+        );
+      },
+    },
+  };
+  return {
+    provider,
+    live,
+    get execAborted() {
+      return execAborted;
+    },
+    resetExecAborted() {
+      execAborted = false;
+    },
+    setOnExecStarted(fn: (() => void) | undefined) {
+      execStarted = fn;
+    },
+  };
+}
+
+test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation, pool-revoke descendant job cancellation, and real Python CLI fork/list/exec/destroy round-trip", async () => {
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const root = await fixture();
+  const homeA = join(root, "home-a");
+  const control = join(root, "otk");
+  await Deno.mkdir(homeA, { recursive: true });
+  await Deno.mkdir(control, { mode: 0o700 });
+
+  const poolMock = createFakePoolProvider();
+  const store = new ComputeTargetsStore(db);
+  const feature = new TargetsFeature(store, [poolMock.provider]);
+  const broker = new TargetBroker(feature, { onError: () => {} });
+
+  const scopeA = { kind: "program", id: "prog-a" } as const;
+  const scopeB = { kind: "program", id: "prog-b" } as const;
+
+  store.upsert({
+    id: "static-box",
+    label: "Static Box",
+    provider: "fake-pool-vm",
+    mode: "static",
+    config: { workspace: "/home/tester/static" },
+    capabilities: { lifecycle: { start: true, stop: true } },
+  });
+  store.upsert({
+    id: "dev-pool",
+    label: "Dev Pool",
+    provider: "fake-pool-vm",
+    mode: "pool",
+    config: {
+      workspace: "/home/tester/base",
+      maxInstances: 4,
+      maxInstancesPerScope: 2,
+      defaultTtlHours: 2,
+      maxTtlHours: 8,
+    },
+    capabilities: { lifecycle: { start: true, stop: true } },
+  });
+  store.grant(scopeA, "static-box");
+  store.grant(scopeA, "dev-pool");
+  store.grant(scopeB, "dev-pool");
+
+  const activeJobs = new Map<string, ActiveTargetJob>();
+  feature.addHooks({
+    onRevoke: (scope, targetID) => {
+      for (const active of activeJobs.values()) {
+        if (
+          active.operation !== "destroy" &&
+          (active.targetID === targetID || active.poolID === targetID) &&
+          active.scope.kind === scope.kind &&
+          active.scope.id === scope.id
+        ) {
+          active.abort.abort();
+        }
+      }
+    },
+    onRemove: (targetID) => {
+      for (const active of activeJobs.values()) {
+        if (
+          active.operation !== "destroy" &&
+          (active.targetID === targetID || active.poolID === targetID)
+        ) {
+          active.abort.abort();
+        }
+      }
+    },
+  });
+
+  const callerA: TargetBrokerCaller = { leaseID: "lease-a", scope: scopeA };
+  const callerB: TargetBrokerCaller = { leaseID: "lease-b", scope: scopeB };
+
+  const installedA = await installTargets(homeA);
+  const leaseA = await broker.open({
+    scope: scopeA,
+    directory: installedA,
+    stagingDir: control,
+  });
+
+  try {
+    // Static targets reject fork (403) and destroy (403).
+    const staticFork = await answerTargetBrokerRequest(
+      new Request("http://localhost/targets/static-box/fork", {
+        method: "POST",
+        body: "{}",
+      }),
+      callerA,
+      feature,
+      activeJobs,
+    );
+    assertEquals(staticFork.status, 403);
+
+    const staticDestroy = await answerTargetBrokerRequest(
+      new Request("http://localhost/targets/static-box", { method: "DELETE" }),
+      callerA,
+      feature,
+      activeJobs,
+    );
+    assertEquals(staticDestroy.status, 403);
+    assertEquals((await staticDestroy.json()).code, "cannot_destroy_static");
+
+    // Pool targets reject exec/status/start/stop/destroy (403) — agents can NEVER touch base VM!
+    for (
+      const req of [
+        new Request("http://localhost/targets/dev-pool/status"),
+        new Request("http://localhost/targets/dev-pool/start", {
+          method: "POST",
+        }),
+        new Request("http://localhost/targets/dev-pool/exec", {
+          method: "POST",
+          body: JSON.stringify({ argv: ["echo", "nope"] }),
+        }),
+        new Request("http://localhost/targets/dev-pool", { method: "DELETE" }),
+      ]
+    ) {
+      const resp = await answerTargetBrokerRequest(
+        req,
+        callerA,
+        feature,
+        activeJobs,
+      );
+      assertEquals(resp.status, 403);
+    }
+
+    // Real Python CLI round-trip over Unix socket: fork -> list -> exec -> destroy!
+    const homeEnv = { HOME: homeA };
+    const forked = await runCliWithEnv(installedA.cliPath, homeEnv, [
+      "fork",
+      "dev-pool",
+      "cli-ephemeral",
+      "--ttl-hours",
+      "1",
+      "--json",
+    ]);
+    assertEquals(forked.code, 0, forked.stderr);
+    const forkedJson = JSON.parse(forked.stdout);
+    assertMatch(forkedJson.id, /^f-[a-f0-9]{12}$/);
+    assertEquals(forkedJson.poolID, "dev-pool");
+    assertEquals(forkedJson.label, "cli-ephemeral");
+    assertEquals(forkedJson.state, "ready");
+    assert(typeof forkedJson.ttlExpiresAt === "number");
+    assertEquals(poolMock.live.size, 1);
+
+    const listed = await runCliWithEnv(installedA.cliPath, homeEnv, [
+      "list",
+      "--json",
+    ]);
+    assertEquals(listed.code, 0, listed.stderr);
+    const listedJson = JSON.parse(listed.stdout) as {
+      targets: { id: string; mode: string; poolID?: string }[];
+    };
+    assertEquals(
+      listedJson.targets.find((t) => t.id === "static-box")?.mode,
+      "static",
+    );
+    assertEquals(
+      listedJson.targets.find((t) => t.id === "dev-pool")?.mode,
+      "pool",
+    );
+    const listedFork = listedJson.targets.find((t) => t.id === forkedJson.id);
+    assertEquals(listedFork?.mode, "fork");
+    assertEquals(listedFork?.poolID, "dev-pool");
+
+    const execOut = await runCliWithEnv(installedA.cliPath, homeEnv, [
+      "exec",
+      forkedJson.id,
+      "--",
+      "echo",
+      "hello-fork",
+    ]);
+    assertEquals(execOut.code, 0, execOut.stderr);
+    assertEquals(
+      execOut.stdout,
+      `fork=${forkedJson.id} cmd=echo hello-fork\n`,
+    );
+
+    // Cross-scope isolation: Scope B cannot see, status, exec, or destroy Scope A's fork!
+    const listB = await answerTargetBrokerRequest(
+      new Request("http://localhost/targets"),
+      callerB,
+      feature,
+      activeJobs,
+    );
+    const listBJson = await listB.json() as { targets: { id: string }[] };
+    assertEquals(
+      listBJson.targets.some((t) => t.id === forkedJson.id),
+      false,
+    );
+
+    for (
+      const req of [
+        new Request(`http://localhost/targets/${forkedJson.id}/status`),
+        new Request(`http://localhost/targets/${forkedJson.id}/exec`, {
+          method: "POST",
+          body: JSON.stringify({ argv: ["echo", "steal"] }),
+        }),
+        new Request(`http://localhost/targets/${forkedJson.id}`, {
+          method: "DELETE",
+        }),
+      ]
+    ) {
+      const resp = await answerTargetBrokerRequest(
+        req,
+        callerB,
+        feature,
+        activeJobs,
+      );
+      assertEquals(resp.status, 404);
+    }
+
+    // Destroy via CLI removes both external resource and DB row cleanly!
+    const destroyed = await runCliWithEnv(installedA.cliPath, homeEnv, [
+      "destroy",
+      forkedJson.id,
+      "--json",
+    ]);
+    assertEquals(destroyed.code, 0, destroyed.stderr);
+    assertEquals(JSON.parse(destroyed.stdout), {
+      id: forkedJson.id,
+      destroyed: true,
+    });
+    assertEquals(poolMock.live.size, 0);
+    assertEquals(store.getFork(forkedJson.id), undefined);
+
+    // Revoking parent pool grant hides child fork AND cancels in-flight descendant jobs on it!
+    const fork2 = await feature.forkFromPool(scopeA, "dev-pool", {
+      name: "Descendant Job Fork",
+    });
+    poolMock.resetExecAborted();
+    const waitStarted = Promise.withResolvers<void>();
+    poolMock.setOnExecStarted(() => waitStarted.resolve());
+    const execResp = await answerTargetBrokerRequest(
+      new Request(`http://localhost/targets/${fork2.fork.id}/exec`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ argv: ["wait"] }),
+      }),
+      callerA,
+      feature,
+      activeJobs,
+    );
+    assertEquals(execResp.status, 200);
+    const reader = execResp.body!.getReader();
+    // Pull initial job event + "waiting\n" stdout chunk so provider is actively waiting.
+    await reader.read();
+    await reader.read();
+    await waitStarted.promise;
+
+    // Revoke grant on parent pool -> hides child fork AND aborts descendant exec job!
+    store.revoke(scopeA, "dev-pool");
+    // Flush microtask notification queue so TargetsFeature fires onRevoke.
+    await new Promise((r) => setTimeout(r, 25));
+    const tailChunks: string[] = [];
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      tailChunks.push(new TextDecoder().decode(value));
+    }
+    assertEquals(poolMock.execAborted, true);
+    assert(tailChunks.join("").includes("cancelled"));
+
+    const hiddenAfterRevoke = await answerTargetBrokerRequest(
+      new Request(`http://localhost/targets/${fork2.fork.id}/status`),
+      callerA,
+      feature,
+      activeJobs,
+    );
+    assertEquals(hiddenAfterRevoke.status, 404);
+
+    // Clean up fork2 via operator destroyFork.
+    await feature.destroyFork(fork2.fork.id);
+    assertEquals(poolMock.live.size, 0);
+  } finally {
+    await leaseA.close();
+    await broker.close();
+    feature.close();
+    db.close();
+  }
+});

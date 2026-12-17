@@ -61,11 +61,26 @@ export interface TargetScopeGrantEntry {
   grantedAt: number;
 }
 
+export type TargetForkState = "creating" | "ready" | "destroying" | "failed";
+
+export interface TargetForkSummary {
+  id: string;
+  poolID: string;
+  provider: string;
+  state: TargetForkState;
+  ownerScope: TargetScope;
+  label: string;
+  ttlExpiresAt: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface TargetsSnapshot {
   revision: number;
   targets: ComputeTargetSummary[];
   grants: TargetScopeGrantEntry[];
   providers?: readonly TargetProviderDescriptor[];
+  forks?: readonly TargetForkSummary[];
 }
 
 export interface TargetsFrame extends TargetsSnapshot {
@@ -107,6 +122,10 @@ export interface TargetsRpcMethods {
     params: TargetGrantInput;
     result: { revision: number };
   };
+  "targets.fork.destroy": {
+    params: { id: string };
+    result: { revision: number };
+  };
 }
 
 export interface TargetsRequestReceipts {
@@ -122,4 +141,8 @@ export const targetsRequestMetadata: Readonly<
   "targets.remove": { kind: "mutation", pending: "Removing compute target" },
   "targets.grant": { kind: "mutation", pending: "Granting target access" },
   "targets.revoke": { kind: "mutation", pending: "Revoking target access" },
+  "targets.fork.destroy": {
+    kind: "mutation",
+    pending: "Destroying target fork",
+  },
 };

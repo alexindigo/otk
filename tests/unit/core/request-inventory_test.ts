@@ -596,6 +596,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "targets.remove",
     "targets.grant",
     "targets.revoke",
+    "targets.fork.destroy",
   ];
   try {
     assertEquals(rows.length, new Set(rows).size);
@@ -628,7 +629,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     assertEquals(counts, {
       read: 55,
       native: 33,
-      local: 43,
+      local: 44,
       "prepared-local": 13,
       lease: 3,
     });

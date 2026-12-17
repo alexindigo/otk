@@ -7,6 +7,7 @@ import {
   OTHER_CONTAINER_PROGRAM,
   type ServerFrame,
   type TargetCapabilitiesView,
+  type TargetForkState,
   type TargetGrantInput,
   type TargetMode,
   type TargetProviderDescriptor,
@@ -92,9 +93,24 @@ export interface TargetCapabilityControlView {
   readonly checked: boolean;
 }
 
+export interface TargetForkRowView {
+  readonly id: string;
+  readonly poolID: string;
+  readonly poolLabel: string;
+  readonly label: string;
+  readonly provider: string;
+  readonly providerLabel: string;
+  readonly state: TargetForkState;
+  readonly ownerLabel: string;
+  readonly summaryLine: string;
+  readonly ttlExpiresAt: number;
+  readonly destroying: boolean;
+}
+
 export interface TargetSettingsView {
   readonly connected: boolean;
   readonly targets: readonly TargetRowView[];
+  readonly forks: readonly TargetForkRowView[];
   readonly providers: readonly TargetProviderDescriptor[];
   readonly providerOptions: readonly TargetOptionView[];
   readonly activeProvider?: TargetProviderDescriptor;
@@ -116,6 +132,7 @@ export interface TargetsPorts {
   remove?(input: { id: string }): Promise<Receipt>;
   grant?(input: TargetGrantInput): Promise<Receipt>;
   revoke?(input: TargetGrantInput): Promise<Receipt>;
+  destroyFork?(input: { id: string }): Promise<Receipt>;
 }
 
 export interface Targets {
@@ -137,6 +154,7 @@ export interface Targets {
   cancelEdit(): void;
   save(): Promise<boolean>;
   remove(id: string): Promise<boolean>;
+  destroyFork(id: string): Promise<boolean>;
   setGrant(
     scope: TargetScope,
     targetID: string,
@@ -761,6 +779,10 @@ export function createTargets(ports: TargetsPorts): Targets {
     return ok;
   }
 
+  function destroyFork(id: string): Promise<boolean> {
+    return mutate(`destroy-fork:${id}`, true, ports.destroyFork, { id });
+  }
+
   function setGrant(
     scope: TargetScope,
     targetID: string,
@@ -779,6 +801,12 @@ export function createTargets(ports: TargetsPorts): Targets {
     const activeProvider = providerMap.get(state.draft.provider);
     const derived = deriveFieldProjection(state.draft, activeProvider);
     const scopes = ports.scopes();
+    const scopeLabels = new Map(
+      scopes.map((choice) => [choice.key, choice.label]),
+    );
+    const targetLabels = new Map(
+      frame.targets.map((target) => [target.id, target.label]),
+    );
     const grantedSet = new Set(
       frame.grants.map((g) => `${scopeKey(g.scope)}:${g.targetID}`),
     );
@@ -801,6 +829,32 @@ export function createTargets(ports: TargetsPorts): Targets {
         activeProvider,
       ),
       draft: state.draft,
+      forks: (frame.forks ?? []).map(function forkRow(fork) {
+        const descriptor = providerMap.get(fork.provider);
+        const providerLabel = descriptor?.label ?? fork.provider;
+        const poolLabel = targetLabels.get(fork.poolID) ?? fork.poolID;
+        const ownerKey = scopeKey(fork.ownerScope);
+        const ownerLabel = scopeLabels.get(ownerKey) ?? ownerKey;
+        return {
+          id: fork.id,
+          poolID: fork.poolID,
+          poolLabel,
+          label: fork.label,
+          provider: fork.provider,
+          providerLabel,
+          state: fork.state,
+          ownerLabel,
+          summaryLine: metaList([
+            poolLabel,
+            providerLabel,
+            ownerLabel,
+            fork.state,
+          ]),
+          ttlExpiresAt: fork.ttlExpiresAt,
+          destroying: fork.state === "destroying" ||
+            state.changes[`destroy-fork:${fork.id}`] === true,
+        };
+      }),
       targets: frame.targets.map(function row(target) {
         const descriptor = providerMap.get(target.provider);
         const providerLabel = descriptor?.label ?? target.provider;
@@ -862,6 +916,7 @@ export function createTargets(ports: TargetsPorts): Targets {
     cancelEdit,
     save,
     remove,
+    destroyFork,
     setGrant,
     stop,
   };

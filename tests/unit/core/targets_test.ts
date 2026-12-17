@@ -11,14 +11,20 @@ import {
   Requests,
   requestsMigrations,
 } from "@otk/store";
-import type { TargetProvider } from "@otk/target-contract";
+import type {
+  TargetManagedInstance,
+  TargetProvider,
+} from "@otk/target-contract";
 import { RequestCoordinator, RpcRegistry } from "../../../core/mod.ts";
+import { TargetReaper } from "../../../core/features/target-reaper.ts";
 import {
   diffTargetSecurityFields,
+  generateForkID,
   intersectProviderCapabilities,
   parseTargetSummaryReceipt,
   TARGET_SECURITY_FIELDS,
   TargetsFeature,
+  validateForkID,
   validateTargetCapabilities,
   validateTargetID,
   validateTargetScope,
@@ -701,6 +707,334 @@ test("TargetsFeature publishes provider descriptors, enforces allowlist publicCo
       host: "10.0.0.2",
     });
   } finally {
+    feature.close();
+    db.close();
+  }
+});
+
+interface StatefulPoolBackend {
+  readonly live: Map<
+    string,
+    {
+      readonly instanceID: string;
+      readonly installID: string;
+      readonly externalRef: string;
+      readonly destroyMeta: Record<string, unknown>;
+      readonly workspace: string;
+    }
+  >;
+  forkCalls: number;
+  destroyCalls: { externalRef: string; destroyMeta: Record<string, unknown> }[];
+  failNextDestroy: boolean;
+  onForkStart?: () => Promise<void> | void;
+  onDestroyStart?: () => Promise<void> | void;
+}
+
+function createStatefulPoolProvider(
+  kind = "fake-pool",
+): { provider: TargetProvider; backend: StatefulPoolBackend } {
+  let seq = 0;
+  const backend: StatefulPoolBackend = {
+    live: new Map(),
+    forkCalls: 0,
+    destroyCalls: [],
+    failNextDestroy: false,
+  };
+  const base = fakeProvider(kind, {
+    start: true,
+    stop: true,
+    modes: ["static", "pool"],
+    publicKeys: [
+      "workspace",
+      "maxInstances",
+      "maxInstancesPerScope",
+      "defaultTtlHours",
+      "maxTtlHours",
+    ],
+  });
+  const provider: TargetProvider = {
+    ...base,
+    pool: {
+      async fork(pool, input) {
+        backend.forkCalls++;
+        await backend.onForkStart?.();
+        const externalRef = `ext-${++seq}`;
+        const workspace = `/home/tester/forks/${input.instanceID}`;
+        const destroyMeta = {
+          provider: kind,
+          poolID: pool.id,
+          instanceID: input.instanceID,
+          installID: input.installID,
+          externalRef,
+        };
+        backend.live.set(externalRef, {
+          instanceID: input.instanceID,
+          installID: input.installID,
+          externalRef,
+          destroyMeta,
+          workspace,
+        });
+        return {
+          externalRef,
+          config: { workspace, externalRef },
+          destroyMeta,
+        };
+      },
+      async destroy(destroyMeta, externalRef) {
+        await backend.onDestroyStart?.();
+        backend.destroyCalls.push({
+          externalRef,
+          destroyMeta: { ...destroyMeta },
+        });
+        if (backend.failNextDestroy) {
+          backend.failNextDestroy = false;
+          throw new Error("transient provider destroy outage");
+        }
+        backend.live.delete(externalRef);
+      },
+      listManaged(_pool, installID): Promise<readonly TargetManagedInstance[]> {
+        const items: TargetManagedInstance[] = [];
+        for (const entry of backend.live.values()) {
+          if (entry.installID === installID) {
+            items.push({
+              instanceID: entry.instanceID,
+              externalRef: entry.externalRef,
+              destroyMeta: entry.destroyMeta,
+            });
+          }
+        }
+        return Promise.resolve(items);
+      },
+    },
+  };
+  return { provider, backend };
+}
+
+test("Target pools enforce reserved f- namespace, ON DELETE RESTRICT, mode lock, caps, TTL clamping, mid-fork revoke, single-flight destroy, and orphan/TTL reaper", async () => {
+  // Static IDs can NEVER collide with server-generated fork IDs.
+  assertThrows(() => validateTargetID("f-12345678"));
+  const sampleForkID = generateForkID();
+  assertThrows(() => validateTargetID(sampleForkID));
+  assertEquals(validateForkID(sampleForkID), sampleForkID);
+
+  let now = 1_000_000;
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const store = new ComputeTargetsStore(db, () => now);
+  const { provider, backend } = createStatefulPoolProvider("fake-pool");
+  const feature = new TargetsFeature(store, [provider]);
+  const rpc = new RpcRegistry({ core: {}, capabilities: {} } as Harness, db);
+  feature.register(rpc);
+  const reaper = new TargetReaper(feature, {
+    clock: () => now,
+    intervalMs: 0,
+    onError: () => {},
+  });
+
+  try {
+    await rpc.dispatch("targets.upsert", {
+      id: "dev-pool",
+      label: "Dev Pool",
+      provider: "fake-pool",
+      mode: "pool",
+      config: {
+        workspace: "/home/tester/base",
+        maxInstances: 2,
+        maxInstancesPerScope: 1,
+        defaultTtlHours: 2,
+        maxTtlHours: 4,
+      },
+      capabilities: { lifecycle: { start: true, stop: true } },
+    });
+
+    const scopeA = { kind: "program", id: "prog-a" } as const;
+    const scopeB = { kind: "program", id: "prog-b" } as const;
+    const scopeC = { kind: "other", id: "other" } as const;
+    await rpc.dispatch("targets.grant", {
+      scope: scopeA,
+      targetID: "dev-pool",
+    });
+    await rpc.dispatch("targets.grant", {
+      scope: scopeB,
+      targetID: "dev-pool",
+    });
+    await rpc.dispatch("targets.grant", {
+      scope: scopeC,
+      targetID: "dev-pool",
+    });
+
+    // Fork 1: requested ttlHours=99 clamps to pool's maxTtlHours=4.
+    const fork1 = await feature.forkFromPool(scopeA, "dev-pool", {
+      name: "Scope A Fork",
+      ttlHours: 99,
+    });
+    assertEquals(fork1.fork.state, "ready");
+    assertEquals(fork1.fork.ttlExpiresAt, now + 4 * 3_600_000);
+    assertEquals(backend.live.size, 1);
+
+    // Scope A cannot exceed maxInstancesPerScope=1.
+    await assertRejects(
+      () => feature.forkFromPool(scopeA, "dev-pool"),
+      Error,
+      "Scope instance limit",
+    );
+
+    // Pool removal is refused cleanly while forks exist (ON DELETE RESTRICT + explicit message).
+    await assertRejects(
+      () => rpc.dispatch("targets.remove", { id: "dev-pool" }),
+      Error,
+      "destroy active forks first",
+    );
+
+    // Toggling mode on Edit is refused while forks exist.
+    await assertRejects(
+      () =>
+        rpc.dispatch("targets.upsert", {
+          id: "dev-pool",
+          label: "Dev Pool",
+          provider: "fake-pool",
+          mode: "static",
+          config: { workspace: "/home/tester/base" },
+        }),
+      Error,
+      "Cannot change mode",
+    );
+
+    // Fork 2 for scope B uses defaultTtlHours=2.
+    const fork2 = await feature.forkFromPool(scopeB, "dev-pool");
+    assertEquals(fork2.fork.ttlExpiresAt, now + 2 * 3_600_000);
+    assertEquals(backend.live.size, 2);
+
+    // Scope C hits pool maxInstances=2.
+    await assertRejects(
+      () => feature.forkFromPool(scopeC, "dev-pool"),
+      Error,
+      "Pool instance limit",
+    );
+
+    // Transient destroy failure keeps DB row in `failed` (NEVER deletes row until verified!).
+    backend.failNextDestroy = true;
+    await assertRejects(
+      () => rpc.dispatch("targets.fork.destroy", { id: fork1.fork.id }),
+      Error,
+      "transient provider destroy outage",
+    );
+    assertEquals(store.getFork(fork1.fork.id)?.state, "failed");
+
+    // Operator RPC targets.fork.destroy retries cleanly and deletes DB row after verified destroy.
+    await rpc.dispatch("targets.fork.destroy", { id: fork1.fork.id });
+    assertEquals(store.getFork(fork1.fork.id), undefined);
+    assertEquals(backend.live.size, 1);
+
+    // Single-flight destroy: two concurrent destroys invoke provider.pool.destroy EXACTLY ONCE.
+    const gate = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    backend.onDestroyStart = async () => {
+      started.resolve();
+      await gate.promise;
+    };
+    const destroysBefore = backend.destroyCalls.length;
+    const d1 = feature.destroyFork(fork2.fork.id);
+    await started.promise;
+    const d2 = feature.destroyFork(fork2.fork.id);
+    gate.resolve();
+    const [r1, r2] = await Promise.all([d1, d2]);
+    backend.onDestroyStart = undefined;
+    assertEquals(r1.destroyed, true);
+    assertEquals(r2.destroyed, true);
+    assertEquals(backend.destroyCalls.length - destroysBefore, 1);
+    assertEquals(store.getFork(fork2.fork.id), undefined);
+    assertEquals(backend.live.size, 0);
+
+    // Revoke mid-fork immediately destroys the newly created resource!
+    backend.onForkStart = () => {
+      store.revoke(scopeA, "dev-pool");
+    };
+    await assertRejects(
+      () => feature.forkFromPool(scopeA, "dev-pool"),
+      Error,
+      "Target not found",
+    );
+    backend.onForkStart = undefined;
+    assertEquals(backend.live.size, 0);
+    assertEquals(store.listForks(), []);
+
+    // Re-grant scope A and create a fork to test TTL reaper with injectable clock.
+    await rpc.dispatch("targets.grant", {
+      scope: scopeA,
+      targetID: "dev-pool",
+    });
+    const forkTtl = await feature.forkFromPool(scopeA, "dev-pool", {
+      ttlHours: 1,
+    });
+    assertEquals(backend.live.size, 1);
+
+    // Before expiry: reaper leaves fork untouched.
+    now += 30 * 60_000;
+    const beforeReport = await reaper.reconcile();
+    assertEquals(beforeReport.expiredDestroyed, 0);
+    assertEquals(store.getFork(forkTtl.fork.id)?.state, "ready");
+
+    // Past expiry: reaper destroys fork and removes DB row.
+    now += 31 * 60_000;
+    const afterReport = await reaper.reconcile();
+    assertEquals(afterReport.expiredDestroyed, 1);
+    assertEquals(store.getFork(forkTtl.fork.id), undefined);
+    assertEquals(backend.live.size, 0);
+
+    // Startup reconciliation cleans up:
+    // (a) stuck `creating` row WITH provider-side resource,
+    // (b) stuck `creating` row WITHOUT provider-side resource,
+    // (c) DB-less provider orphan tagged with our installID!
+    const installID = store.installation();
+    store.reserveForkIntent({
+      id: "f-aaaaaaaaaaaa",
+      poolID: "dev-pool",
+      provider: "fake-pool",
+      ownerScope: scopeA,
+      label: "Stuck With Resource",
+      ttlExpiresAt: now + 3_600_000,
+      maxPoolInstances: 4,
+      maxScopeInstances: 4,
+    });
+    backend.live.set("ext-stuck", {
+      instanceID: "f-aaaaaaaaaaaa",
+      installID,
+      externalRef: "ext-stuck",
+      destroyMeta: { provider: "fake-pool", externalRef: "ext-stuck" },
+      workspace: "/home/tester/forks/f-aaaaaaaaaaaa",
+    });
+    store.reserveForkIntent({
+      id: "f-bbbbbbbbbbbb",
+      poolID: "dev-pool",
+      provider: "fake-pool",
+      ownerScope: scopeB,
+      label: "Stuck Without Resource",
+      ttlExpiresAt: now + 3_600_000,
+      maxPoolInstances: 4,
+      maxScopeInstances: 4,
+    });
+    backend.live.set("ext-orphan", {
+      instanceID: "f-cccccccccccc",
+      installID,
+      externalRef: "ext-orphan",
+      destroyMeta: { provider: "fake-pool", externalRef: "ext-orphan" },
+      workspace: "/home/tester/forks/f-cccccccccccc",
+    });
+
+    const startupReport = await reaper.reconcile({ startup: true });
+    assertEquals(startupReport.stuckDestroyed, 2);
+    assertEquals(startupReport.orphansDestroyed, 1);
+    assertEquals(startupReport.errors, 0);
+    assertEquals(store.listForks(), []);
+    assertEquals(backend.live.size, 0);
+
+    // Now that all forks are destroyed, removing the pool succeeds cleanly!
+    await rpc.dispatch("targets.remove", { id: "dev-pool" });
+    assertEquals(feature.getTarget("dev-pool"), undefined);
+  } finally {
+    await reaper.stop();
     feature.close();
     db.close();
   }

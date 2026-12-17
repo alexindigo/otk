@@ -132,7 +132,13 @@ export * from "./features/provider-signins.ts";
 export {
   computeTargetsMigrations,
   ComputeTargetsStore,
+  type ListForksFilter,
+  type ReserveForkIntentInput,
+  type ReserveForkIntentResult,
   type StoredComputeTarget,
+  type StoredForkState,
+  type StoredTargetFork,
+  type StoredTargetMode,
   type StoredTargetScope,
   type StoredTargetScopeGrant,
   type StoredTargetScopeKind,

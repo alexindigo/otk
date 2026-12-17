@@ -335,6 +335,7 @@ export {
   type TargetCapabilitiesDraft,
   type TargetCapabilityControlView,
   type TargetCapabilityKey,
+  type TargetForkRowView,
   type TargetFormDraft,
   type TargetGrantView,
   type TargetOptionView,

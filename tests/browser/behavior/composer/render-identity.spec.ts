@@ -822,6 +822,7 @@ async function eventMatrix(
       targets: [],
       grants: [],
       providers: current?.providers ?? [],
+      forks: [],
     };
   });
   add(

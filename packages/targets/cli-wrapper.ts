@@ -508,11 +508,84 @@ def cmd_snapshot(args: list[str]) -> None:
         fail(f"unknown snapshot subcommand: {action}")
 
 
+def cmd_fork(args: list[str]) -> None:
+    as_json = False
+    ttl_hours: float | None = None
+    pos: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--json":
+            as_json = True
+            i += 1
+        elif arg == "--ttl-hours":
+            if i + 1 >= len(args):
+                fail("--ttl-hours requires a positive number")
+            try:
+                ttl_hours = float(args[i + 1])
+            except ValueError:
+                fail("--ttl-hours requires a positive number")
+            if ttl_hours <= 0:
+                fail("--ttl-hours requires a positive number")
+            i += 2
+        elif arg.startswith("--ttl-hours="):
+            raw_val = arg.split("=", 1)[1]
+            try:
+                ttl_hours = float(raw_val)
+            except ValueError:
+                fail("--ttl-hours requires a positive number")
+            if ttl_hours <= 0:
+                fail("--ttl-hours requires a positive number")
+            i += 1
+        elif arg.startswith("-"):
+            fail(f"unknown fork flag: {arg}")
+        else:
+            pos.append(arg)
+            i += 1
+    if len(pos) < 1 or len(pos) > 2:
+        fail("usage: otk-target fork <pool-id> [name] [--ttl-hours N] [--json]")
+    pool_id = pos[0]
+    body: dict[str, object] = {}
+    if len(pos) == 2:
+        body["name"] = pos[1]
+    if ttl_hours is not None:
+        body["ttlHours"] = ttl_hours
+    pid = urllib.parse.quote(pool_id, safe="")
+    data = request_json("POST", f"/targets/{pid}/fork", body)
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return
+    print(
+        f"{data.get('id', '')}\\tpool={data.get('poolID', pool_id)}\\texpires_at={data.get('ttlExpiresAt', '')}\\tworkspace={data.get('workspace', '')}"
+    )
+
+
+def cmd_destroy(args: list[str]) -> None:
+    as_json = False
+    pos: list[str] = []
+    for arg in args:
+        if arg == "--json":
+            as_json = True
+        elif arg.startswith("-"):
+            fail(f"unknown destroy flag: {arg}")
+        else:
+            pos.append(arg)
+    if len(pos) != 1:
+        fail("usage: otk-target destroy <id> [--json]")
+    target_id = pos[0]
+    tid = urllib.parse.quote(target_id, safe="")
+    data = request_json("DELETE", f"/targets/{tid}")
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return
+    print(f"{data.get('id', target_id)}: destroyed")
+
+
 def main() -> None:
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
         print(
-            "usage: otk-target <list|status|start|stop|exec|sync|pull|snapshot> ..."
+            "usage: otk-target <list|status|start|stop|exec|sync|pull|snapshot|fork|destroy> ..."
         )
         sys.exit(0)
     cmd, rest = args[0], args[1:]
@@ -530,6 +603,10 @@ def main() -> None:
         cmd_pull(rest)
     elif cmd == "snapshot":
         cmd_snapshot(rest)
+    elif cmd == "fork":
+        cmd_fork(rest)
+    elif cmd == "destroy":
+        cmd_destroy(rest)
     else:
         fail(f"unknown command: {cmd}")
 

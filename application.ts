@@ -109,6 +109,7 @@ import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import type { ProgramContainerRuntime } from "./core/features/program-container-runtime.ts";
 import { SigningBroker } from "./core/features/signing-broker.ts";
 import { TargetBroker } from "./core/features/target-broker.ts";
+import { TargetReaper } from "./core/features/target-reaper.ts";
 import { TargetsFeature } from "./core/features/targets.ts";
 import { SigningPeers } from "./core/peers/pool.ts";
 import { WebSocketPeerTransport } from "./core/peers/websocket.ts";
@@ -452,6 +453,21 @@ export async function startApplication(
     );
     targets.register(rpc);
     sources.push(targets);
+    const targetReaper = new TargetReaper(targets, {
+      onError: (context, error) =>
+        operationDiagnostic(
+          diagnostic,
+          `targets.reaper.${context}`,
+          crypto.randomUUID(),
+          error,
+        ),
+    });
+    await targetReaper.reconcile({ startup: true, signal: options.signal });
+    targetReaper.start();
+    sources.push({
+      listen: () => () => {},
+      close: () => targetReaper.stop(),
+    });
     if (options.targetBroker) {
       const targetBroker = new TargetBroker(targets);
       sources.push({
