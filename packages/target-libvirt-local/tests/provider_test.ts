@@ -82,20 +82,49 @@ Deno.test("validateLibvirtTargetConfig validates URIs, workspace, host, user, po
 Deno.test("LibvirtLocalProvider exposes declarative descriptor and allowlist-driven publicConfig", () => {
   const provider = createLibvirtLocalProvider();
   assertEquals(provider.descriptor.kind, "libvirt-local");
-  assertEquals(provider.descriptor.modes, ["static"]);
+  assertEquals(provider.descriptor.modes, ["static", "pool"]);
   assertEquals(
     provider.descriptor.fields.map((f) => f.key),
     [
       "uri",
       "domain",
+      "baseDomain",
+      "cloneStrategy",
+      "storageDir",
+      "maxInstances",
+      "maxTtlHours",
       "sshUser",
       "workspace",
       "host",
       "port",
       "sshKeyPath",
       "knownHosts",
+      "hypervisorHost",
+      "hypervisorPort",
+      "hypervisorSshUser",
+      "hypervisorSshKeyPath",
+      "hypervisorKnownHosts",
     ],
   );
+  const fieldByKey = new Map(
+    provider.descriptor.fields.map((f) => [f.key, f]),
+  );
+  assertEquals(fieldByKey.get("domain")?.when, [
+    { key: "mode", op: "eq", value: "static" },
+  ]);
+  for (
+    const poolKey of [
+      "baseDomain",
+      "cloneStrategy",
+      "storageDir",
+      "maxInstances",
+      "maxTtlHours",
+    ]
+  ) {
+    assertEquals(fieldByKey.get(poolKey)?.when, [
+      { key: "mode", op: "eq", value: "pool" },
+    ]);
+  }
   assertEquals(provider.descriptor.supportedCapabilities, {
     lifecycle: { start: true, stop: true },
     snapshots: { list: true, create: true, revert: true, delete: true },

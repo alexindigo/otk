@@ -1266,6 +1266,7 @@ export class TargetsFeature implements FrameSource {
             existing: existing
               ? stripInternalConfigKeys(existing.config)
               : undefined,
+            mode,
             signal: ctx.execution?.signal ?? ctx.request?.signal,
           });
         } catch (error) {

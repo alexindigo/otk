@@ -270,6 +270,7 @@ export interface TargetProvider {
     config: Readonly<Record<string, unknown>>,
     options?: {
       readonly existing?: Readonly<Record<string, unknown>>;
+      readonly mode?: TargetMode;
       readonly signal?: AbortSignal;
     },
   ): Promise<Readonly<Record<string, unknown>>>;

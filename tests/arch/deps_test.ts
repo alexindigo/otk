@@ -21,6 +21,7 @@ const allowed: Record<string, readonly string[]> = {
   contract: [],
   "target-contract": [],
   "target-ssh-core": ["target-contract"],
+  "target-ssh": ["target-contract", "target-ssh-core"],
   targets: [],
   "target-libvirt-local": ["target-contract", "target-ssh-core"],
   protocol: [],
@@ -1038,6 +1039,7 @@ Deno.test("final application entries compose public kit modules and keep reflect
       "@otk/signing", // Main injects the signing port; Docker has no signing-package edge.
       "@otk/targets",
       "@otk/target-libvirt-local",
+      "@otk/target-ssh",
     ],
   );
   assertEquals(imports(await read("web/src/features.ts")), ["@otk/ui"]);
