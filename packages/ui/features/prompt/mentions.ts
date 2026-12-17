@@ -4,6 +4,7 @@ import {
   type CatalogOwner,
   catalogReadFeedback,
   type DirectoryCatalogLease,
+  resolveActiveDirectoryCatalog,
 } from "@otk/client";
 import { editDraft, insertChip } from "../../components/prompt/model.ts";
 import {
@@ -39,8 +40,16 @@ export function registerMentionsPrompt(prompt: PromptRegistry): void {
           >;
         }
       >();
-      const activeLease = () =>
-        ctx.activeDirectoryCatalog?.() ?? ctx.directoryCatalog;
+      const activeLease = () => resolveActiveDirectoryCatalog(ctx);
+      let retainingFiles = false;
+      let retainedLease: DirectoryCatalogLease | undefined;
+      let releaseFiles: (() => void) | undefined;
+      function syncFileRetain(lease: DirectoryCatalogLease | undefined) {
+        if (lease === retainedLease) return;
+        releaseFiles?.();
+        retainedLease = lease;
+        releaseFiles = lease?.retainFiles?.();
+      }
       const leaseViews = () => {
         const lease = activeLease();
         if (!lease) return undefined;
@@ -82,9 +91,18 @@ export function registerMentionsPrompt(prompt: PromptRegistry): void {
             activeLease()?.state.catalog?.revision,
             ctx.frecencyCatalog?.revision,
           ],
-          retain: () => activeLease()?.retainFiles?.(),
+          retain() {
+            retainingFiles = true;
+            syncFileRetain(activeLease());
+            return () => {
+              retainingFiles = false;
+              syncFileRetain(undefined);
+            };
+          },
           options: (token) => {
             const lease = activeLease();
+            // A typed mention can stay open while its directory lease changes.
+            if (retainingFiles) syncFileRetain(lease);
             const current = leaseViews();
             // File discovery belongs to an actual mention, never composer mount.
             // Kind publications advance the source revision independently, so a

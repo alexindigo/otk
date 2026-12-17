@@ -22,7 +22,11 @@ import {
 } from "./prompt/model.ts";
 import { createCompletion } from "./prompt/Completion.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
-import type { ComposerBindings, PromptProps } from "../registries/prompt.ts";
+import {
+  type ComposerBindings,
+  mergePromptPorts,
+  type PromptProps,
+} from "../registries/prompt.ts";
 import {
   commandHints,
   ownedCommand,
@@ -30,7 +34,7 @@ import {
   useOperationReporter,
 } from "../keyboard/context.tsx";
 import { createKeyboard } from "../keyboard/dispatcher.ts";
-import { useSessionPorts } from "../registries/session.tsx";
+import { type SessionPorts, useSessionPorts } from "../registries/session.tsx";
 import {
   composerLabel,
   type ComposerSource,
@@ -168,43 +172,45 @@ export default function Composer(
     setRefusal(undefined);
     return edits.apply(edit, before);
   };
-  const ctx: ComposerBindings = {
-    ...session,
-    commands: ports.commands,
-    keyboard,
-    own: (release) => releases.push(release),
-    mount: (setup) => onSettled(setup),
-    props,
-    onSubmit: props.onSubmit,
-    change,
-    settleDraft,
-    caret,
-    active: () => active,
-    collapsed,
-    selection,
-    focus,
-    focused: () =>
-      editable() && !text?.composing() &&
-      document.activeElement === text?.root() &&
-      !props.value.editor,
-    nextSelection: (draft = props.value) => footer.selection(draft),
-    ready: async () => {
-      await Promise.all(features.map((feature) => feature.ready?.()));
-    },
-    fail: (error) => {
-      if (session?.feedback) session.feedback.fail(error);
-      report(error, {
-        actionLabel: "Using the composer",
-        target: session?.failureTarget?.(),
-      });
-    },
-    acceptFiles: async (files) => {
-      for (const feature of features) {
-        if (!editable()) return;
-        await feature.drop?.(files);
-      }
-    },
-  };
+  const ctx: ComposerBindings = mergePromptPorts(
+    session,
+    {
+      commands: ports.commands,
+      keyboard,
+      own: (release) => releases.push(release),
+      mount: (setup) => onSettled(setup),
+      props,
+      onSubmit: props.onSubmit,
+      change,
+      settleDraft,
+      caret,
+      active: () => active,
+      collapsed,
+      selection,
+      focus,
+      focused: () =>
+        editable() && !text?.composing() &&
+        document.activeElement === text?.root() &&
+        !props.value.editor,
+      nextSelection: (draft = props.value) => footer.selection(draft),
+      ready: async () => {
+        await Promise.all(features.map((feature) => feature.ready?.()));
+      },
+      fail: (error) => {
+        if (session?.feedback) session.feedback.fail(error);
+        report(error, {
+          actionLabel: "Using the composer",
+          target: session?.failureTarget?.(),
+        });
+      },
+      acceptFiles: async (files) => {
+        for (const feature of features) {
+          if (!editable()) return;
+          await feature.drop?.(files);
+        }
+      },
+    } satisfies Omit<ComposerBindings, keyof SessionPorts>,
+  );
   const registry = useUiRegistries().prompt;
   const footer = bindComposerFooter(ctx, registry);
   const features = registry.create(ctx);

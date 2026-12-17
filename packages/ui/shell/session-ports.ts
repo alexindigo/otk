@@ -162,9 +162,16 @@ export function sessionPorts(o: {
     connected: () => resources.linked(target.sidecarId, target.sessionID),
     requestConnected: transport,
     onToolCompleted: (listener) => session.onToolCompleted(target, listener),
-    modelCatalog: session.models,
-    directoryCatalog: session.directoryCatalog,
-    frecencyCatalog: session.frecencyCatalog,
+    get modelCatalog() {
+      return session.models;
+    },
+    get directoryCatalog() {
+      return session.directoryCatalog;
+    },
+    activeDirectoryCatalog: () => session.directoryCatalog,
+    get frecencyCatalog() {
+      return session.frecencyCatalog;
+    },
     approvals: resources.approvals(target.sidecarId),
     approvalTarget: () => {
       const family = actions.family(target);

@@ -7,6 +7,7 @@ import {
   type DirectoryCatalog,
   type IndexEntry,
   type Message,
+  type ServerFrame,
   supersededTranscript,
 } from "@otk/protocol";
 import { SidecarConnection } from "../connection.ts";
@@ -27,7 +28,7 @@ import {
 import { createTranscripts } from "../transcripts.ts";
 import { decideSupersededReadResolution } from "../transcript.ts";
 import { createState } from "../state.ts";
-import { emptyDraft } from "../mod.ts";
+import { createIndex, emptyDraft } from "../mod.ts";
 import {
   connectRequests,
   replyRequest,
@@ -90,6 +91,126 @@ function makeCatalog(
     },
   };
 }
+
+Deno.test("cold reload updates the mounted composer pill and picker after index.snapshot binds its lease", async () => {
+  const connection = new SidecarConnection("http://example.test", {
+    status() {},
+    frame() {},
+  }, { messages: fixtureMessagePolicy });
+  Object.defineProperty(connection, "connected", { get: () => true });
+  connection.send = () => {};
+  connection.subscribe = () => {};
+  connectRequests(connection.rpc);
+
+  const index = createIndex();
+  const entry: IndexEntry = {
+    id: "restored",
+    directory: "/project",
+    owner: "instance",
+    title: "Restored session",
+    projectID: "project",
+    archived: false,
+    status: "idle",
+    digest: { state: "digesting", revision: 0, turns: {} },
+    timeCreated: 1,
+    timeUpdated: 1,
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
+  const publication = Promise.withResolvers<DirectoryCatalog>();
+  const directories = createDirectoryCatalogs({
+    codecs: createCatalogCodecs(),
+    supportsChoice: () => true,
+    watch: () => ({ result: publication.promise, release() {} }),
+    demand: () => Promise.resolve(),
+    refresh: () => Promise.resolve(),
+  });
+  const session = createSession(
+    () => connection,
+    (server, id) => index.get(server, id),
+    createState,
+    undefined,
+    true,
+    undefined,
+    (_target, directory) => ({
+      directory: directories.acquire(directory),
+      frecency: {
+        entries: [],
+        scores: new Map(),
+        revision: 0,
+        subscribe: () => () => {},
+        ready: () => Promise.resolve(),
+        release() {},
+      },
+    }),
+  );
+  session.open({ sidecarId: "local", sessionID: entry.id });
+  const composer = createComposerSelection({
+    directoryCatalog: session.directoryCatalog,
+    activeDirectoryCatalog: () => session.directoryCatalog,
+    connection: () => ({ key: 1, connected: true, agents: true, models: true }),
+    load: {
+      agents: () => new Promise(() => {}),
+      models: () => new Promise(() => {}),
+    },
+    draft: emptyDraft,
+    change: emptyDraft,
+    context: () => ({
+      model: { provider: "prov-instance", model: "model-instance" },
+    }),
+    prefs: {
+      get: () => ({ "models.favourite": [], "models.recent": [] }),
+      set: () => Promise.resolve(),
+    },
+  });
+  const visible = () => ({
+    pill: composer.selection().model.name,
+    picker: composer.modelPicker().tag,
+    phase: composer.state.models.tag,
+  });
+  let observed = visible();
+  const stop = composer.subscribe(() => observed = visible());
+  try {
+    assertEquals(session.directoryCatalog, undefined);
+    composer.openPicker("model", "pointer");
+    assertEquals(observed, {
+      pill: "model-instance",
+      picker: "status",
+      phase: "first-loading",
+    });
+
+    const snapshot = {
+      t: "index.snapshot",
+      rev: 1,
+      entries: [entry],
+    } satisfies ServerFrame;
+    index.receive("local", snapshot);
+    session.receive("local", snapshot);
+    assert(session.directoryCatalog);
+    composer.connect();
+
+    publication.resolve(
+      makeCatalog(entry.directory, "instance", "generation", "ready", 1),
+    );
+    await flush();
+    assertEquals(observed, {
+      pill: "Model instance",
+      picker: "choices",
+      phase: "ready",
+    });
+    assertEquals(composer.state.picker, { kind: "model", reason: "pointer" });
+  } finally {
+    stop();
+    composer.dispose();
+    session.stop();
+    directories.stop();
+    connection.rpc.close();
+  }
+});
 
 Deno.test("Item #2a: session rebinds directory catalog lease when owner switches on the same directory", async () => {
   const connection = new SidecarConnection("http://example.test", {
