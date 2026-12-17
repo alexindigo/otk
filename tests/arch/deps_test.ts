@@ -25,6 +25,7 @@ const allowed: Record<string, readonly string[]> = {
   targets: [],
   "target-libvirt-local": ["target-contract", "target-ssh-core"],
   "target-proxmox-lxc": ["target-contract", "target-ssh-core"],
+  "target-digitalocean": ["target-contract", "target-ssh-core"],
   protocol: [],
   content: ["protocol"],
   harness: ["protocol"],
@@ -1042,6 +1043,7 @@ Deno.test("final application entries compose public kit modules and keep reflect
       "@otk/target-libvirt-local",
       "@otk/target-ssh",
       "@otk/target-proxmox-lxc",
+      "@otk/target-digitalocean",
     ],
   );
   assertEquals(imports(await read("web/src/features.ts")), ["@otk/ui"]);
