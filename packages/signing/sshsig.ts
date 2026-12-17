@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { SshReader, sshText } from "./wire.ts";
+import { signingKeyType } from "./keys.ts";
 
 export class SshsigError extends Error {
   override name = "SshsigError";
@@ -48,4 +49,63 @@ export function parseSshsigPreimage(bytes: Uint8Array): SshsigPreimage {
 
 export function checkSignFlags(keyType: string, flags: number): boolean {
   return keyType === "ssh-rsa" ? flags === 0x02 || flags === 0x04 : flags === 0;
+}
+
+const hostboundMethod = "publickey-hostbound-v00@openssh.com";
+
+function matchesUserauthAlgorithm(keyType: string, algorithm: string): boolean {
+  return keyType === algorithm ||
+    (keyType === "ssh-rsa" &&
+      (algorithm === "rsa-sha2-256" || algorithm === "rsa-sha2-512"));
+}
+
+/** RFC 4252 section 7 and OpenSSH PROTOCOL section 2.5. */
+export function parseSshUserauthPreimage(
+  data: Uint8Array,
+  expectedKey: Uint8Array,
+): { username: string; algorithm: string } {
+  try {
+    const reader = new SshReader(data);
+    const sessionID = reader.string();
+    if (sessionID.length < 16 || sessionID.length > 256) {
+      throw new Error("Invalid session identifier");
+    }
+    if (reader.take(1)[0] !== 50) throw new Error("Expected USERAUTH_REQUEST");
+    const user = reader.string();
+    if (
+      !user.length || user.length > 128 || user.some((c) => c < 32 || c > 126)
+    ) {
+      throw new Error("Invalid username");
+    }
+    const username = sshText.decode(user);
+    if (sshText.decode(reader.string()) !== "ssh-connection") {
+      throw new Error("Expected ssh-connection service");
+    }
+    const method = sshText.decode(reader.string());
+    if (method !== "publickey" && method !== hostboundMethod) {
+      throw new Error("Expected publickey authentication");
+    }
+    if (reader.take(1)[0] !== 1) throw new Error("Expected a signed request");
+    const algorithm = sshText.decode(reader.string());
+    if (!matchesUserauthAlgorithm(signingKeyType(expectedKey), algorithm)) {
+      throw new Error("Invalid key algorithm");
+    }
+    const key = reader.string();
+    if (
+      key.length !== expectedKey.length ||
+      key.some((c, i) => c !== expectedKey[i])
+    ) {
+      throw new Error("Wrong public key");
+    }
+    if (method === hostboundMethod) signingKeyType(reader.string());
+    reader.finish();
+    return { username, algorithm };
+  } catch (cause) {
+    throw new Error(
+      `Invalid SSH userauth preimage: ${
+        cause instanceof Error ? cause.message : cause
+      }`,
+      { cause },
+    );
+  }
 }

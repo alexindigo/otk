@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { signingKeyType, verifySshSignature } from "./keys.ts";
-import { checkSignFlags, parseSshsigPreimage } from "./sshsig.ts";
+import {
+  checkSignFlags,
+  parseSshsigPreimage,
+  parseSshUserauthPreimage,
+} from "./sshsig.ts";
 import { concat, SshReader, sshString, uint32 } from "./wire.ts";
 import { join } from "@std/path";
 import { captureOwnedSocket, signingSocketName } from "./install.ts";
@@ -10,10 +14,13 @@ type RestrictedRequest =
   | { kind: "sign"; data: Uint8Array; flags: number }
   | { kind: "refuse" };
 
+export type RestrictedAgentPurpose = "sshsig" | "ssh-userauth";
+
 /** The only permitted agent operations; no message is forwarded verbatim. */
 export function restrictedSigningRequest(
   body: Uint8Array,
   key: Uint8Array,
+  purpose: RestrictedAgentPurpose = "sshsig",
 ): RestrictedRequest {
   if (body[0] === 11 && body.length === 1) {
     return {
@@ -38,7 +45,8 @@ export function restrictedSigningRequest(
         key.every((value, i) => value === candidate[i]) &&
         checkSignFlags(signingKeyType(key), flags)
       ) {
-        parseSshsigPreimage(data);
+        if (purpose === "ssh-userauth") parseSshUserauthPreimage(data, key);
+        else parseSshsigPreimage(data);
         return { kind: "sign", data, flags };
       }
     } catch {
@@ -56,11 +64,12 @@ export function restrictedSigningExchange(
   key: Uint8Array,
   sign: Sign,
   signal: AbortSignal,
+  purpose: RestrictedAgentPurpose = "sshsig",
 ) {
   let consumed = false;
   return async function exchange(body: Uint8Array) {
     if (consumed || signal.aborted) return { body: failure, finished: false };
-    const request = restrictedSigningRequest(body, key);
+    const request = restrictedSigningRequest(body, key, purpose);
     if (request.kind === "identities") {
       return { body: request.response, finished: false };
     }
@@ -126,6 +135,7 @@ export async function openRestrictedAgent(
   lifetime: AbortSignal,
   timeout = 30_000,
   validate: () => Promise<void> = async function uncheckedFixtureDirectory() {},
+  purpose: RestrictedAgentPurpose = "sshsig",
 ): Promise<RestrictedAgent> {
   lifetime.throwIfAborted();
   const name = signingSocketName("a");
@@ -143,7 +153,7 @@ export async function openRestrictedAgent(
   }
   const abort = new AbortController();
   const connections = new Map<Deno.UnixConn, Promise<void>>();
-  const exchange = restrictedSigningExchange(key, sign, abort.signal);
+  const exchange = restrictedSigningExchange(key, sign, abort.signal, purpose);
   const timer = setTimeout(close, timeout);
   lifetime.addEventListener("abort", close, { once: true });
 

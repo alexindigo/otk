@@ -89,7 +89,11 @@ import {
   OTHER_CONTAINER_PROGRAM,
   type ProgramTemplate,
 } from "@otk/protocol";
-import type { SigningBroker } from "./core/features/signing-broker.ts";
+import {
+  containerSshAuthScope,
+  type SigningBroker,
+} from "./core/features/signing-broker.ts";
+import { defaultSigningScope } from "./core/features/signing-policy.ts";
 import type { TargetBroker } from "./core/features/target-broker.ts";
 import {
   installSigning,
@@ -162,6 +166,7 @@ async function startHostSigning(
   try {
     await broker.open({
       directory: await installSigning(home, "host", uid),
+      scope: defaultSigningScope,
     });
   } catch (cause) {
     operationDiagnostic(diagnostic, "signing.host", crypto.randomUUID(), cause);
@@ -453,6 +458,7 @@ async function compose(
         async open({ home, ...placement }) {
           return signing.open({
             ...placement,
+            scope: containerSshAuthScope(scope),
             directory: await installSigning(home, "container", signingUid),
           });
         },

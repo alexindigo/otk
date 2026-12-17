@@ -9,6 +9,7 @@ import type {
   SigningSet,
   SigningVolunteer,
 } from "@otk/protocol";
+import type { RestrictedAgentPurpose } from "@otk/signing";
 import type { StoreWrite } from "@otk/store";
 import {
   localResultExecution,
@@ -244,9 +245,15 @@ export class SigningFeature implements FrameSource {
     ref: SigningKeyRef,
     data: Uint8Array,
     flags: number,
+    purpose: RestrictedAgentPurpose = "sshsig",
   ): Promise<Uint8Array> {
     if (ref.holderID === this.holder.id) {
-      return await this.holder.sign(ref, data, flags);
+      return await this.holder.sign(ref, data, flags, purpose);
+    }
+    if (purpose === "ssh-userauth") {
+      throw new Error(
+        "SSH transport auth requires a key held on this OTK instance",
+      );
     }
     if (!this.peers) throw new Error(offlineHolder);
     return await this.peers.sign(ref, data, flags);

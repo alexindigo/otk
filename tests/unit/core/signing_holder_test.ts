@@ -53,6 +53,24 @@ function preimage(namespace = "git", hash = "sha512", size = 64) {
   );
 }
 
+function userauth(key: Uint8Array, serverKey?: Uint8Array) {
+  const text = new TextEncoder();
+  const method = serverKey
+    ? "publickey-hostbound-v00@openssh.com"
+    : "publickey";
+  return concat(
+    sshString(new Uint8Array(32)),
+    Uint8Array.of(50),
+    sshString(text.encode("git")),
+    sshString(text.encode("ssh-connection")),
+    sshString(text.encode(method)),
+    Uint8Array.of(1),
+    sshString(text.encode("ssh-ed25519")),
+    sshString(key),
+    ...(serverKey ? [sshString(serverKey)] : []),
+  );
+}
+
 async function fakeKey() {
   const text = new TextEncoder();
   const type = sshString(text.encode("ssh-ed25519"));
@@ -266,6 +284,32 @@ Deno.test("signing RPCs publish revisioned policy, holder rejects unsafe or with
       "not volunteered",
     );
     assertEquals(calls, 0);
+    for (
+      const data of [
+        userauth(agent.publicKey),
+        userauth(agent.publicKey, other.publicKey),
+      ]
+    ) {
+      await assertRejects(() => holder.sign(ref, data, 0), Error, "SSHSIG");
+      const signature = await holder.sign(ref, data, 0, "ssh-userauth");
+      assert(await verifySshSignature(agent.publicKey, data, signature));
+    }
+    await assertRejects(
+      () => holder.sign(ref, preimage(), 0, "ssh-userauth"),
+      Error,
+      "SSH userauth",
+    );
+    await assertRejects(
+      () =>
+        feature.sign(
+          { ...ref, holderID: "peer" },
+          userauth(agent.publicKey),
+          0,
+          "ssh-userauth",
+        ),
+      Error,
+      "SSH transport auth requires a key held on this OTK instance",
+    );
     const sign = () => holder.sign(ref, preimage(), 0);
     assert(await verifySshSignature(agent.publicKey, preimage(), await sign()));
     reply = other.sign;

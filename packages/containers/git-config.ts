@@ -29,13 +29,18 @@ export function validateGitConfig(value: unknown): GitConfig {
   return Object.fromEntries(entries);
 }
 
+function quoteGitCommand(path: string): string {
+  return /^[a-zA-Z0-9/_.-]+$/.test(path)
+    ? path
+    : `'${path.replaceAll("'", "'\\''")}'`;
+}
+
 export function mergeGitConfig(home: string, overrides?: GitConfig): GitConfig {
   const program = join(home, ".local/bin/git-ssh-sign");
-  // Git splits defaultKeyCommand into arguments; gpg.ssh.program is a path.
-  const command = /^[a-zA-Z0-9/_.-]+$/.test(program)
-    ? program
-    : `'${program.replaceAll("'", "'\\''")}'`;
+  // Git splits command options into arguments; gpg.ssh.program is a path.
+  const command = quoteGitCommand(program);
   const merged = {
+    "core.sshcommand": quoteGitCommand(join(home, ".local/bin/git-ssh-auth")),
     "gpg.format": "ssh",
     "gpg.ssh.program": program,
     "gpg.ssh.defaultkeycommand": `${command} --default-key`,
