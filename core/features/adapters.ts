@@ -29,6 +29,12 @@ export type AdapterRegistration = Pick<
   "kind" | "label" | "description"
 >;
 
+export interface LiveAdapterSettings {
+  /** Prepare any needed discovery; the returned check runs at the write boundary. */
+  admit(change: AdapterSet): (() => void) | Promise<() => void>;
+  reconcile(change: AdapterSet): void | Promise<void>;
+}
+
 export function adapterSettingsSnapshot(
   registrations: readonly AdapterRegistration[],
   config: ServiceConfig["adapters"],
@@ -52,15 +58,22 @@ export function parseAdapterSet(
   registered: ReadonlySet<string>,
 ): AdapterSet {
   if (
-    Object.keys(raw).length !== 2 || typeof raw.kind !== "string" ||
-    !registered.has(raw.kind) || typeof raw.enabled !== "boolean"
+    Object.keys(raw).some((key) =>
+      key !== "kind" && key !== "enabled" && key !== "force"
+    ) || typeof raw.kind !== "string" || !registered.has(raw.kind) ||
+    typeof raw.enabled !== "boolean" ||
+    Object.hasOwn(raw, "force") && typeof raw.force !== "boolean"
   ) {
     throw new HarnessError(
       "params",
       "Unknown adapter or invalid enabled value",
     );
   }
-  return { kind: raw.kind, enabled: raw.enabled };
+  return {
+    kind: raw.kind,
+    enabled: raw.enabled,
+    ...(typeof raw.force === "boolean" ? { force: raw.force } : {}),
+  };
 }
 
 export function registerAdapterSettings(
@@ -68,22 +81,30 @@ export function registerAdapterSettings(
   store: AdapterSettingsStore,
   config: ServiceConfig["adapters"],
   registrations: readonly AdapterRegistration[],
-  applied: ReadonlySet<string>,
+  applied: Set<string>,
+  live?: LiveAdapterSettings,
 ): FrameSource {
   const registered = new Set(registrations.map(function kind(row) {
     return row.kind;
   }));
   const listeners = new Set<(frame: ServerFrame) => void>();
+  let toggling: Promise<void> | undefined;
   function list() {
     return adapterSettingsSnapshot(
       registrations,
       config,
-      store.list(),
+      live
+        ? new Map(registrations.map(({ kind }) => [kind, applied.has(kind)]))
+        : store.list(),
       applied,
     );
   }
   function snapshot(): ServerFrame {
     return { t: "adapters", ...list() };
+  }
+  function publish(): void {
+    const frame = snapshot();
+    for (const listener of listeners) listener(frame);
   }
   function resource() {
     return { resource: "adapter-settings" };
@@ -114,20 +135,47 @@ export function registerAdapterSettings(
     params: function params(raw) {
       return parseAdapterSet(raw, registered);
     },
-    handler: function set(ctx, change) {
-      if (config.override) {
-        throw new HarnessError("params", "Set in configuration");
-      }
-      return localWrite(ctx, function save(tx) {
-        if (store.list().get(change.kind) !== change.enabled) {
-          store.set(change.kind, change.enabled, Date.now(), tx);
-          store.db.afterCommit(tx, function publish() {
-            const frame = snapshot();
-            for (const listener of listeners) listener(frame);
-          });
+    async handler(ctx, change) {
+      const previous = toggling;
+      const gate = Promise.withResolvers<void>();
+      toggling = gate.promise;
+      const wait = <R>(pending: Promise<R>) =>
+        ctx.execution?.wait?.(pending) ?? pending;
+      try {
+        if (previous) await wait(previous);
+        ctx.execution?.signal.throwIfAborted();
+        if (config.override) {
+          throw new HarnessError("params", "Set in configuration");
         }
-        return null;
-      }, receipt);
+        const changed =
+          (live ? applied.has(change.kind) : store.list().get(change.kind)) !==
+            change.enabled;
+        const preparing = changed ? live?.admit(change) : undefined;
+        const admit = preparing instanceof Promise
+          ? await wait(preparing)
+          : preparing;
+        ctx.execution?.signal.throwIfAborted();
+        const result = localWrite(ctx, function save(tx) {
+          if (changed) {
+            admit?.();
+            store.set(change.kind, change.enabled, Date.now(), tx);
+            if (!live) store.db.afterCommit(tx, publish);
+          }
+          return null;
+        }, receipt);
+        if (live && changed) {
+          // The receipt is durable now. Finish publishing it even if the
+          // original caller disconnects while an old adapter is stopping.
+          await live.reconcile(change);
+          if (change.enabled) applied.add(change.kind);
+          else applied.delete(change.kind);
+          publish();
+        }
+        return result;
+      } finally {
+        if (toggling === gate.promise) toggling = undefined;
+        gate.resolve();
+      }
     },
   });
   return {

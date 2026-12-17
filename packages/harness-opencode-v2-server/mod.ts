@@ -18,6 +18,7 @@ export type {
   VersionProbe,
 } from "./discovery.ts";
 export { V2Client } from "./client.ts";
+export { readPlaceActivity } from "./place-activity.ts";
 /** The prompt port, for composition with a scripted native API. */
 export { V2Prompt } from "./prompt.ts";
 export { V2NativeDb } from "./native-db.ts";

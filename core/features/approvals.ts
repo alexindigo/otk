@@ -360,6 +360,7 @@ export class PermissionFeature implements FrameSource {
   ) {
     this.#default = instances?.default.descriptor.id ?? "host";
     let stopAdding: (() => void) | undefined;
+    let stopRemoving: (() => void) | undefined;
     if (instances) {
       const add = (runtime: import("../instances.ts").InstanceRuntime) => {
         const capability = runtime.harness.capabilities.permissions;
@@ -373,6 +374,9 @@ export class PermissionFeature implements FrameSource {
       };
       for (const runtime of instances.values()) add(runtime);
       stopAdding = instances.onAdd(add);
+      stopRemoving = instances.onRemove((runtime) =>
+        this.#remove(runtime.descriptor.id)
+      );
     } else if (capability) {
       this.#owners.set(this.#default, { capability, ready: true, epoch: 0 });
     }
@@ -391,6 +395,7 @@ export class PermissionFeature implements FrameSource {
     for (const entry of index.snapshotEntries()) observe(entry);
     this.#stops = [
       ...(stopAdding ? [stopAdding] : []),
+      ...(stopRemoving ? [stopRemoving] : []),
       index.observe((entry, previous, delta) => {
         const topology = !previous || entry.parentID !== previous.parentID ||
           entry.projectID !== previous.projectID ||
@@ -592,6 +597,38 @@ export class PermissionFeature implements FrameSource {
   /** Only active asks can change presentation when policy or readiness changes. */
   pendingSessions(): Iterable<string> {
     return this.#asking.values();
+  }
+  hasPendingForInstance(instance: string): boolean {
+    for (const id of this.#asking) {
+      if (this.#instance(id) === instance) return true;
+    }
+    for (const [id, pending] of this.#pending) {
+      if (pending.size && this.#instance(id) === instance) return true;
+    }
+    return false;
+  }
+  #remove(instance: string): void {
+    const owner = this.#owners.get(instance);
+    if (owner) {
+      owner.ready = false;
+      owner.epoch++;
+      this.#owners.delete(instance);
+    }
+    for (const ids of [this.#asking, this.#dirty]) {
+      for (const id of ids) if (this.#instance(id) === instance) ids.delete(id);
+    }
+    for (const partition of [this.#pending, this.#manualFallback]) {
+      for (const id of partition.keys()) {
+        if (this.#instance(id) === instance) partition.delete(id);
+      }
+    }
+    for (const [key, retry] of this.#unavailable) {
+      if (this.#instance(retry.sessionID) !== instance) continue;
+      clearTimeout(retry.timer);
+      this.#unavailable.delete(key);
+      this.#attempted.delete(key);
+    }
+    this.#publishPolicy();
   }
   #instance(id: string): string | undefined {
     if (!this.instances) return this.#default;

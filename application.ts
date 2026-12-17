@@ -117,8 +117,11 @@ import { unavailableContainer } from "./core/features/program-container-runtime.
 import type { StartupPhase } from "./core/startup-phases.ts";
 import {
   type AdapterRegistration,
+  type LiveAdapterSettings,
   registerAdapterSettings,
 } from "./core/features/adapters.ts";
+import type { AdapterAdmissionDeps } from "./core/features/adapter-admission.ts";
+import type { InstanceLifecycle } from "./core/service.ts";
 
 export {
   AdapterSettingsStore,
@@ -170,7 +173,11 @@ export async function startApplication(
     adapterSettings?: {
       store: AdapterSettingsStore;
       registrations: readonly AdapterRegistration[];
-      applied: ReadonlySet<string>;
+      applied: Set<string>;
+      live?(
+        deps: AdapterAdmissionDeps,
+        lifecycle: () => InstanceLifecycle,
+      ): LiveAdapterSettings;
     };
     index?: IndexStore;
     diagnostics?: SectionObserver;
@@ -235,7 +242,9 @@ export async function startApplication(
       diagnostic,
       options.signal,
     );
-    if (digests.bridges.size) sources.push(digestProgressSource(digests));
+    if (digests.bridges.size || instances.expandable) {
+      sources.push(digestProgressSource(digests));
+    }
     sources.push({ listen: () => () => {}, close: digests.close });
     const backend = instance.harness;
     const requestHandles = new RequestHandles(instances);
@@ -280,18 +289,6 @@ export async function startApplication(
       digests.interactive,
       (id) => index.getMetadata(id),
     );
-    const adapterSettings = options.adapterSettings;
-    if (adapterSettings) {
-      sources.push(
-        registerAdapterSettings(
-          rpc,
-          adapterSettings.store,
-          cfg.adapters,
-          adapterSettings.registrations,
-          adapterSettings.applied,
-        ),
-      );
-    }
     const principal = () => cfg.auth.username.toLowerCase() || "local";
     const tasks = new Tasks(store);
     const seen = new Seen(store);
@@ -445,14 +442,11 @@ export async function startApplication(
               return startedID;
             }
             if (scope.slot !== undefined && !pinned) {
+              const host = instances.default.descriptor;
               const chosen = selectCreateSlot(
                 scope.slot,
-                instance.descriptor.id,
-                [{
-                  id: instance.descriptor.id,
-                  kind: instance.descriptor.kind,
-                  adapterKind: instance.descriptor.adapterKind,
-                }],
+                host.id,
+                [host],
                 function connected(target) {
                   return instances.get(target)?.nativeReady === true;
                 },
@@ -792,6 +786,29 @@ export async function startApplication(
       inbox.programs?.bindDrains(drains);
       await drains.resume();
     }
+    const adapterSettings = options.adapterSettings;
+    let instanceLifecycle: InstanceLifecycle;
+    if (adapterSettings) {
+      const live = adapterSettings.live?.({
+        sessions: () => index.snapshotEntries(),
+        unseen: (id) => inbox.hasUnseenFinish(id),
+        retainedUnseen: (owner) =>
+          inbox.retainedTerminals().some((id) =>
+            ownership.get(id) === owner && !index.getMetadata(id)
+          ),
+        pendingApproval: (id) => approvals?.hasPendingForInstance(id) ?? false,
+        pendingForm: (id) => forms?.hasPendingForInstance(id) ?? false,
+        draining: (id) => drains?.hasLiveDrainForInstance(id) ?? false,
+      }, () => instanceLifecycle);
+      sources.push(registerAdapterSettings(
+        rpc,
+        adapterSettings.store,
+        cfg.adapters,
+        adapterSettings.registrations,
+        adapterSettings.applied,
+        live,
+      ));
+    }
     const legacyTextSize = readRetiredPreference(store.connection, "textSize");
     const starting = startCore({
       cfg,
@@ -826,8 +843,11 @@ export async function startApplication(
       terminals: terminalSockets,
       inlineImages,
       peerTransport,
-      bindInstanceLifecycle: containers?.configured()
-        ? (lifecycle) => containers.bind(lifecycle)
+      bindInstanceLifecycle: containers?.configured() || adapterSettings?.live
+        ? (lifecycle) => {
+          instanceLifecycle = lifecycle;
+          if (containers?.configured()) containers.bind(lifecycle);
+        }
         : undefined,
       prepareInstance: installStorage,
       async stopInstanceAdmission() {
@@ -852,6 +872,9 @@ export async function startApplication(
     let stopping: Promise<void> | undefined;
     return {
       ...serving,
+      get backend() {
+        return serving.backend;
+      },
       stop: () =>
         stopping ??= (async () => {
           const failures: unknown[] = [];

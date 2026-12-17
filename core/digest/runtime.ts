@@ -203,14 +203,21 @@ export function bindInstanceDigests(
   signal = new AbortController().signal,
 ) {
   const bridges = new Map<string, DigestBridge>();
+  const bridgeListeners = new Set<() => void>();
   const add = (instance: InstanceRuntime) => {
     const digest = instance.digest;
     if (!digest) return;
     digest.bindIndex(index.scoped(ownership.scope(instance.publication())));
     bridges.set(instance.descriptor.id, digest.bridge);
+    for (const listener of bridgeListeners) listener();
   };
   for (const instance of instances.values()) add(instance);
   const stopAdding = instances.onAdd(add);
+  const stopRemoving = instances.onRemove((instance) => {
+    if (bridges.delete(instance.descriptor.id)) {
+      for (const listener of bridgeListeners) listener();
+    }
+  });
   const closed = new AbortController();
   const lifetime = AbortSignal.any([closed.signal, signal]);
   const pending = new WeakMap<InstanceRuntime, Map<AbortSignal, InboxReplay>>();
@@ -337,7 +344,7 @@ export function bindInstanceDigests(
       entry.release();
     }
   }
-  if (bridges.size) {
+  if (bridges.size || instances.expandable) {
     index.turnLoader = (id) => {
       const bridge = digestFor(id);
       if (!bridge) return;
@@ -354,12 +361,18 @@ export function bindInstanceDigests(
   }
   return {
     bridges,
+    observeBridges(listener: () => void) {
+      bridgeListeners.add(listener);
+      return () => bridgeListeners.delete(listener);
+    },
     projectEvidence: instances.default.digest?.bridge.projectEvidence.bind(
       instances.default.digest.bridge,
     ),
     close: () => {
       closed.abort();
       stopAdding();
+      stopRemoving();
+      bridgeListeners.clear();
     },
     owner,
     attention: (id: string) => digestFor(id)?.attention(id),

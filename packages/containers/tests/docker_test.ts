@@ -16,7 +16,7 @@ import {
   validateContainerTemplate,
 } from "../template.ts";
 import { SHIPPED_TEMPLATE } from "../templates.ts";
-import { createDockerHarness } from "../harness.ts";
+import { createDockerHarness, createDockerPlace } from "../harness.ts";
 import {
   DockerInstance,
   dockerPaths,
@@ -1038,6 +1038,62 @@ function assertAttachDidNotMutatePodman(calls: Array<readonly string[]>) {
     [],
   );
 }
+
+Deno.test("retiring the primary leaves the place watcher and secondary environment live", () =>
+  withFixture(async ({ config }) => {
+    const fake = await recordedContainer(config);
+    let watching: AbortSignal | undefined;
+    const place = createDockerPlace({
+      config,
+      statePath: config.data,
+      attachOnly: true,
+      runner(args, options) {
+        if (args[0] === "wait") watching = options?.signal;
+        return fake.runner(args, options);
+      },
+      fetcher: () => Promise.resolve(info()),
+      releases,
+      recordPlaceEpoch: () => 1,
+    });
+    const calls: string[] = [];
+    function createPrimary() {
+      return place.createPrimaryHarness(() =>
+        inner({
+          start() {
+            calls.push("start");
+            return Promise.resolve();
+          },
+          stop() {
+            calls.push("stop");
+            return Promise.resolve();
+          },
+        })
+      );
+    }
+    const old = createPrimary();
+    const next = createPrimary();
+    try {
+      await place.startPlace();
+      const secondary = place.environmentView("secondary");
+      assert(secondary);
+      assert(watching);
+      await old.core.start(sink);
+      const before = fake.calls.length;
+      await old.core.stop();
+      assert(fake.container.State.Running);
+      assertEquals(watching.aborted, false);
+      assertEquals(place.environmentView("secondary")?.epoch, secondary.epoch);
+      await next.core.start(sink);
+      assertEquals(calls, ["start", "stop", "start"]);
+      assertEquals(fake.calls.length, before);
+      assertEquals(place.environmentView("secondary")?.epoch, secondary.epoch);
+    } finally {
+      await old.core.stop();
+      await next.core.stop();
+      await place.stopPlace();
+    }
+    assertEquals(watching?.aborted, true);
+  }));
 
 for (
   const fault of ["transport", 429, 503, "exists", "inspect", "port"] as const

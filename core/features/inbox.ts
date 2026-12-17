@@ -369,6 +369,10 @@ export class InboxFeature implements FrameSource {
       this.#unseen(id, user)
     );
   }
+  hasUnseenFinish(id: string): boolean {
+    return !this.index.snapshotEntry(id)?.deleted &&
+      this.#unseen(id, this.user);
+  }
   async restoreUnseenProjects(
     instance: string,
     identities: readonly SessionIdentity[],
@@ -1078,9 +1082,12 @@ export class InboxFeature implements FrameSource {
           this.summaries.refresh();
         }
       }),
-      index.observeRemoval((id) => {
+      index.observeDeparture((id) => {
         this.supervision.forget(id);
         this.summaries.remove(id);
+      }),
+      index.observeInstanceEviction((instance) => {
+        this.summaries.evictInstance(instance);
       }),
       index.observeAuthority((value, instance) => {
         this.summaries.authority(value, instance);

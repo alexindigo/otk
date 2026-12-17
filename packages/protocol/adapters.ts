@@ -15,6 +15,7 @@ export interface AdapterSettingsSnapshot {
 export interface AdapterSet {
   kind: string;
   enabled: boolean;
+  force?: boolean;
 }
 
 export interface AdapterRpcMethods {

@@ -26,6 +26,8 @@ import type { InstanceRegistry, InstanceRuntime } from "../instances.ts";
 import { operationDiagnostic, publicFailure } from "../requests/failures.ts";
 
 interface ContainerLifecycle {
+  startPlace?(): Promise<void>;
+  stopPlace?(): Promise<void>;
   startContainer(): Promise<void>;
   stopContainer(): Promise<void>;
   applyContainerTemplate?(): Promise<void>;
@@ -63,7 +65,10 @@ type ContainerTarget = Extract<DesiredExecution, { mode: "container" }>;
 type Managed = {
   instance: InstanceRuntime;
   placeOnly?: boolean;
+  primary?: InstanceRuntime;
   additional?: readonly InstanceRuntime[];
+  makeAdapter?(kind: string): InstanceRuntime | undefined;
+  forgetAdapter?(owner: InstanceRuntime): void;
   lifecycle: ContainerLifecycle;
   scope: ExecutionScope;
   template: string;
@@ -73,6 +78,11 @@ type Managed = {
   privateHome?: string;
   promoteProfile?: () => Promise<void>;
 };
+
+function primaryInstance(profile: Managed): InstanceRuntime | undefined {
+  if (profile.placeOnly) return;
+  return profile.primary ?? profile.instance;
+}
 
 function normalizePathValue(
   value: string,
@@ -148,6 +158,7 @@ export class ProgramContainerRuntime {
   #launches = new Map<string, Promise<string>>();
   #life?: LifecyclePort;
   #abort = new AbortController();
+  #placeStarts = new WeakMap<Managed, Promise<void>>();
   lifecycle?: ContainerLifecycle;
   #status?: ProgramContainerStatus;
   #listeners = new Set<() => void>();
@@ -390,16 +401,65 @@ export class ProgramContainerRuntime {
     if (!id) return [];
     const profile = this.#profiles.get(id);
     return profile
-      ? (profile.placeOnly
-        ? profile.additional ?? []
-        : this.#instances(profile)).map(function instanceID(owner) {
-          return owner.descriptor.id;
-        })
+      ? this.#instances(profile).map((owner) => owner.descriptor.id)
       : [id];
   }
 
   #instances(profile: Managed): readonly InstanceRuntime[] {
-    return [profile.instance, ...profile.additional ?? []];
+    const primary = primaryInstance(profile);
+    return [...primary ? [primary] : [], ...profile.additional ?? []];
+  }
+
+  #updateContainer(
+    profile: Managed,
+    state: NonNullable<InstanceRuntime["container"]>,
+  ): void {
+    profile.instance.container = state;
+    for (const owner of this.#instances(profile)) {
+      if (owner !== profile.instance) owner.container = state;
+    }
+  }
+
+  #publishProfile(profile: Managed): void {
+    for (const owner of this.#instances(profile)) this.#life?.publish(owner);
+    for (const listener of this.#listeners) listener();
+  }
+
+  listProfiles(): readonly Readonly<Managed>[] {
+    return [...this.#profiles.values()];
+  }
+
+  setPrimaryInstance(id: string, owner: InstanceRuntime | undefined): void {
+    const profile = this.#profiles.get(id);
+    if (!profile || owner && owner.descriptor.id !== id) {
+      throw new Error(`Invalid primary adapter for container ${id}`);
+    }
+    profile.primary = owner;
+    profile.placeOnly = !owner;
+    if (owner) owner.container = profile.instance.container;
+    this.#publishProfile(profile);
+  }
+
+  attachAdditional(id: string, owner: InstanceRuntime): void {
+    const profile = this.#profiles.get(id);
+    if (!profile || this.#profileForInstance(owner.descriptor.id)) {
+      throw new Error(`Invalid additional adapter for container ${id}`);
+    }
+    owner.container = profile.instance.container;
+    profile.additional = [...profile.additional ?? [], owner];
+    this.#publishProfile(profile);
+  }
+
+  detachAdditional(id: string, slot: string): InstanceRuntime | undefined {
+    const profile = this.#profiles.get(id);
+    const owner = profile?.additional?.find((entry) =>
+      entry.descriptor.id === slot
+    );
+    if (!profile || !owner) return;
+    profile.additional = profile.additional!.filter((entry) => entry !== owner);
+    profile.forgetAdapter?.(owner);
+    this.#publishProfile(profile);
+    return owner;
   }
 
   #profileForInstance(id: string): Managed | undefined {
@@ -430,9 +490,9 @@ export class ProgramContainerRuntime {
 
   add(profile: Managed, recorded = false): Managed {
     this.#profiles.set(profile.instance.descriptor.id, profile);
-    for (const instance of this.#instances(profile)) {
-      instance.container = { status: recorded ? "starting" : "stopped" };
-    }
+    this.#updateContainer(profile, {
+      status: recorded ? "starting" : "stopped",
+    });
     this.#publishPlacement();
     for (const listener of this.#listeners) listener();
     return profile;
@@ -450,11 +510,12 @@ export class ProgramContainerRuntime {
       const existingSessionsOnly =
         this.instanceFor(this.#selected(profile.scope)) !==
           profile.instance.descriptor.id;
-      for (const instance of this.#instances(profile)) {
-        const state = instance.container!;
-        if (!!state.existingSessionsOnly === existingSessionsOnly) continue;
-        instance.container = { ...state, existingSessionsOnly };
-        this.#life?.publish(instance);
+      const state = profile.instance.container!;
+      if (!!state.existingSessionsOnly !== existingSessionsOnly) {
+        this.#updateContainer(profile, { ...state, existingSessionsOnly });
+        for (const instance of this.#instances(profile)) {
+          this.#life?.publish(instance);
+        }
       }
     }
   }
@@ -462,15 +523,29 @@ export class ProgramContainerRuntime {
   bind(lifecycle: LifecyclePort): void {
     this.#life = lifecycle;
     for (const profile of this.#profiles.values()) {
-      if (
-        profile.placeOnly && profile.instance.container?.status === "starting"
-      ) {
-        void lifecycle.attach(profile.instance);
+      if (profile.instance.container?.status === "starting") {
+        if (profile.lifecycle.startPlace) {
+          void this.#startPlace(profile).catch((cause) => {
+            this.publishStatus(profile.instance.descriptor.id, "error", cause);
+          });
+        } else if (profile.placeOnly) {
+          void lifecycle.attach(profile.instance);
+        }
       }
       for (const instance of this.#instances(profile)) {
         lifecycle.publish(instance);
       }
     }
+  }
+
+  #startPlace(profile: Managed): Promise<void> {
+    const existing = this.#placeStarts.get(profile);
+    if (existing) return existing;
+    const starting = profile.lifecycle.startPlace
+      ? profile.lifecycle.startPlace()
+      : this.#life!.attach(profile.instance);
+    this.#placeStarts.set(profile, starting);
+    return starting;
   }
 
   configured(): boolean {
@@ -654,10 +729,13 @@ export class ProgramContainerRuntime {
       if (status === "stopped" || status === "restarting") {
         instance.settleTranscript();
       }
-      instance.container = { ...instance.container, status, failure };
-      this.#life?.publish(instance);
     }
-    for (const listener of this.#listeners) listener();
+    this.#updateContainer(profile, {
+      ...profile.instance.container,
+      status,
+      failure,
+    });
+    this.#publishProfile(profile);
   }
 
   /** Capture placement once. Concurrent callers share profile creation and
@@ -714,24 +792,26 @@ export class ProgramContainerRuntime {
         : typeof desired === "string"
         ? this.#instances(profile).find(function selects(owner) {
           return owner.descriptor.id === desired;
-        }) ?? profile.instance
-        : profile.instance;
+        }) ?? primaryInstance(profile)
+        : primaryInstance(profile);
       const key = !profile.placeOnly && typeof desired === "string"
         ? desired
         : adapter?.descriptor.id ?? profile.instance.descriptor.id;
       this.#launches.set(key, launch);
       pin?.(key);
       this.#abort.signal.throwIfAborted();
-      await this.#life!.attach(profile.instance);
+      await this.#startPlace(profile);
+      const primary = primaryInstance(profile);
+      if (primary && primary !== profile.instance) {
+        await this.#life!.attach(primary);
+      }
       for (const extra of profile.additional ?? []) {
         void this.#life!.attach(extra);
       }
       this.#abort.signal.throwIfAborted();
-      if (
-        profile.placeOnly
-          ? profile.instance.container?.status !== "running"
-          : !profile.instance.serving
-      ) await profile.lifecycle.startContainer();
+      if (profile.instance.container?.status !== "running") {
+        await profile.lifecycle.startContainer();
+      }
       if (adapter) {
         await awaitServing(adapter, {
           signal: this.#abort.signal,
@@ -942,12 +1022,12 @@ export class ProgramContainerRuntime {
         JSON.stringify(state.templateChanged) ===
           JSON.stringify(next.templateChanged)
     ) return;
-    profile.instance.container = {
+    this.#updateContainer(profile, {
       ...state,
       templateChanged: next.templateChanged,
       templateError: next.templateError,
-    };
-    this.#life?.publish(profile.instance);
+    });
+    for (const owner of this.#instances(profile)) this.#life?.publish(owner);
     if (notify) { for (const listener of this.#listeners) listener(); }
   }
 
@@ -965,7 +1045,7 @@ export class ProgramContainerRuntime {
         new Error(`Unknown container instance: ${id}`),
       );
     }
-    await profile.instance.maintainContainer(() =>
+    await (primaryInstance(profile) ?? profile.instance).maintainContainer(() =>
       profile.lifecycle.applyContainerTemplate!()
     );
   }
@@ -975,7 +1055,14 @@ export class ProgramContainerRuntime {
     // Stop aborts the watcher/launch before joining it. No new profile can
     // enter the registry after the creation port sees the abort.
     const closing = await Promise.allSettled(
-      [...this.#profiles.values()].map(({ instance }) => instance.stop()),
+      [...this.#profiles.values()].flatMap((profile) =>
+        profile.lifecycle.stopPlace
+          ? [
+            profile.lifecycle.stopPlace(),
+            ...this.#instances(profile).map((owner) => owner.stop()),
+          ]
+          : [profile.instance.stop()]
+      ),
     );
     await Promise.allSettled(this.#launches.values());
     const failures = closing.flatMap((value) =>

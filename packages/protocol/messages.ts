@@ -163,6 +163,7 @@ type ServerMessage =
     state: HarnessState;
     containerTerminal?: import("./terminals.ts").ContainerTerminalStatus;
     target?: HarnessInstance;
+    roster?: HarnessRoster;
   }
   | { t: "view.ready"; epoch: number }
   | { t: "storage"; state: StorageState }

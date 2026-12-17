@@ -48,6 +48,7 @@ import { v2DigestBinding } from "./core/digest/providers.ts";
 import type { ServingDiagnostics } from "./core/diagnostics.ts";
 import { diagnosticsLog } from "./core/diagnostics-log.ts";
 import {
+  readPlaceActivity,
   registration as v2Registration,
   settingsIdentity as v2SettingsIdentity,
 } from "@otk/harness-opencode-v2-server";
@@ -60,7 +61,7 @@ import {
   bindLegacyOther,
   containerPathKey,
   containerTemplatePaths,
-  createDockerHarness,
+  createDockerPlace,
   createMaterializedDockerProfile,
   dockerConfigForProfile,
   dockerPaths,
@@ -83,12 +84,20 @@ import {
   writeTemplatePaths,
 } from "@otk/containers";
 import {
+  type AdapterSet,
   type ExecutionScope,
   instanceLabel,
   OperationFailure,
   OTHER_CONTAINER_PROGRAM,
   type ProgramTemplate,
 } from "@otk/protocol";
+import {
+  type AdapterAdmissionDeps,
+  adapterDetachOwners,
+  evaluateAdapterDisable,
+} from "./core/features/adapter-admission.ts";
+import type { LiveAdapterSettings } from "./core/features/adapters.ts";
+import type { InstanceLifecycle } from "./core/service.ts";
 import {
   containerSshAuthScope,
   type SigningBroker,
@@ -354,7 +363,7 @@ async function compose(
       diagnostic("warn", "Could not discover the previous host adapter", error);
     }
   }
-  const saved = await firstStartAdapterSettings(
+  await firstStartAdapterSettings(
     settings,
     cfg.adapters,
     registrations.map(function kind(entry) {
@@ -363,17 +372,15 @@ async function compose(
     upgradeEvidence,
   );
   function enabled(kind: string): boolean {
-    return resolveAdapterEnabled(kind, cfg.adapters, saved);
+    return resolveAdapterEnabled(kind, cfg.adapters, settings.list());
   }
   const selected = await selectHarness(cfg.harness, env, signal, {
     registered: enabled(hostAdapterKinds.second.kind),
     fallback: enabled(hostAdapterKinds.first.kind),
   });
   phase?.("harness-selected");
-  const primaryContainerEnabled = enabled(hostAdapterKinds.second.kind);
-  const secondaryContainerEnabled = enabled(containerAdapter.kind);
-  const containersEnabled = primaryContainerEnabled ||
-    secondaryContainerEnabled;
+  const containersEnabled = !cfg.adapters.override ||
+    enabled(hostAdapterKinds.second.kind) || enabled(containerAdapter.kind);
   const instance = selected && describeInstance(cfg, selected, env);
   const applied = new Set<string>();
   for (const row of registrations) if (enabled(row.kind)) applied.add(row.kind);
@@ -391,9 +398,6 @@ async function compose(
   type AdapterInstanceDescriptor = InstanceDescriptor & {
     adapterKind?: string;
   };
-  let instances: InstanceRegistry<
-    AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
-  >;
   let profileInstances: ProfileInstancesStore;
   let placeEpochs: PlaceEpochsStore;
   let signing: SigningBroker;
@@ -407,9 +411,12 @@ async function compose(
       ...describeContainer(cfg.state.path, profile, env),
       adapterKind: hostAdapterKinds.second.kind,
     };
-    const primary = primaryContainerEnabled ? v2(descriptor) : undefined;
-    let hosted: ReturnType<typeof hostContractAdapter> | undefined;
-    const lifecycle = createDockerHarness({
+    const placeChanged = new Set<() => Promise<void>>();
+    const secondaryListeners = new WeakMap<
+      InstanceRuntime,
+      () => Promise<void>
+    >();
+    const lifecycle = createDockerPlace({
       config: descriptor.docker,
       statePath: cfg.state.path,
       credentialCommand: standaloneSignInCommand,
@@ -433,12 +440,9 @@ async function compose(
         );
         return dockerConfigForProfile(profile, env, effective);
       },
-      makeInner: primary
-        ? (_paths, externalTools, environment) =>
-          primary.attach(() => environment(descriptor.id), externalTools)
-        : function noInnerAdapter() {
-          return noHarness;
-        },
+      inspectActivity(serviceFile, signal) {
+        return readPlaceActivity(serviceFile, cfg.harness.requestms, signal);
+      },
       loadTemplates: () => loadContainerTemplates(env),
       pathOverrides: () =>
         programContainers.pathOverrides({ instance: descriptor.id }),
@@ -476,27 +480,39 @@ async function compose(
       log: (level, message) => diagnostic(level, message),
       status(status, cause) {
         programContainers.publishStatus(descriptor.id, status, cause);
-        void hosted?.placeChanged().catch(function failed(error) {
-          operationDiagnostic(
-            diagnostic,
-            "instance.attach",
-            crypto.randomUUID(),
-            error,
-          );
-        });
+        for (const notify of placeChanged) {
+          void notify().catch(function failed(error) {
+            operationDiagnostic(
+              diagnostic,
+              "instance.attach",
+              crypto.randomUUID(),
+              error,
+            );
+          });
+        }
       },
     });
-    const instance = primary
-      ? instances.add(descriptor, lifecycle, primary.digest, primary.transcript)
-      : new InstanceRuntime(descriptor, lifecycle);
-    const additional = [];
-    if (secondaryContainerEnabled) {
+    function makeAdapter(kind: string): InstanceRuntime | undefined {
+      if (kind === hostAdapterKinds.second.kind) {
+        const primary = v2(descriptor);
+        const harness = lifecycle.createPrimaryHarness(
+          (_paths, externalTools, environment) =>
+            primary.attach(() => environment(descriptor.id), externalTools),
+        );
+        return instances.add(
+          descriptor,
+          harness,
+          primary.digest,
+          primary.transcript,
+        );
+      }
+      if (kind !== containerAdapter.kind) return;
       const id = profileInstances.instanceFor(
         profile.key,
         containerAdapter.kind,
       );
       const publication = new TranscriptPublication(cfg.messages);
-      hosted = hostContractAdapter({
+      const hosted = hostContractAdapter({
         registration: containerAdapter,
         environment: function environment() {
           return lifecycle.environmentView(id);
@@ -525,7 +541,7 @@ async function compose(
           },
         },
       });
-      additional.push(instances.add(
+      const owner = instances.add(
         {
           id,
           kind: containerAdapter.kind,
@@ -540,12 +556,31 @@ async function compose(
         hosted,
         undefined,
         publication,
-      ));
+      );
+      const notify = () => hosted.placeChanged();
+      placeChanged.add(notify);
+      secondaryListeners.set(owner, notify);
+      return owner;
     }
+    function forgetAdapter(owner: InstanceRuntime): void {
+      const listener = secondaryListeners.get(owner);
+      if (!listener) return;
+      secondaryListeners.delete(owner);
+      placeChanged.delete(listener);
+    }
+    const primary = enabled(hostAdapterKinds.second.kind)
+      ? makeAdapter(hostAdapterKinds.second.kind)
+      : undefined;
+    const secondary = enabled(containerAdapter.kind)
+      ? makeAdapter(containerAdapter.kind)
+      : undefined;
     return programContainers.add({
-      instance,
+      instance: new InstanceRuntime(descriptor, noHarness),
+      primary,
       placeOnly: !primary,
-      additional,
+      additional: secondary ? [secondary] : [],
+      makeAdapter,
+      forgetAdapter,
       lifecycle,
       scope,
       generation: profile.generation,
@@ -640,7 +675,9 @@ async function compose(
     function attach(
       environment: Parameters<typeof hostContractAdapter>[0]["environment"],
       externalTools?: Parameters<
-        Parameters<typeof createDockerHarness>[0]["makeInner"]
+        Parameters<
+          ReturnType<typeof createDockerPlace>["createPrimaryHarness"]
+        >[0]
       >[1],
     ) {
       let hostedReport:
@@ -769,96 +806,98 @@ async function compose(
   function descriptorPhase(id: string): StartupPhase | undefined {
     return id === "host" ? phase : undefined;
   }
-  if (!instance) {
-    instances = new InstanceRegistry<
-      AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
-    >({ id: "host", kind: "none" }, noHarness, undefined, true);
-  } else if (instance.kind === "opencode-v1") {
-    let background: BackgroundIndexCapability;
-    const digest = new InstanceDigest(
-      instance,
-      {
-        reads: v1ReadCodecs,
-        provider: "opencode-v1",
-        managedReader: true,
-        background: {
-          setup(input, call) {
-            return background.setup(input, call);
+  function makeHost(instance?: InstanceDescriptor): {
+    descriptor: AdapterInstanceDescriptor | NoHost;
+    harness: InstanceRuntime["harness"];
+    digest?: InstanceDigest;
+    transcript?: TranscriptPublication;
+  } {
+    if (!instance) {
+      return { descriptor: { id: "host", kind: "none" }, harness: noHarness };
+    }
+    if (instance.kind === "opencode-v1") {
+      let background: BackgroundIndexCapability;
+      const digest = new InstanceDigest(
+        instance,
+        {
+          reads: v1ReadCodecs,
+          provider: "opencode-v1",
+          managedReader: true,
+          background: {
+            setup(input, call) {
+              return background.setup(input, call);
+            },
+            get reads() {
+              return background.reads;
+            },
           },
-          get reads() {
-            return background.reads;
+          policy: cfg.digest,
+          deletionChanged: (id, deleted): void => {
+            if (deleted) hosted.observeDurableRemoval(id);
           },
         },
-        policy: cfg.digest,
-        deletionChanged: (id, deleted): void => {
-          if (deleted) hosted.observeDurableRemoval(id);
-        },
-      },
-      diagnostic,
-      diagnostics,
-    );
-    const transcript = new TranscriptPublication(cfg.messages);
-    const registration = v1Registration(
-      { ...cfg, harness: instance.native },
-      fetch,
-      diagnostic,
-    );
-    const hosted = hostContractAdapter({
-      registration,
-      environment: {
-        id: instance.id,
-        epoch: 0,
-        facets: {
-          ...(home && isAbsolute(home) && { home: { path: home } }),
-          files: hostEnvironmentFiles(),
-        },
-      },
-      settings: {},
-      publication: transcript,
-      digest: digest.bridge,
-      async startDigest() {
-        await digest.bridge.start();
-        descriptorPhase(instance.id)?.("digest-worker-online");
-      },
-      adapterStorage: () => digest.bridge.adapterStorage,
-      adapter(report, ports) {
-        const adapter = registration.create({
-          instanceID: instance.id as InstanceID,
-          report,
-          get storage() {
-            return ports.storage;
+        diagnostic,
+        diagnostics,
+      );
+      const transcript = new TranscriptPublication(cfg.messages);
+      const registration = v1Registration(
+        { ...cfg, harness: instance.native },
+        fetch,
+        diagnostic,
+      );
+      const hosted = hostContractAdapter({
+        registration,
+        environment: {
+          id: instance.id,
+          epoch: 0,
+          facets: {
+            ...(home && isAbsolute(home) && { home: { path: home } }),
+            files: hostEnvironmentFiles(),
           },
-          get catalogSnapshots() {
-            return ports.catalogSnapshots;
-          },
-          admission: hostedAdmission(
-            digest.bridge.admission.bind(digest.bridge),
-          ),
-          log({ text }) {
-            diagnostic("info", text);
-          },
-        });
-        background = adapter.capabilities!["index.background"]!;
-        return adapter;
-      },
-      bridgeDeps: {
-        recoveryPolicy: cfg.messages,
-        now: Date.now,
-        diagnostic(value) {
-          diagnostic("warn", `adapter reports (${instance.id})`, value);
         },
-      },
-    });
-    instances = new InstanceRegistry<
-      AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
-    >(
-      { ...instance, adapterKind: hostAdapterKinds.first.kind },
-      hosted,
-      digest,
-      true,
-      transcript,
-    );
-  } else {
+        settings: {},
+        publication: transcript,
+        digest: digest.bridge,
+        async startDigest() {
+          await digest.bridge.start();
+          descriptorPhase(instance.id)?.("digest-worker-online");
+        },
+        adapterStorage: () => digest.bridge.adapterStorage,
+        adapter(report, ports) {
+          const adapter = registration.create({
+            instanceID: instance.id as InstanceID,
+            report,
+            get storage() {
+              return ports.storage;
+            },
+            get catalogSnapshots() {
+              return ports.catalogSnapshots;
+            },
+            admission: hostedAdmission(
+              digest.bridge.admission.bind(digest.bridge),
+            ),
+            log({ text }) {
+              diagnostic("info", text);
+            },
+          });
+          background = adapter.capabilities!["index.background"]!;
+          return adapter;
+        },
+        bridgeDeps: {
+          recoveryPolicy: cfg.messages,
+          now: Date.now,
+          diagnostic(value) {
+            diagnostic("warn", `adapter reports (${instance.id})`, value);
+          },
+        },
+      });
+      return {
+        descriptor: { ...instance, adapterKind: hostAdapterKinds.first.kind },
+        harness: hosted,
+        digest,
+        transcript,
+      };
+    }
     const { digest, attach, transcript } = v2(instance);
     const environment: EnvironmentView = {
       id: instance.id,
@@ -868,15 +907,106 @@ async function compose(
         files: hostEnvironmentFiles(),
       },
     };
-    instances = new InstanceRegistry<
-      AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
-    >(
-      { ...instance, adapterKind: hostAdapterKinds.second.kind },
-      attach(environment),
+    return {
+      descriptor: { ...instance, adapterKind: hostAdapterKinds.second.kind },
+      harness: attach(environment),
       digest,
-      true,
       transcript,
-    );
+    };
+  }
+  const initial = makeHost(instance);
+  const instances = new InstanceRegistry<
+    AdapterInstanceDescriptor | ProfileAdapterDescriptor | NoHost
+  >(
+    initial.descriptor,
+    initial.harness,
+    initial.digest,
+    true,
+    initial.transcript,
+  );
+  function liveAdapterSettings(
+    deps: AdapterAdmissionDeps,
+    lifecycle: () => InstanceLifecycle,
+  ): LiveAdapterSettings {
+    type Host = ReturnType<typeof makeHost>;
+    let admitted: { owners: InstanceRuntime[]; host?: Host };
+    async function admit(change: AdapterSet): Promise<() => void> {
+      const touchesHost = Object.values(hostAdapterKinds).some(({ kind }) =>
+        kind === change.kind
+      );
+      const hostKind = instances.default.descriptor.kind;
+      const enabledAfter = (kind: string) =>
+        change.kind === kind ? change.enabled : applied.has(kind);
+      const selection = touchesHost
+        ? await selectHarness(cfg.harness, env, signal, {
+          registered: enabledAfter(hostAdapterKinds.second.kind),
+          fallback: enabledAfter(hostAdapterKinds.first.kind),
+        })
+        : undefined;
+      const nextKind = touchesHost ? selection?.kind ?? "none" : hostKind;
+      return () => {
+        const owners = adapterDetachOwners(instances, change, nextKind);
+        evaluateAdapterDisable(owners, deps, change.force === true);
+        const host = nextKind !== hostKind
+          ? makeHost(selection && describeInstance(cfg, selection, env))
+          : undefined;
+        admitted = { owners, host };
+      };
+    }
+    async function reconcile(change: AdapterSet): Promise<void> {
+      const { owners, host } = admitted;
+      const life = lifecycle();
+      const detached = new Set(owners);
+      for (const profile of programContainers.listProfiles()) {
+        for (const owner of profile.additional ?? []) {
+          if (detached.has(owner)) profile.forgetAdapter?.(owner);
+        }
+      }
+      // Fence all admitted owners before yielding to any individual cleanup.
+      await Promise.all(owners.map((owner) => life.detach(owner)));
+      if (host) {
+        const { next } = instances.replaceDefault(
+          host.descriptor,
+          host.harness,
+          host.digest,
+          host.transcript,
+        );
+        void life.attach(next);
+      }
+      const primaryKind = hostAdapterKinds.second.kind;
+      for (const profile of programContainers.listProfiles()) {
+        const id = profile.instance.descriptor.id;
+        if (!change.enabled) {
+          if (profile.primary && detached.has(profile.primary)) {
+            programContainers.setPrimaryInstance(id, undefined);
+          }
+          for (const owner of profile.additional ?? []) {
+            if (detached.has(owner)) {
+              programContainers.detachAdditional(id, owner.descriptor.id);
+            }
+          }
+          continue;
+        }
+        if (
+          profile.primary?.descriptor.adapterKind === change.kind ||
+          profile.additional?.some((owner) =>
+            owner.descriptor.adapterKind === change.kind
+          )
+        ) continue;
+        const owner = profile.makeAdapter?.(change.kind);
+        if (!owner) continue;
+        if (change.kind === primaryKind) {
+          programContainers.setPrimaryInstance(id, owner);
+        } else programContainers.attachAdditional(id, owner);
+        void life.attach(owner);
+      }
+      if (change.kind === primaryKind) {
+        if (change.enabled) programContainers.projectLegacyFailure(instances);
+        else instances.unavailable.delete(OTHER_CONTAINER_PROGRAM);
+      }
+      life.publishRoster();
+    }
+    return { admit, reconcile };
   }
   const invalid = (id: string, cause: unknown) =>
     operationDiagnostic(
@@ -949,6 +1079,7 @@ async function compose(
           },
         ),
         applied,
+        live: liveAdapterSettings,
       },
       programContainers,
       bindPlaceEpochs(epochs) {
@@ -963,7 +1094,7 @@ async function compose(
             invalid(profile.key, error);
           }
         }
-        if (primaryContainerEnabled) {
+        if (enabled(hostAdapterKinds.second.kind)) {
           programContainers.projectLegacyFailure(instances);
         }
       },

@@ -208,7 +208,7 @@ export class RequestAttention implements FrameSource {
       index.observe((entry, _before, delta) => {
         if (!delta) observe(entry);
       }),
-      index.observeRemoval((id) => {
+      index.observeDeparture((id) => {
         this.#pending.delete(id);
       }),
     ];

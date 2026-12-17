@@ -37,7 +37,7 @@ import {
 } from "../../../core/features/programs.ts";
 import { ProgramContainerRuntime } from "../../../core/features/program-container-runtime.ts";
 import { PlacementResolver } from "../../../core/placement.ts";
-import { InstanceRegistry } from "../../../core/instances.ts";
+import { InstanceRegistry, InstanceRuntime } from "../../../core/instances.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { stub } from "./rpc_test.ts";
@@ -301,6 +301,55 @@ test("placement keeps the first profile instance as default and retains all old 
   });
   assertEquals(first.container?.existingSessionsOnly, true);
   assertEquals(second.container?.existingSessionsOnly, true);
+});
+
+test("a fresh primary can replace a place-only profile without restarting its container", () => {
+  const harness = stub();
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, harness);
+  const runtime = new ProgramContainerRuntime(
+    "debian",
+    [],
+    undefined,
+    () => Promise.reject(new Error("Unexpected profile creation")),
+  );
+  const desired = {
+    mode: "container",
+    scope: { kind: "program", id: "work" },
+    template: "debian",
+  } as const;
+  const descriptor = { id: "p-work", kind: "stub" };
+  const place = new InstanceRuntime(descriptor, harness);
+  const unexpected = () =>
+    Promise.reject(new Error("Unexpected container control"));
+  runtime.add({
+    instance: place,
+    placeOnly: true,
+    lifecycle: { startContainer: unexpected, stopContainer: unexpected },
+    scope: desired.scope,
+    template: desired.template,
+    generation: 1,
+  });
+  runtime.publishStatus(descriptor.id, "running");
+  const secondary = instances.add(
+    { id: "secondary", kind: "fixture" },
+    harness,
+  );
+  runtime.attachAdditional(descriptor.id, secondary);
+  assertEquals(runtime.instancesFor(desired), ["secondary"]);
+  for (const _ of [1, 2]) {
+    const primary = instances.add(descriptor, harness);
+    runtime.setPrimaryInstance(descriptor.id, primary);
+    assertEquals(runtime.instancesFor(desired), ["p-work", "secondary"]);
+    assertEquals(primary.container?.status, "running");
+    runtime.setPrimaryInstance(descriptor.id, undefined);
+    instances.remove(descriptor.id);
+    assertEquals(runtime.instancesFor(desired), ["secondary"]);
+    assertEquals(runtime.statusFor(descriptor.id), "running");
+    assertEquals(secondary.container?.status, "running");
+  }
+  assertEquals(runtime.detachAdditional(descriptor.id, "secondary"), secondary);
+  assertEquals(runtime.instancesFor(desired), []);
+  assertEquals(runtime.statusFor(descriptor.id), "running");
 });
 
 test("execution profile publications follow lifecycle and retain old containers after a policy change", async () => {

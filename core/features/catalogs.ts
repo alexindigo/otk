@@ -379,7 +379,7 @@ export function selectedModelWarmSource(
         !!entry.deleted !== !!previous?.deleted
       ) refresh(entry.id);
     }),
-    index.observeRemoval(refresh),
+    index.observeDeparture(refresh),
     index.listen((frame) => {
       // Replacement snapshots may omit a selected row without explicit removal.
       if (frame.t === "index.snapshot") refreshAll();

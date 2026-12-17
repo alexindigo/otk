@@ -38,11 +38,14 @@ export function digestProgressSource(
   source: ProgressPort | {
     bridges: ReadonlyMap<string, ProgressPort>;
     owner(id: string): string | undefined;
+    observeBridges?(listener: () => void): () => void;
   },
 ): FrameSource {
-  const { bridges, owner } = "bridges" in source
-    ? source
-    : { bridges: new Map([["default", source]]), owner: () => "default" };
+  const { bridges, owner, observeBridges } = "bridges" in source ? source : {
+    bridges: new Map([["default", source]]),
+    owner: () => "default",
+    observeBridges: undefined,
+  };
   return {
     listen: () => () => {},
     open(view, socketID) {
@@ -90,10 +93,33 @@ export function digestProgressSource(
         },
         snapshot: frame,
         listen: (listener) => {
-          const stops = [...bridges.values()].map((bridge) =>
-            bridge.observeProgress(() => listener(frame()))
-          );
-          return () => stops.forEach((stop) => stop());
+          const subscriptions = new Map<ProgressPort, () => void>();
+          function reconcile() {
+            const current = new Set(bridges.values());
+            for (const [bridge, stop] of subscriptions) {
+              if (current.has(bridge)) continue;
+              stop();
+              bridge.release(lease);
+              subscriptions.delete(bridge);
+            }
+            for (const bridge of current) {
+              if (subscriptions.has(bridge)) continue;
+              subscriptions.set(
+                bridge,
+                bridge.observeProgress(() => listener(frame())),
+              );
+            }
+          }
+          reconcile();
+          const stopUpdates = observeBridges?.(() => {
+            reconcile();
+            update();
+            listener(frame());
+          });
+          return () => {
+            stopUpdates?.();
+            for (const stop of subscriptions.values()) stop();
+          };
         },
       };
     },

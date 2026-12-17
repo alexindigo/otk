@@ -223,6 +223,25 @@ export class IndexStore extends SessionIndex {
     }
     return value;
   }
+  /** Retire a live partition without changing durable session identity or history. */
+  evictInstance(owns: (id: string) => boolean, instanceID?: string): number {
+    const entries = this.snapshotEntries().filter(({ id }) => owns(id));
+    this.publicationPacket(() => {
+      for (const { id, directory } of entries) {
+        this.evictEntry(id);
+        this.hierarchy.remove(id);
+        this.#catalogs.delete(directory);
+        this.#inventoryChanged = true;
+        for (const listener of this.#departures) listener(id);
+        this.#queue({ op: "evict", id });
+      }
+      if (instanceID !== undefined) {
+        for (const listener of this.#retiredInstances) listener(instanceID);
+      }
+    });
+    this.flush();
+    return entries.length;
+  }
   flush(): void {
     this.#flush();
   }
@@ -350,6 +369,8 @@ export class IndexStore extends SessionIndex {
     (entry: IndexEntry, previous?: IndexEntry, delta?: DigestIndexDelta) => void
   >();
   #removals = new Set<(id: string) => void>();
+  #departures = new Set<(id: string) => void>();
+  #retiredInstances = new Set<(instance: string) => void>();
   #directories = new Set<(directories: Iterable<string>) => void>();
   /** Admission runs after identity observation and before socket publication. */
   observeDirectories(
@@ -358,12 +379,21 @@ export class IndexStore extends SessionIndex {
     this.#directories.add(listener);
     return () => this.#directories.delete(listener);
   }
-  /** Explicit evictions are observed at their owner before wire publication. */
+  /** Native removal alone permits durable cleanup. */
   observeRemoval(listener: (id: string) => void): () => void {
     this.#removals.add(listener);
     return () => {
       this.#removals.delete(listener);
     };
+  }
+  /** In-memory projections retire rows on either deletion or eviction. */
+  observeDeparture(listener: (id: string) => void): () => void {
+    this.#departures.add(listener);
+    return () => this.#departures.delete(listener);
+  }
+  observeInstanceEviction(listener: (instance: string) => void): () => void {
+    this.#retiredInstances.add(listener);
+    return () => this.#retiredInstances.delete(listener);
   }
   /** Synchronous immutable snapshots preserve transitions without copying history. */
   observe(
@@ -482,6 +512,7 @@ export class IndexStore extends SessionIndex {
     this.hierarchy.remove(id);
     this.#catalogs.clear();
     for (const listener of this.#removals) listener(id);
+    for (const listener of this.#departures) listener(id);
     this.#queue({ op: "remove", id });
   }
   #emit(frame: ServerFrame): void {

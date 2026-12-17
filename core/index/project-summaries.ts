@@ -595,6 +595,33 @@ export class ProjectSummaries {
     }
     for (const directory of this.#projects.keys()) this.#update(directory);
   }
+  evictInstance(instance: string): void {
+    this.#authority.delete(instance);
+    this.#unknownScopes.delete(instance);
+    this.#catalog.delete(instance);
+    this.#seeded.delete(instance);
+    this.supervision.freshness(false, instance);
+    const dirty = new Set<string>();
+    for (const [scope, seed] of this.#seeds) {
+      if (seed.instance !== instance) continue;
+      this.#seeds.delete(scope);
+      const leaf = this.#seedLeaf(seed);
+      const seeds = this.#leafSeeds.get(leaf);
+      seeds?.delete(scope);
+      if (!seeds?.size) this.#leafSeeds.delete(leaf);
+      dirty.add(leaf);
+      if (!seed.presentation) continue;
+      const key = nativeProjectKey(instance, seed.presentation.id);
+      const scopes = this.#projectScopes.get(key);
+      scopes?.delete(scope);
+      if (!scopes?.size) {
+        this.#projectScopes.delete(key);
+        this.#metadataEvents.delete(key);
+      }
+    }
+    this.#flush(dirty);
+    this.retain(this.#known);
+  }
   entry(
     entry: IndexMetadata,
     acknowledged?: IdentityChange,

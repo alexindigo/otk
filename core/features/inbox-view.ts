@@ -504,7 +504,7 @@ export function openInboxView(
       JSON.stringify(entry.deleted) !== JSON.stringify(previous.deleted)
     ) rowsChanged();
   });
-  const stopRemoval = o.index.observeRemoval(() => {
+  const stopRemoval = o.index.observeDeparture(() => {
     topologyChanged();
     rowsChanged();
   });
