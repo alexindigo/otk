@@ -272,3 +272,109 @@ Deno.test("Signing refresh joins discovery and distinguishes refusal from an emp
   assertEquals(signing.failed, false);
   assertEquals(signing.settings?.label, "Laptop");
 });
+
+Deno.test("Signing owns the SSH host alias draft and settles it after the matching publication", async function () {
+  const host = {
+    alias: "aur-work",
+    hostname: "aur.example",
+    user: "aur",
+    port: 22,
+    fingerprint: local.fingerprint,
+  };
+  const response = Promise.withResolvers<{ revision: number }>();
+  const writes: unknown[] = [];
+  const signing = createSigning({
+    connected: () => true,
+    programLabel: () => undefined,
+    upsertSshHost(input: typeof host) {
+      writes.push(input);
+      return response.promise;
+    },
+    removeSshHost(input: { alias: string }) {
+      writes.push(input);
+      return Promise.resolve({ revision: 3 });
+    },
+  });
+  signing.receive({ ...frame(), sshHosts: [host] });
+  assertEquals(signing.settings?.localVolunteeredKeys, [
+    { fingerprint: local.fingerprint, label: "Local key", online: true },
+  ]);
+  signing.editSshHost(host.alias);
+  assertEquals(signing.settings?.sshHostForm?.editing, host.alias);
+  assertEquals(signing.settings?.sshHostForm?.draft.port, "22");
+  signing.editSshHostField("alias", "cannot-rename");
+  assertEquals(signing.settings?.sshHostForm?.draft.alias, host.alias);
+  signing.editSshHostField("port", "2222");
+  const saving = signing.saveSshHost();
+  assertEquals(writes, [{ ...host, port: 2222 }]);
+  assertEquals(signing.settings?.sshHosts[0].pending, true);
+  assertEquals(signing.settings?.sshHosts[0].removing, false);
+  assertEquals(signing.settings?.sshHosts[0].keyLabel, "Local key");
+  response.resolve({ revision: 2 });
+  await response.promise;
+  assertEquals(signing.settings?.sshHostForm?.pending, true);
+  assertEquals(signing.settings?.sshHosts[0].port, 22);
+  signing.receive({ ...frame(2), sshHosts: [{ ...host, port: 2222 }] });
+  await saving;
+  assertEquals(signing.settings?.sshHostForm?.draft.port, "22");
+  assertEquals(signing.settings?.sshHostForm?.editing, undefined);
+  assertEquals(signing.settings?.sshHosts[0].port, 2222);
+  assertEquals(
+    signing.settings?.sshHosts[0].destination,
+    "aur@aur.example:2222",
+  );
+  const removing = signing.removeSshHost(host.alias);
+  assertEquals(writes.at(-1), { alias: host.alias });
+  assertEquals(signing.settings?.sshHosts[0].pending, true);
+  assertEquals(signing.settings?.sshHosts[0].removing, true);
+  signing.receive({ ...frame(3), sshHosts: [] });
+  await removing;
+  assertEquals(signing.settings?.sshHosts, []);
+
+  const unavailable = frame(4);
+  unavailable.pool = [unavailable.pool[1]];
+  unavailable.keys = [];
+  signing.receive({ ...unavailable, sshHosts: [host] });
+  assertEquals(signing.settings?.localVolunteeredKeys, []);
+  assertEquals(signing.settings?.sshHosts[0].online, false);
+  assertEquals(
+    signing.settings?.sshHosts[0].keyLabel,
+    `Unavailable key (${local.fingerprint})`,
+  );
+});
+
+Deno.test("Signing retains the unsaved add draft while editing an SSH alias and on reload", function () {
+  const ports = { connected: () => true, programLabel: () => undefined };
+  const published = {
+    ...frame(),
+    sshHosts: [{
+      alias: "existing",
+      hostname: "aur.example",
+      user: "aur",
+      port: 22,
+      fingerprint: local.fingerprint,
+    }],
+  };
+  const signing = createSigning(ports);
+  signing.receive(published);
+  signing.editSshHostField("alias", "next");
+  signing.editSshHost("existing");
+  signing.editSshHostField("hostname", "changed.example");
+
+  const restored = createSigning(ports);
+  restored.sshHostReload.restore(
+    JSON.parse(JSON.stringify(signing.sshHostReload.snapshot())),
+  );
+  restored.receive(published);
+  assertEquals(restored.settings?.sshHostForm?.editing, "existing");
+  assertEquals(
+    restored.settings?.sshHostForm?.draft.hostname,
+    "changed.example",
+  );
+  restored.cancelSshHostEdit();
+  assertEquals(restored.settings?.sshHostForm?.draft.alias, "next");
+  assertEquals(restored.settings?.sshHosts[0].hostname, "aur.example");
+  restored.editSshHostField("alias", "existing");
+  assertEquals(restored.settings?.sshHostForm?.duplicate, true);
+  assertEquals(restored.settings?.sshHostForm?.canSave, false);
+});

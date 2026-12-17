@@ -206,6 +206,103 @@ Deno.test("SSH auth uses the admitted checkout policy or, for new projects, the 
   ]);
 });
 
+Deno.test("stored SSH aliases take precedence, enforce the requested user and require the scoped key", async function () {
+  const key = ed25519KeyBlob(1);
+  const ref = { holderID: "local", fingerprint: await fingerprint(key) };
+  const scope = { kind: "program", id: "work" } as const;
+  const alias = {
+    alias: "aur-work",
+    hostname: "configured.example",
+    user: "aur",
+    port: 2222,
+    fingerprint: ref.fingerprint,
+  };
+  let allowedHolder: string | undefined = ref.holderID;
+  let hostConfigCalls = 0;
+  const selected: string[] = [];
+  async function auth(host: string) {
+    const query = new URLSearchParams({ cwd: "/work", host });
+    const response = await answerSigningRequest(
+      new Request(`http://otk-signing/ssh-auth?${query}`),
+      {
+        directory: { path: "/broker", async validate() {} },
+        mounts: ["/work"],
+        scope,
+      },
+      {
+        project: () => undefined,
+        desired: () => undefined,
+        localHolderID: ref.holderID,
+        desiredScope: () => {
+          const fallback = { ...ref, fingerprint: "SHA256:other" };
+          const allowed = allowedHolder
+            ? [fallback, { ...ref, holderID: allowedHolder }]
+            : [fallback];
+          return {
+            key: { ...fallback, allowed },
+            source: scope,
+          };
+        },
+        sshHost: (name: string) => name === alias.alias ? alias : undefined,
+        pin: ({ fingerprint }) => {
+          selected.push(fingerprint);
+          return key;
+        },
+        sign: () => Promise.resolve(Uint8Array.of(42)),
+      },
+      (_key, _sign, purpose) => {
+        assertEquals(purpose, "ssh-userauth");
+        return Promise.resolve("socket");
+      },
+      {
+        realPath: (path) => Promise.resolve(path),
+        observedCommon: () => Promise.resolve(undefined),
+        observedCheckout: () => Promise.resolve(undefined),
+        sshConfig: () => {
+          hostConfigCalls++;
+          return Promise.resolve(
+            "hostname fallback.example\nuser git\nport 22\n",
+          );
+        },
+      },
+    );
+    return (await response.text()).split("\n").slice(0, 5);
+  }
+  for (const host of [alias.alias, `${alias.user}@${alias.alias}`]) {
+    assertEquals(await auth(host), [
+      "auth",
+      "socket",
+      alias.hostname,
+      alias.user,
+      String(alias.port),
+    ]);
+  }
+  assertEquals((await auth("git@aur-work")).slice(0, 2), [
+    "error",
+    "SSH host alias aur-work is configured for user aur, not git",
+  ]);
+  allowedHolder = undefined;
+  assertEquals((await auth(alias.alias)).slice(0, 2), [
+    "error",
+    `Signing key ${ref.fingerprint} is not allowed by program work`,
+  ]);
+  allowedHolder = "peer";
+  assertEquals((await auth(alias.alias)).slice(0, 2), [
+    "error",
+    "SSH host alias aur-work requires an allowed local signing key",
+  ]);
+  assertEquals(hostConfigCalls, 0);
+  assertEquals(selected, [ref.fingerprint, ref.fingerprint]);
+  assertEquals(await auth("unconfigured"), [
+    "auth",
+    "socket",
+    "fallback.example",
+    "git",
+    "22",
+  ]);
+  assertEquals(hostConfigCalls, 1);
+});
+
 Deno.test("broker admits a linked worktree only through its verified checkout and common directory", async () => {
   const mount = "/home/tester/projects";
   const worktree = `${mount}/linked`;
