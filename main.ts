@@ -81,6 +81,7 @@ import {
 } from "@otk/signing";
 import { installTargets, renderTargetsLaunchShim } from "@otk/targets";
 import { createLibvirtLocalProvider } from "@otk/target-libvirt-local";
+import { createSshTargetProvider } from "@otk/target-ssh";
 import {
   describeContainer,
   describeInstance,
@@ -736,7 +737,14 @@ export async function start(
         signingUid = await signingProcessOwner(cfg.state.path);
         await startHostSigning(broker, env.HOME, signingUid, diagnostic);
       },
-      targetProviders: [createLibvirtLocalProvider()],
+      targetProviders: [
+        createLibvirtLocalProvider(
+          isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : undefined,
+        ),
+        createSshTargetProvider(
+          isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : undefined,
+        ),
+      ],
       targetBroker(broker) {
         targetBroker = broker;
       },

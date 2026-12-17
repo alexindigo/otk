@@ -419,7 +419,7 @@ function deriveFieldProjection(
   descriptor?: TargetProviderDescriptor,
 ) {
   const fields = descriptor?.fields ?? [];
-  const derived = deriveForm(fields, draft.fieldDrafts);
+  const derived = deriveForm(fields, draft.fieldDrafts, { mode: draft.mode });
   const issues: Record<string, string> = { ...derived.issues };
   for (const field of derived.active) {
     if (field.type === "string" && field.required) {

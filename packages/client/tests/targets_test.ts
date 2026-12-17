@@ -371,3 +371,66 @@ Deno.test("createTargets projects active forks with pool/provider/scope labels a
 
   owner.stop();
 });
+
+Deno.test("createTargets evaluates mode-conditional when clauses for static vs pool fields", () => {
+  const hybridProvider: TargetProviderDescriptor = {
+    kind: "fake-hybrid",
+    label: "Hybrid Provider",
+    modes: ["static", "pool"],
+    fields: [
+      {
+        key: "domain",
+        title: "VM domain",
+        type: "string",
+        required: true,
+        when: [{ key: "mode", op: "eq", value: "static" }],
+      },
+      {
+        key: "baseDomain",
+        title: "Base VM domain",
+        type: "string",
+        required: true,
+        when: [{ key: "mode", op: "eq", value: "pool" }],
+      },
+      {
+        key: "workspace",
+        title: "Guest workspace",
+        type: "string",
+        required: true,
+      },
+    ],
+    supportedCapabilities: {},
+  };
+
+  const owner = createTargets({
+    connected: () => true,
+    scopes: () => [],
+  });
+  owner.receive({
+    t: "targets",
+    revision: 1,
+    providers: [hybridProvider],
+    targets: [],
+    grants: [],
+  });
+
+  assertEquals(
+    owner.settings?.fields.map((f) => f.key),
+    ["domain", "workspace"],
+  );
+  owner.editDraft({ mode: "pool" });
+  assertEquals(
+    owner.settings?.fields.map((f) => f.key),
+    ["baseDomain", "workspace"],
+  );
+  owner.setFieldText("baseDomain", "arch-base");
+  owner.setFieldText("workspace", "/home/tester/work");
+  const upsert = buildUpsertInput(owner.settings!.draft, hybridProvider);
+  assertEquals(upsert.mode, "pool");
+  assertEquals(upsert.config, {
+    baseDomain: "arch-base",
+    workspace: "/home/tester/work",
+  });
+
+  owner.stop();
+});

@@ -149,6 +149,7 @@ function issue(
 export function deriveForm(
   fields: readonly FormField[],
   drafts: Readonly<Record<string, FormDraft>>,
+  context?: Readonly<FormAnswer>,
 ): FormProjection {
   const answer: FormAnswer = Object.create(null),
     active: FormField[] = [],
@@ -158,7 +159,9 @@ export function deriveForm(
   for (const field of fields) {
     if (
       field.type !== "external" && !field.when?.every((w) => {
-        const value = answer[w.key];
+        const value = answer[w.key] !== undefined
+          ? answer[w.key]
+          : context?.[w.key];
         if (value === undefined) return false;
         const hit = Array.isArray(value)
           ? value.includes(String(w.value))
