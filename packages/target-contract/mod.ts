@@ -63,7 +63,7 @@ export type TargetExecEvent =
   | { readonly t: "stdout"; readonly d: string }
   | { readonly t: "stderr"; readonly d: string }
   | { readonly t: "exit"; readonly code: number; readonly signal?: string }
-  | { readonly t: "error"; readonly message: string };
+  | { readonly t: "error"; readonly message: string; readonly code?: string };
 
 export interface TargetSyncInput {
   readonly subdir?: string;
@@ -85,7 +85,75 @@ export interface TargetPullInput {
 export type TargetPullEvent =
   | { readonly t: "data"; readonly d: string }
   | { readonly t: "end"; readonly sha256: string; readonly size: number }
-  | { readonly t: "error"; readonly message: string };
+  | { readonly t: "error"; readonly message: string; readonly code?: string };
+
+export interface TargetErrorOptions {
+  readonly status?: number;
+  readonly cause?: unknown;
+}
+
+/** Typed compute-target error separating container-safe messages from host diagnostics. */
+export class TargetError extends Error {
+  readonly code: string;
+  readonly safeMessage: string;
+  readonly status?: number;
+
+  constructor(
+    code: string,
+    safeMessage: string,
+    options?: TargetErrorOptions,
+  ) {
+    super(
+      safeMessage,
+      options?.cause !== undefined ? { cause: options.cause } : undefined,
+    );
+    this.name = "TargetError";
+    this.code = code;
+    this.safeMessage = safeMessage;
+    this.status = options?.status;
+  }
+}
+
+export interface SafeTargetError {
+  readonly code: string;
+  readonly safeMessage: string;
+  readonly status: number;
+}
+
+const DEFAULT_SAFE_TARGET_ERROR: SafeTargetError = {
+  code: "internal",
+  safeMessage: "Target operation failed",
+  status: 500,
+};
+
+const CANCELLED_SAFE_TARGET_ERROR: SafeTargetError = {
+  code: "cancelled",
+  safeMessage: "Target operation cancelled",
+  status: 499,
+};
+
+/** Reduce any thrown error to a container-safe tuple without leaking host internals. */
+export function toSafeTargetError(error: unknown): SafeTargetError {
+  if (error instanceof TargetError) {
+    const status = typeof error.status === "number" &&
+        Number.isInteger(error.status) &&
+        error.status >= 400 && error.status <= 599
+      ? error.status
+      : 500;
+    return {
+      code: error.code || "target_error",
+      safeMessage: error.safeMessage || DEFAULT_SAFE_TARGET_ERROR.safeMessage,
+      status,
+    };
+  }
+  if (
+    (error instanceof DOMException || error instanceof Error) &&
+    error.name === "AbortError"
+  ) {
+    return CANCELLED_SAFE_TARGET_ERROR;
+  }
+  return DEFAULT_SAFE_TARGET_ERROR;
+}
 
 export interface TargetSnapshot {
   readonly name: string;

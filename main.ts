@@ -313,11 +313,12 @@ export async function start(
       },
       targets: {
         wrapper: renderTargetsLaunchShim(),
-        async open({ home }) {
-          const dir = await installTargets(home, signingUid);
+        async open({ home, control }) {
+          const directory = await installTargets(home, signingUid);
           return await targetBroker.open({
             scope,
-            socketPath: dir.socketPath,
+            directory,
+            stagingDir: control,
           });
         },
       },

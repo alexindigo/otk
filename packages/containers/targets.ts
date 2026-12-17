@@ -4,6 +4,7 @@ export interface DockerTargets {
   open(
     profile: {
       home: string;
+      control?: string;
     },
   ): Promise<{ close(): Promise<void> }>;
 }

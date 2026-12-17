@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
-import type {
-  TargetCapabilities,
-  TargetExecEvent,
-  TargetPullEvent,
-  TargetRecord,
-  TargetScope,
-  TargetStatus,
+import { assert, assertEquals } from "@std/assert";
+import {
+  type TargetCapabilities,
+  TargetError,
+  type TargetExecEvent,
+  type TargetPullEvent,
+  type TargetRecord,
+  type TargetScope,
+  type TargetStatus,
+  toSafeTargetError,
 } from "../mod.ts";
 
 Deno.test("target-contract exports pure structural types for providers and broker", () => {
@@ -40,4 +42,70 @@ Deno.test("target-contract exports pure structural types for providers and broke
   assertEquals(status.state, "running");
   assertEquals(execEvent.t, "exit");
   assertEquals(pullEvent.t, "end");
+});
+
+Deno.test("TargetError and toSafeTargetError preserve typed safe messages and redact raw host errors", () => {
+  const cause = new Error("virsh -c qemu+ssh://root@192.168.122.1/system fail");
+  const typed = new TargetError(
+    "guest_stopped",
+    "Target is stopped",
+    { status: 409, cause },
+  );
+  assert(typed instanceof Error);
+  assertEquals(typed.name, "TargetError");
+  assertEquals(typed.code, "guest_stopped");
+  assertEquals(typed.safeMessage, "Target is stopped");
+  assertEquals(typed.status, 409);
+  assertEquals(typed.cause, cause);
+  assertEquals(toSafeTargetError(typed), {
+    code: "guest_stopped",
+    safeMessage: "Target is stopped",
+    status: 409,
+  });
+
+  // Invalid status on TargetError falls back to 500.
+  assertEquals(
+    toSafeTargetError(
+      new TargetError("bad_status", "Safe msg", { status: 200 }),
+    ),
+    { code: "bad_status", safeMessage: "Safe msg", status: 500 },
+  );
+
+  // AbortError maps cleanly to 499 cancelled.
+  assertEquals(
+    toSafeTargetError(new DOMException("aborted", "AbortError")),
+    {
+      code: "cancelled",
+      safeMessage: "Target operation cancelled",
+      status: 499,
+    },
+  );
+  const abortErr = new Error("cancelled by signal");
+  abortErr.name = "AbortError";
+  assertEquals(toSafeTargetError(abortErr), {
+    code: "cancelled",
+    safeMessage: "Target operation cancelled",
+    status: 499,
+  });
+
+  // Raw host errors (URIs, IPs, host paths, ssh/virsh stderr) are fully redacted.
+  const raw = toSafeTargetError(
+    new Error(
+      "ssh -i /home/user/.ssh/id_ed25519 root@192.168.122.99: Permission denied",
+    ),
+  );
+  assertEquals(raw, {
+    code: "internal",
+    safeMessage: "Target operation failed",
+    status: 500,
+  });
+  assert(!raw.safeMessage.includes("192.168.122.99"));
+  assert(!raw.safeMessage.includes("/home/user"));
+
+  // Non-Error throws are redacted safely as well.
+  assertEquals(toSafeTargetError("raw string with 10.0.0.1"), {
+    code: "internal",
+    safeMessage: "Target operation failed",
+    status: 500,
+  });
 });

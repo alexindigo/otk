@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type { Harness } from "@otk/harness";
-import type { RequestEvent } from "@otk/protocol";
+import type { RequestEvent, ServerFrame } from "@otk/protocol";
 import {
   computeTargetsMigrations,
   ComputeTargetsStore,
@@ -14,8 +14,10 @@ import {
 import type { TargetProvider } from "@otk/target-contract";
 import { RequestCoordinator, RpcRegistry } from "../../../core/mod.ts";
 import {
+  diffTargetSecurityFields,
   intersectProviderCapabilities,
   parseTargetSummaryReceipt,
+  TARGET_SECURITY_FIELDS,
   TargetsFeature,
   validateTargetCapabilities,
   validateTargetID,
@@ -72,7 +74,7 @@ function fakeProvider(
   };
 }
 
-test("target validation helpers enforce strict IDs, scopes, capability flags, and provider intersection", () => {
+test("target validation helpers enforce strict IDs, scopes, capability flags, security diffs, and provider intersection", () => {
   assertEquals(validateTargetID("vm-build.1"), "vm-build.1");
   assertThrows(() => validateTargetID(""));
   assertThrows(() => validateTargetID("../escape"));
@@ -129,6 +131,55 @@ test("target validation helpers enforce strict IDs, scopes, capability flags, an
     },
   );
 
+  // diffTargetSecurityFields detects every security-relevant field and ignores benign metadata.
+  assertEquals([...TARGET_SECURITY_FIELDS], [
+    "host",
+    "sshUser",
+    "sshKeyPath",
+    "knownHosts",
+    "workspace",
+    "uri",
+    "domain",
+  ]);
+  assertEquals(
+    diffTargetSecurityFields(
+      { host: "10.0.0.1", workspace: "/work", note: "old" },
+      { host: "10.0.0.1", workspace: "/work", note: "new" },
+    ),
+    [],
+  );
+  assertEquals(
+    diffTargetSecurityFields(
+      {
+        host: "10.0.0.1",
+        sshUser: "tester",
+        sshKeyPath: "/k1",
+        knownHosts: "/kh1",
+        workspace: "/w1",
+        uri: "qemu:///session",
+        domain: "vm-a",
+      },
+      {
+        host: "10.0.0.2",
+        sshUser: "admin",
+        sshKeyPath: "/k2",
+        knownHosts: "/kh2",
+        workspace: "/w2",
+        uri: "qemu:///system",
+        domain: "vm-b",
+      },
+    ),
+    [
+      "host",
+      "sshUser",
+      "sshKeyPath",
+      "knownHosts",
+      "workspace",
+      "uri",
+      "domain",
+    ],
+  );
+
   const parsed = parseTargetSummaryReceipt({
     id: "vm-1",
     label: "Build VM",
@@ -143,7 +194,7 @@ test("target validation helpers enforce strict IDs, scopes, capability flags, an
   assertThrows(() => parseTargetSummaryReceipt({ id: "UPPER" }));
 });
 
-test("TargetsFeature RPCs handle live upsert, capability intersection, grants, revoke/remove hooks, and scope liveness", async () => {
+test("TargetsFeature RPCs handle live upsert, provider-change rejection, addHooks multi-listener, onEdit, and scope liveness", async () => {
   const db = new OtkDb(await fixture(), [
     computeTargetsMigrations,
     programsMigrations,
@@ -152,6 +203,8 @@ test("TargetsFeature RPCs handle live upsert, capability intersection, grants, r
   });
   const revoked: string[] = [];
   const removed: string[] = [];
+  const editsA: Array<{ id: string; fields: readonly string[] }> = [];
+  const editsB: Array<{ id: string; fields: readonly string[] }> = [];
   const activePrograms = new Set(["prog-1"]);
   const store = new ComputeTargetsStore(db);
   const programs = new ProgramStore(db, undefined, store);
@@ -173,6 +226,19 @@ test("TargetsFeature RPCs handle live upsert, capability intersection, grants, r
       },
     },
   );
+  const removeHookA = feature.addHooks({
+    onEdit(id, fields) {
+      editsA.push({ id, fields: [...fields] });
+    },
+  });
+  const removeHookB = feature.addHooks({
+    onEdit(id, fields) {
+      editsB.push({ id, fields: [...fields] });
+    },
+    onRevoke(scope, targetID) {
+      revoked.push(`b:${scope.kind}:${scope.id}:${targetID}`);
+    },
+  });
   const rpc = new RpcRegistry({ core: {}, capabilities: {} } as Harness, db);
   feature.register(rpc);
   try {
@@ -188,7 +254,7 @@ test("TargetsFeature RPCs handle live upsert, capability intersection, grants, r
       id: "vm-1",
       label: "Build VM",
       provider: "fake-vm",
-      config: { workspace: "/home/tester/work" },
+      config: { workspace: "/home/tester/work", host: "10.0.0.10" },
       capabilities: {
         lifecycle: { start: true, stop: true },
         snapshots: { list: true, create: true },
@@ -202,11 +268,54 @@ test("TargetsFeature RPCs handle live upsert, capability intersection, grants, r
       };
     };
     assertEquals(upserted.target.revision, 1);
+    // Initial create is not an edit.
+    assertEquals(editsA, []);
+    assertEquals(editsB, []);
     // Provider only implements `start`; `stop` and `snapshots` must be stripped.
     assertEquals(upserted.target.capabilities, { lifecycle: { start: true } });
     assertEquals(store.get("vm-1")?.capabilities, {
       lifecycle: { start: true },
     });
+
+    // Reject changing provider kind for an existing target ID.
+    await assertRejects(
+      () =>
+        rpc.dispatch("targets.upsert", {
+          id: "vm-1",
+          label: "Build VM",
+          provider: "exec-only",
+          config: { workspace: "/home/tester/work" },
+        }),
+      Error,
+      "Cannot change provider",
+    );
+    assertEquals(store.get("vm-1")?.provider, "fake-vm");
+
+    // Non-security edit notifies both hook listeners with empty changedSecurityFields.
+    await rpc.dispatch("targets.upsert", {
+      id: "vm-1",
+      label: "Renamed VM",
+      provider: "fake-vm",
+      config: { workspace: "/home/tester/work", host: "10.0.0.10" },
+      capabilities: { lifecycle: { start: true } },
+    });
+    assertEquals(editsA, [{ id: "vm-1", fields: [] }]);
+    assertEquals(editsB, [{ id: "vm-1", fields: [] }]);
+
+    // Unsubscribing hook A stops future deliveries to A while B still receives them.
+    removeHookA();
+    await rpc.dispatch("targets.upsert", {
+      id: "vm-1",
+      label: "Renamed VM",
+      provider: "fake-vm",
+      config: { workspace: "/home/tester/work2", host: "10.0.0.11" },
+      capabilities: { lifecycle: { start: true } },
+    });
+    assertEquals(editsA.length, 1);
+    assertEquals(editsB, [
+      { id: "vm-1", fields: [] },
+      { id: "vm-1", fields: ["host", "workspace"] },
+    ]);
 
     const scope = { kind: "program", id: "prog-1" } as const;
     await rpc.dispatch("targets.grant", { scope, targetID: "vm-1" });
@@ -219,8 +328,12 @@ test("TargetsFeature RPCs handle live upsert, capability intersection, grants, r
     activePrograms.add("prog-1");
 
     await rpc.dispatch("targets.revoke", { scope, targetID: "vm-1" });
-    assertEquals(revoked, ["program:prog-1:vm-1"]);
+    assertEquals(revoked, [
+      "program:prog-1:vm-1",
+      "b:program:prog-1:vm-1",
+    ]);
     assertEquals(feature.isGrantedLive(scope, "vm-1"), false);
+    removeHookB();
 
     // Deleting a program revokes its grants via revokeAllForScope and fires onRevoke.
     const realProgID = programs.create("local", "Ephemeral");
@@ -236,6 +349,7 @@ test("TargetsFeature RPCs handle live upsert, capability intersection, grants, r
     assertEquals(store.grantsForScope(realProgScope), []);
     assertEquals(revoked, [
       "program:prog-1:vm-1",
+      "b:program:prog-1:vm-1",
       `program:${realProgID}:vm-1`,
     ]);
 
@@ -253,6 +367,65 @@ test("TargetsFeature RPCs handle live upsert, capability intersection, grants, r
       })
     );
   } finally {
+    feature.close();
+    db.close();
+  }
+});
+
+test("targets.list and snapshot() never consume pending grant revocation diffs or suppress frame notifications", async () => {
+  const db = new OtkDb(await fixture(), [
+    computeTargetsMigrations,
+    programsMigrations,
+  ], {
+    busyms: 5000,
+  });
+  const store = new ComputeTargetsStore(db);
+  const programs = new ProgramStore(db, undefined, store);
+  const revoked: string[] = [];
+  const frames: ServerFrame[] = [];
+  const feature = new TargetsFeature(store, [fakeProvider("fake-vm")]);
+  feature.addHooks({
+    onRevoke(scope, targetID) {
+      revoked.push(`${scope.kind}:${scope.id}:${targetID}`);
+    },
+  });
+  const unlisten = feature.listen((frame) => frames.push(frame));
+  const rpc = new RpcRegistry({ core: {}, capabilities: {} } as Harness, db);
+  feature.register(rpc);
+  try {
+    const progID = programs.create("local", "Build");
+    const scope = { kind: "program", id: progID } as const;
+    await rpc.dispatch("targets.upsert", {
+      id: "vm-1",
+      label: "VM 1",
+      provider: "fake-vm",
+      config: { workspace: "/work" },
+    });
+    await rpc.dispatch("targets.grant", { scope, targetID: "vm-1" });
+    const framesBefore = frames.length;
+    const revBefore = feature.snapshot().revision;
+
+    // Trigger external store revocation (queues microtask #publish()).
+    programs.remove("local", progID);
+
+    // Call read paths synchronously BEFORE the queued microtask runs.
+    const listed = await rpc.dispatch("targets.list", {}) as {
+      revision: number;
+      grants: unknown[];
+    };
+    const snap = feature.snapshot();
+    assertEquals(listed.grants, []);
+    assertEquals(snap.grants, []);
+
+    // Wait for queued microtask(s) to flush.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // Pending revocation MUST still have fired AND frame listener MUST have been notified.
+    assertEquals(revoked, [`program:${progID}:vm-1`]);
+    assert(frames.length > framesBefore);
+    assert(feature.snapshot().revision > revBefore);
+  } finally {
+    unlisten();
     feature.close();
     db.close();
   }

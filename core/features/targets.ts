@@ -261,9 +261,39 @@ export function storedToTargetSummary(
   };
 }
 
+export const TARGET_SECURITY_FIELDS = [
+  "host",
+  "sshUser",
+  "sshKeyPath",
+  "knownHosts",
+  "workspace",
+  "uri",
+  "domain",
+] as const;
+
+export type TargetSecurityField = (typeof TARGET_SECURITY_FIELDS)[number];
+
+/** Return which security-relevant config fields changed between two target configs. */
+export function diffTargetSecurityFields(
+  previous: Readonly<Record<string, unknown>>,
+  next: Readonly<Record<string, unknown>>,
+): string[] {
+  const changedFields: string[] = [];
+  for (const field of TARGET_SECURITY_FIELDS) {
+    if (JSON.stringify(previous[field]) !== JSON.stringify(next[field])) {
+      changedFields.push(field);
+    }
+  }
+  return changedFields;
+}
+
 export interface TargetsFeatureHooks {
   onRevoke?(scope: TargetScope, targetID: string): Promise<void> | void;
   onRemove?(targetID: string): Promise<void> | void;
+  onEdit?(
+    targetID: string,
+    changedSecurityFields: readonly string[],
+  ): Promise<void> | void;
   scopeActive?(scope: TargetScope): boolean;
 }
 
@@ -271,26 +301,35 @@ export interface TargetsFeatureHooks {
 export class TargetsFeature implements FrameSource {
   readonly #providers = new Map<string, TargetProvider>();
   readonly #listeners = new Set<(frame: ServerFrame) => void>();
-  #knownGrants = new Set<string>();
-  #frame?: TargetsFrame;
-  #body?: string;
+  readonly #hooks = new Set<TargetsFeatureHooks>();
+  #knownGrants: Set<string>;
+  #frame: TargetsFrame;
+  #body: string;
   #closed = false;
   #queued = false;
   #stopStore: () => void;
-  #hooks: TargetsFeatureHooks;
 
   constructor(
     readonly store: ComputeTargetsStore,
     providers: readonly TargetProvider[] = [],
-    hooks: TargetsFeatureHooks = {},
+    hooks?: TargetsFeatureHooks,
   ) {
-    this.#hooks = { ...hooks };
+    if (hooks) {
+      this.#hooks.add(hooks);
+    }
     for (const provider of providers) {
       this.#providers.set(provider.kind, provider);
     }
+    const initialBody = this.#readBody();
     this.#knownGrants = new Set(
-      store.grants().map((grant) => grantKey(grant.scope, grant.targetID)),
+      initialBody.grants.map((grant) => grantKey(grant.scope, grant.targetID)),
     );
+    this.#body = JSON.stringify(initialBody);
+    this.#frame = {
+      t: "targets",
+      revision: 1,
+      ...initialBody,
+    };
     this.#stopStore = store.listen(() => this.#queue());
   }
 
@@ -314,6 +353,55 @@ export class TargetsFeature implements FrameSource {
     };
   }
 
+  #readBody(): {
+    targets: ComputeTargetSummary[];
+    grants: TargetsFrame["grants"];
+  } {
+    const targets = this.store.list().map((row) => this.#summary(row));
+    const grants = this.store.grants().map((grant) => ({
+      scope: { ...grant.scope },
+      targetID: grant.targetID,
+      grantedAt: grant.grantedAt,
+    }));
+    return { targets, grants };
+  }
+
+  #isScopeActive(scope: TargetScope): boolean {
+    for (const hooks of this.#hooks) {
+      if (hooks.scopeActive && !hooks.scopeActive(scope)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async #notifyRevoke(scope: TargetScope, targetID: string): Promise<void> {
+    await Promise.allSettled(
+      [...this.#hooks].map((hooks) =>
+        Promise.resolve(hooks.onRevoke?.(scope, targetID))
+      ),
+    );
+  }
+
+  async #notifyRemove(targetID: string): Promise<void> {
+    await Promise.allSettled(
+      [...this.#hooks].map((hooks) =>
+        Promise.resolve(hooks.onRemove?.(targetID))
+      ),
+    );
+  }
+
+  async #notifyEdit(
+    targetID: string,
+    changedSecurityFields: readonly string[],
+  ): Promise<void> {
+    await Promise.allSettled(
+      [...this.#hooks].map((hooks) =>
+        Promise.resolve(hooks.onEdit?.(targetID, changedSecurityFields))
+      ),
+    );
+  }
+
   registerProvider(provider: TargetProvider): void {
     this.#providers.set(provider.kind, provider);
   }
@@ -322,8 +410,11 @@ export class TargetsFeature implements FrameSource {
     return this.#providers.get(kind);
   }
 
-  setHooks(hooks: Partial<TargetsFeatureHooks>): void {
-    this.#hooks = { ...this.#hooks, ...hooks };
+  addHooks(hooks: TargetsFeatureHooks): () => void {
+    this.#hooks.add(hooks);
+    return () => {
+      this.#hooks.delete(hooks);
+    };
   }
 
   #queue(): void {
@@ -335,15 +426,10 @@ export class TargetsFeature implements FrameSource {
     });
   }
 
-  #publish(notify = true): TargetsFrame {
-    const targets = this.store.list().map((row) => this.#summary(row));
-    const grants = this.store.grants().map((grant) => ({
-      scope: { ...grant.scope },
-      targetID: grant.targetID,
-      grantedAt: grant.grantedAt,
-    }));
+  #publish(): TargetsFrame {
+    const body = this.#readBody();
     const nextGrantKeys = new Set(
-      grants.map((grant) => grantKey(grant.scope, grant.targetID)),
+      body.grants.map((grant) => grantKey(grant.scope, grant.targetID)),
     );
     const vanished: { scope: TargetScope; targetID: string }[] = [];
     for (const encoded of this.#knownGrants) {
@@ -352,29 +438,32 @@ export class TargetsFeature implements FrameSource {
       }
     }
     this.#knownGrants = nextGrantKeys;
-    if (notify && !this.#closed) {
+    if (!this.#closed) {
       for (const { scope, targetID } of vanished) {
-        void Promise.resolve(this.#hooks.onRevoke?.(scope, targetID));
+        void this.#notifyRevoke(scope, targetID);
       }
     }
-    const body = { targets, grants };
     const serialized = JSON.stringify(body);
-    if (this.#frame && serialized === this.#body) return this.#frame;
+    if (serialized === this.#body) return this.#frame;
     this.#body = serialized;
     const next: TargetsFrame = {
       t: "targets",
-      revision: (this.#frame?.revision ?? 0) + 1,
+      revision: this.#frame.revision + 1,
       ...body,
     };
     this.#frame = next;
-    if (notify && !this.#closed) {
+    if (!this.#closed) {
       for (const listener of this.#listeners) listener(next);
     }
     return next;
   }
 
   snapshot(): TargetsFrame {
-    return this.#frame ?? this.#publish(false);
+    return {
+      t: "targets",
+      revision: this.#frame.revision,
+      ...this.#readBody(),
+    };
   }
 
   snapshotData(): TargetsSnapshot {
@@ -389,7 +478,7 @@ export class TargetsFeature implements FrameSource {
 
   /** Live check: scope must be active (if a scope checker is wired) and granted. */
   isGrantedLive(scope: TargetScope, targetID: string): boolean {
-    if (this.#hooks.scopeActive && !this.#hooks.scopeActive(scope)) {
+    if (!this.#isScopeActive(scope)) {
       return false;
     }
     return this.store.isGranted(scope, targetID);
@@ -397,7 +486,7 @@ export class TargetsFeature implements FrameSource {
 
   /** Targets currently granted to `scope`, checking scope liveness dynamically. */
   targetsForScope(scope: TargetScope): TargetRecord[] {
-    if (this.#hooks.scopeActive && !this.#hooks.scopeActive(scope)) {
+    if (!this.#isScopeActive(scope)) {
       return [];
     }
     const ids = this.store.grantsForScope(scope);
@@ -417,6 +506,7 @@ export class TargetsFeature implements FrameSource {
   close(): void {
     this.#closed = true;
     this.#listeners.clear();
+    this.#hooks.clear();
     this.#stopStore();
   }
 
@@ -437,10 +527,10 @@ export class TargetsFeature implements FrameSource {
     rpc.register("targets.list", {
       execution: readExecution(targetsResource),
       params: () => null,
-      handler: () => {
-        const { t: _t, ...data } = this.#publish(false);
-        return data;
-      },
+      handler: () => ({
+        revision: this.#frame.revision,
+        ...this.#readBody(),
+      }),
     });
 
     rpc.register("targets.upsert", {
@@ -462,6 +552,12 @@ export class TargetsFeature implements FrameSource {
           );
         }
         const existing = this.store.get(input.id);
+        if (existing && existing.provider !== input.provider) {
+          throw new HarnessError(
+            "params",
+            `Cannot change provider for existing target ${input.id}`,
+          );
+        }
         let validatedConfig: Readonly<Record<string, unknown>>;
         try {
           validatedConfig = await provider.validateConfig(input.config, {
@@ -478,7 +574,16 @@ export class TargetsFeature implements FrameSource {
           input.capabilities,
           provider,
         );
+        let previousConfig: Readonly<Record<string, unknown>> | undefined;
         const target = localWrite(ctx, (tx) => {
+          const current = this.store.get(input.id);
+          if (current && current.provider !== input.provider) {
+            throw new HarnessError(
+              "params",
+              `Cannot change provider for existing target ${input.id}`,
+            );
+          }
+          previousConfig = current?.config;
           const stored = this.store.upsert({
             id: input.id,
             label: input.label,
@@ -488,7 +593,15 @@ export class TargetsFeature implements FrameSource {
           }, tx);
           return this.#summary(stored);
         }, upsertedReceipt);
-        return { revision: this.#publish().revision, target };
+        const revision = this.#publish().revision;
+        if (previousConfig) {
+          const changedSecurityFields = diffTargetSecurityFields(
+            previousConfig,
+            validatedConfig,
+          );
+          await this.#notifyEdit(input.id, changedSecurityFields);
+        }
+        return { revision, target };
       },
     });
 
@@ -496,17 +609,21 @@ export class TargetsFeature implements FrameSource {
       execution: localResultExecution(targetsResource, changed, saved),
       params: removeParams,
       handler: async (ctx, { id }) => {
-        for (const encoded of [...this.#knownGrants]) {
-          if (parseGrantKey(encoded).targetID === id) {
-            this.#knownGrants.delete(encoded);
+        let removed = false;
+        localWrite(ctx, (tx) => {
+          removed = this.store.remove(id, tx);
+          return true as const;
+        }, changed);
+        if (removed) {
+          for (const encoded of [...this.#knownGrants]) {
+            if (parseGrantKey(encoded).targetID === id) {
+              this.#knownGrants.delete(encoded);
+            }
           }
         }
-        let removed = false;
-        const result = this.#save(ctx, (tx) => {
-          removed = this.store.remove(id, tx);
-        });
+        const result = { revision: this.#publish().revision };
         if (removed) {
-          await this.#hooks.onRemove?.(id);
+          await this.#notifyRemove(id);
         }
         return result;
       },
@@ -522,7 +639,7 @@ export class TargetsFeature implements FrameSource {
             `Unknown compute target: ${targetID}`,
           );
         }
-        if (this.#hooks.scopeActive && !this.#hooks.scopeActive(scope)) {
+        if (!this.#isScopeActive(scope)) {
           throw new HarnessError(
             "params",
             `Unknown or inactive scope: ${scope.kind}:${scope.id}`,
@@ -538,13 +655,17 @@ export class TargetsFeature implements FrameSource {
       execution: localResultExecution(targetsResource, changed, saved),
       params: grantParams,
       handler: async (ctx, { scope, targetID }) => {
-        this.#knownGrants.delete(grantKey(scope, targetID));
         let revoked = false;
-        const result = this.#save(ctx, (tx) => {
+        localWrite(ctx, (tx) => {
           revoked = this.store.revoke(scope, targetID, tx);
-        });
+          return true as const;
+        }, changed);
         if (revoked) {
-          await this.#hooks.onRevoke?.(scope, targetID);
+          this.#knownGrants.delete(grantKey(scope, targetID));
+        }
+        const result = { revision: this.#publish().revision };
+        if (revoked) {
+          await this.#notifyRevoke(scope, targetID);
         }
         return result;
       },

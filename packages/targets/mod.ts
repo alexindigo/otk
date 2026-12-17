@@ -7,9 +7,19 @@ export {
   targetsWrapperMarkerPrefix,
 } from "./cli-wrapper.ts";
 export {
+  captureOwnedFile,
+  captureOwnedSocket,
+  createOwnedFileRemover,
+  generateBrokerToken,
   installTargets,
+  installTargetsWrapper,
   removeSocketIfPresent,
+  type TargetBrokerMetadata,
+  TARGETS_BROKER_FILE,
   TARGETS_DIR_REL,
   TARGETS_SOCKET_NAME,
   type TargetsDirectory,
+  targetSocketName,
+  withBrokerMetadataLock,
+  writeBrokerMetadata,
 } from "./install.ts";

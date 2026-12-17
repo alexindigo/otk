@@ -1,23 +1,390 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { join } from "@std/path";
 import type { TargetScope } from "@otk/protocol";
-import type { TargetProvider, TargetRecord } from "@otk/target-contract";
-import { removeSocketIfPresent } from "@otk/targets";
+import {
+  TargetError,
+  type TargetExecEvent,
+  type TargetProvider,
+  type TargetPullEvent,
+  type TargetRecord,
+  type TargetState,
+  type TargetStatus,
+  toSafeTargetError,
+} from "@otk/target-contract";
+import {
+  captureOwnedSocket,
+  generateBrokerToken,
+  removeSocketIfPresent,
+  type TargetsDirectory,
+  targetSocketName,
+  writeBrokerMetadata,
+} from "@otk/targets";
 import type { TargetsFeature } from "./targets.ts";
+
+/** Maximum concurrent in-flight broker jobs per container lease. */
+export const DEFAULT_MAX_JOBS_PER_LEASE = 32;
+/** Default maximum tar payload accepted by `POST /targets/:id/sync` (256 MiB). */
+export const DEFAULT_SYNC_MAX_BYTES = 256 * 1024 * 1024;
+/** Default NDJSON heartbeat interval for quiet `exec` streams. */
+export const DEFAULT_EXEC_HEARTBEAT_MS = 15_000;
+/** Default bounded concurrency for `GET /targets` status probes. */
+export const DEFAULT_STATUS_CONCURRENCY = 4;
+/** Default per-target timeout for `GET /targets` status probes. */
+export const DEFAULT_STATUS_PROBE_TIMEOUT_MS = 3_000;
+/** Default short TTL for cached `GET /targets` status entries. */
+export const DEFAULT_STATUS_CACHE_TTL_MS = 2_000;
+
+export type TargetJobOperation =
+  | "exec"
+  | "sync"
+  | "pull"
+  | "start"
+  | "stop"
+  | "snapshot";
 
 export interface TargetBrokerProfile {
   readonly scope: TargetScope;
-  readonly socketPath: string;
+  readonly directory?: TargetsDirectory;
+  readonly socketPath?: string;
+  readonly stagingDir?: string;
 }
 
 export interface TargetBrokerLease {
+  readonly leaseID: string;
   readonly socketPath: string;
+  readonly brokerPath?: string;
+  readonly token: string;
   close(): Promise<void>;
 }
 
-interface ActiveExec {
+export interface TargetBrokerCaller {
+  readonly leaseID: string;
+  readonly scope: TargetScope;
+  readonly token?: string;
+}
+
+export interface ActiveTargetJob {
+  readonly id: string;
+  readonly leaseID: string;
   readonly scope: TargetScope;
   readonly targetID: string;
+  readonly operation: TargetJobOperation;
   readonly abort: AbortController;
+}
+
+export interface TargetBrokerRequestOptions {
+  readonly heartbeatMs?: number;
+  readonly maxJobsPerLease?: number;
+  readonly defaultSyncMaxBytes?: number;
+  readonly statusCache?: TargetStatusCache;
+  readonly statusProbes?: TargetStatusProbeTracker;
+  readonly statusConcurrency?: number;
+  readonly statusProbeTimeoutMs?: number;
+  readonly onError?: (context: string, error: unknown) => void;
+}
+
+export interface TargetBrokerOptions {
+  readonly heartbeatMs?: number;
+  readonly maxJobsPerLease?: number;
+  readonly defaultSyncMaxBytes?: number;
+  readonly statusCacheTtlMs?: number;
+  readonly statusConcurrency?: number;
+  readonly statusProbeTimeoutMs?: number;
+  readonly onError?: (context: string, error: unknown) => void;
+}
+
+interface CachedTargetState {
+  readonly state: TargetState;
+  readonly revision: number;
+  readonly expiresAt: number;
+}
+
+/** Short-lived target state cache invalidated on start, stop, edit, and remove. */
+export class TargetStatusCache {
+  readonly #entries = new Map<string, CachedTargetState>();
+
+  constructor(readonly ttlMs: number = DEFAULT_STATUS_CACHE_TTL_MS) {}
+
+  get(
+    targetID: string,
+    revision: number,
+    now: number = Date.now(),
+  ): TargetState | undefined {
+    const entry = this.#entries.get(targetID);
+    if (!entry) return undefined;
+    if (entry.revision !== revision || entry.expiresAt <= now) {
+      this.#entries.delete(targetID);
+      return undefined;
+    }
+    return entry.state;
+  }
+
+  set(
+    targetID: string,
+    revision: number,
+    state: TargetState,
+    now: number = Date.now(),
+  ): void {
+    if (this.ttlMs <= 0) return;
+    this.#entries.set(targetID, {
+      state,
+      revision,
+      expiresAt: now + this.ttlMs,
+    });
+  }
+
+  delete(targetID: string): void {
+    this.#entries.delete(targetID);
+  }
+
+  clear(): void {
+    this.#entries.clear();
+  }
+}
+
+interface InFlightStatusProbe {
+  readonly revision: number;
+  readonly abort: AbortController;
+  promise: Promise<TargetState>;
+  timedOut: boolean;
+  settled: boolean;
+  waiters: number;
+}
+
+/** Tracks outstanding per-target status probes so timeouts and repeated list calls stay bounded. */
+export class TargetStatusProbeTracker {
+  readonly #inFlight = new Map<string, InFlightStatusProbe>();
+
+  get size(): number {
+    return this.#inFlight.size;
+  }
+
+  has(targetID: string): boolean {
+    return this.#inFlight.has(targetID);
+  }
+
+  cancel(targetID: string): void {
+    const entry = this.#inFlight.get(targetID);
+    if (!entry) return;
+    entry.timedOut = true;
+    entry.abort.abort();
+  }
+
+  cancelAll(): void {
+    for (const entry of this.#inFlight.values()) {
+      entry.timedOut = true;
+      entry.abort.abort();
+    }
+  }
+
+  async probe(
+    target: TargetRecord,
+    provider: TargetProvider,
+    options: {
+      readonly signal: AbortSignal;
+      readonly timeoutMs: number;
+      readonly cache?: TargetStatusCache;
+      readonly onError: (context: string, error: unknown) => void;
+    },
+  ): Promise<TargetState> {
+    if (options.signal.aborted) return "unknown";
+
+    let entry = this.#inFlight.get(target.id);
+    if (entry) {
+      if (
+        entry.timedOut ||
+        entry.abort.signal.aborted ||
+        entry.revision !== target.revision
+      ) {
+        if (entry.revision !== target.revision) {
+          entry.timedOut = true;
+          entry.abort.abort();
+        }
+        return "unknown";
+      }
+    } else {
+      const abort = new AbortController();
+      let rawPromise: Promise<TargetStatus>;
+      try {
+        rawPromise = Promise.resolve(provider.status(target, abort.signal));
+      } catch (error) {
+        rawPromise = Promise.reject(error);
+      }
+      const created: InFlightStatusProbe = {
+        revision: target.revision,
+        abort,
+        promise: Promise.resolve("unknown"),
+        timedOut: false,
+        settled: false,
+        waiters: 0,
+      };
+      created.promise = rawPromise.then(
+        (status): TargetState => {
+          created.settled = true;
+          if (created.timedOut || abort.signal.aborted) {
+            return "unknown";
+          }
+          options.cache?.set(target.id, target.revision, status.state);
+          return status.state;
+        },
+        (error): TargetState => {
+          created.settled = true;
+          if (!created.timedOut && !abort.signal.aborted) {
+            options.onError(`list-status:${target.id}`, error);
+            options.cache?.set(target.id, target.revision, "unknown");
+          }
+          return "unknown";
+        },
+      ).finally(() => {
+        if (this.#inFlight.get(target.id) === created) {
+          this.#inFlight.delete(target.id);
+        }
+      });
+      entry = created;
+      this.#inFlight.set(target.id, created);
+    }
+
+    const active = entry;
+    active.waiters++;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onCallerAbort: (() => void) | undefined;
+    let onProbeAbort: (() => void) | undefined;
+    try {
+      return await new Promise<TargetState>((resolve) => {
+        let done = false;
+        const finish = (state: TargetState) => {
+          if (done) return;
+          done = true;
+          resolve(state);
+        };
+        onCallerAbort = () => finish("unknown");
+        onProbeAbort = () => finish("unknown");
+        if (options.signal.aborted) {
+          finish("unknown");
+          return;
+        }
+        options.signal.addEventListener("abort", onCallerAbort, { once: true });
+        active.abort.signal.addEventListener("abort", onProbeAbort, {
+          once: true,
+        });
+        timer = setTimeout(() => {
+          if (!active.timedOut) {
+            active.timedOut = true;
+            options.onError(
+              `list-status:${target.id}`,
+              new Error(`Status probe timed out after ${options.timeoutMs}ms`),
+            );
+            options.cache?.set(target.id, target.revision, "unknown");
+          }
+          active.abort.abort();
+          finish("unknown");
+        }, Math.max(0, options.timeoutMs));
+        active.promise.then(
+          (state) => finish(active.timedOut ? "unknown" : state),
+          () => finish("unknown"),
+        );
+      });
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (onCallerAbort) {
+        options.signal.removeEventListener("abort", onCallerAbort);
+      }
+      if (onProbeAbort) {
+        active.abort.signal.removeEventListener("abort", onProbeAbort);
+      }
+      active.waiters--;
+      if (active.waiters === 0 && !active.settled && options.signal.aborted) {
+        active.abort.abort();
+      }
+    }
+  }
+}
+
+/** Constant-time string comparison over UTF-8 bytes. */
+export function constantTimeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const ab = enc.encode(a);
+  const bb = enc.encode(b);
+  const maxLen = Math.max(ab.byteLength, bb.byteLength);
+  let diff = ab.byteLength ^ bb.byteLength;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (ab[i] ?? 0) ^ (bb[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+/** Verify an optional Authorization header against the lease's Bearer token.
+ *  - Missing header: allowed on scope-bound Unix listeners for v1 live-upgrade compat.
+ *  - Present header: MUST match `Bearer <expectedToken>` in constant time. */
+export function verifyBrokerAuthorization(
+  header: string | null,
+  expectedToken: string | undefined,
+): boolean {
+  if (header === null) return true;
+  if (!expectedToken) return false;
+  if (!header.startsWith("Bearer ")) return false;
+  const presented = header.slice("Bearer ".length);
+  if (!presented) return false;
+  return constantTimeEqual(presented, expectedToken);
+}
+
+/** Map `items` with a strict upper bound on concurrent in-flight promises. */
+export async function mapBoundedConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  const workers = Math.min(Math.max(1, Math.floor(limit)), items.length);
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (cursor < items.length) {
+        const index = cursor++;
+        results[index] = await fn(items[index]);
+      }
+    }),
+  );
+  return results;
+}
+
+/** Wrap a ReadableStream so reading more than `maxBytes` fails immediately with HTTP 413 TargetError. */
+export function createBoundedByteStream(
+  source: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): ReadableStream<Uint8Array> {
+  const reader = source.getReader();
+  let total = 0;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) {
+        controller.close();
+        return;
+      }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        controller.error(
+          new TargetError(
+            "payload_too_large",
+            `Sync payload exceeds limit of ${maxBytes} bytes`,
+            { status: 413 },
+          ),
+        );
+        return;
+      }
+      controller.enqueue(value);
+    },
+    async cancel(reason) {
+      await reader.cancel(reason).catch(() => {});
+    },
+  }, new CountQueuingStrategy({ highWaterMark: 1 }));
+}
+
+function defaultOnError(context: string, error: unknown): void {
+  console.error(`target-broker ${context}:`, error);
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -27,8 +394,15 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function errorResponse(message: string, status: number): Response {
-  return jsonResponse({ error: message }, status);
+function errorResponse(
+  message: string,
+  status: number,
+  code?: string,
+): Response {
+  return jsonResponse(
+    code ? { error: message, code } : { error: message },
+    status,
+  );
 }
 
 function decodeSegment(segment: string): string | undefined {
@@ -43,6 +417,7 @@ function resolveGranted(
   feature: TargetsFeature,
   scope: TargetScope,
   targetID: string,
+  onError: (context: string, error: unknown) => void,
 ):
   | {
     readonly ok: true;
@@ -51,76 +426,374 @@ function resolveGranted(
   }
   | { readonly ok: false; readonly response: Response } {
   const target = feature.getTarget(targetID);
-  if (!target) {
+  if (!target || !feature.isGrantedLive(scope, targetID)) {
     return {
       ok: false,
-      response: errorResponse(`Target not found: ${targetID}`, 404),
-    };
-  }
-  if (!feature.isGrantedLive(scope, targetID)) {
-    return {
-      ok: false,
-      response: errorResponse(`Target access not granted: ${targetID}`, 403),
+      response: errorResponse("Target not found", 404, "not_found"),
     };
   }
   const provider = feature.provider(target.provider);
   if (!provider) {
+    onError(
+      `provider-unavailable:${targetID}`,
+      new Error(`Target provider unavailable: ${target.provider}`),
+    );
     return {
       ok: false,
-      response: errorResponse(
-        `Target provider unavailable: ${target.provider}`,
-        503,
-      ),
+      response: errorResponse("Target unavailable", 503, "unavailable"),
     };
   }
   return { ok: true, target, provider };
 }
 
-function ndjsonStream<T>(
-  iterable: AsyncIterable<T>,
-  onFinally?: () => void,
-): Response {
-  const encoder = new TextEncoder();
-  const body = new ReadableStream<Uint8Array>({
-    async start(controller) {
-      try {
-        for await (const event of iterable) {
-          controller.enqueue(encoder.encode(JSON.stringify(event) + "\n"));
-        }
-        controller.close();
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        try {
-          controller.enqueue(
-            encoder.encode(JSON.stringify({ t: "error", message }) + "\n"),
-          );
-          controller.close();
-        } catch {
-          // Stream already closed/cancelled by client.
-        }
-      } finally {
-        onFinally?.();
+function registerJob(
+  activeJobs: Map<string, ActiveTargetJob>,
+  caller: TargetBrokerCaller,
+  targetID: string,
+  operation: TargetJobOperation,
+  requestSignal: AbortSignal,
+  maxJobsPerLease: number,
+):
+  | {
+    readonly ok: true;
+    readonly job: ActiveTargetJob;
+    readonly release: () => void;
+  }
+  | { readonly ok: false; readonly response: Response } {
+  let leaseCount = 0;
+  for (const existing of activeJobs.values()) {
+    if (existing.leaseID === caller.leaseID) {
+      leaseCount++;
+      if (leaseCount >= maxJobsPerLease) {
+        return {
+          ok: false,
+          response: errorResponse(
+            "Too many concurrent target jobs",
+            429,
+            "too_many_jobs",
+          ),
+        };
       }
+    }
+  }
+  const id = crypto.randomUUID();
+  const abort = new AbortController();
+  const job: ActiveTargetJob = {
+    id,
+    leaseID: caller.leaseID,
+    scope: caller.scope,
+    targetID,
+    operation,
+    abort,
+  };
+  activeJobs.set(id, job);
+  const onRequestAbort = () => abort.abort();
+  if (requestSignal.aborted) {
+    abort.abort();
+  } else {
+    requestSignal.addEventListener("abort", onRequestAbort, { once: true });
+  }
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    activeJobs.delete(id);
+    requestSignal.removeEventListener("abort", onRequestAbort);
+    if (!abort.signal.aborted) abort.abort();
+  };
+  return { ok: true, job, release };
+}
+
+/** Sanitize a streamed error event so raw host stderr/URIs/IPs never cross the Unix socket. */
+export function sanitizeStreamEvent(
+  event: TargetExecEvent | TargetPullEvent,
+  context: string,
+  onError: (context: string, error: unknown) => void,
+): Record<string, unknown> {
+  if (event.t !== "error") {
+    return event as unknown as Record<string, unknown>;
+  }
+  if (typeof event.code === "string" && event.code.length > 0) {
+    return { t: "error", code: event.code, message: event.message };
+  }
+  if (event.message === "Command aborted" || event.message === "Pull aborted") {
+    return {
+      t: "error",
+      code: "cancelled",
+      message: "Target operation cancelled",
+    };
+  }
+  onError(context, new Error(event.message));
+  return {
+    t: "error",
+    code: "target_error",
+    message: "Target operation failed",
+  };
+}
+
+/** Redact provider status detail at the broker boundary so raw host stderr/URIs/IPs never reach containers. */
+export function sanitizeStatusDetail(
+  state: TargetState,
+  detail: string | undefined,
+  context: string,
+  onError: (context: string, error: unknown) => void,
+): string | undefined {
+  const trimmed = detail?.trim();
+  if (!trimmed) return undefined;
+  onError(context, new Error(trimmed));
+  if (state === "error") return "Target reported an error";
+  if (state === "unknown") return "Target status is unavailable";
+  return undefined;
+}
+
+interface NdjsonStreamOptions<T> {
+  readonly iterable: AsyncIterable<T>;
+  readonly initialEvent?: Record<string, unknown>;
+  readonly heartbeatMs?: number;
+  readonly sanitize?: (event: T) => Record<string, unknown>;
+  readonly onStreamError?: (
+    error: unknown,
+  ) => { readonly code: string; readonly safeMessage: string };
+  readonly onFinally?: () => void;
+}
+
+/** Pull-driven NDJSON stream with true consumer backpressure, optional heartbeat, and clean cancel(). */
+export function ndjsonStream<T>(options: NdjsonStreamOptions<T>): Response {
+  const {
+    iterable,
+    initialEvent,
+    heartbeatMs,
+    sanitize,
+    onStreamError,
+    onFinally,
+  } = options;
+  const encoder = new TextEncoder();
+  const iterator = iterable[Symbol.asyncIterator]();
+  let initialSent = initialEvent === undefined;
+  let pendingNext: Promise<IteratorResult<T>> | undefined;
+  let finalized = false;
+  let activeTimer: ReturnType<typeof setTimeout> | undefined;
+  let wakeCancel: (() => void) | undefined;
+
+  const encodeLine = (value: unknown): Uint8Array =>
+    encoder.encode(JSON.stringify(value) + "\n");
+
+  const clearHeartbeatTimer = () => {
+    if (activeTimer !== undefined) {
+      clearTimeout(activeTimer);
+      activeTimer = undefined;
+    }
+    const wake = wakeCancel;
+    wakeCancel = undefined;
+    wake?.();
+  };
+
+  const finalize = async (closeIterator: boolean): Promise<void> => {
+    if (finalized) return;
+    finalized = true;
+    clearHeartbeatTimer();
+    onFinally?.();
+    if (closeIterator) {
+      pendingNext?.catch(() => {});
+      pendingNext = undefined;
+      try {
+        await iterator.return?.();
+      } catch {
+        // Ignore cleanup errors on cancelled streams.
+      }
+    }
+  };
+
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      if (finalized) return;
+      if (!initialSent) {
+        initialSent = true;
+        controller.enqueue(encodeLine(initialEvent));
+        return;
+      }
+      if (!pendingNext) {
+        pendingNext = iterator.next();
+      }
+      type Outcome =
+        | { readonly kind: "next"; readonly result: IteratorResult<T> }
+        | { readonly kind: "error"; readonly error: unknown }
+        | { readonly kind: "ping" }
+        | { readonly kind: "cancelled" };
+
+      let outcome: Outcome;
+      if (heartbeatMs && heartbeatMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        outcome = await new Promise<Outcome>((resolve) => {
+          wakeCancel = () => resolve({ kind: "cancelled" });
+          timer = setTimeout(() => resolve({ kind: "ping" }), heartbeatMs);
+          activeTimer = timer;
+          pendingNext!.then(
+            (result) => resolve({ kind: "next", result }),
+            (error) => resolve({ kind: "error", error }),
+          );
+        });
+        if (timer !== undefined) clearTimeout(timer);
+        if (activeTimer === timer) activeTimer = undefined;
+        wakeCancel = undefined;
+      } else {
+        try {
+          const result = await pendingNext;
+          outcome = { kind: "next", result };
+        } catch (error) {
+          outcome = { kind: "error", error };
+        }
+      }
+
+      if (finalized || outcome.kind === "cancelled") return;
+      if (outcome.kind === "ping") {
+        controller.enqueue(encodeLine({ t: "ping" }));
+        return;
+      }
+      pendingNext = undefined;
+      if (outcome.kind === "error") {
+        const safe = onStreamError
+          ? onStreamError(outcome.error)
+          : toSafeTargetError(outcome.error);
+        controller.enqueue(
+          encodeLine({
+            t: "error",
+            code: safe.code,
+            message: safe.safeMessage,
+          }),
+        );
+        controller.close();
+        await finalize(false);
+        return;
+      }
+      if (outcome.result.done) {
+        controller.close();
+        await finalize(false);
+        return;
+      }
+      const event = sanitize
+        ? sanitize(outcome.result.value)
+        : outcome.result.value;
+      controller.enqueue(encodeLine(event));
     },
-    cancel() {
-      onFinally?.();
+    async cancel() {
+      await finalize(true);
     },
-  });
+  }, new CountQueuingStrategy({ highWaterMark: 1 }));
+
   return new Response(body, {
     status: 200,
     headers: { "content-type": "application/x-ndjson; charset=utf-8" },
   });
 }
 
+async function probeTargetState(
+  target: TargetRecord,
+  provider: TargetProvider | undefined,
+  options: {
+    readonly signal: AbortSignal;
+    readonly timeoutMs: number;
+    readonly cache?: TargetStatusCache;
+    readonly probes: TargetStatusProbeTracker;
+    readonly onError: (context: string, error: unknown) => void;
+  },
+): Promise<TargetState> {
+  if (!provider) return "unknown";
+  const cached = options.cache?.get(target.id, target.revision);
+  if (cached !== undefined) return cached;
+  return await options.probes.probe(target, provider, {
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+    cache: options.cache,
+    onError: options.onError,
+  });
+}
+
+async function runTrackedJob(
+  activeJobs: Map<string, ActiveTargetJob>,
+  caller: TargetBrokerCaller,
+  targetID: string,
+  operation: TargetJobOperation,
+  requestSignal: AbortSignal,
+  maxJobsPerLease: number,
+  context: string,
+  onError: (context: string, error: unknown) => void,
+  fn: (job: ActiveTargetJob) => Promise<Response>,
+): Promise<Response> {
+  const tracked = registerJob(
+    activeJobs,
+    caller,
+    targetID,
+    operation,
+    requestSignal,
+    maxJobsPerLease,
+  );
+  if (!tracked.ok) return tracked.response;
+  try {
+    return await fn(tracked.job);
+  } catch (error) {
+    onError(context, error);
+    const safe = toSafeTargetError(error);
+    return errorResponse(safe.safeMessage, safe.status, safe.code);
+  } finally {
+    tracked.release();
+  }
+}
+
+function requireSnapshotCapability(
+  target: TargetRecord,
+  provider: TargetProvider,
+  op: "list" | "create" | "revert" | "delete",
+): Response | undefined {
+  if (!provider.snapshots) {
+    return errorResponse(
+      "Target provider does not support snapshots",
+      403,
+      "capability_disabled",
+    );
+  }
+  if (!target.capabilities.snapshots?.[op]) {
+    return errorResponse(
+      `Snapshot ${op} capability is not enabled`,
+      403,
+      "capability_disabled",
+    );
+  }
+  return undefined;
+}
+
 /** Transport-independent HTTP handler for container compute-target requests. */
 export async function answerTargetBrokerRequest(
   request: Request,
-  scope: TargetScope,
+  caller: TargetBrokerCaller,
   feature: TargetsFeature,
-  activeExecs: Set<ActiveExec>,
+  activeJobs: Map<string, ActiveTargetJob>,
+  options: TargetBrokerRequestOptions = {},
 ): Promise<Response> {
+  const onError = options.onError ?? defaultOnError;
+  const maxJobsPerLease = options.maxJobsPerLease ?? DEFAULT_MAX_JOBS_PER_LEASE;
+  const defaultSyncMaxBytes = options.defaultSyncMaxBytes ??
+    DEFAULT_SYNC_MAX_BYTES;
+  const heartbeatMs = options.heartbeatMs ?? DEFAULT_EXEC_HEARTBEAT_MS;
+  const statusConcurrency = options.statusConcurrency ??
+    DEFAULT_STATUS_CONCURRENCY;
+  const statusProbeTimeoutMs = options.statusProbeTimeoutMs ??
+    DEFAULT_STATUS_PROBE_TIMEOUT_MS;
+  const statusCache = options.statusCache;
+  const statusProbes = options.statusProbes ?? new TargetStatusProbeTracker();
+
+  if (
+    !verifyBrokerAuthorization(
+      request.headers.get("authorization"),
+      caller.token,
+    )
+  ) {
+    return errorResponse("Unauthorized", 401, "unauthorized");
+  }
+
   const url = new URL(request.url);
   const path = url.pathname;
+  const { scope } = caller;
 
   if (request.method === "GET" && path === "/ready") {
     return new Response("otk-targets-v1\n", { status: 200 });
@@ -128,19 +801,19 @@ export async function answerTargetBrokerRequest(
 
   if (request.method === "GET" && path === "/targets") {
     const granted = feature.targetsForScope(scope);
-    const items = await Promise.all(
-      granted.map(async (target) => {
+    const items = await mapBoundedConcurrency(
+      granted,
+      statusConcurrency,
+      async (target) => {
         const provider = feature.provider(target.provider);
         const workspace = provider?.workspaceOf(target.config) ?? "";
-        let state = "unknown";
-        if (provider) {
-          try {
-            const st = await provider.status(target, request.signal);
-            state = st.state;
-          } catch {
-            state = "error";
-          }
-        }
+        const state = await probeTargetState(target, provider, {
+          signal: request.signal,
+          timeoutMs: statusProbeTimeoutMs,
+          cache: statusCache,
+          probes: statusProbes,
+          onError,
+        });
         return {
           id: target.id,
           label: target.label,
@@ -148,56 +821,165 @@ export async function answerTargetBrokerRequest(
           workspace,
           capabilities: target.capabilities,
         };
-      }),
+      },
     );
     return jsonResponse({ targets: items });
   }
 
   const parts = path.split("/").filter(Boolean);
+
+  if (
+    request.method === "POST" && parts[0] === "jobs" && parts.length === 3 &&
+    parts[2] === "cancel"
+  ) {
+    const jobID = decodeSegment(parts[1]);
+    if (!jobID) {
+      return errorResponse("Job not found", 404, "not_found");
+    }
+    const job = activeJobs.get(jobID);
+    if (!job || job.leaseID !== caller.leaseID) {
+      return errorResponse("Job not found", 404, "not_found");
+    }
+    job.abort.abort();
+    return jsonResponse({ cancelled: true });
+  }
+
   if (parts[0] !== "targets" || parts.length < 3) {
-    return errorResponse("Unknown compute target broker route", 404);
+    return errorResponse(
+      "Unknown compute target broker route",
+      404,
+      "not_found",
+    );
   }
   const targetID = decodeSegment(parts[1]);
-  if (!targetID) return errorResponse("Invalid target ID", 400);
+  if (!targetID) {
+    return errorResponse("Invalid target ID", 400, "invalid_request");
+  }
 
-  const admitted = resolveGranted(feature, scope, targetID);
+  const admitted = resolveGranted(feature, scope, targetID, onError);
   if (!admitted.ok) return admitted.response;
-  const { target, provider } = admitted;
   const action = parts[2];
 
-  try {
-    if (request.method === "GET" && action === "status" && parts.length === 3) {
-      const status = await provider.status(target, request.signal);
+  const handleError = (context: string, error: unknown): Response => {
+    onError(context, error);
+    const safe = toSafeTargetError(error);
+    return errorResponse(safe.safeMessage, safe.status, safe.code);
+  };
+
+  if (request.method === "GET" && action === "status" && parts.length === 3) {
+    try {
+      const status = await admitted.provider.status(
+        admitted.target,
+        request.signal,
+      );
+      statusCache?.set(
+        admitted.target.id,
+        admitted.target.revision,
+        status.state,
+      );
+      const safeDetail = sanitizeStatusDetail(
+        status.state,
+        status.detail,
+        `status-detail:${targetID}`,
+        onError,
+      );
       return jsonResponse({
         id: status.id,
         state: status.state,
         workspace: status.workspace,
-        ...(status.detail ? { detail: status.detail } : {}),
+        ...(safeDetail ? { detail: safeDetail } : {}),
       });
+    } catch (error) {
+      return handleError(`status:${targetID}`, error);
     }
+  }
 
-    if (request.method === "POST" && action === "start" && parts.length === 3) {
-      if (!target.capabilities.lifecycle?.start || !provider.start) {
-        return errorResponse("Target start capability is not enabled", 403);
-      }
-      await provider.start(target, request.signal);
-      return jsonResponse({ ok: true });
-    }
+  if (request.method === "POST" && action === "start" && parts.length === 3) {
+    return await runTrackedJob(
+      activeJobs,
+      caller,
+      targetID,
+      "start",
+      request.signal,
+      maxJobsPerLease,
+      `start:${targetID}`,
+      onError,
+      async (job) => {
+        const fresh = resolveGranted(feature, scope, targetID, onError);
+        if (!fresh.ok) return fresh.response;
+        if (
+          !fresh.target.capabilities.lifecycle?.start || !fresh.provider.start
+        ) {
+          return errorResponse(
+            "Target start capability is not enabled",
+            403,
+            "capability_disabled",
+          );
+        }
+        await fresh.provider.start(fresh.target, job.abort.signal);
+        statusCache?.delete(targetID);
+        return jsonResponse({ ok: true });
+      },
+    );
+  }
 
-    if (request.method === "POST" && action === "stop" && parts.length === 3) {
-      if (!target.capabilities.lifecycle?.stop || !provider.stop) {
-        return errorResponse("Target stop capability is not enabled", 403);
-      }
-      await provider.stop(target, request.signal);
-      return jsonResponse({ ok: true });
-    }
+  if (request.method === "POST" && action === "stop" && parts.length === 3) {
+    return await runTrackedJob(
+      activeJobs,
+      caller,
+      targetID,
+      "stop",
+      request.signal,
+      maxJobsPerLease,
+      `stop:${targetID}`,
+      onError,
+      async (job) => {
+        const fresh = resolveGranted(feature, scope, targetID, onError);
+        if (!fresh.ok) return fresh.response;
+        if (
+          !fresh.target.capabilities.lifecycle?.stop || !fresh.provider.stop
+        ) {
+          return errorResponse(
+            "Target stop capability is not enabled",
+            403,
+            "capability_disabled",
+          );
+        }
+        await fresh.provider.stop(fresh.target, job.abort.signal);
+        statusCache?.delete(targetID);
+        return jsonResponse({ ok: true });
+      },
+    );
+  }
 
-    if (request.method === "POST" && action === "exec" && parts.length === 3) {
+  if (request.method === "POST" && action === "exec" && parts.length === 3) {
+    const tracked = registerJob(
+      activeJobs,
+      caller,
+      targetID,
+      "exec",
+      request.signal,
+      maxJobsPerLease,
+    );
+    if (!tracked.ok) return tracked.response;
+    let handoff = false;
+    try {
       let body: Record<string, unknown>;
       try {
         body = await request.json() as Record<string, unknown>;
       } catch {
-        return errorResponse("Expected JSON body for exec", 400);
+        return errorResponse(
+          "Expected JSON body for exec",
+          400,
+          "invalid_request",
+        );
+      }
+      if (body.detach) {
+        return errorResponse(
+          "Detached exec is not supported",
+          400,
+          "invalid_request",
+        );
       }
       if (
         !Array.isArray(body.argv) || body.argv.length === 0 ||
@@ -206,6 +988,7 @@ export async function answerTargetBrokerRequest(
         return errorResponse(
           "exec requires a non-empty string argv array",
           400,
+          "invalid_request",
         );
       }
       const cwd = typeof body.cwd === "string" ? body.cwd : undefined;
@@ -215,148 +998,349 @@ export async function answerTargetBrokerRequest(
           typeof body.env !== "object" || body.env === null ||
           Array.isArray(body.env)
         ) {
-          return errorResponse("exec env must be a string map", 400);
+          return errorResponse(
+            "exec env must be a string map",
+            400,
+            "invalid_request",
+          );
         }
         env = {};
         for (const [k, v] of Object.entries(body.env)) {
           if (typeof v !== "string") {
-            return errorResponse(`exec env ${k} must be a string`, 400);
+            return errorResponse(
+              `exec env ${k} must be a string`,
+              400,
+              "invalid_request",
+            );
           }
           env[k] = v;
         }
       }
-      const abort = new AbortController();
-      const entry: ActiveExec = { scope, targetID, abort };
-      activeExecs.add(entry);
-      const onRequestAbort = () => abort.abort();
-      if (request.signal.aborted) abort.abort();
-      else {
-        request.signal.addEventListener("abort", onRequestAbort, {
-          once: true,
-        });
+      // Re-check live grant after awaiting the request body.
+      const fresh = resolveGranted(feature, scope, targetID, onError);
+      if (!fresh.ok) return fresh.response;
+      if (tracked.job.abort.signal.aborted) {
+        return errorResponse(
+          "Target operation cancelled",
+          499,
+          "cancelled",
+        );
       }
-
-      const iterable = provider.exec(target, {
+      const iterable = fresh.provider.exec(fresh.target, {
         argv: body.argv,
         cwd,
         env,
-        signal: abort.signal,
+        signal: tracked.job.abort.signal,
       });
-      return ndjsonStream(iterable, () => {
-        activeExecs.delete(entry);
-        request.signal.removeEventListener("abort", onRequestAbort);
-        if (!abort.signal.aborted) abort.abort();
+      handoff = true;
+      return ndjsonStream({
+        iterable,
+        initialEvent: { t: "job", id: tracked.job.id },
+        heartbeatMs,
+        sanitize: (event) =>
+          sanitizeStreamEvent(event, `exec:${targetID}`, onError),
+        onStreamError: (error) => {
+          onError(`exec:${targetID}`, error);
+          return toSafeTargetError(error);
+        },
+        onFinally: tracked.release,
       });
+    } catch (error) {
+      return handleError(`exec:${targetID}`, error);
+    } finally {
+      if (!handoff) tracked.release();
     }
+  }
 
-    if (request.method === "POST" && action === "sync" && parts.length === 3) {
-      if (!request.body) {
-        return errorResponse("sync requires a tar request body", 400);
+  if (request.method === "POST" && action === "sync" && parts.length === 3) {
+    if (!request.body) {
+      return errorResponse(
+        "sync requires a tar request body",
+        400,
+        "invalid_request",
+      );
+    }
+    const contentLengthHeader = request.headers.get("content-length");
+    if (contentLengthHeader !== null) {
+      const contentLength = Number(contentLengthHeader);
+      if (
+        Number.isFinite(contentLength) && contentLength > defaultSyncMaxBytes
+      ) {
+        await request.body.cancel().catch(() => {});
+        return errorResponse(
+          `Sync payload exceeds limit of ${defaultSyncMaxBytes} bytes`,
+          413,
+          "payload_too_large",
+        );
       }
+    }
+    const tracked = registerJob(
+      activeJobs,
+      caller,
+      targetID,
+      "sync",
+      request.signal,
+      maxJobsPerLease,
+    );
+    if (!tracked.ok) return tracked.response;
+    try {
+      const fresh = resolveGranted(feature, scope, targetID, onError);
+      if (!fresh.ok) return fresh.response;
       const subdir = url.searchParams.get("subdir") || undefined;
-      const result = await provider.sync(target, {
+      const bounded = createBoundedByteStream(
+        request.body,
+        defaultSyncMaxBytes,
+      );
+      const result = await fresh.provider.sync(fresh.target, {
         subdir,
-        stream: request.body,
-        signal: request.signal,
+        stream: bounded,
+        maxBytes: defaultSyncMaxBytes,
+        signal: tracked.job.abort.signal,
       });
       return jsonResponse(result);
+    } catch (error) {
+      return handleError(`sync:${targetID}`, error);
+    } finally {
+      tracked.release();
     }
-
-    if (request.method === "GET" && action === "pull" && parts.length === 3) {
-      const remotePath = url.searchParams.get("path");
-      if (!remotePath) {
-        return errorResponse("pull requires a path query parameter", 400);
-      }
-      const iterable = provider.pull(target, {
-        path: remotePath,
-        signal: request.signal,
-      });
-      return ndjsonStream(iterable);
-    }
-
-    if (action === "snapshots") {
-      if (!provider.snapshots) {
-        return errorResponse("Target provider does not support snapshots", 403);
-      }
-      if (request.method === "GET" && parts.length === 3) {
-        if (!target.capabilities.snapshots?.list) {
-          return errorResponse("Snapshot list capability is not enabled", 403);
-        }
-        const snapshots = await provider.snapshots.list(target, request.signal);
-        return jsonResponse({ snapshots });
-      }
-      if (request.method === "POST" && parts.length === 3) {
-        if (!target.capabilities.snapshots?.create) {
-          return errorResponse(
-            "Snapshot create capability is not enabled",
-            403,
-          );
-        }
-        const body = await request.json().catch(() => ({})) as Record<
-          string,
-          unknown
-        >;
-        if (typeof body.name !== "string" || !body.name.trim()) {
-          return errorResponse("Snapshot create requires a name", 400);
-        }
-        const created = await provider.snapshots.create(
-          target,
-          body.name.trim(),
-          request.signal,
-        );
-        return jsonResponse(created, 201);
-      }
-      if (
-        request.method === "POST" && parts.length === 5 &&
-        parts[4] === "revert"
-      ) {
-        if (!target.capabilities.snapshots?.revert) {
-          return errorResponse(
-            "Snapshot revert capability is not enabled",
-            403,
-          );
-        }
-        const name = decodeSegment(parts[3]);
-        if (!name) return errorResponse("Invalid snapshot name", 400);
-        await provider.snapshots.revert(target, name, request.signal);
-        return jsonResponse({ ok: true });
-      }
-      if (request.method === "DELETE" && parts.length === 4) {
-        if (!target.capabilities.snapshots?.delete) {
-          return errorResponse(
-            "Snapshot delete capability is not enabled",
-            403,
-          );
-        }
-        const name = decodeSegment(parts[3]);
-        if (!name) return errorResponse("Invalid snapshot name", 400);
-        await provider.snapshots.delete(target, name, request.signal);
-        return jsonResponse({ ok: true });
-      }
-    }
-
-    return errorResponse("Unknown compute target broker operation", 404);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return errorResponse(message, 500);
   }
+
+  if (request.method === "GET" && action === "pull" && parts.length === 3) {
+    const remotePath = url.searchParams.get("path");
+    if (!remotePath) {
+      return errorResponse(
+        "pull requires a path query parameter",
+        400,
+        "invalid_request",
+      );
+    }
+    const tracked = registerJob(
+      activeJobs,
+      caller,
+      targetID,
+      "pull",
+      request.signal,
+      maxJobsPerLease,
+    );
+    if (!tracked.ok) return tracked.response;
+    let handoff = false;
+    try {
+      const fresh = resolveGranted(feature, scope, targetID, onError);
+      if (!fresh.ok) return fresh.response;
+      const iterable = fresh.provider.pull(fresh.target, {
+        path: remotePath,
+        signal: tracked.job.abort.signal,
+      });
+      handoff = true;
+      return ndjsonStream({
+        iterable,
+        sanitize: (event) =>
+          sanitizeStreamEvent(event, `pull:${targetID}`, onError),
+        onStreamError: (error) => {
+          onError(`pull:${targetID}`, error);
+          return toSafeTargetError(error);
+        },
+        onFinally: tracked.release,
+      });
+    } catch (error) {
+      return handleError(`pull:${targetID}`, error);
+    } finally {
+      if (!handoff) tracked.release();
+    }
+  }
+
+  if (action === "snapshots") {
+    if (request.method === "GET" && parts.length === 3) {
+      return await runTrackedJob(
+        activeJobs,
+        caller,
+        targetID,
+        "snapshot",
+        request.signal,
+        maxJobsPerLease,
+        `snapshot-list:${targetID}`,
+        onError,
+        async (job) => {
+          const fresh = resolveGranted(feature, scope, targetID, onError);
+          if (!fresh.ok) return fresh.response;
+          const denied = requireSnapshotCapability(
+            fresh.target,
+            fresh.provider,
+            "list",
+          );
+          if (denied) return denied;
+          const snapshots = await fresh.provider.snapshots!.list(
+            fresh.target,
+            job.abort.signal,
+          );
+          return jsonResponse({ snapshots });
+        },
+      );
+    }
+
+    if (request.method === "POST" && parts.length === 3) {
+      return await runTrackedJob(
+        activeJobs,
+        caller,
+        targetID,
+        "snapshot",
+        request.signal,
+        maxJobsPerLease,
+        `snapshot-create:${targetID}`,
+        onError,
+        async (job) => {
+          const body = await request.json().catch(() => ({})) as Record<
+            string,
+            unknown
+          >;
+          if (typeof body.name !== "string" || !body.name.trim()) {
+            return errorResponse(
+              "Snapshot create requires a name",
+              400,
+              "invalid_request",
+            );
+          }
+          // Re-check live grant and snapshot capability after awaiting body.
+          const fresh = resolveGranted(feature, scope, targetID, onError);
+          if (!fresh.ok) return fresh.response;
+          if (job.abort.signal.aborted) {
+            return errorResponse(
+              "Target operation cancelled",
+              499,
+              "cancelled",
+            );
+          }
+          const denied = requireSnapshotCapability(
+            fresh.target,
+            fresh.provider,
+            "create",
+          );
+          if (denied) return denied;
+          const created = await fresh.provider.snapshots!.create(
+            fresh.target,
+            body.name.trim(),
+            job.abort.signal,
+          );
+          return jsonResponse(created, 201);
+        },
+      );
+    }
+
+    if (
+      request.method === "POST" && parts.length === 5 &&
+      parts[4] === "revert"
+    ) {
+      const name = decodeSegment(parts[3]);
+      if (!name) {
+        return errorResponse("Invalid snapshot name", 400, "invalid_request");
+      }
+      return await runTrackedJob(
+        activeJobs,
+        caller,
+        targetID,
+        "snapshot",
+        request.signal,
+        maxJobsPerLease,
+        `snapshot-revert:${targetID}`,
+        onError,
+        async (job) => {
+          const fresh = resolveGranted(feature, scope, targetID, onError);
+          if (!fresh.ok) return fresh.response;
+          const denied = requireSnapshotCapability(
+            fresh.target,
+            fresh.provider,
+            "revert",
+          );
+          if (denied) return denied;
+          await fresh.provider.snapshots!.revert(
+            fresh.target,
+            name,
+            job.abort.signal,
+          );
+          statusCache?.delete(targetID);
+          return jsonResponse({ ok: true });
+        },
+      );
+    }
+
+    if (request.method === "DELETE" && parts.length === 4) {
+      const name = decodeSegment(parts[3]);
+      if (!name) {
+        return errorResponse("Invalid snapshot name", 400, "invalid_request");
+      }
+      return await runTrackedJob(
+        activeJobs,
+        caller,
+        targetID,
+        "snapshot",
+        request.signal,
+        maxJobsPerLease,
+        `snapshot-delete:${targetID}`,
+        onError,
+        async (job) => {
+          const fresh = resolveGranted(feature, scope, targetID, onError);
+          if (!fresh.ok) return fresh.response;
+          const denied = requireSnapshotCapability(
+            fresh.target,
+            fresh.provider,
+            "delete",
+          );
+          if (denied) return denied;
+          await fresh.provider.snapshots!.delete(
+            fresh.target,
+            name,
+            job.abort.signal,
+          );
+          return jsonResponse({ ok: true });
+        },
+      );
+    }
+  }
+
+  return errorResponse(
+    "Unknown compute target broker operation",
+    404,
+    "not_found",
+  );
 }
 
 /** One service lifetime owns all container Unix-socket broker endpoints. */
 export class TargetBroker {
   readonly #leases = new Set<TargetBrokerLease>();
-  readonly #activeExecs = new Set<ActiveExec>();
+  readonly #activeJobs = new Map<string, ActiveTargetJob>();
+  readonly #statusCache: TargetStatusCache;
+  readonly #statusProbes = new TargetStatusProbeTracker();
+  readonly #options: TargetBrokerOptions;
+  readonly #removeHooks: () => void;
   #closed = false;
 
-  constructor(readonly feature: TargetsFeature) {
-    feature.setHooks({
+  constructor(
+    readonly feature: TargetsFeature,
+    options: TargetBrokerOptions = {},
+  ) {
+    this.#options = options;
+    this.#statusCache = new TargetStatusCache(
+      options.statusCacheTtlMs ?? DEFAULT_STATUS_CACHE_TTL_MS,
+    );
+    this.#removeHooks = feature.addHooks({
       onRevoke: (scope, targetID) => this.cancelScopeTarget(scope, targetID),
-      onRemove: (targetID) => this.cancelTarget(targetID),
+      onRemove: (targetID) => {
+        this.#statusCache.delete(targetID);
+        this.#statusProbes.cancel(targetID);
+        this.cancelTarget(targetID);
+      },
+      onEdit: (targetID, changedSecurityFields) => {
+        this.#statusCache.delete(targetID);
+        this.#statusProbes.cancel(targetID);
+        if (changedSecurityFields.length > 0) {
+          this.cancelTarget(targetID);
+        }
+      },
     });
   }
 
   cancelScopeTarget(scope: TargetScope, targetID: string): void {
-    for (const active of this.#activeExecs) {
+    for (const active of this.#activeJobs.values()) {
       if (
         active.targetID === targetID &&
         active.scope.kind === scope.kind &&
@@ -368,18 +1352,160 @@ export class TargetBroker {
   }
 
   cancelTarget(targetID: string): void {
-    for (const active of this.#activeExecs) {
+    for (const active of this.#activeJobs.values()) {
       if (active.targetID === targetID) {
         active.abort.abort();
       }
     }
   }
 
+  cancelLease(leaseID: string): void {
+    for (const active of this.#activeJobs.values()) {
+      if (active.leaseID === leaseID) {
+        active.abort.abort();
+      }
+    }
+  }
+
+  invalidateStatus(targetID?: string): void {
+    if (targetID === undefined) this.#statusCache.clear();
+    else this.#statusCache.delete(targetID);
+  }
+
+  #requestOptions(): TargetBrokerRequestOptions {
+    return {
+      heartbeatMs: this.#options.heartbeatMs,
+      maxJobsPerLease: this.#options.maxJobsPerLease,
+      defaultSyncMaxBytes: this.#options.defaultSyncMaxBytes,
+      statusCache: this.#statusCache,
+      statusProbes: this.#statusProbes,
+      statusConcurrency: this.#options.statusConcurrency,
+      statusProbeTimeoutMs: this.#options.statusProbeTimeoutMs,
+      onError: this.#options.onError,
+    };
+  }
+
   async open(profile: TargetBrokerProfile): Promise<TargetBrokerLease> {
     if (this.#closed) throw new Error("Compute target broker is stopping");
-    const { scope, socketPath } = profile;
-    await removeSocketIfPresent(socketPath);
+    const leaseID = crypto.randomUUID();
+    const token = generateBrokerToken();
+    const caller: TargetBrokerCaller = {
+      leaseID,
+      scope: profile.scope,
+      token,
+    };
     const shutdown = new AbortController();
+
+    if (profile.directory) {
+      const directory = profile.directory;
+      const socketName = targetSocketName();
+      const finalSocketPath = join(directory.path, socketName);
+      await directory.validate();
+      const dirStat = await Deno.lstat(directory.path);
+
+      let stageDir: string | undefined;
+      if (profile.stagingDir) {
+        try {
+          const st = await Deno.lstat(profile.stagingDir);
+          if (st.isDirectory && !st.isSymlink && st.dev === dirStat.dev) {
+            stageDir = await Deno.makeTempDir({
+              dir: profile.stagingDir,
+              prefix: ".s-",
+            });
+            await Deno.chmod(stageDir, 0o700);
+          }
+        } catch {
+          stageDir = undefined;
+        }
+      }
+
+      const bindPath = stageDir ? join(stageDir, socketName) : finalSocketPath;
+      let server: Deno.HttpServer<Deno.UnixAddr> | undefined;
+      let removeSocket: (() => Promise<void>) | undefined;
+      let removeBroker: (() => Promise<void>) | undefined;
+
+      try {
+        server = Deno.serve(
+          {
+            transport: "unix",
+            path: bindPath,
+            signal: shutdown.signal,
+            onListen() {},
+          },
+          (request) =>
+            answerTargetBrokerRequest(
+              request,
+              caller,
+              this.feature,
+              this.#activeJobs,
+              this.#requestOptions(),
+            ),
+        );
+        if (stageDir) {
+          // Chmod strictly inside host-private staging directory, then atomically rename(2).
+          await Deno.chmod(bindPath, 0o600);
+          await directory.validate();
+          await Deno.rename(bindPath, finalSocketPath);
+        }
+        removeSocket = await captureOwnedSocket(
+          finalSocketPath,
+          directory.validate,
+        );
+        removeBroker = await writeBrokerMetadata(
+          directory,
+          {
+            v: 1,
+            transport: "unix",
+            path: socketName,
+            token,
+          },
+          stageDir,
+        );
+      } catch (error) {
+        shutdown.abort();
+        if (server) await server.finished.catch(() => {});
+        await removeBroker?.().catch(() => {});
+        await removeSocket?.().catch(() => {});
+        throw error;
+      } finally {
+        if (stageDir) {
+          await Deno.remove(stageDir, { recursive: true }).catch(() => {});
+        }
+      }
+
+      let closed: Promise<void> | undefined;
+      const stop = async () => {
+        this.cancelLease(leaseID);
+        shutdown.abort();
+        await server!.finished;
+        await removeBroker?.();
+        await removeSocket?.();
+      };
+      const lease: TargetBrokerLease = {
+        leaseID,
+        socketPath: finalSocketPath,
+        brokerPath: directory.brokerPath,
+        token,
+        close: () => {
+          this.#leases.delete(lease);
+          return closed ??= stop();
+        },
+      };
+      if (this.#closed) {
+        await lease.close();
+        throw new Error("Compute target broker is stopping");
+      }
+      this.#leases.add(lease);
+      return lease;
+    }
+
+    if (!profile.socketPath) {
+      throw new Error(
+        "TargetBroker.open requires either directory or socketPath",
+      );
+    }
+    const { socketPath } = profile;
+    await removeSocketIfPresent(socketPath);
     const server = Deno.serve(
       {
         transport: "unix",
@@ -390,20 +1516,23 @@ export class TargetBroker {
       (request) =>
         answerTargetBrokerRequest(
           request,
-          scope,
+          caller,
           this.feature,
-          this.#activeExecs,
+          this.#activeJobs,
+          this.#requestOptions(),
         ),
     );
-    await Deno.chmod(socketPath, 0o600);
     let closed: Promise<void> | undefined;
     const stop = async () => {
+      this.cancelLease(leaseID);
       shutdown.abort();
       await server.finished;
       await removeSocketIfPresent(socketPath);
     };
     const lease: TargetBrokerLease = {
+      leaseID,
       socketPath,
+      token,
       close: () => {
         this.#leases.delete(lease);
         return closed ??= stop();
@@ -419,8 +1548,11 @@ export class TargetBroker {
 
   async close(): Promise<void> {
     this.#closed = true;
-    for (const active of this.#activeExecs) active.abort.abort();
-    this.#activeExecs.clear();
+    this.#removeHooks();
+    this.#statusCache.clear();
+    this.#statusProbes.cancelAll();
+    for (const active of this.#activeJobs.values()) active.abort.abort();
+    this.#activeJobs.clear();
     const leases = [...this.#leases];
     this.#leases.clear();
     await Promise.all(leases.map((lease) => lease.close()));

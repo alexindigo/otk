@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export const targetsWrapperMarkerPrefix = "# OTK-managed compute target CLI";
-export const targetsWrapperMarker = `${targetsWrapperMarkerPrefix} (v1)`;
+export const targetsWrapperMarker = `${targetsWrapperMarkerPrefix} (v2)`;
 const legacyTargetsWrapperMarker = "# otk-target-cli-v1";
 
 /** Return true if `source` was installed by OTK and is safe to upgrade atomically. */
@@ -33,7 +33,6 @@ ${targetsWrapperMarker}
 import base64
 import hashlib
 import http.client
-import io
 import json
 import os
 import signal
@@ -45,24 +44,74 @@ import urllib.parse
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
-    def __init__(self, socket_path: str):
-        super().__init__("localhost")
+    def __init__(self, socket_path: str, timeout: float | None = None):
+        super().__init__("localhost", timeout=timeout)
         self.socket_path = socket_path
 
     def connect(self):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        if self.timeout is not None:
+            sock.settimeout(self.timeout)
         sock.connect(self.socket_path)
         self.sock = sock
 
 
-def broker_socket_path() -> str:
-    explicit = os.environ.get("OTK_TARGET_SOCKET")
+class ChunkedStreamWriter:
+    """File-like writer that streams bytes as HTTP/1.1 chunked encoding."""
+
+    def __init__(self, conn: http.client.HTTPConnection):
+        self._conn = conn
+        self.total = 0
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        if not data:
+            return 0
+        view = memoryview(data)
+        self._conn.send(f"{len(view):x}\\r\\n".encode("ascii"))
+        self._conn.send(view)
+        self._conn.send(b"\\r\\n")
+        self.total += len(view)
+        return len(view)
+
+    def flush(self) -> None:
+        pass
+
+    def finish(self) -> None:
+        self._conn.send(b"0\\r\\n\\r\\n")
+
+
+def resolve_broker() -> tuple[str, str | None]:
+    explicit = os.environ.get("OTK_TARGETS_SOCKET") or os.environ.get("OTK_TARGET_SOCKET")
     if explicit:
-        return explicit
+        token = os.environ.get("OTK_TARGETS_TOKEN") or None
+        return explicit, token
     home = os.environ.get("HOME", "")
     if not home:
-        raise RuntimeError("HOME is not set and OTK_TARGET_SOCKET is unset")
-    return os.path.join(home, ".local", "share", "otk-targets", "broker.sock")
+        raise RuntimeError("HOME is not set and OTK_TARGETS_SOCKET is unset")
+    targets_dir = os.path.join(home, ".local", "share", "otk-targets")
+    broker_file = os.path.join(targets_dir, "broker.json")
+    if os.path.isfile(broker_file):
+        try:
+            with open(broker_file, "r", encoding="utf-8") as fh:
+                meta = json.load(fh)
+            if isinstance(meta, dict) and meta.get("transport") == "unix":
+                raw_path = meta.get("path")
+                raw_token = meta.get("token")
+                if isinstance(raw_path, str) and raw_path:
+                    sock_path = (
+                        raw_path
+                        if os.path.isabs(raw_path)
+                        else os.path.join(targets_dir, raw_path)
+                    )
+                    token = (
+                        raw_token
+                        if isinstance(raw_token, str) and raw_token
+                        else None
+                    )
+                    return sock_path, token
+        except (OSError, json.JSONDecodeError):
+            pass
+    return os.path.join(targets_dir, "broker.sock"), None
 
 
 def fail(message: str, code: int = 1) -> None:
@@ -70,11 +119,24 @@ def fail(message: str, code: int = 1) -> None:
     sys.exit(code)
 
 
-def open_conn() -> UnixHTTPConnection:
-    path = broker_socket_path()
+def auth_headers(token: str | None, extra: dict[str, str] | None = None) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if extra:
+        headers.update(extra)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def open_conn(timeout: float | None = None) -> tuple[UnixHTTPConnection, str | None]:
+    try:
+        path, token = resolve_broker()
+    except RuntimeError as exc:
+        fail(str(exc))
+        raise
     if not os.path.exists(path):
         fail(f"compute target broker socket not found: {path}")
-    return UnixHTTPConnection(path)
+    return UnixHTTPConnection(path, timeout=timeout), token
 
 
 def read_error(resp: http.client.HTTPResponse) -> str:
@@ -91,24 +153,51 @@ def read_error(resp: http.client.HTTPResponse) -> str:
 
 
 def request_json(method: str, path: str, body=None):
-    conn = open_conn()
+    conn, token = open_conn()
     try:
-        headers = {}
+        extra: dict[str, str] = {}
         payload = None
         if body is not None:
             payload = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-            headers["Content-Length"] = str(len(payload))
-        conn.request(method, path, body=payload, headers=headers)
+            extra["Content-Type"] = "application/json"
+            extra["Content-Length"] = str(len(payload))
+        conn.request(method, path, body=payload, headers=auth_headers(token, extra))
         resp = conn.getresponse()
         if resp.status < 200 or resp.status >= 300:
             fail(f"{read_error(resp)} (HTTP {resp.status})")
         raw = resp.read().decode("utf-8")
         return json.loads(raw) if raw.strip() else {}
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         fail(f"broker connection failed: {exc}")
     finally:
         conn.close()
+
+
+def cancel_job(job_id: str) -> None:
+    try:
+        path, token = resolve_broker()
+    except RuntimeError:
+        return
+    if not os.path.exists(path):
+        return
+    conn = UnixHTTPConnection(path, timeout=2.0)
+    try:
+        jid = urllib.parse.quote(job_id, safe="")
+        conn.request(
+            "POST",
+            f"/jobs/{jid}/cancel",
+            body=b"",
+            headers=auth_headers(token, {"Content-Length": "0"}),
+        )
+        resp = conn.getresponse()
+        resp.read()
+    except (OSError, http.client.HTTPException):
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
 
 
 def cmd_list(args: list[str]) -> None:
@@ -165,6 +254,8 @@ def cmd_exec(args: list[str]) -> None:
         if arg == "--":
             argv = args[i + 1 :]
             break
+        if arg == "--detach":
+            fail("--detach is not supported")
         if arg == "--cwd":
             if i + 1 >= len(args):
                 fail("--cwd requires a value")
@@ -187,9 +278,12 @@ def cmd_exec(args: list[str]) -> None:
         payload["cwd"] = cwd
     if env:
         payload["env"] = env
-    conn = open_conn()
+    conn, token = open_conn()
+    job_id: str | None = None
 
     def handle_signal(signum, _frame):
+        if job_id:
+            cancel_job(job_id)
         try:
             if conn.sock is not None:
                 conn.sock.shutdown(socket.SHUT_RDWR)
@@ -209,10 +303,13 @@ def cmd_exec(args: list[str]) -> None:
             "POST",
             f"/targets/{tid}/exec",
             body=encoded,
-            headers={
-                "Content-Type": "application/json",
-                "Content-Length": str(len(encoded)),
-            },
+            headers=auth_headers(
+                token,
+                {
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(encoded)),
+                },
+            ),
         )
         resp = conn.getresponse()
         if resp.status < 200 or resp.status >= 300:
@@ -228,7 +325,13 @@ def cmd_exec(args: list[str]) -> None:
                 continue
             event = json.loads(text)
             kind = event.get("t")
-            if kind == "stdout":
+            if kind == "job":
+                raw_id = event.get("id")
+                if isinstance(raw_id, str) and raw_id:
+                    job_id = raw_id
+            elif kind == "ping":
+                continue
+            elif kind == "stdout":
                 sys.stdout.buffer.write(base64.b64decode(event["d"]))
                 sys.stdout.buffer.flush()
             elif kind == "stderr":
@@ -243,7 +346,7 @@ def cmd_exec(args: list[str]) -> None:
                 exit_code = 1
                 saw_exit = True
         sys.exit(exit_code if saw_exit else 1)
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         fail(f"broker connection failed: {exc}")
     finally:
         conn.close()
@@ -256,31 +359,38 @@ def cmd_sync(args: list[str]) -> None:
     subdir = args[2] if len(args) == 3 else ""
     if not os.path.isdir(local_dir):
         fail(f"local directory does not exist: {local_dir}")
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w") as archive:
-        for entry in sorted(os.listdir(local_dir)):
-            full = os.path.join(local_dir, entry)
-            archive.add(full, arcname=entry, recursive=True)
-    raw = buf.getvalue()
     tid = urllib.parse.quote(target_id, safe="")
     query = f"?subdir={urllib.parse.quote(subdir, safe='')}" if subdir else ""
-    conn = open_conn()
+    conn, token = open_conn()
     try:
-        conn.request(
-            "POST",
-            f"/targets/{tid}/sync{query}",
-            body=raw,
-            headers={
-                "Content-Type": "application/x-tar",
-                "Content-Length": str(len(raw)),
-            },
-        )
-        resp = conn.getresponse()
+        conn.putrequest("POST", f"/targets/{tid}/sync{query}")
+        conn.putheader("Content-Type", "application/x-tar")
+        conn.putheader("Transfer-Encoding", "chunked")
+        if token:
+            conn.putheader("Authorization", f"Bearer {token}")
+        conn.endheaders()
+        writer = ChunkedStreamWriter(conn)
+        write_error: OSError | None = None
+        try:
+            with tarfile.open(fileobj=writer, mode="w|") as archive:
+                for entry in sorted(os.listdir(local_dir)):
+                    full = os.path.join(local_dir, entry)
+                    archive.add(full, arcname=entry, recursive=True)
+            writer.finish()
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            write_error = exc
+        try:
+            resp = conn.getresponse()
+        except (OSError, http.client.HTTPException) as exc:
+            if write_error is not None:
+                fail(f"broker connection failed: {write_error}")
+            fail(f"broker connection failed: {exc}")
+            raise
         if resp.status < 200 or resp.status >= 300:
             fail(f"{read_error(resp)} (HTTP {resp.status})")
         result = json.loads(resp.read().decode("utf-8"))
-        print(f"synced {result.get('bytes', len(raw))} bytes -> {result.get('destination', '')}")
-    except OSError as exc:
+        print(f"synced {result.get('bytes', writer.total)} bytes -> {result.get('destination', '')}")
+    except (OSError, http.client.HTTPException) as exc:
         fail(f"broker connection failed: {exc}")
     finally:
         conn.close()
@@ -294,10 +404,10 @@ def cmd_pull(args: list[str]) -> None:
     query = urllib.parse.urlencode({"path": remote_path})
     parent = os.path.dirname(os.path.abspath(local_path))
     os.makedirs(parent, exist_ok=True)
-    conn = open_conn()
+    conn, token = open_conn()
     tmp_path = None
     try:
-        conn.request("GET", f"/targets/{tid}/pull?{query}")
+        conn.request("GET", f"/targets/{tid}/pull?{query}", headers=auth_headers(token))
         resp = conn.getresponse()
         if resp.status < 200 or resp.status >= 300:
             fail(f"{read_error(resp)} (HTTP {resp.status})")
@@ -306,6 +416,7 @@ def cmd_pull(args: list[str]) -> None:
         written = 0
         expected_sha = None
         expected_size = None
+        saw_end = False
         with os.fdopen(fd, "wb") as out:
             while True:
                 line = resp.readline()
@@ -316,31 +427,46 @@ def cmd_pull(args: list[str]) -> None:
                     continue
                 event = json.loads(text)
                 kind = event.get("t")
+                if kind == "ping":
+                    continue
                 if kind == "data":
+                    if saw_end:
+                        raise RuntimeError("unexpected trailing data after end event")
                     chunk = base64.b64decode(event["d"])
                     out.write(chunk)
                     hasher.update(chunk)
                     written += len(chunk)
                 elif kind == "end":
+                    if saw_end:
+                        raise RuntimeError("duplicate end event")
+                    saw_end = True
                     expected_sha = str(event.get("sha256", "")).lower()
                     expected_size = int(event.get("size", -1))
                 elif kind == "error":
                     raise RuntimeError(str(event.get("message", "pull failed")))
         actual_sha = hasher.hexdigest()
-        if expected_sha is None or expected_size != written or actual_sha != expected_sha:
+        if (
+            not saw_end
+            or expected_sha is None
+            or len(expected_sha) != 64
+            or expected_size != written
+            or actual_sha != expected_sha
+        ):
             raise RuntimeError(
                 f"checksum or size mismatch (expected sha256={expected_sha} size={expected_size}, got sha256={actual_sha} size={written})"
             )
         os.replace(tmp_path, local_path)
         tmp_path = None
         print(f"pulled {written} bytes sha256={actual_sha} -> {local_path}")
-    except (OSError, RuntimeError, json.JSONDecodeError) as exc:
+    except BaseException as exc:
         if tmp_path and os.path.exists(tmp_path):
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
-        fail(str(exc))
+        if isinstance(exc, (OSError, RuntimeError, ValueError, json.JSONDecodeError, http.client.HTTPException)):
+            fail(str(exc))
+        raise
     finally:
         conn.close()
 
