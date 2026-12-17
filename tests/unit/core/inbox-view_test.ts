@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertStrictEquals } from "@std/assert";
 import type { IndexMetadata } from "@otk/protocol";
-import { hydrateInboxViewMetadata } from "../../../core/features/inbox-view.ts";
+import {
+  createInboxViewHydrator,
+  hydrateInboxViewMetadata,
+} from "../../../core/features/inbox-view.ts";
 
 const metadata = (id: string, parentID?: string): IndexMetadata => ({
   id,
@@ -74,4 +77,59 @@ Deno.test("Inbox view metadata acquires only missing keys and demanded ancestry"
     signal,
   );
   assertEquals(calls.length, 1);
+});
+
+Deno.test("createInboxViewHydrator cancels superseded epochs and close, swallows aborts, and reports non-abort errors safely", async () => {
+  const started: { epoch: number; signal: AbortSignal }[] = [];
+  const gates = new Map<number, PromiseWithResolvers<void>>();
+  const errors: unknown[] = [];
+  const hydrator = createInboxViewHydrator(
+    (scope, signal) => {
+      started.push({ epoch: scope.epoch, signal });
+      const gate = Promise.withResolvers<void>();
+      gates.set(scope.epoch, gate);
+      return gate.promise;
+    },
+    (error) => errors.push(error),
+  );
+
+  const outer = new AbortController();
+  const p1 = hydrator.schedule(
+    { epoch: 1, directory: "/a", crumbs: [], rows: [] },
+    outer.signal,
+  );
+  assertEquals(started.length, 1);
+  assertEquals(started[0].signal.aborted, false);
+
+  // Scheduling epoch 2 immediately aborts epoch 1's hydration signal.
+  const p2 = hydrator.schedule(
+    { epoch: 2, directory: "/b", crumbs: [], rows: [] },
+    outer.signal,
+  );
+  assertEquals(started[0].signal.aborted, true);
+  assertEquals(started.length, 2);
+  assertEquals(started[1].signal.aborted, false);
+
+  // Rejecting an aborted epoch is swallowed (never reported to onError).
+  gates.get(1)!.reject(new DOMException("aborted", "AbortError"));
+  await p1;
+  assertEquals(errors, []);
+
+  // Rejecting an active epoch with a real error reports it safely via onError.
+  const boom = new Error("digest unavailable");
+  gates.get(2)!.reject(boom);
+  await p2;
+  assertEquals(errors, [boom]);
+
+  // abort() cancels the active epoch cleanly.
+  const p3 = hydrator.schedule(
+    { epoch: 3, directory: "/c", crumbs: [], rows: [] },
+    outer.signal,
+  );
+  assertEquals(started[2].signal.aborted, false);
+  hydrator.abort();
+  assertEquals(started[2].signal.aborted, true);
+  gates.get(3)!.reject(new Error("late failure after abort"));
+  await p3;
+  assertEquals(errors, [boom]);
 });

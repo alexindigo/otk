@@ -99,8 +99,9 @@ for (const interruption of ["restart", "disconnect"] as const) {
         f.t === "view" && f.selected === a.id
       );
       return view !== undefined &&
+        frames.received.slice(received).some((f) => f.t === "inbox.snapshot") &&
         frames.received.slice(received).some((f) =>
-          f.t === "inbox.snapshot" && f.epoch === view.epoch
+          f.t === "view.ready" && f.epoch === view.epoch
         ) && outgoingFrames.some((f) =>
           f.t === "view.settled" && f.sessionID === a.id &&
           f.epoch === view.epoch
