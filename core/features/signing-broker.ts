@@ -211,6 +211,16 @@ interface BrokerPolicy {
   ): Promise<Uint8Array>;
 }
 
+export function resolveBrokerSigningPolicy(
+  project: string | undefined,
+  scope: SigningScope | undefined,
+  policy: Pick<BrokerPolicy, "desired" | "desiredScope">,
+): DesiredSigning | undefined {
+  const fromProject = project ? policy.desired(project) : undefined;
+  if (fromProject) return fromProject;
+  return scope ? policy.desiredScope?.(scope) : undefined;
+}
+
 function reply(...lines: string[]): Response {
   return new Response(
     lines.map((line) => line.replaceAll(/[\r\n\0]/g, " ")).join("\n") + "\n",
@@ -548,9 +558,7 @@ async function answerSshAuth(
     );
     project = policy.project({ root, common });
   }
-  const desired = project
-    ? policy.desired(project)
-    : profile.scope && policy.desiredScope?.(profile.scope);
+  const desired = resolveBrokerSigningPolicy(project, profile.scope, policy);
   if (!desired) throw new Error(`no OTK signing key selected for ${cwd}`);
   const { target, ref } = await resolveSshAuthTarget(
     destination,
@@ -657,10 +665,14 @@ export async function answerSigningRequest(
       ports,
     );
     const project = policy.project(checkout);
-    if (!project) return reply("error", "Unknown signing checkout");
-    const desired = policy.desired(project);
+    const desired = resolveBrokerSigningPolicy(project, profile.scope, policy);
     if (!desired) {
-      return reply("error", `no OTK signing key selected for ${checkout.root}`);
+      return reply(
+        "error",
+        project || profile.scope
+          ? `no OTK signing key selected for ${checkout.root}`
+          : "Unknown signing checkout",
+      );
     }
     const effectiveFingerprint = requested.kind === "host-path"
       ? await resolveHostPublicKeyFingerprint(
