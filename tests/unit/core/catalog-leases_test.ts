@@ -726,3 +726,70 @@ test("decideCatalogPublication classifies initial watch results, duplicates, and
     "skip",
   );
 });
+
+test("files-only catalogs.watch returns an explicit retain acknowledgement without fake digesting values", async () => {
+  const db = new OtkDb(await fixture(), [requestsMigrations], { busyms: 5000 });
+  const frames: ServerFrame[] = [];
+  const backend = {
+    capabilities: {
+      catalogs: {
+        watch: (
+          directory: string,
+          _listener: (catalog: DirectoryCatalog) => void,
+          _signal: AbortSignal,
+          files?: true,
+        ): Promise<DirectoryCatalog> => {
+          assertEquals(files, true);
+          return Promise.resolve({
+            directory,
+            generation: "g-files",
+            revision: 3,
+            paths: { style: "posix", separator: "/" },
+            values: {
+              models: {
+                state: "ready",
+                revision: 2,
+                value: {
+                  providers: [{ id: "p", name: "P", models: [] }],
+                  defaultState: "unknown",
+                },
+              },
+              files: {
+                state: "digesting",
+                revision: 1,
+              },
+            },
+          });
+        },
+        demand: () => Promise.resolve(),
+        refresh: () => Promise.resolve(),
+      },
+    },
+  } as unknown as Harness;
+  const rpc = new RpcRegistry(backend, db);
+  registerCatalogs(rpc, backend, createCatalogCodecs(), 100);
+  const controller = new AbortController();
+  try {
+    const result = await rpc.dispatch("catalogs.watch", {
+      directory: "/p",
+      files: true,
+    }, {
+      id: "socket",
+      signal: controller.signal,
+      defer() {},
+      publish: (frame: ServerFrame) => frames.push(frame),
+      view: () => ({ epoch: 1, crumbs: [], rows: [] }),
+    });
+    assertEquals(result, {
+      retained: "files",
+      directory: "/p",
+      instance: "host",
+      generation: "g-files",
+      revision: 3,
+    });
+    assertEquals(frames, []);
+  } finally {
+    controller.abort();
+    db.close();
+  }
+});

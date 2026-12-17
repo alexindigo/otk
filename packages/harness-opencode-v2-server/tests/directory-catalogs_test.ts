@@ -6,13 +6,51 @@ import type {
   CatalogReadPort,
   NativeCatalogReads,
 } from "../catalog-facts.ts";
-import { DirectoryCatalogs } from "../directory-catalogs.ts";
+import {
+  DirectoryCatalogs,
+  shouldPublishCatalogKind,
+} from "../directory-catalogs.ts";
 
 Deno.test("only contract catalog kinds reach the native owner", function testCatalogKinds() {
   assertEquals(catalogKinds(["models", "example.choices", "agents"]), [
     "models",
     "agents",
   ]);
+});
+
+Deno.test("shouldPublishCatalogKind publishes subscriber-demanded files without leaking one-shot reads", () => {
+  assertEquals(
+    shouldPublishCatalogKind("models", {
+      fileObservers: 0,
+      subscriptions: 0,
+      subscriberDemanded: false,
+    }),
+    true,
+  );
+  assertEquals(
+    shouldPublishCatalogKind("files", {
+      fileObservers: 0,
+      subscriptions: 1,
+      subscriberDemanded: false,
+    }),
+    false,
+  );
+  assertEquals(
+    shouldPublishCatalogKind("files", {
+      fileObservers: 0,
+      subscriptions: 1,
+      subscriberDemanded: true,
+    }),
+    true,
+  );
+  assertEquals(
+    shouldPublishCatalogKind("files", {
+      fileObservers: 1,
+      subscriptions: 0,
+      subscriberDemanded: false,
+    }),
+    true,
+  );
 });
 
 Deno.test("catalog demand: subscription is passive, warm-up is non-idle background and consumer promotes one lifetime", async () => {
@@ -97,6 +135,75 @@ Deno.test("catalog demand: kind refresh and invalidation do not bootstrap unused
     assertEquals(calls.slice(3).sort(), ["catalog.agents", "catalog.commands"]);
   } finally {
     lease.release();
+    await owner.stop();
+  }
+});
+
+Deno.test("catalog demand: active passive subscriber receives V2 files transitions without separate retainFiles observer", async () => {
+  let failFiles = false;
+  let reads = 0;
+  const owner = new DirectoryCatalogs({
+    read<K extends keyof NativeCatalogReads>(
+      kind: K,
+    ): Promise<NativeCatalogReads[K]["result"]> {
+      if (kind === "catalog.files") {
+        reads++;
+        if (failFiles) return Promise.reject(new Error("files boom"));
+        return Promise.resolve(
+          {
+            physical: "/fixture",
+            items: [{ path: `src/file-${reads}.ts`, directory: false }],
+          } as unknown as NativeCatalogReads[K]["result"],
+        );
+      }
+      return Promise.resolve([] as unknown as NativeCatalogReads[K]["result"]);
+    },
+    release() {},
+  }, { pending: 100 });
+  const passive = owner.acquire("/fixture", true);
+  const states: Array<{ state?: string; count?: number }> = [];
+  const stop = passive.subscribe(() => {
+    const files = passive.snapshot().values.files;
+    states.push({ state: files?.state, count: files?.value?.length });
+  });
+  try {
+    await owner.demand("/fixture", { kinds: ["files"], intent: "consumer" });
+    assertEquals(passive.snapshot().values.files?.state, "ready");
+    assertEquals(passive.snapshot().values.files?.value?.length, 1);
+    assertEquals(
+      states.some((entry) => entry.state === "ready" && entry.count === 1),
+      true,
+    );
+
+    // Refreshing files on a read lease while subscriber is active also publishes.
+    const countBefore = states.length;
+    const refresher = owner.acquire("/fixture", false, "read");
+    try {
+      await refresher.refresh(undefined, ["files"]);
+    } finally {
+      refresher.release();
+    }
+    assertEquals(passive.snapshot().values.files?.state, "ready");
+    assertEquals(
+      passive.snapshot().values.files?.value?.[0]?.path,
+      "src/file-2.ts",
+    );
+    assertEquals(states.length > countBefore, true);
+
+    // Failure on subscriber demand publishes unavailable instead of leaving digesting.
+    failFiles = true;
+    let rejected = false;
+    try {
+      owner.invalidate("/fixture", ["files"]);
+      await owner.demand("/fixture", { kinds: ["files"], intent: "consumer" });
+    } catch {
+      rejected = true;
+    }
+    assertEquals(rejected, true);
+    assertEquals(passive.snapshot().values.files?.state, "unavailable");
+  } finally {
+    stop();
+    passive.release();
     await owner.stop();
   }
 });

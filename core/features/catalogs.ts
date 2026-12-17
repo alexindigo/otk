@@ -5,6 +5,7 @@ import {
   type CatalogCodec,
   type CatalogCodecs,
   type CatalogDemand,
+  type CatalogFilesRetainReceipt,
   type CatalogPublication,
   type DirectoryCatalog,
   type DirectoryCatalogKinds,
@@ -64,6 +65,20 @@ function sameCatalogPublicationState(
     ) return false;
   }
   return true;
+}
+
+/** Build an explicit retain acknowledgement for a files-only lease instead of fake digesting metadata. */
+export function buildFilesRetainAcknowledgement(
+  catalog: DirectoryCatalog,
+  instance: string,
+): CatalogFilesRetainReceipt {
+  return {
+    retained: "files",
+    directory: catalog.directory,
+    instance,
+    generation: catalog.generation,
+    revision: catalog.revision,
+  };
 }
 
 /** Decide whether a watched catalog snapshot should publish frames, return receipt only, or be skipped as stale or duplicate. */
@@ -230,8 +245,9 @@ export function registerCatalogs(
       // A files-only lease retains observation; the ordinary subscription still
       // owns publication, so borrowers never receive two copies of the catalog.
       if (files) {
-        return metadata(
+        return buildFilesRetainAcknowledgement(
           await port.watch(directory, () => {}, request.signal, files),
+          instance,
         );
       }
       const publishCatalog = (

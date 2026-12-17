@@ -166,10 +166,18 @@ export class DigestBridge implements DigestPort {
     (values: import("@otk/protocol").ProgressFacts[]) => void
   >();
   #readerInitialListeners = new Set<() => void>();
+  #readerInitialCompleteConnection = -1;
   get managedReader(): boolean {
     return !!this.options.managedReader;
   }
   observeReaderInitialComplete(listener: () => void): () => void {
+    if (
+      this.#readerReady &&
+      this.#readerInitialCompleteConnection === this.#connection
+    ) {
+      listener();
+      return () => {};
+    }
     this.#readerInitialListeners.add(listener);
     return () => {
       this.#readerInitialListeners.delete(listener);
@@ -315,6 +323,7 @@ export class DigestBridge implements DigestPort {
   #replaceReader(worker: Worker): void {
     if (this.#stop || this.#replacement || worker !== this.#worker) return;
     this.#running = false;
+    this.#readerInitialCompleteConnection = -1;
     const error = new ReaderGenerationEnded("Reader generation replaced");
     for (const pending of this.#pending.values()) pending.reject(error);
     this.#pending.clear();
@@ -348,6 +357,7 @@ export class DigestBridge implements DigestPort {
   readerConnecting(): void {
     if (!this.options.managedReader || this.#stop) return;
     this.#readerReady = false;
+    this.#readerInitialCompleteConnection = -1;
     const connection = this.#connection + 1;
     this.#connect(connection);
     if (this.#worker && this.#running && !this.#replacement) {
@@ -360,6 +370,7 @@ export class DigestBridge implements DigestPort {
     if (!this.options.managedReader) return;
     const changed = this.#readerReady !== ready;
     this.#readerReady = ready;
+    if (!ready || replace) this.#readerInitialCompleteConnection = -1;
     const worker = this.#worker;
     if (!worker || this.#stop || this.#replacement) return;
     if (ready && replace) this.#replaceReader(worker);
@@ -394,6 +405,7 @@ export class DigestBridge implements DigestPort {
       }
       if (data.t === "reader.initial.complete") {
         if (this.#readerReady && data.connection === this.#connection) {
+          this.#readerInitialCompleteConnection = data.connection;
           for (const listener of [...this.#readerInitialListeners]) listener();
         }
         return;

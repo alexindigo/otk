@@ -430,6 +430,35 @@ function providerModels(result: ProviderModelsResult) {
   };
 }
 
+export type ManagedReaderStatusAction =
+  | { kind: "connect"; beginHistory: boolean; replace: boolean }
+  | { kind: "disconnect"; rememberReplace: boolean }
+  | { kind: "noop" };
+
+/** Decide how a managed reader responds to an adapter status transition. */
+export function decideManagedReaderStatusAction(input: {
+  state: string | undefined;
+  digestConnected: boolean;
+  readerSetupChanged: boolean;
+  replaceDigestSetup: boolean;
+  managedReaderEnabled: boolean;
+  canObserveInitialComplete: boolean;
+}): ManagedReaderStatusAction {
+  const replace = input.readerSetupChanged || input.replaceDigestSetup;
+  if (input.state === "connected") {
+    const beginHistory = (!input.digestConnected || replace) &&
+      input.managedReaderEnabled && input.canObserveInitialComplete;
+    return { kind: "connect", beginHistory, replace };
+  }
+  if (input.state === "reconnecting") {
+    return { kind: "disconnect", rememberReplace: replace };
+  }
+  if (input.readerSetupChanged) {
+    return { kind: "connect", beginHistory: false, replace: true };
+  }
+  return { kind: "noop" };
+}
+
 /** Gate bootstrapComplete behind a managed reader's initial terminal scan. */
 export function createReaderHistoryGate(ports: {
   historyStarted(): void;
@@ -572,7 +601,11 @@ export function hostContractAdapter(
       }
       const opened = current.open(value);
       try {
-        if (options.startDigest) options.digest?.readerConnecting?.();
+        if (options.startDigest) {
+          digestConnected = false;
+          readerHistory.reset();
+          options.digest?.readerConnecting?.();
+        }
       } catch (error) {
         try {
           bridgeDeps.diagnostic({ report: "reader connection", error });
@@ -597,26 +630,34 @@ export function hostContractAdapter(
         runtimeVersion = value.runtimeVersion;
       }
       const managedReader = !reader && !!options.digest?.readerStatus;
-      const replaceReaderSetup = value.readerSetupChanged ||
-        replaceDigestSetup || undefined;
-      if (
-        managedReader && value.state === "connected" &&
-        (!digestConnected || replaceReaderSetup) &&
-        options.digest?.managedReader !== false &&
-        options.digest?.observeReaderInitialComplete
-      ) {
+      const readerAction = managedReader
+        ? decideManagedReaderStatusAction({
+          state: value.state,
+          digestConnected,
+          readerSetupChanged: !!value.readerSetupChanged,
+          replaceDigestSetup,
+          managedReaderEnabled: options.digest?.managedReader !== false,
+          canObserveInitialComplete: !!options.digest
+            ?.observeReaderInitialComplete,
+        })
+        : { kind: "noop" as const };
+      if (readerAction.kind === "connect" && readerAction.beginHistory) {
         readerHistory.begin(
-          options.digest.observeReaderInitialComplete.bind(options.digest),
+          options.digest!.observeReaderInitialComplete!.bind(options.digest),
         );
       }
       current.status(value);
       if (managedReader) {
-        if (value.state === "connected" || value.readerSetupChanged) {
-          options.digest!.readerStatus!(true, replaceReaderSetup);
+        if (readerAction.kind === "connect") {
+          options.digest!.readerStatus!(
+            true,
+            readerAction.replace || undefined,
+          );
           digestConnected = true;
           replaceDigestSetup = false;
-        } else if (value.state === "reconnecting") {
+        } else if (readerAction.kind === "disconnect") {
           digestConnected = false;
+          replaceDigestSetup = readerAction.rememberReplace;
           readerHistory.reset();
           options.digest!.readerStatus!(false);
         }

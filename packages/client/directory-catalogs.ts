@@ -6,6 +6,7 @@ import type {
   CatalogCodec,
   CatalogCodecs,
   CatalogDemandIntent,
+  CatalogFilesRetainReceipt,
   CatalogValue,
   DirectoryCatalog,
   DirectoryCatalogKinds,
@@ -69,7 +70,10 @@ interface Resource {
   state: DirectoryCatalogState;
   notify(): void;
   subscribe(listener: () => void): () => void;
-  watch?: { result: Promise<DirectoryCatalog>; release(): void };
+  watch?: {
+    result: Promise<DirectoryCatalog | CatalogFilesRetainReceipt>;
+    release(): void;
+  };
   files?: {
     refs: number;
     operation?: { result: Promise<unknown>; release(): void };
@@ -125,7 +129,10 @@ export function kindFailure(
 export function createDirectoryCatalogs(o: {
   watch(
     directory: string,
-  ): { result: Promise<DirectoryCatalog>; release(): void };
+  ): {
+    result: Promise<DirectoryCatalog | CatalogFilesRetainReceipt>;
+    release(): void;
+  };
   retainFiles?(
     directory: string,
   ): { result: Promise<unknown>; release(): void };
@@ -277,7 +284,11 @@ export function createDirectoryCatalogs(o: {
       throw cause;
     }
   };
-  const install = (r: Resource, catalog: DirectoryCatalog) => {
+  const install = (
+    r: Resource,
+    catalog: DirectoryCatalog | CatalogFilesRetainReceipt,
+  ) => {
+    if ("retained" in catalog) return;
     const previous = r.current.catalog;
     const sameGeneration = previous?.generation === catalog.generation;
     if (

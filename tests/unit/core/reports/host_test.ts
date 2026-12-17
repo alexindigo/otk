@@ -5066,3 +5066,72 @@ Deno.test("hostedProviders allows external terminal sign-in for registered tool 
     pub.stop();
   }
 });
+
+Deno.test("reconnecting with readerSetupChanged resets reader instead of marking ready before reconnect", async function testReconnectingReaderSetupChanged() {
+  const states: Array<[boolean, boolean | undefined]> = [];
+  let initialCompleteListener: (() => void) | undefined;
+  let bootstrapCalls = 0;
+  const f = fixture(
+    undefined,
+    undefined,
+    () => environment,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      readerStatus(ready, replace) {
+        states.push([ready, replace]);
+      },
+      observeReaderInitialComplete(listener) {
+        initialCompleteListener = listener;
+        return () => {
+          if (initialCompleteListener === listener) {
+            initialCompleteListener = undefined;
+          }
+        };
+      },
+      scope() {},
+      release() {},
+      hydrate() {
+        return Promise.resolve();
+      },
+    },
+    () => Promise.resolve(),
+  );
+  const sinkWithBootstrap: HarnessSink = {
+    ...f.sink,
+    bootstrapComplete() {
+      bootstrapCalls++;
+      f.sink.bootstrapComplete();
+    },
+  };
+  await f.harness.core.start(sinkWithBootstrap);
+  try {
+    // Initial connection starts and completes reader history.
+    initialCompleteListener?.();
+    assertEquals(states, [[true, undefined]]);
+
+    // Reconnecting with readerSetupChanged must disconnect and defer replace
+    // until connected, rather than marking reader ready while reconnecting.
+    f.reporter.status({ state: "reconnecting", readerSetupChanged: true });
+    assertEquals(states, [[true, undefined], [false, undefined]]);
+
+    // Subsequent connected applies the deferred replacement and settles once
+    // both session snapshot and reader.initial.complete arrive.
+    const nextStream = f.reporter.open({}).stream;
+    const before = bootstrapCalls;
+    f.reporter.status({ state: "connected" });
+    f.reporter.sessions({
+      stream: nextStream,
+      bootstrapped: true,
+    });
+    assertEquals(states, [[true, undefined], [false, undefined], [true, true]]);
+    assertEquals(bootstrapCalls, before);
+    initialCompleteListener?.();
+    assertEquals(bootstrapCalls, before + 1);
+  } finally {
+    await f.harness.core.stop();
+  }
+});

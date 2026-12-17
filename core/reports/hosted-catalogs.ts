@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type * as Contract from "@otk/contract";
 import { HarnessError } from "@otk/harness";
+import { preserveFailure } from "@otk/protocol";
 import type * as Legacy from "@otk/protocol";
 import {
   commandOption,
@@ -147,6 +148,61 @@ function catalogResult(
   };
 }
 
+const HOSTED_CATALOG_PULL_RETRY_DELAYS_MS = [50, 150, 300] as const;
+
+export type HostedCatalogPullRetryDecision = "retry" | "exhausted" | "aborted";
+
+/** Decide whether a failed hosted catalog pull should retry, propagate exhaustion, or stop on abort. */
+export function decideHostedCatalogPullRetry(
+  attempt: number,
+  maxRetries: number,
+  aborted: boolean,
+): HostedCatalogPullRetryDecision {
+  if (aborted) return "aborted";
+  return attempt < maxRetries ? "retry" : "exhausted";
+}
+
+/** Convert pending/digesting kinds into an explicit unavailable snapshot after pull retries exhaust. */
+export function catalogPullFailureSnapshot(
+  previous: Legacy.DirectoryCatalog,
+  error: unknown,
+  host: Pick<CatalogHost, "generation" | "revisions">,
+  files?: true,
+): Legacy.DirectoryCatalog {
+  const failure = preserveFailure(error, {
+    code: "native.unavailable",
+    retry: "same-intent",
+    diagnosticID: crypto.randomUUID(),
+  });
+  const revisions = host.revisions();
+  const entries: Legacy.CatalogValues = {};
+  for (const [kind, current] of Object.entries(previous.values)) {
+    if (!current) continue;
+    const nextValue = current.state === "digesting"
+      ? {
+        state: "unavailable" as const,
+        failure,
+        ...(current.value === undefined ? {} : { value: current.value }),
+      }
+      : current;
+    const revision = revisions.observe(
+      JSON.stringify([previous.directory, !!files, kind]),
+      nextValue,
+    );
+    Object.assign(entries, { [kind]: { ...nextValue, revision } });
+  }
+  return {
+    directory: previous.directory,
+    generation: host.generation(),
+    revision: revisions.observe(
+      JSON.stringify([previous.directory, !!files]),
+      { entries, paths: previous.paths },
+    ),
+    paths: previous.paths,
+    values: entries,
+  };
+}
+
 function watchCatalog(
   read: NonNullable<Contract.DirectoryCatalogCapability["watch"]>,
   directory: string,
@@ -164,6 +220,16 @@ function watchCatalog(
   let pending = true;
   let dirty = false;
   let shown: number | undefined;
+  let last: Legacy.DirectoryCatalog | undefined;
+  let retries = 0;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function clearRetry() {
+    if (retryTimer !== undefined) {
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+    }
+  }
 
   async function pull() {
     const value = await host.result(read(input, host.call(owned)));
@@ -172,17 +238,57 @@ function watchCatalog(
   }
 
   async function update() {
+    clearRetry();
     pending = true;
     try {
       while (dirty && !owned.aborted) {
         dirty = false;
         try {
           const value = await pull();
-          if (dirty || shown === value.revision) continue;
-          shown = value.revision;
-          listener(value);
+          retries = 0;
+          last = value;
+          if (shown !== value.revision) {
+            shown = value.revision;
+            listener(value);
+          }
         } catch (error) {
-          if (!owned.aborted) host.failed(error);
+          if (owned.aborted) return;
+          host.failed(error);
+          if (dirty) {
+            // A fresh change edge arrived while the failed pull was in flight;
+            // reset retries and pull immediately without losing the newer edge.
+            retries = 0;
+            continue;
+          }
+          const decision = decideHostedCatalogPullRetry(
+            retries,
+            HOSTED_CATALOG_PULL_RETRY_DELAYS_MS.length,
+            owned.aborted,
+          );
+          if (decision === "retry") {
+            const delay = HOSTED_CATALOG_PULL_RETRY_DELAYS_MS[retries] ??
+              HOSTED_CATALOG_PULL_RETRY_DELAYS_MS.at(-1)!;
+            retries++;
+            dirty = true;
+            retryTimer = setTimeout(function retryHostedCatalogPull() {
+              retryTimer = undefined;
+              if (!owned.aborted && dirty && !pending) void update();
+            }, delay);
+            break;
+          }
+          if (decision === "exhausted" && last) {
+            const failedSnap = catalogPullFailureSnapshot(
+              last,
+              error,
+              host,
+              files,
+            );
+            last = failedSnap;
+            if (shown !== failedSnap.revision) {
+              shown = failedSnap.revision;
+              listener(failedSnap);
+            }
+          }
         }
       }
     } finally {
@@ -191,10 +297,13 @@ function watchCatalog(
   }
 
   const unobserve = host.observe(function changed() {
+    clearRetry();
+    retries = 0;
     dirty = true;
     if (!pending) void update();
   });
   function release() {
+    clearRetry();
     unobserve();
     owned.removeEventListener("abort", release);
   }
@@ -202,6 +311,7 @@ function watchCatalog(
   return pull().then(function initial(value) {
     pending = false;
     shown = value.revision;
+    last = value;
     if (dirty) void update();
     return value;
   }, function failed(error) {
