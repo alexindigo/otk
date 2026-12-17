@@ -181,6 +181,16 @@ else:
       );
       assertEquals(await run(agyArgv("probe", home)), "signed-in");
       await run(acpArgv(home));
+      const directory =
+        `${home}/.otk-antigravity/profile/.gemini/antigravity-cli`;
+      const token = `${directory}/antigravity-oauth-token`;
+      const conversation = `${directory}/conversation.json`;
+      await Deno.writeTextFile(conversation, "conversation");
+      await run(agyArgv("logout", home));
+      assertEquals(await Deno.readTextFile(conversation), "conversation");
+      await assertRejects(() => Deno.lstat(token), Deno.errors.NotFound);
+      assertEquals(await run(agyArgv("probe", home)), "signed-out");
+      await run(agyArgv("logout", home));
       await assertRejects(
         () => Deno.stat(`${home}/.gemini`),
         Deno.errors.NotFound,
@@ -190,6 +200,66 @@ else:
     }
   });
 }
+
+Deno.test("Antigravity logout leaves unsafe credential entries and directories untouched", async () => {
+  const home = await Deno.makeTempDir({ dir: Deno.env.get("TMPDIR") });
+  try {
+    const profile = `${home}/.otk-antigravity/profile`;
+    const directory = `${profile}/.gemini/antigravity-cli`;
+    const token = `${directory}/antigravity-oauth-token`;
+    const other = `${home}/other`;
+    await Deno.writeTextFile(other, "fixture");
+    const [program, flag, helper, ...args] = agyArgv("logout", home);
+    const logout = new Deno.Command(program, {
+      args: [flag, helper, ...args],
+      clearEnv: true,
+      env: { PATH: "/usr/bin:/bin" },
+    });
+    assertEquals((await logout.output()).code, 0);
+    await assertRejects(() => Deno.lstat(profile), Deno.errors.NotFound);
+    await Deno.mkdir(directory, { recursive: true, mode: 0o700 });
+    await Deno.symlink(other, token);
+    assertEquals((await logout.output()).code, 1);
+    assert((await Deno.lstat(token)).isSymlink);
+    assertEquals(await Deno.readTextFile(other), "fixture");
+    await Deno.remove(token);
+    await Deno.mkdir(token, { mode: 0o700 });
+    assertEquals((await logout.output()).code, 1);
+    assert((await Deno.lstat(token)).isDirectory);
+    await Deno.remove(token);
+    await Deno.writeTextFile(token, "fixture", { mode: 0o600 });
+    // Use the real file with a different reported UID; this test needs no root.
+    const unowned = await new Deno.Command(program, {
+      args: [
+        flag,
+        `
+import os, sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+lstat = os.lstat
+def foreign_owner(path, *, dir_fd=None):
+    info = lstat(path, dir_fd=dir_fd)
+    return SimpleNamespace(st_mode=info.st_mode, st_uid=os.getuid() + 1)
+
+helper = sys.argv.pop(1)
+with patch.object(os, 'lstat', foreign_owner):
+    exec(helper)
+`,
+        helper,
+        ...args,
+      ],
+    }).output();
+    assertEquals(unowned.code, 1);
+    assertEquals(unowned.stderr.byteLength, 0);
+    assertEquals(await Deno.readTextFile(token), "fixture");
+    await Deno.chmod(directory, 0o777);
+    assertEquals((await logout.output()).code, 1);
+    assertEquals(await Deno.readTextFile(token), "fixture");
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});
 
 for (const action of ["probe", "models"] as const) {
   Deno.test(`Antigravity ${action} has no artificial timeout and cleans up child and scratch dir on SIGTERM`, async function testSigtermCleanup() {

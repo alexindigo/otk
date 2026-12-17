@@ -15,7 +15,7 @@ type ModelView = NonNullable<Legacy.ProvidersCapability["readAgentModels"]>;
 
 function providerMethod(
   fact: Contract.ProviderMethodFact,
-  canLaunchTool = false,
+  tools?: ProviderHost["tools"],
 ): Legacy.ProviderMethod {
   const { kind, label, command, source } = fact;
   const fields = fact.fields?.map(formField);
@@ -29,9 +29,11 @@ function providerMethod(
   if (kind === "external" && fact.id) {
     const state = source?.state;
     const lastGood = source?.lastGood;
-    const advertisedSignIn = source?.signIn && canLaunchTool && !!source.toolID
+    const advertisedSignIn = source?.signIn && tools && !!source.toolID
       ? true
       : undefined;
+    const advertisedSignOut =
+      source?.signOut && tools?.signOut && !!source.toolID ? true : undefined;
     return omitUndefined({
       kind: "external",
       id: fact.id,
@@ -40,6 +42,7 @@ function providerMethod(
       source: source && omitUndefined({
         ...source,
         signIn: advertisedSignIn,
+        signOut: advertisedSignOut,
         state: state === "checking"
           ? "checking"
           : state === "signed-in"
@@ -93,13 +96,11 @@ function providerConnection(
 
 function providerIntegration(
   fact: Contract.ProviderIntegrationFact,
-  canLaunchTool = false,
+  tools?: ProviderHost["tools"],
 ): Legacy.ProviderIntegration {
   return omitUndefined({
     ...fact,
-    methods: fact.methods.map((method) =>
-      providerMethod(method, canLaunchTool)
-    ),
+    methods: fact.methods.map((method) => providerMethod(method, tools)),
     connections: fact.connections.flatMap(providerConnection),
   });
 }
@@ -152,7 +153,10 @@ function attemptState(
 }
 
 interface ProviderHost {
-  tools?: Pick<NonNullable<Legacy.Capabilities["externalTools"]>, "launch">;
+  tools?: Pick<
+    NonNullable<Legacy.Capabilities["externalTools"]>,
+    "launch" | "signOut"
+  >;
   signal(): AbortSignal;
   call(
     signal?: AbortSignal,
@@ -296,7 +300,7 @@ export function hostedProviders(
       );
       call.signal.throwIfAborted();
       if (host.tools) observeTools(directory, items);
-      return items.map((item) => providerIntegration(item, !!host.tools));
+      return items.map((item) => providerIntegration(item, host.tools));
     },
     start(input, operation) {
       if (input.kind === "external" && input.signIn) {

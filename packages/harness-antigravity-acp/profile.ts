@@ -44,6 +44,22 @@ def copy_credential(root, relative_path, destination):
     finally:
         for fd in reversed(opened): os.close(fd)
 
+def logout(root, relative_path):
+    opened = []
+    try:
+        for name in relative_path.parts[:-1]:
+            root = owned_directory(root, name)
+            opened.append(root)
+        info = os.lstat(relative_path.name, dir_fd=root)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise PermissionError('unowned credential')
+        os.unlink(relative_path.name, dir_fd=root)
+    except FileNotFoundError:
+        pass
+    finally:
+        for fd in reversed(opened): os.close(fd)
+    return 0
+
 def environment(home, state):
     return {
         'PATH': os.environ['PATH'], 'HOME': str(home), 'GEMINI_HOME': str(home / CREDENTIAL.parts[0]),
@@ -108,19 +124,25 @@ def main():
     root = home / '.otk-antigravity'
     private_home = root / PROFILE_HOME
     executable = shutil.which('agy')
-    if not executable: return 127
+    if action != 'logout' and not executable: return 127
     parent = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fd = owned_directory(parent, root.name, create=True)
         try:
+            fd = owned_directory(parent, root.name, create=action != 'logout')
+        except FileNotFoundError:
+            if action == 'logout': return 0
+            raise
+        try:
+            credential = pathlib.PurePath(PROFILE_HOME) / CREDENTIAL
+            if action == 'logout':
+                return logout(fd, credential)
             if action in ('acp', 'login'):
                 launch(executable, action, fd, private_home)
             elif action in ('probe', 'models'):
                 signal.signal(signal.SIGTERM, terminate)
-                relative_path = pathlib.PurePath(PROFILE_HOME) / CREDENTIAL
                 if action == 'models':
-                    return models(executable, root, fd, relative_path)
-                print(probe(executable, root, fd, relative_path))
+                    return models(executable, root, fd, credential)
+                print(probe(executable, root, fd, credential))
                 return 0
             return 1
         finally:
@@ -133,7 +155,7 @@ except Exception: sys.exit(1)
 `;
 
 export function agyArgv(
-  action: "probe" | "login" | "acp" | "models",
+  action: "probe" | "login" | "logout" | "acp" | "models",
   home: string,
 ): readonly [string, ...string[]] {
   return ["python3", "-c", program, action, home];

@@ -12,11 +12,13 @@ import {
   createForm,
   externalStatusLabel,
   externalToolAction,
+  externalToolMenuActions,
   type ProviderControls,
   type ProviderList,
   type ProviderTools,
 } from "@otk/client";
 import type {
+  ExternalProviderSource,
   ExternalToolRow,
   FormAnswer,
   ProviderConnection,
@@ -50,7 +52,7 @@ import "./provider-settings.css" with { type: "text" };
 interface ServerInput {
   controls: ProviderControls;
   target: ProviderLocation;
-  changed(): void;
+  changed(): Promise<void>;
 }
 interface ConnectInput extends ServerInput {
   integration: ProviderIntegration;
@@ -73,6 +75,65 @@ interface AccountInput extends ConnectInput {
     { kind: "credential" }
   >;
   action: "rename" | "remove" | "activate";
+}
+type ToolSignOutMode = "switch" | "sign-out";
+type ToolAccount = { toolID: string; name: string; switchAccount: boolean };
+interface ToolSignOutInput extends Pick<ServerInput, "controls" | "changed"> {
+  tool: ToolAccount;
+  mode: ToolSignOutMode;
+  onSwitched?(): void;
+}
+
+function toolSignOutLabel(mode: ToolSignOutMode): string {
+  return mode === "switch" ? "Switch account" : "Sign out";
+}
+
+function toolAccount(
+  name: string,
+  source?: ExternalProviderSource,
+  toolID = source?.toolID,
+): ToolAccount | undefined {
+  const actions = externalToolMenuActions(source);
+  if (toolID && actions.signOut) {
+    return { toolID, name, switchAccount: actions.switchAccount };
+  }
+}
+
+function externalMethodTool(integration: ProviderIntegration) {
+  for (const method of integration.methods) {
+    if (method.kind !== "external") continue;
+    const tool = toolAccount(method.label, method.source);
+    if (tool) return { method, tool };
+  }
+}
+
+function toolAccountCommands(
+  kind: string,
+  target: () => ToolAccount | undefined,
+  open: (tool: ToolAccount, mode: ToolSignOutMode) => unknown,
+  first = 0,
+) {
+  const ports = useCommandPorts();
+  return (["switch", "sign-out"] as const).map((mode, order) => {
+    const title = toolSignOutLabel(mode);
+    const id = `${kind}.${mode}`;
+    function offered(tool = target()) {
+      return !!tool && (mode === "sign-out" || tool.switchAccount);
+    }
+    ownedCommand(ports, {
+      id,
+      title,
+      category: "Providers",
+      scope: "control",
+      context: { kind, order: first + order, destructive: mode === "sign-out" },
+      enabled: () => offered(),
+      run: () => {
+        const tool = target();
+        if (tool && offered(tool)) return open(tool, mode);
+      },
+    });
+    return { id, title, mode, offered };
+  });
 }
 
 export function registerProviderDialogs(dialogs: DialogRegistry): void {
@@ -100,6 +161,12 @@ export function registerProviderDialogs(dialogs: DialogRegistry): void {
     size: "form",
     title: (p) => `Sign in to ${p.tool.name}`,
     component: SignInTool,
+  });
+  dialogs.register<ToolSignOutInput>({
+    id: "provider-tool-sign-out",
+    size: "form",
+    title: (p) => `${toolSignOutLabel(p.mode)}: ${p.tool.name}`,
+    component: SignOutTool,
   });
 }
 
@@ -162,9 +229,8 @@ function ProviderListSettings(props: {
   const target = { directory: props.directory };
   const list = props.controls.list(target);
   const tools = props.controls.tools();
-  const changed = () => {
-    void list.refresh();
-    void tools.refresh();
+  const changed = async () => {
+    await Promise.all([list.refresh(), tools.refresh()]);
   };
   const refresh = ownedAction("providers.refresh", () => list.refresh());
   const refreshControl = commands.control(refresh.commandId, undefined, {
@@ -176,7 +242,7 @@ function ProviderListSettings(props: {
   if (list.state.tag !== "unsupported") onCleanup(props.observe(changed));
   onCleanup(list.dispose);
   onCleanup(tools.dispose);
-  changed();
+  void changed();
   const capture = (integration: ProviderIntegration): ConnectInput => ({
     controls: props.controls,
     target,
@@ -185,6 +251,18 @@ function ProviderListSettings(props: {
     list,
     mountTerminal: props.mountTerminal,
   });
+  const openToolSignIn = (tool: ExternalToolRow) =>
+    commands.run("dialog.open", {
+      id: "provider-tool-sign-in",
+      input: {
+        controls: props.controls,
+        target,
+        changed,
+        tool,
+        tools,
+        mountTerminal: props.mountTerminal,
+      } satisfies ToolInput,
+    });
   const unsupported = () => {
     const state = list.state;
     return state.tag === "unsupported" ? state.reason : undefined;
@@ -299,19 +377,19 @@ function ProviderListSettings(props: {
         {(row) => (
           <ToolRow
             tool={row()}
-            start={() =>
+            start={() => openToolSignIn(row())}
+            retry={() => props.controls.refreshTool(row().id)}
+            signOut={(tool, mode) =>
               commands.run("dialog.open", {
-                id: "provider-tool-sign-in",
+                id: "provider-tool-sign-out",
                 input: {
                   controls: props.controls,
-                  target,
                   changed,
-                  tool: row(),
-                  tools,
-                  mountTerminal: props.mountTerminal,
-                } satisfies ToolInput,
+                  tool,
+                  mode,
+                  onSwitched: () => void openToolSignIn(row()),
+                } satisfies ToolSignOutInput,
               })}
-            retry={() => props.controls.refreshTool(row().id)}
           />
         )}
       </For>
@@ -340,9 +418,14 @@ function ToolRow(
     tool: ExternalToolRow;
     start(): Promise<unknown>;
     retry(): Promise<void>;
+    signOut(tool: ToolAccount, mode: ToolSignOutMode): Promise<unknown>;
   },
 ) {
   const action = () => externalToolAction(props.tool.source);
+  const account = () =>
+    toolAccount(props.tool.name, props.tool.source, props.tool.id);
+  const kind = `provider-tool-${createUniqueId()}`;
+  toolAccountCommands(kind, account, (tool, mode) => props.signOut(tool, mode));
   const intent = ownedAction(
     "providers.tool.action",
     () => action() === "Retry" ? props.retry() : props.start(),
@@ -373,8 +456,85 @@ function ToolRow(
             </ActionButton>
           )}
         </Show>
+        <Show when={account()}>
+          <CommandMenu
+            label={`Tool actions for ${props.tool.name}`}
+            trigger={<MoreIcon />}
+            targets={() => [{ kind, data: undefined }]}
+          />
+        </Show>
       </div>
     </article>
+  );
+}
+
+function SignOutTool(props: DialogProps<ToolSignOutInput>) {
+  const { input } = props;
+  const { commands } = useCommandPorts();
+  const pending = () => input.controls.toolSignOutPending(input.tool.toolID);
+  const switching = input.mode === "switch";
+  const label = toolSignOutLabel(input.mode);
+  let active = true;
+  onCleanup(() => active = false);
+  props.guard({ pending });
+  const confirm = ownedAction("providers.confirm-tool-sign-out", async () => {
+    const signedOut = await input.controls.signOutTool(
+      input.tool.toolID,
+      input.tool.name,
+      input.changed,
+    );
+    if (signedOut && active) {
+      props.close();
+      if (switching) input.onSwitched?.();
+    }
+  });
+  const cancel = ownedAction(
+    "providers.cancel-tool-sign-out",
+    () => props.requestDismiss(),
+    { enabled: () => !pending() },
+  );
+  const target = { label: input.tool.name };
+  const confirmControl = commands.control(confirm.commandId, undefined, {
+    target,
+    shown: () => true,
+    unshown: "The sign-out action did not run.",
+    recovery: "Check the tool's status and try again.",
+  });
+  const cancelControl = commands.control(cancel.commandId, undefined, {
+    target,
+    shown: () => true,
+    unshown: "The sign-out dialog did not close.",
+    recovery: "Try closing the sign-out dialog again.",
+  });
+  return (
+    <>
+      <p>
+        {switching
+          ? `Switch account for ${input.tool.name}? This signs out the current account and opens sign-in so you can choose a different account.`
+          : `Sign out of ${input.tool.name}? Saved sign-in credentials for this tool will be removed.`}
+        {" "}
+        Your conversation history will not be deleted.
+      </p>
+      <div class="otk-provider-actions">
+        <ActionButton
+          class="otk-pill"
+          action={cancelControl}
+          ref={switching ? undefined : props.initialFocus}
+          status="owner-tooltip"
+        >
+          Cancel
+        </ActionButton>
+        <ActionButton
+          class="otk-pill"
+          action={confirmControl}
+          appearance={switching ? "primary" : "danger-primary"}
+          pendingLabel="Signing out..."
+          busy={pending()}
+        >
+          {label}
+        </ActionButton>
+      </div>
+    </>
   );
 }
 
@@ -507,6 +667,8 @@ function ProviderRowMenu(
     props.connection?.kind === "credential" ? props.connection : undefined;
   const canConnect = () =>
     !!props.integration && props.input.integration.methods.length > 0;
+  const external = () =>
+    props.integration ? externalMethodTool(props.input.integration) : undefined;
   for (
     const [order, [action, title]] of ([
       ["rename", "Rename"],
@@ -548,6 +710,28 @@ function ProviderRowMenu(
         input: props.input,
       }),
   });
+  toolAccountCommands(kind, () => external()?.tool, (tool, mode) => {
+    const account = external();
+    if (!account) return;
+    const input = props.input;
+    return ports.commands.run("dialog.open", {
+      id: "provider-tool-sign-out",
+      input: {
+        controls: input.controls,
+        changed: input.changed,
+        tool,
+        mode,
+        onSwitched: () =>
+          void ports.commands.run("dialog.open", {
+            id: "provider-connect",
+            input: {
+              ...input,
+              integration: { ...input.integration, methods: [account.method] },
+            } satisfies ConnectInput,
+          }),
+      } satisfies ToolSignOutInput,
+    });
+  }, 4);
   return (
     <Show when={saved() || canConnect()}>
       <CommandMenu
@@ -563,6 +747,7 @@ function ProviderRowMenu(
 
 function ConnectProvider(props: DialogProps<ConnectInput>) {
   const input = props.input;
+  const { commands } = useCommandPorts();
   const target = { ...input.target, integrationID: input.integration.id };
   const signIn = input.controls.signIn(
     target,
@@ -573,6 +758,31 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
   // The provider owner projects one method; the dialog performs that action.
   const method = input.integration.methods[0];
   const external = createMemo(() => signIn.externalView(method));
+  const tool = () =>
+    !signIn.state.pending && method?.kind === "external"
+      ? toolAccount(method.label, external()?.source)
+      : undefined;
+  const accountActions = toolAccountCommands(
+    `provider-connect-${createUniqueId()}`,
+    tool,
+    (tool, mode) =>
+      props.requestDismiss(() =>
+        void commands.run("dialog.open", {
+          id: "provider-tool-sign-out",
+          input: {
+            controls: input.controls,
+            changed: input.changed,
+            tool,
+            mode,
+            onSwitched: () =>
+              void commands.run("dialog.open", {
+                id: "provider-connect",
+                input,
+              }),
+          } satisfies ToolSignOutInput,
+        })
+      ),
+  );
   createEffect(() => {
     return method?.kind === "external" ? method.id : undefined;
   }, signIn.external);
@@ -658,6 +868,27 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
                 {(reason) => <p>{reason()}</p>}
               </Show>
             </>
+          )}
+        </Show>
+        <Show when={tool()}>
+          {(account) => (
+            <div class="otk-provider-actions">
+              {accountActions.map((item) => (
+                <Show when={item.offered()}>
+                  <ActionButton
+                    class="otk-pill"
+                    action={commands.control(item.id, undefined, {
+                      target: { label: account().name },
+                      shown: () => true,
+                      unshown: "The sign-out dialog did not open.",
+                      recovery: "Try opening the sign-out dialog again.",
+                    })}
+                  >
+                    {item.title}
+                  </ActionButton>
+                </Show>
+              ))}
+            </div>
           )}
         </Show>
         <Show when={signIn.state.terminal} keyed>

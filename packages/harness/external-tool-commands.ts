@@ -8,7 +8,7 @@ import type { SignInTerminalLaunch } from "@otk/protocol";
 type Result = { code: number; stdout: string; stderr: string };
 type Run = (argv: readonly string[], signal: AbortSignal) => Promise<Result>;
 export type CredentialCommand = (
-  action: "probe" | "login",
+  action: "probe" | "login" | "logout",
   home: string,
 ) => readonly [string, ...string[]];
 
@@ -39,26 +39,41 @@ export function externalToolCommands(
   credentialCommand?: CredentialCommand,
 ): ExternalToolRegistration[] {
   const where = scope === "container" ? "in this container" : "on this machine";
+  const executable = "claude";
+  const codeName = "Claude Code";
   const tools: ExternalToolRegistration[] = [{
-    id: "claude",
-    name: "Claude Code",
-    description: `Uses Claude Code's own sign-in ${where}`,
+    id: executable,
+    name: codeName,
+    description: `Uses ${codeName}'s own sign-in ${where}`,
     async probe(signal) {
-      return claudeEvidence(await run(["claude", "auth", "status"], signal));
+      return claudeEvidence(await run([executable, "auth", "status"], signal));
     },
-    launch: () => launch(["claude", "auth", "login", "--claudeai"]),
+    launch: () => launch([executable, "auth", "login", "--claudeai"]),
+    async signOut(signal) {
+      const result = await run([executable, "auth", "logout"], signal);
+      if (result.code !== 0) {
+        throw new Error(`Could not sign out of ${codeName}.`);
+      }
+    },
   }];
   if (credentialCommand) {
+    const name = "Antigravity";
     tools.push({
       id: "antigravity",
-      name: "Antigravity CLI (agy)",
+      name: `${name} CLI (agy)`,
       description:
-        `Uses Antigravity's private sign-in ${where}. Complete the browser step and paste the code into the terminal.`,
+        `Uses ${name}'s private sign-in ${where}. Complete the browser step and paste the code into the terminal.`,
       standalone: true,
       async probe(signal) {
         return agyEvidence(await run(credentialCommand("probe", home), signal));
       },
       launch: () => launch(credentialCommand("login", home)),
+      async signOut(signal) {
+        const result = await run(credentialCommand("logout", home), signal);
+        if (result.code !== 0) {
+          throw new Error(`Could not sign out of ${name}.`);
+        }
+      },
     });
   }
   return tools;

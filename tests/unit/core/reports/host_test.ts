@@ -4955,6 +4955,7 @@ Deno.test("hostedProviders allows external terminal sign-in for registered tool 
               description: "Uses Fixture CLI",
               state: "sign-in-needed" as const,
               signIn: true,
+              signOut: true,
               toolID: "fixture-tool",
             },
           }],
@@ -4982,6 +4983,7 @@ Deno.test("hostedProviders allows external terminal sign-in for registered tool 
     const method = listed[0].methods[0];
     assert(method.kind === "external");
     assertEquals(method.source?.signIn, undefined);
+    assertEquals(method.source?.signOut, undefined);
   } finally {
     await withoutTools.harness.core.stop();
   }
@@ -5002,6 +5004,7 @@ Deno.test("hostedProviders allows external terminal sign-in for registered tool 
         return toolSpec as never;
       },
       refresh: () => undefined,
+      signOut: () => Promise.resolve(),
       snapshot: () => undefined,
     } as never,
     adapter(report) {
@@ -5046,6 +5049,7 @@ Deno.test("hostedProviders allows external terminal sign-in for registered tool 
     const method = listed[0].methods[0];
     assert(method.kind === "external");
     assertEquals(method.source?.signIn, true);
+    assertEquals(method.source?.signOut, true);
     const input = {
       integrationID: "fixture-agent",
       kind: "external" as const,
