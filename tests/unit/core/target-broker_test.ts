@@ -26,10 +26,12 @@ import {
   createBoundedByteStream,
   mapBoundedConcurrency,
   ndjsonStream,
+  sanitizeStatusDetail,
   sanitizeStreamEvent,
   TargetBroker,
   type TargetBrokerCaller,
   TargetStatusCache,
+  TargetStatusProbeTracker,
   verifyBrokerAuthorization,
 } from "../../../core/features/target-broker.ts";
 import { test } from "../../support/resources.ts";
@@ -399,6 +401,83 @@ test("broker helper units: constantTimeEqual, verifyBrokerAuthorization, mapBoun
     code: "not_found",
     message: "File not found",
   });
+
+  // sanitizeStatusDetail redacts raw detail, logs host-side, and returns safe public text.
+  const detailLogs: string[] = [];
+  assertEquals(
+    sanitizeStatusDetail(
+      "error",
+      "virsh -c qemu:///system failed on /run/libvirt-sock",
+      "status-detail:vm-1",
+      (ctx, err) => detailLogs.push(`${ctx}:${String(err)}`),
+    ),
+    "Target reported an error",
+  );
+  assertEquals(detailLogs.length, 1);
+  assert(detailLogs[0].includes("qemu:///system"));
+  assertEquals(
+    sanitizeStatusDetail("unknown", "raw host err", "ctx", () => {}),
+    "Target status is unavailable",
+  );
+  assertEquals(
+    sanitizeStatusDetail("running", "raw debug path", "ctx", () => {}),
+    undefined,
+  );
+  assertEquals(
+    sanitizeStatusDetail("error", "   ", "ctx", () => {}),
+    undefined,
+  );
+
+  // TargetStatusProbeTracker ignores late settlement on cached unknown and clears once settled.
+  const tracker = new TargetStatusProbeTracker();
+  const probeCache = new TargetStatusCache(5_000);
+  let resolveLate!: (
+    v: { id: string; state: "running"; workspace: string },
+  ) => void;
+  let probeCalls = 0;
+  const lateProvider: TargetProvider = {
+    kind: "late-vm",
+    validateConfig: (c) => Promise.resolve({ ...c }),
+    workspaceOf: () => "/work",
+    status() {
+      probeCalls++;
+      return new Promise((r) => {
+        resolveLate = r;
+      });
+    },
+    async *exec() {
+      yield { t: "exit", code: 0 };
+    },
+    sync: () => Promise.resolve({ bytes: 0, destination: "/work" }),
+    async *pull() {},
+  };
+  const fakeRecord = {
+    id: "vm-late",
+    label: "Late VM",
+    provider: "late-vm",
+    config: { workspace: "/work" },
+    capabilities: {},
+    revision: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+  const timedOutState = await tracker.probe(fakeRecord, lateProvider, {
+    signal: new AbortController().signal,
+    timeoutMs: 25,
+    cache: probeCache,
+    onError: () => {},
+  });
+  assertEquals(timedOutState, "unknown");
+  assertEquals(tracker.has("vm-late"), true);
+  assertEquals(tracker.size, 1);
+  assertEquals(probeCache.get("vm-late", 1), "unknown");
+  // Late settlement must NOT overwrite cached unknown and must release the in-flight slot.
+  resolveLate({ id: "vm-late", state: "running", workspace: "/work" });
+  await new Promise((r) => setTimeout(r, 10));
+  assertEquals(tracker.has("vm-late"), false);
+  assertEquals(tracker.size, 0);
+  assertEquals(probeCache.get("vm-late", 1), "unknown");
+  assertEquals(probeCalls, 1);
 });
 
 test("TargetBroker returns uniform 404 for missing/ungranted targets, redacts raw host errors, and hides provider kinds", async () => {
@@ -1439,6 +1518,295 @@ test("real Python otk-target CLI round-trips via broker.json + Bearer auth, v1 c
   } finally {
     await lease.close();
     await broker.close();
+    feature.close();
+    db.close();
+  }
+});
+
+test("GET /targets enforces independent status timeout when provider ignores abort, ignores late settlement, and deduplicates in-flight probes", async () => {
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  let hungCalls = 0;
+  let healthyCalls = 0;
+  const abortedSignals: (AbortSignal | undefined)[] = [];
+  const hungResolvers: Array<
+    (status: { id: string; state: "running"; workspace: string }) => void
+  > = [];
+  let releaseHealthy!: () => void;
+  let healthyGate: Promise<void> | undefined;
+
+  const provider: TargetProvider = {
+    kind: "hung-vm",
+    validateConfig: (c) => Promise.resolve({ ...c }),
+    workspaceOf: (c) => String(c.workspace ?? "/work"),
+    status(target, signal) {
+      if (target.id === "vm-hung") {
+        hungCalls++;
+        abortedSignals.push(signal);
+        // Deliberately ignore abort signal to simulate a wedged provider.
+        return new Promise((resolve) => {
+          hungResolvers.push(resolve);
+        });
+      }
+      healthyCalls++;
+      return (healthyGate ?? Promise.resolve()).then(() => ({
+        id: target.id,
+        state: "running" as const,
+        workspace: "/work",
+      }));
+    },
+    async *exec() {
+      yield { t: "exit", code: 0 };
+    },
+    sync: () => Promise.resolve({ bytes: 0, destination: "/work" }),
+    async *pull() {},
+  };
+
+  const store = new ComputeTargetsStore(db);
+  const feature = new TargetsFeature(store, [provider]);
+  const broker = new TargetBroker(feature, {
+    statusCacheTtlMs: 0,
+    statusConcurrency: 2,
+    statusProbeTimeoutMs: 40,
+    onError: () => {},
+  });
+  const scope = { kind: "program", id: "prog-hung" } as const;
+  const root = await fixture();
+  const home = join(root, "home");
+  await Deno.mkdir(home, { recursive: true });
+  const installed = await installTargets(home);
+  const lease = await broker.open({ scope, directory: installed });
+
+  try {
+    store.upsert({
+      id: "vm-hung",
+      label: "Hung VM",
+      provider: "hung-vm",
+      config: { workspace: "/work" },
+      capabilities: {},
+    });
+    store.upsert({
+      id: "vm-ok",
+      label: "OK VM",
+      provider: "hung-vm",
+      config: { workspace: "/work" },
+      capabilities: {},
+    });
+    store.grant(scope, "vm-hung");
+    store.grant(scope, "vm-ok");
+
+    const fetchTargets = async () => {
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          unixHttpRequest(lease.socketPath, "GET", "/targets", {
+            Authorization: `Bearer ${lease.token}`,
+          }),
+          new Promise<never>((_, reject) => {
+            watchdog = setTimeout(
+              () =>
+                reject(
+                  new Error(
+                    "GET /targets hung waiting for abort-ignoring provider",
+                  ),
+                ),
+              2_000,
+            );
+          }),
+        ]);
+      } finally {
+        if (watchdog !== undefined) clearTimeout(watchdog);
+      }
+    };
+
+    // 1. First GET /targets returns promptly on timeout even though provider ignores abort.
+    const first = await fetchTargets();
+    assertEquals(first.status, 200);
+    const firstBody = JSON.parse(first.body) as {
+      targets: Array<{ id: string; state: string }>;
+    };
+    const firstById = Object.fromEntries(
+      firstBody.targets.map((t) => [t.id, t.state]),
+    );
+    assertEquals(firstById["vm-hung"], "unknown");
+    assertEquals(firstById["vm-ok"], "running");
+    assertEquals(hungCalls, 1);
+    assertEquals(abortedSignals[0]?.aborted, true);
+
+    // 2. Repeated GET /targets while hung probe is still unsettled does NOT spawn another probe.
+    const second = await fetchTargets();
+    assertEquals(second.status, 200);
+    const secondBody = JSON.parse(second.body) as {
+      targets: Array<{ id: string; state: string }>;
+    };
+    const secondById = Object.fromEntries(
+      secondBody.targets.map((t) => [t.id, t.state]),
+    );
+    assertEquals(secondById["vm-hung"], "unknown");
+    assertEquals(secondById["vm-ok"], "running");
+    assertEquals(hungCalls, 1);
+
+    // 3. Settling the late hung probe is ignored and clears the in-flight slot.
+    hungResolvers[0]({ id: "vm-hung", state: "running", workspace: "/work" });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // 4. Two concurrent GET /targets requests share one single-flight probe for vm-ok.
+    const healthyBefore = healthyCalls;
+    healthyGate = new Promise<void>((resolve) => {
+      releaseHealthy = resolve;
+    });
+    const concurrentA = fetchTargets();
+    const concurrentB = fetchTargets();
+    await new Promise((r) => setTimeout(r, 20));
+    while (hungResolvers.length < 2) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    hungResolvers[1]({ id: "vm-hung", state: "running", workspace: "/work" });
+    releaseHealthy();
+    const [resA, resB] = await Promise.all([concurrentA, concurrentB]);
+    assertEquals(resA.status, 200);
+    assertEquals(resB.status, 200);
+    assertEquals(hungCalls, 2);
+    assertEquals(healthyCalls, healthyBefore + 1);
+  } finally {
+    for (const r of hungResolvers) {
+      r({ id: "vm-hung", state: "running", workspace: "/work" });
+    }
+    await lease.close();
+    await broker.close();
+    feature.close();
+    db.close();
+  }
+});
+
+test("GET /targets/:id/status redacts raw provider status detail and logs it host-side", async () => {
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const rawVirshStderr =
+    "error: failed to connect to the hypervisor qemu:///system /var/run/libvirt/libvirt-sock 10.20.30.40";
+  let nextStatus: {
+    state: "error" | "unknown" | "running";
+    detail?: string;
+  } = {
+    state: "error",
+    detail: rawVirshStderr,
+  };
+  const provider: TargetProvider = {
+    kind: "detail-vm",
+    validateConfig: (c) => Promise.resolve({ ...c }),
+    workspaceOf: (c) => String(c.workspace ?? "/work"),
+    status(target) {
+      return Promise.resolve({
+        id: target.id,
+        state: nextStatus.state,
+        workspace: "/work",
+        ...(nextStatus.detail !== undefined
+          ? { detail: nextStatus.detail }
+          : {}),
+      });
+    },
+    async *exec() {
+      yield { t: "exit", code: 0 };
+    },
+    sync: () => Promise.resolve({ bytes: 0, destination: "/work" }),
+    async *pull() {},
+  };
+
+  const store = new ComputeTargetsStore(db);
+  const feature = new TargetsFeature(store, [provider]);
+  const scope = { kind: "program", id: "prog-detail" } as const;
+  const caller: TargetBrokerCaller = { leaseID: "lease-detail", scope };
+  const activeJobs = new Map<string, ActiveTargetJob>();
+  const logged: Array<{ context: string; error: unknown }> = [];
+  const onError = (context: string, error: unknown) => {
+    logged.push({ context, error });
+  };
+
+  try {
+    store.upsert({
+      id: "vm-err",
+      label: "Err VM",
+      provider: "detail-vm",
+      config: { workspace: "/work" },
+      capabilities: {},
+    });
+    store.grant(scope, "vm-err");
+
+    // 1. Error state with raw virsh stderr -> safe public detail + host-side onError log.
+    const errResp = await answerTargetBrokerRequest(
+      new Request("http://localhost/targets/vm-err/status"),
+      caller,
+      feature,
+      activeJobs,
+      { onError },
+    );
+    assertEquals(errResp.status, 200);
+    const errText = await errResp.text();
+    const errBody = JSON.parse(errText);
+    assertEquals(errBody.state, "error");
+    assertEquals(errBody.detail, "Target reported an error");
+    assert(!errText.includes("qemu:///"));
+    assert(!errText.includes("/var/run/libvirt"));
+    assert(!errText.includes("10.20.30.40"));
+    assert(!errText.includes("failed to connect"));
+    assertEquals(logged.length, 1);
+    assertEquals(logged[0].context, "status-detail:vm-err");
+    assert(String(logged[0].error).includes(rawVirshStderr));
+
+    // 2. Unknown state with raw host detail -> safe public detail + host-side log.
+    nextStatus = {
+      state: "unknown",
+      detail: "ssh: connect to host 192.168.122.77 port 22: No route to host",
+    };
+    const unknownResp = await answerTargetBrokerRequest(
+      new Request("http://localhost/targets/vm-err/status"),
+      caller,
+      feature,
+      activeJobs,
+      { onError },
+    );
+    assertEquals(unknownResp.status, 200);
+    const unknownText = await unknownResp.text();
+    const unknownBody = JSON.parse(unknownText);
+    assertEquals(unknownBody.state, "unknown");
+    assertEquals(unknownBody.detail, "Target status is unavailable");
+    assert(!unknownText.includes("192.168.122.77"));
+    assertEquals(logged.length, 2);
+
+    // 3. Running state with stray raw detail -> detail omitted, raw text logged host-side.
+    nextStatus = {
+      state: "running",
+      detail: "debug: /home/user/.ssh/id_ed25519",
+    };
+    const runningResp = await answerTargetBrokerRequest(
+      new Request("http://localhost/targets/vm-err/status"),
+      caller,
+      feature,
+      activeJobs,
+      { onError },
+    );
+    assertEquals(runningResp.status, 200);
+    const runningBody = await runningResp.json();
+    assertEquals(runningBody.state, "running");
+    assertEquals("detail" in runningBody, false);
+    assertEquals(logged.length, 3);
+
+    // 4. Clean status without detail -> no detail field, no onError log.
+    nextStatus = { state: "running" };
+    const cleanResp = await answerTargetBrokerRequest(
+      new Request("http://localhost/targets/vm-err/status"),
+      caller,
+      feature,
+      activeJobs,
+      { onError },
+    );
+    assertEquals(cleanResp.status, 200);
+    const cleanBody = await cleanResp.json();
+    assertEquals("detail" in cleanBody, false);
+    assertEquals(logged.length, 3);
+  } finally {
     feature.close();
     db.close();
   }

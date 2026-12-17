@@ -9,6 +9,7 @@ export {
 export {
   captureOwnedFile,
   captureOwnedSocket,
+  createOwnedFileRemover,
   generateBrokerToken,
   installTargets,
   installTargetsWrapper,
@@ -19,5 +20,6 @@ export {
   TARGETS_SOCKET_NAME,
   type TargetsDirectory,
   targetSocketName,
+  withBrokerMetadataLock,
   writeBrokerMetadata,
 } from "./install.ts";

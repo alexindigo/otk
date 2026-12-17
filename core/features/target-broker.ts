@@ -8,6 +8,7 @@ import {
   type TargetPullEvent,
   type TargetRecord,
   type TargetState,
+  type TargetStatus,
   toSafeTargetError,
 } from "@otk/target-contract";
 import {
@@ -76,6 +77,7 @@ export interface TargetBrokerRequestOptions {
   readonly maxJobsPerLease?: number;
   readonly defaultSyncMaxBytes?: number;
   readonly statusCache?: TargetStatusCache;
+  readonly statusProbes?: TargetStatusProbeTracker;
   readonly statusConcurrency?: number;
   readonly statusProbeTimeoutMs?: number;
   readonly onError?: (context: string, error: unknown) => void;
@@ -137,6 +139,164 @@ export class TargetStatusCache {
 
   clear(): void {
     this.#entries.clear();
+  }
+}
+
+interface InFlightStatusProbe {
+  readonly revision: number;
+  readonly abort: AbortController;
+  promise: Promise<TargetState>;
+  timedOut: boolean;
+  settled: boolean;
+  waiters: number;
+}
+
+/** Tracks outstanding per-target status probes so timeouts and repeated list calls stay bounded. */
+export class TargetStatusProbeTracker {
+  readonly #inFlight = new Map<string, InFlightStatusProbe>();
+
+  get size(): number {
+    return this.#inFlight.size;
+  }
+
+  has(targetID: string): boolean {
+    return this.#inFlight.has(targetID);
+  }
+
+  cancel(targetID: string): void {
+    const entry = this.#inFlight.get(targetID);
+    if (!entry) return;
+    entry.timedOut = true;
+    entry.abort.abort();
+  }
+
+  cancelAll(): void {
+    for (const entry of this.#inFlight.values()) {
+      entry.timedOut = true;
+      entry.abort.abort();
+    }
+  }
+
+  async probe(
+    target: TargetRecord,
+    provider: TargetProvider,
+    options: {
+      readonly signal: AbortSignal;
+      readonly timeoutMs: number;
+      readonly cache?: TargetStatusCache;
+      readonly onError: (context: string, error: unknown) => void;
+    },
+  ): Promise<TargetState> {
+    if (options.signal.aborted) return "unknown";
+
+    let entry = this.#inFlight.get(target.id);
+    if (entry) {
+      if (
+        entry.timedOut ||
+        entry.abort.signal.aborted ||
+        entry.revision !== target.revision
+      ) {
+        if (entry.revision !== target.revision) {
+          entry.timedOut = true;
+          entry.abort.abort();
+        }
+        return "unknown";
+      }
+    } else {
+      const abort = new AbortController();
+      let rawPromise: Promise<TargetStatus>;
+      try {
+        rawPromise = Promise.resolve(provider.status(target, abort.signal));
+      } catch (error) {
+        rawPromise = Promise.reject(error);
+      }
+      const created: InFlightStatusProbe = {
+        revision: target.revision,
+        abort,
+        promise: Promise.resolve("unknown"),
+        timedOut: false,
+        settled: false,
+        waiters: 0,
+      };
+      created.promise = rawPromise.then(
+        (status): TargetState => {
+          created.settled = true;
+          if (created.timedOut || abort.signal.aborted) {
+            return "unknown";
+          }
+          options.cache?.set(target.id, target.revision, status.state);
+          return status.state;
+        },
+        (error): TargetState => {
+          created.settled = true;
+          if (!created.timedOut && !abort.signal.aborted) {
+            options.onError(`list-status:${target.id}`, error);
+            options.cache?.set(target.id, target.revision, "unknown");
+          }
+          return "unknown";
+        },
+      ).finally(() => {
+        if (this.#inFlight.get(target.id) === created) {
+          this.#inFlight.delete(target.id);
+        }
+      });
+      entry = created;
+      this.#inFlight.set(target.id, created);
+    }
+
+    const active = entry;
+    active.waiters++;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onCallerAbort: (() => void) | undefined;
+    let onProbeAbort: (() => void) | undefined;
+    try {
+      return await new Promise<TargetState>((resolve) => {
+        let done = false;
+        const finish = (state: TargetState) => {
+          if (done) return;
+          done = true;
+          resolve(state);
+        };
+        onCallerAbort = () => finish("unknown");
+        onProbeAbort = () => finish("unknown");
+        if (options.signal.aborted) {
+          finish("unknown");
+          return;
+        }
+        options.signal.addEventListener("abort", onCallerAbort, { once: true });
+        active.abort.signal.addEventListener("abort", onProbeAbort, {
+          once: true,
+        });
+        timer = setTimeout(() => {
+          if (!active.timedOut) {
+            active.timedOut = true;
+            options.onError(
+              `list-status:${target.id}`,
+              new Error(`Status probe timed out after ${options.timeoutMs}ms`),
+            );
+            options.cache?.set(target.id, target.revision, "unknown");
+          }
+          active.abort.abort();
+          finish("unknown");
+        }, Math.max(0, options.timeoutMs));
+        active.promise.then(
+          (state) => finish(active.timedOut ? "unknown" : state),
+          () => finish("unknown"),
+        );
+      });
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      if (onCallerAbort) {
+        options.signal.removeEventListener("abort", onCallerAbort);
+      }
+      if (onProbeAbort) {
+        active.abort.signal.removeEventListener("abort", onProbeAbort);
+      }
+      active.waiters--;
+      if (active.waiters === 0 && !active.settled && options.signal.aborted) {
+        active.abort.abort();
+      }
+    }
   }
 }
 
@@ -371,6 +531,21 @@ export function sanitizeStreamEvent(
   };
 }
 
+/** Redact provider status detail at the broker boundary so raw host stderr/URIs/IPs never reach containers. */
+export function sanitizeStatusDetail(
+  state: TargetState,
+  detail: string | undefined,
+  context: string,
+  onError: (context: string, error: unknown) => void,
+): string | undefined {
+  const trimmed = detail?.trim();
+  if (!trimmed) return undefined;
+  onError(context, new Error(trimmed));
+  if (state === "error") return "Target reported an error";
+  if (state === "unknown") return "Target status is unavailable";
+  return undefined;
+}
+
 interface NdjsonStreamOptions<T> {
   readonly iterable: AsyncIterable<T>;
   readonly initialEvent?: Record<string, unknown>;
@@ -519,35 +694,19 @@ async function probeTargetState(
     readonly signal: AbortSignal;
     readonly timeoutMs: number;
     readonly cache?: TargetStatusCache;
+    readonly probes: TargetStatusProbeTracker;
     readonly onError: (context: string, error: unknown) => void;
   },
 ): Promise<TargetState> {
   if (!provider) return "unknown";
   const cached = options.cache?.get(target.id, target.revision);
   if (cached !== undefined) return cached;
-
-  const probeAbort = new AbortController();
-  const onParentAbort = () => probeAbort.abort();
-  if (options.signal.aborted) {
-    probeAbort.abort();
-  } else {
-    options.signal.addEventListener("abort", onParentAbort, { once: true });
-  }
-  const timer = setTimeout(() => probeAbort.abort(), options.timeoutMs);
-  try {
-    const status = await provider.status(target, probeAbort.signal);
-    options.cache?.set(target.id, target.revision, status.state);
-    return status.state;
-  } catch (error) {
-    if (!options.signal.aborted) {
-      options.onError(`list-status:${target.id}`, error);
-      options.cache?.set(target.id, target.revision, "unknown");
-    }
-    return "unknown";
-  } finally {
-    clearTimeout(timer);
-    options.signal.removeEventListener("abort", onParentAbort);
-  }
+  return await options.probes.probe(target, provider, {
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+    cache: options.cache,
+    onError: options.onError,
+  });
 }
 
 async function runTrackedJob(
@@ -621,6 +780,7 @@ export async function answerTargetBrokerRequest(
   const statusProbeTimeoutMs = options.statusProbeTimeoutMs ??
     DEFAULT_STATUS_PROBE_TIMEOUT_MS;
   const statusCache = options.statusCache;
+  const statusProbes = options.statusProbes ?? new TargetStatusProbeTracker();
 
   if (
     !verifyBrokerAuthorization(
@@ -651,6 +811,7 @@ export async function answerTargetBrokerRequest(
           signal: request.signal,
           timeoutMs: statusProbeTimeoutMs,
           cache: statusCache,
+          probes: statusProbes,
           onError,
         });
         return {
@@ -716,11 +877,17 @@ export async function answerTargetBrokerRequest(
         admitted.target.revision,
         status.state,
       );
+      const safeDetail = sanitizeStatusDetail(
+        status.state,
+        status.detail,
+        `status-detail:${targetID}`,
+        onError,
+      );
       return jsonResponse({
         id: status.id,
         state: status.state,
         workspace: status.workspace,
-        ...(status.detail ? { detail: status.detail } : {}),
+        ...(safeDetail ? { detail: safeDetail } : {}),
       });
     } catch (error) {
       return handleError(`status:${targetID}`, error);
@@ -1142,6 +1309,7 @@ export class TargetBroker {
   readonly #leases = new Set<TargetBrokerLease>();
   readonly #activeJobs = new Map<string, ActiveTargetJob>();
   readonly #statusCache: TargetStatusCache;
+  readonly #statusProbes = new TargetStatusProbeTracker();
   readonly #options: TargetBrokerOptions;
   readonly #removeHooks: () => void;
   #closed = false;
@@ -1158,10 +1326,12 @@ export class TargetBroker {
       onRevoke: (scope, targetID) => this.cancelScopeTarget(scope, targetID),
       onRemove: (targetID) => {
         this.#statusCache.delete(targetID);
+        this.#statusProbes.cancel(targetID);
         this.cancelTarget(targetID);
       },
       onEdit: (targetID, changedSecurityFields) => {
         this.#statusCache.delete(targetID);
+        this.#statusProbes.cancel(targetID);
         if (changedSecurityFields.length > 0) {
           this.cancelTarget(targetID);
         }
@@ -1208,6 +1378,7 @@ export class TargetBroker {
       maxJobsPerLease: this.#options.maxJobsPerLease,
       defaultSyncMaxBytes: this.#options.defaultSyncMaxBytes,
       statusCache: this.#statusCache,
+      statusProbes: this.#statusProbes,
       statusConcurrency: this.#options.statusConcurrency,
       statusProbeTimeoutMs: this.#options.statusProbeTimeoutMs,
       onError: this.#options.onError,
@@ -1379,6 +1550,7 @@ export class TargetBroker {
     this.#closed = true;
     this.#removeHooks();
     this.#statusCache.clear();
+    this.#statusProbes.cancelAll();
     for (const active of this.#activeJobs.values()) active.abort.abort();
     this.#activeJobs.clear();
     const leases = [...this.#leases];

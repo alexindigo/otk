@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { dirname, join } from "@std/path";
+import { dirname, join, resolve } from "@std/path";
 import {
   isManagedTargetsWrapper,
   renderTargetsCliWrapper,
@@ -249,26 +249,63 @@ export async function captureOwnedSocket(
   };
 }
 
+const metadataLocks = new Map<string, Promise<void>>();
+
+/** Serialize in-process broker metadata operations targeting the same path. */
+export async function withBrokerMetadataLock<T>(
+  key: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const previous = metadataLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolveGate) => {
+    release = resolveGate;
+  });
+  const tail = previous.then(() => gate);
+  metadataLocks.set(key, tail);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (metadataLocks.get(key) === tail) {
+      metadataLocks.delete(key);
+    }
+  }
+}
+
+/** Create a cleanup callback bound to a pre-captured regular file `(dev, ino)` identity. */
+export function createOwnedFileRemover(
+  path: string,
+  identity: Pick<Deno.FileInfo, "dev" | "ino">,
+  validate: () => Promise<void>,
+): () => Promise<void> {
+  const lockKey = resolve(path);
+  return async function removeOwnedFile() {
+    await withBrokerMetadataLock(lockKey, async () => {
+      try {
+        await validate();
+        const current = await Deno.lstat(path);
+        if (
+          current.isFile && !current.isSymlink &&
+          current.dev === identity.dev && current.ino === identity.ino
+        ) {
+          await Deno.remove(path);
+        }
+      } catch (error) {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      }
+    });
+  };
+}
+
 /** Capture dev/ino of a staged regular file so close removes only the exact file we created. */
 export async function captureOwnedFile(
   path: string,
   validate: () => Promise<void>,
 ): Promise<() => Promise<void>> {
   const identity = await Deno.lstat(path);
-  return async function removeOwnedFile() {
-    try {
-      await validate();
-      const current = await Deno.lstat(path);
-      if (
-        current.isFile && !current.isSymlink &&
-        current.dev === identity.dev && current.ino === identity.ino
-      ) {
-        await Deno.remove(path);
-      }
-    } catch (error) {
-      if (!(error instanceof Deno.errors.NotFound)) throw error;
-    }
-  };
+  return createOwnedFileRemover(path, identity, validate);
 }
 
 /** Atomically stage `0600` `broker.json` via `rename(2)` (never path-chmodding the destination). */
@@ -277,42 +314,58 @@ export async function writeBrokerMetadata(
   metadata: TargetBrokerMetadata,
   stagingDir?: string,
 ): Promise<() => Promise<void>> {
-  const payload = JSON.stringify(metadata) + "\n";
-  await directory.validate();
-  const dirStat = await Deno.lstat(directory.path);
-  let stageParent = directory.path;
-  let hostPrivateStage = false;
-  if (stagingDir) {
-    try {
-      const stageStat = await Deno.lstat(stagingDir);
-      if (
-        stageStat.isDirectory && !stageStat.isSymlink &&
-        stageStat.dev === dirStat.dev
-      ) {
-        stageParent = stagingDir;
-        hostPrivateStage = true;
-      }
-    } catch {
-      // Fall back to same-directory atomic temp file when stagingDir is absent.
-    }
-  }
-  const staged = join(stageParent, `.broker-${randomHex(6)}.json`);
-  try {
-    await Deno.writeTextFile(staged, payload, {
-      createNew: true,
-      mode: 0o600,
-    });
-    if (hostPrivateStage) {
-      await Deno.chmod(staged, 0o600);
-    }
+  const lockKey = resolve(directory.brokerPath);
+  return await withBrokerMetadataLock(lockKey, async () => {
+    const payload = JSON.stringify(metadata) + "\n";
     await directory.validate();
-    await Deno.rename(staged, directory.brokerPath);
-  } finally {
-    await Deno.remove(staged).catch((error) => {
-      if (!(error instanceof Deno.errors.NotFound)) throw error;
-    });
-  }
-  return await captureOwnedFile(directory.brokerPath, directory.validate);
+    const dirStat = await Deno.lstat(directory.path);
+    let stageParent = directory.path;
+    let hostPrivateStage = false;
+    if (stagingDir) {
+      try {
+        const stageStat = await Deno.lstat(stagingDir);
+        if (
+          stageStat.isDirectory && !stageStat.isSymlink &&
+          stageStat.dev === dirStat.dev
+        ) {
+          stageParent = stagingDir;
+          hostPrivateStage = true;
+        }
+      } catch {
+        // Fall back to same-directory atomic temp file when stagingDir is absent.
+      }
+    }
+    const staged = join(stageParent, `.broker-${randomHex(6)}.json`);
+    let stagedIdentity: Deno.FileInfo;
+    try {
+      await Deno.writeTextFile(staged, payload, {
+        createNew: true,
+        mode: 0o600,
+      });
+      if (hostPrivateStage) {
+        await Deno.chmod(staged, 0o600);
+      }
+      // Capture (dev, ino) from the staged file before rename so overlapping
+      // publishers cannot hijack our owned cleanup identity.
+      stagedIdentity = await Deno.lstat(staged);
+      if (!stagedIdentity.isFile || stagedIdentity.isSymlink) {
+        throw new Error(
+          `Staged broker metadata is not a regular file: ${staged}`,
+        );
+      }
+      await directory.validate();
+      await Deno.rename(staged, directory.brokerPath);
+    } finally {
+      await Deno.remove(staged).catch((error) => {
+        if (!(error instanceof Deno.errors.NotFound)) throw error;
+      });
+    }
+    return createOwnedFileRemover(
+      directory.brokerPath,
+      stagedIdentity,
+      directory.validate,
+    );
+  });
 }
 
 /** Remove an existing Unix socket file before rebinding or on shutdown. */

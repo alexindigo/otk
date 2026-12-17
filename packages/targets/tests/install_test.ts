@@ -10,6 +10,7 @@ import { join } from "@std/path";
 import {
   captureOwnedFile,
   captureOwnedSocket,
+  createOwnedFileRemover,
   generateBrokerToken,
   installTargets,
   installTargetsWrapper,
@@ -19,6 +20,7 @@ import {
   targetSocketName,
   targetsWrapperMarker,
   targetsWrapperMarkerPrefix,
+  withBrokerMetadataLock,
   writeBrokerMetadata,
 } from "../mod.ts";
 
@@ -279,6 +281,163 @@ Deno.test("renderTargetsLaunchShim execs $HOME/.local/bin/otk-target live and fa
     }).output();
     assertEquals(v2.code, 42);
     assertEquals(decoder.decode(v2.stdout), "v2:status vm-1\n");
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("writeBrokerMetadata captures staged inode before rename and serializes concurrent publications", async () => {
+  const root = await Deno.makeTempDir({ prefix: "otk-targets-race-" });
+  const home = join(root, "home");
+  const staging = join(root, "otk");
+  try {
+    await Deno.mkdir(home, { recursive: true });
+    await Deno.mkdir(staging, { mode: 0o700 });
+    const dir = await installTargets(home);
+    const sockA = targetSocketName();
+    const sockB = targetSocketName();
+    const tokenA = generateBrokerToken();
+    const tokenB = generateBrokerToken();
+
+    // 1. Pre-rename inode capture: if another publisher overwrites broker.json immediately
+    // after Deno.rename completes, the first lease's cleanup still holds its own staged
+    // inode and MUST NOT delete the newer broker.json.
+    const originalRename = Deno.rename;
+    let injected = false;
+    Deno.rename = async (oldPath, newPath) => {
+      await originalRename(oldPath, newPath);
+      if (!injected && String(newPath) === dir.brokerPath) {
+        injected = true;
+        const competitor = join(staging, ".broker-competitor.json");
+        await Deno.writeTextFile(
+          competitor,
+          JSON.stringify({
+            v: 1,
+            transport: "unix",
+            path: sockB,
+            token: tokenB,
+          }) + "\n",
+          { createNew: true, mode: 0o600 },
+        );
+        await originalRename(competitor, dir.brokerPath);
+      }
+    };
+    let removeA!: () => Promise<void>;
+    try {
+      removeA = await writeBrokerMetadata(
+        dir,
+        { v: 1, transport: "unix", path: sockA, token: tokenA },
+        staging,
+      );
+    } finally {
+      Deno.rename = originalRename;
+    }
+    assertEquals(injected, true);
+    await removeA();
+    const surviving = JSON.parse(await Deno.readTextFile(dir.brokerPath));
+    assertEquals(surviving.token, tokenB);
+
+    // 2. Per-directory serialization: a second concurrent writeBrokerMetadata targeting the
+    // same broker.json waits until the first publication completes.
+    let releaseFirstValidate!: () => void;
+    let enteredFirstValidate!: () => void;
+    const firstValidateEntered = new Promise<void>((resolve) => {
+      enteredFirstValidate = resolve;
+    });
+    const firstValidateGate = new Promise<void>((resolve) => {
+      releaseFirstValidate = resolve;
+    });
+    let firstValidateCount = 0;
+    let secondValidateStarted = false;
+
+    const slowDir = {
+      ...dir,
+      async validate() {
+        await dir.validate();
+        firstValidateCount++;
+        if (firstValidateCount === 1) {
+          enteredFirstValidate();
+          await firstValidateGate;
+        }
+      },
+    };
+    const secondDir = {
+      ...dir,
+      async validate() {
+        secondValidateStarted = true;
+        await dir.validate();
+      },
+    };
+
+    const token1 = generateBrokerToken();
+    const token2 = generateBrokerToken();
+    const pub1 = writeBrokerMetadata(
+      slowDir,
+      { v: 1, transport: "unix", path: sockA, token: token1 },
+      staging,
+    );
+    await firstValidateEntered;
+    const pub2 = writeBrokerMetadata(
+      secondDir,
+      { v: 1, transport: "unix", path: sockB, token: token2 },
+      staging,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assertEquals(
+      secondValidateStarted,
+      false,
+      "second concurrent writeBrokerMetadata must wait for first publication lock",
+    );
+    releaseFirstValidate();
+    const [remove1, remove2] = await Promise.all([pub1, pub2]);
+    assertEquals(secondValidateStarted, true);
+    const published = JSON.parse(await Deno.readTextFile(dir.brokerPath));
+    assertEquals(published.token, token2);
+
+    // Closing the superseded lease leaves the second lease's broker.json intact.
+    await remove1();
+    const stillPublished = JSON.parse(await Deno.readTextFile(dir.brokerPath));
+    assertEquals(stillPublished.token, token2);
+    await remove2();
+
+    // 3. Direct unit check of withBrokerMetadataLock & createOwnedFileRemover.
+    const order: string[] = [];
+    let releaseLockGate!: () => void;
+    const lockGate = new Promise<void>((r) => {
+      releaseLockGate = r;
+    });
+    const firstLock = withBrokerMetadataLock(dir.brokerPath, async () => {
+      order.push("a:start");
+      await lockGate;
+      order.push("a:end");
+    });
+    const secondLock = withBrokerMetadataLock(dir.brokerPath, () => {
+      order.push("b:run");
+      return Promise.resolve();
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assertEquals(order, ["a:start"]);
+    releaseLockGate();
+    await Promise.all([firstLock, secondLock]);
+    assertEquals(order, ["a:start", "a:end", "b:run"]);
+
+    const directPath = join(dir.path, "owned-direct.json");
+    await Deno.writeTextFile(directPath, "{}\n", { mode: 0o600 });
+    const directStat = await Deno.lstat(directPath);
+    const removeDirect = createOwnedFileRemover(
+      directPath,
+      directStat,
+      dir.validate,
+    );
+    await removeDirect();
+    let directExists = true;
+    try {
+      await Deno.lstat(directPath);
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) directExists = false;
+      else throw error;
+    }
+    assertEquals(directExists, false);
   } finally {
     await Deno.remove(root, { recursive: true });
   }
