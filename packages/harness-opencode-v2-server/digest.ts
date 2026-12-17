@@ -7,6 +7,10 @@ import type { ImageAttachmentInput } from "./image-reads.ts";
 import { TurnTimingAccumulator } from "./native-turn-timing.ts";
 import { DigestImages } from "./digest-images.ts";
 import {
+  isTurnAnchorMessage,
+  parseScalarSyntheticSource,
+} from "./turn-anchor.ts";
+import {
   V2NativeError as HarnessError,
   V2OperationFailure as OperationFailure,
 } from "./native-failures.ts";
@@ -2091,7 +2095,7 @@ export class OpencodeV2TranscriptDigestSink {
     const turns = new Set<string>();
     const boundaryTurn = (seq: number) => {
       const row = this.storage.sql.prepare(
-        "SELECT coalesce(turn_id,message_id) AS turn FROM opcv2_transcript_header WHERE session_id=? AND seq<? AND (turn_id IS NOT NULL OR type='user') ORDER BY seq DESC LIMIT 1",
+        "SELECT coalesce(turn_id,message_id) AS turn FROM opcv2_transcript_header WHERE session_id=? AND seq<? AND (turn_id IS NOT NULL OR type='user' OR (type='synthetic' AND json_extract(scalar,'$.syntheticSource') IN ('subagent','shell'))) ORDER BY seq DESC LIMIT 1",
       ).get(job.sessionID, seq);
       if (row?.turn) turns.add(String(row.turn));
     };
@@ -2101,11 +2105,17 @@ export class OpencodeV2TranscriptDigestSink {
     if (selected) {
       for (
         const old of this.storage.sql.prepare(
-          "SELECT turn_id,type,seq FROM opcv2_transcript_header WHERE session_id=? AND message_id IN (SELECT value FROM json_each(?))",
+          "SELECT turn_id,type,seq,scalar FROM opcv2_transcript_header WHERE session_id=? AND message_id IN (SELECT value FROM json_each(?))",
         ).all(job.sessionID, JSON.stringify(selected))
       ) {
         if (old.turn_id) turns.add(String(old.turn_id));
-        if (old.type === "idle" || old.type === "user") {
+        if (
+          old.type === "idle" ||
+          isTurnAnchorMessage({
+            type: String(old.type),
+            syntheticSource: parseScalarSyntheticSource(old.scalar),
+          })
+        ) {
           boundaryTurn(Number(old.seq));
         }
       }
@@ -2129,13 +2139,15 @@ export class OpencodeV2TranscriptDigestSink {
     }
     if (selected) {
       for (const row of rows) {
-        if (row.type === "idle" || row.type === "user") boundaryTurn(row.seq);
+        if (row.type === "idle" || isTurnAnchorMessage(row)) {
+          boundaryTurn(row.seq);
+        }
       }
     }
     if (!native) {
       for (const row of rows) {
-        if (row.type !== "user") continue;
-        // Descending acquisition discovers each real prompt after its calls.
+        if (!isTurnAnchorMessage(row)) continue;
+        // Descending acquisition discovers each turn anchor after its calls.
         // Rebind only those unanchored calls, never an idle execution group.
         this.storage.sql.prepare(
           "UPDATE opcv2_transcript_header SET turn_id=?,scalar=json_set(scalar,'$.usage.turnID',?) WHERE session_id=? AND type='assistant' AND turn_id IS NULL AND seq>?",
@@ -2212,7 +2224,7 @@ export class OpencodeV2TranscriptDigestSink {
       : scan.targeted
       ? []
       : this.storage.sql.prepare(
-        "SELECT p.turn_id FROM opcv2_pending_turn p WHERE p.session_id=? AND EXISTS(SELECT 1 FROM opcv2_transcript_header u WHERE u.session_id=p.session_id AND u.message_id=p.turn_id AND u.type='user' AND u.generation=?) AND NOT EXISTS(SELECT 1 FROM opcv2_transcript_header a WHERE a.session_id=p.session_id AND a.turn_id=p.turn_id AND a.generation<>?) ORDER BY p.turn_id LIMIT ?",
+        "SELECT p.turn_id FROM opcv2_pending_turn p WHERE p.session_id=? AND EXISTS(SELECT 1 FROM opcv2_transcript_header u WHERE u.session_id=p.session_id AND u.message_id=p.turn_id AND (u.type='user' OR (u.type='synthetic' AND json_extract(u.scalar,'$.syntheticSource') IN ('subagent','shell'))) AND u.generation=?) AND NOT EXISTS(SELECT 1 FROM opcv2_transcript_header a WHERE a.session_id=p.session_id AND a.turn_id=p.turn_id AND a.generation<>?) ORDER BY p.turn_id LIMIT ?",
       ).all(
         job.sessionID,
         admitted.generation,
@@ -2322,7 +2334,7 @@ export class OpencodeV2TranscriptDigestSink {
   ): boolean {
     if (generation === undefined) return false;
     return !!this.storage.sql.prepare(
-      "SELECT 1 FROM opcv2_transcript_header t WHERE t.session_id=? AND t.generation=? AND t.type='idle' AND t.seq>(SELECT max(seq) FROM opcv2_transcript_header WHERE session_id=? AND turn_id=?) AND NOT EXISTS(SELECT 1 FROM opcv2_transcript_header u WHERE u.session_id=t.session_id AND u.type='user' AND u.seq<t.seq AND u.seq>(SELECT max(seq) FROM opcv2_transcript_header WHERE session_id=? AND turn_id=?)) LIMIT 1",
+      "SELECT 1 FROM opcv2_transcript_header t WHERE t.session_id=? AND t.generation=? AND t.type='idle' AND t.seq>(SELECT max(seq) FROM opcv2_transcript_header WHERE session_id=? AND turn_id=?) AND NOT EXISTS(SELECT 1 FROM opcv2_transcript_header u WHERE u.session_id=t.session_id AND (u.type='user' OR (u.type='synthetic' AND json_extract(u.scalar,'$.syntheticSource') IN ('subagent','shell'))) AND u.seq<t.seq AND u.seq>(SELECT max(seq) FROM opcv2_transcript_header WHERE session_id=? AND turn_id=?)) LIMIT 1",
     ).get(id, generation, id, turn, id, turn);
   }
   /** One covered-turn projection: value, timing and terminal witness together. */
