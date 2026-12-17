@@ -7,6 +7,7 @@ import {
   type MessagePolicy,
   messagePolicy,
   type ServerFrame,
+  shouldApplyFormsPendingRevision,
 } from "@otk/protocol";
 import type { SidecarConnection } from "./connection.ts";
 import { sessionKey } from "./index.ts";
@@ -170,7 +171,8 @@ export function createTranscripts(o: {
     policies = new Map<string, MessagePolicy>();
   const attentionSessions = new Map<string, string[]>(),
     attentionSet = new Map<string, Set<string>>(),
-    principals = new Map<string, string>();
+    principals = new Map<string, string>(),
+    formsRevisions = new Map<string, number>();
   const queue: Job[] = [],
     active = new Map<string, number>(),
     activeAttention = new Map<string, number>(),
@@ -641,12 +643,26 @@ export function createTranscripts(o: {
       resource(target).snapshotPage(before, signal, scope),
     receive(server, frame, accepted) {
       if (stopped || !accepted) return;
-      if (frame.t === "welcome") attachServer(server);
+      if (frame.t === "welcome") {
+        formsRevisions.delete(server);
+        attachServer(server);
+      }
       const requests = o.connection(server).attention;
       if (frame.t === "content" && isAttentionOp(frame.event)) {
         requests.receive(frame.event);
       }
-      if (frame.t === "forms.pending") requests.replace("form", frame.requests);
+      if (
+        frame.t === "forms.pending" &&
+        shouldApplyFormsPendingRevision(
+          formsRevisions.get(server),
+          frame.revision,
+        )
+      ) {
+        if (frame.revision !== undefined) {
+          formsRevisions.set(server, frame.revision);
+        }
+        requests.replace("form", frame.requests);
+      }
       const indexed = frame.t === "index.snapshot" || frame.t === "index.patch";
       if (indexed) {
         requests.retireSessions((id) => !!o.entry(server, id)?.deleted);
@@ -718,6 +734,7 @@ export function createTranscripts(o: {
       attentionSessions.delete(server);
       attentionSet.delete(server);
       principals.delete(server);
+      formsRevisions.delete(server);
       activeAttention.delete(server);
       activeSelected.delete(server);
       for (const [id, value] of resources) {
@@ -745,6 +762,7 @@ export function createTranscripts(o: {
       attentionSessions.clear();
       attentionSet.clear();
       principals.clear();
+      formsRevisions.clear();
       activeAttention.clear();
       activeSelected.clear();
       scopeWarm.clear();

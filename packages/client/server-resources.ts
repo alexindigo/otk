@@ -4,6 +4,7 @@ import {
   instanceLabel,
   resolveHydrationSettings,
   SESSION_LIST_SIZE,
+  shouldApplyFormsPendingRevision,
 } from "@otk/protocol";
 import {
   bindProjectSigning,
@@ -1169,6 +1170,7 @@ export function createServerResources(o: {
   };
   const inboxes = new Map<string, InboxModel>();
   const fileFactOwners = new Map<string, FileFacts>();
+  const formsRevisions = new Map<string, number>();
   const fileFacts = (id: string) => {
     let owner = fileFactOwners.get(id);
     if (!owner) {
@@ -1850,7 +1852,15 @@ export function createServerResources(o: {
       projectOrder(id).receive(frame);
     }
     approvals(id).receive(frame);
-    if (frame.t === "forms.pending") {
+    if (frame.t === "welcome") {
+      formsRevisions.delete(id);
+      fileFactOwners.get(id)?.reconnect();
+    }
+    if (
+      frame.t === "forms.pending" &&
+      shouldApplyFormsPendingRevision(formsRevisions.get(id), frame.revision)
+    ) {
+      if (frame.revision !== undefined) formsRevisions.set(id, frame.revision);
       requests(id).replace("form", frame.requests);
     }
     if (frame.t === "content") requests(id).receive(frame.event);
@@ -2779,6 +2789,7 @@ export function createServerResources(o: {
       }
       fileFactOwners.get(id)?.stop();
       fileFactOwners.delete(id);
+      formsRevisions.delete(id);
       catalogs.remove(id);
       o.index.remove(id);
       for (const observer of observers) observer.removed?.(id);
@@ -2971,6 +2982,7 @@ export function createServerResources(o: {
       catalogs.releaseVisible();
       for (const owner of fileFactOwners.values()) owner.stop();
       fileFactOwners.clear();
+      formsRevisions.clear();
       catalogs.stop();
       for (const [id, model] of approvalModels) {
         model.stop();

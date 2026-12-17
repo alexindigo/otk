@@ -14,6 +14,7 @@ import type {
 import { OTHER_CONTAINER_PROGRAM } from "@otk/protocol";
 import { metaList } from "./format.ts";
 import { createState, type StateFactory } from "./state.ts";
+import { createWelcomeEpochWaiters } from "./welcome-waiters.ts";
 
 export const signingDefaultScope: SigningScope = { kind: "default", id: "" };
 
@@ -161,13 +162,14 @@ export function createSigning(ports: SigningPorts): Signing {
     loading: false,
     failed: false,
   });
-  const waiters = new Set<{ revision: number; finish(): void }>();
+  const waiters = createWelcomeEpochWaiters();
 
   function receive(frame: ServerFrame): void {
     if (frame.t === "welcome") {
       update(function reset(draft) {
         delete draft.frame;
       });
+      waiters.onWelcome();
       return;
     }
     if (
@@ -176,11 +178,7 @@ export function createSigning(ports: SigningPorts): Signing {
     update(function publish(draft) {
       draft.frame = frame;
     });
-    for (const waiter of waiters) {
-      if (frame.revision < waiter.revision) continue;
-      waiters.delete(waiter);
-      waiter.finish();
-    }
+    waiters.notify(frame.revision);
   }
 
   async function refresh(): Promise<void> {
@@ -212,13 +210,10 @@ export function createSigning(ports: SigningPorts): Signing {
     update(function admit(draft) {
       draft.changes[target] = { value };
     });
+    const startedEpoch = waiters.epoch();
     try {
       const { revision } = await effect(input);
-      if ((state.frame?.revision ?? 0) < revision) {
-        const settled = Promise.withResolvers<void>();
-        waiters.add({ revision, finish: settled.resolve });
-        await settled.promise;
-      }
+      await waiters.wait(startedEpoch, revision, state.frame?.revision ?? 0);
       return true;
     } finally {
       update(function settle(draft) {
@@ -378,8 +373,7 @@ export function createSigning(ports: SigningPorts): Signing {
   }
 
   function stop(): void {
-    for (const waiter of waiters) waiter.finish();
-    waiters.clear();
+    waiters.stop();
   }
 
   return {

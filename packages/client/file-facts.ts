@@ -24,16 +24,34 @@ const clockDefault: Clock = {
   },
 };
 const MAX_ENTRIES = 1024;
+export type FileFactStatus = "pending" | "ready" | "failed";
 type Accessor<T> = () => T;
-type FactLease<T> = Accessor<T | undefined> & { release(): void };
+type FactLease<T> = Accessor<T | undefined> & {
+  status(): FileFactStatus;
+  release(): void;
+};
 export type ImageFactLease = FactLease<InlineImageFact | ClientImageFailure>;
 export interface FileFacts {
   fact(sessionID: string, path: string): FactLease<FileFact>;
   invalidate(sessionID: string, path: string): void;
   image(sessionID: string, path: string): ImageFactLease;
   imageFailed(sessionID: string, path: string): void;
+  reconnect(): void;
   readonly supported: Accessor<boolean>;
   stop(): void;
+}
+
+/** Distinguish a settled file-fact value from a failed/unknown lookup rather than collapsing into pending. */
+export function classifyFileFactSettlement(
+  fact: { path: string; status: string } | undefined,
+  expectedPath: string,
+  hasSettledValue: boolean,
+): "ready" | "failed" {
+  if (hasSettledValue) return "ready";
+  return fact !== undefined && fact.path === expectedPath &&
+      fact.status !== "unknown"
+    ? "ready"
+    : "failed";
 }
 
 const keyFor = (sessionID: string, path: string) => `${sessionID}\0${path}`;
@@ -77,6 +95,10 @@ export function createFileFacts(
     invalidate: stat.invalidate,
     image: images.fact,
     imageFailed: images.failed,
+    reconnect() {
+      stat.reconnect();
+      images.reconnect();
+    },
     stop() {
       stat.stop();
       images.stop();
@@ -102,10 +124,18 @@ function batchCache<
 ) {
   const factory = options.factory ?? createState;
   const lifetime = factory({ supported: !!rpc, stopped: false });
-  const state = () => factory<{ fact?: Fact | Failure }>({});
+  const state = () =>
+    factory<{ fact?: Fact | Failure; status: FileFactStatus }>({
+      status: "pending",
+    });
   const cells = new Map<
     string,
-    { users: number; value: ReturnType<typeof state> }
+    {
+      users: number;
+      sessionID: string;
+      path: string;
+      value: ReturnType<typeof state>;
+    }
   >();
   const cache = new Map<string, { fact: Fact | Failure; expires: number }>();
   const pending = new Map<string, Demand>(),
@@ -113,9 +143,14 @@ function batchCache<
   const active = new AbortController();
   let unschedule: (() => void) | undefined;
   const supported = () => lifetime.state.supported && !lifetime.state.stopped;
-  const publish = (key: string, fact: Fact | Failure | undefined) => {
+  const publish = (
+    key: string,
+    fact: Fact | Failure | undefined,
+    status: FileFactStatus,
+  ) => {
     cells.get(key)?.value.update((draft) => {
       draft.fact = fact;
+      draft.status = status;
     });
   };
   const remember = (key: string, fact: Fact | Failure) => {
@@ -130,12 +165,18 @@ function batchCache<
     if (inFlight.get(demand.key) !== demand) return;
     inFlight.delete(demand.key);
     if (!supported()) return;
+    const raw = fact;
     if (fact?.path !== demand.path || fact.status === "unknown") {
       fact = undefined;
     }
     const settled = demand.afterFailure ? policy.recover?.(fact) : fact;
+    const status = classifyFileFactSettlement(
+      raw,
+      demand.path,
+      settled !== undefined,
+    );
     if (settled) remember(demand.key, settled);
-    publish(demand.key, settled);
+    publish(demand.key, settled, status);
   };
   const retire = () => {
     unschedule?.();
@@ -200,16 +241,29 @@ function batchCache<
     fact(sessionID: string, path: string): FactLease<Fact | Failure> {
       const key = keyFor(sessionID, path);
       let cell = cells.get(key);
-      if (!cell) cells.set(key, cell = { users: 0, value: state() });
+      if (!cell) {
+        cells.set(
+          key,
+          cell = { users: 0, sessionID, path, value: state() },
+        );
+      }
       cell.users++;
       const existing = cache.get(key);
       if (existing) cache.delete(key);
       if (existing && clock.now() < existing.expires) {
         cache.set(key, existing);
-        if (cell.value.state.fact !== existing.fact) {
-          publish(key, existing.fact);
+        if (
+          cell.value.state.fact !== existing.fact ||
+          cell.value.state.status !== "ready"
+        ) {
+          publish(key, existing.fact, "ready");
         }
-      } else demand(key, sessionID, path);
+      } else {
+        if (cell.value.state.status === "failed") {
+          publish(key, undefined, "pending");
+        }
+        demand(key, sessionID, path);
+      }
       const owned = cell;
       let released = false;
       return Object.assign(
@@ -220,6 +274,12 @@ function batchCache<
             ? owned.value.state.fact
             : policy.unsupported,
         {
+          status: (): FileFactStatus =>
+            lifetime.state.stopped
+              ? "failed"
+              : supported()
+              ? owned.value.state.status
+              : "ready",
           release() {
             if (released) return;
             released = true;
@@ -232,7 +292,7 @@ function batchCache<
       const key = keyFor(sessionID, path);
       cache.delete(key);
       inFlight.delete(key);
-      publish(key, undefined);
+      publish(key, undefined, "pending");
       if (cells.has(key)) demand(key, sessionID, path);
     },
     failed(sessionID: string, path: string) {
@@ -241,8 +301,16 @@ function batchCache<
       const current = cells.get(key)?.value.state.fact;
       if (!current || !policy.retryable?.(current)) return;
       cache.delete(key);
-      publish(key, undefined);
+      publish(key, undefined, "pending");
       demand(key, sessionID, path, true);
+    },
+    reconnect() {
+      if (!supported()) return;
+      for (const [key, cell] of cells) {
+        if (cell.value.state.status !== "failed") continue;
+        publish(key, undefined, "pending");
+        demand(key, cell.sessionID, cell.path);
+      }
     },
     stop() {
       lifetime.update((draft) => {

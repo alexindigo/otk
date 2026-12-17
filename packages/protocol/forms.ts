@@ -104,3 +104,14 @@ export function formAnswer(value: unknown): FormAnswer {
   }
   return result;
 }
+
+/** Decide whether an incoming forms.pending frame is newer than or equal to the last applied revision. */
+export function shouldApplyFormsPendingRevision(
+  lastRevision: number | undefined,
+  incomingRevision: number | undefined,
+): boolean {
+  if (incomingRevision === undefined || lastRevision === undefined) {
+    return true;
+  }
+  return incomingRevision >= lastRevision;
+}

@@ -169,12 +169,67 @@ export function externalProviderView(
   };
 }
 
+export interface ProviderWatchSubscription {
+  ensure(): Promise<boolean>;
+  isSettled(): boolean;
+  dispose(): void;
+}
+
+/** Own a re-subscribable providers.watch lease that settles registration before initial reads. */
+export function createProviderWatchSubscription(
+  startWatch: () => { result: Promise<unknown>; release(): void },
+  signal: AbortSignal,
+  onFailure: (cause: unknown) => void,
+): ProviderWatchSubscription {
+  let active: { result: Promise<unknown>; release(): void } | undefined;
+  let ready: Promise<boolean> | undefined;
+  let failed = false;
+  let settled = false;
+  function ensure(): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
+    if (!active || failed) {
+      active?.release();
+      failed = false;
+      settled = false;
+      const lease = active = startWatch();
+      ready = lease.result.then(
+        () => {
+          if (active === lease) settled = true;
+          return true;
+        },
+        (cause) => {
+          if (active === lease) {
+            failed = true;
+            settled = false;
+            active = undefined;
+            ready = undefined;
+          }
+          if (!signal.aborted) onFailure(cause);
+          return false;
+        },
+      );
+    }
+    return ready!;
+  }
+  return {
+    ensure,
+    isSettled: () => settled && !failed && active !== undefined,
+    dispose() {
+      active?.release();
+      active = undefined;
+      ready = undefined;
+      settled = false;
+    },
+  };
+}
+
 function createProviderList(
   rpc: Rpc,
   target: ProviderLocation & ProviderInstanceSelector,
   factory: StateFactory,
   fail: ReportFailure,
   unavailable?: string,
+  onWatchReady?: (ensure: (() => Promise<boolean>) | undefined) => void,
 ): ProviderList {
   const store = factory<{ current: ProviderListState }>({
     current: unavailable
@@ -186,13 +241,19 @@ function createProviderList(
       s.current = state;
     });
   const controller = new AbortController();
-  const watch = unavailable ? undefined : rpc.start(
-    "providers.watch",
-    target.instance === undefined ? {} : { instance: target.instance },
+  const watch = unavailable ? undefined : createProviderWatchSubscription(
+    () =>
+      rpc.start(
+        "providers.watch",
+        target.instance === undefined ? {} : { instance: target.instance },
+      ),
+    controller.signal,
+    (cause) => fail("providers.watch", cause),
   );
-  void watch?.result.catch((cause) => {
-    if (!controller.signal.aborted) fail("providers.watch", cause);
-  });
+  if (watch) {
+    onWatchReady?.(() => watch.ensure());
+    void watch.ensure();
+  }
   function snapshot() {
     const state = store.state.current;
     return state.tag === "ready"
@@ -213,6 +274,10 @@ function createProviderList(
       const before = store.state.current;
       if (notify && before.tag !== "first-loading") {
         publish({ tag: "refreshing", lastGood });
+      }
+      if (watch && !watch.isSettled()) {
+        await watch.ensure();
+        if (controller.signal.aborted) return;
       }
       let rows: ProviderIntegration[];
       try {
@@ -263,7 +328,8 @@ function createProviderList(
     },
     dispose() {
       controller.abort();
-      watch?.release();
+      watch?.dispose();
+      onWatchReady?.(undefined);
     },
   };
 }
@@ -662,6 +728,7 @@ function createProviderTools(
   factory: StateFactory,
   target: ProviderInstanceSelector,
   supported: boolean,
+  waitForWatch?: () => Promise<boolean> | undefined,
 ): ProviderTools {
   const controller = new AbortController();
   const store = factory({ rows: [] as ExternalToolRow[] });
@@ -671,6 +738,10 @@ function createProviderTools(
     async refresh() {
       if (!supported || controller.signal.aborted) return;
       const request = ++serial;
+      if (waitForWatch) {
+        await waitForWatch();
+        if (request !== serial || controller.signal.aborted) return;
+      }
       try {
         const rows = await rpc.call(
           "providers.tools",
@@ -723,6 +794,7 @@ export function createProviderControls(
       },
     }));
   };
+  let activeWatchReady: (() => Promise<boolean>) | undefined;
   return {
     tools: () =>
       createProviderTools(
@@ -730,6 +802,7 @@ export function createProviderControls(
         factory,
         toolScope,
         context.externalTools === true && !context.unavailable,
+        () => activeWatchReady?.(),
       ),
     refreshTool,
     list: (target) =>
@@ -739,6 +812,9 @@ export function createProviderControls(
         factory,
         report(),
         context.unavailable,
+        (ensure) => {
+          activeWatchReady = ensure;
+        },
       ),
     signIn: (target, changed, label, external) =>
       createProviderSignIn(

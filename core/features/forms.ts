@@ -66,6 +66,7 @@ export class FormsFeature implements FrameSource {
   #owners = new Map<string, Partition>();
   #listeners = new Set<(frame: ServerFrame) => void>();
   #controller = new AbortController();
+  #revision = 0;
   constructor(
     capability: FormsCapability | undefined,
     readonly diagnostic: (error: unknown) => void,
@@ -94,6 +95,9 @@ export class FormsFeature implements FrameSource {
     partition.stop = capability.watch(() => {
       void this.#refresh(partition).catch(this.diagnostic);
     });
+    if (partition.ready) {
+      void this.#refresh(partition).catch(this.diagnostic);
+    }
   }
   instanceConnection(instance: string, state: HarnessState): void {
     const partition = this.#owners.get(instance);
@@ -107,6 +111,7 @@ export class FormsFeature implements FrameSource {
         ...row,
         fresh: false,
       }));
+      this.#revision++;
       this.#publish();
     }
   }
@@ -126,6 +131,7 @@ export class FormsFeature implements FrameSource {
       partition.requests = owner && this.handles
         ? requests.map((request) => this.handles!.form(owner, request))
         : requests;
+      this.#revision++;
       this.#publish();
     } catch (error) {
       if (this.#controller.signal.aborted || version !== partition.version) {
@@ -138,6 +144,7 @@ export class FormsFeature implements FrameSource {
   #snapshot(): Extract<ServerFrame, { t: "forms.pending" }> {
     return {
       t: "forms.pending",
+      revision: this.#revision,
       requests: [...this.#owners.values()].flatMap((owner) => owner.requests),
     };
   }
