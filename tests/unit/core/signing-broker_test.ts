@@ -9,6 +9,7 @@ import {
   answerSigningRequest,
   chooseSigningKey,
   containerSshAuthScope,
+  resolveBrokerSigningPolicy,
   resolveHostPublicKeyFingerprint,
   resolveHostSshTarget,
   signingProject,
@@ -43,6 +44,50 @@ Deno.test("new checkouts inherit the container program, or server default for pr
     kind: "default",
     id: "",
   });
+});
+
+Deno.test("broker policy uses the resolved project policy before the instance scope", () => {
+  const scope = { kind: "program", id: "work-program" } as const;
+  const program = {
+    source: scope,
+    key: { holderID: "local", fingerprint: "SHA256:program" },
+  };
+  const project = {
+    source: { kind: "project", id: "assigned" } as const,
+    key: { holderID: "local", fingerprint: "SHA256:project" },
+  };
+  const fallback = {
+    source: { kind: "default", id: "" } as const,
+    key: { holderID: "local", fingerprint: "SHA256:default" },
+  };
+  const policy = {
+    desired(id: string) {
+      if (id === "assigned") return project;
+      if (id === "inherited") return fallback;
+    },
+    desiredScope(actual: typeof scope) {
+      assertEquals(actual, scope);
+      return program;
+    },
+  };
+  assertEquals(resolveBrokerSigningPolicy("assigned", scope, policy), project);
+  assertEquals(
+    resolveBrokerSigningPolicy("inherited", scope, policy),
+    fallback,
+  );
+  assertEquals(
+    resolveBrokerSigningPolicy("unassigned", scope, policy),
+    program,
+  );
+  assertEquals(resolveBrokerSigningPolicy(undefined, scope, policy), program);
+  assertEquals(
+    resolveBrokerSigningPolicy("unassigned", undefined, policy),
+    undefined,
+  );
+  assertEquals(
+    resolveBrokerSigningPolicy(undefined, scope, { desired: policy.desired }),
+    undefined,
+  );
 });
 
 Deno.test("SSH destination lookup passes only a validated destination to host ssh -G", async () => {
@@ -97,9 +142,12 @@ Deno.test("SSH auth uses the admitted checkout policy or, for new projects, the 
   };
   const calls: unknown[] = [];
   const policy = {
-    project: ({ root }: { root: string }) =>
-      root === "/work/registered" ? "registered" : undefined,
+    project: ({ root }: { root: string }) => {
+      if (root === "/work/discovered") return "discovered";
+      return root === "/work/registered" ? "registered" : undefined;
+    },
     desired(project: string) {
+      if (project === "discovered") return undefined;
       return { source: { kind: "project" as const, id: project }, key: refA };
     },
     desiredScope(actual: typeof scope) {
@@ -197,12 +245,14 @@ Deno.test("SSH auth uses the admitted checkout policy or, for new projects, the 
   for (const cwd of ["/outside", "/work/symlink", "/work/escaped"]) {
     assertEquals((await auth(cwd, "aur-atmosphera")).includes("outside"), true);
   }
+  assertEquals(await auth("/work/discovered", "aur-atmosphera"), reply(b));
   assertEquals(calls, [
     { ref: refA, data: a, flags: 0, purpose: "ssh-userauth" },
     { ref: refB, data: b, flags: 0, purpose: "ssh-userauth" },
     { ref: refA, data: a, flags: 0, purpose: "ssh-userauth" },
     { ref: refA, data: a, flags: 0, purpose: "ssh-userauth" },
     { ref: refA, data: a, flags: 0, purpose: "ssh-userauth" },
+    { ref: refB, data: b, flags: 0, purpose: "ssh-userauth" },
   ]);
 });
 
@@ -401,6 +451,107 @@ Deno.test("signing and default key requests both refuse a checkout with no effec
       })).text(),
       "error\nno OTK signing key selected for /work/main\n",
     );
+  }
+});
+
+Deno.test("signing and default key requests fall back to the instance program only for admitted checkouts", async (t) => {
+  const programKey = ed25519KeyBlob(11);
+  const projectKey = ed25519KeyBlob(22);
+  const programRef = {
+    holderID: "local",
+    fingerprint: await fingerprint(programKey),
+  };
+  const projectRef = {
+    holderID: "local",
+    fingerprint: await fingerprint(projectKey),
+  };
+  const scope = { kind: "program", id: "work-program" } as const;
+  const profile = {
+    directory: { path: "/broker", async validate() {} },
+    mounts: ["/work"],
+    scope,
+  };
+  const policy = {
+    project({ root }: { root: string }) {
+      if (root === "/work/discovered") return "discovered";
+      return root === "/work/assigned" ? "assigned" : undefined;
+    },
+    desired(project: string) {
+      if (project !== "assigned") return undefined;
+      return {
+        source: { kind: "project" as const, id: project },
+        key: projectRef,
+      };
+    },
+    desiredScope(actual: typeof scope) {
+      assertEquals(actual, scope);
+      return { source: scope, key: programRef };
+    },
+    pin(ref: typeof programRef) {
+      if (ref.fingerprint === programRef.fingerprint) return programKey;
+      if (ref.fingerprint === projectRef.fingerprint) return projectKey;
+    },
+    sign(ref: typeof programRef) {
+      return Promise.resolve(new TextEncoder().encode(ref.fingerprint));
+    },
+  };
+  for (const operation of ["sign", "key"]) {
+    for (
+      const [name, root, expected, useProfileScope] of [
+        ["unregistered", "/work/new", programKey, true],
+        ["discovered but unassigned", "/work/discovered", programKey, true],
+        ["explicit project key", "/work/assigned", projectKey, true],
+        [
+          "outside the mounts",
+          "/outside/repo",
+          "Signing checkout is outside this instance's mounts",
+          true,
+        ],
+        [
+          "unregistered on host",
+          "/work/new",
+          "Unknown signing checkout",
+          false,
+        ],
+      ] as const
+    ) {
+      await t.step(`${operation}: ${name}`, async () => {
+        const query = new URLSearchParams({
+          root,
+          common: `${root}/.git`,
+          fingerprint: "default",
+        });
+        const response = await answerSigningRequest(
+          new Request(`http://otk-signing/${operation}?${query}`),
+          useProfileScope ? profile : { directory: profile.directory },
+          policy,
+          async function open(key, sign, purpose) {
+            assertEquals(operation, "sign");
+            assertEquals(purpose, "sshsig");
+            if (typeof expected === "string") {
+              throw new Error("must not open an agent for a refused checkout");
+            }
+            assertEquals(key, expected);
+            assertEquals(
+              new TextDecoder().decode(await sign(key, 0)),
+              await fingerprint(expected),
+            );
+            return "a-0123456789";
+          },
+          {
+            realPath: (path) => Promise.resolve(path),
+            observedCommon: (root) => Promise.resolve(`${root}/.git`),
+          },
+        );
+        const prefix = operation === "sign" ? "sign\na-0123456789" : "key";
+        assertEquals(
+          await response.text(),
+          typeof expected === "string"
+            ? `error\n${expected}\n`
+            : `${prefix}\nssh-ed25519 ${encodeBase64(expected)}\n`,
+        );
+      });
+    }
   }
 });
 
