@@ -23,6 +23,7 @@ export default function FeedbackStatus(props: {
   compact?: boolean;
   summaryOnly?: boolean;
   fullReason?: boolean;
+  signal?: boolean;
   time?: number;
   placement?: "record" | "field";
   subgrid?: boolean;
@@ -69,6 +70,7 @@ export default function FeedbackStatus(props: {
               compact={props.compact}
               summaryOnly={props.summaryOnly}
               fullReason={props.fullReason}
+              signal={props.signal}
               focusHome={() => frame?.focus({ preventScroll: true })}
               time={props.time}
               placement={props.placement}
