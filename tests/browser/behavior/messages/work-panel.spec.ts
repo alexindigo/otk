@@ -99,9 +99,13 @@ test(
     await expect(strip).toHaveAccessibleName(
       `Work log: 1 action. ${latestAction}`,
     );
-    // Tab from the preceding prompt control rather than focusing the strip directly.
+    // Tab from the preceding prompt control through the Variant C spine stops
+    // until the reply's Work log strip receives focus.
     await page.locator(".otk-user-meta button").last().focus();
-    await page.keyboard.press("Tab");
+    for (let step = 0; step < 8; step++) {
+      await page.keyboard.press("Tab");
+      if (await strip.evaluate((el) => document.activeElement === el)) break;
+    }
     await expect(strip).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(identity(page)).toContainText(latestPrompt);

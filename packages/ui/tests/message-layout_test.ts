@@ -9,6 +9,7 @@ import {
   messageFrames,
   messageLayoutRole,
   partFrames,
+  partGroupHasNext,
 } from "../components/message-layout.ts";
 import { workRuns } from "../components/work-log.ts";
 import { createTranscriptProjection } from "@otk/client";
@@ -322,4 +323,16 @@ Deno.test("group position reuse is limited to a wholesale replacement", () => {
     groupAtPosition(previous, 0, "new", true, new Set(["kept"])),
     "new",
   );
+});
+
+Deno.test("partGroupHasNext marks every non-last prose group without sibling selectors", () => {
+  assertEquals(partGroupHasNext([], "a"), false);
+  assertEquals(partGroupHasNext([{ id: "a" }], "a"), false);
+  const two = [{ id: "a" }, { id: "b" }];
+  assertEquals(partGroupHasNext(two, "a"), true);
+  assertEquals(partGroupHasNext(two, "b"), false);
+  const three = [{ id: "a" }, { id: "b" }, { id: "c" }];
+  assertEquals(partGroupHasNext(three, "a"), true);
+  assertEquals(partGroupHasNext(three, "b"), true);
+  assertEquals(partGroupHasNext(three, "c"), false);
 });

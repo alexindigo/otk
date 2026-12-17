@@ -1,0 +1,809 @@
+{
+  "issue": "2.325",
+  "frames": {
+    "composer-agent@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            837,
+            330,
+            39,
+            12
+          ],
+          [
+            372,
+            270,
+            729,
+            60
+          ],
+          [
+            372,
+            342,
+            729,
+            54
+          ],
+          [
+            372,
+            330,
+            465,
+            12
+          ],
+          [
+            876,
+            330,
+            225,
+            12
+          ]
+        ]
+      }
+    },
+    "composer-draft@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            837,
+            330,
+            39,
+            12
+          ],
+          [
+            372,
+            270,
+            729,
+            60
+          ],
+          [
+            372,
+            342,
+            729,
+            54
+          ],
+          [
+            372,
+            330,
+            465,
+            12
+          ],
+          [
+            876,
+            330,
+            225,
+            12
+          ]
+        ]
+      }
+    },
+    "composer-model@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            837,
+            330,
+            39,
+            12
+          ],
+          [
+            372,
+            270,
+            729,
+            60
+          ],
+          [
+            372,
+            342,
+            729,
+            54
+          ],
+          [
+            372,
+            330,
+            465,
+            12
+          ],
+          [
+            876,
+            330,
+            225,
+            12
+          ]
+        ]
+      }
+    },
+    "composer-variant@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            837,
+            330,
+            39,
+            12
+          ],
+          [
+            372,
+            270,
+            729,
+            60
+          ],
+          [
+            372,
+            342,
+            729,
+            54
+          ],
+          [
+            372,
+            330,
+            465,
+            12
+          ],
+          [
+            876,
+            330,
+            225,
+            12
+          ]
+        ]
+      }
+    },
+    "cta-terminal-run@1280": {
+      "primary-cta": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            942,
+            414,
+            78,
+            36
+          ],
+          [
+            372,
+            242,
+            356,
+            49
+          ]
+        ]
+      }
+    },
+    "discovered-working@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            837,
+            330,
+            39,
+            12
+          ],
+          [
+            372,
+            270,
+            729,
+            60
+          ],
+          [
+            372,
+            342,
+            729,
+            54
+          ],
+          [
+            372,
+            330,
+            465,
+            12
+          ],
+          [
+            876,
+            330,
+            225,
+            12
+          ]
+        ]
+      }
+    },
+    "discovered-working@600": {
+      "header-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            391,
+            61,
+            39,
+            12
+          ],
+          [
+            72,
+            294,
+            451,
+            150
+          ]
+        ]
+      }
+    },
+    "form-dock@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track."
+      },
+      "transcript": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track."
+      }
+    },
+    "image-dialog@1280": {
+      "image-dialog": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            313,
+            0,
+            654,
+            710
+          ],
+          [
+            272,
+            274,
+            41,
+            119
+          ]
+        ]
+      }
+    },
+    "panel-activity@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            737,
+            330,
+            39,
+            12
+          ],
+          [
+            272,
+            270,
+            657,
+            60
+          ],
+          [
+            272,
+            342,
+            657,
+            54
+          ],
+          [
+            272,
+            330,
+            465,
+            12
+          ],
+          [
+            776,
+            330,
+            153,
+            12
+          ]
+        ]
+      }
+    },
+    "panel-images-agent@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            737,
+            330,
+            39,
+            12
+          ],
+          [
+            272,
+            270,
+            657,
+            60
+          ],
+          [
+            272,
+            342,
+            657,
+            54
+          ],
+          [
+            272,
+            330,
+            465,
+            12
+          ],
+          [
+            776,
+            330,
+            153,
+            12
+          ]
+        ]
+      }
+    },
+    "panel-images-yours@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            737,
+            330,
+            39,
+            12
+          ],
+          [
+            272,
+            270,
+            657,
+            60
+          ],
+          [
+            272,
+            342,
+            657,
+            54
+          ],
+          [
+            272,
+            330,
+            465,
+            12
+          ],
+          [
+            776,
+            330,
+            153,
+            12
+          ]
+        ]
+      }
+    },
+    "panel-sessions@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            737,
+            330,
+            39,
+            12
+          ],
+          [
+            272,
+            270,
+            657,
+            60
+          ],
+          [
+            272,
+            342,
+            657,
+            54
+          ],
+          [
+            272,
+            330,
+            465,
+            12
+          ],
+          [
+            776,
+            330,
+            153,
+            12
+          ]
+        ]
+      }
+    },
+    "panel-timeline@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            737,
+            330,
+            39,
+            12
+          ],
+          [
+            272,
+            270,
+            657,
+            60
+          ],
+          [
+            272,
+            342,
+            657,
+            54
+          ],
+          [
+            272,
+            330,
+            465,
+            12
+          ],
+          [
+            776,
+            330,
+            153,
+            12
+          ]
+        ]
+      }
+    },
+    "panel-work-collapsed@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            737,
+            330,
+            39,
+            12
+          ],
+          [
+            272,
+            270,
+            657,
+            60
+          ],
+          [
+            272,
+            342,
+            657,
+            54
+          ],
+          [
+            272,
+            330,
+            465,
+            12
+          ],
+          [
+            776,
+            330,
+            153,
+            12
+          ]
+        ]
+      }
+    },
+    "panel-work-expanded@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            737,
+            330,
+            39,
+            12
+          ],
+          [
+            272,
+            270,
+            657,
+            60
+          ],
+          [
+            272,
+            342,
+            657,
+            54
+          ],
+          [
+            272,
+            330,
+            465,
+            12
+          ],
+          [
+            776,
+            330,
+            153,
+            12
+          ]
+        ]
+      }
+    },
+    "permission-dock@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            837,
+            330,
+            39,
+            12
+          ],
+          [
+            372,
+            270,
+            729,
+            60
+          ],
+          [
+            372,
+            342,
+            729,
+            54
+          ],
+          [
+            372,
+            330,
+            465,
+            12
+          ],
+          [
+            876,
+            330,
+            225,
+            12
+          ]
+        ]
+      }
+    },
+    "permission-hidden@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            837,
+            330,
+            39,
+            12
+          ],
+          [
+            372,
+            270,
+            729,
+            60
+          ],
+          [
+            372,
+            342,
+            729,
+            54
+          ],
+          [
+            372,
+            330,
+            465,
+            12
+          ],
+          [
+            876,
+            330,
+            225,
+            12
+          ]
+        ]
+      }
+    },
+    "permission-hidden@600": {
+      "header-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            391,
+            61,
+            39,
+            12
+          ],
+          [
+            72,
+            294,
+            451,
+            150
+          ]
+        ]
+      }
+    },
+    "question-answered-native@1280": {
+      "transcript": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track."
+      }
+    },
+    "question-answered-native@600": {
+      "transcript": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track."
+      }
+    },
+    "question-answered@1280": {
+      "transcript": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track."
+      }
+    },
+    "question-answered@600": {
+      "transcript": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track."
+      }
+    },
+    "recovered-retry@1280": {
+      "reply-footer": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            372,
+            268,
+            736,
+            193
+          ],
+          [
+            372,
+            245,
+            235,
+            23
+          ]
+        ]
+      }
+    },
+    "recovered-retry@600": {
+      "reply-footer": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            72,
+            268,
+            456,
+            193
+          ],
+          [
+            72,
+            245,
+            235,
+            23
+          ]
+        ]
+      }
+    },
+    "run-failed@1280": {
+      "reply-footer": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            372,
+            261,
+            736,
+            160
+          ],
+          [
+            372,
+            245,
+            273,
+            13
+          ]
+        ]
+      }
+    },
+    "run-failed@600": {
+      "reply-footer": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            72,
+            261,
+            456,
+            160
+          ],
+          [
+            72,
+            245,
+            273,
+            13
+          ]
+        ]
+      }
+    },
+    "terminal-dock@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            837,
+            306,
+            39,
+            12
+          ],
+          [
+            372,
+            110,
+            736,
+            196
+          ],
+          [
+            372,
+            318,
+            736,
+            8
+          ],
+          [
+            372,
+            306,
+            465,
+            12
+          ],
+          [
+            876,
+            306,
+            232,
+            12
+          ]
+        ]
+      }
+    },
+    "transcript-compaction@1280": {
+      "transcript": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track."
+      }
+    },
+    "transcript-compaction@600": {
+      "transcript": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track."
+      }
+    },
+    "transcript-error@1280": {
+      "reply-footer": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track."
+      },
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track."
+      },
+      "transcript": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track."
+      }
+    },
+    "transcript-reply@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track."
+      },
+      "transcript": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track."
+      }
+    },
+    "transcript-running@1280": {
+      "reply-token-count": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track."
+      },
+      "transcript": {
+        "expect": "Adding the Variant C left-side interactive turn-path spine and tool milestone chips shifts assistant reply content right by the spine track.",
+        "rects": [
+          [
+            248,
+            110,
+            984,
+            220
+          ],
+          [
+            248,
+            342,
+            984,
+            248
+          ],
+          [
+            248,
+            330,
+            589,
+            12
+          ],
+          [
+            876,
+            330,
+            356,
+            12
+          ],
+          [
+            408,
+            590,
+            693,
+            12
+          ]
+        ]
+      }
+    }
+  }
+}

@@ -55,3 +55,6 @@
   grid-template-columns: minmax(0, 1fr);
   align-items: start;
 }
+.otk-message-part-group.has-next {
+  margin-bottom: var(--space-3);
+}

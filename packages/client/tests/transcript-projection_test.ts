@@ -6,7 +6,12 @@ import {
 } from "@std/assert";
 import type { AssistantMessage, Message } from "@otk/protocol";
 import { pendingMessage } from "../pending-send.ts";
-import { createTranscriptProjection } from "../transcript-projection.ts";
+import {
+  createTranscriptProjection,
+  isSameTurnContinuationContext,
+  partitionReplyRuns,
+  replyKey,
+} from "../transcript-projection.ts";
 import { createTranscript } from "../transcript.ts";
 import { SidecarConnection } from "../connection.ts";
 import { createEntityStateStore } from "../entity-state.ts";
@@ -925,4 +930,123 @@ Deno.test("stored busy deferrals never become records; a genuine refusal stays",
     projection.messages().map(({ id }) => id).sort(),
     [refusal.id, nativeBusy.id].sort(),
   );
+});
+
+Deno.test("contiguous reply partitioning keeps chronological order across context rows while keeping same-turn retry continuations intact", () => {
+  const prompt: Message = {
+    id: "p1",
+    sessionID: "tstv1-s",
+    role: "user",
+    time: { created: 1 },
+    parts: [],
+  };
+  const helperFinished: Message = {
+    id: "syn1",
+    sessionID: "tstv1-s",
+    role: "context",
+    time: { created: 3 },
+    parts: [{
+      kind: "external",
+      id: "syn1:record",
+      name: "fixture/synthetic",
+      activity: {
+        kindLabel: "Subagent result",
+        summary: {
+          kind: "subagent",
+          noun: "helper finished",
+          plural: "helpers finished",
+        },
+        title: "finished",
+        layout: "row",
+        category: "delegation",
+        tone: "normal",
+      },
+    }],
+  };
+  const retryContinuation: Message = {
+    id: "syn_retry",
+    sessionID: "tstv1-s",
+    role: "context",
+    time: { created: 3 },
+    parts: [{
+      kind: "external",
+      id: "syn_retry:record",
+      name: "fixture/synthetic",
+      activity: {
+        kindLabel: "Context",
+        summary: {
+          kind: "context",
+          noun: "context record",
+          plural: "context records",
+        },
+        title: "Context sent to model",
+        layout: "row",
+        category: "outgoing",
+        direction: "outgoing",
+        tone: "normal",
+      },
+    }],
+  };
+  assertEquals(isSameTurnContinuationContext(helperFinished), false);
+  assertEquals(isSameTurnContinuationContext(retryContinuation), true);
+
+  const a1 = step("a1", "p1", 2);
+  const a2 = step("a2", "p1", 4);
+  const byID: Record<string, Message> = {
+    p1: prompt,
+    a1,
+    syn1: helperFinished,
+    syn_retry: retryContinuation,
+    a2,
+  };
+  assertEquals(
+    partitionReplyRuns(
+      "reply:p1",
+      ["a1", "syn1", "a2"],
+      (id) => byID[id],
+      replyKey,
+    ),
+    [
+      { key: "reply:p1", ids: ["a1"] },
+      { key: "reply:p1:1", ids: ["a2"] },
+    ],
+  );
+  assertEquals(
+    partitionReplyRuns(
+      "reply:p1",
+      ["a1", "syn_retry", "a2"],
+      (id) => byID[id],
+      replyKey,
+    ),
+    [{ key: "reply:p1", ids: ["a1", "a2"] }],
+  );
+
+  // Live insert + removal of an intervening context boundary splits and merges cleanly.
+  const projection = createTranscriptProjection();
+  projection.reset([prompt, a1, a2]);
+  assertEquals(projection.state.records.keys, ["p1", "reply:p1"]);
+  projection.apply({ op: "message.upsert", message: helperFinished });
+  assertEquals(projection.state.records.keys, [
+    "p1",
+    "reply:p1",
+    "activity:syn1",
+    "reply:p1:1",
+  ]);
+  assertEquals(projection.state.repliesByID["reply:p1"].messageIDs, ["a1"]);
+  assertEquals(projection.state.repliesByID["reply:p1:1"].messageIDs, ["a2"]);
+  projection.apply({ op: "message.remove", messageID: "syn1" });
+  assertEquals(projection.state.records.keys, ["p1", "reply:p1"]);
+  assertEquals(projection.state.repliesByID["reply:p1"].messageIDs, [
+    "a1",
+    "a2",
+  ]);
+
+  // Same-turn outgoing retry continuation keeps both attempts in one reply.
+  const retryProjection = createTranscriptProjection();
+  retryProjection.reset([prompt, a1, retryContinuation, a2]);
+  assertEquals(retryProjection.state.repliesByID["reply:p1"].messageIDs, [
+    "a1",
+    "a2",
+  ]);
+  assertEquals(retryProjection.state.repliesByID["reply:p1:1"], undefined);
 });

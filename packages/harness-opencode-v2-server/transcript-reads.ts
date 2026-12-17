@@ -49,6 +49,13 @@ import {
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { timingEvidence } from "./turn-timing.ts";
 import { mapMessage } from "./classify.ts";
+import {
+  isSyntheticTurnAnchorSource,
+  isTurnAnchorMessage,
+  syntheticSourceFromMetadata,
+  turnAnchorSQL,
+  type TurnAnchorSyntheticSource,
+} from "./turn-anchor.ts";
 
 type NativeModel = NonNullable<SelectionFact["model"]> & { provider: string };
 type LatestPrompt = Pick<SelectionFact, "agent" | "variant"> & {
@@ -65,6 +72,7 @@ type UsageMessage = Omit<UsageCallFact, "cost" | "timing" | "model"> & {
 
 export interface NativeTranscriptMetadata {
   prompt?: LatestPrompt;
+  turnAnchor?: string;
   boundaries: ReplyRangeFact[];
   questionTurns?: readonly ReturnType<typeof questionTurnBoundaries>[number][];
   cutoffCreated?: number;
@@ -74,6 +82,7 @@ export interface ScalarMessage {
   images?: DigestImageFact[];
   id: string;
   type: NativeMessage["type"];
+  syntheticSource?: TurnAnchorSyntheticSource;
   seq: number;
   created: number;
   completed?: number;
@@ -133,10 +142,14 @@ export function scalarMessage(
   replyTo?: string,
 ): ScalarMessage {
   const model = "model" in raw && raw.model ? raw.model : undefined;
+  const syntheticSource = raw.type === "synthetic"
+    ? syntheticSourceFromMetadata(raw.metadata)
+    : undefined;
   const result: ScalarMessage = {
     images: nativeImageFacts(raw),
     id: raw.id,
     type: raw.type,
+    ...(syntheticSource ? { syntheticSource } : {}),
     seq,
     created: millis(raw.time.created),
     completed: "completed" in raw.time && raw.time.completed != null
@@ -222,8 +235,10 @@ export function factsFrom(
     if (row.type === "model-switched") {
       model = row.model;
     }
-    if (row.type === "user") {
+    if (isTurnAnchorMessage(row)) {
       replyTo = row.id;
+    }
+    if (row.type === "user") {
       prompt = {
         id: row.id,
         agent,
@@ -331,6 +346,7 @@ export function factsFrom(
     ...(questionTurns.length ? { questionSteps } : {}),
     metadata: {
       prompt,
+      ...(replyTo ? { turnAnchor: replyTo } : {}),
       ...(questionTurns.length ? { questionTurns } : {}),
       boundaries: [...boundaries.values()].filter((b) =>
         wanted.some((id) =>
@@ -499,7 +515,10 @@ export class TranscriptReads {
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.model') AS model,
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.cost') AS cost,
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.tokens') AS tokens,
-      (SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND u.type='user' AND u.seq<m.seq ORDER BY u.seq DESC LIMIT 1) AS turn_id
+      CASE WHEN m.type='synthetic' AND json_valid(data) THEN json_extract(data,'$.metadata.source') ELSE NULL END AS synthetic_source,
+      (SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND ${
+      turnAnchorSQL("u")
+    } AND u.seq<m.seq ORDER BY u.seq DESC LIMIT 1) AS turn_id
       FROM session_message m WHERE session_id=? AND ${
       only === undefined ? "seq<?" : "id IN (SELECT value FROM json_each(?))"
     } AND seq>? ORDER BY seq DESC LIMIT ?`)
@@ -514,10 +533,14 @@ export class TranscriptReads {
     const images = sqlImageFacts(sql, sessionID, rows.map((r) => String(r.id)));
     return rows.map((r) => {
       const model = r.model ? record(JSON.parse(String(r.model))) : {};
+      const syntheticSource = isSyntheticTurnAnchorSource(r.synthetic_source)
+        ? r.synthetic_source
+        : undefined;
       const row: ScalarMessage = {
         images: images.get(String(r.id)),
         id: String(r.id),
         type: r.type as NativeMessage["type"],
+        ...(syntheticSource ? { syntheticSource } : {}),
         seq: Number(r.seq),
         created: r.native_created == null
           ? Number(r.time_created)
@@ -737,14 +760,22 @@ export class TranscriptReads {
     const latest = sql.prepare(
       "SELECT id,seq FROM session_message WHERE session_id=? AND type='user' AND seq<? ORDER BY seq DESC LIMIT 1",
     ).get(sid, end);
+    const latestAnchor = sql.prepare(
+      `SELECT id FROM session_message m WHERE m.session_id=? AND ${
+        turnAnchorSQL("m")
+      } AND m.seq<? ORDER BY m.seq DESC LIMIT 1`,
+    ).get(sid, end);
     const wanted = [
       ...new Set([...input.messages, ...(latest ? [String(latest.id)] : [])]),
     ];
     const rows = sql.prepare(`SELECT id,type,seq,
       ${this.#migrationSQL(sql)} AS migrated,
+      CASE WHEN m.type='synthetic' AND json_valid(data) THEN json_extract(data,'$.metadata.source') ELSE NULL END AS synthetic_source,
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.outcome') AS outcome,
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.time.completed') AS completed,
-      (SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND u.type='user' AND u.seq<=m.seq ORDER BY u.seq DESC LIMIT 1) AS user_id,
+      (SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND ${
+      turnAnchorSQL("u")
+    } AND u.seq<=m.seq ORDER BY u.seq DESC LIMIT 1) AS turn_id,
       (SELECT json_extract(CASE WHEN json_valid(a.data) THEN a.data ELSE '{}' END,'$.agent') FROM session_message a WHERE a.session_id=m.session_id AND a.type='agent-switched' AND a.seq<=m.seq ORDER BY a.seq DESC LIMIT 1) AS agent,
       (SELECT json_extract(CASE WHEN json_valid(a.data) THEN a.data ELSE '{}' END,'$.model') FROM session_message a WHERE a.session_id=m.session_id AND a.type='model-switched' AND a.seq<=m.seq ORDER BY a.seq DESC LIMIT 1) AS model,
       (SELECT json_object('agent',json_extract(a.data,'$.agent'),'model',json_extract(a.data,'$.model')) FROM session_message a WHERE a.session_id=m.session_id AND a.type='assistant' AND a.seq>m.seq AND a.seq<? AND a.seq<COALESCE((SELECT MIN(u.seq) FROM session_message u WHERE u.session_id=m.session_id AND u.type='user' AND u.seq>m.seq),9223372036854775807) AND json_valid(a.data) ORDER BY a.seq LIMIT 1) AS following
@@ -781,7 +812,7 @@ export class TranscriptReads {
         replyTo: row.type === "assistant" || row.type === "idle"
           ? (row.type === "idle" && row.outcome === "failed"
             ? this.#pendingInput(sql, sid, Number(row.seq))
-            : undefined) ?? text(row.user_id)
+            : undefined) ?? text(row.turn_id)
           : undefined,
         agent: resolved.agent,
         model: resolved.model,
@@ -795,7 +826,10 @@ export class TranscriptReads {
             c.replyTo ? [c.replyTo] : []
           ),
           ...rows.filter((r) =>
-            r.type === "user" && input.messages.includes(String(r.id))
+            isTurnAnchorMessage({
+              type: String(r.type),
+              syntheticSource: r.synthetic_source,
+            }) && input.messages.includes(String(r.id))
           ).map((r) => String(r.id)),
         ],
       ),
@@ -807,7 +841,9 @@ export class TranscriptReads {
       if (!user) continue;
       const start = Number(user.seq);
       const next = sql.prepare(
-        "SELECT MIN(seq) AS seq FROM session_message WHERE session_id=? AND type='user' AND seq>?",
+        `SELECT MIN(seq) AS seq FROM session_message u WHERE u.session_id=? AND ${
+          turnAnchorSQL("u")
+        } AND u.seq>?`,
       ).get(sid, start);
       const limit = Math.min(end, next?.seq == null ? end : Number(next.seq));
       const first = sql.prepare(
@@ -863,6 +899,7 @@ export class TranscriptReads {
             variant: activeModel?.variant,
           }
           : undefined,
+        ...(latestAnchor?.id ? { turnAnchor: String(latestAnchor.id) } : {}),
         boundaries,
         cutoffCreated: cutoff ? Number(cutoff.time_created) : undefined,
       },
@@ -1069,7 +1106,7 @@ export async function readNativeUsage(
     let currentTurn: string | undefined;
     let settled = false;
     for (const row of all) {
-      if (row.type === "user") {
+      if (isTurnAnchorMessage(row)) {
         if (currentTurn === turnID) settled = true;
         currentTurn = row.id;
       } else if (currentTurn === turnID) {

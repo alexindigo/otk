@@ -146,6 +146,15 @@ export function groupAtPosition(
   return replaced && at && !used.has(at.id) ? at.id : id;
 }
 
+/** True when a prose part group has a following group inside the same frame,
+ * safe under ContentWindow virtualization without sibling CSS selectors. */
+export function partGroupHasNext(
+  groups: readonly { id: string }[],
+  id: string,
+): boolean {
+  return groups.length > 1 && groups.at(-1)?.id !== id;
+}
+
 export function createMessageLayout() {
   let state: MessageLayout = {
     frames: [],
