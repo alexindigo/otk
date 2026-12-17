@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import type { Call, Process } from "@otk/contract";
-import { acpArgv, agyArgv, checkDependencies } from "../profile.ts";
+import { acpArgv, agyArgv, checkDependencies, modelsArgv } from "../profile.ts";
 
 Deno.test("ACP launch uses the owned profile and passes only the existing sign-in environment", async function testPrivateProfileLaunch() {
   const home = await Deno.makeTempDir({
@@ -101,18 +101,21 @@ for (
     ["GEMINI_HOME", 'pathlib.Path(os.environ["GEMINI_HOME"])'],
   ]
 ) {
-  Deno.test(`Antigravity probe and ACP see login credentials written via ${location}`, async function testLoginAndProbe() {
+  Deno.test(`Antigravity probe, models, and ACP see credentials written via ${location}`, async function testLoginAndReads() {
     const home = await Deno.makeTempDir({
       dir: Deno.env.get("TMPDIR"),
       prefix: "agy-signin-",
     });
-    async function run([program, ...args]: readonly [string, ...string[]]) {
-      const output = await new Deno.Command(program, {
+    function execute([program, ...args]: readonly [string, ...string[]]) {
+      return new Deno.Command(program, {
         args,
         clearEnv: true,
         env: { PATH: `${home}:/usr/bin:/bin`, HOME: home },
       }).output();
-      const decoder = new TextDecoder();
+    }
+    const decoder = new TextDecoder();
+    async function run(argv: readonly [string, ...string[]]) {
+      const output = await execute(argv);
       assert(output.success, decoder.decode(output.stderr));
       return decoder.decode(output.stdout).trim();
     }
@@ -126,6 +129,24 @@ token = (${profile}) / 'antigravity-cli' / 'antigravity-oauth-token'
 if sys.argv[1:] == ['acp', '--login']:
     token.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     token.write_text('fixture')
+elif sys.argv[1:] == ['models']:
+    assert os.environ['AGY_ACP_FORCE_FILE_STORAGE'] == '1'
+    assert os.environ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'] == 'true'
+    assert os.environ['AGY_CLI_DISABLE_AUTO_UPDATE'] == 'true'
+    assert sys.stdin.read() == ''
+    scratch = pathlib.Path.home()
+    assert scratch == pathlib.Path.cwd() == pathlib.Path(os.environ['TMPDIR'])
+    assert scratch.name.startswith('models-')
+    if not token.is_file():
+        print('partial\\tPartial stdout')
+        sys.exit('Sign in required')
+    assert token.read_text() == 'fixture'
+    assert token.stat().st_mode & 0o777 == 0o400
+    token.chmod(0o600)
+    token.write_text('changed scratch credential')
+    print('gemini-4-neon-high\\tGemini 4 Neon (High)')
+    print('orchestrator\\tOrchestrator (Neon)')
+    print('Loading models...', file=sys.stderr)
 elif sys.argv[1:] in (['usage', '--json'], ['acp']):
     if not token.is_file() or token.read_text() != 'fixture':
         sys.exit('Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.')
@@ -136,7 +157,28 @@ else:
         { mode: 0o700 },
       );
       assertEquals(await run(agyArgv("probe", home)), "signed-out");
+      const signedOut = await execute(modelsArgv(home));
+      assertEquals(signedOut.code, 1);
+      assertEquals(signedOut.stdout.byteLength, 0);
+      assertEquals(signedOut.stderr.byteLength, 0);
+      await assertRejects(
+        () => Deno.stat(`${home}/.otk-antigravity/profile`),
+        Deno.errors.NotFound,
+      );
       await run(agyArgv("login", home));
+      const models = await execute(modelsArgv(home));
+      assert(models.success);
+      assertEquals(
+        decoder.decode(models.stdout),
+        "gemini-4-neon-high\tGemini 4 Neon (High)\norchestrator\tOrchestrator (Neon)\n",
+      );
+      assertEquals(models.stderr.byteLength, 0);
+      assertEquals(
+        await Deno.readTextFile(
+          `${home}/.otk-antigravity/profile/.gemini/antigravity-cli/antigravity-oauth-token`,
+        ),
+        "fixture",
+      );
       assertEquals(await run(agyArgv("probe", home)), "signed-in");
       await run(acpArgv(home));
       await assertRejects(
@@ -149,20 +191,23 @@ else:
   });
 }
 
-Deno.test("Antigravity probe has no artificial timeout and cleans up child and scratch dir on SIGTERM", async function testProbeSigtermCleanup() {
-  const home = await Deno.makeTempDir({
-    dir: Deno.env.get("TMPDIR"),
-    prefix: "agy-sigterm-",
-  });
-  try {
-    const [command, flag, script, ...rest] = agyArgv("probe", home);
-    assertEquals([command, flag, ...rest], ["python3", "-c", "probe", home]);
-    assertEquals(script.includes("timeout="), false);
+for (const action of ["probe", "models"] as const) {
+  Deno.test(`Antigravity ${action} has no artificial timeout and cleans up child and scratch dir on SIGTERM`, async function testSigtermCleanup() {
+    const home = await Deno.makeTempDir({
+      dir: Deno.env.get("TMPDIR"),
+      prefix: "agy-sigterm-",
+    });
+    try {
+      const [command, flag, script, ...rest] = action === "probe"
+        ? agyArgv(action, home)
+        : modelsArgv(home);
+      assertEquals([command, flag, ...rest], ["python3", "-c", action, home]);
+      assertEquals(script.includes("timeout="), false);
 
-    const marker = `${home}/child.pid`;
-    await Deno.writeTextFile(
-      `${home}/agy`,
-      `#!/usr/bin/python3
+      const marker = `${home}/child.pid`;
+      await Deno.writeTextFile(
+        `${home}/agy`,
+        `#!/usr/bin/python3
 import os, signal
 tmp = ${JSON.stringify(`${marker}.tmp`)}
 with open(tmp, 'w') as fh:
@@ -170,55 +215,56 @@ with open(tmp, 'w') as fh:
 os.replace(tmp, ${JSON.stringify(marker)})
 signal.pause()
 `,
-      { mode: 0o700 },
-    );
+        { mode: 0o700 },
+      );
 
-    const watcher = Deno.watchFs(home);
-    const child = new Deno.Command(command, {
-      args: [flag, script, ...rest],
-      clearEnv: true,
-      env: { PATH: `${home}:/usr/bin:/bin`, HOME: home },
-      stdin: "null",
-      stdout: "piped",
-      stderr: "piped",
-    }).spawn();
+      const watcher = Deno.watchFs(home);
+      const child = new Deno.Command(command, {
+        args: [flag, script, ...rest],
+        clearEnv: true,
+        env: { PATH: `${home}:/usr/bin:/bin`, HOME: home },
+        stdin: "null",
+        stdout: "piped",
+        stderr: "piped",
+      }).spawn();
 
-    let childPid: number | undefined;
-    try {
-      for await (const _event of watcher) {
-        try {
-          childPid = Number((await Deno.readTextFile(marker)).trim());
-          break;
-        } catch (error) {
-          if (!(error instanceof Deno.errors.NotFound)) throw error;
+      let childPid: number | undefined;
+      try {
+        for await (const _event of watcher) {
+          try {
+            childPid = Number((await Deno.readTextFile(marker)).trim());
+            break;
+          } catch (error) {
+            if (!(error instanceof Deno.errors.NotFound)) throw error;
+          }
         }
+      } finally {
+        watcher.close();
       }
+      assert(childPid !== undefined && Number.isInteger(childPid));
+
+      child.kill("SIGTERM");
+      const output = await child.output();
+      assertEquals(output.code, 143);
+
+      const remaining: string[] = [];
+      for await (const entry of Deno.readDir(`${home}/.otk-antigravity`)) {
+        if (entry.name.startsWith(`${action}-`)) remaining.push(entry.name);
+      }
+      assertEquals(remaining, []);
+      const nativeDead = await new Deno.Command("python3", {
+        args: [
+          "-c",
+          "import os, sys\ntry:\n os.kill(int(sys.argv[1]), 0)\nexcept ProcessLookupError:\n sys.exit(0)\nsys.exit(1)\n",
+          String(childPid),
+        ],
+        stdin: "null",
+        stdout: "null",
+        stderr: "null",
+      }).output();
+      assert(nativeDead.success);
     } finally {
-      watcher.close();
+      await Deno.remove(home, { recursive: true });
     }
-    assert(childPid !== undefined && Number.isInteger(childPid));
-
-    child.kill("SIGTERM");
-    const output = await child.output();
-    assertEquals(output.code, 143);
-
-    const remaining: string[] = [];
-    for await (const entry of Deno.readDir(`${home}/.otk-antigravity`)) {
-      if (entry.name.startsWith("probe-")) remaining.push(entry.name);
-    }
-    assertEquals(remaining, []);
-    const probeDead = await new Deno.Command("python3", {
-      args: [
-        "-c",
-        "import os, sys\ntry:\n os.kill(int(sys.argv[1]), 0)\nexcept ProcessLookupError:\n sys.exit(0)\nsys.exit(1)\n",
-        String(childPid),
-      ],
-      stdin: "null",
-      stdout: "null",
-      stderr: "null",
-    }).output();
-    assert(probeDead.success);
-  } finally {
-    await Deno.remove(home, { recursive: true });
-  }
-});
+  });
+}

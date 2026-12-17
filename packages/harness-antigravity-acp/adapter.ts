@@ -47,8 +47,10 @@ import {
   configCatalog,
   configCatalogEqual,
   directoryAgentCatalog,
+  mergeCliModels,
   mergeConfigCatalog,
   modelCatalog,
+  parseCliModels,
   parseConfigCatalog,
   provider,
   selection,
@@ -57,7 +59,7 @@ import {
 import { nativeList, session, sessionPage } from "./sessions.ts";
 import { permissionRequest, permissionResponse } from "./permissions.ts";
 import { promptBlocks, Transcript } from "./transcript.ts";
-import { acpArgv, checkDependencies } from "./profile.ts";
+import { acpArgv, checkDependencies, modelsArgv } from "./profile.ts";
 
 type SessionState = {
   value: SessionFact;
@@ -95,6 +97,11 @@ export class AntigravityAdapter implements Adapter {
   #cachedConfig?: ConfigCatalog;
   #cachedLoaded = false;
   #cachedLoad?: Promise<void>;
+  #cliModelsRun?: {
+    controller: AbortController;
+    signal: AbortSignal;
+    done: Promise<void>;
+  };
   #availability: "connecting" | "connected" | "auth-unavailable" = "connecting";
   #bootstrapped = false;
 
@@ -253,6 +260,7 @@ export class AntigravityAdapter implements Adapter {
 
   #reportConnected() {
     if (this.#availability === "connected") return;
+    const signedIn = this.#availability === "auth-unavailable";
     this.#availability = "connected";
     this.context.report.status({
       state: "connected",
@@ -271,11 +279,13 @@ export class AntigravityAdapter implements Adapter {
         bootstrapped: true,
       });
     }
+    if (signedIn) void this.#fetchCliModels();
   }
 
   #reportAuthUnavailable() {
     if (this.#availability === "auth-unavailable") return;
     this.#availability = "auth-unavailable";
+    this.#cliModelsRun?.controller.abort();
     this.context.report.status({
       state: "unavailable",
       problem: PROVIDER_AUTH_PROBLEM,
@@ -306,6 +316,7 @@ export class AntigravityAdapter implements Adapter {
 
   async stop(): Promise<StopResult> {
     const life = this.#life, peer = this.#peer;
+    const cliModelsRun = this.#cliModelsRun;
     this.#life = undefined;
     this.#peer = undefined;
     this.#native = undefined;
@@ -321,9 +332,10 @@ export class AntigravityAdapter implements Adapter {
     this.#cachedConfig = undefined;
     this.#cachedLoaded = false;
     this.#cachedLoad = undefined;
+    this.#cliModelsRun = undefined;
     this.#generation = crypto.randomUUID();
     life?.abort();
-    await peer?.close();
+    await Promise.all([peer?.close(), cliModelsRun?.done]);
     return {};
   }
 
@@ -609,6 +621,61 @@ export class AntigravityAdapter implements Adapter {
     this.context.report.status({ changed: ["catalogs.directory"] });
   }
 
+  async #fetchCliModels(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    const { home, process } = this.#environment?.facets ?? {};
+    if (this.#availability !== "connected" || !home || !process) return;
+
+    let run = this.#cliModelsRun;
+    if (!run) {
+      const controller = new AbortController();
+      const source = signal
+        ? AbortSignal.any([controller.signal, signal])
+        : controller.signal;
+      const call = { signal: this.#signal(source, false) };
+      const done = Promise.resolve().then(async () => {
+        const { handle } = await process.run(
+          { argv: modelsArgv(home.path) },
+          call,
+        );
+        const { stdout, stderr } = await process.output({ handle }, call);
+        const [output] = await Promise.all([
+          new Response(stdout).text(),
+          stderr.pipeTo(new WritableStream()),
+        ]);
+        call.signal.throwIfAborted();
+        // The process facet has no exit code. The helper writes only on success.
+        const catalog = parseCliModels(output);
+        if (catalog) {
+          this.#observeConfig(mergeCliModels(this.#cachedConfig, catalog));
+        }
+      }).catch(() => {
+        if (!call.signal.aborted) {
+          this.context.log({ text: "Could not read Antigravity CLI models." });
+        }
+      }).finally(() => {
+        if (this.#cliModelsRun?.done === done) this.#cliModelsRun = undefined;
+      });
+      run = this.#cliModelsRun = { controller, signal: call.signal, done };
+    }
+
+    // A caller joining existing work can leave without cancelling the owner.
+    if (signal) {
+      const cancelled = Promise.withResolvers<never>();
+      const cancel = () => cancelled.reject(signal.reason);
+      signal.addEventListener("abort", cancel, { once: true });
+      try {
+        await Promise.race([run.done, cancelled.promise]);
+        signal.throwIfAborted();
+      } finally {
+        signal.removeEventListener("abort", cancel);
+      }
+    } else {
+      await run.done;
+    }
+    if (run.signal.aborted) await this.#fetchCliModels(signal);
+  }
+
   async #watchDirectoryCatalog(
     signal: AbortSignal,
   ): Promise<DirectoryCatalogWatchResult> {
@@ -624,6 +691,7 @@ export class AntigravityAdapter implements Adapter {
         },
       };
     }
+    if (!this.#cachedConfig?.model?.values.length) void this.#fetchCliModels();
     return {
       paths: { style: "posix" },
       values: {
@@ -643,6 +711,10 @@ export class AntigravityAdapter implements Adapter {
     signal.throwIfAborted();
     if (input.intent !== "warm" && input.intent !== "consumer") return {};
     await this.#ensureCachedCatalog(signal);
+    if (!this.#cachedConfig?.model?.values.length) {
+      if (input.intent === "consumer") await this.#fetchCliModels(signal);
+      else void this.#fetchCliModels();
+    }
     return {};
   }
 
@@ -651,6 +723,7 @@ export class AntigravityAdapter implements Adapter {
   ): Promise<DirectoryCatalogRefreshResult> {
     signal.throwIfAborted();
     await this.#ensureCachedCatalog(signal);
+    await this.#fetchCliModels(signal);
     return {};
   }
 

@@ -20,7 +20,9 @@ import {
   configCatalog,
   configCatalogEqual,
   directoryAgentCatalog,
+  mergeCliModels,
   mergeConfigCatalog,
+  parseCliModels,
   parseConfigCatalog,
   serializeConfigCatalog,
 } from "../catalogs.ts";
@@ -224,7 +226,32 @@ function memoryStorage(initial = new Map<string, unknown>()): {
   return { storage, entries };
 }
 
-function fixture(peer: ReturnType<typeof fake>, storage?: Storage) {
+function cliProcess(stdout: () => string | Promise<string>) {
+  const calls: string[][] = [];
+  const process: Pick<Process, "run" | "output"> = {
+    run({ argv }, { signal }) {
+      signal.throwIfAborted();
+      const [program, flag, , action, path] = argv;
+      calls.push([program, flag, action, path]);
+      return Promise.resolve({ handle: "models" });
+    },
+    async output({ handle }, { signal }) {
+      assertEquals(handle, "models");
+      signal.throwIfAborted();
+      return {
+        stdout: new Response(await stdout()).body!,
+        stderr: new Response("Loading models...").body!,
+      };
+    },
+  };
+  return { process, calls };
+}
+
+function fixture(
+  peer: ReturnType<typeof fake>,
+  storage?: Storage,
+  cli?: Pick<Process, "run" | "output">,
+) {
   const ingress = new TranscriptPublication({
     replayops: 128,
     replaybytes: 64 * 1024,
@@ -259,12 +286,12 @@ function fixture(peer: ReturnType<typeof fake>, storage?: Storage) {
     return Promise.reject(new Error("Unexpected fake process operation"));
   }
   const process: Process = {
-    run: unexpectedProcessCall,
+    run: cli?.run ?? unexpectedProcessCall,
     spawn: unexpectedProcessCall,
     adopt: unexpectedProcessCall,
     state: unexpectedProcessCall,
     signal: unexpectedProcessCall,
-    output: unexpectedProcessCall,
+    output: cli?.output ?? unexpectedProcessCall,
     owned: unexpectedProcessCall,
     env: unexpectedProcessCall,
     pipe: peer.pipe,
@@ -617,6 +644,56 @@ Deno.test("ACP directory catalog helpers merge, serialize, parse, compare, and m
   );
 });
 
+Deno.test("ACP CLI model parser trims TSV, skips malformed rows, and keeps the first name per ID", () => {
+  const stdout = [
+    "",
+    "Loading models...",
+    " \tMissing ID",
+    "missing-name\t ",
+    "extra\tcolumn\tignored",
+    " first\t First model \r",
+    "first\tDuplicate",
+    "second\tSecond model",
+  ].join("\n");
+  const values = [
+    { id: "first", name: "First model" },
+    { id: "second", name: "Second model" },
+  ];
+  assertEquals(parseCliModels(stdout, "native-option", "second"), {
+    model: { configId: "native-option", selected: "second", values },
+    mode: undefined,
+  });
+  assertEquals(parseCliModels(stdout, undefined, "missing"), {
+    model: { configId: "model", values },
+    mode: undefined,
+  });
+  assertEquals(parseCliModels("\nNot signed in\r\n\t\n"), undefined);
+});
+
+Deno.test("ACP CLI model merge preserves native controls and only retains a selection that is still offered", () => {
+  const previous = configCatalog({ configOptions: nativeConfig });
+  const fresh = parseCliModels(
+    "fixture-base\tRenamed model\nnew\tNew model\n",
+  )!;
+  assertEquals(mergeCliModels(undefined, fresh), fresh);
+  assertEquals(mergeCliModels(previous, fresh), {
+    model: {
+      configId: "selected-model",
+      selected: "fixture-base",
+      values: fresh.model!.values,
+    },
+    mode: previous.mode,
+  });
+  const replacement = parseCliModels("new\tNew model\n")!;
+  assertEquals(mergeCliModels(previous, replacement), {
+    model: {
+      configId: "selected-model",
+      values: replacement.model!.values,
+    },
+    mode: previous.mode,
+  });
+});
+
 Deno.test("ACP catalogs.directory serves cached configOptions from storage without session/new probes and retains capability across updates", async () => {
   const store = memoryStorage();
   const peer = fake();
@@ -707,9 +784,157 @@ Deno.test("ACP catalogs.directory serves cached configOptions from storage witho
   }
 });
 
-Deno.test("ACP catalogs.directory reports quiet unavailable when signed out and transitions to ready on sign-in", async () => {
+type HostedCatalogs = NonNullable<
+  ReturnType<typeof fixture>["adapter"]["capabilities"]["catalogs"]
+>;
+type DirectoryCatalog = Awaited<ReturnType<HostedCatalogs["watch"]>>;
+
+function directoryModelIDs(value: DirectoryCatalog): string[] {
+  return value.values.models?.value?.providers.flatMap((provider) =>
+    provider.models.map((model) => model.id)
+  ) ?? [];
+}
+
+Deno.test("ACP discovers draft models before the first native session and shares the in-flight CLI read", async () => {
+  const peer = fake(), store = memoryStorage();
+  const stdout = Promise.withResolvers<string>();
+  const cli = cliProcess(() => stdout.promise);
+  const f = fixture(peer, store.storage, cli.process);
+  const controller = new AbortController();
+  await f.adapter.core.start(f.sink);
+  try {
+    const catalogs = f.adapter.capabilities.catalogs!;
+    const updated = Promise.withResolvers<DirectoryCatalog>();
+    const initial = await catalogs.watch(directory, (value) => {
+      if (directoryModelIDs(value).length) updated.resolve(value);
+    }, controller.signal);
+    assertEquals(directoryModelIDs(initial), []);
+    assertEquals(cli.calls, [["python3", "-c", "models", home]]);
+
+    const abandoned = new AbortController();
+    const cancelled = assertRejects(
+      () => catalogs.refresh(directory, abandoned.signal, ["models"]),
+      DOMException,
+    );
+    await Promise.resolve();
+    abandoned.abort();
+    await cancelled;
+
+    const demand = catalogs.demand(
+      directory,
+      { kinds: ["models"], intent: "consumer" },
+      controller.signal,
+    );
+    const refresh = catalogs.refresh(directory, controller.signal, ["models"]);
+    stdout.resolve("fixture-base\tFixture model\nfixture-new\tNew model\n");
+    await Promise.all([demand, refresh]);
+    assertEquals(cli.calls.length, 1);
+    assertEquals(directoryModelIDs(await updated.promise), [
+      "fixture-base",
+      "fixture-new",
+    ]);
+    assertEquals(store.entries.get("catalogs.directory.config"), {
+      model: {
+        configId: "model",
+        values: [
+          { id: "fixture-base", name: "Fixture model" },
+          { id: "fixture-new", name: "New model" },
+        ],
+      },
+    });
+    assertEquals(peer.methods, ["initialize", "session/list"]);
+  } finally {
+    stdout.resolve("");
+    controller.abort();
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP consumer demand discovers models without a watch", async () => {
+  const peer = fake(), store = memoryStorage();
+  const cli = cliProcess(() => "fixture-base\tFixture model\n");
+  const f = fixture(peer, store.storage, cli.process);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.capabilities.catalogs!.demand(directory, {
+      kinds: ["models"],
+      intent: "consumer",
+    });
+    assertEquals(cli.calls, [["python3", "-c", "models", home]]);
+    assertEquals(store.entries.get("catalogs.directory.config"), {
+      model: {
+        configId: "model",
+        values: [{ id: "fixture-base", name: "Fixture model" }],
+      },
+    });
+    assertEquals(peer.methods, ["initialize", "session/list"]);
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP refresh replaces cached free-tier models and publishes all 14 Team Standard choices", async () => {
+  const free = {
+    id: "gemini-4-hydrogen-high",
+    name: "Gemini 4 Hydrogen (High)",
+  };
+  const mode = {
+    configId: "selected-mode",
+    selected: "ode",
+    values: [{ id: "ode", name: "Ode" }],
+  };
+  const cached = {
+    configId: "selected-model",
+    selected: free.id,
+    values: [free],
+  };
+  const key = "catalogs.directory.config";
+  const store = memoryStorage(new Map([[key, { model: cached, mode }]]));
+  const models = [
+    free,
+    { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+    { id: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
+    { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+    ...Array.from({ length: 10 }, (_, i) => ({
+      id: `team-fixture-${i + 1}`,
+      name: `Team fixture ${i + 1}`,
+    })),
+  ];
+  const cli = cliProcess(() =>
+    models.map(({ id, name }) => `${id}\t${name}\n`).join("")
+  );
+  const peer = fake(), f = fixture(peer, store.storage, cli.process);
+  const controller = new AbortController();
+  await f.adapter.core.start(f.sink);
+  try {
+    const catalogs = f.adapter.capabilities.catalogs!;
+    const updated = Promise.withResolvers<DirectoryCatalog>();
+    const initial = await catalogs.watch(directory, (value) => {
+      if (directoryModelIDs(value).length > 1) updated.resolve(value);
+    }, controller.signal);
+    assertEquals(directoryModelIDs(initial), [free.id]);
+    assertEquals(cli.calls, []);
+
+    await catalogs.refresh(directory, controller.signal, ["models"]);
+    assertEquals(cli.calls, [["python3", "-c", "models", home]]);
+    assertEquals(store.entries.get(key), {
+      model: { ...cached, values: models },
+      mode,
+    });
+    const latest = await updated.promise;
+    assertEquals(directoryModelIDs(latest), models.map(({ id }) => id));
+    assertEquals(latest.values.agents?.value, initial.values.agents?.value);
+    assertEquals(peer.methods, ["initialize", "session/list"]);
+  } finally {
+    controller.abort();
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP catalogs.directory reports quiet unavailable when signed out and fetches models on sign-in", async () => {
   const peer = fake(true);
-  const f = fixture(peer);
+  const cli = cliProcess(() => "fixture-base\tFixture model\n");
+  const f = fixture(peer, undefined, cli.process);
   await f.adapter.core.start(f.sink);
   const controller = new AbortController();
   try {
@@ -724,16 +949,26 @@ Deno.test("ACP catalogs.directory reports quiet unavailable when signed out and 
     assertEquals(signedOut.values.agents?.failure, undefined);
     assertEquals(f.errors, []);
     assertEquals(peer.methods.includes("session/new"), false);
+    assertEquals(cli.calls, []);
 
     peer.setSignedOut(false);
     await f.adapter.core.listSessions({ directory });
+    assertEquals(cli.calls, [["python3", "-c", "models", home]]);
+    await f.adapter.capabilities.catalogs!.demand(
+      directory,
+      { kinds: ["models"], intent: "consumer" },
+      controller.signal,
+    );
     const signedIn = await f.adapter.capabilities.catalogs!.watch(
       directory,
       () => {},
       controller.signal,
     );
     assertEquals(signedIn.values.models?.state, "ready");
+    assertEquals(directoryModelIDs(signedIn), ["fixture-base"]);
     assertEquals(signedIn.values.agents?.state, "ready");
+    assertEquals(cli.calls.length, 1);
+    assertEquals(peer.methods.includes("session/new"), false);
     assertEquals(f.errors, []);
   } finally {
     controller.abort();
