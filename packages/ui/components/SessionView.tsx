@@ -27,6 +27,8 @@ import type {
 import Message, { type MessageControl } from "./Message.tsx";
 import SessionBoundary from "./SessionBoundary.tsx";
 import ActivityGroup from "./ActivityGroup.tsx";
+import { TurnPathMilestone } from "./TurnPath.tsx";
+import { projectMilestoneStop } from "./turn-path.ts";
 import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
 import { draftHasInput, recordKindDisclosure } from "@otk/client";
@@ -426,44 +428,60 @@ export default function SessionView(props: {
           }
         >
           {(group) => (
-            <RecordKinds
-              items={group().children ?? []}
-              identity={group().key}
-              label="Background records"
-              members={(child) => child.members}
-              prefs={props.prefs}
-              activity={(child) => {
-                const reply = projection().repliesByID[child.members[0]];
-                const part = reply?.message.parts[0];
-                return reply?.message.parts.length === 1 && !reply.pending &&
-                    part?.kind === "external" &&
-                    !part.failure
-                  ? part.activity
-                  : undefined;
-              }}
-              render={(visible, meta) => (
-                <ActivityGroup
-                  admitted
-                  group={group()}
-                  onOpenChild={props.onOpenChild}
+            <Show
+              when={projectMilestoneStop(group(), projection().repliesByID)}
+              fallback={
+                <RecordKinds
+                  items={group().children ?? []}
+                  identity={group().key}
+                  label="Background records"
+                  members={(child) => child.members}
                   prefs={props.prefs}
-                  meta={meta}
-                  breakouts={() => (
-                    <RecordList
-                      items={group().breakouts ?? []}
-                      key={(id) => id}
-                      scope={group().key}
-                      control={(control) => recordWindow(group().key, control)}
-                      revision={(id) =>
-                        projection().repliesByID[id]?.revision ?? 0}
-                      outgoing={group().direction === "outgoing"}
-                      render={(id) => one(id())}
+                  activity={(child) => {
+                    const reply = projection().repliesByID[child.members[0]];
+                    const part = reply?.message.parts[0];
+                    return reply?.message.parts.length === 1 &&
+                        !reply.pending &&
+                        part?.kind === "external" &&
+                        !part.failure
+                      ? part.activity
+                      : undefined;
+                  }}
+                  render={(visible, meta) => (
+                    <ActivityGroup
+                      admitted
+                      group={group()}
+                      onOpenChild={props.onOpenChild}
+                      prefs={props.prefs}
+                      meta={meta}
+                      breakouts={() => (
+                        <RecordList
+                          items={group().breakouts ?? []}
+                          key={(id) => id}
+                          scope={group().key}
+                          control={(control) =>
+                            recordWindow(group().key, control)}
+                          revision={(id) =>
+                            projection().repliesByID[id]?.revision ?? 0}
+                          outgoing={group().direction === "outgoing"}
+                          render={(id) => one(id())}
+                        />
+                      )}
+                      body={() => renderRecords(group, one, visible)}
                     />
                   )}
-                  body={() => renderRecords(group, one, visible)}
+                />
+              }
+            >
+              {(stop) => (
+                <TurnPathMilestone
+                  groupKey={group().key}
+                  members={group().members}
+                  stop={stop()}
+                  onOpenChild={props.onOpenChild}
                 />
               )}
-            />
+            </Show>
           )}
         </Show>
       }

@@ -55,6 +55,8 @@ import { replyCopyTarget, reportAction } from "../features/content-target.ts";
 import { bindReplyCopy } from "../features/reply-copy.ts";
 import { promptView as historyPromptView } from "@otk/client";
 import PromptBubble from "./PromptBubble.tsx";
+import TurnPath, { TurnPathChipStop, TurnPathRow } from "./TurnPath.tsx";
+import { projectReplyTurnPath } from "./turn-path.ts";
 export interface MessageControl {
   reveal(): void;
   revealFooter(): Promise<void>;
@@ -356,39 +358,22 @@ export default function Message(
   const runLine = () => (
     <ReplyRunStatus status={props.runStatus} openWork={props.openRunWork} />
   );
-  return (
-    <ContentIdentityProvider value={identity()}>
-      <article
-        ref={[
-          (element) => {
-            article = element;
-          },
-          contextTarget(() => {
-            const kind = props.readOnly
-              ? "saved-message"
-              : prompt()
-              ? "prompt"
-              : "reply";
-            if (kind === "reply") copy.prepare();
-            return { kind, data: target() };
-          }),
-        ]}
-        class={["otk-message", {
-          "otk-user-message": userBubble(),
-        }]}
-        onPointerEnter={copy.prepare}
-        onFocusIn={copy.prepare}
-        data-message={props.message.id}
-        role={props.articleLabel ? "article" : undefined}
-        aria-label={props.articleLabel}
-        data-role={props.message.role}
-        data-send-state={promptBubble()?.sendState === "failed"
-          ? "failed"
-          : props.send?.phase}
-        data-send-key={props.send?.intent.key}
-        aria-description={promptBubble()?.description}
-        tabindex="-1"
-      >
+  const turnPath = createMemo(() =>
+    assistant()
+      ? projectReplyTurnPath({
+        ownerID: props.ownerID ?? props.message.id,
+        segments: segments(),
+        runs: props.work?.runs.runs,
+        showWorkStrip: !!props.work?.runs.showStrip,
+        workSummary: props.work?.runs.summary,
+        workActionText: props.work?.runs.actionText,
+        replyPreview: text(),
+      })
+      : undefined
+  );
+  function MessageBody(): Element {
+    return (
+      <>
         <For each={frames()} keyed={(frame) => frame.id}>
           {(frame) => (
             <div
@@ -492,6 +477,74 @@ export default function Message(
               : { kind: "pending", text: "Refreshing response..." }}
           />
         </Show>
+      </>
+    );
+  }
+  return (
+    <ContentIdentityProvider value={identity()}>
+      <article
+        ref={[
+          (element) => {
+            article = element;
+          },
+          contextTarget(() => {
+            const kind = props.readOnly
+              ? "saved-message"
+              : prompt()
+              ? "prompt"
+              : "reply";
+            if (kind === "reply") copy.prepare();
+            return { kind, data: target() };
+          }),
+        ]}
+        class={["otk-message", {
+          "otk-user-message": userBubble(),
+        }]}
+        onPointerEnter={copy.prepare}
+        onFocusIn={copy.prepare}
+        data-message={props.message.id}
+        role={props.articleLabel ? "article" : undefined}
+        aria-label={props.articleLabel}
+        data-role={props.message.role}
+        data-send-state={promptBubble()?.sendState === "failed"
+          ? "failed"
+          : props.send?.phase}
+        data-send-key={props.send?.intent.key}
+        aria-description={promptBubble()?.description}
+        tabindex="-1"
+      >
+        <Show when={turnPath()} fallback={<MessageBody />}>
+          {(path) => (
+            <TurnPath>
+              <For each={path().before} keyed={(stop) => stop.id}>
+                {(stop, index) => (
+                  <TurnPathChipStop
+                    stop={stop()}
+                    first={index() === 0}
+                    onOpenChild={props.onOpenChild}
+                  />
+                )}
+              </For>
+              <TurnPathRow
+                kind="reply"
+                stop={path().reply}
+                first={path().before.length === 0}
+                last={path().after.length === 0 && !path().end}
+              >
+                <MessageBody />
+              </TurnPathRow>
+              <For each={path().after} keyed={(stop) => stop.id}>
+                {(stop, index) => (
+                  <TurnPathChipStop
+                    stop={stop()}
+                    last={!path().end && index() === path().after.length - 1}
+                    onOpenChild={props.onOpenChild}
+                  />
+                )}
+              </For>
+            </TurnPath>
+          )}
+        </Show>
         <Show when={promptBubble()}>
           {(view) => (
             <PromptBubble
@@ -528,140 +581,150 @@ export default function Message(
                   footerControl = control;
                 }}
                 render={() => (
-                  <div class="otk-reply-end">
-                    {runLine()}
-                    <Show
-                      when={props.work?.runs.showStrip &&
-                        props.work}
-                    >
-                      {(work) => (
-                        <>
-                          <WorkStrip
-                            runs={work().runs}
-                            shown={work().shown}
-                            action={(run) => work().action(run)}
-                            onFeedback={(outcome) => work().onFeedback(outcome)}
-                          />
-                          <For
-                            each={work().runs.failed}
-                            keyed={(run) => run.key}
-                          >
-                            {(run) => {
-                              const show = () => {
-                                const port = work();
-                                reportAction(
-                                  port.action(run().key),
-                                  port.onFeedback,
-                                )();
-                              };
-                              return (
-                                <Show
-                                  when={run().repeatedFailure}
-                                  fallback={
-                                    <FeedbackStatus
-                                      feedback={workFailureFeedback(
-                                        run(),
-                                        show,
-                                      )}
-                                      summaryOnly
-                                    />
-                                  }
-                                >
-                                  {(failure) => (
-                                    <InlineWorkFailureGroup
-                                      run={run()}
-                                      failure={failure()}
-                                      action={
-                                        <ActionButton
-                                          action={work().action(run().key)}
-                                          class="otk-work-failure-show"
-                                          title="Show in Work log"
-                                          onFeedback={(outcome) =>
-                                            work().onFeedback(outcome)}
-                                        >
-                                          Show in Work log
-                                        </ActionButton>
-                                      }
-                                    />
-                                  )}
-                                </Show>
-                              );
-                            }}
-                          </For>
-                        </>
-                      )}
-                    </Show>
-                    <MessageFooter
-                      whole
-                      completion={props.completion}
-                      leading={
-                        <Show when={agents().leading}>
-                          {replySource}
-                        </Show>
-                      }
-                      ref={sourceRegion(() => props.lastID ?? props.message.id)}
-                      at={outcomeAt()}
-                      actions={!props.readOnly
-                        ? { kind: "reply", target: target() }
-                        : undefined}
-                      duration={
-                        <Show
-                          when={presentation().time?.timing ||
-                            presentation().time?.fallback}
-                        >
-                          <TimeValue
-                            class="otk-turn-time"
-                            value={messageTimeValue(presentation().time)}
-                          />
-                        </Show>
-                      }
-                    >
-                      <span>
-                        {message().model.provider}/{message().model.model}
-                      </span>
-                      <Show when={presentation().usage}>
-                        {(usage) => (
-                          <MetaItem
-                            rank={2}
-                            compactInPlace
-                            required={!!props.openUsage}
-                          >
-                            <TurnUsage
-                              usage={usage()}
-                              detail={() => props.usage}
-                              error={props.usageError}
-                              open={props.openUsage}
-                              control={(control) => {
-                                usageControl = control;
-                              }}
-                              showCost={props.prefs.showCost}
+                  <TurnPathRow
+                    kind="end"
+                    stop={turnPath()?.end}
+                    last
+                    onBeadClick={props.openRunWork}
+                  >
+                    <div class="otk-reply-end">
+                      {runLine()}
+                      <Show
+                        when={props.work?.runs.showStrip &&
+                          props.work}
+                      >
+                        {(work) => (
+                          <>
+                            <WorkStrip
+                              runs={work().runs}
+                              shown={work().shown}
+                              action={(run) => work().action(run)}
+                              onFeedback={(outcome) =>
+                                work().onFeedback(outcome)}
                             />
-                          </MetaItem>
+                            <For
+                              each={work().runs.failed}
+                              keyed={(run) => run.key}
+                            >
+                              {(run) => {
+                                const show = () => {
+                                  const port = work();
+                                  reportAction(
+                                    port.action(run().key),
+                                    port.onFeedback,
+                                  )();
+                                };
+                                return (
+                                  <Show
+                                    when={run().repeatedFailure}
+                                    fallback={
+                                      <FeedbackStatus
+                                        feedback={workFailureFeedback(
+                                          run(),
+                                          show,
+                                        )}
+                                        summaryOnly
+                                      />
+                                    }
+                                  >
+                                    {(failure) => (
+                                      <InlineWorkFailureGroup
+                                        run={run()}
+                                        failure={failure()}
+                                        action={
+                                          <ActionButton
+                                            action={work().action(run().key)}
+                                            class="otk-work-failure-show"
+                                            title="Show in Work log"
+                                            onFeedback={(outcome) =>
+                                              work().onFeedback(outcome)}
+                                          >
+                                            Show in Work log
+                                          </ActionButton>
+                                        }
+                                      />
+                                    )}
+                                  </Show>
+                                );
+                              }}
+                            </For>
+                          </>
                         )}
                       </Show>
-                      <For each={presentation().facts}>
-                        {(fact) =>
-                          typeof fact === "string"
-                            ? <span>{fact}</span>
-                            : (
-                              <UsageTokenCount
-                                count={fact}
-                                reserveLabelSpace
-                              />
-                            )}
-                      </For>
-                      <Show when={message().interrupted}>
-                        <span>interrupted</span>
-                      </Show>
-                      {/* Fit turn-level metadata before the other agent facts. */}
-                      <For
-                        each={agents().additional}
-                        keyed={(source) => source.agent}
+                      <MessageFooter
+                        whole
+                        completion={props.completion}
+                        leading={
+                          <Show when={agents().leading}>
+                            {replySource}
+                          </Show>
+                        }
+                        ref={sourceRegion(() =>
+                          props.lastID ?? props.message.id
+                        )}
+                        at={outcomeAt()}
+                        actions={!props.readOnly
+                          ? { kind: "reply", target: target() }
+                          : undefined}
+                        duration={
+                          <Show
+                            when={presentation().time?.timing ||
+                              presentation().time?.fallback}
+                          >
+                            <TimeValue
+                              class="otk-turn-time"
+                              value={messageTimeValue(presentation().time)}
+                            />
+                          </Show>
+                        }
                       >
-                        {replySource}
-                      </For>
-                    </MessageFooter>
-                  </div>
+                        <span>
+                          {message().model.provider}/{message().model.model}
+                        </span>
+                        <Show when={presentation().usage}>
+                          {(usage) => (
+                            <MetaItem
+                              rank={2}
+                              compactInPlace
+                              required={!!props.openUsage}
+                            >
+                              <TurnUsage
+                                usage={usage()}
+                                detail={() => props.usage}
+                                error={props.usageError}
+                                open={props.openUsage}
+                                control={(control) => {
+                                  usageControl = control;
+                                }}
+                                showCost={props.prefs.showCost}
+                              />
+                            </MetaItem>
+                          )}
+                        </Show>
+                        <For each={presentation().facts}>
+                          {(fact) =>
+                            typeof fact === "string"
+                              ? <span>{fact}</span>
+                              : (
+                                <UsageTokenCount
+                                  count={fact}
+                                  reserveLabelSpace
+                                />
+                              )}
+                        </For>
+                        <Show when={message().interrupted}>
+                          <span>interrupted</span>
+                        </Show>
+                        {/* Fit turn-level metadata before the other agent facts. */}
+                        <For
+                          each={agents().additional}
+                          keyed={(source) => source.agent}
+                        >
+                          {replySource}
+                        </For>
+                      </MessageFooter>
+                    </div>
+                  </TurnPathRow>
                 )}
               />
             );
