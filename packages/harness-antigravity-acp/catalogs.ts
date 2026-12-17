@@ -73,6 +73,51 @@ export function mergeConfigCatalog(
   };
 }
 
+export function parseCliModels(
+  stdout: string,
+  configId = "model",
+  selected?: string,
+): ConfigCatalog | undefined {
+  const seen = new Set<string>();
+  const values: Choice[] = [];
+  for (const line of stdout.split("\n")) {
+    const columns = line.split("\t");
+    if (columns.length !== 2) continue;
+    const id = columns[0].trim(), name = columns[1].trim();
+    if (!id || !name || seen.has(id)) continue;
+    seen.add(id);
+    values.push({ id, name });
+  }
+  if (!values.length) return undefined;
+  return {
+    model: {
+      configId,
+      ...(selected && seen.has(selected) ? { selected } : {}),
+      values,
+    },
+    mode: undefined,
+  };
+}
+
+export function mergeCliModels(
+  previous: ConfigCatalog | undefined,
+  cli: ConfigCatalog,
+): ConfigCatalog {
+  if (!cli.model) return previous ?? cli;
+  const { values } = cli.model;
+  const { configId = "model", selected } = previous?.model ?? {};
+  return {
+    model: {
+      configId,
+      ...(selected && values.some((value) => value.id === selected)
+        ? { selected }
+        : {}),
+      values,
+    },
+    mode: previous?.mode,
+  };
+}
+
 export function serializeConfigCatalog(config: ConfigCatalog): {
   model?: Select;
   mode?: Select;

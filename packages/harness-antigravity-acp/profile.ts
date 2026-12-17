@@ -65,13 +65,13 @@ def launch(executable, action, root, private_home):
     if action == 'login': args.append('--login')
     os.execve(executable, args, environment(private_home, private_home))
 
-def probe(executable, root, fd, relative_path):
-    with tempfile.TemporaryDirectory(prefix='probe-', dir=root) as scratch:
+def capture(executable, args, action, root, fd, relative_path):
+    with tempfile.TemporaryDirectory(prefix=action + '-', dir=root) as scratch:
         home = pathlib.Path(scratch)
         copy_credential(fd, relative_path, home / CREDENTIAL)
         env = dict(environment(home, home / CREDENTIAL.parts[0]), TMPDIR=scratch)
         with subprocess.Popen(
-            [executable, 'usage', '--json'], env=env, cwd=scratch,
+            [executable, *args], env=env, cwd=scratch,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         ) as child:
             try:
@@ -81,14 +81,25 @@ def probe(executable, root, fd, relative_path):
                     child.kill()
                 child.wait()
                 raise
-        negative = b'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.'
-        if child.returncode == 1 and not stdout and stderr.strip() == negative:
-            return 'signed-out'
-        if child.returncode == 0:
-            value = json.loads(stdout)
-            if value.get('status') == 'SUCCESS' and value.get('command', {}).get('name') == 'usage' and isinstance(value['command'].get('data', {}).get('groups'), list):
-                return 'signed-in'
-        return 'unavailable'
+        return child.returncode, stdout, stderr
+
+def probe(executable, root, fd, relative_path):
+    code, stdout, stderr = capture(executable, ['usage', '--json'], 'probe', root, fd, relative_path)
+    negative = b'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.'
+    if code == 1 and not stdout and stderr.strip() == negative:
+        return 'signed-out'
+    if code == 0:
+        value = json.loads(stdout)
+        if value.get('status') == 'SUCCESS' and value.get('command', {}).get('name') == 'usage' and isinstance(value['command'].get('data', {}).get('groups'), list):
+            return 'signed-in'
+    return 'unavailable'
+
+def models(executable, root, fd, relative_path):
+    code, stdout, _stderr = capture(executable, ['models'], 'models', root, fd, relative_path)
+    if code != 0:
+        return 1
+    sys.stdout.buffer.write(stdout)
+    return 0
 
 def main():
     os.umask(0o077)
@@ -104,9 +115,12 @@ def main():
         try:
             if action in ('acp', 'login'):
                 launch(executable, action, fd, private_home)
-            elif action == 'probe':
+            elif action in ('probe', 'models'):
                 signal.signal(signal.SIGTERM, terminate)
-                print(probe(executable, root, fd, pathlib.PurePath(PROFILE_HOME) / CREDENTIAL))
+                relative_path = pathlib.PurePath(PROFILE_HOME) / CREDENTIAL
+                if action == 'models':
+                    return models(executable, root, fd, relative_path)
+                print(probe(executable, root, fd, relative_path))
                 return 0
             return 1
         finally:
@@ -119,7 +133,7 @@ except Exception: sys.exit(1)
 `;
 
 export function agyArgv(
-  action: "probe" | "login" | "acp",
+  action: "probe" | "login" | "acp" | "models",
   home: string,
 ): readonly [string, ...string[]] {
   return ["python3", "-c", program, action, home];
@@ -127,6 +141,10 @@ export function agyArgv(
 
 export function acpArgv(home: string): readonly [string, ...string[]] {
   return agyArgv("acp", home);
+}
+
+export function modelsArgv(home: string): readonly [string, ...string[]] {
+  return agyArgv("models", home);
 }
 
 export async function checkDependencies(
