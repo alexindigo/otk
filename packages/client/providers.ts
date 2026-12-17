@@ -106,6 +106,7 @@ export interface ExternalProviderView {
   complete: boolean;
   action?: "Sign in" | "Connect" | "Retry";
   signIn: boolean;
+  source?: ExternalProviderSource;
 }
 
 export function externalStatusLabel(source?: ExternalProviderSource): string {
@@ -138,6 +139,13 @@ export function externalToolAction(
   if (source.state === "unavailable") return "Retry";
 }
 
+export function externalToolMenuActions(
+  source?: ExternalProviderSource,
+): { signOut: boolean; switchAccount: boolean } {
+  const signOut = source?.state === "signed-in" && source.signOut === true;
+  return { signOut, switchAccount: signOut && source.signIn === true };
+}
+
 export function externalProviderView(
   method: Extract<ProviderMethod, { kind: "external" }>,
   integration: ProviderIntegration,
@@ -166,6 +174,7 @@ export function externalProviderView(
       ? undefined
       : "Connect",
     signIn,
+    source,
   };
 }
 
@@ -704,6 +713,12 @@ export interface ProviderControls {
   list(target: ProviderLocation): ProviderList;
   tools(): ProviderTools;
   refreshTool(id: string): Promise<void>;
+  toolSignOutPending(toolID: string): boolean;
+  signOutTool(
+    toolID: string,
+    label: string,
+    changed: () => Promise<void> | void,
+  ): Promise<boolean>;
   signIn(
     target: ProviderLocation & { integrationID?: string },
     changed: () => void,
@@ -733,27 +748,26 @@ function createProviderTools(
   const controller = new AbortController();
   const store = factory({ rows: [] as ExternalToolRow[] });
   let serial = 0;
+  let pending: Promise<void> | undefined;
+  async function readTools(request: number): Promise<void> {
+    if (waitForWatch) await waitForWatch();
+    if (controller.signal.aborted) return;
+    if (request !== serial) return pending;
+    try {
+      const rows = await rpc.call("providers.tools", target, controller.signal);
+      if (controller.signal.aborted) return;
+      if (request === serial) store.update((state) => state.rows = rows);
+    } catch {
+      /* A tools refresh never reports transient RPC loss as a toast. */
+    }
+    // Sign-out waits for the visible inventory, including a concurrent watch refresh.
+    if (request !== serial) await pending;
+  }
   return {
     state: store.state,
-    async refresh() {
-      if (!supported || controller.signal.aborted) return;
-      const request = ++serial;
-      if (waitForWatch) {
-        await waitForWatch();
-        if (request !== serial || controller.signal.aborted) return;
-      }
-      try {
-        const rows = await rpc.call(
-          "providers.tools",
-          target,
-          controller.signal,
-        );
-        if (request === serial && !controller.signal.aborted) {
-          store.update((state) => state.rows = rows);
-        }
-      } catch {
-        /* A tools refresh never reports transient RPC loss as a toast. */
-      }
+    refresh() {
+      if (!supported || controller.signal.aborted) return Promise.resolve();
+      return pending = readTools(++serial);
     },
     dispose() {
       controller.abort();
@@ -794,6 +808,9 @@ export function createProviderControls(
       },
     }));
   };
+  const toolActions = factory({ signingOut: [] as string[] });
+  const toolSignOutPending = (toolID: string) =>
+    toolActions.state.signingOut.includes(toolID);
   let activeWatchReady: (() => Promise<boolean>) | undefined;
   return {
     tools: () =>
@@ -805,6 +822,25 @@ export function createProviderControls(
         () => activeWatchReady?.(),
       ),
     refreshTool,
+    toolSignOutPending,
+    async signOutTool(toolID, label, changed) {
+      if (toolSignOutPending(toolID)) return false;
+      toolActions.update((state) => {
+        state.signingOut = [...state.signingOut, toolID];
+      });
+      try {
+        await rpc.call("providers.tool.signOut", { ...pinned, toolID });
+        await changed();
+        return true;
+      } catch (cause) {
+        report(label)("providers.tool.signOut", cause);
+        return false;
+      } finally {
+        toolActions.update((state) => {
+          state.signingOut = state.signingOut.filter((id) => id !== toolID);
+        });
+      }
+    },
     list: (target) =>
       createProviderList(
         rpc,
