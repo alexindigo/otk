@@ -118,6 +118,7 @@ export const profiles = {
   "messages-priced": "v1",
   isolated: "v1",
   "project-settings": "v1",
+  "signing-settings": "v1",
   "provider-hold": "v1",
   "transport-page": "v1",
   "transport-deleted-seen": "v1",

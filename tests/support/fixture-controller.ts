@@ -687,6 +687,10 @@ try {
           if (profile === "messages-private-home") {
             privateHome = join(fixture.oc.root, `home-${crypto.randomUUID()}`);
           }
+          if (profile === "signing-settings") {
+            // A Unix socket cannot use the long, run-labelled native fixture path.
+            privateHome = await resources().tempDir("signing-ui-");
+          }
           const server = await bind(() =>
             fixture!.sidecar(
               heldNative

@@ -6,6 +6,7 @@ import type {
   ExecutionScope,
   SigningKeyRef,
   SigningScope,
+  SigningSshHost,
 } from "@otk/protocol";
 import {
   captureOwnedSocket,
@@ -199,6 +200,8 @@ interface BrokerPolicy {
   project(checkout: SigningCheckout): string | undefined;
   desired(project: string): DesiredSigning | undefined;
   desiredScope?(scope: SigningScope): DesiredSigning | undefined;
+  sshHost?(alias: string): SigningSshHost | undefined;
+  localHolderID?: string;
   pin(ref: SigningKeyRef): Uint8Array | undefined;
   sign(
     ref: SigningKeyRef,
@@ -278,6 +281,16 @@ function validateSshDestination(destination: string): string {
     throw new Error("Invalid SSH destination");
   }
   return destination;
+}
+
+function splitSshDestination(
+  destination: string,
+): { user?: string; host: string } {
+  const separator = destination.indexOf("@");
+  return separator < 0 ? { host: destination } : {
+    user: destination.slice(0, separator),
+    host: destination.slice(separator + 1),
+  };
 }
 
 async function readHostSshConfig(args: string[]): Promise<string> {
@@ -476,6 +489,40 @@ type OpenInvocation = (
   purpose: RestrictedAgentPurpose,
 ) => Promise<string>;
 
+async function resolveSshAuthTarget(
+  destination: string,
+  desired: DesiredSigning,
+  policy: BrokerPolicy,
+  ports: SigningBrokerPorts,
+) {
+  const { user: requestedUser, host: alias } = splitSshDestination(destination);
+  const configured = policy.sshHost?.(alias);
+  if (configured) {
+    if (requestedUser !== undefined && requestedUser !== configured.user) {
+      throw new Error(
+        `SSH host alias ${alias} is configured for user ${configured.user}, not ${requestedUser}`,
+      );
+    }
+    const ref = chooseSigningKey(desired, configured.fingerprint);
+    if (ref.holderID !== policy.localHolderID) {
+      throw new Error(
+        `SSH host alias ${alias} requires an allowed local signing key`,
+      );
+    }
+    return { target: configured, ref };
+  }
+  const target = await resolveHostSshTarget(destination, {
+    sshConfig: ports.sshConfig,
+  });
+  const ref = await selectSshAuthKey(
+    desired,
+    target.identityFiles,
+    destination,
+    ports,
+  );
+  return { target, ref };
+}
+
 async function answerSshAuth(
   params: URLSearchParams,
   profile: SigningProfile,
@@ -505,13 +552,10 @@ async function answerSshAuth(
     ? policy.desired(project)
     : profile.scope && policy.desiredScope?.(profile.scope);
   if (!desired) throw new Error(`no OTK signing key selected for ${cwd}`);
-  const target = await resolveHostSshTarget(destination, {
-    sshConfig: ports.sshConfig,
-  });
-  const ref = await selectSshAuthKey(
-    desired,
-    target.identityFiles,
+  const { target, ref } = await resolveSshAuthTarget(
     destination,
+    desired,
+    policy,
     ports,
   );
   const key = policy.pin(ref);
@@ -722,6 +766,7 @@ export class SigningBroker {
     const { user, policy } = this.feature;
     const feature = this.feature;
     const lease = await openBroker(profile, {
+      localHolderID: feature.holder.id,
       project(checkout) {
         return signingProject(
           checkout,
@@ -733,6 +778,9 @@ export class SigningBroker {
       },
       desiredScope(scope) {
         return policy.forScope(user(), scope);
+      },
+      sshHost(alias) {
+        return feature.sshHost(alias);
       },
       pin(ref) {
         return feature.pin(ref);

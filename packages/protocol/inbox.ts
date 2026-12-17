@@ -62,6 +62,14 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
     pending: "Removing signing peer",
   },
   "signing.peers.accept": { kind: "mutation", pending: "Saving peer access" },
+  "signing.sshHosts.upsert": {
+    kind: "mutation",
+    pending: "Saving SSH host alias",
+  },
+  "signing.sshHosts.remove": {
+    kind: "mutation",
+    pending: "Removing SSH host alias",
+  },
   "execution.set": { kind: "mutation", pending: "Saving execution setting" },
   "execution.paths.edit": {
     kind: "mutation",
@@ -454,6 +462,14 @@ export interface InboxRpcMethods {
   };
   "signing.peers.accept": {
     params: { accept: boolean };
+    result: { revision: number };
+  };
+  "signing.sshHosts.upsert": {
+    params: import("./signing.ts").SigningSshHost;
+    result: { revision: number };
+  };
+  "signing.sshHosts.remove": {
+    params: import("./signing.ts").SigningSshHostRemove;
     result: { revision: number };
   };
   "programs.container": {

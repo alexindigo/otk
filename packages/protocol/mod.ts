@@ -109,6 +109,8 @@ export type {
   SigningSelection,
   SigningSet,
   SigningSource,
+  SigningSshHost,
+  SigningSshHostRemove,
   SigningVolunteer,
 } from "./signing.ts";
 export type {

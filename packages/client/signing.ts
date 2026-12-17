@@ -9,10 +9,13 @@ import type {
   SigningSelection,
   SigningSet,
   SigningSource,
+  SigningSshHost,
+  SigningSshHostRemove,
   SigningVolunteer,
 } from "@otk/protocol";
 import { OTHER_CONTAINER_PROGRAM } from "@otk/protocol";
 import { metaList } from "./format.ts";
+import type { ReloadOwner } from "./reload.ts";
 import { createState, type StateFactory } from "./state.ts";
 
 export const signingDefaultScope: SigningScope = { kind: "default", id: "" };
@@ -25,6 +28,38 @@ type Option = {
   detail?: string;
   unavailable?: string;
 };
+
+type SshHostDraft = Omit<SigningSshHost, "port"> & { port: string };
+type SshHostDrafts = { add: SshHostDraft; edit?: SshHostDraft };
+type LocalVolunteeredKey = Pick<
+  SigningPoolEntry,
+  "fingerprint" | "label" | "online"
+>;
+
+function emptySshHostDraft(): SshHostDraft {
+  return { alias: "", hostname: "", user: "", port: "22", fingerprint: "" };
+}
+
+function sshHostTarget(alias: string): string {
+  return `ssh-host:${alias}`;
+}
+
+function localVolunteeredKeys(frame: SigningFrame): LocalVolunteeredKey[] {
+  return frame.pool.filter((key) => key.holderID === frame.installation.id)
+    .map(({ fingerprint, label, online }) => ({ fingerprint, label, online }));
+}
+
+function sshHostFromDraft(draft: SshHostDraft): SigningSshHost | undefined {
+  const alias = draft.alias.trim();
+  const hostname = draft.hostname.trim();
+  const user = draft.user.trim();
+  const port = Number(draft.port);
+  if (
+    !alias || !hostname || !user || !draft.fingerprint ||
+    !Number.isInteger(port) || port < 1 || port > 65535
+  ) return;
+  return { alias, hostname, user, port, fingerprint: draft.fingerprint };
+}
 
 export interface SigningPickerView {
   value: string;
@@ -107,6 +142,8 @@ interface SigningPorts {
   add?(input: { address: string }): Promise<Receipt>;
   remove?(input: { id: string }): Promise<Receipt>;
   accept?(input: { accept: boolean }): Promise<Receipt>;
+  upsertSshHost?(input: SigningSshHost): Promise<Receipt>;
+  removeSshHost?(input: SigningSshHostRemove): Promise<Receipt>;
 }
 
 interface SigningSettingsView {
@@ -124,6 +161,23 @@ interface SigningSettingsView {
   })[];
   peers: (SigningPeer & { pending: boolean })[];
   pool: (SigningPoolEntry & { id: string; holder: string })[];
+  sshHosts: (SigningSshHost & {
+    destination: string;
+    keyLabel: string;
+    online: boolean;
+    pending: boolean;
+    removing: boolean;
+  })[];
+  localVolunteeredKeys: LocalVolunteeredKey[];
+  sshHostForm?: {
+    draft: SshHostDraft;
+    editing?: string;
+    options: Option[];
+    keyLabel: string;
+    pending: boolean;
+    canSave: boolean;
+    duplicate: boolean;
+  };
 }
 
 export interface Signing {
@@ -132,6 +186,7 @@ export interface Signing {
   readonly adding: boolean;
   readonly loading: boolean;
   readonly failed: boolean;
+  readonly sshHostReload: ReloadOwner;
   receive(frame: ServerFrame): void;
   refresh(): Promise<void>;
   picker(scope: SigningScope): SigningPickerView | undefined;
@@ -148,6 +203,12 @@ export interface Signing {
   add(): Promise<void>;
   remove(id: string): Promise<boolean>;
   accept(accept: boolean): Promise<boolean>;
+  editSshHost(alias: string): void;
+  editSshHostField(field: keyof SshHostDraft, value: string): void;
+  cancelSshHostEdit(): void;
+  saveSshHost(): Promise<void>;
+  upsertSshHost(input: SigningSshHost): Promise<boolean>;
+  removeSshHost(alias: string): Promise<boolean>;
   stop(): void;
 }
 
@@ -158,6 +219,7 @@ export function createSigning(ports: SigningPorts): Signing {
     frame: undefined as SigningFrame | undefined,
     changes: {} as Record<string, Change | undefined>,
     address: "",
+    sshHostDrafts: { add: emptySshHostDraft() } as SshHostDrafts,
     loading: false,
     failed: false,
   });
@@ -338,9 +400,107 @@ export function createSigning(ports: SigningPorts): Signing {
     return change("accept", accept, ports.accept, { accept });
   }
 
+  function activeSshHostDraft(): SshHostDraft {
+    return state.sshHostDrafts.edit ?? state.sshHostDrafts.add;
+  }
+
+  function sshHostDraftPending(): boolean {
+    const target = sshHostTarget(activeSshHostDraft().alias.trim());
+    return state.changes[target]?.value === "save";
+  }
+
+  function editSshHost(alias: string): void {
+    if (state.sshHostDrafts.edit || sshHostDraftPending()) return;
+    const host = state.frame?.sshHosts?.find((host) => host.alias === alias);
+    if (!host || state.changes[sshHostTarget(alias)]) return;
+    update(function edit(draft) {
+      draft.sshHostDrafts.edit = { ...host, port: String(host.port) };
+    });
+  }
+
+  function editSshHostField(field: keyof SshHostDraft, value: string): void {
+    if (
+      sshHostDraftPending() || field === "alias" && state.sshHostDrafts.edit
+    ) return;
+    update(function edit(draft) {
+      const current = draft.sshHostDrafts.edit ?? draft.sshHostDrafts.add;
+      current[field] = value;
+    });
+  }
+
+  function cancelSshHostEdit(): void {
+    if (sshHostDraftPending()) return;
+    update(function cancel(draft) {
+      delete draft.sshHostDrafts.edit;
+    });
+  }
+
+  function upsertSshHost(input: SigningSshHost) {
+    return change(
+      sshHostTarget(input.alias),
+      "save",
+      ports.upsertSshHost,
+      input,
+    );
+  }
+
+  function removeSshHost(alias: string) {
+    return change(sshHostTarget(alias), "remove", ports.removeSshHost, {
+      alias,
+    });
+  }
+
+  function duplicateSshHost(alias: string): boolean {
+    return !state.sshHostDrafts.edit &&
+      !!state.frame?.sshHosts?.some((host) => host.alias === alias);
+  }
+
+  async function saveSshHost(): Promise<void> {
+    const input = sshHostFromDraft(activeSshHostDraft());
+    if (!input || duplicateSshHost(input.alias)) return;
+    if (await upsertSshHost(input)) {
+      update(function saved(draft) {
+        if (draft.sshHostDrafts.edit) delete draft.sshHostDrafts.edit;
+        else draft.sshHostDrafts.add = emptySshHostDraft();
+      });
+    }
+  }
+
+  function sshHostForm(
+    frame: SigningFrame,
+    keys: LocalVolunteeredKey[],
+  ): SigningSettingsView["sshHostForm"] {
+    if (!frame.sshHosts) return;
+    const draft = activeSshHostDraft();
+    const editing = state.sshHostDrafts.edit?.alias;
+    const pending = sshHostDraftPending();
+    const duplicate = duplicateSshHost(draft.alias.trim());
+    const selected = keys.find((key) => key.fingerprint === draft.fingerprint);
+    const placeholder = keys.length
+      ? "Choose a key"
+      : "No locally volunteered keys";
+    const unavailable = draft.fingerprint &&
+      `Unavailable key (${draft.fingerprint})`;
+    return {
+      draft,
+      editing,
+      options: keys.map(({ fingerprint, label, online }) => ({
+        value: fingerprint,
+        label,
+        detail: metaList([fingerprint, !online && "Offline"]),
+      })),
+      keyLabel: selected?.label ?? (unavailable || placeholder),
+      pending,
+      canSave: ports.connected() && !pending && !duplicate && !!selected &&
+        !!sshHostFromDraft(draft),
+      duplicate,
+    };
+  }
+
   function settings() {
     const frame = state.frame;
     if (!frame) return;
+    const localKeys = localVolunteeredKeys(frame);
     return {
       label: frame.installation.label ?? "This OTK",
       connected: ports.connected(),
@@ -374,6 +534,26 @@ export function createSigning(ports: SigningPorts): Signing {
       pool: frame.pool.map(function poolKey(key) {
         return { ...key, id: keyValue(key), holder: holderLabel(key, frame) };
       }),
+      sshHosts: (frame.sshHosts ?? []).map(function sshHost(host) {
+        const key = localKeys.find((key) =>
+          key.fingerprint === host.fingerprint
+        );
+        const label = key?.label ??
+          frame.keys.find((key) => key.fingerprint === host.fingerprint)?.label;
+        const change = state.changes[sshHostTarget(host.alias)];
+        return {
+          ...host,
+          destination: `${host.user}@${host.hostname}${
+            host.port === 22 ? "" : `:${host.port}`
+          }`,
+          keyLabel: label ?? `Unavailable key (${host.fingerprint})`,
+          online: key?.online ?? false,
+          pending: !!change,
+          removing: change?.value === "remove",
+        };
+      }),
+      localVolunteeredKeys: localKeys,
+      sshHostForm: sshHostForm(frame, localKeys),
     };
   }
 
@@ -398,6 +578,14 @@ export function createSigning(ports: SigningPorts): Signing {
     get failed() {
       return state.failed;
     },
+    sshHostReload: {
+      snapshot: () => state.sshHostDrafts,
+      restore(value) {
+        update(function restore(draft) {
+          draft.sshHostDrafts = value as SshHostDrafts;
+        });
+      },
+    },
     receive,
     refresh,
     picker,
@@ -407,6 +595,12 @@ export function createSigning(ports: SigningPorts): Signing {
     add,
     remove,
     accept,
+    editSshHost,
+    editSshHostField,
+    cancelSshHostEdit,
+    saveSshHost,
+    upsertSshHost,
+    removeSshHost,
     stop,
   };
 }

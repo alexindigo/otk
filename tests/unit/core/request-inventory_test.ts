@@ -79,6 +79,8 @@ const programMethods = [
   "signing.peers.add",
   "signing.peers.remove",
   "signing.set",
+  "signing.sshHosts.remove",
+  "signing.sshHosts.upsert",
   "signing.volunteer",
 ] as const;
 
@@ -617,7 +619,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     assertEquals(counts, {
       read: 54,
       native: 33,
-      local: 39,
+      local: 41,
       "prepared-local": 13,
       lease: 3,
     });
