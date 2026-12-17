@@ -5,6 +5,7 @@ import { components, secondShape } from "./one-status-shape.ts";
 
 const lamps = {
   "otk-status-light": `${components}StatusLight.tsx`,
+  "otk-lamp-orbit": `${components}StatusLight.tsx`,
   "otk-lamp-glow": `${components}StatusLight.tsx`,
   "otk-lamp-body": `${components}StatusLight.tsx`,
   "otk-lamp-shape": `${components}StatusLight.tsx`,

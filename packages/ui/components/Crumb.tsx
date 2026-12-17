@@ -54,6 +54,7 @@ export default function Crumb(props: {
         <StatusLight
           small
           state={face().light}
+          running={face().running}
           dependencies={face().dependencies}
           label={face().retryLabel}
         />

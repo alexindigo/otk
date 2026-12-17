@@ -10,6 +10,7 @@ import {
   helperPreview,
   label,
   lamp,
+  lampRunning,
   OPEN_HELPER,
   type SessionReference,
 } from "@otk/client";
@@ -91,6 +92,13 @@ export default function EntityPill(
         ? entityKey("session", props.facts.session.id)
         : undefined,
     );
+  const running = () =>
+    lampRunning(
+      props.facts?.session.entities,
+      props.facts?.session.id
+        ? entityKey("session", props.facts.session.id)
+        : undefined,
+    );
   const helperHref = (id: string) =>
     hashFor({
       sidecarId: commands.context().sidecar ?? "local",
@@ -116,6 +124,10 @@ export default function EntityPill(
               <span class="otk-entity-lamp">
                 <StatusLight
                   state={lamp(
+                    props.reference?.entities,
+                    entityKey("session", selection().sessionID),
+                  )}
+                  running={lampRunning(
                     props.reference?.entities,
                     entityKey("session", selection().sessionID),
                   )}
@@ -222,7 +234,11 @@ export default function EntityPill(
                     <dt>Session now</dt>
                     <dd class="otk-entity-status">
                       <Show when={!props.helper}>
-                        <StatusLight state={state()} small />
+                        <StatusLight
+                          state={state()}
+                          running={running()}
+                          small
+                        />
                       </Show>
                       {helper()?.status ?? label(state())}
                     </dd>

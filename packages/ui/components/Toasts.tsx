@@ -17,6 +17,7 @@ import {
   type ConnectionInput,
   type EntityStateStore,
   lamp,
+  lampRunning,
   type Note,
   type NoteAction,
   noteServerNotice,
@@ -417,6 +418,10 @@ export default function Toasts(
                             {(ref) => (
                               <StatusLight
                                 state={lamp(
+                                  props.entities?.(ref().sidecar),
+                                  entityKey("session", ref().session),
+                                )}
+                                running={lampRunning(
                                   props.entities?.(ref().sidecar),
                                   entityKey("session", ref().session),
                                 )}

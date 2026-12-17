@@ -26,6 +26,7 @@ import {
   type EntityStateStore,
   isReadStateBusy,
   lamp,
+  lampRunning,
   type MergedEntry,
   type MergedMetadata,
   type ProjectSelection,
@@ -327,7 +328,10 @@ export default function ProjectSessions(
               )}
               node={() => (
                 <Show when={entry()} fallback={<SessionsIcon />}>
-                  <StatusLight state={lamp(entities(), stateKey)} />
+                  <StatusLight
+                    state={lamp(entities(), stateKey)}
+                    running={lampRunning(entities(), stateKey)}
+                  />
                 </Show>
               )}
               feedback={() => (
@@ -584,10 +588,16 @@ export default function ProjectSessions(
                           <Show when={group} fallback={<SessionsIcon />}>
                             <Show
                               when={found}
-                              fallback={<StatusLight state={status()} />}
+                              fallback={
+                                <StatusLight
+                                  state={status()}
+                                  running={lampRunning(entities(), taskKey)}
+                                />
+                              }
                             >
                               <StatusLight
                                 state={lamp(foundLamp())}
+                                running={lampRunning(foundLamp())}
                               />
                             </Show>
                           </Show>

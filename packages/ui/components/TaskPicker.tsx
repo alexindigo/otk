@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { Show } from "solid-js";
-import { type ActionControl, type InboxTab, lamp } from "@otk/client";
+import {
+  type ActionControl,
+  type InboxTab,
+  lamp,
+  lampRunning,
+} from "@otk/client";
 import MenuItem from "./surface/MenuItem.tsx";
 import ListPicker, { type ListPickerControl } from "./ListPicker.tsx";
 import StatusLight from "./StatusLight.tsx";
@@ -71,7 +76,11 @@ export default function TaskPicker(props: {
               label: tab.title,
               leading: (
                 <span aria-hidden="true">
-                  <StatusLight small state={lamp(tab.lamp)} />
+                  <StatusLight
+                    small
+                    state={lamp(tab.lamp)}
+                    running={lampRunning(tab.lamp)}
+                  />
                 </span>
               ),
             }]
@@ -94,7 +103,11 @@ export default function TaskPicker(props: {
               action={choiceAction({ kind: "discovered" })}
               statusIndicator={
                 <span aria-hidden="true">
-                  <StatusLight small state={lamp(props.discovered?.lamp)} />
+                  <StatusLight
+                    small
+                    state={lamp(props.discovered?.lamp)}
+                    running={lampRunning(props.discovered?.lamp)}
+                  />
                 </span>
               }
             />
