@@ -6,6 +6,7 @@ import {
   type InboxBaseline,
   type InboxOp,
   type InboxSnapshot,
+  isCancellation,
   type ServerFrame,
   type TaskRecord,
   type ViewLease,
@@ -53,6 +54,54 @@ export async function hydrateInboxViewMetadata(
     if (!keys.has(key) && !o.index.getMetadata(key)) missing.add(key);
   }
   if (missing.size) await o.hydrate?.([...missing], signal, view.selected);
+}
+
+export interface InboxViewHydrator {
+  schedule(scope: ViewLease, signal?: AbortSignal): Promise<void>;
+  abort(): void;
+}
+
+/** Own at most one in-flight view hydration, cancelling superseded epochs or
+ * closed views cleanly while swallowing aborts and reporting non-abort errors. */
+export function createInboxViewHydrator(
+  run: (scope: ViewLease, signal: AbortSignal) => Promise<void>,
+  onError: (error: unknown) => void = (error) =>
+    console.warn("Inbox view metadata hydration failed", error),
+): InboxViewHydrator {
+  let active: AbortController | undefined;
+  return {
+    schedule(scope: ViewLease, signal?: AbortSignal): Promise<void> {
+      active?.abort();
+      if (signal?.aborted) {
+        active = undefined;
+        return Promise.resolve();
+      }
+      const controller = new AbortController();
+      active = controller;
+      const onAbort = () => controller.abort(signal?.reason);
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const execute = async () => {
+        try {
+          await run(scope, controller.signal);
+        } catch (error) {
+          if (
+            !controller.signal.aborted && !signal?.aborted &&
+            !isCancellation(error)
+          ) {
+            onError(error);
+          }
+        } finally {
+          signal?.removeEventListener("abort", onAbort);
+          if (active === controller) active = undefined;
+        }
+      };
+      return execute();
+    },
+    abort(): void {
+      active?.abort();
+      active = undefined;
+    },
+  };
 }
 
 /** Project live task:* entity changes for one view, delivering connection-wide
@@ -124,6 +173,7 @@ export function openInboxView(
     listen(listener: (frame: ServerFrame) => void): () => void;
     keys(view: ViewLease): string[];
     hydrate?: HydrateInboxKeys;
+    onHydrationError?: (error: unknown) => void;
   },
 ): FrameSource {
   function sessionForView(
@@ -457,32 +507,34 @@ export function openInboxView(
   // Cached page structures carry task ownership too. Reproject a demanded
   // page after membership changes, through the existing list resource owner.
   const stopTasks = o.tasks.listen(rowsChanged);
-  const hydrate = (signal?: AbortSignal) => {
-    const scope = view();
-    return hydrateInboxViewMetadata(scope, {
-      index: o.index,
-      keys: o.keys(scope),
-      hydrate: o.hydrate,
-    }, signal);
-  };
+  const hydrator = createInboxViewHydrator(
+    (scope, signal) =>
+      hydrateInboxViewMetadata(scope, {
+        index: o.index,
+        keys: o.keys(scope),
+        hydrate: o.hydrate,
+      }, signal),
+    o.onHydrationError,
+  );
   return {
     entriesChanged,
     // A view change re-projects tasks; rows it admits arrive as frames.
     viewChanged: topologyChanged,
-    snapshot: async (signal) => {
-      await hydrate(signal);
+    snapshot: (signal) => {
+      signal?.throwIfAborted();
+      const scope = view();
       const value = baseline();
-      return { t: "inbox.snapshot", ...value };
+      void hydrator.schedule(scope, signal);
+      return Promise.resolve({ t: "inbox.snapshot" as const, ...value });
     },
-    inboxSnapshot: async (signal, publish) => {
-      const epoch = view().epoch;
-      await hydrate(signal);
+    inboxSnapshot: (signal, publish) => {
       signal.throwIfAborted();
-      if (view().epoch === epoch) {
-        const value = baseline();
-        emitSelected(view());
-        publish(o.socketSnapshot(value));
-      }
+      const scope = view();
+      const value = baseline();
+      emitSelected(scope);
+      publish(o.socketSnapshot(value));
+      void hydrator.schedule(scope, signal);
+      return Promise.resolve();
     },
     listen: (listener) => {
       listeners.add(listener);
@@ -491,6 +543,7 @@ export function openInboxView(
       };
     },
     close: () => {
+      hydrator.abort();
       delivered = undefined;
       deliveredTasks.clear();
       deliveredTaskStates.clear();
