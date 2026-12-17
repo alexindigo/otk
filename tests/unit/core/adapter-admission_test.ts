@@ -96,6 +96,7 @@ Deno.test("known activity wins over unproven state and cannot be forced", () => 
   busy({ ...empty, pendingForm: (id) => id === "fixture" });
   busy({ ...empty, pendingApproval: (id) => id === "fixture" });
   busy({ ...empty, draining: (id) => id === "fixture" });
+  busy({ ...empty, retainedUnseen: (id) => id === "fixture" });
 });
 
 Deno.test("an unseen finish prevents detaching an otherwise idle instance", () => {

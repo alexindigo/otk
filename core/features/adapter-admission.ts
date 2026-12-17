@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type AdapterSet,
   type IndexMetadata,
   instanceLabel,
   OperationFailure,
 } from "@otk/protocol";
-import type { InstanceRuntime } from "../instances.ts";
+import type { InstanceRegistry, InstanceRuntime } from "../instances.ts";
 
 export interface AdapterAdmissionDeps {
   sessions(): Iterable<IndexMetadata>;
@@ -12,12 +13,28 @@ export interface AdapterAdmissionDeps {
   pendingForm?(instance: string): boolean;
   draining?(instance: string): boolean;
   unseen?(session: string): boolean;
+  retainedUnseen?(instance: string): boolean;
 }
 
 export type InstanceIdleClassification =
   | { state: "idle" }
   | { state: "busy"; reason: string }
   | { state: "unproven"; id: string; label: string };
+
+export function adapterDetachOwners(
+  instances: InstanceRegistry,
+  change: AdapterSet,
+  nextHostKind: string,
+): InstanceRuntime[] {
+  const host = instances.default;
+  return [...instances.values()].filter((owner) => {
+    const descriptor = owner.descriptor;
+    return !change.enabled &&
+        (descriptor.adapterKind ?? descriptor.kind) === change.kind ||
+      owner === host && descriptor.kind !== "none" &&
+        descriptor.kind !== nextHostKind;
+  });
+}
 
 /** Only a positive idle observation admits detach without confirmation. */
 export function classifyInstanceIdle(
@@ -39,15 +56,15 @@ export function classifyInstanceIdle(
   if (deps.pendingApproval?.(id) || deps.pendingForm?.(id)) {
     return { state: "busy", reason: `${label} needs a response.` };
   }
+  const unseen = {
+    state: "busy",
+    reason: `${label} has an unseen finished session. View it first.`,
+  } as const;
+  if (deps.retainedUnseen?.(id)) return unseen;
   let current = owner.connectionState === "connected";
   for (const session of deps.sessions()) {
     if (session.owner !== id || session.deleted) continue;
-    if (deps.unseen?.(session.id)) {
-      return {
-        state: "busy",
-        reason: `${label} has an unseen finished session. View it first.`,
-      };
-    }
+    if (deps.unseen?.(session.id)) return unseen;
     if (
       session.attention.permissions || session.attention.questions ||
       session.activity?.permissions?.fresh &&

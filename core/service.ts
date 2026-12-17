@@ -89,13 +89,14 @@ export interface CoreOptions {
   terminals?: TerminalSockets;
   inlineImages?: InlineImages;
   peerTransport?: WebSocketPeerTransport;
-  bindInstanceLifecycle?(lifecycle: {
-    attach(instance: InstanceRuntime): Promise<void>;
-    detach(instance: InstanceRuntime): Promise<void>;
-    publish(instance: InstanceRuntime): void;
-    publishRoster(): void;
-  }): void;
+  bindInstanceLifecycle?(lifecycle: InstanceLifecycle): void;
   stopInstanceAdmission?(): Promise<void>;
+}
+export interface InstanceLifecycle {
+  attach(instance: InstanceRuntime): Promise<void>;
+  detach(instance: InstanceRuntime): Promise<void>;
+  publish(instance: InstanceRuntime): void;
+  publishRoster(): void;
 }
 export interface CoreServer {
   server: Deno.HttpServer<Deno.NetAddr>;
@@ -562,6 +563,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         return Promise.reject(new StoppedError("Instance admission stopped"));
       }
       const id = owner.descriptor.id;
+      if (instances.default === owner) transport.connection("connecting");
       transport.publishRoster();
       const starting = Promise.resolve().then(async () => {
         if (stopping || owner.publicationSignal.aborted) return;
@@ -588,9 +590,12 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
             operationDiagnostic(diagnostic, "instance.attach", key, error),
           { actionLabel: "Attaching execution instance" },
         );
-        owner.container = { status: "error", failure };
+        if (owner.container) {
+          owner.container = { ...owner.container, status: "error", failure };
+        }
         coordinator.settleNativeUnavailable(id);
         transport.instanceConnection(id, "reconnecting");
+        if (instances.default === owner) transport.connection("reconnecting");
         await owner.stop().catch((error) =>
           operationDiagnostic(
             diagnostic,
@@ -607,6 +612,11 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       const id = owner.descriptor.id;
       owner.retirePublications();
       transport.retireInstanceSubscriptions(owner);
+      if (instances.get(id) === owner) {
+        transport.instanceConnection(id, "unavailable");
+        if (instances.default === owner) transport.connection("unavailable");
+        coordinator.settleNativeUnavailable(id);
+      }
       index.evictInstance((session) => ownership.get(session) === id, id);
       await owner.stop().catch((error) =>
         operationDiagnostic(

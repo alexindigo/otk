@@ -518,7 +518,7 @@ export class Connections {
       ?.status();
     return {
       t: "harness",
-      state: registry?.default.connectionState ?? this.harnessState,
+      state: this.harnessState,
       ...(containerTerminal ? { containerTerminal } : {}),
       ...(target ? { target: this.#describe(target) } : {}),
     };
