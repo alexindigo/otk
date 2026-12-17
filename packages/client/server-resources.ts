@@ -457,6 +457,14 @@ export function snapshotServerCapabilities(
 
 /** Pick only the active/target project directories to hydrate eagerly on boot
  * from LocalCache instead of reading every cached project in IndexedDB. */
+export function shouldFetchColdProjectTasks(input: {
+  welcomed: boolean;
+  attached: boolean;
+  hasProjectTasks: boolean;
+}): boolean {
+  return input.welcomed && input.attached && !input.hasProjectTasks;
+}
+
 export function selectEagerCacheDirectories(input: {
   sidecarId: string;
   roster: Pick<CachedRoster, "projects" | "summaries" | "projectLocations">;
@@ -943,7 +951,8 @@ export function createServerResources(o: {
         deliveredProjectTasks({
           summaries,
           tasks: snapshot.inbox.tasks,
-          covered: snapshot.epoch === conn.viewEpoch
+          covered: snapshot.epoch !== undefined &&
+              snapshot.epoch >= (conn.viewDirectoryEpoch ?? conn.viewEpoch)
             ? conn.viewDirectory
             : undefined,
         }),
@@ -1122,7 +1131,8 @@ export function createServerResources(o: {
   let selected: Selection | undefined, crumbs: string[] = [];
   let historyNeighbors: readonly Selection[] = [];
   const sessionReferences = new Map<string, Map<string, number>>();
-  let referenceViewPending = false;
+  let viewPending = false;
+  const coldTaskFetches = new Map<string, Promise<void>>();
   const rowDemands = new Map<"sessions" | "discovered", {
     project: ProjectSelection;
     rows: string[];
@@ -1156,8 +1166,9 @@ export function createServerResources(o: {
               if (stopped || !cache || !expected) return;
               const targetDir = projectOwner(id).resolve(directory);
               const summary = inbox(id).state.inbox.summaries?.[targetDir];
-              void cache.loadProject(targetDir).then((existing) => {
+              void cache.loadProject(targetDir).then((loaded) => {
                 if (stopped || cache.principal !== expected) return;
+                const existing = cache.project(targetDir) ?? loaded;
                 const limit = Math.max(
                   existing?.recentLimit ?? 0,
                   SESSION_LIST_SIZE,
@@ -1227,6 +1238,7 @@ export function createServerResources(o: {
       listOwner(project.sidecarId).get(input)
     );
   const sendView = () => {
+    viewPending = false;
     for (const sidecar of sidecars.state.list) {
       const active = sidecar.id === visible?.project.sidecarId;
       if (active) {
@@ -1254,13 +1266,89 @@ export function createServerResources(o: {
       });
     }
   };
-  const scheduleReferenceView = () => {
-    if (referenceViewPending || stopped) return;
-    referenceViewPending = true;
+  const scheduleView = () => {
+    if (viewPending || stopped) return;
+    viewPending = true;
     queueMicrotask(() => {
-      referenceViewPending = false;
-      if (!stopped) sendView();
+      if (!viewPending || stopped) return;
+      viewPending = false;
+      sendView();
     });
+  };
+  const fetchColdProjectTasks = (id: string, directory: string) => {
+    const owner = projectOwner(id);
+    const resolved = owner.resolve(directory);
+    if (
+      !shouldFetchColdProjectTasks({
+        welcomed: welcomedServers.has(id),
+        attached: attached(id),
+        hasProjectTasks: inbox(id).projectTasks(resolved) !== undefined,
+      })
+    ) return;
+    const fetchKey = `${id}\0${resolved}`;
+    if (coldTaskFetches.has(fetchKey)) return;
+    const conn = sidecars.connection(id);
+    const scopes = [...new Set(owner.scopes(resolved))];
+    const targets = scopes.length ? scopes : [resolved];
+    const work = (targets.length === 1
+      ? conn.rpc.call(
+        "tasks.list",
+        { directory: targets[0] },
+        { presentation: "feature-owned" },
+      )
+      : Promise.all(
+        targets.map((dir) =>
+          conn.rpc.call(
+            "tasks.list",
+            { directory: dir },
+            { presentation: "feature-owned" },
+          )
+        ),
+      ).then((pages) => pages.every(Array.isArray) ? pages.flat() : undefined))
+      .then(
+        (tasks) => {
+          if (stopped || !Array.isArray(tasks)) return;
+          inbox(id).mergeProjectTasks?.(resolved, tasks);
+          const cache = localCaches.get(id);
+          const expected = cache?.principal;
+          if (!cache || !expected) return;
+          const summary = inbox(id).state.inbox.summaries?.[resolved];
+          const taskVersion = summary?.taskVersion;
+          const sorted = [...tasks].sort((a, b) =>
+            a.order - b.order || a.id.localeCompare(b.id)
+          );
+          void cache.loadProject(resolved).then((loaded) => {
+            if (stopped || cache.principal !== expected) return;
+            const existing = cache.project(resolved) ?? loaded;
+            return cache.saveProject(
+              patchCachedProject(
+                resolved,
+                existing,
+                {
+                  tasks: sorted,
+                  ...(taskVersion !== undefined
+                    ? {
+                      taskVersion,
+                      tasksPageSize: conn.hydrationSettings.tasksPageSize,
+                      tasksComplete: true,
+                      tasksCursor: null,
+                    }
+                    : {}),
+                },
+                summary ? projectScopesKey(summary) : resolved,
+              ),
+            );
+          }).catch(() => {});
+        },
+        () => {
+          // Best-effort fast path; inbox.snapshot and MetadataHydrator remain authoritative.
+        },
+      ).finally(() => {
+        if (coldTaskFetches.get(fetchKey) === work) {
+          coldTaskFetches.delete(fetchKey);
+        }
+      });
+    coldTaskFetches.set(fetchKey, work);
   };
   const sentScopes = new Map<string, { payload: string }>();
   const sendScope = (
@@ -1486,7 +1574,10 @@ export function createServerResources(o: {
         sidecars.connection(id).rpc,
         factory,
         o.error,
-        () => sidecars.connection(id).viewEpoch,
+        () => {
+          const conn = sidecars.connection(id);
+          return conn.viewDirectoryEpoch ?? conn.viewEpoch;
+        },
         () => attached(id),
         () =>
           visible?.project.sidecarId === id
@@ -2137,6 +2228,7 @@ export function createServerResources(o: {
       catalogs.bindVisibleCatalog();
       if (project) {
         ensureCachedProject(project.sidecarId, project.directory);
+        fetchColdProjectTasks(project.sidecarId, project.directory);
         listOwner(project.sidecarId).activate(listInputs(project));
       }
       if (visible) {
@@ -2151,7 +2243,7 @@ export function createServerResources(o: {
         return;
       }
       historyNeighbors = neighbors;
-      sendView();
+      scheduleView();
     },
     retainSessionReference(sidecarId, sessionID) {
       let ids = sessionReferences.get(sidecarId);
@@ -2159,7 +2251,7 @@ export function createServerResources(o: {
       const refs = ids;
       const count = refs.get(sessionID) ?? 0;
       refs.set(sessionID, count + 1);
-      if (!count) scheduleReferenceView();
+      if (!count) scheduleView();
       let active = true;
       return () => {
         if (!active) return;
@@ -2171,7 +2263,7 @@ export function createServerResources(o: {
           if (!refs.size && sessionReferences.get(sidecarId) === refs) {
             sessionReferences.delete(sidecarId);
           }
-          scheduleReferenceView();
+          scheduleView();
         }
       };
     },
@@ -2187,7 +2279,7 @@ export function createServerResources(o: {
       if (!next.rows.length && !rowDemands.has(surface)) return;
       if (next.rows.length) rowDemands.set(surface, next);
       else rowDemands.delete(surface);
-      sendView();
+      scheduleView();
       listOwner(project.sidecarId).activate([
         ...listInputs(project, query),
         ...projectDemands(project).flatMap((demand) =>

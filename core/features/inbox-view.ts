@@ -219,6 +219,8 @@ export function openInboxView(
   let delivered: Map<string, Facts> | undefined;
   const deliveredLease = new Set<string>();
   let deliveredSelection: string | undefined;
+  let deliveredDirectory: string | undefined;
+  let deliveredEpoch = -1;
   // Marks follow the index lease; entities follow its union with D82. Each
   // pass compares only the named sessions, including explicit retirements.
   const reconcileSessions = (
@@ -321,6 +323,8 @@ export function openInboxView(
     deliveredLease.clear();
     for (const id of leased) deliveredLease.add(id);
     deliveredSelection = scope.selected;
+    deliveredDirectory = scope.directory;
+    deliveredEpoch = scope.epoch;
     delivered = new Map<string, Facts>([...leased].map((id) => [id, {
       seen: inbox.seen[id],
       finish: inbox.finishes[id],
@@ -519,7 +523,22 @@ export function openInboxView(
   return {
     entriesChanged,
     // A view change re-projects tasks; rows it admits arrive as frames.
-    viewChanged: topologyChanged,
+    // On same-directory view updates (where inboxSnapshot is skipped), emit
+    // the updated selected entity and schedule metadata hydration directly.
+    viewChanged: () => {
+      if (delivered) {
+        const scope = view();
+        if (
+          scope.directory === deliveredDirectory &&
+          scope.epoch !== deliveredEpoch
+        ) {
+          deliveredEpoch = scope.epoch;
+          emitSelected(scope);
+          void hydrator.schedule(scope);
+        }
+      }
+      topologyChanged();
+    },
     snapshot: (signal) => {
       signal?.throwIfAborted();
       const scope = view();

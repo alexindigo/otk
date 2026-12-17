@@ -251,19 +251,36 @@ test(
         t: string;
         epoch?: number;
         rev?: number;
-        view?: { epoch: number };
+        directory?: string;
+        view?: { epoch: number; directory?: string };
       };
-      const view = sent.filter((event) =>
+      const views = sent.filter((event) =>
         event.frame.t === "hello" || event.frame.t === "view"
-      ).at(-1)?.frame as ViewFrame | undefined;
+      ).map((event) => event.frame as ViewFrame);
+      const view = views.at(-1);
       const epoch = view?.view?.epoch ?? view?.epoch;
+      const currentDir = view?.t === "hello"
+        ? view.view?.directory
+        : view?.directory;
+      let dirEpoch = epoch;
+      for (let i = views.length - 1; i >= 0; i--) {
+        const item = views[i];
+        const itemDir = item.t === "hello"
+          ? item.view?.directory
+          : item.directory;
+        if (itemDir !== currentDir) break;
+        dirEpoch = item.view?.epoch ?? item.epoch;
+      }
       const hasCurrent = (t: string) =>
         received.some(({ frame }) =>
           frame.t === t && (frame as ViewFrame).epoch === epoch
         );
       return epoch !== undefined &&
         !received.some(({ frame }) => frame.t === "socket.closed") &&
-        hasCurrent("inbox.snapshot") && hasCurrent("view.ready") &&
+        received.some(({ frame }) =>
+          frame.t === "inbox.snapshot" &&
+          ((frame as ViewFrame).epoch ?? -1) >= (dirEpoch ?? 0)
+        ) && hasCurrent("view.ready") &&
         received.some(({ frame }) =>
           frame.t === "index.snapshot" &&
           sent.some(({ frame: applied }) =>

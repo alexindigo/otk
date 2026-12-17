@@ -100,6 +100,17 @@ export function isProjectTasksFresh(
   );
 }
 
+/** Decide whether a snapshot-delivered task list should overwrite the local
+ * cache entry, healing poisoned empty entries whenever real tasks arrive. */
+export function shouldOverwriteDeliveredTasks(
+  existing: CachedProject | undefined,
+  entry: DeliveredProjectTasks,
+  settings: Pick<HydrationSettings, "tasksPageSize">,
+): boolean {
+  if (!isProjectTasksFresh(existing, entry, settings)) return true;
+  return existing!.tasks.length === 0 && entry.tasks.length > 0;
+}
+
 export function isProjectSessionsFresh(
   cached: CachedProject | undefined,
   summary: Pick<
@@ -397,7 +408,7 @@ export class MetadataHydrator {
       if (
         this.#stopped ||
         this.#deliveredTasks.get(entry.directory) !== entry.taskVersion ||
-        isProjectTasksFresh(existing, entry, this.#settings)
+        !shouldOverwriteDeliveredTasks(existing, entry, this.#settings)
       ) return;
       await this.#savePatch(entry.directory, summary, existing, {
         tasks: [...entry.tasks].sort((a, b) =>
