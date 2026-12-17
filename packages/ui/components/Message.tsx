@@ -33,6 +33,7 @@ import {
   createMessageLayout,
   messageLayoutRole,
   messagePartPresentation,
+  partGroupHasNext,
 } from "./message-layout.ts";
 import type { WorkRuns } from "./work-log.ts";
 import MessageFooter, { type FooterCompletion } from "./MessageFooter.tsx";
@@ -413,22 +414,59 @@ export default function Message(
                 intrinsic={userBubble() && !frame().transcript}
                 scope={frame().id}
                 key={(group) => group.id}
+                measurementKey={!frame().transcript && !userBubble()
+                  ? (group) =>
+                    `${group.id}:${
+                      partGroupHasNext(frame().groups, group.id) ? 1 : 0
+                    }`
+                  : undefined}
                 label="Reply segments"
                 role="segment"
                 render={(group) => (
-                  <PartsView
-                    parts={group().parts}
-                    prefs={props.prefs}
-                    directory={props.directory}
-                    permissions={props.permissions}
-                    onOpenChild={props.onOpenChild}
-                    user={props.message.role === "user"}
-                    streaming={streaming()}
-                    pending={props.pending}
-                    sourceID={sourceID}
-                    recordTime={recordTime}
-                    failureTime={failureTime}
-                  />
+                  <Show
+                    when={!frame().transcript && !userBubble()}
+                    fallback={
+                      <PartsView
+                        parts={group().parts}
+                        prefs={props.prefs}
+                        directory={props.directory}
+                        permissions={props.permissions}
+                        onOpenChild={props.onOpenChild}
+                        user={props.message.role === "user"}
+                        streaming={streaming()}
+                        pending={props.pending}
+                        sourceID={sourceID}
+                        recordTime={recordTime}
+                        failureTime={failureTime}
+                      />
+                    }
+                  >
+                    <div
+                      class={[
+                        "otk-message-part-group",
+                        {
+                          "has-next": partGroupHasNext(
+                            frame().groups,
+                            group().id,
+                          ),
+                        },
+                      ]}
+                    >
+                      <PartsView
+                        parts={group().parts}
+                        prefs={props.prefs}
+                        directory={props.directory}
+                        permissions={props.permissions}
+                        onOpenChild={props.onOpenChild}
+                        user={props.message.role === "user"}
+                        streaming={streaming()}
+                        pending={props.pending}
+                        sourceID={sourceID}
+                        recordTime={recordTime}
+                        failureTime={failureTime}
+                      />
+                    </div>
+                  </Show>
                 )}
               />
               <Show when={progress() && frame().id === frames().at(-1)?.id}>

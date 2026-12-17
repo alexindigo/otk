@@ -98,6 +98,7 @@ import {
   type TranscriptInput,
   TranscriptReads,
 } from "./transcript-reads.ts";
+import { isTurnAnchorMessage } from "./turn-anchor.ts";
 import type {
   NativeHead,
   NativeHeadInput,
@@ -124,6 +125,9 @@ interface Baseline {
   cursorKey: string;
   controller: AbortController;
   prompt?: LatestPrompt;
+  /** Latest causal turn anchor (real user prompt or turn-triggering synthetic),
+   * separate from `prompt` (real user prompt for Timeline/composer/Undo). */
+  turnAnchor?: string;
   contexts: Map<string, MessageContext>;
   questionWatch?: QuestionTurnWatch;
   /** Monotone API presentation frontier; events never scan acquired history. */
@@ -1180,7 +1184,8 @@ export class Transcript {
     const nativeParent = parentID ?? context.nativeParent ??
       this.#live.get(messageID)?.context.nativeParent ?? accepted?.nativeParent;
     const replyTo = nativeParent ?? accepted?.replyTo ??
-      context.replyTo ?? (admitting ? baseline?.prompt?.id : undefined);
+      context.replyTo ??
+      (admitting ? (baseline?.turnAnchor ?? baseline?.prompt?.id) : undefined);
     const result = {
       ...context,
       replyTo,
@@ -1347,6 +1352,7 @@ export class Transcript {
     // Scalar native context is authoritative before the page/replay is sealed.
     // A live step can have arrived while this first capture was still reading.
     baseline.prompt = currentPrompt(baseline.raw, facts.metadata.prompt);
+    baseline.turnAnchor = facts.metadata.turnAnchor ?? baseline.prompt?.id;
     for (const [id, context] of Object.entries(facts.contexts)) {
       const live = this.#live.get(id);
       const nativeParent = baseline.contexts.get(id)?.nativeParent ??
@@ -2802,6 +2808,7 @@ export class Transcript {
       if (factsOnly) {
         const prompt = currentPrompt(owner.raw, facts.metadata.prompt);
         owner.prompt = prompt;
+        owner.turnAnchor = facts.metadata.turnAnchor ?? prompt?.id;
         if (contract && questionTurns?.length) {
           (owner.questionWatch ??= new QuestionTurnWatch()).seed(
             prompt?.id,
@@ -2865,6 +2872,8 @@ export class Transcript {
         }
       }
       let latestPrompt = facts.metadata.prompt;
+      let latestTurnAnchor = facts.metadata.turnAnchor ??
+        facts.metadata.prompt?.id;
       for (const { event } of catchup) {
         items = overlay(items, event);
         if (event.op === "message.upsert" && isRealPrompt(event.message)) {
@@ -2874,6 +2883,19 @@ export class Transcript {
             model: event.message.model,
             variant: event.message.variant,
           };
+          latestTurnAnchor = event.message.id;
+        } else if (
+          event.op === "message.upsert" &&
+          event.message.role === "context" &&
+          event.message.source?.kind === "opencode-v2/synthetic" &&
+          event.message.parts.some((part) =>
+            part.kind === "external" &&
+            (part.activity?.summary?.kind === "subagent" ||
+              part.activity?.summary?.kind === "subagent-failure" ||
+              part.activity?.summary?.kind === "shell")
+          )
+        ) {
+          latestTurnAnchor = event.message.id;
         }
         if (
           !cutoff && event.op === "session.selection" &&
@@ -2924,6 +2946,7 @@ export class Transcript {
       }
       // Live selection events may update the baseline, never a published page.
       owner.prompt = result.prompt && { ...result.prompt };
+      owner.turnAnchor = latestTurnAnchor ?? owner.prompt?.id;
       if (questionTurns?.length) {
         (owner.questionWatch ??= new QuestionTurnWatch()).seed(
           result.prompt?.id,
@@ -3918,7 +3941,7 @@ export class Transcript {
         order: baseline?.source?.startsWith("api")
           ? (baseline.order ?? 0) + 1
           : sequence ?? ++this.#revisions,
-        replyTo: baseline?.prompt?.id,
+        replyTo: baseline?.turnAnchor ?? baseline?.prompt?.id,
       };
       this.#context(baseline, messageID, context);
       return context;
@@ -3949,6 +3972,10 @@ export class Transcript {
       if (raw === undefined) {
         this.#repairHistory(id);
         return;
+      }
+      const baseline = this.#baselines.get(id);
+      if (baseline && isTurnAnchorMessage(raw)) {
+        baseline.turnAnchor = raw.id;
       }
       this.#publish(id, {
         op: "message.upsert",
