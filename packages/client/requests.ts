@@ -22,10 +22,11 @@ import type {
   RpcParams,
   RpcResult,
 } from "@otk/protocol";
-import type { StorageProbe } from "@otk/protocol";
-import type {
-  PersistedOwner,
-  StorageLookup,
+import type { StorageProbe, StorageReconcileState } from "@otk/protocol";
+import {
+  type PersistedOwner,
+  reconcilePersistedRecord,
+  type StorageLookup,
 } from "./storage-reconciliation.ts";
 import {
   failureFeedback,
@@ -141,6 +142,54 @@ interface Pending {
 }
 const active = (state: OperationState) =>
   !["succeeded", "failed", "released"].includes(state.phase);
+
+/** Passive bookkeeping mutations re-derive from live state on reload. */
+export function isBookkeepingRequest(method: string): boolean {
+  return requestMetadata.get(method)?.presentation === "bookkeeping";
+}
+
+/** Only legacy prompt sends carry cross-reload user-input recovery after settlement. */
+export function hasSettledFailureRecovery(method: string): boolean {
+  return method === "session.prompt";
+}
+
+/** Checkpoint active operations and undismissed settled failures with user-input recovery. */
+export function shouldSnapshotOperation(
+  state: Readonly<OperationState>,
+): boolean {
+  if (state.phase === "released" || state.phase === "succeeded") return false;
+  if (state.feedbackDismissed) return false;
+  if (state.phase === "failed") return hasSettledFailureRecovery(state.method);
+  return true;
+}
+
+export type StoredOperationDisposition = "park" | "drop" | "resume" | "publish";
+
+/** Separate persisted failure notification from 48h transport receipt custody. */
+export function storedOperationDisposition(
+  state: Readonly<OperationState>,
+  submitted: boolean,
+  hasParams: boolean,
+  evidence: StorageReconcileState["state"],
+): StoredOperationDisposition {
+  if (state.feedbackDismissed) return "drop";
+  const userInput = hasSettledFailureRecovery(state.method);
+  const disposition = reconcilePersistedRecord(
+    { forwarded: submitted, userInput },
+    evidence,
+  );
+  if (disposition === "park") return "park";
+  if (active(state)) {
+    if (evidence === "unknown") return "park";
+    if (evidence === "absent") return hasParams ? "park" : "drop";
+    if (evidence === "orphan") return "drop";
+    if (evidence === "current" || evidence === "settled") return "resume";
+    return disposition === "recover" ? "resume" : "drop";
+  }
+  return disposition === "recover" && evidence === "refused"
+    ? "publish"
+    : "drop";
+}
 
 /** Feature-owned write-through choices restore payload and admission together. */
 function hasChoiceCustody(
@@ -258,14 +307,19 @@ export class RequestTracker {
     method: string,
     presentation: OperationState["presentation"],
   ): boolean {
-    // Reads belong to their consumer and leases to their connection. Only
-    // durable operations hand off to a new document.
-    return presentation !== "background" && !method.startsWith("bootstrap.") &&
+    // Reads belong to their consumer, leases to their connection, and passive
+    // bookkeeping re-derives from live state. Only durable operations hand off
+    // to a new document.
+    return presentation !== "background" && !isBookkeepingRequest(method) &&
+      !method.startsWith("bootstrap.") &&
       requestMetadata.get(method)?.reloadCustody !== "feature" &&
       (this.options.kind?.(method) ?? "mutation") === "mutation";
   }
   #save(changed: Pending): void {
-    if (changed.state.presentation === "background") return;
+    if (
+      changed.state.presentation === "background" ||
+      isBookkeepingRequest(changed.state.method)
+    ) return;
     try {
       this.options.storage?.save({
         version: 1,
@@ -299,7 +353,7 @@ export class RequestTracker {
       server: this.options.server ?? "",
       clientID: this.clientID,
       operations: [...this.#pending.values()].filter((item) =>
-        item.state.phase !== "released" &&
+        shouldSnapshotOperation(item.state) &&
         this.#hasReloadCustody(item.state.method, item.state.presentation) &&
         !item.choice && !hasChoiceCustody(
           item.state.method,
@@ -342,6 +396,7 @@ export class RequestTracker {
         throw new Error("Reload request custody belongs to another tab");
       }
       if (
+        !shouldSnapshotOperation(saved.state) ||
         !this.#hasReloadCustody(saved.state.method, saved.state.presentation)
       ) {
         continue;
@@ -958,7 +1013,9 @@ export class RequestTracker {
     );
     if (
       item.state.phase === "succeeded" ||
-      item.state.phase === "failed" && item.state.presentation === "background"
+      item.state.phase === "failed" &&
+        (item.state.presentation === "background" ||
+          isBookkeepingRequest(item.state.method))
     ) this.#pending.delete(event.ref.key);
   }
   operations(owner?: string): Operation<unknown>[] {
@@ -1007,22 +1064,25 @@ export class RequestTracker {
   }
   #reconcileStored(lookup: StorageLookup): void {
     if (!this.#connected) return;
-    for (const item of this.#stored) {
+    for (const item of [...this.#stored]) {
       if (item.principal !== this.#principal) continue;
       const evidence = lookup(storedRequestProbe(item)).state;
-      if (evidence === "unavailable" || evidence === "unknown") continue;
-      // Metadata with no server receipt or captured input cannot resume an
-      // effect. Keep a parked payload for its actual input owner to recover.
-      if (evidence === "absent" && item.params !== undefined) continue;
+      const decision = storedOperationDisposition(
+        item.state,
+        item.submitted,
+        item.params !== undefined,
+        evidence,
+      );
+      if (decision === "park") continue;
       this.#stored.delete(item);
-      if (evidence === "absent" || evidence === "orphan") {
+      if (decision === "drop") {
         item.operation.release();
         this.#pending.delete(item.state.ref.key);
         this.#save(item);
       } else {
         item.state = { ...item.state, connection: "connected" };
         this.#publish(item);
-        item.operation.retry();
+        if (decision === "resume") item.operation.retry();
       }
     }
   }
@@ -1044,6 +1104,8 @@ export class RequestTracker {
       item.state.phase !== "failed" || item.state.feedbackDismissed
     ) return;
     item.state = { ...item.state, feedbackDismissed: true };
+    this.#stored.delete(item);
+    this.#pending.delete(state.ref.key);
     this.#publish(item);
   }
   forgetFailures(owner: string, method: string): void {

@@ -658,3 +658,21 @@ export class RpcRegistry {
     );
   }
 }
+
+/** Whether a session directory lookup failed because the session is gone. */
+export function isMissingSessionError(error: unknown): boolean {
+  return error instanceof HarnessError && error.code === "session";
+}
+
+/** Resolve an authoritative session directory, returning undefined when gone. */
+export async function optionalSessionDirectory(
+  ctx: Pick<RpcContext, "sessionDirectory">,
+  id: string,
+): Promise<string | undefined> {
+  try {
+    return await ctx.sessionDirectory(id);
+  } catch (error) {
+    if (isMissingSessionError(error)) return undefined;
+    throw error;
+  }
+}
