@@ -91,7 +91,9 @@ export interface CoreOptions {
   peerTransport?: WebSocketPeerTransport;
   bindInstanceLifecycle?(lifecycle: {
     attach(instance: InstanceRuntime): Promise<void>;
+    detach(instance: InstanceRuntime): Promise<void>;
     publish(instance: InstanceRuntime): void;
+    publishRoster(): void;
   }): void;
   stopInstanceAdmission?(): Promise<void>;
 }
@@ -560,10 +562,11 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         return Promise.reject(new StoppedError("Instance admission stopped"));
       }
       const id = owner.descriptor.id;
+      transport.publishRoster();
       const starting = Promise.resolve().then(async () => {
-        if (stopping) throw new StoppedError("Instance admission stopped");
+        if (stopping || owner.publicationSignal.aborted) return;
         await options.prepareInstance?.(owner);
-        if (stopping) throw new StoppedError("Instance admission stopped");
+        if (stopping || owner.publicationSignal.aborted) return;
         transport.instanceConnection(id, "connecting");
         return startInstance(
           owner,
@@ -578,7 +581,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           options.phase,
         );
       }).catch(async (cause) => {
-        if (stopping) return;
+        if (stopping || owner.publicationSignal.aborted) return;
         const failure = publicFailure(
           cause,
           (key, error) =>
@@ -600,8 +603,30 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       starts.set(owner, starting);
       return starting;
     };
+    const detach = async (owner: InstanceRuntime): Promise<void> => {
+      const id = owner.descriptor.id;
+      owner.retirePublications();
+      transport.retireInstanceSubscriptions(owner);
+      index.evictInstance((session) => ownership.get(session) === id, id);
+      await owner.stop().catch((error) =>
+        operationDiagnostic(
+          diagnostic,
+          "instance.detach",
+          crypto.randomUUID(),
+          error,
+        )
+      );
+      await starts.get(owner);
+      starts.delete(owner);
+      if (instances.get(id) === owner && instances.default !== owner) {
+        instances.remove(id);
+      }
+      transport.publishRoster();
+    };
     options.bindInstanceLifecycle?.({
       attach,
+      detach,
+      publishRoster: () => transport.publishRoster(),
       publish: (owner) => {
         const id = owner.descriptor.id;
         transport.publishHarness(id);
@@ -642,7 +667,9 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       cfg,
       auth,
       bootstrap,
-      backend,
+      get backend() {
+        return instances.default.harness;
+      },
       connections: transport,
       staticRoot,
       pageSeed: options.pageSeed,
@@ -683,7 +710,9 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     return {
       server,
       instances,
-      backend,
+      get backend() {
+        return instances.default.harness;
+      },
       index,
       ownership,
       migrating: rpc.migrating,

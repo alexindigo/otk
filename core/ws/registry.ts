@@ -157,6 +157,7 @@ export class RpcRegistry {
   >();
   readonly context: RpcContext;
   sessionAdmission?: SessionAdmission;
+  #stopDefaultUpdates?: () => void;
   #sessionReads: SessionReads;
   #directory?: SessionDirectory;
   #sessions?: {
@@ -305,6 +306,12 @@ export class RpcRegistry {
       activation,
     };
     this.sessionAdmission = ownership.scope(instances.default.publication());
+    this.#stopDefaultUpdates?.();
+    this.#stopDefaultUpdates = instances.onAdd((owner) => {
+      if (owner === instances.default) {
+        this.sessionAdmission = ownership.scope(owner.publication());
+      }
+    });
     this.#bindReads();
   }
   /** Map resource-only RPCs (e.g. question/form replies) to their session ID. */

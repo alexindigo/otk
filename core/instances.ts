@@ -189,7 +189,10 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
     readonly harness: Harness,
     readonly digest?: InstanceDigest,
     readonly transcript?: TranscriptPort,
-  ) {}
+    generationBase = 0,
+  ) {
+    this.#generation = generationBase;
+  }
 
   get generation(): number {
     return this.#generation;
@@ -392,7 +395,9 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
 export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
   readonly #records = new Map<string, InstanceRuntime<D>>();
   readonly #added = new Set<(instance: InstanceRuntime) => void>();
-  readonly default: InstanceRuntime<D>;
+  readonly #removed = new Set<(instance: InstanceRuntime) => void>();
+  #nextGenerationBase = 0;
+  #default: InstanceRuntime<D>;
   readonly unavailable = new Map<string, HarnessInstance>();
 
   constructor(
@@ -402,7 +407,11 @@ export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
     readonly expandable = false,
     transcript?: TranscriptPort,
   ) {
-    this.default = this.add(descriptor, harness, digest, transcript);
+    this.#default = this.add(descriptor, harness, digest, transcript);
+  }
+
+  get default(): InstanceRuntime<D> {
+    return this.#default;
   }
 
   add(
@@ -411,7 +420,20 @@ export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
     digest?: InstanceDigest,
     transcript?: TranscriptPort,
   ): InstanceRuntime<D> {
-    if (this.#records.has(descriptor.id)) {
+    const instance = this.#create(descriptor, harness, digest, transcript);
+    this.#insert(instance);
+    return instance;
+  }
+
+  #create(
+    descriptor: D,
+    harness: Harness,
+    digest?: InstanceDigest,
+    transcript?: TranscriptPort,
+    replacing?: InstanceRuntime<D>,
+  ): InstanceRuntime<D> {
+    const occupant = this.#records.get(descriptor.id);
+    if (occupant && occupant !== replacing) {
       throw new Error(`Duplicate instance: ${descriptor.id}`);
     }
     if (digest) {
@@ -423,7 +445,7 @@ export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
       const directory = resolve(digest.descriptor.digestStatePath);
       for (const current of this.#records.values()) {
         if (
-          current.digest &&
+          current !== replacing && current.digest &&
           resolve(current.digest.descriptor.digestStatePath) === directory
         ) {
           throw new Error(
@@ -432,15 +454,53 @@ export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
         }
       }
     }
-    const instance = new InstanceRuntime(
+    return new InstanceRuntime(
       descriptor,
       harness,
       digest,
       transcript,
+      this.#nextGenerationBase++,
     );
-    this.#records.set(descriptor.id, instance);
+  }
+
+  #insert(instance: InstanceRuntime<D>): void {
+    this.#records.set(instance.descriptor.id, instance);
     for (const added of this.#added) added(instance);
+  }
+
+  #remove(instance: InstanceRuntime<D>): void {
+    instance.retirePublications();
+    this.#records.delete(instance.descriptor.id);
+    for (const removed of this.#removed) removed(instance);
+  }
+
+  remove(id: string): InstanceRuntime<D> | undefined {
+    const instance = this.#records.get(id);
+    if (instance === this.#default) {
+      throw new Error("Replace the default instance instead of removing it");
+    }
+    if (instance) this.#remove(instance);
     return instance;
+  }
+
+  replaceDefault(
+    descriptor: D,
+    harness: Harness,
+    digest?: InstanceDigest,
+    transcript?: TranscriptPort,
+  ): { previous: InstanceRuntime<D>; next: InstanceRuntime<D> } {
+    const previous = this.#default;
+    const next = this.#create(
+      descriptor,
+      harness,
+      digest,
+      transcript,
+      previous,
+    );
+    this.#remove(previous);
+    this.#default = next;
+    this.#insert(next);
+    return { previous, next };
   }
 
   get size(): number {
@@ -454,6 +514,11 @@ export class InstanceRegistry<D extends InstanceIdentity = InstanceIdentity> {
   onAdd(added: (instance: InstanceRuntime) => void): () => void {
     this.#added.add(added);
     return () => this.#added.delete(added);
+  }
+
+  onRemove(removed: (instance: InstanceRuntime) => void): () => void {
+    this.#removed.add(removed);
+    return () => this.#removed.delete(removed);
   }
 
   get(id: string): InstanceRuntime<D> | undefined {

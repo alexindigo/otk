@@ -310,6 +310,29 @@ export class SidecarConnection {
     return this.#welcomed &&
       instance(this.#harnesses, target)?.status === "connected";
   }
+  #resetHarnessAttention(
+    before: HarnessRoster,
+    next: HarnessRoster,
+    target?: string,
+  ): void {
+    const affected = new Set<string>();
+    for (const old of before.instances) {
+      if (target !== undefined && target !== old.id) continue;
+      const current = instance(next, old.id);
+      if (
+        !current || current.kind !== old.kind || current.status !== "connected"
+      ) {
+        affected.add(old.id);
+      }
+    }
+    if (!affected.size) return;
+    this.attention.resetPermissionScopes((scope, lookup) => {
+      const owner = lookup(scope)?.owner ??
+        (before.instances.length === 1 ? before.default : undefined);
+      return owner !== undefined && affected.has(owner);
+    });
+  }
+
   #publishHarnesses(value: HarnessRoster): void {
     this.#harnesses = value;
     this.sink.harnesses?.(value);
@@ -790,16 +813,14 @@ export class SidecarConnection {
           const before = this.#harnesses;
           const next = updateHarnesses(before, frame);
           if (next !== before) {
-            const target = instance(next, frame.target?.id)!;
-            if (target.status !== "connected") {
-              this.attention.resetPermissionScopes((scope, lookup) =>
-                (lookup(scope)?.owner ??
-                  (next.instances.length === 1 ? next.default : undefined)) ===
-                  target.id
-              );
-            }
+            const target = instance(next, frame.target?.id);
+            this.#resetHarnessAttention(
+              before,
+              next,
+              frame.roster !== undefined ? undefined : target?.id,
+            );
             this.#publishHarnesses(next);
-            if (target.id === next.default) {
+            if (frame.roster !== undefined || target?.id === next.default) {
               for (const listener of this.#terminalStatusListeners) {
                 listener(this.containerTerminal());
               }

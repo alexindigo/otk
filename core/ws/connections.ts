@@ -22,6 +22,7 @@ import type {
   ContentClock,
   ContentOp,
   HarnessInstance,
+  HarnessRoster,
   HarnessState,
   HydrationSettings,
   IndexEntry,
@@ -156,7 +157,7 @@ export class Connections {
   #stops: (() => void)[] = [];
   #closed = false;
   constructor(
-    readonly backend: Harness,
+    private readonly initialBackend: Harness,
     readonly index: IndexStore,
     readonly url: string,
     readonly prefs: Prefs<Preferences>,
@@ -173,20 +174,14 @@ export class Connections {
       const ownership = rpc.context.sessionReads.ownership;
       if (ownership) {
         this.#stops.push(ownership.observeAdmission((id) => {
-          if (!this.#counts.has(id)) return;
-          // Adapter subscription replay can publish content synchronously. Bind
-          // after admission and its enclosing index publication have returned.
-          queueMicrotask(() => {
-            const count = this.#counts.get(id);
-            if (this.#closed || !count || this.#bound.has(id)) return;
-            try {
-              this.#updateSubscription(id, count);
-            } catch (cause) {
-              this.#subscriptionFailure(cause);
-            }
-          });
+          if (this.#counts.has(id)) this.#bindAdmittedSubscription(id);
         }));
       }
+      this.#stops.push(index.observe((entry, previous) => {
+        if (!previous && this.#counts.has(entry.id)) {
+          this.#bindAdmittedSubscription(entry.id);
+        }
+      }));
       this.#stops.push(index.listen((frame) => {
         this.requests.coordinator.transcriptFactsChanged();
         for (const c of this.#connections) {
@@ -244,6 +239,10 @@ export class Connections {
       }
       throw error;
     }
+  }
+  get backend(): Harness {
+    return this.rpc.context.sessionReads.instances?.default.harness ??
+      this.initialBackend;
   }
   #flushProjectFrames(connection: Connection): void {
     if (!connection.welcomed || !connection.open()) {
@@ -448,6 +447,22 @@ export class Connections {
     if (instance !== undefined && registry && !registry.get(instance)) return;
     this.broadcast(this.#harnessFrame(instance));
   }
+  publishRoster(): void {
+    const roster = this.#harnessRoster();
+    if (!roster) return;
+    this.broadcast({ ...this.#harnessFrame(), roster });
+  }
+  #harnessRoster(): HarnessRoster | undefined {
+    const registry = this.rpc.context.sessionReads.instances;
+    if (!registry) return;
+    return {
+      default: registry.default.descriptor.id,
+      instances: [
+        ...[...registry.values()].map((instance) => this.#describe(instance)),
+        ...registry.unavailable.values(),
+      ],
+    };
+  }
   #describe(instance: InstanceRuntime): HarnessInstance {
     const { descriptor, harness } = instance;
     const containerTerminal = harness.capabilities.containerTerminal?.status();
@@ -503,7 +518,7 @@ export class Connections {
       ?.status();
     return {
       t: "harness",
-      state: this.harnessState,
+      state: registry?.default.connectionState ?? this.harnessState,
       ...(containerTerminal ? { containerTerminal } : {}),
       ...(target ? { target: this.#describe(target) } : {}),
     };
@@ -586,6 +601,28 @@ export class Connections {
     if (count) this.#bound.set(id, owner);
     else this.#bound.delete(id);
     owner.subscriptions(id, count, resumed);
+  }
+  retireInstanceSubscriptions(instance: InstanceRuntime): void {
+    for (const [id, binding] of this.#bound) {
+      if (binding.instanceID !== instance.descriptor.id) continue;
+      try {
+        this.#updateSubscription(id, 0);
+      } catch (cause) {
+        this.#subscriptionFailure(cause);
+      }
+    }
+  }
+  #bindAdmittedSubscription(id: string): void {
+    // A subscription can publish synchronously. Let the row settle first.
+    queueMicrotask(() => {
+      const count = this.#counts.get(id);
+      if (this.#closed || !count || this.#bound.has(id)) return;
+      try {
+        this.#updateSubscription(id, count);
+      } catch (cause) {
+        this.#subscriptionFailure(cause);
+      }
+    });
   }
   #subscriptionFailure(cause: unknown): void {
     publicFailure(
@@ -887,7 +924,7 @@ export class Connections {
           this.index.flush();
           c.welcomed = true;
           clearTimeout(helloDeadline);
-          const registry = this.rpc.context.sessionReads.instances;
+          const roster = this.#harnessRoster();
           this.#send(c, {
             t: "welcome",
             protocol: PROTOCOL_VERSION,
@@ -899,19 +936,7 @@ export class Connections {
             ...(this.requests.hydrationSettings
               ? { hydrationSettings: this.requests.hydrationSettings }
               : {}),
-            ...(registry
-              ? {
-                roster: {
-                  default: registry.default.descriptor.id,
-                  instances: [
-                    ...[...registry.values()].map((instance) =>
-                      this.#describe(instance)
-                    ),
-                    ...registry.unavailable.values(),
-                  ],
-                },
-              }
-              : {}),
+            ...(roster ? { roster } : {}),
             ...(this.requests.attachments
               ? {
                 attachments: {

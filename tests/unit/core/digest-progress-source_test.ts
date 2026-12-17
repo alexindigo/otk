@@ -48,9 +48,15 @@ Deno.test("digest progress emits one aggregate per visible scope and only the ow
     facts("other", "/shared"),
     facts("other", "/foreign"),
   ]);
+  const bridges = new Map([["host", host], ["other", other]]);
+  let bridgeChanged: (() => void) | undefined;
   const source = digestProgressSource({
-    bridges: new Map([["host", host], ["other", other]]),
+    bridges,
     owner: (id) => id === "child" ? "other" : undefined,
+    observeBridges(listener) {
+      bridgeChanged = listener;
+      return () => bridgeChanged = undefined;
+    },
   });
   const view = {
     directory: "/shared",
@@ -86,15 +92,28 @@ Deno.test("digest progress emits one aggregate per visible scope and only the ow
     2,
     0,
   ]]);
+  const replacement = worker([facts("new-other")]);
+  bridges.set("other", replacement);
+  bridgeChanged!();
+  assertEquals(other.scopes.size, 0);
+  assertEquals(other.observers.size, 0);
+  assertEquals(replacement.scopes.get("view:socket"), true);
+  assertEquals(summary(frames.at(-1)!), [[undefined, 4, 4, 0], [
+    "/shared",
+    2,
+    2,
+    0,
+  ]]);
   view.pageSettled = true;
   socket.viewChanged!();
-  assertEquals(other.scopes.get("view:socket"), false);
+  assertEquals(replacement.scopes.get("view:socket"), false);
   unlisten();
   socket.close!();
   assertEquals([
     host.scopes.size,
     host.observers.size,
-    other.scopes.size,
-    other.observers.size,
+    replacement.scopes.size,
+    replacement.observers.size,
   ], [0, 0, 0, 0]);
+  assertEquals(bridgeChanged, undefined);
 });

@@ -235,7 +235,9 @@ export async function startApplication(
       diagnostic,
       options.signal,
     );
-    if (digests.bridges.size) sources.push(digestProgressSource(digests));
+    if (digests.bridges.size || instances.expandable) {
+      sources.push(digestProgressSource(digests));
+    }
     sources.push({ listen: () => () => {}, close: digests.close });
     const backend = instance.harness;
     const requestHandles = new RequestHandles(instances);
@@ -852,6 +854,9 @@ export async function startApplication(
     let stopping: Promise<void> | undefined;
     return {
       ...serving,
+      get backend() {
+        return serving.backend;
+      },
       stop: () =>
         stopping ??= (async () => {
           const failures: unknown[] = [];

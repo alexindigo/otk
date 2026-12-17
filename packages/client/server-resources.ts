@@ -981,9 +981,13 @@ export function createServerResources(o: {
     return owner;
   };
   const updateHistoryPending = (id: string, frame: ServerFrame) => {
-    if (frame.t === "welcome") {
+    if (
+      frame.t === "welcome" ||
+      frame.t === "harness" && frame.roster !== undefined
+    ) {
+      const roster = frame.t === "welcome" ? frame.roster : server(id)?.roster;
       const pending = new Set(
-        frame.roster?.instances.filter((item) => item.historyPending).map((
+        roster?.instances.filter((item) => item.historyPending).map((
           item,
         ) => item.id) ?? [],
       );
