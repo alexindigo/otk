@@ -57,12 +57,25 @@ const updateText = (sessionUpdate: string, text: string) => ({
 
 function fake(
   signedOut = false,
-  options: { persistOnPrompt?: boolean } = {},
+  options: { persistOnPrompt?: boolean; extraModels?: string[] } = {},
 ) {
   let created = false;
   let saved = false;
   let authOut = signedOut;
+  let currentModel = "fixture-base";
+  const currentConfig = () => [
+    {
+      ...nativeConfig[0],
+      currentValue: currentModel,
+      options: [
+        ...nativeConfig[0].options,
+        ...(options.extraModels ?? []).map((value) => ({ value, name: value })),
+      ],
+    },
+    nativeConfig[1],
+  ];
   const methods: string[] = [], replies: unknown[] = [];
+  const configCalls: { configId: string; value: string }[] = [];
   let cancelled = Promise.withResolvers<void>();
   let started = 0;
   function pipe(input: PipeInput, call: Call) {
@@ -93,7 +106,13 @@ function fake(
           case "session/new":
             assertEquals(params.cwd, directory);
             created = true;
-            return { sessionId, configOptions: nativeConfig };
+            return { sessionId, configOptions: currentConfig() };
+          case "session/set_config_option": {
+            const set = raw as { configId: string; value: string };
+            configCalls.push({ configId: set.configId, value: set.value });
+            if (set.configId === "selected-model") currentModel = set.value;
+            return { configOptions: currentConfig() };
+          }
           case "session/list":
             return {
               sessions: (options.persistOnPrompt ? saved : created)
@@ -108,10 +127,15 @@ function fake(
               );
               await update(updateText("agent_message_chunk", "Fixture end"));
             }
-            return { configOptions: nativeConfig };
+            return { configOptions: currentConfig() };
           case "session/resume":
-            return { configOptions: nativeConfig };
+            return { configOptions: currentConfig() };
           case "session/prompt": {
+            if (params.prompt?.[0]?.text === "No tool") {
+              await update(updateText("agent_message_chunk", "ok"));
+              saved = true;
+              return { stopReason: "end_turn" };
+            }
             if (params.prompt?.[0]?.text === "Wait for cancel") {
               await update(updateText("agent_message_chunk", "Waiting"));
               await cancelled.promise;
@@ -177,6 +201,7 @@ function fake(
     pipe,
     methods,
     replies,
+    configCalls,
     pipes() {
       return started;
     },
@@ -737,6 +762,43 @@ Deno.test("ACP catalogs.directory reports quiet unavailable when signed out and 
     assertEquals(f.errors, []);
   } finally {
     controller.abort();
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP adapter honors selectionEdits and skips unedited composer fields", async () => {
+  const peer = fake(false, { extraModels: ["fixture-next"] });
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.core.createSession({ directory });
+    // Full composer payload with selectionEdits: [] never calls session/set_config_option,
+    // even when stale/different values are carried in selection.
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-unedited",
+      agent: "stale-agent",
+      model: { provider: "antigravity", model: "fixture-next" },
+      selectionEdits: [],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(peer.configCalls, []);
+
+    // Explicit model edit calls session/set_config_option for model only.
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-edited",
+      agent: "stale-agent",
+      model: { provider: "antigravity", model: "fixture-next" },
+      selectionEdits: ["model"],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(peer.configCalls, [
+      { configId: "selected-model", value: "fixture-next" },
+    ]);
+  } finally {
     await f.adapter.core.stop();
   }
 });

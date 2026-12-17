@@ -4,6 +4,7 @@ import {
   type AppliedSelection,
   planSelection,
   type SelectionField,
+  selectionFieldEdited,
   type SelectionPlan,
   type SelectionRequest,
 } from "./selection-plan.ts";
@@ -131,7 +132,8 @@ export async function selectionChanges(
 ): Promise<{ agent?: string; model?: NativeSession["model"] }> {
   // Without a model of its own the session runs native's choice; compare
   // against that, so naming the same model is no switch.
-  const applied = !raw.model && input.model
+  const applied = !raw.model && input.model &&
+      selectionFieldEdited(input, "model")
     ? await nativeApplied(client, raw, operation)
     : appliedSelection(raw);
   const plan = planSelection(applied, input);

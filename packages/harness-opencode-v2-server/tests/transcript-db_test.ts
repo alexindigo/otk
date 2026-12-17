@@ -409,3 +409,107 @@ Deno.test("V2 helper summaries aggregate split and inline calls without acquirin
     db.close();
   }
 });
+
+Deno.test("V2 SQL facts prefer actual assistant turn model/agent over older switch rows", () => {
+  const db = fixture();
+  try {
+    const put = db.prepare(
+      "INSERT INTO session_message VALUES (?,'ses_fixture',?,?,1,?)",
+    );
+    // Dec 13 historical switch rows before the actual turn ran.
+    put.run(
+      "msg_sw_agent",
+      "agent-switched",
+      1,
+      JSON.stringify({ agent: "plan" }),
+    );
+    put.run(
+      "msg_sw_model",
+      "model-switched",
+      2,
+      JSON.stringify({
+        model: { providerID: "google", id: "gemini-4-neon", variant: "high" },
+      }),
+    );
+    // Dec 16 turn that actually ran with a different model and agent.
+    put.run("msg_user_actual", "user", 10, JSON.stringify({ text: "hello" }));
+    put.run(
+      "msg_asst_actual",
+      "assistant",
+      11,
+      JSON.stringify({
+        agent: "build",
+        model: {
+          providerID: "openrouter",
+          id: "~google/gemini-neon-latest",
+        },
+      }),
+    );
+    const reads = new TranscriptReads(
+      new Messages(() => {
+        throw new Error("API must not be read");
+      }),
+      () => db,
+    );
+    const facts = reads.sqlFacts({
+      sessionID: sid,
+      messages: ["msg_user_actual", "msg_asst_actual"],
+    })!;
+    assertEquals(facts.contexts.msg_user_actual.agent, "build");
+    assertEquals(facts.contexts.msg_user_actual.model, {
+      providerID: "openrouter",
+      id: "~google/gemini-neon-latest",
+      variant: undefined,
+    });
+    assertEquals(facts.metadata.prompt, {
+      id: "msg_user_actual",
+      agent: "build",
+      model: {
+        provider: "openrouter",
+        model: "~google/gemini-neon-latest",
+      },
+      variant: undefined,
+    });
+
+    // A switch AFTER the latest assistant turn becomes the next-prompt selection
+    // while the completed user turn keeps the model it actually ran with.
+    put.run(
+      "msg_sw_post",
+      "model-switched",
+      12,
+      JSON.stringify({
+        model: { providerID: "anthropic", id: "claude-4", variant: "low" },
+      }),
+    );
+    const afterSwitch = reads.sqlFacts({
+      sessionID: sid,
+      messages: ["msg_user_actual"],
+    })!;
+    assertEquals(afterSwitch.contexts.msg_user_actual.model, {
+      providerID: "openrouter",
+      id: "~google/gemini-neon-latest",
+      variant: undefined,
+    });
+    assertEquals(afterSwitch.metadata.prompt, {
+      id: "msg_user_actual",
+      agent: "build",
+      model: { provider: "anthropic", model: "claude-4" },
+      variant: "low",
+    });
+
+    // A pending user turn with no assistant yet falls back to the prior switch row.
+    put.run("msg_user_pending", "user", 13, JSON.stringify({ text: "next" }));
+    const pending = reads.sqlFacts({
+      sessionID: sid,
+      messages: ["msg_user_pending"],
+    })!;
+    assertEquals(pending.contexts.msg_user_pending.agent, "plan");
+    assertEquals(pending.contexts.msg_user_pending.model, {
+      providerID: "anthropic",
+      id: "claude-4",
+      variant: "low",
+    });
+  } finally {
+    db.close();
+  }
+});
