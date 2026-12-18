@@ -47,6 +47,7 @@ import {
   FeedbackFailure,
   historyTarget,
   LOCAL_SIDECAR,
+  mergeRehomedSelection,
   operationFailure,
   pendingCreationKey,
   type ProjectSelection,
@@ -1984,6 +1985,9 @@ export default function Shell(
                                       latestPrompt={liveTarget()
                                         ? session.state.latestPrompt
                                         : undefined}
+                                      sessionSelectionPending={!!liveTarget() &&
+                                        !info() &&
+                                        session.state.continuity !== "missing"}
                                       continuity={liveTarget()
                                         ? session.state.continuity
                                         : "ready"}
@@ -2100,26 +2104,12 @@ export default function Shell(
                                             createdSelection,
                                             rehomedDraft,
                                           ) => {
-                                            const promptSelection = {
-                                              ...selection,
-                                              ...(rehomedDraft.model
-                                                ? { model: rehomedDraft.model }
-                                                : {}),
-                                              ...(rehomedDraft.agent
-                                                ? { agent: rehomedDraft.agent }
-                                                : {}),
-                                              ...(Object.hasOwn(
-                                                  rehomedDraft,
-                                                  "variant",
-                                                )
-                                                ? {
-                                                  variant: rehomedDraft.variant,
-                                                }
-                                                : {}),
-                                            };
                                             await actions.prompt(
                                               parts,
-                                              promptSelection,
+                                              mergeRehomedSelection(
+                                                selection,
+                                                rehomedDraft,
+                                              ),
                                               capture,
                                               mode,
                                               createdSelection,

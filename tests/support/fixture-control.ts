@@ -129,6 +129,7 @@ export const profiles = {
   "transport-reconnect": "v1",
   "transport-parked-send": "v1",
   "transport-interrupted-prompt": "v1",
+  "transport-draft-prompt-rejection": "v1",
   "transport-bootstrap": "v1",
   "held-native-lanes": "v1",
   "transport-errors-http": "v1",

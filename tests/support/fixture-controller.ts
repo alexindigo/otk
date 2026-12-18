@@ -354,7 +354,9 @@ try {
           }
           profile = frame.params.profile;
           if (
-            profile.startsWith("composer-") || profile === "delayed-native-read"
+            profile.startsWith("composer-") ||
+            profile === "delayed-native-read" ||
+            profile === "transport-draft-prompt-rejection"
           ) {
             composer = composerProfile(profile);
           }
