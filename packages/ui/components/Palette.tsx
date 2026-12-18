@@ -58,7 +58,7 @@ export default function Palette(
     }
   };
   return (
-    <>
+    <div class="otk-palette">
       <SearchField
         textInput
         name="command-search"
@@ -76,7 +76,11 @@ export default function Palette(
           }
         }}
       />
-      <ScrollRegion as="ul" class="otk-palette-list">
+      <ScrollRegion
+        as="ul"
+        frameClass="otk-palette-list-frame"
+        class="otk-palette-list"
+      >
         <For each={rows()} keyed={(row) => row.id}>
           {(row) => (
             <li>
@@ -112,6 +116,6 @@ export default function Palette(
       <Show when={!rows().length && !status()}>
         <PaneState message="No matching commands." />
       </Show>
-    </>
+    </div>
   );
 }

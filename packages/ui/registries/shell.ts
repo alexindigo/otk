@@ -18,6 +18,8 @@ export interface DialogGuard {
 export interface DialogDefinition<T = unknown> {
   id: string;
   size?: "form" | "standard" | "editor";
+  /** The registered body supplies its own scrollport. */
+  contentScroll?: boolean;
   /** A preview borrows attention without hiding the editor behind it. */
   focusReturn?: "origin";
   title?: string | ((input: T) => string);

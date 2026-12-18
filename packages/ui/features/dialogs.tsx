@@ -62,6 +62,7 @@ export function registerCommandDialogs(dialogs: DialogRegistry): void {
   dialogs.register({
     id: "palette",
     title: "Commands",
+    contentScroll: true,
     component: (props) => {
       const shell = useShellPorts();
       return (
