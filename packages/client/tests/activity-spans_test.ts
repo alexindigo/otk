@@ -289,7 +289,7 @@ Deno.test("records after a boundary are not the completion of the reply before i
   assertEquals(value.keys, ["reply:a1", "r2", "activity:r3"]);
 });
 
-Deno.test("mid-turn compaction follows the grouped reply", () => {
+Deno.test("mid-turn compaction partitions assistant runs in chronological order", () => {
   const projection = createTranscriptProjection();
   projection.reset([
     { ...record("p1"), role: "user", parts: [] },
@@ -297,11 +297,14 @@ Deno.test("mid-turn compaction follows the grouped reply", () => {
     record("r3", { layout: "boundary", category: "compaction" }),
     answer("a4", "p1"),
   ]);
-  assertEquals(projection.state.records.keys, ["p1", "reply:p1", "r3"]);
-  assertEquals(projection.state.repliesByID["reply:p1"].messageIDs, [
-    "a2",
-    "a4",
+  assertEquals(projection.state.records.keys, [
+    "p1",
+    "reply:p1",
+    "r3",
+    "reply:p1:1",
   ]);
+  assertEquals(projection.state.repliesByID["reply:p1"].messageIDs, ["a2"]);
+  assertEquals(projection.state.repliesByID["reply:p1:1"].messageIDs, ["a4"]);
 });
 
 Deno.test("V1 marker and summary share the first boundary entry and revise it as the summary changes", () => {

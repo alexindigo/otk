@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type {
-  NativeTurnTiming,
-  TurnTimingEvidence,
+import {
+  type NativeTurnTiming,
+  TurnTimingAccumulator,
+  type TurnTimingEvidence,
 } from "./native-turn-timing.ts";
-import { TurnTimingAccumulator } from "./native-turn-timing.ts";
+import {
+  type NativeTranscriptSource,
+  withNativeTranscriptDb,
+} from "./native-transcript-position.ts";
+import {
+  attachNativeUsageTools,
+  collectNativeUsageCalls,
+} from "./native-usage.ts";
 import { type QuestionStep, questionTurnBoundaries } from "./question-turns.ts";
 import type { DigestImageFact } from "./digest-images.ts";
 import type { DatabaseSync } from "node:sqlite";
@@ -41,6 +49,13 @@ import {
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { timingEvidence } from "./turn-timing.ts";
 import { mapMessage } from "./classify.ts";
+import {
+  isSyntheticTurnAnchorSource,
+  isTurnAnchorMessage,
+  syntheticSourceFromMetadata,
+  turnAnchorSQL,
+  type TurnAnchorSyntheticSource,
+} from "./turn-anchor.ts";
 
 type NativeModel = NonNullable<SelectionFact["model"]> & { provider: string };
 type LatestPrompt = Pick<SelectionFact, "agent" | "variant"> & {
@@ -57,6 +72,7 @@ type UsageMessage = Omit<UsageCallFact, "cost" | "timing" | "model"> & {
 
 export interface NativeTranscriptMetadata {
   prompt?: LatestPrompt;
+  turnAnchor?: string;
   boundaries: ReplyRangeFact[];
   questionTurns?: readonly ReturnType<typeof questionTurnBoundaries>[number][];
   cutoffCreated?: number;
@@ -66,6 +82,7 @@ export interface ScalarMessage {
   images?: DigestImageFact[];
   id: string;
   type: NativeMessage["type"];
+  syntheticSource?: TurnAnchorSyntheticSource;
   seq: number;
   created: number;
   completed?: number;
@@ -125,10 +142,14 @@ export function scalarMessage(
   replyTo?: string,
 ): ScalarMessage {
   const model = "model" in raw && raw.model ? raw.model : undefined;
+  const syntheticSource = raw.type === "synthetic"
+    ? syntheticSourceFromMetadata(raw.metadata)
+    : undefined;
   const result: ScalarMessage = {
     images: nativeImageFacts(raw),
     id: raw.id,
     type: raw.type,
+    ...(syntheticSource ? { syntheticSource } : {}),
     seq,
     created: millis(raw.time.created),
     completed: "completed" in raw.time && raw.time.completed != null
@@ -163,6 +184,34 @@ export function scalarMessage(
   }
   return result;
 }
+export interface TurnSelection {
+  agent?: string;
+  model?: MessageContext["model"];
+}
+
+/** Prefer the actual assistant turn's selection over an older switch row; fall
+ * back to the prior switch row only when no assistant turn has run yet. */
+export function resolveTurnSelection(
+  switched: TurnSelection,
+  following?: TurnSelection,
+): TurnSelection {
+  return {
+    agent: following?.agent ?? switched.agent,
+    model: following?.model ?? switched.model,
+  };
+}
+
+function parseModelRecord(raw: unknown): MessageContext["model"] {
+  const model = record(raw);
+  return typeof model.id === "string" && typeof model.providerID === "string"
+    ? {
+      id: model.id,
+      providerID: model.providerID,
+      variant: text(model.variant),
+    }
+    : undefined;
+}
+
 export function factsFrom(
   rows: readonly ScalarMessage[],
   wanted: readonly string[],
@@ -182,19 +231,14 @@ export function factsFrom(
     if (cutoffOrder !== undefined && row.seq >= cutoffOrder) continue;
     if (row.type === "agent-switched") {
       agent = row.agent;
-      if (prompt) prompt.agent = row.agent;
     }
     if (row.type === "model-switched") {
       model = row.model;
-      if (prompt) {
-        prompt.model = model
-          ? { provider: model.providerID, model: model.id }
-          : undefined;
-        prompt.variant = model?.variant;
-      }
+    }
+    if (isTurnAnchorMessage(row)) {
+      replyTo = row.id;
     }
     if (row.type === "user") {
-      replyTo = row.id;
       prompt = {
         id: row.id,
         agent,
@@ -238,33 +282,56 @@ export function factsFrom(
     }
   }
   if (prompt && latestContext) contexts[prompt.id] ??= latestContext;
-  // A session's initial selection is not necessarily a switch message. The
-  // first assistant after that user proves its dispatch selection instead.
+  // Prefer the actual assistant turn's selection over an older switch row; fall
+  // back to the prior switch row only when no assistant turn has run yet.
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     if (
       row.type !== "user" ||
       (cutoffOrder !== undefined && row.seq >= cutoffOrder)
     ) continue;
-    let following: ScalarMessage | undefined;
+    let firstFollowing: ScalarMessage | undefined;
+    let lastFollowing: ScalarMessage | undefined;
     for (let j = i + 1; j < rows.length; j++) {
+      if (cutoffOrder !== undefined && rows[j].seq >= cutoffOrder) break;
       if (rows[j].type === "user") break;
       if (rows[j].type === "assistant") {
-        following = rows[j];
-        break;
+        firstFollowing ??= rows[j];
+        lastFollowing = rows[j];
       }
     }
     const ctx = contexts[row.id];
-    if (ctx && following) {
-      ctx.agent ??= following.agent;
-      ctx.model ??= following.model;
+    if (ctx && firstFollowing) {
+      const resolved = resolveTurnSelection(
+        { agent: ctx.agent, model: ctx.model },
+        { agent: firstFollowing.agent, model: firstFollowing.model },
+      );
+      ctx.agent = resolved.agent;
+      ctx.model = resolved.model;
     }
-    if (prompt?.id === row.id && following) {
-      prompt.agent ??= following.agent;
-      prompt.model ??= following.model
-        ? { provider: following.model.providerID, model: following.model.id }
+    if (prompt?.id === row.id) {
+      const afterSeq = lastFollowing?.seq ?? row.seq;
+      let postAgent: string | undefined;
+      let postModel: MessageContext["model"] | undefined;
+      for (let j = i + 1; j < rows.length; j++) {
+        if (cutoffOrder !== undefined && rows[j].seq >= cutoffOrder) break;
+        if (rows[j].seq <= afterSeq) continue;
+        if (rows[j].type === "agent-switched") postAgent = rows[j].agent;
+        if (rows[j].type === "model-switched") postModel = rows[j].model;
+      }
+      const turn = ctx ??
+        resolveTurnSelection(
+          { agent: prompt.agent },
+          firstFollowing
+            ? { agent: firstFollowing.agent, model: firstFollowing.model }
+            : undefined,
+        );
+      const activeModel = postModel ?? turn.model;
+      prompt.agent = postAgent ?? turn.agent;
+      prompt.model = activeModel
+        ? { provider: activeModel.providerID, model: activeModel.id }
         : undefined;
-      prompt.variant ??= following.model?.variant;
+      prompt.variant = activeModel?.variant;
     }
   }
   const selectedTurns = new Set(
@@ -279,6 +346,7 @@ export function factsFrom(
     ...(questionTurns.length ? { questionSteps } : {}),
     metadata: {
       prompt,
+      ...(replyTo ? { turnAnchor: replyTo } : {}),
       ...(questionTurns.length ? { questionTurns } : {}),
       boundaries: [...boundaries.values()].filter((b) =>
         wanted.some((id) =>
@@ -447,7 +515,10 @@ export class TranscriptReads {
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.model') AS model,
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.cost') AS cost,
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.tokens') AS tokens,
-      (SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND u.type='user' AND u.seq<m.seq ORDER BY u.seq DESC LIMIT 1) AS turn_id
+      CASE WHEN m.type='synthetic' AND json_valid(data) THEN json_extract(data,'$.metadata.source') ELSE NULL END AS synthetic_source,
+      (SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND ${
+      turnAnchorSQL("u")
+    } AND u.seq<m.seq ORDER BY u.seq DESC LIMIT 1) AS turn_id
       FROM session_message m WHERE session_id=? AND ${
       only === undefined ? "seq<?" : "id IN (SELECT value FROM json_each(?))"
     } AND seq>? ORDER BY seq DESC LIMIT ?`)
@@ -462,10 +533,14 @@ export class TranscriptReads {
     const images = sqlImageFacts(sql, sessionID, rows.map((r) => String(r.id)));
     return rows.map((r) => {
       const model = r.model ? record(JSON.parse(String(r.model))) : {};
+      const syntheticSource = isSyntheticTurnAnchorSource(r.synthetic_source)
+        ? r.synthetic_source
+        : undefined;
       const row: ScalarMessage = {
         images: images.get(String(r.id)),
         id: String(r.id),
         type: r.type as NativeMessage["type"],
+        ...(syntheticSource ? { syntheticSource } : {}),
         seq: Number(r.seq),
         created: r.native_created == null
           ? Number(r.time_created)
@@ -685,19 +760,27 @@ export class TranscriptReads {
     const latest = sql.prepare(
       "SELECT id,seq FROM session_message WHERE session_id=? AND type='user' AND seq<? ORDER BY seq DESC LIMIT 1",
     ).get(sid, end);
+    const latestAnchor = sql.prepare(
+      `SELECT id FROM session_message m WHERE m.session_id=? AND ${
+        turnAnchorSQL("m")
+      } AND m.seq<? ORDER BY m.seq DESC LIMIT 1`,
+    ).get(sid, end);
     const wanted = [
       ...new Set([...input.messages, ...(latest ? [String(latest.id)] : [])]),
     ];
     const rows = sql.prepare(`SELECT id,type,seq,
       ${this.#migrationSQL(sql)} AS migrated,
+      CASE WHEN m.type='synthetic' AND json_valid(data) THEN json_extract(data,'$.metadata.source') ELSE NULL END AS synthetic_source,
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.outcome') AS outcome,
       json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,'$.time.completed') AS completed,
-      (SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND u.type='user' AND u.seq<=m.seq ORDER BY u.seq DESC LIMIT 1) AS user_id,
+      (SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND ${
+      turnAnchorSQL("u")
+    } AND u.seq<=m.seq ORDER BY u.seq DESC LIMIT 1) AS turn_id,
       (SELECT json_extract(CASE WHEN json_valid(a.data) THEN a.data ELSE '{}' END,'$.agent') FROM session_message a WHERE a.session_id=m.session_id AND a.type='agent-switched' AND a.seq<=m.seq ORDER BY a.seq DESC LIMIT 1) AS agent,
       (SELECT json_extract(CASE WHEN json_valid(a.data) THEN a.data ELSE '{}' END,'$.model') FROM session_message a WHERE a.session_id=m.session_id AND a.type='model-switched' AND a.seq<=m.seq ORDER BY a.seq DESC LIMIT 1) AS model,
-      (SELECT json_object('agent',json_extract(a.data,'$.agent'),'model',json_extract(a.data,'$.model')) FROM session_message a WHERE a.session_id=m.session_id AND a.type='assistant' AND a.seq>m.seq AND a.seq<COALESCE((SELECT MIN(u.seq) FROM session_message u WHERE u.session_id=m.session_id AND u.type='user' AND u.seq>m.seq),9223372036854775807) AND json_valid(a.data) ORDER BY a.seq LIMIT 1) AS following
+      (SELECT json_object('agent',json_extract(a.data,'$.agent'),'model',json_extract(a.data,'$.model')) FROM session_message a WHERE a.session_id=m.session_id AND a.type='assistant' AND a.seq>m.seq AND a.seq<? AND a.seq<COALESCE((SELECT MIN(u.seq) FROM session_message u WHERE u.session_id=m.session_id AND u.type='user' AND u.seq>m.seq),9223372036854775807) AND json_valid(a.data) ORDER BY a.seq LIMIT 1) AS following
       FROM session_message m WHERE session_id=? AND id IN (SELECT value FROM json_each(?)) AND seq<? ORDER BY seq`)
-      .all(sid, JSON.stringify(wanted), end);
+      .all(end, sid, JSON.stringify(wanted), end);
     if (
       input.messages.some((id) =>
         !rows.some((r) => r.id === id) && id !== input.cutoff
@@ -705,12 +788,22 @@ export class TranscriptReads {
     ) return;
     const contexts: TranscriptFacts["contexts"] = {};
     for (const row of rows) {
-      const following = row.following
-          ? record(JSON.parse(String(row.following)))
-          : {},
-        model = row.model
-          ? record(JSON.parse(String(row.model)))
-          : record(following.model);
+      const followingRaw = row.type === "user" && row.following
+        ? record(JSON.parse(String(row.following)))
+        : undefined;
+      const switched: TurnSelection = {
+        agent: text(row.agent),
+        model: row.model
+          ? parseModelRecord(JSON.parse(String(row.model)))
+          : undefined,
+      };
+      const following: TurnSelection | undefined = followingRaw
+        ? {
+          agent: text(followingRaw.agent),
+          model: parseModelRecord(followingRaw.model),
+        }
+        : undefined;
+      const resolved = resolveTurnSelection(switched, following);
       contexts[String(row.id)] = {
         ...(row.type === "assistant" && row.completed == null && row.migrated
           ? { terminal: true }
@@ -719,17 +812,10 @@ export class TranscriptReads {
         replyTo: row.type === "assistant" || row.type === "idle"
           ? (row.type === "idle" && row.outcome === "failed"
             ? this.#pendingInput(sql, sid, Number(row.seq))
-            : undefined) ?? text(row.user_id)
+            : undefined) ?? text(row.turn_id)
           : undefined,
-        agent: text(row.agent) ?? text(following.agent),
-        model:
-          typeof model.id === "string" && typeof model.providerID === "string"
-            ? {
-              id: model.id,
-              providerID: model.providerID,
-              variant: text(model.variant),
-            }
-            : undefined,
+        agent: resolved.agent,
+        model: resolved.model,
       };
     }
     const boundaries: ReplyRangeFact[] = [];
@@ -740,7 +826,10 @@ export class TranscriptReads {
             c.replyTo ? [c.replyTo] : []
           ),
           ...rows.filter((r) =>
-            r.type === "user" && input.messages.includes(String(r.id))
+            isTurnAnchorMessage({
+              type: String(r.type),
+              syntheticSource: r.synthetic_source,
+            }) && input.messages.includes(String(r.id))
           ).map((r) => String(r.id)),
         ],
       ),
@@ -752,7 +841,9 @@ export class TranscriptReads {
       if (!user) continue;
       const start = Number(user.seq);
       const next = sql.prepare(
-        "SELECT MIN(seq) AS seq FROM session_message WHERE session_id=? AND type='user' AND seq>?",
+        `SELECT MIN(seq) AS seq FROM session_message u WHERE u.session_id=? AND ${
+          turnAnchorSQL("u")
+        } AND u.seq>?`,
       ).get(sid, start);
       const limit = Math.min(end, next?.seq == null ? end : Number(next.seq));
       const first = sql.prepare(
@@ -769,15 +860,30 @@ export class TranscriptReads {
       });
     }
     const ctx = latest ? contexts[String(latest.id)] : undefined;
-    const selectedAgent = sql.prepare(
-      "SELECT json_extract(data,'$.agent') AS agent FROM session_message WHERE session_id=? AND type='agent-switched' AND seq<? AND json_valid(data) ORDER BY seq DESC LIMIT 1",
-    ).get(sid, end);
-    const selectedModel = sql.prepare(
-      "SELECT json_extract(data,'$.model') AS model FROM session_message WHERE session_id=? AND type='model-switched' AND seq<? AND json_valid(data) ORDER BY seq DESC LIMIT 1",
-    ).get(sid, end);
-    const selection = selectedModel?.model
-      ? record(JSON.parse(String(selectedModel.model)))
+    const lastAssistant = latest
+      ? sql.prepare(
+        "SELECT MAX(seq) AS seq FROM session_message WHERE session_id=? AND type='assistant' AND seq>? AND seq<?",
+      ).get(sid, Number(latest.seq), end)
       : undefined;
+    const afterSeq = latest
+      ? (lastAssistant?.seq != null
+        ? Number(lastAssistant.seq)
+        : Number(latest.seq))
+      : 0;
+    const selectedAgent = latest
+      ? sql.prepare(
+        "SELECT json_extract(data,'$.agent') AS agent FROM session_message WHERE session_id=? AND type='agent-switched' AND seq>? AND seq<? AND json_valid(data) ORDER BY seq DESC LIMIT 1",
+      ).get(sid, afterSeq, end)
+      : undefined;
+    const selectedModel = latest
+      ? sql.prepare(
+        "SELECT json_extract(data,'$.model') AS model FROM session_message WHERE session_id=? AND type='model-switched' AND seq>? AND seq<? AND json_valid(data) ORDER BY seq DESC LIMIT 1",
+      ).get(sid, afterSeq, end)
+      : undefined;
+    const postModel = selectedModel?.model
+      ? parseModelRecord(JSON.parse(String(selectedModel.model)))
+      : undefined;
+    const activeModel = postModel ?? ctx?.model;
     return {
       source: this.source?.() ?? "sql",
       contexts,
@@ -787,15 +893,13 @@ export class TranscriptReads {
           ? {
             id: String(latest.id),
             agent: text(selectedAgent?.agent) ?? ctx?.agent,
-            model: selection && typeof selection.providerID === "string" &&
-                typeof selection.id === "string"
-              ? { provider: selection.providerID, model: selection.id }
-              : ctx?.model
-              ? { provider: ctx.model.providerID, model: ctx.model.id }
+            model: activeModel
+              ? { provider: activeModel.providerID, model: activeModel.id }
               : undefined,
-            variant: selection ? text(selection.variant) : ctx?.model?.variant,
+            variant: activeModel?.variant,
           }
           : undefined,
+        ...(latestAnchor?.id ? { turnAnchor: String(latestAnchor.id) } : {}),
         boundaries,
         cutoffCreated: cutoff ? Number(cutoff.time_created) : undefined,
       },
@@ -972,4 +1076,141 @@ export class TranscriptReads {
     );
     return result;
   }
+}
+
+export async function readNativeUsage(
+  source: NativeTranscriptSource,
+  messages: Messages,
+  id: string,
+  turnID: string,
+  signal: AbortSignal,
+): Promise<{
+  calls: ReturnType<typeof collectNativeUsageCalls>;
+  aggregation: "reported";
+  summary: { timing?: NativeTurnTiming };
+}> {
+  return await withNativeTranscriptDb(source, signal, function read(sql) {
+    const reads = new TranscriptReads(messages, () => sql);
+    const all: ScalarMessage[] = [];
+    let before: number | undefined;
+    for (;;) {
+      signal.throwIfAborted();
+      const batch = reads.sqlHeaders(id, before, SCAN_ROWS);
+      if (!batch?.length) break;
+      all.push(...batch);
+      if (batch.length < SCAN_ROWS) break;
+      before = batch.at(-1)!.seq;
+    }
+    all.reverse();
+    const turnRows: ScalarMessage[] = [];
+    let currentTurn: string | undefined;
+    let settled = false;
+    for (const row of all) {
+      if (isTurnAnchorMessage(row)) {
+        if (currentTurn === turnID) settled = true;
+        currentTurn = row.id;
+      } else if (currentTurn === turnID) {
+        if (row.type === "idle") settled = true;
+        else if (row.usage) {
+          turnRows.push({ ...row, usage: { ...row.usage, turnID } });
+        }
+      }
+    }
+    const turnTiming = new TurnTimingAccumulator();
+    for (const row of turnRows) {
+      if (row.timing) {
+        turnTiming.add(
+          settled ? { ...row.timing, terminal: true } : row.timing,
+        );
+      }
+    }
+    const timing = turnTiming.result();
+    const calls = collectNativeUsageCalls(turnRows, turnID, settled);
+    const labels = reads.tools(id, calls.map((c) => c.id));
+    if (labels) attachNativeUsageTools(calls, labels);
+    return {
+      calls,
+      aggregation: "reported" as const,
+      summary: { timing },
+    };
+  });
+}
+
+export async function readNativeImages(
+  source: NativeTranscriptSource,
+  messages: Messages,
+  input: {
+    id: string;
+    source: "attached" | "tool";
+    before?: [number, string, string];
+    filter?: string;
+    limit: number;
+  },
+  signal: AbortSignal,
+): Promise<{
+  items: (DigestImageFact & { messageID: string; created: number })[];
+  count: number;
+  complete: boolean;
+  next?: [number, string, string];
+}> {
+  return await withNativeTranscriptDb(source, signal, function read(sql) {
+    const reads = new TranscriptReads(messages, () => sql);
+    const needle = input.filter?.toLowerCase();
+    const matched: (DigestImageFact & {
+      messageID: string;
+      created: number;
+      seq: number;
+    })[] = [];
+    let before: number | undefined;
+    for (;;) {
+      signal.throwIfAborted();
+      const batch = reads.sqlHeaders(input.id, before, SCAN_ROWS);
+      if (!batch?.length) break;
+      for (const row of batch) {
+        for (const image of row.images ?? []) {
+          if (image.source !== input.source) continue;
+          if (needle && !image.name.toLowerCase().includes(needle)) continue;
+          matched.push({
+            ...image,
+            messageID: row.id,
+            created: row.created,
+            seq: row.seq,
+          });
+        }
+      }
+      if (batch.length < SCAN_ROWS) break;
+      before = batch.at(-1)!.seq;
+    }
+    matched.sort((a, b) =>
+      b.seq - a.seq ||
+      (a.messageID < b.messageID ? 1 : a.messageID > b.messageID ? -1 : 0) ||
+      (a.partID < b.partID ? 1 : a.partID > b.partID ? -1 : 0)
+    );
+    const count = matched.length;
+    const filtered = input.before
+      ? matched.filter((row) => {
+        const [seq, msg, part] = input.before!;
+        if (row.seq !== seq) return row.seq < seq;
+        if (row.messageID !== msg) return row.messageID < msg;
+        return row.partID < part;
+      })
+      : matched;
+    const more = filtered.length > input.limit;
+    const page = filtered.slice(0, input.limit);
+    const last = page.at(-1);
+    return {
+      items: page.map(({ seq: _, ...item }) => item),
+      count,
+      complete: true,
+      ...(more && last
+        ? {
+          next: [last.seq, last.messageID, last.partID] as [
+            number,
+            string,
+            string,
+          ],
+        }
+        : {}),
+    };
+  });
 }

@@ -1,0 +1,21 @@
+{
+  "issue": "2.325",
+  "frames": {
+    "recovered-retry@1280": {
+      "reply-footer": {
+        "expect": "Restoring 12px inter-part prose spacing separates the two text parts and shifts the second line and reply footer down by 12px.",
+        "rects": [
+          [372, 268, 736, 193]
+        ]
+      }
+    },
+    "recovered-retry@600": {
+      "reply-footer": {
+        "expect": "Restoring 12px inter-part prose spacing separates the two text parts and shifts the second line and reply footer down by 12px.",
+        "rects": [
+          [72, 268, 456, 193]
+        ]
+      }
+    }
+  }
+}
