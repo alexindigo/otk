@@ -24,6 +24,7 @@ export type StorageReconcileState =
   | { state: "absent"; inputRequired?: true }
   | { state: "unknown" }
   | { state: "unavailable" }
+  | { state: "unconfirmed" }
   | { state: "orphan"; tombstone?: true };
 
 /** Bound native reconciliation work; the caller splits larger inventories. */

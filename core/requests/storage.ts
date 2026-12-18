@@ -9,7 +9,13 @@ import { storageProblem } from "@otk/store";
 import type { RequestRepository } from "./coordinator.ts";
 import { VolatileRequests } from "./volatile.ts";
 
-/** Reloadable reads have volatile receipts; mutations never fall back to memory. */
+export function volatileReceipt(
+  execution: RequestRecord["execution"],
+): boolean {
+  return execution === "read" || execution === "lease";
+}
+
+/** Issued windows and reloadable receipts live only in this serving isolate. */
 export class StorageRequests implements RequestRepository {
   readonly reads = new VolatileRequests(0);
   constructor(readonly durable: Requests) {}
@@ -23,15 +29,23 @@ export class StorageRequests implements RequestRepository {
     const known = this.reads.get(key);
     if (known) return known;
     const old = this.durable.get(key);
-    if (old && (old.execution === "read" || old.execution === "lease")) {
+    if (old && volatileReceipt(old.execution)) {
       this.reads.retain(old, this.durable.windowInfo(old.window_id));
     }
     return old;
   }
+  activeCount(principal: string) {
+    return this.reads.activeCount(principal) +
+      this.durable.activeCount(principal, true);
+  }
+  inFlight(after: ReceiptKey | undefined, limit: number) {
+    return this.durable.inFlight(after, limit).map((record) =>
+      this.get(record)!
+    );
+  }
   admit(record: RequestRecord, tx?: StoreWrite) {
-    if (record.execution === "read" || record.execution === "lease") {
-      // Lookup and admission borrow the same validated server authority. After
-      // restart a mutation's durable window must not disappear only for reads.
+    if (volatileReceipt(record.execution)) {
+      // After restart a mutation's durable window still authorizes reads.
       const window = this.windowInfo(record.window_id);
       if (window) this.reads.retainWindow(window);
       return this.reads.admit(record);
@@ -52,15 +66,6 @@ export class StorageRequests implements RequestRepository {
     return this.reads.get(key)
       ? this.reads.transition(key, seq, patch)
       : this.durable.transition(key, seq, patch, tx);
-  }
-  activeCount(principal: string) {
-    return this.reads.activeCount(principal) +
-      this.durable.activeCount(principal, true);
-  }
-  inFlight(after: ReceiptKey | undefined, limit: number) {
-    return this.durable.inFlight(after, limit).map((record) =>
-      this.get(record)!
-    );
   }
   sweep(now: number, limit: number): number {
     const removed = this.reads.sweep(now, limit);

@@ -73,6 +73,8 @@ export interface HarnessInstance {
   containerTerminal?: import("./terminals.ts").ContainerTerminalStatus;
   /** Changes when the instance is replaced or reconnects to its native service. */
   providerGeneration?: string;
+  /** Native is usable, but historical index membership is not yet final. */
+  historyPending?: true;
 }
 export interface HarnessRoster {
   default: string;
@@ -93,6 +95,7 @@ export type ClientFrame =
     view?: import("./view.ts").ViewLease;
     transcriptResume?: true;
     socketHeartbeat?: true;
+    inboxFlow?: true;
   }
   | ({ t: "view" } & import("./view.ts").ViewLease)
   | { t: "view.settled"; epoch: number; sessionID: string }
@@ -101,11 +104,15 @@ export type ClientFrame =
     witness: import("./transcript-paint.ts").TranscriptPaintWitness;
   }
   | { t: "index.applied"; epoch: number; rev: number }
+  | { t: "inbox.applied"; credit: number }
   | { t: "pong" }
   | { t: "subscribe"; sessionID: string; from?: TranscriptPosition }
   | { t: "unsubscribe"; sessionID: string }
   | { t: "resnapshot" };
-export type ServerFrame = ServerMessage & { epoch?: number };
+export type ServerFrame = ServerMessage & {
+  epoch?: number;
+  inboxCredit?: number;
+};
 type ServerMessage =
   | RequestEvent
   | import("./prompt-outbox.ts").OutboxFrame
@@ -124,6 +131,7 @@ type ServerMessage =
     viewAcknowledgements?: true;
     transcriptResume?: true;
     transcriptReadOutcomes?: true;
+    inboxFlow?: true;
     messages: MessagePolicy;
     attachments?: AttachmentPolicy & { uploadbytes: number };
     roster?: HarnessRoster;
@@ -159,6 +167,16 @@ type ServerMessage =
   | { t: "transcript.resume"; sessionID: string; delta?: TranscriptDelta }
   | { t: "prefs"; prefs: Preferences; layoutCommits?: ShellLayoutCommits }
   | ({ t: "inbox.snapshot" } & InboxBaseline)
+  | { t: "inbox.fragment"; inboxCredit: number; data: string; last: boolean }
+  /** The selected entity's owner publication is independent of Inbox credit. */
+  | {
+    t: "inbox.selectedEntity";
+    epoch: number;
+    generation: string;
+    entityRevision: number;
+    sessionID: string;
+    value: import("./entity-state.ts").EntityState | null;
+  }
   | {
     t: "inbox.opened";
     generation: string;

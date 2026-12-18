@@ -2,6 +2,32 @@
 import { assertEquals, assertThrows } from "@std/assert";
 import { ContentReplay } from "../content-replay.ts";
 
+Deno.test("resetting the last subscription touches no unrelated replay rows", () => {
+  let epoch = 0;
+  const replay = new ContentReplay({
+    nonce: () => String(++epoch),
+    emit() {},
+    replayops: 10,
+    replaybytes: 1000,
+  });
+  const other = replay.clock("other");
+  const target = replay.clock("target");
+  let enumerations = 0;
+  const iterate = Map.prototype[Symbol.iterator];
+  Map.prototype[Symbol.iterator] = function () {
+    enumerations++;
+    return iterate.call(this);
+  };
+  try {
+    replay.reset("target");
+  } finally {
+    Map.prototype[Symbol.iterator] = iterate;
+  }
+  assertEquals(enumerations, 0);
+  assertEquals(replay.clock("other"), other);
+  assertEquals(replay.clock("target").epoch === target.epoch, false);
+});
+
 Deno.test("resume proves only the retained contiguous suffix of the same authority", () => {
   const replay = new ContentReplay({
     replayops: 2,

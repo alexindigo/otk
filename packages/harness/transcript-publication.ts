@@ -42,7 +42,8 @@ export interface TranscriptIngress {
     emit: (id: string, op: ContentOp, clock?: ContentClock) => void,
     decoratePart?: (part: Part, messageID: string) => Part,
   ): void;
-  publish(id: string, op: TranscriptObservation): void;
+  /** `durable: false` publishes live only; a later lifecycle op retains. */
+  publish(id: string, op: TranscriptObservation, durable?: boolean): void;
   /** Apply a delivered native mutation to already held rows without fanout. */
   retain(id: string, op: TranscriptObservation): void;
   open(

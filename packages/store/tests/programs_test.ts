@@ -31,13 +31,19 @@ Deno.test("programs migration preserves current policy and lets profiles copy pe
     store.paths.replace({ scope }, values);
     store.rename("local", scope.id, "Renamed Builds");
     assertEquals(store.paths.list({ scope }), [...values]);
+    assertEquals(store.paths.isMaterialized("old"), false);
     store.paths.materialize(scope, "old", store.paths.list({ scope }));
+    assertEquals(store.paths.isMaterialized("old"), true);
     assertEquals(store.paths.list({ scope }), []);
     store.paths.materialize(
       scope,
       "new",
       store.paths.list({ instance: "old" }),
     );
+    assertEquals(store.paths.isMaterialized("new"), true);
+    store.paths.materialize(scope, "empty", []);
+    assertEquals(store.paths.isMaterialized("empty"), true);
+    assertEquals(store.paths.list({ instance: "empty" }), []);
     store.paths.replace({ instance: "old" }, []);
     assertEquals(store.paths.list({ instance: "new" }), [...values]);
     store.paths.replace({ scope }, values);

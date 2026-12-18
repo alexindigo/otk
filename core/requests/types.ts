@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
   OperationContext,
+  PendingReplyCustody,
   ReceiptData,
   RequestProgress,
 } from "@otk/protocol";
@@ -8,6 +9,10 @@ import type { RequestRecord, StoreWrite } from "@otk/store";
 import type { RpcContext, SessionTarget } from "../ws/registry.ts";
 
 export interface RequestExecution extends OperationContext {
+  readonly admission?: import("./admission.ts").AdmissionClass;
+  readonly admittedCustody?: Readonly<RequestRecord>;
+  /** This entry was rebuilt from durable in-flight state, not a socket replay. */
+  readonly restarted?: true;
   readonly principal?: string;
   readonly instanceID?: string;
   readonly resourceID?: string;
@@ -16,9 +21,11 @@ export interface RequestExecution extends OperationContext {
   /** Persist the selected owner before native preparation or dispatch. */
   pinInstance?(instanceID: string): void;
   /** Same readiness boundary as beforeEffect, for native preflight without fencing. */
-  requireNativeReady?(target?: SessionTarget): void;
+  requireNativeReady?(target?: SessionTarget): void | Promise<void>;
   /** Fence work owned outside the adapter (for example, container lifecycle). */
   beforeExternalEffect?(): Promise<void>;
+  /** Claim the one restart send for an exact persisted pending reply. */
+  claimPendingReplyRecovery?(witness: PendingReplyCustody): Promise<void>;
   local<T>(run: (tx: StoreWrite) => T, receipt: (result: T) => ReceiptData): T;
 }
 export type RequestRecovery<R> =
@@ -27,6 +34,8 @@ export type RequestRecovery<R> =
   | { state: "reload" };
 export interface RpcExecutionPolicy<P, R> {
   priority?: "ordinary" | "interrupt";
+  /** An explicit read serving a control, not background acquisition. */
+  foreground?: boolean;
   // Native-validated metadata still commits locally, but is not offline-local.
   kind: "read" | "local" | "prepared-local" | "native" | "lease";
   /** Feature-owned semantic ordering through readiness; independent intents omit it. */
@@ -35,6 +44,12 @@ export interface RpcExecutionPolicy<P, R> {
   reconcileUnknown?: boolean;
   /** Upgrade handling for a stored intent whose input was not dispatched. */
   recoverOnStart?(record: Readonly<RequestRecord>): boolean;
+  /** Explicit pre-acceptance custody; admission commits this witness and its scope together. */
+  custody?(ctx: RpcContext, params: P): {
+    receipt: ReceiptData;
+    sessionID: string;
+    instanceID: string;
+  } | undefined;
   /** A settled watch can retain an explicitly releasable operation lifetime. */
   lifetime?: "request";
   scope(
@@ -55,9 +70,15 @@ export interface RpcExecutionPolicy<P, R> {
     execution: RequestExecution,
   ): Promise<RequestRecovery<R>>;
 }
+
 export interface PreparedRequest {
   readonly execution?: RpcExecutionPolicy<never, unknown>;
   readonly scope: { sessionID?: string; directory?: string; resource?: string };
+  /** Feature-normalized demand key, separate from immutable receipt input. */
+  readonly semanticKey?: string;
+  custody?(): ReturnType<
+    NonNullable<RpcExecutionPolicy<never, unknown>["custody"]>
+  >;
   /** Capture feature-owned cancellation before queued execution can be released. */
   cancelled?(request?: RpcContext["request"]): (() => void) | undefined;
   run(

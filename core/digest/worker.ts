@@ -93,11 +93,16 @@ let readCodecs: ProviderReadCodecs = {};
 let legacyReaders: ProviderReaders = {};
 let isolatedReads: ReadonlySet<keyof ProviderReadKinds> | undefined;
 const lifetime = new AbortController();
-let credits = 1,
-  wake: (() => void) | undefined,
+let wake: (() => void) | undefined,
   loop: Promise<void> | undefined,
   connection = 0;
-const waitingCredit = new Set<() => void>();
+const publicationCredit = { available: 1, waiting: new Set<() => void>() };
+const replyCredit = { available: 1, waiting: new Set<() => void>() };
+function replenishCredit(credit: typeof publicationCredit, amount: number) {
+  credit.available += amount;
+  for (const ready of credit.waiting) ready();
+  credit.waiting.clear();
+}
 const execution = new AsyncLocalStorage<{
   signal: AbortSignal;
   turn: DigestExecution;
@@ -106,6 +111,8 @@ const execution = new AsyncLocalStorage<{
   nativeReads?: Record<string, number>;
   headerRows?: { limit: number; rows: number }[];
   publishing?(): void;
+  catalog?: boolean;
+  admitted?(): void;
 }>();
 function wait<T>(readiness: Promise<T>): Promise<T> {
   return execution.getStore()?.turn.wait(readiness) ?? readiness;
@@ -167,6 +174,26 @@ let wakeGeneration = 0;
 function post(value: FromWorker): void {
   globalThis.postMessage(value);
 }
+function requestTranscriptCoverage(
+  sessionID: string,
+  priority: "attention" | "background" = "background",
+): void {
+  const row = store!.summary([sessionID])[0];
+  if (row?.deleted_at) return;
+  if (row && !sink!.pending(sessionID)) return;
+  // The scheduled scan hydrates a cold row under the worker's own lifetime.
+  const identity = {
+    provider: sink!.identity,
+    sessionID,
+    directory: row?.directory,
+    updated: row?.time_updated ?? 0,
+    ...(priority === "attention" ? { backfill: "high" as const } : {}),
+  };
+  if (!scheduler!.promote(identity, priority)) {
+    scheduler!.enqueue(identity, priority);
+  }
+  kick();
+}
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise((resolve, reject) => {
@@ -205,25 +232,28 @@ async function sendRaw(
   value: FromWorker,
   signal = execution.getStore()?.signal ?? lifetime.signal,
 ): Promise<void> {
-  while (credits < 1) {
+  const credit = value.t === "read.result" && value.replyCredit
+    ? replyCredit
+    : publicationCredit;
+  while (credit.available < 1) {
     signal.throwIfAborted();
     await wait(
       new Promise<void>((resolve, reject) => {
         const abort = () => {
-          waitingCredit.delete(ready);
+          credit.waiting.delete(ready);
           reject(signal.reason);
         };
         const ready = () => {
           signal.removeEventListener("abort", abort);
           resolve();
         };
-        waitingCredit.add(ready);
+        credit.waiting.add(ready);
         signal.addEventListener("abort", abort, { once: true });
       }),
     );
   }
   signal.throwIfAborted();
-  credits--;
+  credit.available--;
   if (value.t === "catalog" && !value.terminalInventory && sink?.delivered) {
     const facts = new Map(
       sink.delivered(value.entries.map((entry) => entry.id))
@@ -301,6 +331,7 @@ async function publishRead<K extends keyof ProviderReadKinds>(
         part: part++,
         last: !!next.done,
         value: current.value,
+        replyCredit: codec.replyCredit,
       } as FromWorker,
       signal,
     );
@@ -606,8 +637,8 @@ async function pump(): Promise<void> {
           active: scheduler!.executing,
           sliceMs: 0,
           nativeActive: nativeReadsGate.optionalActive,
-          publicationWaiting: waitingCredit.size,
-          heldCredits: Math.max(0, 1 - credits),
+          publicationWaiting: publicationCredit.waiting.size,
+          heldCredits: Math.max(0, 1 - publicationCredit.available),
           nativeReads: { ...nativeReads },
         });
       }
@@ -644,7 +675,7 @@ async function start(
       values: progress!.values(
         nativeUnavailable
           ? "native unavailable"
-          : waitingCredit.size
+          : publicationCredit.waiting.size
           ? "waiting for publication credit"
           : scheduler?.waitReason ??
             (nativePermitsWaiting
@@ -713,16 +744,7 @@ async function start(
         {
           wait,
           records: readerStorage!.storage,
-          requestTranscript: (id) => {
-            const row = store!.summary([id])[0];
-            if (row?.deleted_at) return;
-            scheduler!.enqueue({
-              provider: selected.key,
-              sessionID: id,
-              updated: row?.time_updated ?? 0,
-            }, "background");
-            kick();
-          },
+          requestTranscript: requestTranscriptCoverage,
           listed: (entries, signal) =>
             admitCatalog(entries, signal, {
               invalidate: false,
@@ -732,36 +754,23 @@ async function start(
             scheduler!.prefetchList(input, (signal, turn) =>
               execution.run({ signal, turn }, () =>
                 read(signal))),
-          demanded: (entry) => {
-            const row = store!.summary([entry.id])[0];
-            if (row && sink!.pending(entry.id) && !row.deleted_at) {
-              const identity = {
-                provider: selected.key,
-                sessionID: entry.id,
-                directory: entry.directory,
-                updated: entry.timeUpdated,
-                backfill: "high" as const,
-              };
-              if (!scheduler!.promote(identity, "attention")) {
-                scheduler!.enqueue(identity, "attention");
-              }
-            }
-          },
           ioWait: nativeWait,
           retryable: sqliteBusy,
-          admission: (signal, lane) => {
+          admission: async (signal, lane) => {
             const context = execution.getStore();
             const priority = context?.turn.priority;
             const interactive = priority === "interactive";
-            return nativeReadsGate.acquire(
+            const release = await nativeReadsGate.acquire(
               signal,
               isEssentialTurn(priority),
               () =>
                 scheduler!.interruptIO(signal),
-              digestReadLane(lane, interactive),
+              digestReadLane(lane, interactive, context?.catalog),
               context?.promotion,
-              digestReadLane(lane, true),
+              digestReadLane(lane, true, context?.catalog),
             );
+            if (!signal.aborted) context?.admitted?.();
+            return release;
           },
           work: (ms) => execution.getStore()?.turn.charge(ms),
         },
@@ -1231,8 +1240,8 @@ async function stop(message: ToWorker): Promise<void> {
   lifetime.abort();
   for (const id of servingReads.keys()) releaseServing(id);
   kick();
-  for (const ready of waitingCredit) ready();
-  waitingCredit.clear();
+  replenishCredit(publicationCredit, 0);
+  replenishCredit(replyCredit, 0);
   const closing = scheduler?.stop();
   await starting?.catch(() => {});
   await closing;
@@ -1348,11 +1357,10 @@ function handle(message: ToWorker): void {
     kick();
     return;
   }
-  if (message.t === "credit") {
+  if (message.t === "credit" || message.t === "read.credit") {
     if (message.workms) scheduler.charge(message.workms);
-    credits += message.publications;
-    for (const ready of waitingCredit) ready();
-    waitingCredit.clear();
+    if (message.t === "read.credit") replenishCredit(replyCredit, 1);
+    else replenishCredit(publicationCredit, message.publications);
     return;
   }
   if (message.t === "scope") {
@@ -1369,6 +1377,43 @@ function handle(message: ToWorker): void {
   }
   if (message.t === "requested") {
     scheduler.requested(message.elapsed);
+    return;
+  }
+  if (message.t === "transcript.coverage") {
+    const task = requests.run(
+      run!,
+      message.id,
+      (signal, turn) =>
+        execution.run({ signal, turn }, () =>
+          sqliteRetry(
+            async () => {
+              signal.throwIfAborted();
+              if (message.connection === connection) {
+                if (message.boundary) {
+                  await sink!.coverTranscript?.(
+                    message.sessionID,
+                    message.boundary,
+                    signal,
+                  );
+                  signal.throwIfAborted();
+                  if (message.connection !== connection) return;
+                }
+                requestTranscriptCoverage(
+                  message.sessionID,
+                  message.priority,
+                );
+              }
+            },
+            signal,
+            policy,
+            wait,
+          )),
+      message.priority,
+      true, // interruptible
+      true, // optional
+    );
+    observeTask(task, message);
+    kick();
     return;
   }
   if (message.t === "dirty") {
@@ -1482,12 +1527,25 @@ function handle(message: ToWorker): void {
     return;
   }
   let publishing = false;
+  let admitted = false;
+  function signalReadAdmission() {
+    if (admitted || message.t !== "read" || !message.reportAdmission) return;
+    admitted = true;
+    post({ t: "read.admitted", run: run!, id: message.id });
+  }
   const task = requests.run(
     run!,
     message.id,
     (signal, turn, promotion) =>
       execution.run(
-        { signal, turn, promotion, publishing: () => publishing = true },
+        {
+          signal,
+          turn,
+          promotion,
+          publishing: () => publishing = true,
+          catalog: message.t === "read" && message.catalog,
+          admitted: signalReadAdmission,
+        },
         () =>
           sqliteRetry(
             async () => {
@@ -1766,7 +1824,8 @@ function handle(message: ToWorker): void {
                   message.turns,
                   signal,
                   message.cutoff,
-                  message.boundary,
+                  undefined,
+                  message.foreground,
                 );
                 post({
                   t: "transcript",

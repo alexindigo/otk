@@ -53,6 +53,7 @@ export class CatalogFiles {
     signal: AbortSignal,
     priority: ProviderReadOptions["priority"] = "user",
     watch?: CatalogFileWatch,
+    onAdmitted?: () => void,
   ): Promise<CatalogFile[]> {
     const staged = new Map(this.#listings);
     const dirty = this.#dirty.size ? [...this.#dirty] : staged.size ? [] : [""];
@@ -80,7 +81,7 @@ export class CatalogFiles {
         const listing = await this.reads.read("catalog.files", {
           directory: this.directory,
           path,
-        }, { owner: this.owner, priority, signal });
+        }, { owner: this.owner, priority, signal, catalog: true, onAdmitted });
         signal.throwIfAborted();
         if (physical.has(listing.physical)) {
           staged.delete(path);

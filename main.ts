@@ -12,6 +12,7 @@ import {
   type PlaceEpochsStore,
   type ProfileInstancesStore,
   readProgramContainer,
+  readStartupPathMaterializations,
   startApplication,
 } from "./application.ts";
 import { registration as containerAdapter } from "@otk/harness-antigravity-acp";
@@ -47,7 +48,7 @@ import {
   containerPathKey,
   containerTemplatePaths,
   createDockerHarness,
-  createDockerProfile,
+  createMaterializedDockerProfile,
   dockerConfigForProfile,
   type DockerProfile,
   editPathOverrides,
@@ -95,6 +96,7 @@ import {
   startupDigestIdle,
   type StartupPhase,
   startupPhases,
+  startupSlices,
 } from "./core/startup-phases.ts";
 
 async function startHostSigning(
@@ -393,12 +395,13 @@ export async function start(
       templates.map(programTemplate),
       undefined,
       async ({ scope, template }, generation, signal, paths) => {
+        if (!paths) throw new Error("Container path storage is not ready");
         const choice = findTemplate(template);
         let recipe = choice.template;
         try {
           const candidate = applyPathOverrides(
             recipe,
-            paths?.overrides ?? [],
+            paths.overrides,
             normalizePath,
           );
           await validateContainerPaths(
@@ -412,15 +415,15 @@ export async function start(
           // disappeared or the new template conflicts. Explicit Start reports
           // the current validation error before launch or Podman mutation.
         }
-        const profile = await createDockerProfile(
+        const profile = await createMaterializedDockerProfile(
           recipe,
           scope,
           generation,
           cfg.state.path,
           env,
+          { signal, materialize: paths.materialize },
         );
         signal.throwIfAborted();
-        paths?.materialize(profile.key);
         return bindProfile(profile);
       },
       diagnostic,
@@ -667,6 +670,7 @@ export async function start(
     cfg.state.path,
     env,
     invalid,
+    (keys) => readStartupPathMaterializations(cfg, keys),
   ).catch((error) => {
     invalid("profiles", error);
     return [];
@@ -677,7 +681,10 @@ export async function start(
       const legacy = await recordedDockerConfig(OTHER_CONTAINER_PROGRAM, env);
       if (legacy) recorded.push(legacyDockerProfile(legacy));
       else {
-        const setting = readProgramContainer(cfg, OTHER_CONTAINER_PROGRAM);
+        const setting = await readProgramContainer(
+          cfg,
+          OTHER_CONTAINER_PROGRAM,
+        );
         const choice = templates.find(({ name }) =>
           name === (setting?.template ?? SHIPPED_TEMPLATE.name)
         );
@@ -781,7 +788,10 @@ if (import.meta.main && Deno.args[0] === "bind-legacy-other") {
     const cfg = config();
     diagnostic = diagnosticsLog(cfg.log.level);
     phase("config-loaded");
-    app = await start(cfg, undefined, lifetime.signal, diagnostic, phase);
+    const diagnostics = cfg.log.level === "debug"
+      ? { section: startupSlices(diagnostic) }
+      : undefined;
+    app = await start(cfg, diagnostics, lifetime.signal, diagnostic, phase);
     const roots = cfg.images.roots;
     diagnostic(
       "info",

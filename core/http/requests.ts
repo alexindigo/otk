@@ -32,7 +32,9 @@ const headers = {
 export class HttpRequestAdapter {
   readonly coordinator: RequestCoordinator;
   #secrets = new Map<string, Secret>();
+  #sweep?: MapIterator<[string, Secret]>;
   #receipts: VolatileRequests;
+  #shutdown = new AbortController();
   constructor(readonly options: HttpRequestOptions) {
     const now = (options.clock ?? Date.now)();
     this.#receipts = new VolatileRequests(now + options.policy.windowms);
@@ -65,17 +67,58 @@ export class HttpRequestAdapter {
     return this.coordinator.start();
   }
   stop(): Promise<void> {
+    this.#shutdown.abort();
+    this.#secrets.clear();
     return this.coordinator.stop();
   }
-  #recipient(send: (event: RequestEvent) => void): RequestRecipient {
-    return {
+  #recipient(
+    signal: AbortSignal,
+    send: (event: RequestEvent) => void,
+    abort: (cause: unknown) => void,
+  ): { recipient: RequestRecipient; close(): void } {
+    signal.throwIfAborted();
+    const controller = new AbortController(), releases = new Set<() => void>();
+    const close = () => {
+      if (controller.signal.aborted) return;
+      signal.removeEventListener("abort", disconnected);
+      controller.abort(signal.reason);
+      this.coordinator.detach(recipient);
+      for (const release of releases) {
+        try {
+          release();
+        } catch (cause) {
+          this.options.diagnostic?.(crypto.randomUUID(), cause);
+        }
+      }
+      releases.clear();
+    };
+    const disconnected = () => {
+      close();
+      abort(signal.reason);
+    };
+    const recipient: RequestRecipient = {
       send,
       lease: {
+        // HTTP exchanges have separate lifetimes; an origin (or cookie)
+        // cannot establish that two exchanges are the same connection.
         id: crypto.randomUUID(),
-        signal: new AbortController().signal,
-        defer() {},
+        signal: controller.signal,
+        defer(release) {
+          if (controller.signal.aborted) release();
+          else releases.add(release);
+          return () => {
+            releases.delete(release);
+          };
+        },
       },
     };
+    signal.addEventListener("abort", disconnected, { once: true });
+    return { recipient, close };
+  }
+  #signal(signal?: AbortSignal): AbortSignal {
+    return signal
+      ? AbortSignal.any([signal, this.#shutdown.signal])
+      : this.#shutdown.signal;
   }
   async #authorized(
     ref: RequestRef,
@@ -98,38 +141,42 @@ export class HttpRequestAdapter {
     return !record ||
       ["succeeded", "failed", "released"].includes(record.state);
   }
+  #sweepSecrets(now: number): void {
+    const entries = this.#sweep ??= this.#secrets.entries();
+    for (let n = 0; n < this.options.policy.sweepbatch; n++) {
+      const next = entries.next();
+      if (next.done) {
+        this.#sweep = undefined;
+        break;
+      }
+      const [key, value] = next.value;
+      if (this.#expired(value, now)) this.#secrets.delete(key);
+    }
+  }
   async admit(
     method: string,
     inputRef: RequestRef,
     input: unknown,
     secret: string,
     origin: string,
+    signal?: AbortSignal,
   ): Promise<Response> {
     const ref = requestRef(inputRef, true);
     if (!/^[a-f0-9]{64}$/i.test(secret)) {
       return new Response(null, { status: 403, headers });
     }
-    const id = identity(origin, ref), previous = this.#secrets.get(id);
+    const connected = this.#signal(signal);
+    connected.throwIfAborted();
+    const id = identity(origin, ref);
     const hash = await requestFingerprint(secret);
+    connected.throwIfAborted();
+    const previous = this.#secrets.get(id);
     if (previous && previous.hash !== hash) {
       return new Response(null, { status: 403, headers });
     }
     const now = (this.options.clock ?? Date.now)();
     if (!previous) {
-      for (const [key, value] of this.#secrets) {
-        if (this.#expired(value, now)) this.#secrets.delete(key);
-      }
-      if (this.#secrets.size >= this.options.policy.maxpending) {
-        return Response.json({
-          t: "request.rejected",
-          ref,
-          error: {
-            code: "request.capacity",
-            retry: "same-intent",
-            diagnosticID: crypto.randomUUID(),
-          },
-        }, { status: 429, headers });
-      }
+      this.#sweepSecrets(now);
       this.#secrets.set(id, {
         hash,
         principal: origin,
@@ -141,28 +188,42 @@ export class HttpRequestAdapter {
     if (ref.window === "bootstrap") {
       this.#receipts.renewBootstrap(now, this.options.policy.windowms);
     }
-    let first: RequestEvent | undefined;
-    const recipient = this.#recipient((event) => {
-      first ??= event;
-    });
-    await this.coordinator.accept(origin, {
-      t: "request",
-      ref,
-      method,
-      params: input,
-    }, recipient);
-    this.coordinator.detach(recipient);
-    if (!first) throw new Error("Missing HTTP admission event");
-    return Response.json(first, {
-      status: first.t === "request.rejected" ? 400 : 202,
-      headers,
-    });
+    const first = Promise.withResolvers<RequestEvent>();
+    const lease = this.#recipient(connected, (event) => {
+      if (event.t === "request.accepted" || event.t === "request.rejected") {
+        first.resolve(event);
+      }
+      if (event.t === "request.result" || event.t === "request.rejected") {
+        lease.close();
+      }
+    }, first.reject);
+    try {
+      const [event] = await Promise.all([
+        first.promise,
+        this.coordinator.accept(origin, {
+          t: "request",
+          ref,
+          method,
+          params: input,
+        }, lease.recipient),
+      ]);
+      // A queued POST stays attached through execution; its 202 is not a
+      // cancellation or a transfer of ownership to the receipt event stream.
+      return Response.json(event, {
+        status: event.t === "request.rejected" ? 400 : 202,
+        headers,
+      });
+    } catch (cause) {
+      lease.close();
+      throw cause;
+    }
   }
   async events(
     inputRef: RequestRef,
     after: number,
     secret: string,
     origin: string,
+    signal?: AbortSignal,
   ): Promise<Response> {
     const ref = requestRef(inputRef, true);
     if (
@@ -179,20 +240,24 @@ export class HttpRequestAdapter {
         },
       }, { status: 403, headers });
     }
-    let recipient: RequestRecipient;
+    const connected = this.#signal(signal);
+    connected.throwIfAborted();
+    const resume = (recipient: RequestRecipient) =>
+      this.coordinator.accept(origin, {
+        t: "request.resume",
+        items: [{ ref, after }],
+      }, recipient);
     if (this.options.resultHeaders) {
-      const event = await new Promise<RequestEvent>((resolve, reject) => {
-        recipient = this.#recipient((event) => {
-          if (event.t === "request.result" || event.t === "request.rejected") {
-            resolve(event);
-          }
-        });
-        void this.coordinator.accept(origin, {
-          t: "request.resume",
-          items: [{ ref, after }],
-        }, recipient).catch(reject);
-      });
-      this.coordinator.detach(recipient!);
+      const terminal = Promise.withResolvers<RequestEvent>();
+      const lease = this.#recipient(connected, (event) => {
+        if (event.t === "request.result" || event.t === "request.rejected") {
+          terminal.resolve(event);
+        }
+      }, terminal.reject);
+      const [event] = await Promise.all([
+        terminal.promise,
+        resume(lease.recipient),
+      ]).finally(lease.close);
       const record = this.#receipts.get({
         principal: origin,
         client_id: ref.clientID,
@@ -222,21 +287,23 @@ export class HttpRequestAdapter {
       });
     }
     const encoder = new TextEncoder();
+    let close: () => void;
     const stream = new ReadableStream<Uint8Array>({
       start: (controller) => {
-        recipient = this.#recipient((event) => {
+        const lease = this.#recipient(connected, (event) => {
           controller.enqueue(encoder.encode(JSON.stringify(event) + "\n"));
           if (event.t === "request.result" || event.t === "request.rejected") {
             controller.close();
-            this.coordinator.detach(recipient);
+            close();
           }
+        }, (cause) => controller.error(cause));
+        close = lease.close;
+        void resume(lease.recipient).catch((cause) => {
+          close();
+          controller.error(cause);
         });
-        void this.coordinator.accept(origin, {
-          t: "request.resume",
-          items: [{ ref, after }],
-        }, recipient).catch((cause) => controller.error(cause));
       },
-      cancel: () => this.coordinator.detach(recipient),
+      cancel: () => close(),
     });
     return new Response(stream, { headers });
   }

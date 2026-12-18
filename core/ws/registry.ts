@@ -1,9 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Harness, HarnessError } from "@otk/harness";
-import type { OtkDb, SessionDirectory } from "@otk/store";
+import {
+  type OtkDb,
+  processStorage,
+  type Requests,
+  type SessionDirectory,
+  type StorageAvailability,
+} from "@otk/store";
 import type {
   CapabilityName,
   ExecutionOwner,
+  FetchIdentity,
   IndexMetadata,
   RpcMethod,
   RpcResult,
@@ -53,13 +60,15 @@ export interface SessionTarget {
   readonly sessionAdmission?: SessionAdmission;
   readonly providerGeneration?: string;
   readonly available?: boolean;
+  readonly historyPending?: boolean;
   readonly executionOwner?: ExecutionOwner;
 }
 
 /** Shared resources; features own their validation and operation handlers. */
 export interface RpcContext {
   harness: Harness;
-  store: OtkDb;
+  directStore(): OtkDb;
+  receiptSuperseded?: Requests["superseded"];
   request?: RequestLifetime;
   execution?: RequestExecution;
   readonly sessionAdmission?: SessionAdmission;
@@ -86,6 +95,7 @@ export interface RpcContext {
     signal?: AbortSignal,
   ): Promise<Record<string, string>>;
 }
+
 /** Socket-owned leases are distinct from a single read's execution signal. */
 export interface RequestLifetime {
   /** Captured view generation: failure/cancellation settles only its own first page. */
@@ -103,6 +113,7 @@ export interface RpcDefinition<P, R> {
   legacyCapability?: CapabilityName;
   // Validation owns P. Policy factories consume it without widening handlers.
   execution?: RpcExecutionPolicy<NoInfer<P>, R>;
+  semanticKey?(params: NoInfer<P>): string;
   cancelled?(
     params: NoInfer<P>,
     request?: RequestLifetime,
@@ -113,6 +124,29 @@ export interface RpcDefinition<P, R> {
 /** Dispatch has no knowledge of feature implementations or method names. */
 export class RpcRegistry {
   readonly capabilities = new Set<CapabilityName>();
+  attentionKinds: (
+    sessionID: string,
+    watermark?: number,
+  ) => ("permission" | "question" | "form" | "finished")[] = () => [];
+  observeTranscriptMarks: (changed: () => void) => () => void = () => () => {};
+  /** Classify without opening a provider or manufacturing an owner. */
+  fetchIdentity(
+    id: string,
+  ): FetchIdentity & { instanceID: string } | undefined {
+    if (!this.#sessions) {
+      return { id, instanceID: this.sessionAdmission?.instanceID ?? "default" };
+    }
+    const { instances } = this.#sessions;
+    // The index already published its exact owner. Arbitration must not probe
+    // cold IDs against storage or a native adapter on every queue turn.
+    const owner = this.context.sessionMetadata?.(id)?.owner;
+    const instance = owner === undefined
+      ? instances.size === 1 ? instances.default : undefined
+      : instances.get(owner);
+    if (instance?.publication().active()) {
+      return { id, instanceID: instance.descriptor.id };
+    }
+  }
   #handlers = new Map<
     string,
     (p: Record<string, unknown>) => PreparedRequest
@@ -131,9 +165,12 @@ export class RpcRegistry {
   #legacyCapabilities = new Map<string, CapabilityName>();
   constructor(
     harness: Harness | (() => Harness),
-    store: OtkDb,
+    store: OtkDb | undefined,
     readonly observe?: (owner: string, active: boolean) => void,
     readonly metadata?: (sessionID: string) => IndexMetadata | undefined,
+    readonly availability: StorageAvailability = store?.availability ??
+      processStorage,
+    receiptReads?: Pick<Requests, "superseded">,
   ) {
     const sessionAdmission = () => this.sessionAdmission;
     const sessionReads = () => this.#sessionReads;
@@ -153,7 +190,12 @@ export class RpcRegistry {
       get sessionReads() {
         return sessionReads();
       },
-      store,
+      directStore() {
+        if (!store) throw new Error("This registry has no direct write owner");
+        return store;
+      },
+      receiptSuperseded: receiptReads &&
+        ((record) => receiptReads.superseded(record)),
       sessionTarget: (id) => this.#target(id),
       placedTarget: (scope, execution) => {
         if (scope.instance !== undefined && !execution?.instanceID) {
@@ -161,7 +203,6 @@ export class RpcRegistry {
         }
         const id = execution?.instanceID ??
           this.#sessions?.placement.resolve(scope);
-        if (id && !execution?.instanceID) execution?.pinInstance?.(id);
         return this.#namedTarget(id, !!execution?.requireNativeReady);
       },
       preparePlacedTarget: async (scope, execution) => {
@@ -174,7 +215,12 @@ export class RpcRegistry {
             { reason: "The requested container is unavailable." },
           );
         }
-        if (!activation) return this.context.placedTarget(scope, execution);
+        if (!activation) {
+          const target = this.context.placedTarget(scope, execution);
+          const id = target.sessionAdmission?.instanceID;
+          if (id && !execution?.instanceID) await execution?.pinInstance?.(id);
+          return target;
+        }
         const owner = activation.owner?.(scope);
         const preparing = activation.place(scope, execution);
         const id = await (execution?.wait?.(preparing) ?? preparing);
@@ -186,7 +232,9 @@ export class RpcRegistry {
         const lookup = sessions?.ownership.get(id);
         const owner = execution?.instanceID ?? lookup;
         if (lookup && owner !== lookup) foreignSession();
-        if (owner && !execution?.instanceID) execution?.pinInstance?.(owner);
+        if (owner && !execution?.instanceID) {
+          await execution?.pinInstance?.(owner);
+        }
         if (owner && sessions?.activation) {
           const preparing = sessions.activation.resume(owner, execution);
           await (execution?.wait?.(preparing) ?? preparing);
@@ -313,6 +361,9 @@ export class RpcRegistry {
       get providerGeneration() {
         return instance.providerGeneration;
       },
+      get historyPending() {
+        return instance.historyPending;
+      },
     };
   }
   async #directories(
@@ -352,26 +403,35 @@ export class RpcRegistry {
     if (this.#handlers.has(method)) {
       throw new HarnessError("method", `Method already registered: ${method}`);
     }
+    const policy = definition.execution as
+      | RpcExecutionPolicy<never, unknown>
+      | undefined;
     this.#handlers.set(
       method,
       (raw) => {
         const params = definition.params(raw);
         const scope = definition.execution?.scope(params) ?? {};
         return {
-          execution: definition.execution,
+          execution: policy,
           scope,
+          custody: definition.execution?.custody &&
+            (() => definition.execution!.custody!(this.context, params)),
+          semanticKey: definition.semanticKey?.(params),
           cancelled: (request) => definition.cancelled?.(params, request),
           run: async (execution, request) => {
             const owner = crypto.randomUUID();
             let finished = false, active = false, waiting = 0;
             const observe = (next: boolean) => {
-              if (finished || active === next) return;
+              if (
+                finished || active === next ||
+                execution?.admission === "background"
+              ) return;
               active = next;
               this.observe?.(owner, next);
             };
             observe(true);
-            const isRead = definition.execution?.kind === "read";
-            const native = definition.execution?.kind === "native";
+            const isRead = policy?.kind === "read";
+            const native = policy?.kind === "native";
             const instances = this.#sessions?.instances;
             const routed = new Map<string, (() => boolean) | undefined>();
             function target(value: SessionTarget) {
@@ -397,7 +457,9 @@ export class RpcRegistry {
             let releaseEffect: (() => void) | undefined;
             let fenced = false;
             // The fence and native preflight check the same routed owner.
-            const requireNativeReady = (selected?: SessionTarget): void => {
+            const requireNativeReady = async (
+              selected?: SessionTarget,
+            ): Promise<void> => {
               const sessions = this.#sessions;
               if (!sessions || !execution || fenced) return;
               execution.signal.throwIfAborted();
@@ -415,11 +477,13 @@ export class RpcRegistry {
                 foreignSession();
               }
               nativeOwner = instance;
-              const sessionOwner = scope.sessionID === undefined
+              const sessionID = execution.admittedCustody?.scope_session ??
+                scope.sessionID;
+              const sessionOwner = sessionID === undefined
                 ? undefined
-                : sessions.ownership.get(scope.sessionID);
+                : sessions.ownership.get(sessionID);
               if (sessionOwner && sessionOwner !== id) foreignSession();
-              execution.pinInstance?.(id);
+              await execution.pinInstance?.(id);
               execution.signal.throwIfAborted();
               const failure = instance.nativeUnavailable();
               if (failure) throw failure;
@@ -428,11 +492,10 @@ export class RpcRegistry {
                 foreignSession();
               }
             };
-            const fence = () => {
-              const committed = execution!.beforeEffect();
+            async function fence(): Promise<void> {
+              await execution!.beforeEffect();
               fenced = true;
-              return committed;
-            };
+            }
             const scoped = execution
               ? {
                 ...execution,
@@ -442,16 +505,16 @@ export class RpcRegistry {
                 ...(native && {
                   requireNativeReady,
                   beforeExternalEffect: fence,
-                  beforeEffect: () => {
-                    requireNativeReady();
-                    const committed = fence();
+                  async beforeEffect() {
+                    await requireNativeReady();
+                    await fence();
                     if (nativeOwner?.container && !releaseEffect) {
                       releaseEffect = nativeOwner.trackNativeEffect(
                         owner,
-                        scope.sessionID,
+                        execution.admittedCustody?.scope_session ??
+                          scope.sessionID,
                       );
                     }
-                    return committed;
                   },
                 }),
                 progress: (
@@ -483,7 +546,7 @@ export class RpcRegistry {
                 prepareSessionTarget: async (id, ex) =>
                   target(await this.context.prepareSessionTarget!(id, ex)),
                 sessionDirectories: (ids, signal) => {
-                  if (ids.length && definition.execution?.kind === "local") {
+                  if (ids.length && policy?.kind === "local") {
                     throw new Error(
                       "Local execution cannot resolve native identities",
                     );
@@ -495,7 +558,7 @@ export class RpcRegistry {
                   return scoped?.wait?.(ready) ?? ready;
                 },
                 sessionDirectory: async (id) => {
-                  if (definition.execution?.kind === "local") {
+                  if (policy?.kind === "local") {
                     throw new Error(
                       "Local execution cannot resolve native identities",
                     );
@@ -533,13 +596,20 @@ export class RpcRegistry {
         };
       },
     );
-    if (definition.execution) this.#policies.set(method, definition.execution);
+    if (policy) this.#policies.set(method, policy);
     if (definition.legacyCapability) {
       this.#legacyCapabilities.set(method, definition.legacyCapability);
     }
   }
-  policy(method: string): RpcExecutionPolicy<never, unknown> | undefined {
+  policy(
+    method: string,
+  ): RpcExecutionPolicy<never, unknown> | undefined {
     return this.#policies.get(method);
+  }
+  admissionPolicy(
+    method: string,
+  ): RpcExecutionPolicy<never, unknown> | undefined {
+    return this.#available(method) ? this.policy(method) : undefined;
   }
   methods(): string[] {
     return [...this.#handlers.keys()].filter((method) =>
@@ -581,7 +651,7 @@ export class RpcRegistry {
           progress() {},
           beforeEffect: () => Promise.resolve(),
           checkpoint: () => Promise.resolve(),
-          local: (run) => this.context.store.write(run),
+          local: (run) => this.context.directStore().write(run),
         }
         : undefined,
       request,

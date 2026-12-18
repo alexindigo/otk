@@ -94,6 +94,15 @@ retirement clears the dock even when the RPC result is still in transit. A
 confirmed result also retires the request and consumes only the submitted draft.
 Switching views detaches the presentation, not the draft or the operation.
 
+Manual native permission replies and question answers/skips are the only
+exception to the no-resend contract above. Admission commits the typed reply and
+its exact native route in the effect receipt before acceptance. After process
+replacement the receipt waits for readiness and reads live inventory. A present
+request permits one resend with the original receipt key and its own durable
+fence. Absence is `resolved-absent`, not acknowledgement. Only the exact
+captured native message and tool-call pair can prove a transcript outcome. If it
+cannot, the existing request surface shows the in-place copy.
+
 Text missed during a native stream gap appears when the part finishes;
 unfinished native HTTP parts do not expose that missing source.
 
@@ -102,9 +111,10 @@ unfinished native HTTP parts do not expose that missing source.
 `otk.db` contains durable request windows and metadata receipts alongside tasks,
 preferences and other user state. Keep it in backups. `digest.db` is a separate
 rebuildable cache; rebuilding it must not erase request fences. Request receipts
-contain no message bodies, prompts, answers, shell text, attachment bytes,
-credentials or raw exceptions. Local user metadata such as a TaskRecord can be
-retained as the immutable original result.
+contain no message bodies, prompts, shell text, attachment bytes, credentials or
+raw exceptions. Only an unsettled reply custody witness retains an answer; its
+terminal receipt contains no answer payload. Local user metadata such as a
+TaskRecord can be retained as the immutable original result.
 
 New intents require a live server-issued window. Known pending receipts remain
 resumable after that window expires. Terminal receipts are retained through the

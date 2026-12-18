@@ -178,6 +178,11 @@ export interface TaskDestination {
   task?: TaskRecord;
   deleted?: boolean;
 }
+/** Task visibility observed by an explicit Open of an existing member. */
+export type TaskOpenWitness = {
+  id: string;
+  closeRevision: number;
+};
 /** D78: one order for aggregate lamps. D7 navigation uses the same ranks. */
 export const ROLLUP_PRIORITY = [
   "blocked",
@@ -329,6 +334,15 @@ export interface InboxSnapshot {
   summaries?: Record<string, ProjectSummary>;
   /** Per-user single state model, keyed by entityKey(kind, id). */
   entities?: Record<string, EntityState>;
+}
+
+/** Inbox map order is a wire property, never a mutation or delivery order. */
+export function inboxSnapshotRecord<T>(
+  entries: Iterable<readonly [string, T]>,
+): Record<string, T> {
+  return Object.fromEntries(
+    [...entries].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0),
+  );
 }
 export interface InboxVersion {
   generation: string;
@@ -561,7 +575,7 @@ export interface InboxRpcMethods {
     result: number;
   };
   "sessions.opened": {
-    params: { sessionID: string; opened: boolean };
+    params: { sessionID: string; opened: boolean; task?: TaskOpenWitness };
     result: boolean;
   };
   "sessions.acknowledge": {

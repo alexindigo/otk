@@ -15,6 +15,12 @@ export interface ShellCapabilities {
       shellID: string,
       operation?: OperationContext,
     ): Promise<void>;
+    /** A read-only recovery witness. Only an exact, authoritative miss is absent. */
+    lookupOwner?(
+      sessionID: string,
+      shellID: string,
+      signal: AbortSignal,
+    ): Promise<"absent" | "present" | "ambiguous">;
   };
 }
 export const legacyShellCapabilities: readonly (keyof ShellCapabilities)[] = [

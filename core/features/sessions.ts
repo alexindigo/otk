@@ -50,7 +50,7 @@ const missingAcknowledgedReceipt = metadataReceipt(
   "session-missing-acknowledged",
   (value) => {
     if (typeof value !== "boolean") {
-      throw new TypeError("Invalid notice acknowledgement receipt");
+      throw new TypeError("Invalid acknowledgement receipt");
     }
     return value;
   },
@@ -138,17 +138,17 @@ export function register(
       }
       return [...new Set(p.ids)] as string[];
     },
-    handler: async (ctx, ids) => {
-      const rows = await ctx.sessionReads.identities(
-        ids,
-        ctx.execution?.signal ?? ctx.request?.signal,
-      );
+    handler: async function readIdentities(ctx, ids) {
+      const signal = ctx.execution?.signal ?? ctx.request?.signal;
+      const priority = ctx.execution?.admission === "background"
+        ? "background"
+        : "user";
+      function read(keys: readonly string[]) {
+        return ctx.sessionReads.identities(keys, signal, priority);
+      }
+      const rows = await read(ids);
       if (!hierarchy) return rows;
-      await hierarchy.prepare(
-        rows,
-        ctx.sessionReads.identities,
-        ctx.execution?.signal ?? ctx.request?.signal,
-      );
+      await hierarchy.prepare(rows, read, signal);
       return rows.map((row) => ({
         ...row,
         hierarchy: hierarchy.node(row.id),
@@ -267,13 +267,17 @@ export function register(
     params: parseList,
     handler: serveList,
   });
-  const finish = (ctx: RpcContext, value: ContentSession): ContentSession =>
-    ctx.execution
+  function finish(
+    ctx: RpcContext,
+    value: ContentSession,
+  ): ContentSession {
+    return !created ? value : ctx.execution
       ? ctx.execution.local((tx) => {
-        created?.(value.directory, tx);
+        created(value.directory, tx);
         return value;
       }, createdReceipt.encode)
-      : (created?.(value.directory), value);
+      : (created(value.directory), value);
+  }
   rpc.register("session.get", {
     execution: readExecution((p: { id: string }) => ({ sessionID: p.id })),
     params: (p) => {
@@ -429,7 +433,7 @@ export function register(
         requireCurrent();
         const retainNewest = (page: MessagePage) => {
           if (key && newest && generation !== undefined) {
-            held?.newest(
+            return held?.newest(
               key,
               target?.transcript?.rawPage(page) ?? rawHeldPage(page),
               generation,
@@ -464,27 +468,34 @@ export function register(
         let published = false;
         const page = await ctx.sessionReads.listMessages(p.sessionID, {
           before: p.before,
+          foreground: ctx.execution?.admission === undefined
+            ? undefined
+            : ctx.execution.admission === "interactive",
           retryRecovery: p.retryRecovery,
-          publish(page) {
+          publish: function publishNewestPage(page) {
             requireCurrent();
-            retainNewest(page);
             published = true;
-            if (!ctx.execution?.key) return;
-            ctx.request?.publish?.({
-              t: "load.chunk",
-              request: ctx.execution.key,
-              epoch,
-              load: {
-                ...load,
-                revision: 1,
-                generation:
-                  `${page.version.generation}:${page.version.revision}:${page.clock.epoch}`,
-              },
-              data: {
-                kind: "message-page",
-                page: helperStartLabels?.page(page) ?? page,
-              },
-            });
+            function sendAcknowledgedPage() {
+              requireCurrent();
+              if (!ctx.execution?.key) return;
+              ctx.request?.publish?.({
+                t: "load.chunk",
+                request: ctx.execution.key,
+                epoch,
+                load: {
+                  ...load,
+                  revision: 1,
+                  generation:
+                    `${page.version.generation}:${page.version.revision}:${page.clock.epoch}`,
+                },
+                data: {
+                  kind: "message-page",
+                  page: helperStartLabels?.page(page) ?? page,
+                },
+              });
+            }
+            retainNewest(page);
+            sendAcknowledgedPage();
           },
         }, signal).catch((reason) => {
           if (!(reason instanceof TranscriptReadRace) || !p.readOutcome) {
@@ -611,7 +622,7 @@ export function register(
       const target = p.parentID
         ? ctx.prepareSessionTarget
           ? await ctx.prepareSessionTarget(p.parentID, ctx.execution)
-          : pinTarget(ctx, () => ctx.sessionTarget(p.parentID!))
+          : await pinTarget(ctx, () => ctx.sessionTarget(p.parentID!))
         : ctx.preparePlacedTarget
         ? await ctx.preparePlacedTarget(scope, ctx.execution)
         : ctx.placedTarget(scope, ctx.execution);

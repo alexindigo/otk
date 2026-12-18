@@ -62,6 +62,16 @@ export class ProjectOrder {
     }
     return frame;
   }
+  committedDirectory(user: string, directory: string): boolean {
+    let admitted = this.#admitted.get(user);
+    if (!admitted) {
+      admitted = new Set(
+        this.store.list(user).flatMap((row) => row.directories),
+      );
+      this.#admitted.set(user, admitted);
+    }
+    return admitted.has(directory);
+  }
   move(user: string, params: ProjectMove, tx?: StoreWrite): void {
     this.store.move(user, params.id, params, tx);
   }

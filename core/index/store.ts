@@ -7,7 +7,12 @@ import type {
   SessionMetadata,
 } from "@otk/protocol";
 import type { ServerFrame } from "@otk/protocol";
-import { SessionIndex, type SessionIndexView } from "@otk/harness";
+import {
+  assertServingTurn,
+  SessionIndex,
+  type SessionIndexView,
+} from "@otk/harness";
+import type { StoreWrite } from "@otk/store";
 import { SessionHierarchy } from "./session-hierarchy.ts";
 import type { SectionObserver } from "../diagnostics.ts";
 import type { OwnershipMap, SessionAdmission } from "./ownership.ts";
@@ -21,10 +26,13 @@ type ProjectDirectoryAuthorityListener = (
   authority: "current" | "unknown",
   instance: string,
 ) => void;
+type StartupFinishes = (
+  rows: readonly SessionMetadata[],
+) => ((tx: StoreWrite) => void) | undefined;
 export class IndexStore extends SessionIndex {
   requestID?: (
     session: string,
-    kind: "permission" | "question",
+    kind: "permission" | "question" | "form",
     native: string,
   ) => string;
   #owners?: OwnershipMap;
@@ -59,6 +67,10 @@ export class IndexStore extends SessionIndex {
   /** A port, not another index. All writes reuse the aggregate publication hooks. */
   scoped(admission: SessionAdmission): SessionIndexView {
     const { active, owns, claim, allows, instanceID } = admission;
+    let startup: {
+      rows: SessionMetadata[];
+      latest: Map<string, SessionMetadata>;
+    } | undefined;
     const admit = ({ id, parentID }: SessionMetadata) => claim(id, parentID);
     const tag = (entry: SessionMetadata): SessionMetadata => {
       const value = admission.placement?.(entry.id) ??
@@ -70,7 +82,52 @@ export class IndexStore extends SessionIndex {
       };
     };
     const upsert = (entry: SessionMetadata) => {
+      if (startup) {
+        if (!allows(entry.id) || entry.parentID && !allows(entry.parentID)) {
+          return;
+        }
+        const next = tag(entry);
+        startup.rows.push(next);
+        startup.latest.set(entry.id, next);
+        return;
+      }
       if (admit(entry)) this.upsertMetadata(tag(entry));
+    };
+    const startupPacket = (apply: () => void) => {
+      assertServingTurn();
+      if (!active()) return;
+      if (startup) return apply();
+      if (!admission.claimPacket) {
+        return this.publicationPacket(apply);
+      }
+      const started = performance.now();
+      this.diagnostics?.("index:startup-packet-start", 0);
+      const packet = startup = { rows: [], latest: new Map() };
+      try {
+        apply();
+      } finally {
+        startup = undefined;
+      }
+      const staged = performance.now();
+      const rows = admission.claimPacket(
+        packet.rows,
+        (rows) =>
+          this.#startupFinishes?.(
+            rows.filter((row) => !this.snapshotEntry(row.id)?.deleted),
+          ),
+      );
+      const committed = performance.now();
+      this.publicationPacket(() => {
+        for (const row of rows) {
+          if (!active()) break;
+          this.upsertMetadata(row);
+        }
+      });
+      const published = performance.now();
+      this.diagnostics?.("index:startup-staging", staged - started);
+      this.diagnostics?.("index:startup-transaction", committed - staged);
+      this.diagnostics?.("index:startup-publication", published - committed);
+      this.diagnostics?.("index:startup-packet", published - started);
     };
     const catalog = (
       entries: readonly SessionMetadata[],
@@ -86,11 +143,14 @@ export class IndexStore extends SessionIndex {
         ? Object.freeze(this.snapshotEntries().filter(({ id }) => owns(id)))
         : [];
     return {
+      startupPacket,
       publicationPacket: (apply) => {
         if (active()) this.publicationPacket(apply);
       },
       get: (id) => owns(id) ? this.get(id) : undefined,
-      getMetadata: (id) => owns(id) ? this.getMetadata(id) : undefined,
+      getMetadata: (id) =>
+        startup?.latest.get(id) ??
+          (owns(id) ? this.getMetadata(id) : undefined),
       helper: (id) => owns(id) ? this.helper(id) : undefined,
       snapshotEntry: (id) => owns(id) ? this.snapshotEntry(id) : undefined,
       snapshotEntries,
@@ -118,7 +178,7 @@ export class IndexStore extends SessionIndex {
       upsert,
       upsertMetadata: upsert,
       upsertCatalog: catalog,
-      resetMetadata: catalog,
+      resetMetadata: (entries) => catalog(entries),
       remove: (id) => {
         if (claim(id)) this.remove(id);
       },
@@ -127,19 +187,17 @@ export class IndexStore extends SessionIndex {
         const accepted = entries.filter(admit).map(tag);
         // A partial/conflicting inventory is not evidence to evict anything.
         if (accepted.length !== entries.length) {
-          this.resetMetadata(accepted);
-          return;
+          return catalog(accepted);
         }
         const current = this.snapshotEntries();
         if (current.every(({ id }) => owns(id))) {
-          this.reset(accepted);
-          return;
+          return this.reset(accepted);
         }
         const retained = new Set(accepted.map(({ id }) => id));
         for (const { id } of current) {
           if (owns(id) && !retained.has(id)) this.remove(id);
         }
-        this.resetMetadata(accepted);
+        return catalog(accepted);
       },
     };
   }
@@ -183,13 +241,15 @@ export class IndexStore extends SessionIndex {
     (
       values: readonly import("@otk/harness").ProjectSeed[],
       instance: string,
-    ) => void
+      current?: () => boolean,
+    ) => void | Promise<void>
   >();
   observeSeeds(
     listener: (
       values: readonly import("@otk/harness").ProjectSeed[],
       instance: string,
-    ) => void,
+      current?: () => boolean,
+    ) => void | Promise<void>,
   ): () => void {
     this.#seeds.add(listener);
     return () => {
@@ -199,8 +259,19 @@ export class IndexStore extends SessionIndex {
   projectSeeds(
     values: readonly import("@otk/harness").ProjectSeed[],
     instance = this.defaultInstance,
-  ): void {
-    for (const listener of this.#seeds) listener(values, instance);
+    current?: () => boolean,
+  ): void | Promise<void> {
+    let pending: Promise<void> | undefined;
+    for (const listener of this.#seeds) {
+      const deliver = () => {
+        if ((current?.() ?? true) && this.#seeds.has(listener)) {
+          return listener(values, instance, current);
+        }
+      };
+      const result = pending ? pending.then(deliver) : deliver();
+      if (result) pending = result;
+    }
+    return pending;
   }
   #scopeAuthority?: ProjectDirectoryAuthorityListener;
   observeProjectDirectoryAuthority(
@@ -239,6 +310,13 @@ export class IndexStore extends SessionIndex {
   }
   #catalogAdmission = new Set<(entries: readonly IndexEntry[]) => void>();
   #runPacket?: (apply: () => void) => void;
+  #startupFinishes?: StartupFinishes;
+  batchStartupFinishes(prepare: StartupFinishes): () => void {
+    this.#startupFinishes = prepare;
+    return () => {
+      if (this.#startupFinishes === prepare) this.#startupFinishes = undefined;
+    };
+  }
   batchPublications(run: (apply: () => void) => void): () => void {
     this.#runPacket = run;
     return () => {

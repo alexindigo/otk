@@ -18,7 +18,7 @@ export class IndexView {
   #selected?: string;
   #pending = new Map<string, DigestIndexDelta | undefined>();
   #replayedAdmissions = new Set<string>();
-  #hierarchies = new Map<string, string>();
+  #projections = new Map<string, string>();
   #stops: (() => void)[];
   #turnLease?: { id: string; release(): void };
   ids(): ReadonlySet<string> {
@@ -75,7 +75,7 @@ export class IndexView {
     this.#turnLease = undefined;
     for (const stop of this.#stops) stop();
     this.#pending.clear();
-    this.#hierarchies.clear();
+    this.#projections.clear();
     this.#replayedAdmissions.clear();
     this.#flight = undefined;
   }
@@ -106,9 +106,20 @@ export class IndexView {
       entry,
       this.view(),
     );
-    this.#hierarchies.set(id, JSON.stringify(value.hierarchy));
+    this.#projections.set(id, this.#projectionKey(entry, value));
     if (id === this.view().selected) return value;
     return { ...value, digest: { ...value.digest, turns: {} } };
+  }
+  #projectionKey(entry: IndexEntry, projected: IndexEntry): string {
+    // Foreign attention can acquire/retire a released request without any
+    // native metadata write, including on a row already routed for a question.
+    return JSON.stringify([
+      projected.hierarchy,
+      projected.attention === entry.attention ? null : projected.attention,
+      projected.attention === entry.attention
+        ? null
+        : projected.activity?.permissions,
+    ]);
   }
   snapshot(): void {
     this.#leaseTurns();
@@ -152,14 +163,14 @@ export class IndexView {
     }
     if (this.#flight) return;
     const wanted = this.#wanted(), ops = new Map<string, IndexOp>();
-    // Parent/task/topology changes can revise a retained child's hierarchy even
-    // without a new native row for that child. Compare only the bounded lease.
+    // Derived hierarchy and foreign attention can change without a native row
+    // write. Compare only the bounded lease.
     for (const id of wanted) {
       const entry = this.index.snapshotEntry(id);
       if (
         entry && this.#ids.has(id) &&
-        this.#hierarchies.get(id) !==
-          JSON.stringify(this.project(entry, this.view()).hierarchy)
+        this.#projections.get(id) !==
+          this.#projectionKey(entry, this.project(entry, this.view()))
       ) {
         this.#pending.set(id, undefined);
       }
@@ -167,7 +178,7 @@ export class IndexView {
     for (const id of this.#ids) {
       if (!wanted.has(id)) {
         ops.set(id, { op: "evict", id });
-        this.#hierarchies.delete(id);
+        this.#projections.delete(id);
       }
     }
     for (const [id, delta] of this.#pending) {

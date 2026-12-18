@@ -4,49 +4,27 @@ import { directoryCatalogSnapshots } from "./core/reports/catalog-snapshots.ts";
 import { registerTaskImages } from "./core/features/task-images.ts";
 import {
   CatalogSnapshots,
-  catalogSnapshotsMigrations,
   Checkouts,
-  checkoutsMigrations,
   Finishes,
-  finishesMigrations,
   Frecency,
-  frecencyMigrations,
   HeldTranscripts,
-  heldTranscriptsMigrations,
   OtkDb,
-  permissionMigrations,
   PermissionStore,
-  placeEpochsMigrations,
   PlaceEpochsStore,
-  pluginStorageMigrations,
   PluginStore,
   Prefs,
-  prefsMigrations,
-  profileInstancesMigrations,
   ProfileInstancesStore,
-  programsMigrations,
   ProgramStore,
   Projects,
-  projectsMigrations,
   ProjectTemplates,
-  projectTemplatesMigrations,
-  promptLedgerMigrations,
   ProviderSignIns,
-  providerSignInsMigrations,
   readRetiredPreference,
   Requests,
-  requestsMigrations,
   SavedBranches,
-  savedBranchesMigrations,
   Seen,
-  seenMigrations,
   SessionOwners,
-  sessionOwnersMigrations,
-  sessionReferenceMigrations,
-  signingMigrations,
   SigningStore,
   Tasks,
-  tasksMigrations,
 } from "@otk/store";
 import {
   type CoreServer,
@@ -121,20 +99,43 @@ import {
 } from "./core/features/terminals.ts";
 import { operationDiagnostic } from "./core/requests/failures.ts";
 import type { SessionReferenceUpgrade } from "./core/features/session-ids.ts";
-import { OwnershipMap } from "./core/index/ownership.ts";
 import { bindInstanceDigests } from "./core/digest/runtime.ts";
 import { digestProgressSource } from "./core/features/digest-progress.ts";
+import { OwnershipMap } from "./core/index/ownership.ts";
 import { PlacementResolver, selectCreateInstance } from "./core/placement.ts";
 import { unavailableContainer } from "./core/features/program-container-runtime.ts";
 import type { StartupPhase } from "./core/startup-phases.ts";
+import { applicationMigrations } from "./core/storage/migrations.ts";
 
 export type { PlaceEpochsStore, ProfileInstancesStore };
 
 /** Read startup policy before selecting a backend; release before serving opens storage. */
 export function readProgramContainer(cfg: ServiceConfig, program: string) {
-  const store = new OtkDb(cfg.state.path, [programsMigrations], cfg.storage);
+  const store = new OtkDb(cfg.state.path, applicationMigrations, {
+    ...cfg.storage,
+    backgroundCheckpoint: false,
+  });
   try {
     return new ProgramStore(store).container(program);
+  } finally {
+    store.close();
+  }
+}
+
+/** Read committed container path materialization witnesses before serving opens storage. */
+export function readStartupPathMaterializations(
+  cfg: ServiceConfig,
+  instances: readonly string[],
+): ReadonlySet<string> {
+  const store = new OtkDb(cfg.state.path, applicationMigrations, {
+    ...cfg.storage,
+    backgroundCheckpoint: false,
+  });
+  try {
+    const paths = new ProgramStore(store).paths;
+    return new Set(
+      instances.filter((instance) => paths.isMaterialized(instance)),
+    );
   } finally {
     store.close();
   }
@@ -166,7 +167,7 @@ export async function startApplication(
   });
   const instance = instances.default;
   const sources: FrameSource[] = [...options.sources ?? []];
-  let preparedStore: OtkDb | undefined;
+  let closePreparedStorage: (() => Promise<void>) | undefined;
   let terminals: TerminalHost | undefined;
   let terminalSockets: TerminalMux | undefined;
   let core: CoreServer | undefined;
@@ -178,36 +179,18 @@ export async function startApplication(
         await attempt(() => source.close?.());
       }
       for (const owner of instances.values()) await attempt(() => owner.stop());
-      await attempt(() => preparedStore?.close());
+      await attempt(() => closePreparedStorage?.());
     };
   try {
-    const store = preparedStore = new OtkDb(cfg.state.path, [
-      prefsMigrations,
-      frecencyMigrations,
-      projectsMigrations,
-      programsMigrations,
-      profileInstancesMigrations,
-      placeEpochsMigrations,
-      checkoutsMigrations,
-      signingMigrations,
-      tasksMigrations,
-      seenMigrations,
-      finishesMigrations,
-      projectTemplatesMigrations,
-      providerSignInsMigrations,
-      permissionMigrations,
-      sessionReferenceMigrations,
-      sessionOwnersMigrations,
-      requestsMigrations,
-      promptLedgerMigrations,
-      pluginStorageMigrations,
-      savedBranchesMigrations,
-      catalogSnapshotsMigrations,
-      heldTranscriptsMigrations,
-    ], {
-      ...cfg.storage,
-      diagnostic: (message) => diagnostic("info", message),
-    });
+    const store = new OtkDb(
+      cfg.state.path,
+      applicationMigrations,
+      {
+        ...cfg.storage,
+        diagnostic: (message) => diagnostic("info", message),
+      },
+    );
+    closePreparedStorage = () => store.closeAsync();
     options.phase?.("otk-store-open-migrated");
     options.bindPlaceEpochs?.(new PlaceEpochsStore(store));
     options.bindProfileInstances?.(new ProfileInstancesStore(store));
@@ -266,17 +249,17 @@ export async function startApplication(
         }
       },
     );
-    const installStorage = (owner: typeof instance) => {
+    const installStorage = (owner: typeof instance): Promise<void> => {
       owner.harness.storage?.(pluginStorage.scopeInstance(owner.descriptor));
       owner.harness.catalogSnapshots?.(
         directoryCatalogSnapshots(catalogSnapshots, owner.descriptor.id),
       );
+      return Promise.resolve();
     };
-    for (const owner of instances.values()) installStorage(owner);
-    const stopStorage = instances.onAdd(installStorage);
-    sources.push({ listen: () => () => {}, close: stopStorage });
+    await installStorage(instance);
     options.signal?.throwIfAborted();
     const prefs = new Prefs(store, prefsOptions);
+    const frecency = new Frecency(store, frecencyOptions);
     const rpc = new RpcRegistry(
       () => instances.default.harness,
       store,
@@ -401,7 +384,7 @@ export async function startApplication(
                 (id) => execution?.pinInstance?.(id),
               );
             }
-            if (!pinned) execution?.pinInstance?.(instance.descriptor.id);
+            if (!pinned) await execution?.pinInstance?.(instance.descriptor.id);
             return instance.descriptor.id;
           },
           resume: async (id) => {
@@ -469,7 +452,7 @@ export async function startApplication(
       }),
     );
     sources.push(
-      registerFrecency(rpc, backend, new Frecency(store, frecencyOptions)),
+      registerFrecency(rpc, backend, frecency),
     );
     registerSessions(
       rpc,
@@ -549,12 +532,13 @@ export async function startApplication(
       )
       : undefined;
     if (approvals) sources.push(approvals);
-    sources.push(
-      new RequestAttention(index, (id) => !!approvals?.automatic(id)),
-    );
+    rpc.observeTranscriptMarks = (changed) =>
+      inbox.observeTranscriptMarks(changed);
+    const manualPermissionKeys = (id: string, keys: readonly string[]) =>
+      approvals?.manualPermissionKeys(id, keys) ?? keys;
     if (approvals) {
       inbox.approvalAttention(
-        (id, keys) => approvals.automatic(id) ? [] : keys,
+        manualPermissionKeys,
         (changed) =>
           approvals.listen((frame) => {
             if (frame.t === "approvals") changed();
@@ -566,20 +550,47 @@ export async function startApplication(
     registerPermissions(
       rpc,
       backend,
-      approvals && ((input, operation) => approvals.reply(input, operation)),
+      approvals &&
+        ((input, operation, request, custody) =>
+          approvals.reply(input, operation, request, custody)),
       requestHandles,
     );
     registerQuestions(rpc, backend, requestHandles);
     registerForms(rpc, backend, requestHandles);
-    if (
-      instances.expandable ||
-      runtimes.some((owner) => owner.harness.capabilities.forms)
-    ) {
-      const forms = new FormsFeature(
+    const forms = instances.expandable ||
+        runtimes.some((owner) => owner.harness.capabilities.forms)
+      ? new FormsFeature(
         backend.capabilities.forms,
         options.diagnostic ?? console.error,
         requestHandles,
-      );
+      )
+      : undefined;
+    const requestAttention = new RequestAttention(
+      index,
+      (id) => {
+        if (!approvals || approvals.attention(id) === "human") return false;
+        const entry = index.snapshotEntry(id);
+        const pending = entry?.activity?.permissions;
+        if (!pending?.fresh || entry?.activityAuthority === "stale") return [];
+        const eligible = new Set(
+          manualPermissionKeys(id, pending.keys).map(
+            (key) => index.requestID?.(id, "permission", key) ?? key,
+          ),
+        );
+        return inbox.states.releasedPermissions(id).filter(({ id }) =>
+          eligible.has(id)
+        );
+      },
+      {
+        manualPermissionKeys,
+        sessionForms: (id) => forms?.sessionForms(id) ?? [],
+        transcriptFinish: (id, after) => inbox.transcriptFinish(id, after),
+      },
+    );
+    sources.push(requestAttention);
+    rpc.attentionKinds = (id, watermark) =>
+      requestAttention.attentionOf(id, watermark);
+    if (forms) {
       sources.push(forms);
       inbox.locationAttention(
         () => forms.locations(),
@@ -650,6 +661,7 @@ export async function startApplication(
       cfg,
       instances,
       store,
+      ownership,
       prefs,
       rpc,
       staticRoot,
@@ -659,7 +671,6 @@ export async function startApplication(
           ? { legacyTextSize }
           : undefined,
       index,
-      ownership,
       sources,
       requestHandles,
       heldTranscripts,
@@ -682,9 +693,15 @@ export async function startApplication(
       bindInstanceLifecycle: containers?.configured()
         ? (lifecycle) => containers.bind(lifecycle)
         : undefined,
-      stopInstanceAdmission: containers?.configured()
-        ? () => containers.closeAdmission()
-        : undefined,
+      prepareInstance: installStorage,
+      async stopInstanceAdmission() {
+        const peerClose = signingPeers.close();
+        try {
+          if (containers?.configured()) await containers.closeAdmission();
+        } finally {
+          await peerClose;
+        }
+      },
     });
     rollbackPrepared = undefined;
     const serving = core = await starting;

@@ -3,7 +3,9 @@ const lanes = [
   "interactive",
   "bulk",
   "control",
+  "activity",
   "isolated",
+  "catalog",
   "background",
 ] as const;
 export type NativeReadLane = typeof lanes[number];
@@ -99,7 +101,7 @@ export class ReadAdmission {
     }
   }
   #capacity(lane: NativeReadLane): number {
-    return lane === "interactive" ? this.maximum : 1;
+    return lane === "interactive" || lane === "catalog" ? this.maximum : 1;
   }
   #pump(pool: { active: Set<Waiting>; waiting: Waiting[] }): void {
     while (pool.waiting.length) {

@@ -296,6 +296,7 @@ export function bindInstanceDigests(
     instance: InstanceRuntime,
     keys: readonly string[],
     requestSignal?: AbortSignal,
+    selected?: string,
   ): Promise<void> {
     const bridge = instance.digest?.bridge;
     if (!instance.initialInventoryPending || !bridge) {
@@ -306,6 +307,12 @@ export function bindInstanceDigests(
     try {
       entry.signal.throwIfAborted();
       await bridge.hydrate(keys, entry.signal, true);
+      // A selected view needs its exact route before it attaches. Once native
+      // is ready, a cache miss must not fall behind the population walk.
+      if (
+        selected && keys.includes(selected) && instance.nativeReady &&
+        !index.getMetadata(selected)
+      ) await instance.harness.core.hydrate?.([selected], entry.signal);
       // Inventory is not exhaustive (e.g. V1 root scans omit children).
       // Defer only misses, never turn an unknown key into an empty row.
       entry.signal.throwIfAborted();
@@ -343,7 +350,11 @@ export function bindInstanceDigests(
     },
     owner,
     attention: (id: string) => digestFor(id)?.attention(id),
-    async hydrate(ids: readonly string[], signal?: AbortSignal) {
+    async hydrate(
+      ids: readonly string[],
+      signal?: AbortSignal,
+      selected?: string,
+    ) {
       const groups = new Map<InstanceRuntime, string[]>();
       for (const id of ids) {
         const key = owner(id);
@@ -356,7 +367,7 @@ export function bindInstanceDigests(
       await Promise.all(
         [...groups].map(async ([instance, keys]) => {
           try {
-            await hydrateInboxOwner(instance, keys, signal);
+            await hydrateInboxOwner(instance, keys, signal, selected);
           } catch (error) {
             // A failed worker cannot discard the other owners' inbox state.
             if (instances.size === 1 || signal?.aborted) throw error;

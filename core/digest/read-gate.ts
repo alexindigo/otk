@@ -11,8 +11,10 @@ export function isEssentialTurn(priority: DigestPriority | undefined): boolean {
 export function digestReadLane(
   lane: NativeReadLane,
   interactive: boolean,
+  catalog = false,
 ): NativeReadLane {
-  if (lane === "isolated") return lane;
+  if (lane === "isolated" || lane === "activity") return lane;
+  if (catalog && interactive) return "catalog";
   if (!interactive) return "background";
   return lane === "background" ? "interactive" : lane;
 }

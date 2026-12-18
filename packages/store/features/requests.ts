@@ -257,9 +257,18 @@ export class Requests {
         scope_instance: input.scope_instance ?? null,
       };
       validate(input);
+      const replyCustody = input.execution === "native" &&
+        input.receipt_kind === "pending-reply-custody" &&
+        input.receipt_json !== null &&
+        input.scope_instance !== null && input.scope_session !== null &&
+        (input.method === "permission.reply" ||
+          input.method === "question.reply" ||
+          input.method === "question.reject");
       if (
         input.state !== "queued" || input.seq !== 1 ||
-        input.dispatched_at !== null || input.receipt_json !== null ||
+        input.dispatched_at !== null ||
+        !replyCustody &&
+          (input.receipt_json !== null || input.receipt_kind !== null) ||
         input.error_code !== null
       ) throw new Error("Invalid request admission state");
       if (

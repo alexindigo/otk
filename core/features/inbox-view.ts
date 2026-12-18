@@ -18,6 +18,43 @@ import type { FrameSource } from "../ws/connections.ts";
 
 import type { InboxPublication } from "./inbox-publication.ts";
 
+type HydrateInboxKeys = (
+  ids: readonly string[],
+  signal?: AbortSignal,
+  selected?: string,
+) => Promise<void>;
+
+/** Acquire genuinely missing lease metadata through the Inbox's keyed owner. */
+export async function hydrateInboxViewMetadata(
+  view: ViewLease,
+  o: {
+    index: Pick<IndexStore, "getMetadata">;
+    hydrate?: HydrateInboxKeys;
+    keys?: Iterable<string>;
+    labels?: Iterable<string>;
+  },
+  signal?: AbortSignal,
+): Promise<void> {
+  const keys = new Set([
+    ...o.keys ?? [],
+    ...view.crumbs,
+    ...view.rows,
+    ...(view.selected ? [view.selected] : []),
+  ]);
+  // A new epoch projects existing rows again; only missing metadata needs I/O.
+  const missing = new Set<string>();
+  for (const key of keys) {
+    const metadata = o.index.getMetadata(key);
+    if (!metadata) missing.add(key);
+    else if (metadata.parentID) keys.add(metadata.parentID);
+  }
+  // Label-only leases don't expand the known family, just like IndexView.
+  for (const key of o.labels ?? []) {
+    if (!keys.has(key) && !o.index.getMetadata(key)) missing.add(key);
+  }
+  if (missing.size) await o.hydrate?.([...missing], signal, view.selected);
+}
+
 export function openInboxView(
   view: () => ViewLease,
   id: string,
@@ -44,9 +81,10 @@ export function openInboxView(
     finish(id: string): number | undefined;
     flush(): void;
     get(view: ViewLease, leased: ReadonlySet<string>): InboxSnapshot;
+    socketSnapshot(value: InboxBaseline): readonly string[];
     listen(listener: (frame: ServerFrame) => void): () => void;
     keys(view: ViewLease): string[];
-    hydrate?(ids: readonly string[], signal?: AbortSignal): Promise<void>;
+    hydrate?: HydrateInboxKeys;
   },
 ): FrameSource {
   function sessionForView(
@@ -152,6 +190,17 @@ export function openInboxView(
   const emit = (frame: ServerFrame) => {
     for (const listener of listeners) listener(frame);
   };
+  const emitSelected = (scope: ViewLease) => {
+    if (!scope.selected) return;
+    emit({
+      t: "inbox.selectedEntity",
+      epoch: scope.epoch,
+      generation: o.generation(),
+      entityRevision: o.entityRevision(),
+      sessionID: scope.selected,
+      value: sessionForView(scope.selected, scope.selected) ?? null,
+    });
+  };
   const emitOps = (ops: InboxOp[], admitted = false) => {
     if (!ops.length) return;
     const from = revision;
@@ -205,8 +254,10 @@ export function openInboxView(
   };
   o.views.set(id, baseline);
   const stop = o.listen((frame) => {
+    // The first baseline already includes the summary prefix.
     if (
-      (frame.t === "inbox.settlement" || frame.t === "inbox.opened") &&
+      (frame.t === "inbox.settlement" || frame.t === "inbox.opened" ||
+        frame.t === "inbox.summaries") &&
       !delivered
     ) return;
     if (frame.t !== "inbox.patch") emit(frame);
@@ -252,6 +303,7 @@ export function openInboxView(
           value.op === "entity.remove" && value.key.startsWith("task:")
         ))
     ) sessions.add(scope.selected);
+    if (scope.selected && sessions.has(scope.selected)) emitSelected(scope);
     // Task projection can scan the scope's catalog, so it runs only when a
     // task itself changed, never for every publication.
     emitOps([
@@ -361,23 +413,13 @@ export function openInboxView(
   // Cached page structures carry task ownership too. Reproject a demanded
   // page after membership changes, through the existing list resource owner.
   const stopTasks = o.tasks.listen(rowsChanged);
-  const hydrate = async (signal?: AbortSignal) => {
+  const hydrate = (signal?: AbortSignal) => {
     const scope = view();
-    const keys = new Set([
-      ...o.keys(scope),
-      ...scope.crumbs,
-      ...scope.rows,
-      ...(scope.selected ? [scope.selected] : []),
-    ]);
-    // A new view epoch needs a new projection, not a reread of the live
-    // index. Still acquire genuinely missing members and their ancestry.
-    const missing: string[] = [];
-    for (const key of keys) {
-      const metadata = o.index.getMetadata(key);
-      if (!metadata) missing.push(key);
-      else if (metadata.parentID) keys.add(metadata.parentID);
-    }
-    if (missing.length) await o.hydrate?.(missing, signal);
+    return hydrateInboxViewMetadata(scope, {
+      index: o.index,
+      keys: o.keys(scope),
+      hydrate: o.hydrate,
+    }, signal);
   };
   return {
     entriesChanged,
@@ -387,6 +429,16 @@ export function openInboxView(
       await hydrate(signal);
       const value = baseline();
       return { t: "inbox.snapshot", ...value };
+    },
+    inboxSnapshot: async (signal, publish) => {
+      const epoch = view().epoch;
+      await hydrate(signal);
+      signal.throwIfAborted();
+      if (view().epoch === epoch) {
+        const value = baseline();
+        emitSelected(view());
+        publish(o.socketSnapshot(value));
+      }
     },
     listen: (listener) => {
       listeners.add(listener);

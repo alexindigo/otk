@@ -108,6 +108,11 @@ export class Projects extends MetadataChanges<ProjectChange> {
     ).get(key(user), key(directory));
     return record ? this.#record(record) : undefined;
   }
+  activate(user: string, directory: string, tx?: StoreWrite): void {
+    const project = this.find(user, directory);
+    if (!project) this.add(user, directory, tx);
+    else if (project.inactive) this.inactive(user, directory, false, tx);
+  }
   add(user: string, directory: string, tx?: StoreWrite): ProjectRecord {
     return this.db.write((scope) => {
       this.materialize(user, scope);

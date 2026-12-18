@@ -9,16 +9,25 @@ import {
   errorMessage,
   type InboxBaseline,
   type InboxSnapshot,
+  inboxSnapshotRecord,
   type IndexEntry,
   type IndexMetadata,
+  isCancellation,
+  type OpenedEcho,
   type ProjectMove,
   type ProjectRecord,
   type ServerFrame,
   taskEntityID,
+  type TaskOpenWitness,
   type TaskRecord,
   type ViewLease,
 } from "@otk/protocol";
-import { HarnessError } from "@otk/harness";
+import {
+  applyStartupChunks,
+  HarnessError,
+  runServingTurn,
+  type SessionIdentity,
+} from "@otk/harness";
 import type {
   Checkouts,
   Finishes,
@@ -29,12 +38,15 @@ import type {
   StoreWrite,
   Tasks,
 } from "@otk/store";
-import { ProjectOrderStore, StorageFailure } from "@otk/store";
+import { ProjectOrderStore, StorageFailure, storageProblem } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import { ProjectSummaries } from "../index/project-summaries.ts";
 import { SessionSupervision } from "../index/supervision.ts";
 import { EntityStates } from "../index/entity-states.ts";
-import { ProjectIdentity } from "../index/project-identity.ts";
+import {
+  ProjectIdentity,
+  seedPreparationBudgetMs,
+} from "../index/project-identity.ts";
 import {
   ProjectEvidenceReconciler,
   type ProjectEvidenceState,
@@ -42,10 +54,11 @@ import {
 } from "../index/project-evidence.ts";
 import { ProjectOrder } from "./project-order.ts";
 import { ProjectPrograms } from "./programs.ts";
+import { ExecutionFailure } from "../requests/failures.ts";
 import type { ProgramContainerRuntime } from "./program-container-runtime.ts";
 import type { FrameSource } from "../ws/connections.ts";
-import type { RpcRegistry } from "../ws/registry.ts";
-import { sessionID, text } from "../ws/params.ts";
+import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
+import { object, sessionID, text } from "../ws/params.ts";
 import { pathTemplate, projectPath, scanProjects } from "./project-scan.ts";
 import {
   localExecution,
@@ -69,7 +82,7 @@ import {
 import { receiptTarget } from "./placed-target.ts";
 import { openInboxView } from "./inbox-view.ts";
 import { type InboxMaps, InboxPublisher } from "./inbox-publication.ts";
-import { registerInboxTasks } from "./inbox-tasks.ts";
+import { prepareTaskHierarchy, registerInboxTasks } from "./inbox-tasks.ts";
 import { taskCreate } from "./task-create.ts";
 import {
   admitCreated,
@@ -78,16 +91,79 @@ import {
 } from "./session-receipts.ts";
 import type { ContentSession } from "@otk/protocol";
 import { SigningFeature } from "./signing.ts";
+
+const orderMoveReceipt = metadataReceipt(
+  "project-order-move",
+  function parseOrderMove(value) {
+    if (value !== true) throw new TypeError("Invalid project move receipt");
+    return true;
+  },
+);
+
+type SeenEntry = { sessionID: string; terminal: number; runID?: string };
+type OpenedWrite = {
+  sessionID: string;
+  opened: boolean;
+  proof?: { root: string; task?: TaskOpenWitness };
+};
+
+function writeSessionOpened(
+  tasks: Tasks,
+  seen: Seen,
+  tx: StoreWrite,
+  { sessionID, opened, proof }: OpenedWrite,
+  user: string,
+): boolean {
+  if (opened) {
+    if (!proof || tasks.owner(proof.root) !== proof.task?.id) return false;
+    if (proof.task) {
+      const [task] = tasks.getMany([proof.task.id]);
+      if (!task || (task.closeRevision ?? 0) !== proof.task.closeRevision) {
+        return false;
+      }
+    }
+  }
+  seen.setOpened(user, sessionID, opened, tx);
+  return opened;
+}
+
+function acknowledgeSessions(
+  seen: Seen,
+  user: string,
+  entries: readonly SeenEntry[],
+  tx: StoreWrite,
+) {
+  return seen.acknowledgeMany(
+    user,
+    entries.map(({ sessionID, terminal, runID }) => ({
+      session: sessionID,
+      terminal,
+      runID,
+    })),
+    tx,
+  );
+}
+
+function parseTaskOpenWitness(value: unknown): TaskOpenWitness | undefined {
+  if (value === undefined) return;
+  const task = object(value);
+  if (
+    !Number.isSafeInteger(task.closeRevision) || Number(task.closeRevision) < 0
+  ) {
+    throw new HarnessError("params", "Expected task close revision");
+  }
+  return { id: text(task, "id")!, closeRevision: Number(task.closeRevision) };
+}
 import type { SigningHolder } from "./signing-holder.ts";
 import type { SigningPeers } from "../peers/pool.ts";
 import { SigningPolicy } from "./signing-policy.ts";
-import type { RpcContext } from "../ws/registry.ts";
 import type {
   TerminalChange,
   TerminalTracking,
 } from "../terminals/tracking.ts";
 export interface InboxStores {
   projects: Projects;
+  order?: ProjectOrderStore;
   tasks: Tasks;
   seen: Seen;
   finishes: Finishes;
@@ -97,15 +173,15 @@ export interface InboxStores {
   signing?: SigningHolder;
   signingPeers?: SigningPeers;
 }
-const orderMoveReceipt = metadataReceipt("project-order-move", (value) => {
-  if (value !== true) throw new TypeError("Invalid project move receipt");
-  return true;
-});
+type RankFailure = { error: unknown };
+type RankWaiter = (failure?: RankFailure) => void;
+
 /** A received operation's target: its session, or its project directory. */
 interface OperationTarget {
   kind: "session" | "directory";
   id: string;
 }
+
 /** Application-owned metadata only; the index remains the sole session owner. */
 export class InboxFeature implements FrameSource {
   readonly taskCreation: ReturnType<typeof taskCreate>;
@@ -169,15 +245,51 @@ export class InboxFeature implements FrameSource {
     const user = this.user;
     return [
       ...new Set([
-        ...this.retainedTerminals(),
         ...this.#opened.get(user)?.keys() ?? [],
         ...this.#terminalSource?.counts.sessions.keys() ?? [],
       ]),
     ];
   }
-  retainedTerminals(): readonly string[] {
+  retainedTerminals(
+    candidates: readonly string[] = [...this.#finishes.keys()],
+  ): readonly string[] {
     const user = this.user;
-    return [...this.#finishes.keys()].filter((id) => this.#unseen(id, user));
+    return candidates.filter((id) =>
+      this.#finishes.has(id) && this.#unseen(id, user)
+    );
+  }
+  async restoreUnseenProjects(
+    instance: string,
+    identities: readonly SessionIdentity[],
+    current: () => boolean,
+  ): Promise<void> {
+    const user = this.user;
+    this.#identity();
+    await applyStartupChunks(
+      identities,
+      {
+        maxRows: this.snapshotRows ?? 128,
+        budgetMs: seedPreparationBudgetMs,
+        cpu: 1,
+      },
+      this.#dependencyAbort.signal,
+      (rows) => {
+        if (!current() || this.user !== user) return;
+        const placements: [string, string][] = [];
+        for (const { id, directory, projectID } of rows) {
+          if (
+            this.#finishes.has(id) && !this.index.getMetadata(id) &&
+            this.#unseen(id, user)
+          ) {
+            placements.push([
+              id,
+              this.summaries.leaf(directory, projectID, instance),
+            ]);
+          }
+        }
+        this.summaries.restoreFinishes(placements);
+      },
+    );
   }
   #unseen(id: string, user: string): boolean {
     const entry = this.index.getMetadata(id);
@@ -207,7 +319,11 @@ export class InboxFeature implements FrameSource {
     ).unseen === true;
   }
   #seenTerminal(id: string, user: string): number {
-    const runID = this.index.getMetadata(id)?.activity?.runID;
+    const entry = this.index.getMetadata(id);
+    const runID = entry && this.supervision.terminalRun(entry);
+    return this.#seenForRun(id, user, runID);
+  }
+  #seenForRun(id: string, user: string, runID?: string): number {
     return runID
       ? this.stores.seen.runTerminal(user, id, runID)
       : this.#seen.get(user)?.get(id) ?? 0;
@@ -242,17 +358,14 @@ export class InboxFeature implements FrameSource {
       for (const id of task.sessions) ids.add(id);
       if (task.reopenSession && !task.closed) ids.add(task.reopenSession);
     }
-    for (
-      const scope of this.summaries.values.get(directory)?.scopes ?? [directory]
-    ) {
+    const scopes = this.summaries.values.get(directory)?.scopes ?? [directory];
+    for (const scope of scopes) {
       for (const id of this.#terminalSource?.owners(scope) ?? []) {
         if (!this.index.getMetadata(id)?.deleted) ids.add(id);
       }
     }
     for (
-      const entry
-        of (this.summaries.values.get(directory)?.scopes ?? [directory])
-          .flatMap((scope) => this.index.catalog(scope))
+      const entry of scopes.flatMap((scope) => this.index.catalog(scope))
     ) {
       if (entry.deleted) continue;
       if (
@@ -297,9 +410,11 @@ export class InboxFeature implements FrameSource {
       finish: (id) => this.#finishes.get(id),
       flush: () => this.#publication.flush(),
       get: (view, leased) => this.get(view, leased),
+      socketSnapshot: (value) => this.#publication.socketSnapshot(value),
       listen: (listener) => this.listen(listener),
       keys: (view) => this.keys(view),
-      hydrate: this.hydrate && ((ids, signal) => this.hydrate!(ids, signal)),
+      hydrate: this.hydrate &&
+        ((ids, signal, selected) => this.hydrate!(ids, signal, selected)),
     });
   }
   #publication = new InboxPublisher({
@@ -314,7 +429,9 @@ export class InboxFeature implements FrameSource {
   });
   #stops: (() => void)[] = [];
   #projects = new Map<string, ProjectRecord>();
+  #stagedProjects = new Map<string, ProjectRecord>();
   #projectRanks = new Map<string, Set<string>>();
+  #projectRankWaiters = new Map<string, Set<RankWaiter>>();
   #rankRetry: ReturnType<typeof setTimeout> | undefined;
   #rankRetryQueued = false;
   #tasks = new Map<string, TaskRecord>();
@@ -353,6 +470,12 @@ export class InboxFeature implements FrameSource {
   #seen = new Map<string, Map<string, number>>();
   #opened = new Map<string, Map<string, number | null>>();
   #finishes = new Map<string, number>();
+  #transcriptMarkListeners = new Set<() => void>();
+  #recordFinish(id: string, time: number): void {
+    const previous = this.#finishes.get(id);
+    if (previous !== undefined && previous >= time) return;
+    this.#finishes.set(id, time);
+  }
   readonly supervision: SessionSupervision;
   #terminalSource?: Pick<
     TerminalTracking,
@@ -381,14 +504,24 @@ export class InboxFeature implements FrameSource {
         while (
           this.#dependencyOwners.size && !this.#closed && !signal.aborted
         ) {
-          const ids = [...this.#dependencyOwners].slice(
-            0,
-            this.snapshotRows ?? 128,
-          );
-          for (const id of ids) this.#dependencyOwners.delete(id);
-          const missing = ids.filter((id) =>
-            !this.index.getMetadata(id) && source.counts.sessions.has(id)
-          );
+          const batch = await runServingTurn(() => {
+            if (this.#closed) return;
+            const ids: string[] = [];
+            const missing: string[] = [];
+            for (const id of this.#dependencyOwners) {
+              this.#dependencyOwners.delete(id);
+              ids.push(id);
+              if (
+                !this.index.getMetadata(id) && source.counts.sessions.has(id)
+              ) {
+                missing.push(id);
+              }
+              if (ids.length >= (this.snapshotRows ?? 128)) break;
+            }
+            return { ids, missing };
+          }, signal);
+          if (!batch) return;
+          const { ids, missing } = batch;
           if (missing.length) {
             try {
               await this.hydrate?.(missing, signal);
@@ -398,17 +531,14 @@ export class InboxFeature implements FrameSource {
               }
             }
           }
-          if (this.#closed || signal.aborted) {
-            return;
-          }
-          for (const id of ids) {
-            const entry = this.index.getMetadata(id);
-            if (entry) this.#observe(entry, entry);
-            this.summaries.mark(id);
-          }
-          if (this.#dependencyOwners.size) {
-            await new Promise<void>((resolve) => setTimeout(resolve, 0));
-          }
+          await runServingTurn(() => {
+            if (this.#closed) return;
+            for (const id of ids) {
+              const entry = this.index.getMetadata(id);
+              if (entry) this.#observe(entry, entry);
+              this.summaries.mark(id);
+            }
+          }, signal);
         }
       }).catch((cause) => {
         if (!this.#dependencyAbort.signal.aborted) {
@@ -446,6 +576,23 @@ export class InboxFeature implements FrameSource {
     const task = this.index.hierarchy.node(id)?.taskID;
     return !!this.#opened.get(this.user)?.has(id) &&
       (!task || !this.#tasks.get(task)?.closed);
+  }
+  /** The last committed Inbox finish still unseen by this principal. */
+  transcriptFinish(id: string, after: number): number | undefined {
+    const time = this.#finishes.get(id);
+    if (
+      time !== undefined && time > after &&
+      time > this.#seenTerminal(id, this.user)
+    ) {
+      return time;
+    }
+  }
+  observeTranscriptMarks(changed: () => void): () => void {
+    this.#transcriptMarkListeners.add(changed);
+    return () => this.#transcriptMarkListeners.delete(changed);
+  }
+  #notifyTranscriptMarks(): void {
+    for (const changed of this.#transcriptMarkListeners) changed();
   }
   sessionOpenMark(id: string): "open" | "closed" | "notOpened" {
     const task = this.index.hierarchy.node(id)?.taskID;
@@ -495,7 +642,8 @@ export class InboxFeature implements FrameSource {
     for (const key of removals) {
       this.#entityPublication.delete(key);
       if (key.startsWith(session)) {
-        this.#publication.settlement(key.slice(session.length));
+        const id = key.slice(session.length);
+        this.#publication.settlement(id);
       }
       this.#publication.capture("entities", key);
       this.#publication.queue(
@@ -513,6 +661,7 @@ export class InboxFeature implements FrameSource {
   readonly signing?: SigningFeature;
   #evidence?: ProjectEvidenceReconciler;
   #pendingReactivation = new Set<string>();
+  #notices = new Set<(frame: ServerFrame) => void>();
   constructor(
     readonly stores: InboxStores,
     readonly index: IndexStore,
@@ -525,11 +674,12 @@ export class InboxFeature implements FrameSource {
     readonly hydrate?: (
       ids: readonly string[],
       signal?: AbortSignal,
+      selected?: string,
     ) => Promise<void>,
     readonly discoveryProject?: (directory: string, active: boolean) => void,
     entityClock?: EntityStates["clock"],
     programContainers?: ProgramContainerRuntime,
-    requests?: import("@otk/store").Requests,
+    requests?: Parameters<typeof taskCreate>[5],
     evidence?: {
       read: ReadProjectEvidence;
       diagnostic: (error: unknown) => void;
@@ -544,8 +694,8 @@ export class InboxFeature implements FrameSource {
       requests,
       (ids, roots) => this.#taskProjection(ids, roots),
     );
-    this.supervision = new SessionSupervision((id) =>
-      index.projectInstance(id)
+    this.supervision = new SessionSupervision(
+      (id) => index.projectInstance(id),
     );
     this.states = new EntityStates(
       this.supervision,
@@ -566,7 +716,7 @@ export class InboxFeature implements FrameSource {
       stores.checkouts,
       index.defaultInstance,
     );
-    const order = new ProjectOrderStore(
+    const order = stores.order ?? new ProjectOrderStore(
       stores.projects.db,
       (user, retired, survivor, tx) => {
         this.programs?.mergeExecution(user, retired, survivor, tx);
@@ -574,6 +724,12 @@ export class InboxFeature implements FrameSource {
       },
     );
     this.projectOrder = new ProjectOrder(order, identityOwner);
+    this.#stops.push(this.projectOrder.listen((user) => {
+      if (user !== this.#user || user !== this.user) return;
+      for (const project of this.#stagedProjects.values()) {
+        this.#installSavedProject(project);
+      }
+    }));
     if (stores.programs) {
       const programs = this.programs = new ProjectPrograms(
         stores.programs,
@@ -622,7 +778,9 @@ export class InboxFeature implements FrameSource {
         index.observeInventory(() => programs.inventoryChanged()),
       );
       this.#stops.push(programs.listen((user) => {
-        if (user === this.#user) this.states.programs(programs.groups(user));
+        if (user === this.#user) {
+          this.states.programs(programs.groups(user));
+        }
       }));
     }
     this.#identity();
@@ -716,6 +874,9 @@ export class InboxFeature implements FrameSource {
     );
     this.#stops.push(
       index.batchPublications((apply) => this.states.publicationPacket(apply)),
+      index.batchStartupFinishes((entries) =>
+        this.#prepareCatalogFinishes(entries)
+      ),
       index.observeCatalogAdmission((entries) =>
         this.#admitCatalogFinishes(entries)
       ),
@@ -738,6 +899,7 @@ export class InboxFeature implements FrameSource {
         }
       }),
       index.observeRemoval((id) => {
+        this.supervision.forget(id);
         this.summaries.remove(id);
       }),
       index.observeAuthority((value, instance) => {
@@ -748,12 +910,17 @@ export class InboxFeature implements FrameSource {
           this.summaries.directoryAuthority(directory, authority, instance);
         },
       ),
-      index.observeSeeds((values, instance) => {
-        for (const entry of this.summaries.seed(values, instance)) {
-          this.index.hierarchy.entry(entry);
-          this.#observe(entry);
+      index.observeSeeds((values, instance, current) => {
+        if (current) {
+          return this.summaries.seedNative(
+            values,
+            instance,
+            current,
+            (affected) => this.#installSeedHierarchy(affected),
+            index.diagnostics,
+          );
         }
-        this.index.hierarchy.invalidate();
+        this.#installSeedHierarchy(this.summaries.seed(values, instance));
       }),
       index.observeProjectMetadata((project, source, instance) =>
         this.summaries.metadata(project, source, instance)
@@ -763,7 +930,6 @@ export class InboxFeature implements FrameSource {
         const pending = this.#projectRanks.get(change.user) ??
           new Set<string>();
         for (const project of change.upsert) {
-          pending.add(project.directory);
           const known = this.#policies.find((policy) =>
             policy.user === change.user &&
             policy.directory === project.directory
@@ -775,29 +941,38 @@ export class InboxFeature implements FrameSource {
               inactive: project.inactive,
             });}
           if (change.user === this.#user) {
-            this.#projects.set(project.directory, project);
-            this.#discoveryProject(project.directory);
-            this.#publication.capture("projects", project.directory);
+            if (this.#installSavedProject(project)) continue;
+          } else if (
+            this.projectOrder.committedDirectory(
+              change.user,
+              project.directory,
+            )
+          ) {
+            continue;
           }
+          pending.add(project.directory);
         }
         for (const directory of change.remove) {
+          pending.delete(directory);
           this.#policies = this.#policies.filter((p) =>
             p.user !== change.user || p.directory !== directory
           );
           if (change.user === this.#user) {
-            this.#projects.delete(directory);
-            this.#discoveryProject(directory);
+            this.#stagedProjects.delete(directory);
+            if (!this.#projects.delete(directory)) continue;
             this.#publication.capture("projects", directory);
             this.#publication.queue(`project:${directory}`, {
               op: "project.remove",
               directory,
             });
+            this.#discoveryProject(directory);
           }
         }
         if (pending.size) {
           this.#projectRanks.set(change.user, pending);
           this.#admitProjectRanks();
-        } else this.#summaryDirectories();
+        } else this.#projectRanks.delete(change.user);
+        if (change.remove.length) this.#summaryDirectories();
       }),
       stores.finishes.listen(({ session, time, terminal }) => {
         // A reentrant write can deliver a newer notification first.
@@ -806,7 +981,7 @@ export class InboxFeature implements FrameSource {
         ) {
           return;
         }
-        this.#finishes.set(session, time);
+        this.#recordFinish(session, time);
         this.summaries.mark(session);
         this.#publication.capture("finishes", session);
         this.#publication.queue(`finish:${session}`, {
@@ -814,6 +989,7 @@ export class InboxFeature implements FrameSource {
           sessionID: session,
           time,
         }, { sessionID: session });
+        this.#notifyTranscriptMarks();
       }),
       stores.seen.listen((change) => {
         const { user, session, time, terminal, opened, openedAt, runID } =
@@ -828,6 +1004,9 @@ export class InboxFeature implements FrameSource {
         }
         if (user === this.user) {
           this.summaries.mark(session);
+          if (!this.#unseen(session, user)) {
+            this.summaries.restoredFinish(session);
+          }
           if (!runID) {
             this.#publication.capture("seen", session);
             this.#publication.queue(`seen:${session}`, {
@@ -835,6 +1014,7 @@ export class InboxFeature implements FrameSource {
               sessionID: session,
               time,
             }, { sessionID: session });
+            this.#notifyTranscriptMarks();
           }
         }
       }),
@@ -843,7 +1023,8 @@ export class InboxFeature implements FrameSource {
         this.index.hierarchy.invalidate();
         const changedRoots = new Set<string>();
         for (const task of change.upsert) {
-          const before = this.#tasks.get(task.id)?.sessions ?? [];
+          const oldTask = this.#tasks.get(task.id);
+          const before = oldTask?.sessions ?? [];
           for (const id of before) {
             if (!task.sessions.includes(id)) changedRoots.add(id);
           }
@@ -953,13 +1134,34 @@ export class InboxFeature implements FrameSource {
   #summaryDirectories(): void {
     this.summaries.retain([...this.#projects.keys(), ...this.#discovered]);
   }
-  /** Committed rows are current immediately, but their ordered publications wait. */
+  /** Store acknowledgements and WAL bootstrap both use the committed rank gate. */
+  #installSavedProject(project: ProjectRecord, notify = true): boolean {
+    const { directory } = project;
+    if (!this.projectOrder.committedDirectory(this.#user, directory)) {
+      this.#stagedProjects.set(directory, project);
+      return false;
+    }
+    this.#stagedProjects.delete(directory);
+    this.#projects.set(directory, project);
+    // Construction will seed summaries from the initial projection itself.
+    if (notify && this.summaries) {
+      this.#publication.capture("projects", directory);
+      this.#publication.queue(`project:${directory}`, {
+        op: "project.upsert",
+        project,
+      });
+      this.#discoveryProject(directory);
+      this.summaries.ensure(directory);
+    }
+    return true;
+  }
   #admitProjectRanks(): void {
     if (this.#closed) return;
     for (const [user, directories] of this.#projectRanks) {
       try {
         this.projectOrder.admit(user, directories);
       } catch (error) {
+        this.#settleProjectRanks(user, directories, { error });
         if (!this.#rankRetryQueued && this.#rankRetry === undefined) {
           console.warn(
             "Project order admission failed; retaining committed rows",
@@ -968,17 +1170,8 @@ export class InboxFeature implements FrameSource {
         }
         continue;
       }
+      this.#settleProjectRanks(user, directories);
       this.#projectRanks.delete(user);
-      for (const directory of directories) {
-        const project = user === this.#user && this.#projects.get(directory);
-        if (project) {
-          this.#publication.queue(`project:${directory}`, {
-            op: "project.upsert",
-            project,
-          });
-        }
-        this.summaries.ensure(directory);
-      }
     }
     if (!this.#projectRanks.size) this.#summaryDirectories();
     else if (!this.#rankRetryQueued && this.#rankRetry === undefined) {
@@ -994,6 +1187,125 @@ export class InboxFeature implements FrameSource {
       });
     }
   }
+  #settleProjectRanks(
+    user: string,
+    directories: Iterable<string>,
+    failure?: RankFailure,
+  ): void {
+    for (const directory of directories) {
+      const key = JSON.stringify([user, directory]);
+      const waiters = this.#projectRankWaiters.get(key);
+      this.#projectRankWaiters.delete(key);
+      for (const settle of waiters ?? []) settle(failure);
+    }
+  }
+
+  /** Join the first admission attempt triggered by the save, even in direct
+   * composition where the committed-store listener runs before save returns. */
+  async #saveProjectAndRank(
+    ctx: RpcContext,
+    principal: string,
+    directory: string,
+  ): Promise<void> {
+    const execution = ctx.execution;
+    execution?.signal.throwIfAborted();
+    const key = JSON.stringify([principal, directory]);
+    const attempt = Promise.withResolvers<RankFailure | undefined>();
+    const waiters = this.#projectRankWaiters.get(key) ?? new Set<RankWaiter>();
+    const abort = () => attempt.resolve({ error: execution?.signal.reason });
+    waiters.add(attempt.resolve);
+    this.#projectRankWaiters.set(key, waiters);
+    execution?.signal.addEventListener("abort", abort, { once: true });
+    try {
+      this.stores.projects.activate(principal, directory);
+      execution?.signal.throwIfAborted();
+      if (this.#projectRankWaiters.get(key) === waiters) {
+        // Recovery can find an already-saved row. Its idempotent activation
+        // emits no store notification, so join/requeue that key explicitly.
+        if (this.projectOrder.committedDirectory(principal, directory)) {
+          this.#settleProjectRanks(principal, [directory]);
+        } else {
+          const pending = this.#projectRanks.get(principal) ??
+            new Set<string>();
+          pending.add(directory);
+          this.#projectRanks.set(principal, pending);
+          this.#admitProjectRanks();
+        }
+      }
+      const failure = await attempt.promise;
+      if (failure) {
+        const { error } = failure;
+        if (
+          this.#closed || isCancellation(error) || storageProblem(error)
+        ) throw error;
+        // Retrying the add would create another native session. Only the
+        // independent saved-project admission should retry this rank write.
+        throw new ExecutionFailure({
+          code: "action.rejected",
+          retry: "none",
+          facts: {
+            outcome: "rejected",
+            reason:
+              "The project was saved, but its order could not be saved. OTK will retry its order automatically.",
+          },
+        }, error);
+      }
+    } finally {
+      execution?.signal.removeEventListener("abort", abort);
+      waiters.delete(attempt.resolve);
+      if (!waiters.size && this.#projectRankWaiters.get(key) === waiters) {
+        this.#projectRankWaiters.delete(key);
+      }
+    }
+  }
+  async #prepareOpenedWrite(
+    ctx: RpcContext,
+    sessionID: string,
+    opened: boolean,
+    task?: TaskOpenWitness,
+  ): Promise<OpenedWrite> {
+    const hierarchy = this.index.hierarchy;
+    const input: OpenedWrite = { sessionID, opened };
+    const before = opened ? hierarchy.node(sessionID)?.membership : undefined;
+    const taskRevision = this.#publication.taskRevision;
+    const legacy = !task && before?.kind === "assigned"
+      ? this.#tasks.get(before.taskID)
+      : undefined;
+    // Old peers cannot send the interaction's witness. Capture the known task
+    // before giving up the serving turn, never from a later visibility epoch.
+    const captured = task ?? (legacy && {
+      id: legacy.id,
+      closeRevision: legacy.closeRevision ?? 0,
+    });
+    await ctx.sessionDirectory(sessionID);
+    if (!opened) return input;
+    if (hierarchy.node(sessionID)?.ancestry !== "complete") {
+      await prepareTaskHierarchy(ctx, this.index, sessionID);
+    }
+    const member = hierarchy.node(sessionID)?.membership;
+    if (member?.kind === "assigned") {
+      // If only ancestry was missing for an old peer, the resolution can use
+      // the unchanged task projection, not one revised while it waited.
+      const unchanged = !captured && (!before || before.kind === "pending") &&
+          taskRevision === this.#publication.taskRevision
+        ? this.#tasks.get(member.taskID)
+        : undefined;
+      const witness = captured ?? (unchanged && {
+        id: unchanged.id,
+        closeRevision: unchanged.closeRevision ?? 0,
+      });
+      if (witness?.id === member.taskID) {
+        input.proof = { root: member.rootID, task: witness };
+      }
+    } else if (
+      member?.kind === "unassigned" && !captured &&
+      before?.kind !== "assigned"
+    ) {
+      input.proof = { root: member.rootID };
+    }
+    return input;
+  }
+
   #recordOpened(
     user: string,
     session: string,
@@ -1009,22 +1321,32 @@ export class InboxFeature implements FrameSource {
     const user = this.user;
     if (user === this.#user) return;
     this.stores.projects.materialize(user);
-    this.#user = user;
-    this.#projects = new Map(
-      this.stores.projects.list(user).map((
-        project,
-      ) => [project.directory, project]),
-    );
-    this.projectOrder.admit(user, [
+    this.#selectPrincipal(user);
+    this.projectOrder.admit(user, this.#principalDirectories());
+    this.programs?.identityChanged(user);
+    this.#refreshPrincipal(user);
+  }
+  #principalDirectories(): string[] {
+    return [
       ...this.#projects.keys(),
+      ...this.#stagedProjects.keys(),
       ...this.#discovered,
       ...this.summaries?.values.keys() ?? [],
-    ]);
+    ];
+  }
+  #selectPrincipal(user: string): void {
+    this.#user = user;
+    this.#projects = new Map();
+    this.#stagedProjects.clear();
+    for (const project of this.stores.projects.list(user)) {
+      this.#installSavedProject(project, false);
+    }
     this.#publication.reset();
     this.#entityPublication.clear();
     this.states.reset();
+  }
+  #refreshPrincipal(user: string): void {
     if (this.programs) {
-      this.programs.identityChanged(user);
       this.states.programs(this.programs.groups(user));
     }
     for (const target of this.#operation?.targets() ?? []) {
@@ -1042,9 +1364,7 @@ export class InboxFeature implements FrameSource {
       ) => [...this.#listedTasks(read())]),
     );
     return {
-      projects: [...this.#projects.values()].sort((a, b) =>
-        a.directory.localeCompare(b.directory)
-      ).map((p) => ({ ...p })),
+      ...this.#publication.shared(),
       tasks: [
         ...(view
           ? directory ? this.#projectTasks(directory, leased) : []
@@ -1052,7 +1372,7 @@ export class InboxFeature implements FrameSource {
       ].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)).map((
         t,
       ) => ({ ...t, sessions: [...t.sessions] })),
-      seen: Object.fromEntries(
+      seen: inboxSnapshotRecord(
         leased
           ? [...leased].flatMap((id) => {
             const time = this.#seen.get(this.user)?.get(id);
@@ -1060,7 +1380,7 @@ export class InboxFeature implements FrameSource {
           })
           : this.#seen.get(this.user) ?? [],
       ),
-      finishes: Object.fromEntries(
+      finishes: inboxSnapshotRecord(
         leased
           ? [...leased].flatMap((id) => {
             const time = this.#finishes.get(id);
@@ -1069,7 +1389,7 @@ export class InboxFeature implements FrameSource {
           : this.#finishes,
       ),
       // Aggregates and retained sessions share the view's revision fence.
-      entities: Object.fromEntries(
+      entities: inboxSnapshotRecord(
         leased
           ? [
             ...[
@@ -1098,10 +1418,6 @@ export class InboxFeature implements FrameSource {
             value.kind !== "task" || taskStates.has(value.id)
           ),
       ),
-      pathTemplates: [...this.#templates],
-      discovered: [...this.#discovered],
-      summaries: Object.fromEntries(this.summaries.values),
-      ...(this.#discoveryError ? { discoveryError: this.#discoveryError } : {}),
     };
   }
   baseline(signal?: AbortSignal): Promise<InboxBaseline> {
@@ -1124,11 +1440,24 @@ export class InboxFeature implements FrameSource {
     return { t: "inbox.snapshot", ...await this.baseline(signal) };
   }
   listen(listener: (frame: ServerFrame) => void): () => void {
-    return this.#publication.listen(listener);
+    const stop = this.#publication.listen(listener);
+    this.#notices.add(listener);
+    return () => {
+      stop();
+      this.#notices.delete(listener);
+    };
   }
   close(): void {
+    if (this.#closed) return;
     this.#closed = true;
+    this.#transcriptMarkListeners.clear();
     clearTimeout(this.#rankRetry);
+    const cancelled = { error: new DOMException("Inbox closed", "AbortError") };
+    for (const waiters of this.#projectRankWaiters.values()) {
+      for (const settle of waiters) settle(cancelled);
+    }
+    this.#projectRankWaiters.clear();
+    this.#stagedProjects.clear();
     this.#projectRanks.clear();
     this.#pendingReactivation.clear();
     this.#dependencyAbort.abort();
@@ -1139,6 +1468,7 @@ export class InboxFeature implements FrameSource {
     this.projectOrder.close();
     for (const stop of this.#stops.splice(0)) stop();
     this.#publication.clearListeners();
+    this.#notices.clear();
   }
   #newFinish(entry: IndexMetadata): number | undefined {
     const terminal = entry.activity?.terminal;
@@ -1149,7 +1479,27 @@ export class InboxFeature implements FrameSource {
       return terminal;
     }
   }
+  #installSeedHierarchy(entries: readonly IndexMetadata[]): void {
+    for (const entry of entries) {
+      this.index.hierarchy.entry(entry);
+      this.#observe(entry);
+    }
+    this.index.hierarchy.invalidate();
+  }
   #admitCatalogFinishes(entries: readonly IndexMetadata[]): void {
+    const prepare = this.#prepareCatalogFinishes(entries);
+    if (!prepare) return;
+    try {
+      this.stores.finishes.db.write(prepare);
+    } catch (error) {
+      if (!(error instanceof StorageFailure)) throw error;
+      // Leave tokens unchanged. The normal row observer reports the failure
+      // after installing the row, which storage recovery can then replay.
+    }
+  }
+  #prepareCatalogFinishes(
+    entries: readonly IndexMetadata[],
+  ): ((tx: StoreWrite) => void) | undefined {
     const finishes = new Map<string, number>();
     for (const entry of entries) {
       const terminal = this.#newFinish(entry);
@@ -1159,24 +1509,15 @@ export class InboxFeature implements FrameSource {
     }
     if (!finishes.size) return;
     const store = this.stores.finishes;
-    try {
-      store.db.write((tx) => {
-        // Expose the committed packet before calling any per-key listener.
-        store.db.afterCommit(tx, () => {
-          for (const [id, terminal] of finishes) {
-            this.#finishes.set(
-              id,
-              Math.max(terminal, this.#finishes.get(id) ?? 0),
-            );
-          }
-        });
-        for (const [id, terminal] of finishes) store.observe(id, terminal, tx);
+    return (tx) => {
+      // Expose the committed packet before calling any per-key listener.
+      store.db.afterCommit(tx, () => {
+        for (const [id, terminal] of finishes) {
+          this.#recordFinish(id, terminal);
+        }
       });
-    } catch (error) {
-      if (!(error instanceof StorageFailure)) throw error;
-      // Leave tokens unchanged. The normal row observer reports the failure
-      // after installing the row, which storage recovery can then replay.
-    }
+      for (const [id, terminal] of finishes) store.observe(id, terminal, tx);
+    };
   }
   #observe(
     entry: IndexMetadata,
@@ -1184,18 +1525,23 @@ export class InboxFeature implements FrameSource {
     tx?: StoreWrite,
   ): void {
     const s = this.stores;
+    this.summaries.restoredFinish(entry.id);
     this.#bindLegacyTerminal(entry, tx);
     const terminal = this.#newFinish(entry);
-    if (terminal !== undefined) s.finishes.observe(entry.id, terminal, tx);
+    if (terminal !== undefined) {
+      s.finishes.observe(entry.id, terminal, tx);
+    }
     const supervision = this.states.session(
       entry,
       this.#seenTerminal(entry.id, this.user),
       this.#finishes.get(entry.id),
     );
     if (
-      previous && this.supervision.newAttention(entry, previous, supervision)
+      previous &&
+      this.supervision.newAttention(entry, previous, supervision)
     ) {
-      const id = this.index.hierarchy.node(entry.id)?.taskID;
+      const node = this.index.hierarchy.node(entry.id);
+      const id = node?.taskID;
       const task = id ? this.#tasks.get(id) : undefined;
       if (task?.closed) {
         const reopen = () => {
@@ -1246,21 +1592,42 @@ export class InboxFeature implements FrameSource {
     active: boolean,
     tx?: StoreWrite,
   ): void {
+    const targets = this.#reactivationTargets(
+      entry,
+      active,
+      tx ? this.stores.projects.policies() : this.#policies,
+    );
+    for (const { user, directory } of targets) {
+      this.stores.projects.reactivate(user, directory, tx);
+    }
+  }
+  #reactivationTargets(
+    entry: IndexMetadata,
+    active: boolean,
+    policies: readonly { user: string; directory: string; inactive: boolean }[],
+    terminal?: number,
+  ): { user: string; directory: string }[] {
     // Joined writes have not published their policy changes yet. Revalidate
     // against that transaction's current rows, using the same activity owner.
     const leaf = this.summaries.sessionLeaf(entry);
     const context = this.summaries.context(leaf);
     // A clone's old root policy remains stored for a later split. Its activity
     // already lifts the group's presentation via the shared entity rollup.
-    const s = this.stores;
+    const targets: { user: string; directory: string }[] = [];
     this.#pendingReactivation.delete(entry.id);
-    for (const project of tx ? s.projects.policies() : this.#policies) {
+    for (const project of policies) {
       if (
         !entry.deleted &&
         (project.directory === leaf || project.directory === context ||
           project.directory === entry.directory) &&
         project.inactive &&
-        (active || this.#unseen(entry.id, project.user))
+        (active ||
+          (terminal === undefined
+            ? this.#unseen(entry.id, project.user)
+            : this.supervision.observeNative(
+              entry,
+              this.#seenForRun(entry.id, project.user, entry.activity?.runID),
+            ).unseen === true))
       ) {
         const action = savedProjectReactivation(
           this.#evidence?.state(leaf) ?? "known",
@@ -1268,17 +1635,24 @@ export class InboxFeature implements FrameSource {
         );
         if (action === "defer") this.#pendingReactivation.add(entry.id);
         else if (action === "reactivate") {
-          s.projects.reactivate(project.user, project.directory, tx);
+          targets.push({ user: project.user, directory: project.directory });
         }
       }
     }
+    return targets;
   }
-  #bindLegacyTerminal(entry: IndexMetadata, tx?: StoreWrite): void {
+  #legacyTerminal(
+    entry: IndexMetadata,
+  ): { terminal: number; runID: string } | undefined {
     const evidence = entry.activity, proof = evidence?.legacyAcknowledgement;
     if (
-      entry.deleted || !proof || evidence?.terminalOrigin !== "historical" ||
-      proof.terminal !== evidence.terminal || proof.runID !== evidence.runID
-    ) return;
+      !entry.deleted && proof && evidence?.terminalOrigin === "historical" &&
+      proof.terminal === evidence.terminal && proof.runID === evidence.runID
+    ) return proof;
+  }
+  #bindLegacyTerminal(entry: IndexMetadata, tx?: StoreWrite): void {
+    const proof = this.#legacyTerminal(entry);
+    if (!proof) return;
     if (
       tx ||
       [...this.#seen.values()].some((marks) =>
@@ -1295,11 +1669,7 @@ export class InboxFeature implements FrameSource {
   }
   /** Creation and successful action bookkeeping share the persisted project owner. */
   activate(directory: string, tx?: StoreWrite): void {
-    const project = this.stores.projects.find(this.user, directory);
-    if (!project) this.stores.projects.add(this.user, directory, tx);
-    else if (project.inactive) {
-      this.stores.projects.inactive(this.user, directory, false, tx);
-    }
+    this.stores.projects.activate(this.user, directory, tx);
   }
   async #scan(): Promise<void> {
     const version = ++this.#scanVersion;
@@ -1332,27 +1702,24 @@ export class InboxFeature implements FrameSource {
   }
   async #validateAcknowledgement(
     ctx: RpcContext,
-    entries: readonly { session: string; terminal: number; runID?: string }[],
+    entries: readonly SeenEntry[],
   ): Promise<void> {
     await ctx.sessionDirectories(
-      entries.flatMap(({ session }) =>
-        this.index.getMetadata(session)?.deleted ? [] : [session]
+      entries.flatMap(({ sessionID }) =>
+        this.index.getMetadata(sessionID)?.deleted ? [] : [sessionID]
       ),
     );
     if (
-      entries.some(({ session, terminal, runID }) =>
-        terminal > (this.#finishes.get(session) ?? 0) ||
+      entries.some(({ sessionID, terminal, runID }) =>
+        terminal > (this.#finishes.get(sessionID) ?? 0) ||
         (!!runID && terminal <= 0)
       )
     ) throw new HarnessError("params", "Terminal token was not published");
   }
 
-  #acknowledge(
-    principal: string,
-    entries: readonly { session: string; terminal: number; runID?: string }[],
-    tx: StoreWrite,
-  ): number[] {
-    return this.stores.seen.acknowledgeMany(principal, entries, tx);
+  /** The originating view gets an echo only after its open mark is installed. */
+  publishOpened(principal: string, echo: OpenedEcho): void {
+    if (principal === this.user) this.#publication.opened(echo);
   }
 
   #requireAcknowledgementProjection(principal: string): void {
@@ -1361,24 +1728,40 @@ export class InboxFeature implements FrameSource {
     }
   }
 
+  async #completeAddedProject(ctx: RpcContext, session: ContentSession) {
+    if (session.parentID) {
+      throw new HarnessError(
+        "params",
+        "Created session does not match the captured task",
+      );
+    }
+    const execution = ctx.execution;
+    const { directory } = session;
+    const principal = execution?.principal ?? this.user;
+    const needsRank = !this.projectOrder.committedDirectory(
+      principal,
+      directory,
+    );
+    if (needsRank) {
+      const ready = this.#saveProjectAndRank(ctx, principal, directory);
+      await (execution?.wait?.(ready) ?? ready);
+    }
+    const { projects, tasks, seen } = this.stores;
+    function place(tx: StoreWrite) {
+      tasks.create(directory, session.title || "New task", [session.id], tx);
+      seen.setOpened(principal, session.id, true, tx);
+      if (!needsRank) projects.activate(principal, directory, tx);
+      return { ...projects.get(principal, directory), sessionID: session.id };
+    }
+    return execution
+      ? execution.local(place, projectSessionReceipt.encode)
+      : ctx.directStore().write(place);
+  }
+
   register(rpc: RpcRegistry): void {
     this.taskCreation.register(rpc);
     this.signing?.register(rpc);
     const s = this.stores, user = () => this.user;
-    const added = (ctx: RpcContext, session: ContentSession) => {
-      const run = (tx: StoreWrite) => {
-        this.taskCreation.placeSession(ctx, session, {
-          directory: session.directory,
-        }, tx);
-        return {
-          ...s.projects.get(user(), session.directory),
-          sessionID: session.id,
-        };
-      };
-      return ctx.execution
-        ? ctx.execution.local(run, projectSessionReceipt.encode)
-        : ctx.store.write(run);
-    };
     const strings = (p: Record<string, unknown>, name: string): string[] => {
       const values = p[name];
       if (
@@ -1398,7 +1781,13 @@ export class InboxFeature implements FrameSource {
     rpc.register("projects.list", {
       execution: readExecution(() => ({ resource: "projects" })),
       params: () => undefined,
-      handler: () => s.projects.list(user()),
+      handler: () => {
+        this.#identity();
+        // The roster uses acknowledged rank, not unranked saved rows.
+        return [...this.#projects.values()].sort((a, b) =>
+          a.directory === b.directory ? 0 : a.directory < b.directory ? -1 : 1
+        ).map((project) => ({ ...project }));
+      },
     });
     const savedOrder = () => {
       const order = this.projectOrder.frame(user());
@@ -1448,7 +1837,7 @@ export class InboxFeature implements FrameSource {
           receipt.kind === createdReceipt.kind
             ? createdReceipt.validate(receipt)
             : projectSessionReceipt.validate(receipt),
-        recover: (ctx, record, execution) => {
+        recover: async (ctx, record, execution) => {
           if (record.receipt_kind === projectSessionReceipt.kind) {
             const value = projectSessionReceipt.restore(record);
             requireSessionSource(receiptTarget(ctx, record), value.sessionID);
@@ -1466,7 +1855,7 @@ export class InboxFeature implements FrameSource {
             );
             return Promise.resolve({
               state: "complete",
-              result: added(
+              result: await this.#completeAddedProject(
                 { ...ctx, execution },
                 value,
               ),
@@ -1496,7 +1885,7 @@ export class InboxFeature implements FrameSource {
             ) => admitCreated(target, value)),
           createdReceipt,
         );
-        return added(ctx, session);
+        return this.#completeAddedProject(ctx, session);
       },
     });
     rpc.register("projects.inactive", {
@@ -1606,12 +1995,12 @@ export class InboxFeature implements FrameSource {
         const matching = value?.terminal === terminal && value?.runID === runID;
         const entries = (runID || value?.runID) && !matching
           ? []
-          : [{ session: id, terminal, runID }];
+          : [{ sessionID: id, terminal, runID }];
         if (!entries.length) await ctx.sessionDirectory(id);
         await this.#validateAcknowledgement(ctx, entries);
         return localWrite(
           ctx,
-          (tx) => this.#acknowledge(principal, entries, tx)[0] ?? 0,
+          (tx) => acknowledgeSessions(s.seen, principal, entries, tx)[0] ?? 0,
           seenReceipt,
         );
       },
@@ -1628,24 +2017,38 @@ export class InboxFeature implements FrameSource {
         if (typeof p.opened !== "boolean") {
           throw new HarnessError("params", "Expected opened boolean");
         }
-        return { sessionID: sessionID(p)!, opened: p.opened };
+        return {
+          sessionID: sessionID(p)!,
+          opened: p.opened,
+          task: parseTaskOpenWitness(p.task),
+        };
       },
-      handler: async (ctx, { sessionID, opened }) => {
+      handler: async (ctx, { sessionID, opened, task }) => {
         const principal = ctx.execution?.principal ?? user();
-        await ctx.sessionDirectory(sessionID);
+        const input = await this.#prepareOpenedWrite(
+          ctx,
+          sessionID,
+          opened,
+          task,
+        );
         return localWrite(ctx, (tx) => {
-          s.seen.setOpened(principal, sessionID, opened, tx);
+          const result = writeSessionOpened(
+            s.tasks,
+            s.seen,
+            tx,
+            input,
+            principal,
+          );
           const request = ctx.execution?.key;
-          if (request) {
+          if (request && result === opened) {
             s.seen.db.afterCommit(tx, () => {
-              if (principal !== this.user) return;
-              this.#publication.opened({
+              this.publishOpened(principal, {
                 sessionID,
                 request: { clientID: request.clientID, key: request.key },
               });
             });
           }
-          return opened;
+          return result;
         }, openedReceipt);
       },
     });
@@ -1684,14 +2087,9 @@ export class InboxFeature implements FrameSource {
             }]
             : [];
         });
-        const entries = sessions.map(({ sessionID, terminal, runID }) => ({
-          session: sessionID,
-          terminal,
-          runID,
-        }));
-        await this.#validateAcknowledgement(ctx, entries);
+        await this.#validateAcknowledgement(ctx, sessions);
         return localWrite(ctx, (tx) => {
-          this.#acknowledge(principal, entries, tx);
+          acknowledgeSessions(s.seen, principal, sessions, tx);
           // D91: acknowledging a run is not closing the session.
           return { sessions };
         }, acknowledgeReceipt);

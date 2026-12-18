@@ -161,11 +161,12 @@ export function loadServiceConfig(
     loaded: string[] = [],
     envOverridden: string[] = [];
   const tree: Tree = {};
+  const leaves = schemaLeaves(schema);
   const defaults = read(sources.defaultsPath, true, errors);
   if (defaults) {
     layer(defaults, schema, tree, sources.defaultsPath, errors);
     loaded.push(sources.defaultsPath);
-    for (const [p] of schemaLeaves(schema)) {
+    for (const [p] of leaves) {
       if (get(defaults, p.split(".")) === undefined) {
         errors.push(`${p} (${envName(p)}): missing leaf in defaults`);
       }
@@ -196,15 +197,19 @@ export function loadServiceConfig(
     }
     if (errors.length) break;
   }
-  const leaves = new Map(schemaLeaves(schema));
+  const envLeaves = new Map(
+    leaves.map((leaf) => [envName(leaf[0]).toLowerCase(), leaf]),
+  );
   for (const [name, raw] of Object.entries(sources.env)) {
     if (!name.startsWith("OTK_") || name === "OTK_CONFIG") continue;
-    const p = name.slice(4).toLowerCase().replaceAll("_", "."),
-      type = leaves.get(p);
-    if (!type) {
+    // Match the suffix ignoring case, still accepting dots as separators.
+    const leaf = envLeaves.get(name.toLowerCase().replaceAll(".", "_"));
+    if (!leaf) {
+      const p = name.slice(4).toLowerCase().replaceAll("_", ".");
       errors.push(`${p} (${name}): unknown node or section`);
       continue;
     }
+    const [p, type] = leaf;
     const value = parseEnvValue(raw, type);
     if (value === undefined) errors.push(`${p} (${name}): expected ${type}`);
     else {

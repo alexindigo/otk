@@ -10,7 +10,10 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
   if (standalone && !standalone.capabilities.agents) return;
   rpc.register("agents.list", {
     legacyCapability: "agents",
-    execution: readExecution((p: { id: string }) => ({ sessionID: p.id })),
+    execution: readExecution(
+      (p: { id: string }) => ({ sessionID: p.id }),
+      true,
+    ),
     params: (p) => {
       if (p.primary !== undefined && typeof p.primary !== "boolean") {
         throw new HarnessError("params", "primary must be a boolean");

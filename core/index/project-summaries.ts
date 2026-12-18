@@ -11,8 +11,15 @@ import {
   type IdentityChange,
   nativeProjectKey,
   ProjectIdentity,
+  seedPreparationBudgetMs,
 } from "./project-identity.ts";
-import type { ProjectMetadata, ProjectSeed } from "@otk/harness";
+import {
+  type ProjectMetadata,
+  type ProjectSeed,
+  runServingTurn,
+} from "@otk/harness";
+import type { SectionObserver } from "../diagnostics.ts";
+import { beginSeedSlice } from "../startup-phases.ts";
 
 type SeedContributor = ProjectSeed & { instance: string };
 type Population = { count: number; times: Map<number, number>; last: number };
@@ -31,6 +38,38 @@ const cover = (a: Authority | undefined, b: Authority): Authority =>
     : a === "stale" || b === "stale"
     ? "stale"
     : "current";
+
+function runProjectProjection<T>(work: Generator<void, T, void>): T {
+  let step = work.next();
+  while (!step.done) step = work.next();
+  return step.value;
+}
+
+export async function publishProjectSlices<T>(
+  work: Generator<void, T, void>,
+  current: () => boolean,
+  section?: SectionObserver,
+): Promise<T | undefined> {
+  while (current()) {
+    const slice = await runServingTurn(function installProjectSlice() {
+      if (!current()) return;
+      const end = section &&
+        beginSeedSlice(section, "install", seedPreparationBudgetMs);
+      const deadline = performance.now() + seedPreparationBudgetMs;
+      try {
+        for (let rows = 0; rows < 128; rows++) {
+          const step = work.next();
+          if (step.done) return step;
+          if (performance.now() >= deadline) break;
+        }
+        return "more" as const;
+      } finally {
+        end?.();
+      }
+    });
+    if (slice !== "more") return slice?.value;
+  }
+}
 
 /** Scalar, keyed project owner. It never reads native APIs, digests or usage. */
 export class ProjectSummaries {
@@ -121,11 +160,76 @@ export class ProjectSummaries {
     values: readonly ProjectSeed[],
     instance = this.identity.legacyInstance,
   ): readonly IndexMetadata[] {
+    return this.#installSeeds(
+      values,
+      instance,
+      () => this.identity.learn(values, instance),
+    );
+  }
+
+  /** Scope work to the producer's lifetime. Retry only when a real identity
+   * change invalidates the candidate, not on a fixed retry count. */
+  async seedNative(
+    values: readonly ProjectSeed[],
+    instance: string,
+    current: () => boolean,
+    publishHierarchy: (entries: readonly IndexMetadata[]) => void,
+    section?: SectionObserver,
+  ): Promise<void> {
+    while (current()) {
+      const plan = await this.identity.prepareLearn(values, instance, {
+        current,
+        startSlice: section &&
+          (() => beginSeedSlice(section, "prepare", seedPreparationBudgetMs)),
+      });
+      if (!plan || !this.identity.isPreparedLearnCurrent(plan)) continue;
+      const installed = await runServingTurn(() => {
+        if (!current() || !this.identity.isPreparedLearnCurrent(plan)) {
+          return false;
+        }
+        const endSlice = section &&
+          beginSeedSlice(section, "install", seedPreparationBudgetMs);
+        try {
+          const affected = this.#installSeeds(
+            values,
+            instance,
+            () => this.identity.finishPreparedLearn(plan),
+          );
+          publishHierarchy(affected);
+        } finally {
+          endSlice?.();
+        }
+        return true;
+      });
+      if (installed) return;
+    }
+  }
+
+  #installSeeds(
+    values: readonly ProjectSeed[],
+    instance: string,
+    learn: () => IdentityChange,
+  ): readonly IndexMetadata[] {
     const dirty = new Set(
       values.map((value) => this.#seedLeaf({ ...value, instance })),
     );
-    const change = this.identity.learn(values, instance);
-    this.#seeded.add(instance);
+    return runProjectProjection(
+      this.installAcknowledgedSeeds(values, instance, learn(), dirty),
+    );
+  }
+
+  /** Contribute acknowledged checkouts in bounded turns. Native authority is
+   * downstream of the complete projection, not of the SQLite acknowledgement. */
+  *installAcknowledgedSeeds(
+    values: readonly ProjectSeed[],
+    instance: string,
+    change: IdentityChange,
+    dirty: Set<string>,
+    acceptedInventory = true,
+  ): Generator<void, readonly IndexMetadata[], void> {
+    const topologyChanged = change.repos.size > 0 ||
+      change.directories.size > 0;
+    if (acceptedInventory) this.#seeded.add(instance);
     for (const value of values) {
       const scope = nativeProjectKey(instance, value.directory);
       const previous = this.#seeds.get(scope);
@@ -148,7 +252,7 @@ export class ProjectSummaries {
         value.nativeProject &&
         previous.nativeProject.topology === value.nativeProject.topology &&
         previous.nativeProject.updated > value.nativeProject.updated;
-      this.#seeds.set(scope, {
+      const contributor = {
         ...value,
         instance,
         ...(newer
@@ -158,14 +262,36 @@ export class ProjectSummaries {
           }
           : {}),
         hasSessions: value.hasSessions ?? previous?.hasSessions,
-      });
+      };
+      this.#seeds.set(scope, contributor);
+      if (!topologyChanged) this.#indexSeed(scope, contributor);
+      yield;
     }
-    const affected = this.#reconcile(change, dirty);
-    for (const seed of values) dirty.add(this.#seedLeaf({ ...seed, instance }));
+    const affected = topologyChanged
+      ? yield* this.#reconcileSteps(change, dirty)
+      : [];
+    for (const seed of values) {
+      dirty.add(this.#seedLeaf({ ...seed, instance }));
+      yield;
+    }
     this.admit?.(dirty, change.directories);
-    this.#flush(dirty);
-    this.retain(this.#known);
+    yield* this.#flushSteps(dirty);
+    // Replacing contributors in the same leaves cannot change retention.
+    // Republishing the whole roster here would charge unrelated projects to
+    // every native inventory refresh.
+    if (topologyChanged) yield* this.#retainSteps(this.#known);
     return affected;
+  }
+
+  #indexSeed(
+    scope: string,
+    seed: SeedContributor,
+    leaves = this.#leafSeeds,
+  ): void {
+    const directory = this.#seedLeaf(seed);
+    const seeds = leaves.get(directory) ?? new Map();
+    seeds.set(scope, seed);
+    leaves.set(directory, seeds);
   }
   /** Replace presentation in place. Identity, population and attention do not change. */
   metadata(
@@ -207,14 +333,29 @@ export class ProjectSummaries {
   }
   /** Both native seeds and recorded roots revise the same shared projection. */
   #reconcile(change: IdentityChange, dirty: Set<string>): IndexMetadata[] {
-    for (const directory of change.directories) dirty.add(directory);
-    const affected = new Set(
-      [...change.repos].flatMap((
-        repo,
-      ) => [...this.#repoSessions.get(repo) ?? []]),
-    );
+    return runProjectProjection(this.#reconcileSteps(change, dirty));
+  }
+  *#reconcileSteps(
+    change: IdentityChange,
+    dirty: Set<string>,
+  ): Generator<void, IndexMetadata[], void> {
+    for (const directory of change.directories) {
+      dirty.add(directory);
+      yield;
+    }
+    const affected = new Set<string>();
+    for (const repo of change.repos) {
+      for (const id of this.#repoSessions.get(repo) ?? []) {
+        affected.add(id);
+        yield;
+      }
+    }
+    const entries: IndexMetadata[] = [];
     for (const id of affected) {
-      const row = this.#sessions.get(id)!;
+      yield;
+      const row = this.#sessions.get(id);
+      if (!row) continue;
+      entries.push(row.entry);
       const leaf = this.sessionLeaf(row.entry);
       if (leaf === row.leaf) continue;
       this.#contribute(row.entry, -1, row.leaf, row.instance);
@@ -233,54 +374,69 @@ export class ProjectSummaries {
           dirty.add(leaf);
           dirty.add(next);
         }
+        yield;
       }
     }
-    this.#topology.clear();
-    for (const topology of this.identity.topologies()) {
-      this.#topology.set(topology.leafDirectory, topology);
+    const nextTopology = new Map<string, ProjectTopology>();
+    for (const topology of this.identity.topologySteps()) {
+      if (topology) nextTopology.set(topology.leafDirectory, topology);
+      yield;
     }
-    this.#leafSeeds.clear();
+    const nextSeeds = new Map<string, Map<string, SeedContributor>>();
     for (const [scope, seed] of this.#seeds) {
-      const directory = this.#seedLeaf(seed);
-      const seeds = this.#leafSeeds.get(directory) ?? new Map();
-      seeds.set(scope, seed);
-      this.#leafSeeds.set(directory, seeds);
+      this.#indexSeed(scope, seed, nextSeeds);
+      yield;
     }
-    this.#leaves.clear();
-    for (const topology of this.#topology.values()) {
-      const leaves = this.#leaves.get(topology.canonicalRoot) ?? new Set();
+    const nextLeaves = new Map<string, Set<string>>();
+    for (const topology of nextTopology.values()) {
+      const leaves = nextLeaves.get(topology.canonicalRoot) ?? new Set();
       leaves.add(topology.leafDirectory);
-      this.#leaves.set(topology.canonicalRoot, leaves);
+      nextLeaves.set(topology.canonicalRoot, leaves);
       // An unknown repository is a placement, never a fabricated project row.
       if (
         topology.canonicalRoot !== UNKNOWN_REPOSITORY &&
-        !this.#topology.has(topology.canonicalRoot)
+        !nextTopology.has(topology.canonicalRoot)
       ) {
-        this.#topology.set(topology.canonicalRoot, {
+        nextTopology.set(topology.canonicalRoot, {
           ...topology,
           leafDirectory: topology.canonicalRoot,
           parentDirectory: undefined,
         });
       }
+      yield;
     }
-    this.#retained = new Set(
-      [...this.#known].map((directory) => this.leaf(directory)),
-    );
+    this.#topology = nextTopology;
+    this.#leafSeeds = nextSeeds;
+    this.#leaves = nextLeaves;
+    const retained = new Set<string>();
+    for (const directory of this.#known) {
+      retained.add(this.leaf(directory));
+      yield;
+    }
+    this.#retained = retained;
     for (const directory of this.#reconcileTerminals()) dirty.add(directory);
-    return [...affected].map((id) => this.#sessions.get(id)!.entry);
+    return entries;
   }
   #flush(dirty: Set<string>): void {
+    runProjectProjection(this.#flushSteps(dirty));
+  }
+  *#flushSteps(dirty: Set<string>): Generator<void, void, void> {
     for (const directory of dirty) {
       const parent = this.#topology.get(directory)?.parentDirectory;
       if (parent) dirty.add(parent);
+      yield;
     }
     for (const directory of dirty) {
       if (!this.#projects.has(directory)) {
         this.#projects.set(directory, new Map());
       }
       this.#update(directory, false);
+      yield;
     }
-    for (const directory of dirty) this.#publish(directory);
+    for (const directory of dirty) {
+      this.#publish(directory);
+      yield;
+    }
   }
   /** Status and unseen counts belong to this owner; summaries place members. */
   readonly states: EntityStates;
@@ -329,12 +485,23 @@ export class ProjectSummaries {
     return affected;
   }
   retain(directories: Iterable<string>): void {
-    this.#known = new Set(directories);
-    this.#retained = new Set(
-      [...this.#known].map((directory) => this.leaf(directory)),
-    );
-    for (const directory of this.#known) this.ensure(directory);
+    runProjectProjection(this.#retainSteps(directories));
+  }
+  *#retainSteps(directories: Iterable<string>): Generator<void, void, void> {
+    const known = new Set<string>(), retained = new Set<string>();
+    for (const directory of directories) {
+      known.add(directory);
+      retained.add(this.leaf(directory));
+      yield;
+    }
+    this.#known = known;
+    this.#retained = retained;
+    for (const directory of this.#known) {
+      this.ensure(directory);
+      yield;
+    }
     for (const [directory, entries] of this.#projects) {
+      yield;
       if (
         entries.size || this.#retained.has(directory) ||
         this.#leafSeeds.has(directory) || this.#leaves.has(directory) ||
@@ -367,14 +534,17 @@ export class ProjectSummaries {
     }
     for (const directory of this.#projects.keys()) this.#update(directory);
   }
-  entry(entry: IndexMetadata): readonly IndexMetadata[] {
+  entry(
+    entry: IndexMetadata,
+    acknowledged?: IdentityChange,
+  ): readonly IndexMetadata[] {
     const before = this.#sessions.get(entry.id);
     const instance = this.instance(entry.id);
     if (
       before?.instance === instance &&
       JSON.stringify(before.entry) === JSON.stringify(entry)
     ) return [];
-    const change = this.identity.remember(
+    const change = acknowledged ?? this.identity.remember(
       entry.directory,
       entry.projectID,
       entry.checkoutRoot,
@@ -385,7 +555,7 @@ export class ProjectSummaries {
         nativeProjectKey(before.instance, before.entry.projectID),
       )?.delete(entry.id);
       this.#contribute(before.entry, -1, before.leaf, before.instance);
-      this.#resident(before.leaf, before.instance, entry, -1);
+      this.#resident(before.leaf, before.instance, before.entry, -1);
     }
     const directory = this.sessionLeaf(entry);
     this.#sessions.set(entry.id, { entry, leaf: directory, instance });
@@ -424,6 +594,26 @@ export class ProjectSummaries {
       this.#contribute(row.entry, -1, row.leaf, row.instance);
       this.#contribute(row.entry, 1, row.leaf, row.instance);
       this.#update(row.leaf);
+    }
+  }
+  /** The entity owner already projected the latest row; refresh its rollups. */
+  attentionChanged(id: string): void {
+    const row = this.#sessions.get(id);
+    if (row) this.#update(row.leaf);
+  }
+  restoredFinish(id: string, leaf?: string): void {
+    this.restoreFinishes([[id, leaf]]);
+  }
+  restoreFinishes(placements: Iterable<readonly [string, string?]>): void {
+    const leaves = new Set<string>();
+    for (const [id, leaf] of placements) {
+      for (const changed of this.states.restoredFinish(id, leaf)) {
+        leaves.add(changed);
+      }
+    }
+    for (const changed of leaves) {
+      this.ensure(changed);
+      this.#update(changed);
     }
   }
   /** Re-read one directory's attention from the owner. */

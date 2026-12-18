@@ -55,10 +55,14 @@ export class ProjectEvidenceReconciler {
   #closed = false;
   #logged = false;
   constructor(
-    readonly identity: Pick<
-      ProjectIdentity,
-      "evidenceRequest" | "reconcileEvidence"
-    >,
+    readonly identity: Pick<ProjectIdentity, "evidenceRequest"> & {
+      reconcileEvidence(
+        facts: ProjectEvidence,
+        current?: () => boolean,
+      ):
+        | ReturnType<ProjectIdentity["reconcileEvidence"]>
+        | Promise<ReturnType<ProjectIdentity["reconcileEvidence"]>>;
+    },
     readonly read: ReadProjectEvidence,
     readonly diagnostic: (cause: unknown) => void,
     readonly settled: () => void = () => {},
@@ -170,7 +174,10 @@ export class ProjectEvidenceReconciler {
             continue;
           }
         }
-        this.identity.reconcileEvidence(facts);
+        await this.identity.reconcileEvidence(
+          facts,
+          () => !signal.aborted && !this.#pending.has(entry) && !this.#closed,
+        );
         settled.set(entry, settledEvidence(facts));
       } catch (cause) {
         if (!signal.aborted) {

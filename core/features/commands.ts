@@ -61,7 +61,7 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
   const receipt = submissionReceipt("command-settled");
   rpc.register("commands.list", {
     legacyCapability: "commands",
-    execution: readExecution((id: string) => ({ sessionID: id })),
+    execution: readExecution((id: string) => ({ sessionID: id }), true),
     params: (p) => sessionID(p)!,
     handler: (ctx, id) =>
       sessionCapability(ctx, id, "commands").listCommands(
