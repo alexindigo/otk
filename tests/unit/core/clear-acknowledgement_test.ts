@@ -1007,6 +1007,56 @@ test("D72 helpers acknowledge the published roster once and a newer run returns 
   }
 });
 
+for (const method of ["sessions.seen", "sessions.acknowledge"] as const) {
+  test(`${method} clears an advanced terminal for the same run`, async function clearsAdvancedRunTerminal() {
+    const runID = "run-a";
+    const helper = row(success, {
+      parentID: root,
+      activity: { ...run(20), runID },
+    });
+    const f = open(await fixture(), [row(root), helper]);
+    try {
+      assertEquals(f.state(success)?.counts.unseen, 1);
+      assertEquals(
+        await f.rpc.dispatch("sessions.seen", {
+          sessionID: success,
+          terminal: 20,
+          runID,
+        }),
+        20,
+      );
+      assertEquals(f.seen.runTerminal("alice", success, runID), 20);
+      assertEquals(f.state(success)?.counts.unseen, 0);
+
+      f.index.upsert({ ...helper, activity: { ...run(27), runID } });
+      assertEquals(f.state(success)?.terminal, 27);
+      assertEquals(f.state(success)?.state, "finished");
+      assertEquals(f.state(success)?.counts.unseen, 1);
+      if (method === "sessions.seen") {
+        assertEquals(
+          await f.rpc.dispatch(method, {
+            sessionID: success,
+            terminal: 27,
+            runID,
+          }),
+          27,
+        );
+      } else {
+        assertEquals(await f.rpc.dispatch(method, { scope: "helpers", task }), {
+          sessions: [{ sessionID: success, terminal: 27, runID }],
+        });
+      }
+      assertEquals(f.state(success)?.counts.unseen, 0);
+      assertEquals(f.state(success)?.state, "none");
+      assertEquals(f.seen.runTerminal("alice", success, runID), 27);
+      assertEquals(f.seen.runTerminal("alice", success, "run-b"), 0);
+      assertEquals(f.seen.runTerminal("bob", success, runID), 0);
+    } finally {
+      f.close();
+    }
+  });
+}
+
 test("D91 Clear acknowledges terminals without closing explicitly opened helpers", async () => {
   const completed = row(success, { parentID: root, activity: run(20) });
   const f = open(await fixture(), [row(root), completed, deliveredFailure]);
