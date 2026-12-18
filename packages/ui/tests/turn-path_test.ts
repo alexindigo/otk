@@ -12,6 +12,7 @@ import {
   projectReplyTurnPath,
   turnPathErrorStop,
   turnPathRowConnections,
+  turnPathRowConnectionsByKey,
   turnPathRunStop,
 } from "../components/turn-path.ts";
 
@@ -512,4 +513,209 @@ Deno.test("isTurnPathChainRow and turnPathRowConnections link autonomous rows an
     connectAbove: false,
     connectBelow: false,
   });
+});
+
+Deno.test("turnPathRowConnectionsByKey links interval rows by rowKey even when group.key differs and on tail append", () => {
+  const userReply: TranscriptReply = {
+    key: "u1",
+    firstID: "u1",
+    lastID: "u1",
+    messageIDs: ["u1"],
+    segments: [],
+    message: {
+      id: "u1",
+      sessionID: "s",
+      role: "user",
+      time: { created: 1 },
+      parts: [],
+    },
+    revision: 1,
+  };
+  const assistantReply = (id: string, created: number): TranscriptReply => ({
+    key: id,
+    firstID: id,
+    lastID: id,
+    messageIDs: [id],
+    segments: [],
+    message: {
+      id,
+      sessionID: "s",
+      role: "assistant",
+      time: { created, completed: created + 1 },
+      agent: "build",
+      model: { provider: "test", model: "test" },
+      tokens: {
+        input: 0,
+        output: 0,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts: [],
+    },
+    revision: 1,
+  });
+  const permReply: TranscriptReply = {
+    key: "msg_perm_1",
+    firstID: "msg_perm_1",
+    lastID: "msg_perm_1",
+    messageIDs: ["msg_perm_1"],
+    segments: [],
+    message: {
+      id: "msg_perm_1",
+      sessionID: "s",
+      role: "context",
+      time: { created: 4 },
+      parts: [{
+        kind: "external",
+        id: "msg_perm_1:record",
+        name: "fixture/permission",
+        activity: {
+          kindLabel: "Permission",
+          summary: {
+            kind: "permission",
+            noun: "permission",
+            plural: "permissions",
+          },
+          title: "Permission once",
+          detail: "Write spine-proof.md",
+          layout: "row",
+          category: "record",
+          tone: "normal",
+          state: {
+            key: "once",
+            label: "once",
+            facts: { active: false, terminal: true },
+          },
+        },
+      }],
+    },
+    revision: 1,
+  };
+  const milestoneReply: TranscriptReply = {
+    key: "msg_mile_1",
+    firstID: "msg_mile_1",
+    lastID: "msg_mile_1",
+    messageIDs: ["msg_mile_1"],
+    segments: [],
+    message: {
+      id: "msg_mile_1",
+      sessionID: "s",
+      role: "context",
+      time: { created: 6 },
+      parts: [{
+        kind: "external",
+        id: "msg_mile_1:record",
+        name: "fixture/subagent",
+        activity: {
+          kindLabel: "Subagent result",
+          summary: {
+            kind: "subagent",
+            noun: "helper finished",
+            plural: "helpers finished",
+          },
+          entity: { label: "Junior", sessionID: "tstv1-child" },
+          title: "finished",
+          detail: "Verify milestone rail",
+          layout: "row",
+          category: "delegation",
+          tone: "normal",
+        },
+      }],
+    },
+    revision: 1,
+  };
+  // Distinct rowKey vs group.key ("msg_perm_1" vs "activity:msg_perm_1").
+  const permGroup: ActivityGroup = {
+    key: "activity:msg_perm_1",
+    members: ["msg_perm_1"],
+    title: "1 permission",
+    interval: true,
+    silent: false,
+    breakouts: [],
+    revision: 1,
+  };
+  const milestoneGroup: ActivityGroup = {
+    key: "activity:msg_mile_1",
+    members: ["msg_mile_1"],
+    title: "1 helper finished",
+    interval: true,
+    silent: false,
+    breakouts: [],
+    revision: 1,
+  };
+  const replies = {
+    u1: userReply,
+    a1: assistantReply("a1", 2),
+    msg_perm_1: permReply,
+    a2: assistantReply("a2", 5),
+    msg_mile_1: milestoneReply,
+    a3: assistantReply("a3", 7),
+  };
+  const groups = {
+    msg_perm_1: permGroup,
+    msg_mile_1: milestoneGroup,
+  };
+
+  // Before a reply streams in below the permission shield (at tail).
+  assertEquals(
+    turnPathRowConnectionsByKey({
+      keys: ["u1", "a1", "msg_perm_1"],
+      rowKey: "msg_perm_1",
+      groups,
+      replies,
+    }),
+    { connectAbove: true, connectBelow: false },
+  );
+
+  // After a reply streams in below the permission shield and a milestone follows.
+  const keys = ["u1", "a1", "msg_perm_1", "a2", "msg_mile_1", "a3"];
+  assertEquals(
+    turnPathRowConnectionsByKey({
+      keys,
+      rowKey: "msg_perm_1",
+      groups,
+      replies,
+    }),
+    { connectAbove: true, connectBelow: true },
+  );
+  assertEquals(
+    turnPathRowConnectionsByKey({
+      keys,
+      rowKey: "msg_mile_1",
+      groups,
+      replies,
+    }),
+    { connectAbove: true, connectBelow: true },
+  );
+  assertEquals(
+    turnPathRowConnectionsByKey({
+      keys,
+      rowKey: "a2",
+      groups,
+      replies,
+    }),
+    { connectAbove: true, connectBelow: true },
+  );
+  assertEquals(
+    turnPathRowConnectionsByKey({
+      keys,
+      rowKey: "a3",
+      groups,
+      replies,
+    }),
+    { connectAbove: true, connectBelow: false },
+  );
+
+  // Passing group.key ("activity:msg_perm_1") instead of rowKey misses the row.
+  assertEquals(
+    turnPathRowConnectionsByKey({
+      keys,
+      rowKey: permGroup.key,
+      groups,
+      replies,
+    }),
+    { connectAbove: false, connectBelow: false },
+  );
 });

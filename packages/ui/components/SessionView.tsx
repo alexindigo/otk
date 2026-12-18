@@ -29,9 +29,8 @@ import SessionBoundary from "./SessionBoundary.tsx";
 import ActivityGroup from "./ActivityGroup.tsx";
 import { TurnPathInterval } from "./TurnPath.tsx";
 import {
-  isTurnPathChainRow,
   projectIntervalStops,
-  turnPathRowConnections,
+  turnPathRowConnectionsByKey,
 } from "./turn-path.ts";
 import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
@@ -390,24 +389,16 @@ export default function SessionView(props: {
     };
   };
   const gapKey = (key: string) => gaps().has(key);
-  const rowConnections = (key: string) => {
-    const keys = renderableRows().keys;
-    const index = keys.indexOf(key);
-    return turnPathRowConnections(
-      keys,
-      index,
-      (candidate) =>
-        isTurnPathChainRow({
-          key: candidate,
-          isGap: gapKey(candidate),
-          isRevert: candidate === revertKey(),
-          isBoundary: renderableRows().boundaries.has(candidate),
-          group: recordGroups().groups[candidate],
-          reply: projection().repliesByID[candidate],
-          replies: projection().repliesByID,
-        }),
-    );
-  };
+  const rowConnections = (key: string) =>
+    turnPathRowConnectionsByKey({
+      keys: renderableRows().keys,
+      rowKey: key,
+      isGap: gapKey,
+      revertKey: revertKey(),
+      boundaries: renderableRows().boundaries,
+      groups: recordGroups().groups,
+      replies: projection().repliesByID,
+    });
   const renderGroup = (key: string, one: (key: string) => Element) =>
     gapKey(key)
       ? (
@@ -477,44 +468,47 @@ export default function SessionView(props: {
                   ? part.activity
                   : undefined;
               }}
-              render={(visible, meta) => (
-                <ActivityGroup
-                  admitted
-                  group={group()}
-                  onOpenChild={props.onOpenChild}
-                  prefs={props.prefs}
-                  meta={meta}
-                  spine={() => {
-                    const stops = projectIntervalStops(
-                      group(),
-                      projection().repliesByID,
-                    );
-                    if (!stops.length) return undefined;
-                    const links = rowConnections(group().key);
-                    return (
+              render={(visible, meta) => {
+                const stops = createMemo(() =>
+                  projectIntervalStops(
+                    group(),
+                    projection().repliesByID,
+                  )
+                );
+                const links = createMemo(() => rowConnections(key));
+                return (
+                  <ActivityGroup
+                    admitted
+                    group={group()}
+                    onOpenChild={props.onOpenChild}
+                    prefs={props.prefs}
+                    meta={meta}
+                    spineActive={stops().length > 0}
+                    spine={() => (
                       <TurnPathInterval
-                        stops={stops}
-                        connectAbove={links.connectAbove}
-                        connectBelow={links.connectBelow}
+                        stops={stops()}
+                        connectAbove={links().connectAbove}
+                        connectBelow={links().connectBelow}
                         onOpenChild={props.onOpenChild}
                       />
-                    );
-                  }}
-                  breakouts={() => (
-                    <RecordList
-                      items={group().breakouts ?? []}
-                      key={(id) => id}
-                      scope={group().key}
-                      control={(control) => recordWindow(group().key, control)}
-                      revision={(id) =>
-                        projection().repliesByID[id]?.revision ?? 0}
-                      outgoing={group().direction === "outgoing"}
-                      render={(id) => one(id())}
-                    />
-                  )}
-                  body={() => renderRecords(group, one, visible)}
-                />
-              )}
+                    )}
+                    breakouts={() => (
+                      <RecordList
+                        items={group().breakouts ?? []}
+                        key={(id) => id}
+                        scope={group().key}
+                        control={(control) =>
+                          recordWindow(group().key, control)}
+                        revision={(id) =>
+                          projection().repliesByID[id]?.revision ?? 0}
+                        outgoing={group().direction === "outgoing"}
+                        render={(id) => one(id())}
+                      />
+                    )}
+                    body={() => renderRecords(group, one, visible)}
+                  />
+                );
+              }}
             />
           )}
         </Show>
