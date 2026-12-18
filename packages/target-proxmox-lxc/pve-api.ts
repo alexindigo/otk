@@ -11,6 +11,7 @@ import {
 import {
   isProxmoxCtidCollisionError,
   isProxmoxNotFoundError,
+  isProxmoxNotRunningError,
   isUsableGuestIpv4,
   mapProxmoxState,
   type ProxmoxCloneOutcome,
@@ -39,6 +40,7 @@ export interface PveHttpRequest {
 
 export interface PveHttpResponse {
   readonly status: number;
+  readonly statusText?: string;
   readonly body: string;
 }
 
@@ -146,7 +148,7 @@ export function parseRawHttpResponse(raw: Uint8Array): PveHttpResponse {
   const dec = new TextDecoder();
   const head = dec.decode(raw.subarray(0, headerEnd));
   const lines = head.split("\r\n");
-  const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})\b/.exec(lines[0] ?? "");
+  const statusMatch = /^HTTP\/1\.[01] (\d{3})(?: (.*))?$/.exec(lines[0] ?? "");
   if (!statusMatch) {
     throw new TargetError(
       "proxmox_api_protocol_error",
@@ -167,7 +169,7 @@ export function parseRawHttpResponse(raw: Uint8Array): PveHttpResponse {
   }
   const bodySlice = raw.subarray(headerEnd + 4);
   const decodedBytes = isChunked ? decodeChunkedBody(bodySlice) : bodySlice;
-  return { status, body: dec.decode(decodedBytes) };
+  return { status, statusText: statusMatch[2], body: dec.decode(decodedBytes) };
 }
 
 /**
@@ -383,7 +385,7 @@ export async function defaultPveHttpClient(
     signal: req.signal,
   });
   const body = await response.text();
-  return { status: response.status, body };
+  return { status: response.status, statusText: response.statusText, body };
 }
 
 function formatPveAuthHeader(secret: string): string {
@@ -393,7 +395,9 @@ function formatPveAuthHeader(secret: string): string {
     : `PVEAPIToken=${trimmed}`;
 }
 
-function extractApiErrorDetail(body: string, status: number): string {
+function extractApiErrorDetail(
+  { body, status, statusText }: PveHttpResponse,
+): string {
   try {
     const parsed = JSON.parse(body) as {
       message?: string;
@@ -412,8 +416,52 @@ function extractApiErrorDetail(body: string, status: number): string {
   } catch {
     // Non-JSON response body.
   }
+  if (statusText?.trim()) return statusText.trim();
   const trimmed = body.trim();
   return trimmed ? trimmed.slice(0, 512) : `HTTP ${status}`;
+}
+
+function requireWorkerId(response: PveHttpResponse): string {
+  const upid = parseJsonData<unknown>(response.body, response.status);
+  // Match Proxmox's PVE::UPID format, including the 9-digit pstart variant.
+  const format =
+    /^UPID:[A-Za-z0-9-]+:[A-Fa-f0-9]{8}:[A-Fa-f0-9]{8,9}:[A-Fa-f0-9]{8}:[^:\s/]+:[^:\s/]*:[^:\s/]+:$/;
+  if (typeof upid !== "string" || !format.test(upid)) {
+    throw new TargetError(
+      "proxmox_api_protocol_error",
+      "Proxmox VE did not return a valid task ID",
+      { status: 502 },
+    );
+  }
+  return upid;
+}
+
+function cloneWaitError(
+  error: unknown,
+  node: string,
+  ctid: number,
+  upid: string,
+): Error {
+  const cause = new Error(
+    `Clone task ${upid} for ${node}/${ctid} could not be confirmed`,
+    { cause: error },
+  );
+  if (error instanceof TargetError) {
+    return new TargetError(error.code, error.safeMessage, {
+      status: error.status,
+      cause,
+    });
+  }
+  if (error instanceof Error && error.name === "AbortError") {
+    return Object.assign(new DOMException(error.message, error.name), {
+      cause,
+    });
+  }
+  return new TargetError(
+    "proxmox_clone_wait_failed",
+    "Could not confirm Proxmox VE clone task completion",
+    { status: 502, cause },
+  );
 }
 
 function parseJsonData<T>(body: string, status: number): T {
@@ -477,7 +525,9 @@ export function createApiProxmoxManager(
     formParams?: Record<string, string>,
     signal?: AbortSignal,
   ): Promise<PveHttpResponse> {
+    signal?.throwIfAborted();
     const secret = await resolveSecret(mgmt.apiTokenRef);
+    signal?.throwIfAborted();
     const headers: Record<string, string> = {
       Authorization: formatPveAuthHeader(secret),
       Accept: "application/json",
@@ -501,25 +551,54 @@ export function createApiProxmoxManager(
     upid: string,
     signal?: AbortSignal,
   ): Promise<{ readonly exitstatus: string }> {
-    const deadline = Date.now() + taskTimeoutMs;
+    signal?.throwIfAborted();
+    const deadline = new AbortController();
+    const pollSignal = signal
+      ? AbortSignal.any([signal, deadline.signal])
+      : deadline.signal;
+    const timer = setTimeout(() => {
+      deadline.abort(
+        new TargetError(
+          "proxmox_task_timeout",
+          "Timed out waiting for Proxmox VE task completion; the worker may still finish",
+          { status: 504 },
+        ),
+      );
+    }, taskTimeoutMs);
+    const cancelled = Promise.withResolvers<never>();
+    const onAbort = () => cancelled.reject(pollSignal.reason);
+    pollSignal.addEventListener("abort", onAbort, { once: true });
+    try {
+      return await Promise.race([
+        pollTask(upid, pollSignal),
+        cancelled.promise,
+      ]);
+    } finally {
+      clearTimeout(timer);
+      pollSignal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async function pollTask(
+    upid: string,
+    signal: AbortSignal,
+  ): Promise<{ readonly exitstatus: string }> {
     const encodedUpid = encodeURIComponent(upid);
     while (true) {
-      if (signal?.aborted) {
-        throw new DOMException("Proxmox task polling aborted", "AbortError");
-      }
       const res = await request(
         "GET",
         `/nodes/${nodeSegment}/tasks/${encodedUpid}/status`,
         undefined,
         signal,
       );
+      signal.throwIfAborted();
       if (res.status < 200 || res.status >= 300) {
         throw new TargetError(
           "proxmox_task_poll_failed",
           "Failed to query Proxmox VE task status",
           {
             status: 502,
-            cause: new Error(extractApiErrorDetail(res.body, res.status)),
+            cause: new Error(extractApiErrorDetail(res)),
           },
         );
       }
@@ -527,26 +606,27 @@ export function createApiProxmoxManager(
         { status?: string; exitstatus?: string } | undefined
       >(res.body, res.status);
       if (data?.status === "stopped") {
-        return { exitstatus: data.exitstatus ?? "OK" };
-      }
-      if (Date.now() >= deadline) {
-        throw new TargetError(
-          "proxmox_task_timeout",
-          "Timed out waiting for Proxmox VE task completion",
-          { status: 504 },
-        );
+        if (typeof data.exitstatus !== "string" || !data.exitstatus.trim()) {
+          throw new TargetError(
+            "proxmox_api_protocol_error",
+            "Proxmox VE task stopped without an exit status",
+            { status: 502 },
+          );
+        }
+        return { exitstatus: data.exitstatus };
       }
       await sleepWithAbort(pollIntervalMs, signal);
     }
   }
 
   async function waitForTaskOk(
-    upid: string,
+    response: PveHttpResponse,
     operation: string,
     signal?: AbortSignal,
+    alreadyDone?: (detail: string) => boolean,
   ): Promise<void> {
-    const { exitstatus } = await waitForTask(upid, signal);
-    if (exitstatus !== "OK") {
+    const { exitstatus } = await waitForTask(requireWorkerId(response), signal);
+    if (exitstatus !== "OK" && !alreadyDone?.(exitstatus)) {
       throw new TargetError(
         "proxmox_task_failed",
         `Proxmox VE ${operation} task failed`,
@@ -571,7 +651,7 @@ export function createApiProxmoxManager(
           "Failed to list Proxmox LXC containers via API",
           {
             status: 502,
-            cause: new Error(extractApiErrorDetail(res.body, res.status)),
+            cause: new Error(extractApiErrorDetail(res)),
           },
         );
       }
@@ -607,8 +687,8 @@ export function createApiProxmoxManager(
         signal,
       );
       if (res.status < 200 || res.status >= 300) {
-        const detail = extractApiErrorDetail(res.body, res.status);
-        if (res.status === 404 || isProxmoxNotFoundError(detail)) {
+        const detail = extractApiErrorDetail(res);
+        if (isProxmoxNotFoundError(detail, ctid)) {
           return {
             state: "unknown",
             notFound: true,
@@ -635,8 +715,8 @@ export function createApiProxmoxManager(
         signal,
       );
       if (res.status < 200 || res.status >= 300) {
-        const detail = extractApiErrorDetail(res.body, res.status);
-        if (res.status === 404 || isProxmoxNotFoundError(detail)) {
+        const detail = extractApiErrorDetail(res);
+        if (isProxmoxNotFoundError(detail, ctid)) {
           return { notFound: true };
         }
         throw new TargetError(
@@ -649,8 +729,12 @@ export function createApiProxmoxManager(
         res.body,
         res.status,
       );
-      if (!data || typeof data !== "object") {
-        return { notFound: true };
+      if (!data || typeof data !== "object" || Array.isArray(data)) {
+        throw new TargetError(
+          "proxmox_api_protocol_error",
+          "Proxmox VE did not return a container configuration",
+          { status: 502 },
+        );
       }
       const raw: Record<string, string> = {};
       for (const [k, v] of Object.entries(data)) {
@@ -701,7 +785,7 @@ export function createApiProxmoxManager(
           `Failed to update Proxmox LXC ${ctid} configuration via API`,
           {
             status: 502,
-            cause: new Error(extractApiErrorDetail(res.body, res.status)),
+            cause: new Error(extractApiErrorDetail(res)),
           },
         );
       }
@@ -716,6 +800,7 @@ export function createApiProxmoxManager(
         hostname: req.hostname,
         full: req.cloneMode === "full" ? "1" : "0",
       };
+      if (req.description) params.description = req.description;
       if (req.storage && req.cloneMode === "full") {
         params.storage = req.storage;
       }
@@ -726,16 +811,16 @@ export function createApiProxmoxManager(
         signal,
       );
       if (res.status < 200 || res.status >= 300) {
-        const msg = extractApiErrorDetail(res.body, res.status);
+        const msg = extractApiErrorDetail(res);
         return {
           ok: false,
           collision: isProxmoxCtidCollisionError(msg),
           message: msg,
         };
       }
-      const upid = parseJsonData<string | undefined>(res.body, res.status);
-      if (typeof upid === "string" && upid.trim()) {
-        const { exitstatus } = await waitForTask(upid.trim(), signal);
+      const upid = requireWorkerId(res);
+      try {
+        const { exitstatus } = await waitForTask(upid, signal);
         if (exitstatus !== "OK") {
           return {
             ok: false,
@@ -743,6 +828,8 @@ export function createApiProxmoxManager(
             message: exitstatus,
           };
         }
+      } catch (error) {
+        throw cloneWaitError(error, node, req.newCtid, upid);
       }
       return { ok: true };
     },
@@ -755,7 +842,7 @@ export function createApiProxmoxManager(
         signal,
       );
       if (res.status < 200 || res.status >= 300) {
-        const detail = extractApiErrorDetail(res.body, res.status);
+        const detail = extractApiErrorDetail(res);
         if (/already running/i.test(detail)) return;
         throw new TargetError(
           "proxmox_start_failed",
@@ -763,10 +850,7 @@ export function createApiProxmoxManager(
           { status: 502, cause: new Error(detail) },
         );
       }
-      const upid = parseJsonData<string | undefined>(res.body, res.status);
-      if (typeof upid === "string" && upid.trim()) {
-        await waitForTaskOk(upid.trim(), "start", signal);
-      }
+      await waitForTaskOk(res, "start", signal);
     },
 
     async shutdownContainer(ctid: number, signal?: AbortSignal): Promise<void> {
@@ -777,21 +861,21 @@ export function createApiProxmoxManager(
         signal,
       );
       if (res.status < 200 || res.status >= 300) {
-        const detail = extractApiErrorDetail(res.body, res.status);
-        if (/not running|already stopped/i.test(detail)) return;
+        const detail = extractApiErrorDetail(res);
+        if (isProxmoxNotRunningError(detail, ctid)) return;
         throw new TargetError(
           "proxmox_stop_failed",
           `Failed to shut down Proxmox LXC ${ctid} via API`,
           { status: 502, cause: new Error(detail) },
         );
       }
-      const upid = parseJsonData<string | undefined>(res.body, res.status);
-      if (typeof upid === "string" && upid.trim()) {
-        await waitForTaskOk(upid.trim(), "shutdown", signal);
-      }
+      await waitForTaskOk(res, "shutdown", signal);
     },
 
     async stopContainer(ctid: number, signal?: AbortSignal): Promise<void> {
+      const alreadyStopped = (detail: string) =>
+        isProxmoxNotRunningError(detail, ctid) ||
+        isProxmoxNotFoundError(detail, ctid);
       const res = await request(
         "POST",
         `/nodes/${nodeSegment}/lxc/${ctid}/status/stop`,
@@ -799,46 +883,36 @@ export function createApiProxmoxManager(
         signal,
       );
       if (res.status < 200 || res.status >= 300) {
-        const detail = extractApiErrorDetail(res.body, res.status);
-        if (
-          res.status === 404 ||
-          /not running|already stopped/i.test(detail) ||
-          isProxmoxNotFoundError(detail)
-        ) {
-          return;
-        }
+        const detail = extractApiErrorDetail(res);
+        if (alreadyStopped(detail)) return;
         throw new TargetError(
           "proxmox_stop_failed",
           `Failed to stop Proxmox LXC ${ctid} via API`,
           { status: 502, cause: new Error(detail) },
         );
       }
-      const upid = parseJsonData<string | undefined>(res.body, res.status);
-      if (typeof upid === "string" && upid.trim()) {
-        await waitForTaskOk(upid.trim(), "stop", signal);
-      }
+      await waitForTaskOk(res, "stop", signal, alreadyStopped);
     },
 
     async destroyContainer(ctid: number, signal?: AbortSignal): Promise<void> {
+      const alreadyAbsent = (detail: string) =>
+        isProxmoxNotFoundError(detail, ctid);
       const res = await request(
         "DELETE",
-        `/nodes/${nodeSegment}/lxc/${ctid}?purge=1&force=1`,
+        `/nodes/${nodeSegment}/lxc/${ctid}?purge=1`,
         undefined,
         signal,
       );
       if (res.status < 200 || res.status >= 300) {
-        const detail = extractApiErrorDetail(res.body, res.status);
-        if (res.status === 404 || isProxmoxNotFoundError(detail)) return;
+        const detail = extractApiErrorDetail(res);
+        if (alreadyAbsent(detail)) return;
         throw new TargetError(
           "proxmox_destroy_failed",
           `Failed to destroy Proxmox LXC ${ctid} via API`,
           { status: 502, cause: new Error(detail) },
         );
       }
-      const upid = parseJsonData<string | undefined>(res.body, res.status);
-      if (typeof upid === "string" && upid.trim()) {
-        await waitForTaskOk(upid.trim(), "destroy", signal);
-      }
+      await waitForTaskOk(res, "destroy", signal, alreadyAbsent);
     },
 
     async discoverGuestIp(
@@ -872,7 +946,7 @@ export function createApiProxmoxManager(
           `Failed to list snapshots for Proxmox LXC ${ctid} via API`,
           {
             status: 502,
-            cause: new Error(extractApiErrorDetail(res.body, res.status)),
+            cause: new Error(extractApiErrorDetail(res)),
           },
         );
       }
@@ -914,14 +988,11 @@ export function createApiProxmoxManager(
           `Failed to create snapshot "${safeName}" on Proxmox LXC ${ctid} via API`,
           {
             status: 502,
-            cause: new Error(extractApiErrorDetail(res.body, res.status)),
+            cause: new Error(extractApiErrorDetail(res)),
           },
         );
       }
-      const upid = parseJsonData<string | undefined>(res.body, res.status);
-      if (typeof upid === "string" && upid.trim()) {
-        await waitForTaskOk(upid.trim(), "snapshot", signal);
-      }
+      await waitForTaskOk(res, "snapshot", signal);
       return { name: safeName, createdAt: Math.floor(Date.now() / 1000) };
     },
 
@@ -945,14 +1016,11 @@ export function createApiProxmoxManager(
           `Failed to roll back snapshot "${safeName}" on Proxmox LXC ${ctid} via API`,
           {
             status: 502,
-            cause: new Error(extractApiErrorDetail(res.body, res.status)),
+            cause: new Error(extractApiErrorDetail(res)),
           },
         );
       }
-      const upid = parseJsonData<string | undefined>(res.body, res.status);
-      if (typeof upid === "string" && upid.trim()) {
-        await waitForTaskOk(upid.trim(), "rollback", signal);
-      }
+      await waitForTaskOk(res, "rollback", signal);
     },
 
     async deleteSnapshot(
@@ -975,14 +1043,11 @@ export function createApiProxmoxManager(
           `Failed to delete snapshot "${safeName}" on Proxmox LXC ${ctid} via API`,
           {
             status: 502,
-            cause: new Error(extractApiErrorDetail(res.body, res.status)),
+            cause: new Error(extractApiErrorDetail(res)),
           },
         );
       }
-      const upid = parseJsonData<string | undefined>(res.body, res.status);
-      if (typeof upid === "string" && upid.trim()) {
-        await waitForTaskOk(upid.trim(), "delete snapshot", signal);
-      }
+      await waitForTaskOk(res, "delete snapshot", signal);
     },
   };
 }

@@ -40,6 +40,7 @@ import {
 import {
   isProxmoxCtidCollisionError,
   isProxmoxNotFoundError,
+  isProxmoxNotRunningError,
   isUsableGuestIpv4,
   mapProxmoxState,
   type ProxmoxCloneOutcome,
@@ -65,6 +66,11 @@ export type PctRunner = (
   args: readonly string[],
   options?: { readonly signal?: AbortSignal },
 ) => Promise<PctOutput>;
+
+interface PctSshOptions extends SshRunOptions {
+  readonly node: string;
+  readonly stateDir?: string;
+}
 
 /** Build a sanitized `known_hosts` target key for a Proxmox management host,
  *  strictly isolated from any guest container `known_hosts` entry. */
@@ -169,6 +175,19 @@ export function buildPctHostInvocation(
   return cmd.map(shellQuote).join(" ");
 }
 
+function requireProxmoxNode(node: string): string {
+  // pmxcfs publishes the local Proxmox node in this symlink. Check it on the
+  // same SSH connection as pct, independently of the host alias or address.
+  return [
+    `if [ "$(readlink /etc/pve/local)" != ${
+      shellQuote(`nodes/${node}`)
+    } ]; then`,
+    "  printf '%s\\n' 'Proxmox node does not match target configuration' >&2",
+    "  exit 1",
+    "fi",
+  ].join("\n");
+}
+
 /**
  * Build a binary-safe non-interactive `pct exec <ctid> -- /bin/sh -c ...` command
  * wrapped in base64 for execution over hardened host SSH.
@@ -176,7 +195,7 @@ export function buildPctHostInvocation(
 export function buildPctExecRemoteCommand(
   ctid: number,
   guestScript: string,
-  options: { readonly useSudo?: boolean } = {},
+  options: { readonly node: string; readonly useSudo?: boolean },
 ): string {
   const b64 = encodeBase64(textEncoder.encode(guestScript));
   const guestEval = `eval "$(printf %s ${b64} | base64 -d)"`;
@@ -186,7 +205,10 @@ export function buildPctExecRemoteCommand(
       options.useSudo === true,
     )
   }`;
-  const wrapped = encodeRemotePosixScript(hostInvocation, "linux");
+  const wrapped = encodeRemotePosixScript(
+    `${requireProxmoxNode(options.node)}\n${hostInvocation}`,
+    "linux",
+  );
   const size = textEncoder.encode(wrapped).byteLength;
   if (size >= SSH_MAX_COMMAND_BYTES) {
     throw new Error(
@@ -200,11 +222,7 @@ export function buildPctExecRemoteCommand(
 export function createSshPctRunner(
   ssh: SshSpawner,
   mgmt: ProxmoxSshManagementConfig,
-  options: {
-    readonly knownHostsStore?: KnownHostsStore;
-    readonly stateDir?: string;
-    readonly baseEnv?: Readonly<Record<string, string | undefined>>;
-  } = {},
+  options: PctSshOptions,
 ): PctRunner {
   return async (
     args: readonly string[],
@@ -219,6 +237,7 @@ export function createSshPctRunner(
     const quoted = buildPctHostInvocation(args, mgmt.pctUseSudo === true);
     const script = [
       "export LC_ALL=C",
+      requireProxmoxNode(options.node),
       quoted,
       "otk_rc=$?",
       `printf '\\nOTK-EXIT:%s:%s:\\n' ${shellQuote(nonce)} "$otk_rc" >&2`,
@@ -450,7 +469,7 @@ export function createPctProxmoxManager(pct: PctRunner): ProxmoxManager {
       const res = await pct(["status", String(ctid)], { signal });
       if (res.code !== 0) {
         const msg = res.stderr.trim() || res.stdout.trim();
-        if (isProxmoxNotFoundError(msg)) {
+        if (isProxmoxNotFoundError(msg, ctid)) {
           return {
             state: "unknown",
             notFound: true,
@@ -472,7 +491,7 @@ export function createPctProxmoxManager(pct: PctRunner): ProxmoxManager {
       const res = await pct(["config", String(ctid)], { signal });
       if (res.code !== 0) {
         const msg = res.stderr.trim() || res.stdout.trim();
-        if (isProxmoxNotFoundError(msg)) {
+        if (isProxmoxNotFoundError(msg, ctid)) {
           return { notFound: true };
         }
         throw new TargetError(
@@ -532,6 +551,9 @@ export function createPctProxmoxManager(pct: PctRunner): ProxmoxManager {
         "--full",
         req.cloneMode === "full" ? "1" : "0",
       ];
+      if (req.description) {
+        args.push("--description", req.description);
+      }
       if (req.storage && req.cloneMode === "full") {
         args.push("--storage", req.storage);
       }
@@ -566,7 +588,7 @@ export function createPctProxmoxManager(pct: PctRunner): ProxmoxManager {
       const res = await pct(["shutdown", String(ctid)], { signal });
       if (res.code !== 0) {
         const msg = res.stderr.trim() || res.stdout.trim();
-        if (/not running|already stopped/i.test(msg)) return;
+        if (isProxmoxNotRunningError(msg, ctid)) return;
         throw new TargetError(
           "proxmox_stop_failed",
           `Failed to shut down Proxmox LXC ${ctid}`,
@@ -583,8 +605,8 @@ export function createPctProxmoxManager(pct: PctRunner): ProxmoxManager {
       if (res.code !== 0) {
         const msg = res.stderr.trim() || res.stdout.trim();
         if (
-          /not running|already stopped/i.test(msg) ||
-          isProxmoxNotFoundError(msg)
+          isProxmoxNotRunningError(msg, ctid) ||
+          isProxmoxNotFoundError(msg, ctid)
         ) {
           return;
         }
@@ -605,7 +627,7 @@ export function createPctProxmoxManager(pct: PctRunner): ProxmoxManager {
       });
       if (res.code !== 0) {
         const msg = res.stderr.trim() || res.stdout.trim();
-        if (isProxmoxNotFoundError(msg)) return;
+        if (isProxmoxNotFoundError(msg, ctid)) return;
         throw new TargetError(
           "proxmox_destroy_failed",
           `Failed to destroy Proxmox LXC ${ctid}`,
@@ -741,7 +763,7 @@ export async function* pctExecOverSsh(
   ctid: number,
   workspace: string,
   input: TargetExecInput,
-  options: SshRunOptions & { readonly stateDir?: string } = {},
+  options: PctSshOptions,
 ): AsyncIterable<TargetExecEvent> {
   if (input.signal?.aborted) {
     yield { t: "error", message: "Command aborted" };
@@ -751,6 +773,7 @@ export async function* pctExecOverSsh(
   const nonce = createJobNonce();
   const guestScript = buildRemoteExecScript(workspace, input, nonce);
   const remoteCommand = buildPctExecRemoteCommand(ctid, guestScript, {
+    node: options.node,
     useSudo: mgmt.pctUseSudo,
   });
   const lease = await resolveManagementLease(mgmt, options);
@@ -960,7 +983,7 @@ export async function pctSyncOverSsh(
   ctid: number,
   workspace: string,
   input: TargetSyncInput,
-  options: SshRunOptions & { readonly stateDir?: string } = {},
+  options: PctSshOptions,
 ): Promise<TargetSyncResult> {
   const maxBytes = input.maxBytes ?? DEFAULT_SYNC_MAX_BYTES;
   if (!Number.isInteger(maxBytes) || maxBytes <= 0) {
@@ -968,19 +991,25 @@ export async function pctSyncOverSsh(
   }
   const destination = resolveGuestSubdir(workspace, input.subdir);
   if (input.signal?.aborted) {
-    await input.stream.cancel().catch(() => {});
+    void input.stream.cancel().catch(() => {});
     throw new Error("Sync aborted");
   }
 
   const jobID = randomHex(8);
   const guestScript = buildRemoteSyncScript(workspace, destination, jobID);
   const remoteCommand = buildPctExecRemoteCommand(ctid, guestScript, {
+    node: options.node,
     useSudo: mgmt.pctUseSudo,
   });
   const lease = await resolveManagementLease(mgmt, options);
 
   let proc: SshProcess | undefined;
-  const onAbort = () => proc?.kill("SIGTERM");
+  let archiveReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  const abortError = new DOMException("Sync aborted", "AbortError");
+  const onAbort = () => {
+    void archiveReader?.cancel(abortError).catch(() => {});
+    proc?.kill("SIGTERM");
+  };
 
   try {
     const args = buildHardenedSshArgs({
@@ -998,42 +1027,35 @@ export async function pctSyncOverSsh(
     });
 
     proc = ssh(args, { stdin: "piped", env });
-    if (input.signal?.aborted) {
-      proc.kill("SIGTERM");
-    } else {
-      input.signal?.addEventListener("abort", onAbort, { once: true });
-    }
-
     const stderrPromise = new Response(proc.stderr).text().catch(() => "");
     const stdoutPromise = proc.stdout.cancel().catch(() => {});
 
     let bytes = 0;
     const writer = proc.stdin!.getWriter();
     const reader = input.stream.getReader();
+    archiveReader = reader;
+    if (input.signal?.aborted) onAbort();
+    else input.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       while (true) {
         const { done, value } = await reader.read();
+        if (input.signal?.aborted) throw abortError;
         if (done) break;
         if (bytes + value.byteLength > maxBytes) {
-          const limitError = new Error(
-            `sync stream exceeded ${maxBytes} bytes`,
-          );
-          await reader.cancel().catch(() => {});
-          await writer.abort(limitError).catch(() => {});
-          proc.kill("SIGTERM");
-          await Promise.allSettled([proc.status, stderrPromise, stdoutPromise]);
-          throw limitError;
+          throw new Error(`sync stream exceeded ${maxBytes} bytes`);
         }
         bytes += value.byteLength;
         await writer.write(value);
       }
       await writer.close();
     } catch (error) {
+      void reader.cancel(error).catch(() => {});
       await writer.abort(error).catch(() => {});
       proc.kill("SIGTERM");
       await Promise.allSettled([proc.status, stderrPromise, stdoutPromise]);
-      throw error;
+      throw input.signal?.aborted ? abortError : error;
     } finally {
+      archiveReader = undefined;
       reader.releaseLock();
       writer.releaseLock();
     }
@@ -1045,6 +1067,7 @@ export async function pctSyncOverSsh(
     ]);
     await lease.commit();
 
+    if (input.signal?.aborted) throw abortError;
     if (status.code !== 0) {
       throw new Error(stderr.trim() || `sync failed with exit ${status.code}`);
     }
@@ -1070,7 +1093,7 @@ export async function* pctPullOverSsh(
   mgmt: ProxmoxSshManagementConfig,
   ctid: number,
   input: TargetPullInput,
-  options: SshRunOptions & { readonly stateDir?: string } = {},
+  options: PctSshOptions,
 ): AsyncIterable<TargetPullEvent> {
   if (input.signal?.aborted) {
     yield { t: "error", message: "Pull aborted" };
@@ -1085,7 +1108,7 @@ export async function* pctPullOverSsh(
   const remoteCommand = buildPctExecRemoteCommand(
     ctid,
     `exec cat -- ${shellQuote(input.path)}`,
-    { useSudo: mgmt.pctUseSudo },
+    { node: options.node, useSudo: mgmt.pctUseSudo },
   );
   const lease = await resolveManagementLease(mgmt, options);
 

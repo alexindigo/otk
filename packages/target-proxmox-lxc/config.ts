@@ -627,54 +627,82 @@ export function mergeNet0Config(
   ipConfig: string | undefined,
 ): string | undefined {
   if (!bridge && !ipConfig) return undefined;
-  const entries: Array<[string, string]> = [];
-  if (existingNet0) {
-    for (const part of existingNet0.split(",")) {
-      const trimmed = part.trim();
-      if (!trimmed) continue;
-      const eq = trimmed.indexOf("=");
-      if (eq > 0) {
-        entries.push([
-          trimmed.slice(0, eq).trim(),
-          trimmed.slice(eq + 1).trim(),
-        ]);
-      }
-    }
-  }
-
-  const upsert = (key: string, value: string) => {
-    const idx = entries.findIndex(([k]) => k === key);
-    if (idx >= 0) entries[idx] = [key, value];
-    else entries.push([key, value]);
-  };
-
-  if (!entries.some(([k]) => k === "name")) {
-    entries.unshift(["name", "eth0"]);
-  }
-  if (bridge) {
-    upsert("bridge", bridge);
-  } else if (!entries.some(([k]) => k === "bridge")) {
-    upsert("bridge", "vmbr0");
-  }
+  let entries = parseNetworkOptions(existingNet0);
+  if (!entries.has("name")) entries = new Map([["name", "eth0"], ...entries]);
+  entries.set("bridge", bridge ?? entries.get("bridge") ?? "vmbr0");
   if (ipConfig) {
-    const parts = ipConfig.split(",").map((p) => p.trim()).filter(Boolean);
-    if (parts.length > 0) {
-      const first = parts[0];
-      if (first.includes("=")) {
-        for (const p of parts) {
-          const eq = p.indexOf("=");
-          if (eq > 0) upsert(p.slice(0, eq), p.slice(eq + 1));
-        }
-      } else {
-        upsert("ip", first);
-        for (let i = 1; i < parts.length; i++) {
-          const eq = parts[i].indexOf("=");
-          if (eq > 0) upsert(parts[i].slice(0, eq), parts[i].slice(eq + 1));
-        }
-      }
+    for (const [key, value] of parseIpConfig(ipConfig)) entries.set(key, value);
+  }
+  return [...entries].map(([k, v]) => `${k}=${v}`).join(",");
+}
+
+function parseNetworkOptions(net: string | undefined): Map<string, string> {
+  const entries = new Map<string, string>();
+  for (const part of net?.split(",") ?? []) {
+    const eq = part.indexOf("=");
+    if (eq > 0) {
+      entries.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
     }
   }
-  return entries.map(([k, v]) => `${k}=${v}`).join(",");
+  return entries;
+}
+
+function parseIpConfig(ipConfig: string): Map<string, string> {
+  const entries = new Map<string, string>();
+  const parts = ipConfig.split(",");
+  const keys = ["ip", "gw", "ip6", "gw6"];
+  for (const [index, part] of parts.entries()) {
+    const eq = part.indexOf("=");
+    const key = eq >= 0 ? part.slice(0, eq) : index === 0 ? "ip" : "";
+    const value = eq === -1 ? part : part.slice(eq + 1);
+    if (!keys.includes(key) || !value || value.includes("=")) {
+      throw new TargetError(
+        "invalid_config",
+        "ipConfig accepts only ip, gw, ip6 and gw6 settings",
+        { status: 400 },
+      );
+    }
+    entries.set(key, value);
+  }
+  return entries;
+}
+
+function assertNoSharedStaticIp(
+  maxInstances: number,
+  options: ReadonlyMap<string, string>,
+): void {
+  if (maxInstances <= 1) return;
+  const ipv4 = options.get("ip");
+  const ipv6 = options.get("ip6");
+  if (
+    (ipv4 && ipv4 !== "dhcp" && ipv4 !== "manual") ||
+    (ipv6 && ipv6 !== "dhcp" && ipv6 !== "manual" && ipv6 !== "auto")
+  ) {
+    throw new TargetError(
+      "invalid_config",
+      "A Proxmox pool with more than one instance cannot share a static IP address",
+      { status: 400 },
+    );
+  }
+}
+
+/** Validate the effective network settings of a template or its clone. */
+export function validatePoolNetwork(
+  pool: ProxmoxLxcPoolConfig,
+  net0: string | undefined,
+  raw: Readonly<Record<string, string>> = {},
+): string | undefined {
+  const merged = mergeNet0Config(net0, pool.bridge, pool.ipConfig);
+  assertNoSharedStaticIp(
+    pool.maxInstances,
+    parseNetworkOptions(merged ?? net0),
+  );
+  for (const [key, value] of Object.entries(raw)) {
+    if (/^net[1-9]\d*$/.test(key)) {
+      assertNoSharedStaticIp(pool.maxInstances, parseNetworkOptions(value));
+    }
+  }
+  return merged;
 }
 
 /** Format canonical OTK ownership description marker for an ephemeral clone. */
@@ -832,6 +860,8 @@ export function extractManagementConfig(
   if (
     !apiTokenRef &&
     existing &&
+    typeof existing.apiUrl === "string" &&
+    URL.parse(existing.apiUrl)?.origin === new URL(apiUrl).origin &&
     typeof existing.apiTokenRef === "string" &&
     existing.apiTokenRef.trim()
   ) {
@@ -1050,6 +1080,7 @@ export function validateProxmoxLxcPoolConfig(
     maxInstances = num;
   }
 
+  if (ipConfig) assertNoSharedStaticIp(maxInstances, parseIpConfig(ipConfig));
   let maxTtlHours = 24;
   if (
     raw.maxTtlHours !== undefined &&

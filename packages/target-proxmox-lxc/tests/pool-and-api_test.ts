@@ -5,11 +5,15 @@ import * as https from "node:https";
 import { join } from "@std/path";
 import { TargetError, type TargetRecord } from "@otk/target-contract";
 import {
+  createApiProxmoxManager,
+  createPctProxmoxManager,
   createProxmoxLxcProvider,
+  mergeNet0Config,
   type PctRunner,
   type PveHttpClient,
   type PveHttpRequest,
   type PveHttpResponse,
+  validateProxmoxLxcPoolConfig,
 } from "../mod.ts";
 
 interface FakeContainer {
@@ -161,6 +165,7 @@ function createStatefulFakePct(
       }
       const hostIdx = args.indexOf("--hostname");
       const hostname = hostIdx >= 0 ? args[hostIdx + 1] : `ct-${newCtid}`;
+      const descriptionIdx = args.indexOf("--description");
       // Realistic Proxmox clone: inherits template features, description, tags, unprivileged, net0.
       state.containers.set(newCtid, {
         ctid: newCtid,
@@ -168,7 +173,9 @@ function createStatefulFakePct(
         status: "stopped",
         unprivileged: tpl.unprivileged,
         features: tpl.features,
-        description: tpl.description,
+        description: descriptionIdx >= 0
+          ? args[descriptionIdx + 1]
+          : tpl.description,
         tags: tpl.tags,
         net0: tpl.net0,
         ipv4: `10.99.0.${newCtid % 250 || 2}`,
@@ -376,6 +383,412 @@ function sshPoolTarget(overrides: Record<string, unknown> = {}): TargetRecord {
     updatedAt: 1,
   };
 }
+
+Deno.test("pool ipConfig accepts only network address fields in both forms", async () => {
+  const provider = createProxmoxLxcProvider();
+  for (
+    const ipConfig of [
+      "ip=dhcp,bridge=vmbr2",
+      "dhcp,bridge=vmbr2",
+      "ip=dhcp,hwaddr=00",
+    ]
+  ) {
+    const error = await assertRejects(
+      () => provider.validateConfig(sshPoolTarget({ ipConfig }).config),
+      TargetError,
+    );
+    assertEquals(error.code, "invalid_config");
+  }
+  assertEquals(
+    mergeNet0Config(undefined, "vmbr1", "dhcp"),
+    "name=eth0,bridge=vmbr1,ip=dhcp",
+  );
+  assertEquals(
+    mergeNet0Config(undefined, "vmbr1", "10.10.0.50/24,gw=10.10.0.1"),
+    "name=eth0,bridge=vmbr1,ip=10.10.0.50/24,gw=10.10.0.1",
+  );
+});
+
+Deno.test("concurrent pools reject explicit or inherited static addresses before cloning", async () => {
+  const { runner, state } = createStatefulFakePct([{
+    ctid: 900,
+    hostname: "template",
+    status: "stopped",
+    unprivileged: 1,
+    net0: "name=eth0,bridge=vmbr0,ip=10.10.0.50/24",
+    snapshots: [],
+  }]);
+  const provider = createProxmoxLxcProvider({ pct: runner });
+  const ipConfig = "10.10.0.51/24,gw=10.10.0.1";
+  const error = await assertRejects(
+    () =>
+      provider.validateConfig(
+        sshPoolTarget({ ipConfig, maxInstances: 2 }).config,
+      ),
+    TargetError,
+  );
+  assertEquals(error.code, "invalid_config");
+  assertEquals(
+    validateProxmoxLxcPoolConfig(
+      sshPoolTarget({ ipConfig, maxInstances: 1 }).config,
+    ).ipConfig,
+    ipConfig,
+  );
+  const input = { instanceID: "f-net", installID: "inst", ttlExpiresAt: 1 };
+  await assertRejects(
+    () => provider.pool.fork(sshPoolTarget({ ipConfig: undefined }), input),
+    TargetError,
+    "static",
+  );
+  assertEquals(state.commands.some(([cmd]) => cmd === "clone"), false);
+  await provider.pool.fork(sshPoolTarget(), input);
+  assert(state.containers.get(9000)?.net0?.includes("ip=dhcp"));
+});
+
+Deno.test("pct management does not confuse other resources with a missing CT", async () => {
+  let stderr = "storage 'local-zfs' does not exist";
+  const manager = createPctProxmoxManager(() =>
+    Promise.resolve({ code: 2, stderr, stdout: "" })
+  );
+  assertEquals((await manager.getStatus(9000)).state, "error");
+  await assertRejects(() => manager.getConfig(9000), TargetError);
+  await assertRejects(() => manager.stopContainer(9000), TargetError);
+  await assertRejects(() => manager.destroyContainer(9000), TargetError);
+  stderr = "Configuration file 'nodes/agora/lxc/9001.conf' does not exist";
+  await assertRejects(() => manager.destroyContainer(9000), TargetError);
+  stderr = "Configuration file 'nodes/agora/lxc/9000.conf' does not exist";
+  assertEquals((await manager.getStatus(9000)).notFound, true);
+  assertEquals((await manager.getConfig(9000)).notFound, true);
+  await manager.stopContainer(9000);
+  await manager.destroyContainer(9000);
+});
+
+const API_MGMT = {
+  managementTransport: "api",
+  apiUrl: "https://agora.home:8006",
+  apiTokenRef: "file:proxmox-test",
+} as const;
+
+const CLONE_UPID =
+  "UPID:agora:00001000:00000001:67600000:vzclone:900:root@pam!otk:";
+
+function apiResponse(status: number, payload: unknown): PveHttpResponse {
+  return { status, body: JSON.stringify(payload) };
+}
+
+Deno.test("API management requires CT-specific evidence of absence", async () => {
+  let response = apiResponse(404, { message: "not found" });
+  const manager = createApiProxmoxManager(
+    "agora",
+    API_MGMT,
+    () => Promise.resolve("test"),
+    {
+      httpClient: () => Promise.resolve(response),
+    },
+  );
+  for (
+    const invalid of [
+      response,
+      apiResponse(500, { message: "storage 'zfs' does not exist" }),
+      apiResponse(500, { message: "CT 9001 does not exist" }),
+    ]
+  ) {
+    response = invalid;
+    assertEquals((await manager.getStatus(9000)).state, "error");
+    await assertRejects(() => manager.getConfig(9000), TargetError);
+    await assertRejects(() => manager.stopContainer(9000), TargetError);
+    await assertRejects(() => manager.destroyContainer(9000), TargetError);
+  }
+  response = apiResponse(200, { data: null });
+  await assertRejects(() => manager.getConfig(9000), TargetError);
+  // Proxmox can send the real error in the HTTP status reason, with data:null.
+  const confirmed = {
+    ...apiResponse(500, { data: null }),
+    statusText: "Configuration file 'nodes/agora/lxc/9000.conf' does not exist",
+  };
+  response = confirmed;
+  assertEquals((await manager.getStatus(9000)).notFound, true);
+  assertEquals((await manager.getConfig(9000)).notFound, true);
+  await manager.stopContainer(9000);
+  await manager.destroyContainer(9000);
+});
+
+Deno.test("API asynchronous mutations require a real worker ID and explicit successful exit", async () => {
+  let data: unknown = null;
+  let taskStatus: { status: string; exitstatus?: string } = {
+    status: "stopped",
+  };
+  const manager = createApiProxmoxManager(
+    "agora",
+    API_MGMT,
+    () => Promise.resolve("test"),
+    {
+      httpClient: (req) =>
+        Promise.resolve(apiResponse(200, {
+          data: req.method === "GET" ? taskStatus : data,
+        })),
+    },
+  );
+  const operations = [
+    () =>
+      manager.cloneContainer({
+        templateCtid: 900,
+        newCtid: 9000,
+        hostname: "clone",
+        cloneMode: "full",
+      }),
+    () => manager.startContainer(9000),
+    () => manager.shutdownContainer(9000),
+    () => manager.stopContainer(9000),
+    () => manager.destroyContainer(9000),
+    () => manager.createSnapshot(9000, "snap"),
+    () => manager.revertSnapshot(9000, "snap"),
+    () => manager.deleteSnapshot(9000, "snap"),
+  ];
+  for (const mutation of operations) {
+    for (const invalid of [null, "not-a-UPID", CLONE_UPID]) {
+      data = invalid;
+      await assertRejects(mutation, TargetError);
+    }
+  }
+  data = CLONE_UPID;
+  taskStatus = { status: "stopped", exitstatus: "OK" };
+  for (const mutation of operations) await mutation();
+  data = null;
+  await manager.updateConfig(9000, { tags: "otk" });
+});
+
+Deno.test("API task deadline aborts a pending request and preserves caller cancellation", async () => {
+  const fallback = new AbortController();
+  let polling = Promise.withResolvers<void>();
+  const pollAborted = Promise.withResolvers<void>();
+  const httpClient: PveHttpClient = (req) => {
+    if (req.method === "POST") {
+      return Promise.resolve(apiResponse(200, { data: CLONE_UPID }));
+    }
+    req.signal?.throwIfAborted();
+    polling.resolve();
+    return new Promise((_resolve, reject) => {
+      req.signal?.addEventListener("abort", () => {
+        pollAborted.resolve();
+        reject(req.signal!.reason);
+      }, { once: true });
+    });
+  };
+  const manager = createApiProxmoxManager(
+    "agora",
+    API_MGMT,
+    () => Promise.resolve("test"),
+    {
+      httpClient,
+      taskTimeoutMs: 20,
+    },
+  );
+  const rescue = setTimeout(() => fallback.abort(), 250);
+  try {
+    const error = await assertRejects(
+      () => manager.startContainer(9000, fallback.signal),
+      TargetError,
+    );
+    assertEquals(error.code, "proxmox_task_timeout");
+    await pollAborted.promise;
+  } finally {
+    clearTimeout(rescue);
+  }
+
+  const caller = new AbortController();
+  polling = Promise.withResolvers<void>();
+  const waiting = createApiProxmoxManager(
+    "agora",
+    API_MGMT,
+    () => Promise.resolve("test"),
+    {
+      httpClient,
+    },
+  ).startContainer(9000, caller.signal);
+  await polling.promise;
+  caller.abort();
+  await assertRejects(() => waiting, DOMException);
+});
+
+Deno.test("failed clone rollback remains discoverable even before its first config read-back", async () => {
+  const { runner, state } = createStatefulFakePct([{
+    ctid: 900,
+    hostname: "template",
+    status: "stopped",
+    unprivileged: 1,
+    snapshots: [],
+  }]);
+  let failConfig = true;
+  let failDestroy = true;
+  const pct: PctRunner = (args, options) => {
+    const [cmd, ctid] = args;
+    if (ctid === "9000" && cmd === "config" && failConfig) {
+      failConfig = false;
+      return Promise.resolve({ code: 1, stdout: "", stderr: "read failed" });
+    }
+    if (ctid === "9000" && cmd === "destroy" && failDestroy) {
+      return Promise.resolve({ code: 1, stdout: "", stderr: "storage failed" });
+    }
+    return runner(args, options);
+  };
+  const pool = sshPoolTarget();
+  const error = await assertRejects(
+    () =>
+      createProxmoxLxcProvider({ pct }).pool.fork(pool, {
+        instanceID: "f-rollback",
+        installID: "inst",
+        ttlExpiresAt: 1,
+      }),
+    TargetError,
+  );
+  assertEquals(error.code, "proxmox_config_failed");
+  assert(error.cause instanceof AggregateError);
+  assert(error.cause.message.includes("agora/9000 (f-rollback)"));
+  assertEquals(error.cause.errors.map(({ code }) => code), [
+    "proxmox_config_failed",
+    "proxmox_destroy_failed",
+  ]);
+  assert(state.containers.has(9000));
+  state.containers.set(9001, { ...state.containers.get(9000)!, ctid: 9001 });
+  const recovered = createProxmoxLxcProvider({ pct }).pool;
+  assertEquals(await recovered.listManaged!(pool, "other-install"), []);
+  const managed = await recovered.listManaged!(pool, "inst");
+  assertEquals(
+    managed.map(({ instanceID, externalRef }) => [instanceID, externalRef]),
+    [
+      ["f-rollback", "agora/9000"],
+    ],
+  );
+  failDestroy = false;
+  await recovered.destroy(managed[0].destroyMeta, managed[0].externalRef);
+  assertEquals(await recovered.listManaged!(pool, "inst"), []);
+  assertEquals(state.containers.has(9000), false);
+});
+
+Deno.test("API clone poll failure retains UPID and the accepted CT is discoverable on restart", async () => {
+  let clone: Record<string, unknown> | undefined;
+  const httpClient: PveHttpClient = (req) => {
+    const path = new URL(req.url).pathname;
+    if (path.endsWith("/clone")) {
+      const form = new URLSearchParams(req.body);
+      clone = {
+        hostname: form.get("hostname"),
+        description: form.get("description"),
+        unprivileged: 1,
+      };
+      return Promise.resolve(apiResponse(200, { data: CLONE_UPID }));
+    }
+    if (path.includes("/tasks/")) {
+      return Promise.resolve(apiResponse(502, { message: "poll unavailable" }));
+    }
+    if (path.endsWith("/900/config")) {
+      return Promise.resolve(apiResponse(200, { data: { unprivileged: 1 } }));
+    }
+    if (path.endsWith("/lxc")) {
+      return Promise.resolve(apiResponse(200, {
+        data: clone ? [{ vmid: 9000, status: "stopped" }] : [],
+      }));
+    }
+    if (path.endsWith("/9000/config")) {
+      return Promise.resolve(apiResponse(200, { data: clone }));
+    }
+    throw new Error(`Unexpected API call ${req.method} ${path}`);
+  };
+  const pool = sshPoolTarget({
+    ...API_MGMT,
+    guestTransport: "ssh",
+    guestSshKeyPath: "/home/user/.ssh/guest",
+  });
+  const ports = { httpClient, resolveSecret: () => Promise.resolve("test") };
+  const error = await assertRejects(
+    () =>
+      createProxmoxLxcProvider(ports).pool.fork(pool, {
+        instanceID: "f-pending",
+        installID: "inst",
+        ttlExpiresAt: 1,
+      }),
+    TargetError,
+  );
+  assertEquals(error.code, "proxmox_task_poll_failed");
+  assert(String(error.cause).includes(CLONE_UPID));
+  const recovered = await createProxmoxLxcProvider(ports).pool.listManaged!(
+    pool,
+    "inst",
+  );
+  assertEquals(
+    recovered.map(({ instanceID, externalRef }) => [instanceID, externalRef]),
+    [
+      ["f-pending", "agora/9000"],
+    ],
+  );
+});
+
+Deno.test("pool destroy checks ownership again after stop before deleting", async () => {
+  const { runner, state } = createStatefulFakePct([{
+    ctid: 9000,
+    hostname: "otk-f-original",
+    status: "running",
+    unprivileged: 1,
+    description: "otk-managed=f-original",
+    tags: "otk;otk-install-inst",
+    snapshots: [],
+  }]);
+  const pct: PctRunner = async (args, options) => {
+    const result = await runner(args, options);
+    if (args[0] === "stop") {
+      state.containers.get(9000)!.description = "replacement";
+    }
+    return result;
+  };
+  const pool = sshPoolTarget();
+  const provider = createProxmoxLxcProvider({ pct }).pool;
+  const [owned] = await provider.listManaged!(pool, "inst");
+  const error = await assertRejects(
+    () => provider.destroy(owned.destroyMeta, owned.externalRef),
+    TargetError,
+  );
+  assertEquals(error.code, "destroy_ownership_mismatch");
+  assertEquals(state.commands.some(([cmd]) => cmd === "destroy"), false);
+});
+
+Deno.test("pooled SSH guests rediscover DHCP addresses, including forks stored by older versions", async () => {
+  const { runner, state } = createStatefulFakePct([{
+    ctid: 900,
+    hostname: "template",
+    status: "stopped",
+    unprivileged: 1,
+    snapshots: [],
+  }]);
+  const pool = sshPoolTarget({
+    guestTransport: "ssh",
+    guestSshKeyPath: "/home/user/.ssh/guest",
+  });
+  const provider = createProxmoxLxcProvider({ pct: runner });
+  const fork = await provider.pool.fork(pool, {
+    instanceID: "f-dhcp",
+    installID: "inst",
+    ttlExpiresAt: 1,
+  });
+  const target: TargetRecord = {
+    ...pool,
+    id: "f-dhcp",
+    mode: "static",
+    config: fork.config,
+  };
+  assertEquals(fork.config.guestHost, undefined);
+  state.containers.get(9000)!.ipv4 = "10.99.0.251";
+  assertEquals((await provider.status(target)).address, "10.99.0.251");
+  const legacy = {
+    ...target,
+    config: { ...target.config, guestHost: "10.99.0.2" },
+  };
+  assertEquals((await provider.status(legacy)).address, "10.99.0.251");
+  assertEquals(
+    (await provider.status({ ...legacy, id: "configured-static" })).address,
+    "10.99.0.2",
+  );
+});
 
 Deno.test("pool (SSH pct): refuses privileged templates (unprivileged=0 or missing)", async () => {
   const { runner, state } = createStatefulFakePct([
@@ -901,7 +1314,7 @@ Deno.test("PVE HTTPS API: secret resolution, UPID task polling, pool fork/collis
         status: "stopped",
         unprivileged: tpl.unprivileged,
         features: tpl.features,
-        description: tpl.description,
+        description: form.get("description") ?? tpl.description,
         tags: tpl.tags,
         net0: tpl.net0,
         ipv4: `10.88.0.${newId % 250 || 2}`,
@@ -958,6 +1371,7 @@ Deno.test("PVE HTTPS API: secret resolution, UPID task polling, pool fork/collis
         );
       }
       assertEquals(url.searchParams.get("purge"), "1");
+      assertEquals(url.searchParams.has("force"), false);
       containers.delete(ctid);
       return Promise.resolve(jsonResp(200, { data: enqueueTask(1, "OK") }));
     }
@@ -1067,7 +1481,7 @@ Deno.test("PVE HTTPS API: secret resolution, UPID task polling, pool fork/collis
   });
   assertEquals(fork.externalRef, "agora/9101");
   assertEquals(fork.config.ctid, 9101);
-  assertEquals(fork.config.guestHost, "10.88.0.101");
+  assertEquals(fork.config.guestHost, undefined);
   assert(totalTaskPolls >= 4, "Expected multi-step UPID task polling");
 
   const ct = containers.get(9101)!;
@@ -1090,6 +1504,7 @@ Deno.test("PVE HTTPS API: secret resolution, UPID task polling, pool fork/collis
     createdAt: 1,
     updatedAt: 1,
   };
+  assertEquals((await provider.status(forkTarget)).address, "10.88.0.101");
   await provider.snapshots.create(forkTarget, "snap-api");
   assertEquals(
     (await provider.snapshots.list(forkTarget)).map((s) => s.name),

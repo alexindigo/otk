@@ -4,7 +4,12 @@ import { decodeBase64 } from "@std/encoding/base64";
 import { createHash } from "node:crypto";
 import { join } from "@std/path";
 import { TargetError, type TargetRecord } from "@otk/target-contract";
-import { decodeRemotePosixScript, type SshSpawner } from "@otk/target-ssh-core";
+import {
+  decodeRemotePosixScript,
+  type KnownHostsLease,
+  KnownHostsStore,
+  type SshSpawner,
+} from "@otk/target-ssh-core";
 import {
   createProxmoxLxcProvider,
   defaultResolveProxmoxSecret,
@@ -188,6 +193,30 @@ Deno.test("config validation: apiTokenRef accepts only allowlisted secret refs, 
   );
   assertEquals(edited.apiTokenRef, "file:agora-pve.token");
   assertEquals(edited.workspace, "/home/tester/work2");
+
+  const publicConfig = provider.publicConfig(validated);
+  const sameOrigin = await provider.validateConfig(
+    { ...publicConfig, apiUrl: "https://AGORA.home:8006/proxy/" },
+    { mode: "static", existing: validated },
+  );
+  assertEquals(sameOrigin.apiTokenRef, validated.apiTokenRef);
+  const otherOrigin = { ...publicConfig, apiUrl: "https://agora.home:8007" };
+  const changedOrigin = await assertRejects(
+    () =>
+      provider.validateConfig(otherOrigin, {
+        mode: "static",
+        existing: validated,
+      }),
+    TargetError,
+  );
+  assertEquals(changedOrigin.code, "invalid_secret_ref");
+  assertEquals(
+    (await provider.validateConfig(
+      { ...otherOrigin, apiTokenRef: "file:other-pve.token" },
+      { mode: "static", existing: validated },
+    )).apiTokenRef,
+    "file:other-pve.token",
+  );
 
   // Rejects plaintext http:// and embedded credentials in apiUrl.
   assertThrows(
@@ -636,6 +665,169 @@ Deno.test("pct-exec: binary-safe sync (with maxBytes cap) and pull (with SHA-256
   }
   assertEquals(combined, pullPayload);
   assertEquals(endEvent, { sha256: expectedSha, size: pullPayload.byteLength });
+});
+
+Deno.test("pct sync abort cancels a paused archive and releases the SSH lease", async () => {
+  const abort = new AbortController();
+  const waitingForChunk = Promise.withResolvers<void>();
+  let archiveController!: ReadableStreamDefaultController<Uint8Array>;
+  let cancelled = false;
+  let released = false;
+  let killed = false;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      archiveController = controller;
+      controller.enqueue(Uint8Array.of(1));
+    },
+    pull() {
+      waitingForChunk.resolve();
+    },
+    cancel() {
+      cancelled = true;
+    },
+  }, { highWaterMark: 0 });
+  class TestKnownHostsStore extends KnownHostsStore {
+    override acquire(): Promise<KnownHostsLease> {
+      return Promise.resolve({
+        knownHostsFile: "/home/tester/otk/test-known-hosts",
+        hostKeyPolicy: "strict",
+        tryCommitEarly: () => Promise.resolve(false),
+        commit: () => Promise.resolve(),
+        release() {
+          released = true;
+        },
+      });
+    }
+  }
+  const provider = createProxmoxLxcProvider({
+    knownHostsStore: new TestKnownHostsStore("/home/tester/otk"),
+    managementSsh: () => ({
+      stdin: new WritableStream(),
+      stdout: bytesStream([]),
+      stderr: bytesStream([]),
+      status: Promise.resolve({ code: 0 }),
+      kill() {
+        killed = true;
+      },
+    }),
+  });
+  const pending = provider.sync(sshStaticTarget(), {
+    stream,
+    signal: abort.signal,
+  });
+  await waitingForChunk.promise;
+  abort.abort();
+  // Unblock the old implementation so its failed assertion can be reported.
+  const fallback = setTimeout(() => {
+    if (!cancelled) archiveController.close();
+  }, 100);
+  try {
+    await assertRejects(() => pending, Error, "Sync aborted");
+    assertEquals([cancelled, killed, released, stream.locked], [
+      true,
+      true,
+      true,
+      false,
+    ]);
+  } finally {
+    clearTimeout(fallback);
+  }
+});
+
+Deno.test("management refuses a different node even when SSH connects", async () => {
+  let actualNode = "other-node";
+  let dispatched = 0;
+  const spawner: SshSpawner = (args, options) => {
+    const script = decodeRemotePosixScript(args.at(-1)!)!;
+    // Run the generated host script against fake Proxmox programs in the test guest.
+    const child = new Deno.Command("sh", {
+      args: [
+        "-c",
+        [
+          `readlink() { printf 'nodes/%s\\n' '${actualNode}'; }`,
+          "pct() { printf 'pct dispatched\\n' >&2; }",
+          script,
+        ].join("\n"),
+      ],
+      stdin: options.stdin,
+      stdout: "piped",
+      stderr: "piped",
+    }).spawn();
+    const stderr = child.stderr.pipeThrough(
+      new TransformStream({
+        transform(chunk, controller) {
+          if (new TextDecoder().decode(chunk).includes("pct dispatched")) {
+            dispatched++;
+          }
+          controller.enqueue(chunk);
+        },
+      }),
+    );
+    return {
+      stdin: options.stdin === "piped" ? child.stdin : undefined,
+      stdout: child.stdout,
+      stderr,
+      status: child.status,
+      kill: (signal) => {
+        try {
+          child.kill(signal);
+        } catch {
+          // Already exited.
+        }
+      },
+    };
+  };
+  const provider = createProxmoxLxcProvider({ managementSsh: spawner });
+  const target = sshStaticTarget({ managementHost: "192.0.2.9" });
+  const error = await assertRejects(() => provider.start(target), Error);
+  assert(String(error.cause).includes("node"));
+  assertEquals(dispatched, 0);
+
+  actualNode = "agora";
+  await provider.start(target);
+  assertEquals(dispatched, 1);
+});
+
+Deno.test("pct guest exec, sync, and pull refuse a different node", async () => {
+  const provider = createProxmoxLxcProvider({
+    managementSsh: (args, options) => {
+      const script = decodeRemotePosixScript(args.at(-1)!)!;
+      const child = new Deno.Command("sh", {
+        args: [
+          "-c",
+          `readlink() { printf 'nodes/other-node\\n'; }\npct() { return 0; }\n${script}`,
+        ],
+        stdin: options.stdin,
+        stdout: "piped",
+        stderr: "piped",
+      }).spawn();
+      return {
+        stdin: options.stdin === "piped" ? child.stdin : undefined,
+        stdout: child.stdout,
+        stderr: child.stderr,
+        status: child.status,
+        kill: (signal) => {
+          try {
+            child.kill(signal);
+          } catch {
+            // Already exited.
+          }
+        },
+      };
+    },
+  });
+  const target = sshStaticTarget();
+  const exec = await Array.fromAsync(provider.exec(target, { argv: ["true"] }));
+  assertEquals(exec.at(-1)?.t, "error");
+  await assertRejects(
+    () => provider.sync(target, { stream: bytesStream([]) }),
+    Error,
+    "node",
+  );
+  const pulled = await Array.fromAsync(
+    provider.pull(target, { path: "/home/tester/work/out" }),
+  );
+  assertEquals(pulled.at(-1)?.t, "error");
 });
 
 Deno.test("guestTransport 'ssh' with SSH management keeps management and guest SSH identities strictly separate", async () => {

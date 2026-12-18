@@ -23,6 +23,7 @@ export interface ProxmoxCloneRequest {
   readonly templateCtid: number;
   readonly newCtid: number;
   readonly hostname: string;
+  readonly description?: string;
   readonly cloneMode: ProxmoxCloneMode;
   readonly storage?: string;
 }
@@ -110,9 +111,25 @@ export function mapProxmoxState(raw: string): TargetState {
 }
 
 /** Return true iff an error message indicates the target CTID does not exist. */
-export function isProxmoxNotFoundError(message: string): boolean {
-  return /does not exist|not found|no such|configuration file .* does not exist/i
-    .test(message);
+export function isProxmoxNotFoundError(message: string, ctid: number): boolean {
+  const detail = message.trim();
+  const config =
+    /^configuration file '(?:\/etc\/pve\/)?nodes\/[^/]+\/lxc\/(\d+)\.conf' does not exist$/i
+      .exec(detail);
+  const guest = /^(?:ct|container|vm) '?(\d+)'? (?:does not exist|not found)$/i
+    .exec(detail);
+  return (config ?? guest)?.[1] === String(ctid);
+}
+
+/** Ignore a redundant stop only if Proxmox reports this CT is already stopped. */
+export function isProxmoxNotRunningError(
+  message: string,
+  ctid: number,
+): boolean {
+  const guest = /^ct (\d+) (?:not running|already stopped)$/i.exec(
+    message.trim(),
+  );
+  return guest?.[1] === String(ctid);
 }
 
 /** Return true iff a clone failure indicates the candidate CTID is already taken. */

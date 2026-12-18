@@ -33,7 +33,6 @@ import {
   formatOtkTags,
   hasOtkInstallTag,
   mergeNestingFeature,
-  mergeNet0Config,
   parseOtkDescription,
   PROXMOX_LXC_DESCRIPTOR,
   type ProxmoxLxcPoolConfig,
@@ -42,11 +41,12 @@ import {
   publicProxmoxLxcConfig,
   validateCtid,
   validateNodeName,
+  validatePoolNetwork,
   validateProxmoxLxcPoolConfig,
   validateProxmoxLxcStaticConfig,
   verifyMergedFeatures,
 } from "./config.ts";
-import type { ProxmoxManager } from "./manager.ts";
+import type { ProxmoxContainerConfig, ProxmoxManager } from "./manager.ts";
 import { createApiProxmoxManager, type PveHttpClient } from "./pve-api.ts";
 import {
   createPctProxmoxManager,
@@ -113,6 +113,36 @@ function cloneHostnameFor(instanceID: string): string {
     .replace(/^-|-$/g, "")
     .slice(0, 63);
   return sanitized || "otk-lxc";
+}
+
+function managedCloneInstance(
+  config: ProxmoxContainerConfig,
+  installID: string,
+): string | undefined {
+  const instanceID = parseOtkDescription(config.description);
+  if (instanceID && hasOtkInstallTag(config.tags, installID)) return instanceID;
+
+  // Proxmox writes the provisional marker during clone allocation, before
+  // polling, read-back, or the config update that installs the final markers.
+  const pending =
+    /^otk-cloning=([A-Za-z0-9._-]{1,128});otk-install=([A-Za-z0-9._-]{1,128});ctid=(\d+)$/
+      .exec(config.description ?? "");
+  if (
+    pending?.[2] === installID &&
+    pending[3] === String(config.ctid) &&
+    config.raw?.hostname === cloneHostnameFor(pending[1])
+  ) {
+    return pending[1];
+  }
+}
+
+function configuredGuestHost(
+  target: TargetRecord,
+  cfg: ProxmoxLxcStaticConfig,
+): string | undefined {
+  // The broker reserves f- IDs for pool instances. Older instances stored
+  // a DHCP discovery in guestHost; only a static target can configure one.
+  return target.id.startsWith("f-") ? undefined : cfg.guestHost;
 }
 
 function formatExternalRef(node: string, ctid: number): string {
@@ -205,6 +235,7 @@ export class ProxmoxLxcProvider implements TargetProvider {
     if (mgmt.managementTransport === "ssh") {
       const pct = this.#pctOverride ??
         createSshPctRunner(this.#managementSsh, mgmt, {
+          node,
           knownHostsStore: this.#knownHostsStore,
           stateDir: this.#stateDir,
         });
@@ -236,10 +267,12 @@ export class ProxmoxLxcProvider implements TargetProvider {
   }
 
   async #resolveGuestHost(
+    target: TargetRecord,
     cfg: ProxmoxLxcStaticConfig,
     signal?: AbortSignal,
   ): Promise<string> {
-    if (cfg.guestHost) return cfg.guestHost;
+    const configuredHost = configuredGuestHost(target, cfg);
+    if (configuredHost) return configuredHost;
     const mgmt = extractManagementConfig(cfg);
     const manager = this.#managerFor(cfg.node, mgmt);
     const ip = await manager.discoverGuestIp(cfg.ctid, signal);
@@ -309,7 +342,7 @@ export class ProxmoxLxcProvider implements TargetProvider {
     const st = await manager.getStatus(cfg.ctid, signal);
     let address: string | undefined;
     if (cfg.guestTransport === "ssh") {
-      address = cfg.guestHost;
+      address = configuredGuestHost(target, cfg);
       if (!address && st.state === "running") {
         address = await manager.discoverGuestIp(cfg.ctid, signal);
       }
@@ -356,6 +389,7 @@ export class ProxmoxLxcProvider implements TargetProvider {
         cfg.workspace,
         input,
         {
+          node: cfg.node,
           knownHostsStore: this.#knownHostsStore,
           stateDir: this.#stateDir,
         },
@@ -363,7 +397,7 @@ export class ProxmoxLxcProvider implements TargetProvider {
       return;
     }
 
-    const host = await this.#resolveGuestHost(cfg, input.signal);
+    const host = await this.#resolveGuestHost(target, cfg, input.signal);
     yield* sshExec(
       this.#guestSsh,
       this.#guestSshConnection(target, cfg, host),
@@ -393,13 +427,14 @@ export class ProxmoxLxcProvider implements TargetProvider {
         cfg.workspace,
         input,
         {
+          node: cfg.node,
           knownHostsStore: this.#knownHostsStore,
           stateDir: this.#stateDir,
         },
       );
     }
 
-    const host = await this.#resolveGuestHost(cfg, input.signal);
+    const host = await this.#resolveGuestHost(target, cfg, input.signal);
     return await sshSync(
       this.#guestSsh,
       this.#guestSshConnection(target, cfg, host),
@@ -428,6 +463,7 @@ export class ProxmoxLxcProvider implements TargetProvider {
         cfg.ctid,
         input,
         {
+          node: cfg.node,
           knownHostsStore: this.#knownHostsStore,
           stateDir: this.#stateDir,
         },
@@ -435,7 +471,7 @@ export class ProxmoxLxcProvider implements TargetProvider {
       return;
     }
 
-    const host = await this.#resolveGuestHost(cfg, input.signal);
+    const host = await this.#resolveGuestHost(target, cfg, input.signal);
     yield* sshPull(
       this.#guestSsh,
       this.#guestSshConnection(target, cfg, host),
@@ -494,12 +530,57 @@ export class ProxmoxLxcProvider implements TargetProvider {
     },
   };
 
-  async #cleanupFailedClone(
+  async #verifyCloneOwnership(
     manager: ProxmoxManager,
-    ctid: number,
+    meta: ProxmoxDestroyMeta,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const { config, notFound } = await manager.getConfig(meta.ctid, signal);
+    if (notFound) return false;
+    if (
+      config?.ctid !== meta.ctid ||
+      managedCloneInstance(config, meta.installID) !== meta.instanceID
+    ) {
+      throw new TargetError(
+        "destroy_ownership_mismatch",
+        "Refusing to destroy Proxmox LXC: container ownership markers do not match",
+        { status: 409 },
+      );
+    }
+    if (config.raw?.lock === "create") {
+      throw new TargetError(
+        "proxmox_clone_pending",
+        "Proxmox LXC clone is still locked for creation; retry cleanup later",
+        { status: 409 },
+      );
+    }
+    return true;
+  }
+
+  async #destroyOwnedClone(
+    manager: ProxmoxManager,
+    meta: ProxmoxDestroyMeta,
+    signal?: AbortSignal,
   ): Promise<void> {
-    await manager.stopContainer(ctid).catch(() => {});
-    await manager.destroyContainer(ctid).catch(() => {});
+    const status = await manager.getStatus(meta.ctid, signal);
+    if (
+      status.notFound ||
+      !await this.#verifyCloneOwnership(manager, meta, signal)
+    ) return;
+    if (status.state === "error" || status.state === "unknown") {
+      throw new TargetError(
+        "proxmox_status_failed",
+        "Could not confirm Proxmox container status before destruction",
+        { status: 502, cause: new Error(status.detail) },
+      );
+    }
+    // Proxmox stop and delete have no conditional ownership parameter.
+    // Check immediately before each mutation and never force deletion.
+    if (status.state !== "stopped") {
+      await manager.stopContainer(meta.ctid, signal);
+      if (!await this.#verifyCloneOwnership(manager, meta, signal)) return;
+    }
+    await manager.destroyContainer(meta.ctid, signal);
   }
 
   readonly pool: TargetPoolCapability = {
@@ -533,6 +614,11 @@ export class ProxmoxLxcProvider implements TargetProvider {
           { status: 400 },
         );
       }
+      validatePoolNetwork(
+        poolCfg,
+        templateLookup.config.net0,
+        templateLookup.config.raw,
+      );
 
       // 2. Allocate a free CTID in [ctidMin, ctidMax] with collision retry.
       const existingList = await manager.listContainers(signal);
@@ -540,6 +626,10 @@ export class ProxmoxLxcProvider implements TargetProvider {
       occupied.add(poolCfg.templateCtid);
 
       const hostname = cloneHostnameFor(input.instanceID);
+      const expectedDescription = formatOtkDescription(input.instanceID);
+      const expectedTags = formatOtkTags(input.installID);
+      const pendingDescription =
+        `otk-cloning=${input.instanceID.trim()};otk-install=${input.installID.trim()}`;
       let clonedCtid: number | undefined;
 
       for (let ctid = poolCfg.ctidMin; ctid <= poolCfg.ctidMax; ctid++) {
@@ -549,6 +639,7 @@ export class ProxmoxLxcProvider implements TargetProvider {
             templateCtid: poolCfg.templateCtid,
             newCtid: ctid,
             hostname,
+            description: `${pendingDescription};ctid=${ctid}`,
             cloneMode: poolCfg.cloneMode,
             ...(poolCfg.storage ? { storage: poolCfg.storage } : {}),
           },
@@ -577,6 +668,13 @@ export class ProxmoxLxcProvider implements TargetProvider {
         );
       }
 
+      const meta: ProxmoxDestroyMeta = {
+        node: poolCfg.node,
+        ctid: clonedCtid,
+        instanceID: input.instanceID.trim(),
+        installID: input.installID.trim(),
+        management: mgmt,
+      };
       try {
         // 3. Read cloned config, merge nesting=1 preserving existing flags, overwrite description & tags.
         const initialLookup = await manager.getConfig(clonedCtid, signal);
@@ -588,6 +686,15 @@ export class ProxmoxLxcProvider implements TargetProvider {
           );
         }
         const initialCfg = initialLookup.config;
+        if (
+          managedCloneInstance(initialCfg, meta.installID) !== meta.instanceID
+        ) {
+          throw new TargetError(
+            "clone_verification_failed",
+            "Cloned Proxmox LXC did not contain the initial ownership marker",
+            { status: 502 },
+          );
+        }
         if (!initialCfg.unprivileged) {
           throw new TargetError(
             "privileged_template_rejected",
@@ -597,12 +704,10 @@ export class ProxmoxLxcProvider implements TargetProvider {
         }
 
         const mergedFeatures = mergeNestingFeature(initialCfg.features);
-        const expectedDescription = formatOtkDescription(input.instanceID);
-        const expectedTags = formatOtkTags(input.installID);
-        const mergedNet0 = mergeNet0Config(
+        const mergedNet0 = validatePoolNetwork(
+          poolCfg,
           initialCfg.net0,
-          poolCfg.bridge,
-          poolCfg.ipConfig,
+          initialCfg.raw,
         );
 
         await manager.updateConfig(
@@ -629,8 +734,8 @@ export class ProxmoxLxcProvider implements TargetProvider {
         if (
           !readBack.unprivileged ||
           !verifyMergedFeatures(initialCfg.features, readBack.features) ||
-          parseOtkDescription(readBack.description) !== input.instanceID ||
-          !hasOtkInstallTag(readBack.tags, input.installID)
+          parseOtkDescription(readBack.description) !== meta.instanceID ||
+          !hasOtkInstallTag(readBack.tags, meta.installID)
         ) {
           throw new TargetError(
             "clone_verification_failed",
@@ -643,12 +748,10 @@ export class ProxmoxLxcProvider implements TargetProvider {
         await manager.startContainer(clonedCtid, signal);
 
         // 6. Discover guest IP ONLY when guestTransport === "ssh" (pct-exec needs no guest IP wait!).
-        let guestHost: string | undefined;
         if (poolCfg.guestTransport === "ssh") {
           const attempts = Math.max(1, this.#ipDiscoveryAttempts);
           for (let attempt = 0; attempt < attempts; attempt++) {
-            guestHost = await manager.discoverGuestIp(clonedCtid, signal);
-            if (guestHost) break;
+            if (await manager.discoverGuestIp(clonedCtid, signal)) break;
             if (attempt + 1 < attempts) {
               await sleepWithAbort(this.#ipDiscoveryDelayMs, signal);
             }
@@ -663,7 +766,6 @@ export class ProxmoxLxcProvider implements TargetProvider {
           workspace: poolCfg.workspace,
           ...(poolCfg.guestTransport === "ssh"
             ? {
-              ...(guestHost ? { guestHost } : {}),
               ...(poolCfg.guestPort !== undefined
                 ? { guestPort: poolCfg.guestPort }
                 : {}),
@@ -677,8 +779,8 @@ export class ProxmoxLxcProvider implements TargetProvider {
           provider: this.kind,
           node: poolCfg.node,
           ctid: clonedCtid,
-          instanceID: input.instanceID,
-          installID: input.installID,
+          instanceID: meta.instanceID,
+          installID: meta.installID,
           ...mgmt,
         };
 
@@ -688,7 +790,29 @@ export class ProxmoxLxcProvider implements TargetProvider {
           destroyMeta,
         };
       } catch (error) {
-        await this.#cleanupFailedClone(manager, clonedCtid);
+        try {
+          await this.#destroyOwnedClone(manager, meta);
+        } catch (rollbackError) {
+          const cause = new AggregateError(
+            [error, rollbackError],
+            `Proxmox LXC rollback failed for ${meta.node}/${meta.ctid} (${meta.instanceID})`,
+          );
+          if (error instanceof TargetError) {
+            throw new TargetError(error.code, error.safeMessage, {
+              status: error.status,
+              cause,
+            });
+          }
+          if (error instanceof Error && error.name === "AbortError") {
+            throw Object.assign(new DOMException(error.message, error.name), {
+              cause,
+            });
+          }
+          throw new Error(
+            error instanceof Error ? error.message : String(error),
+            { cause },
+          );
+        }
         throw error;
       }
     },
@@ -716,40 +840,7 @@ export class ProxmoxLxcProvider implements TargetProvider {
       }
 
       const manager = this.#managerFor(meta.node, meta.management);
-      const lookup = await manager.getConfig(meta.ctid, signal);
-
-      if (!lookup.notFound) {
-        const liveConfig = lookup.config;
-        // Triple verification: (1) CTID matches, (2) description has exact otk-managed=<instanceID>, (3) tags contain otk-install-<installID>.
-        if (!liveConfig || liveConfig.ctid !== meta.ctid) {
-          throw new TargetError(
-            "destroy_ownership_mismatch",
-            "Refusing to destroy Proxmox LXC: live CTID verification failed",
-            { status: 409 },
-          );
-        }
-        const liveInstance = parseOtkDescription(liveConfig.description);
-        if (liveInstance !== meta.instanceID) {
-          throw new TargetError(
-            "destroy_ownership_mismatch",
-            "Refusing to destroy Proxmox LXC: container description does not match otk-managed instance ID",
-            { status: 409 },
-          );
-        }
-        if (!hasOtkInstallTag(liveConfig.tags, meta.installID)) {
-          throw new TargetError(
-            "destroy_ownership_mismatch",
-            "Refusing to destroy Proxmox LXC: container tags do not contain matching otk-install tag",
-            { status: 409 },
-          );
-        }
-
-        const st = await manager.getStatus(meta.ctid, signal);
-        if (!st.notFound && st.state !== "stopped") {
-          await manager.stopContainer(meta.ctid, signal);
-        }
-        await manager.destroyContainer(meta.ctid, signal);
-      }
+      await this.#destroyOwnedClone(manager, meta, signal);
 
       const store = this.#knownHostsStore ??
         (this.#stateDir ? sharedKnownHostsStore(this.#stateDir) : undefined);
@@ -779,9 +870,8 @@ export class ProxmoxLxcProvider implements TargetProvider {
         }
         const lookup = await manager.getConfig(ct.ctid, signal);
         if (lookup.notFound || !lookup.config) continue;
-        const instanceID = parseOtkDescription(lookup.config.description);
+        const instanceID = managedCloneInstance(lookup.config, installID);
         if (!instanceID) continue;
-        if (!hasOtkInstallTag(lookup.config.tags, installID)) continue;
 
         managed.push({
           instanceID,
