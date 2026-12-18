@@ -312,7 +312,8 @@ export class OpencodeV2DigestSink {
           throw new OperationFailure(
             "unavailable",
             "native.unavailable",
-            new Error("V2 history source identity is unavailable"),
+            undefined,
+            { reason: "The native history source could not be confirmed." },
           );
         }
         return this.#native.db;
@@ -801,7 +802,8 @@ export class OpencodeV2DigestSink {
       throw new OperationFailure(
         "unavailable",
         "native.unavailable",
-        new Error("V2 upgrade source identity is unavailable"),
+        undefined,
+        { reason: "The native upgrade source could not be confirmed." },
       );
     }
     const result: string[] = [];
@@ -852,6 +854,7 @@ export class OpencodeV2DigestSink {
             "unavailable",
             "native.unavailable",
             error,
+            { reason: "The native read could not be completed." },
           );
         }
       }]),

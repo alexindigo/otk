@@ -14,6 +14,45 @@ const service = {
   pid: 42,
 };
 
+for (
+  const [label, message, reason] of [
+    [
+      "retains a tagged reason",
+      "This model is not available in the project.",
+      "This model is not available in the project.",
+    ],
+    [
+      "redacts credentials",
+      "authorization: Bearer fixture-secret",
+      "The native reason contains credential data and is not shown",
+    ],
+  ] as const
+) {
+  Deno.test(`V2 SDK rejection without an HTTP response ${label}`, async () => {
+    const signal = new AbortController().signal;
+    const client = new V2Client(service, 1000, signal);
+    const cause = Object.assign(new Error(message), {
+      _tag: "InvalidRequestError",
+    });
+    const call = () =>
+      Promise.reject(new Error("private SDK context", { cause }));
+    try {
+      for (
+        const rejection of [
+          () => client.effect(call),
+          () => client.read(call, signal, "interactive"),
+        ]
+      ) {
+        const failure = await assertRejects(rejection, OperationFailure);
+        assertEquals(failure.outcome, "rejected");
+        assertEquals(failure.facts?.reason, reason);
+      }
+    } finally {
+      await client.join();
+    }
+  });
+}
+
 Deno.test("V2 effect diagnostics retain HTTP status/ref and native settled tags independently of certainty", async () => {
   const client = new V2Client(
     service,

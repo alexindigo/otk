@@ -243,6 +243,9 @@ export async function preparePrompt(
       "rejected",
       cause instanceof HarnessError ? cause.code : "attachment",
       cause,
+      cause instanceof HarnessError ? cause.facts : {
+        reason: "The prompt attachments could not be prepared.",
+      },
     );
   }
 }

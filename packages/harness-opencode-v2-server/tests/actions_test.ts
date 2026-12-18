@@ -22,6 +22,32 @@ Deno.test("V2 contract action reports a lost post-effect read as unknown without
   });
 });
 
+Deno.test("V2 contract rejection preserves the safe facts and diagnostic identity", async () => {
+  const signal = new AbortController().signal;
+  const facts = {
+    reason: "The chosen model is unavailable.",
+    origin: "composer" as const,
+    record: { messageID: "request:failure:fixture" },
+  };
+  const failure = new OperationFailure(
+    "rejected",
+    "native.rejected",
+    new Error("private transport diagnostics"),
+    facts,
+    "fixture",
+  );
+  const error = await assertRejects(() =>
+    callAction({ signal }, () => Promise.reject(failure))
+  );
+  assertEquals(error, {
+    outcome: "rejected",
+    code: "native.rejected",
+    text: facts.reason,
+    diagnosticID: "fixture",
+    facts,
+  });
+});
+
 Deno.test("V2 contract permissions retain the exact asking session and fence its reply once", async function contractPermissionOwner() {
   const { pending, calls, client } = fixture();
   try {

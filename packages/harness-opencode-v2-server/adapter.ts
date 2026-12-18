@@ -1130,7 +1130,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     try {
       return await run();
     } catch (cause) {
-      const error =
+      let error =
         cause instanceof HarnessError && cause.code === "authentication"
           ? new OperationFailure("rejected", cause.code, cause, cause.facts)
           : cause;
@@ -1163,10 +1163,13 @@ export class OpencodeV2ServerAdapter implements Adapter {
         const retained = this.transcript.failure(message, operation?.signal);
         await (operation?.wait ? operation.wait(retained) : retained);
         const part = message.parts[0];
-        if (part.kind === "external") retainedFailure = part.failure;
-        if (error.facts && part.kind === "external") {
-          error.facts.record = part.failure?.facts?.record;
-          error.facts.origin = failure.facts.origin;
+        if (part.kind === "external") {
+          retainedFailure = part.failure;
+          error = new OperationFailure(error.outcome, error.code, error, {
+            ...error.facts,
+            record: retainedFailure?.facts?.record,
+            origin: failure.facts.origin,
+          });
         }
       }
       // An actual HTTP rejection has independent HTTP provenance, not an
@@ -1201,7 +1204,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
                   : error.outcome === "unavailable"
                   ? "same-intent" as const
                   : "new-intent" as const,
-                diagnosticID: crypto.randomUUID(),
+                diagnosticID: error.diagnosticID,
               },
             }
             : {}),

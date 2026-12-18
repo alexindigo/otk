@@ -47,6 +47,8 @@ export function refuse(code: string, text: string): never {
   throw new OperationFailure("rejected", code, undefined, { reason: text });
 }
 
+const disconnected = { reason: "The native connection changed." };
+
 function contractFailure(
   error: unknown,
   dispatched: boolean,
@@ -67,6 +69,9 @@ function contractFailure(
     outcome,
     code: known ? error.code : `native.${outcome}`,
     text: facts?.reason ?? text,
+    ...(error instanceof OperationFailure
+      ? { diagnosticID: error.diagnosticID }
+      : {}),
     ...(error instanceof V2MissingSession && outcome === "rejected"
       ? { facts: { ...facts, sessionAbsent: true } }
       : facts
@@ -356,6 +361,7 @@ export class V2Client {
         "unavailable",
         "native.unavailable",
         this.signal.reason,
+        disconnected,
       );
     }
     this.signal.throwIfAborted();
@@ -400,9 +406,11 @@ export class V2Client {
           context.dispatched ? "unknown" : "unavailable",
           context.dispatched ? "native.unknown" : "native.unavailable",
           cause,
+          context.dispatched ? undefined : disconnected,
         );
       }
-      const tag = errorTag(cause);
+      const sdkError = taggedFailure(cause);
+      const tag = sdkError?._tag;
       if (tag && settled.includes(tag)) return undefined;
       const known = nativeFailure(cause);
       if (known instanceof OperationFailure) throw known;
@@ -427,6 +435,7 @@ export class V2Client {
           "rejected",
           tag === "SessionBusyError" ? "session.busy" : "native.rejected",
           context.failure ?? cause,
+          context.failure?.facts ?? known?.facts ?? this.failureFacts(sdkError),
         );
       }
       if (!context.dispatched) throw cause;
@@ -488,7 +497,8 @@ export class V2Client {
       signal?.throwIfAborted();
       const known = nativeFailure(cause);
       if (known) throw known;
-      const tag = errorTag(cause);
+      const sdkError = taggedFailure(cause);
+      const tag = sdkError?._tag;
       if (tag === "SessionNotFoundError") {
         throw new V2MissingSession(context.failure?.facts);
       }
@@ -511,6 +521,7 @@ export class V2Client {
           "rejected",
           "native.rejected",
           context.failure ?? cause,
+          context.failure?.facts ?? this.failureFacts(sdkError),
         );
       }
       // Transport, timeout, incompatible bodies and unknown errors cannot prove
@@ -519,14 +530,21 @@ export class V2Client {
         "unavailable",
         "native.unavailable",
         context.failure ?? cause,
+        context.failure?.facts ?? {
+          reason: "The native read could not be completed.",
+        },
       );
     }
   }
 }
 export function errorTag(cause: unknown): string | undefined {
+  return taggedFailure(cause)?._tag;
+}
+function taggedFailure(cause: unknown): { _tag: string } | undefined {
   for (const value of causes(cause)) {
-    const tag = Reflect.get(value, "_tag");
-    if (typeof tag === "string") return tag;
+    if ("_tag" in value && typeof value._tag === "string") {
+      return value as { _tag: string };
+    }
   }
 }
 function nativeFailure(

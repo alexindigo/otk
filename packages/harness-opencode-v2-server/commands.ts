@@ -9,7 +9,12 @@ import {
 import type { CommandOption } from "./catalog-facts.ts";
 import type { AttachmentPolicy } from "./native-policies.ts";
 import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
-import type { ActionOperation, OpenCodeClient, V2Client } from "./client.ts";
+import {
+  type ActionOperation,
+  type OpenCodeClient,
+  refuse,
+  type V2Client,
+} from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { selectAction } from "./session-actions.ts";
 import { mapCommands, mapSkills, mergeCommands } from "./catalog-readers.ts";
@@ -30,7 +35,7 @@ export async function commandFiles(
     // Preparation has performed no native I/O. The core's conservative fence
     // cannot turn a proven input rejection into an uncertain dispatch.
     if (cause instanceof HarnessError) {
-      throw new OperationFailure("rejected", cause.code, cause);
+      throw new OperationFailure("rejected", cause.code, cause, cause.facts);
     }
     throw cause;
   }
@@ -189,11 +194,7 @@ export function commands(
           ? { id: selected.skillID }
           : undefined;
         if (!command && !skill) {
-          throw new OperationFailure(
-            "rejected",
-            "command",
-            new HarnessError("command", "That command is no longer available"),
-          );
+          refuse("command", "That command is no longer available");
         }
         const files = await commandFiles(
           input,
