@@ -142,3 +142,15 @@
   background: transparent;
   box-shadow: none;
 }
+.otk-picker-content.has-list {
+  flex: 1 1 auto;
+  min-block-size: 0;
+  overflow: hidden;
+}
+.otk-picker-content.has-list > :not(.otk-picker-list) {
+  flex: 0 0 auto;
+}
+.otk-picker-list {
+  flex: 1 1 auto;
+  min-block-size: 0;
+}
