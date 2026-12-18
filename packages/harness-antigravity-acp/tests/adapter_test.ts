@@ -59,12 +59,59 @@ const updateText = (sessionUpdate: string, text: string) => ({
 
 function fake(
   signedOut = false,
-  options: { persistOnPrompt?: boolean } = {},
+  options: {
+    persistOnPrompt?: boolean;
+    extraModels?: string[];
+    extraModes?: string[];
+    initialModel?: string;
+    thoughtLevelsByModel?: Record<
+      string,
+      { default: string; values: string[] }
+    >;
+    rejectThoughtLevel?: boolean;
+  } = {},
 ) {
   let created = false;
   let saved = false;
   let authOut = signedOut;
+  let currentModel = options.initialModel ?? "fixture-base";
+  let currentMode = "ode";
+  let currentThought = options.thoughtLevelsByModel?.[currentModel]?.default;
+  const currentConfig = () => {
+    const modelOptions = [
+      ...nativeConfig[0].options,
+      ...(options.extraModels ?? []).map((value) => ({ value, name: value })),
+    ];
+    const modeOptions = [
+      ...nativeConfig[1].options,
+      ...(options.extraModes ?? []).map((value) => ({ value, name: value })),
+    ];
+    const thought = options.thoughtLevelsByModel?.[currentModel];
+    return [
+      {
+        ...nativeConfig[0],
+        currentValue: currentModel,
+        options: modelOptions,
+      },
+      {
+        ...nativeConfig[1],
+        currentValue: currentMode,
+        options: modeOptions,
+      },
+      ...(thought
+        ? [{
+          id: "thought_level",
+          name: "Thought level",
+          category: "thought_level",
+          type: "select",
+          currentValue: currentThought ?? thought.default,
+          options: thought.values.map((value) => ({ value, name: value })),
+        }]
+        : []),
+    ];
+  };
   const methods: string[] = [], replies: unknown[] = [];
+  const configCalls: { configId: string; value: string }[] = [];
   let cancelled = Promise.withResolvers<void>();
   let started = 0;
   function pipe(input: PipeInput, call: Call) {
@@ -95,7 +142,23 @@ function fake(
           case "session/new":
             assertEquals(params.cwd, directory);
             created = true;
-            return { sessionId, configOptions: nativeConfig };
+            return { sessionId, configOptions: currentConfig() };
+          case "session/set_config_option": {
+            const set = raw as { configId: string; value: string };
+            configCalls.push({ configId: set.configId, value: set.value });
+            if (set.configId === "selected-mode") currentMode = set.value;
+            if (set.configId === "selected-model") {
+              currentModel = set.value;
+              currentThought = options.thoughtLevelsByModel?.[currentModel]
+                ?.default;
+            }
+            if (
+              set.configId === "thought_level" && !options.rejectThoughtLevel
+            ) {
+              currentThought = set.value;
+            }
+            return { configOptions: currentConfig() };
+          }
           case "session/list":
             return {
               sessions: (options.persistOnPrompt ? saved : created)
@@ -110,10 +173,15 @@ function fake(
               );
               await update(updateText("agent_message_chunk", "Fixture end"));
             }
-            return { configOptions: nativeConfig };
+            return { configOptions: currentConfig() };
           case "session/resume":
-            return { configOptions: nativeConfig };
+            return { configOptions: currentConfig() };
           case "session/prompt": {
+            if (params.prompt?.[0]?.text === "No tool") {
+              await update(updateText("agent_message_chunk", "ok"));
+              saved = true;
+              return { stopReason: "end_turn" };
+            }
             if (params.prompt?.[0]?.text === "Wait for cancel") {
               await update(updateText("agent_message_chunk", "Waiting"));
               await cancelled.promise;
@@ -179,6 +247,7 @@ function fake(
     pipe,
     methods,
     replies,
+    configCalls,
     pipes() {
       return started;
     },
@@ -683,6 +752,7 @@ Deno.test("ACP CLI model merge preserves native controls and only retains a sele
       values: fresh.model!.values,
     },
     mode: previous.mode,
+    variantsByModel: { "fixture-base": [] },
   });
   const replacement = parseCliModels("new\tNew model\n")!;
   assertEquals(mergeCliModels(previous, replacement), {
@@ -912,17 +982,41 @@ Deno.test("ACP refresh replaces cached free-tier models and publishes all 14 Tea
     const initial = await catalogs.watch(directory, (value) => {
       if (directoryModelIDs(value).length > 1) updated.resolve(value);
     }, controller.signal);
-    assertEquals(directoryModelIDs(initial), [free.id]);
+    assertEquals(directoryModelIDs(initial), ["gemini-4-hydrogen"]);
     assertEquals(cli.calls, []);
 
     await catalogs.refresh(directory, controller.signal, ["models"]);
     assertEquals(cli.calls, [["python3", "-c", "models", home]]);
+    const expectedFolded = [
+      { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+      { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { id: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+      { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        id: `team-fixture-${i + 1}`,
+        name: `Team fixture ${i + 1}`,
+      })),
+    ];
     assertEquals(store.entries.get(key), {
-      model: { ...cached, values: models },
+      model: {
+        configId: "selected-model",
+        selected: "gemini-4-hydrogen",
+        values: expectedFolded,
+      },
       mode,
+      thoughtLevel: {
+        configId: "thought_level",
+        selected: "high",
+        values: [{ id: "high", name: "high" }],
+      },
+      variantsByModel: {
+        "gemini-4-carbon": ["medium"],
+        "gemini-4-hydrogen": ["high"],
+        "gemini-4-neon": ["high"],
+      },
     });
     const latest = await updated.promise;
-    assertEquals(directoryModelIDs(latest), models.map(({ id }) => id));
+    assertEquals(directoryModelIDs(latest), expectedFolded.map(({ id }) => id));
     assertEquals(latest.values.agents?.value, initial.values.agents?.value);
     assertEquals(peer.methods, ["initialize", "session/list"]);
   } finally {
@@ -970,6 +1064,307 @@ Deno.test("ACP catalogs.directory reports quiet unavailable when signed out and 
     assertEquals(cli.calls.length, 1);
     assertEquals(peer.methods.includes("session/new"), false);
     assertEquals(f.errors, []);
+  } finally {
+    controller.abort();
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP adapter honors selectionEdits and skips unedited composer fields", async () => {
+  const peer = fake(false, { extraModels: ["fixture-next"] });
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.core.createSession({ directory });
+    // Full composer payload with selectionEdits: [] never calls session/set_config_option,
+    // even when stale/different values are carried in selection.
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-unedited",
+      agent: "stale-agent",
+      model: { provider: "antigravity", model: "fixture-next" },
+      selectionEdits: [],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(peer.configCalls, []);
+
+    // Explicit model edit calls session/set_config_option for model only.
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-edited",
+      agent: "stale-agent",
+      model: { provider: "antigravity", model: "fixture-next" },
+      selectionEdits: ["model"],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(peer.configCalls, [
+      { configId: "selected-model", value: "fixture-next" },
+    ]);
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP adapter applies mode, model, and thought_level in canonical order and exposes variants", async () => {
+  const peer = fake(false, {
+    extraModels: [
+      "gemini-4-neon",
+      "gemini-4-carbon",
+      "gemini-pro-orchestrator",
+    ],
+    extraModes: ["plan"],
+    initialModel: "gemini-4-carbon",
+    thoughtLevelsByModel: {
+      "gemini-4-carbon": { default: "medium", values: ["low", "medium"] },
+      "gemini-4-neon": {
+        default: "medium",
+        values: ["low", "medium", "high", "xhigh"],
+      },
+    },
+  });
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.core.createSession({ directory });
+    const initialModels = await f.adapter.capabilities.models!.listModels(id);
+    assertEquals(initialModels.defaultVariant, "medium");
+    const carbon = initialModels.providers[0].models.find((m) =>
+      m.id === "gemini-4-carbon"
+    );
+    assertEquals(carbon?.variants, ["low", "medium"]);
+
+    // Switching mode + model + thought_level ("xhigh", only offered on gemini-4-neon)
+    // must send mode -> model -> thought_level in order, validating thought_level against post-model configOptions.
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-ordered",
+      agent: "plan",
+      model: { provider: "antigravity", model: "gemini-4-neon" },
+      variant: "xhigh",
+      selectionEdits: ["agent", "model", "variant"],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(peer.configCalls, [
+      { configId: "selected-mode", value: "plan" },
+      { configId: "selected-model", value: "gemini-4-neon" },
+      { configId: "thought_level", value: "xhigh" },
+    ]);
+
+    const afterNeon = await f.adapter.capabilities.models!.listModels(id);
+    assertEquals(afterNeon.defaultVariant, "xhigh");
+    assertEquals(
+      afterNeon.providers[0].models.find((m) => m.id === "gemini-4-neon")
+        ?.variants,
+      ["low", "medium", "high", "xhigh"],
+    );
+    assertEquals(
+      afterNeon.providers[0].models.find((m) => m.id === "gemini-4-carbon")
+        ?.variants,
+      ["low", "medium"],
+    );
+    const sessionAfterNeon = await f.adapter.core.getSession(id);
+    assertEquals(sessionAfterNeon.selection?.variant, "xhigh");
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP adapter splits compatibility combined model IDs into model then thought_level writes", async () => {
+  const peer = fake(false, {
+    extraModels: ["gemini-4-neon"],
+    thoughtLevelsByModel: {
+      "gemini-4-neon": {
+        default: "medium",
+        values: ["low", "medium", "high", "xhigh"],
+      },
+    },
+  });
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.core.createSession({ directory });
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-compat",
+      model: { provider: "antigravity", model: "gemini-4-neon-high" },
+      selectionEdits: ["model"],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(peer.configCalls, [
+      { configId: "selected-model", value: "gemini-4-neon" },
+      { configId: "thought_level", value: "high" },
+    ]);
+    const sessionAfter = await f.adapter.core.getSession(id);
+    assertEquals(sessionAfter.selection?.model, {
+      provider: "antigravity",
+      model: "gemini-4-neon",
+    });
+    assertEquals(sessionAfter.selection?.variant, "high");
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP adapter drops stale inherited variant on model switch without thought_level and rejects explicit unsupported variants", async () => {
+  const peer = fake(false, {
+    extraModels: ["gemini-4-neon", "gemini-pro-orchestrator"],
+    initialModel: "gemini-4-neon",
+    thoughtLevelsByModel: {
+      "gemini-4-neon": {
+        default: "high",
+        values: ["low", "medium", "high", "xhigh"],
+      },
+    },
+  });
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.core.createSession({ directory });
+
+    // Switching to a model without thought_level while carrying stale inherited variant drops the variant cleanly.
+    await f.adapter.capabilities.prompt!.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "msg-orchestrator",
+      model: { provider: "antigravity", model: "gemini-pro-orchestrator" },
+      variant: "high",
+      selectionEdits: ["model"],
+      parts: [{ kind: "text", text: "No tool" }],
+    });
+    assertEquals(peer.configCalls, [
+      { configId: "selected-model", value: "gemini-pro-orchestrator" },
+    ]);
+    const afterOrch = await f.adapter.core.getSession(id);
+    assertEquals(afterOrch.selection?.variant, undefined);
+    const modelsAfterOrch = await f.adapter.capabilities.models!.listModels(id);
+    assertEquals(modelsAfterOrch.defaultVariant, undefined);
+    assertEquals(
+      modelsAfterOrch.providers[0].models.find((m) =>
+        m.id === "gemini-pro-orchestrator"
+      )?.variants,
+      [],
+    );
+    assertEquals(
+      modelsAfterOrch.providers[0].models.find((m) => m.id === "gemini-4-neon")
+        ?.variants,
+      ["low", "medium", "high", "xhigh"],
+    );
+
+    // Explicit variant request against a model without thought_level must reject.
+    const unsupportedError = await assertRejects(
+      () =>
+        f.adapter.capabilities.prompt!.prompt({
+          sessionID: id,
+          mode: "normal",
+          messageID: "msg-explicit-unsupported",
+          model: { provider: "antigravity", model: "gemini-pro-orchestrator" },
+          variant: "high",
+          selectionEdits: ["variant"],
+          parts: [{ kind: "text", text: "No tool" }],
+        }),
+      OperationFailure,
+    );
+    assertEquals(unsupportedError.code, "params");
+
+    // Explicit unknown variant on a model that does support thought_level must reject.
+    const unknownVariantError = await assertRejects(
+      () =>
+        f.adapter.capabilities.prompt!.prompt({
+          sessionID: id,
+          mode: "normal",
+          messageID: "msg-unknown-variant",
+          model: { provider: "antigravity", model: "gemini-4-neon" },
+          variant: "ultra",
+          selectionEdits: ["model", "variant"],
+          parts: [{ kind: "text", text: "No tool" }],
+        }),
+      OperationFailure,
+    );
+    assertEquals(unknownVariantError.code, "params");
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP adapter rejects when agent silently ignores a thought_level set_config_option write", async () => {
+  const peer = fake(false, {
+    extraModels: ["gemini-4-neon"],
+    initialModel: "gemini-4-neon",
+    thoughtLevelsByModel: {
+      "gemini-4-neon": {
+        default: "medium",
+        values: ["low", "medium", "high"],
+      },
+    },
+    rejectThoughtLevel: true,
+  });
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.core.createSession({ directory });
+    const err = await assertRejects(
+      () =>
+        f.adapter.capabilities.prompt!.prompt({
+          sessionID: id,
+          mode: "normal",
+          messageID: "msg-silent-reject",
+          variant: "high",
+          selectionEdits: ["variant"],
+          parts: [{ kind: "text", text: "No tool" }],
+        }),
+      OperationFailure,
+    );
+    assertEquals(err.code, "params");
+  } finally {
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("ACP adapter normalizes stale cached flat combined model IDs on startup", async () => {
+  const key = "catalogs.directory.config";
+  const store = memoryStorage(
+    new Map([[key, {
+      model: {
+        configId: "model",
+        selected: "gemini-4-neon-high",
+        values: [
+          { id: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (Extra)" },
+          { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+          { id: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
+          { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
+        ],
+      },
+    }]]),
+  );
+  const peer = fake();
+  const f = fixture(peer, store.storage);
+  const controller = new AbortController();
+  await f.adapter.core.start(f.sink);
+  try {
+    const watched = await f.adapter.capabilities.catalogs!.watch(
+      directory,
+      () => {},
+      controller.signal,
+    );
+    assertEquals(directoryModelIDs(watched), [
+      "gemini-4-neon",
+      "gemini-pro-orchestrator-neon",
+    ]);
+    const providerModels = watched.values.models?.value?.providers[0]?.models;
+    assertEquals(
+      providerModels?.find((m) => m.id === "gemini-4-neon")?.variants,
+      ["low", "high", "xhigh"],
+    );
+    assertEquals(
+      providerModels?.find((m) => m.id === "gemini-pro-orchestrator-neon")
+        ?.variants,
+      [],
+    );
+    assertEquals(watched.values.models?.value?.defaultVariant, "high");
   } finally {
     controller.abort();
     await f.adapter.core.stop();

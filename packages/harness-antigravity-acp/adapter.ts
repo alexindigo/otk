@@ -49,10 +49,11 @@ import {
   directoryAgentCatalog,
   mergeCliModels,
   mergeConfigCatalog,
+  mergeVariantsByModel,
   modelCatalog,
   parseCliModels,
   parseConfigCatalog,
-  provider,
+  resolveAcpSelection,
   selection,
   serializeConfigCatalog,
 } from "./catalogs.ts";
@@ -603,7 +604,7 @@ export class AntigravityAdapter implements Adapter {
 
   #observeConfig(catalog: ConfigCatalog) {
     this.#catalogs(catalog);
-    if (!catalog.model && !catalog.mode) return;
+    if (!catalog.model && !catalog.mode && !catalog.thoughtLevel) return;
     const merged = mergeConfigCatalog(this.#cachedConfig, catalog);
     if (configCatalogEqual(this.#cachedConfig, merged)) return;
     this.#cachedConfig = merged;
@@ -783,13 +784,22 @@ export class AntigravityAdapter implements Adapter {
   }
 
   #setCatalog(record: SessionState, raw: unknown) {
-    const catalog = record.config = configCatalog(raw);
-    this.#observeConfig(catalog);
+    const parsed = configCatalog(raw);
+    const variantsByModel = mergeVariantsByModel(
+      record.config?.variantsByModel,
+      parsed.variantsByModel,
+    );
+    const next: ConfigCatalog = {
+      ...parsed,
+      ...(variantsByModel ? { variantsByModel } : {}),
+    };
+    record.config = next;
+    this.#observeConfig(next);
     if (this.#stream) {
       this.context.report.transcript({
         stream: this.#stream,
         session: record.value.id,
-        state: { selection: selection(catalog) },
+        state: { selection: selection(next) },
       });
     }
   }
@@ -800,28 +810,74 @@ export class AntigravityAdapter implements Adapter {
     input: PromptSendInput,
     signal: AbortSignal,
   ) {
-    for (const category of ["model", "mode"] as const) {
-      const value = category === "model"
-        ? input.selection?.model?.model
-        : input.selection?.agent;
-      const field = category === "model" ? "model" : "agent";
-      if (
-        input.selectionEdits && !input.selectionEdits.includes(field) || !value
-      ) continue;
-      const option = record.config?.[category];
-      if (
-        !option?.values.some((choice) => choice.id === value) ||
-        category === "model" && input.selection?.model?.provider !== provider
-      ) throw new AdapterFailure("params", "That ACP selection is not offered");
-      if (value === option.selected) continue;
-      this.#setCatalog(
-        record,
-        await this.#read(peer, "session/set_config_option", {
-          sessionId: this.#setup(record.value).sessionId,
-          configId: option.configId,
-          value,
-        }, signal),
-      );
+    const plan = resolveAcpSelection(
+      record.config,
+      input.selection,
+      input.selectionEdits,
+    );
+    const sessionId = this.#setup(record.value).sessionId;
+    if (plan.mode) {
+      const mode = record.config?.mode;
+      if (!mode?.values.some((choice) => choice.id === plan.mode)) {
+        throw new AdapterFailure("params", "That ACP selection is not offered");
+      }
+      if (plan.mode !== mode.selected) {
+        this.#setCatalog(
+          record,
+          await this.#read(peer, "session/set_config_option", {
+            sessionId,
+            configId: mode.configId,
+            value: plan.mode,
+          }, signal),
+        );
+      }
+    }
+    if (plan.model) {
+      const model = record.config?.model;
+      if (!model?.values.some((choice) => choice.id === plan.model)) {
+        throw new AdapterFailure("params", "That ACP selection is not offered");
+      }
+      if (plan.model !== model.selected) {
+        this.#setCatalog(
+          record,
+          await this.#read(peer, "session/set_config_option", {
+            sessionId,
+            configId: model.configId,
+            value: plan.model,
+          }, signal),
+        );
+      }
+    }
+    if (plan.variant) {
+      const thought = record.config?.thoughtLevel;
+      const offered = thought?.values.some((choice) =>
+        choice.id === plan.variant
+      ) === true;
+      if (!offered) {
+        if (plan.explicitVariant) {
+          throw new AdapterFailure(
+            "params",
+            "That ACP selection is not offered",
+          );
+        }
+        return;
+      }
+      if (plan.variant !== thought!.selected) {
+        this.#setCatalog(
+          record,
+          await this.#read(peer, "session/set_config_option", {
+            sessionId,
+            configId: thought!.configId,
+            value: plan.variant,
+          }, signal),
+        );
+        if (record.config?.thoughtLevel?.selected !== plan.variant) {
+          throw new AdapterFailure(
+            "params",
+            "That ACP selection is not offered",
+          );
+        }
+      }
     }
   }
 
