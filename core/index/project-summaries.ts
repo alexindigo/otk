@@ -174,6 +174,12 @@ export class ProjectSummaries {
   leaf(directory: string, repoID?: string, instance?: string): string {
     return this.identity.leaf(directory, repoID, instance);
   }
+  /** All checkout leaves belonging to a project directory, matching EntityStates.#project. */
+  leaves(directory: string): readonly string[] {
+    const leaves = this.#leaves.get(directory);
+    if (!leaves?.size) return [this.leaf(directory)];
+    return [...leaves];
+  }
   sessionLeaf(entry: IndexMetadata): string {
     return this.leaf(entry.directory, entry.projectID, this.instance(entry.id));
   }
@@ -661,15 +667,17 @@ export class ProjectSummaries {
   }
   restoreFinishes(placements: Iterable<readonly [string, string?]>): void {
     const leaves = new Set<string>();
-    for (const [id, leaf] of placements) {
-      for (const changed of this.states.restoredFinish(id, leaf)) {
-        leaves.add(changed);
+    this.states.publicationPacket(() => {
+      for (const [id, leaf] of placements) {
+        for (const changed of this.states.restoredFinish(id, leaf)) {
+          leaves.add(changed);
+        }
       }
-    }
-    for (const changed of leaves) {
-      this.ensure(changed);
-      this.#update(changed);
-    }
+      for (const changed of leaves) {
+        this.ensure(changed);
+        this.#update(changed);
+      }
+    });
   }
   /** Re-read one directory's attention from the owner. */
   touch(directory: string): void {

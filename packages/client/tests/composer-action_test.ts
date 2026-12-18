@@ -87,14 +87,17 @@ Deno.test("the composer action projects retained progress on both faces without 
   progress = "Reconnecting. Your pending action is kept.";
   assertEquals(owner.state.pending, true);
   assertEquals(owner.state.progress, progress);
-  assertEquals(owner.state.reason, "Reconnecting - message kept");
-  assertEquals(owner.state.available, false);
+  // A1 (2.320): normal prompts remain admittable into the durable Prompt Ledger
+  // while reconnecting; only Stop stays gated on live connection.
+  assertEquals(owner.state.reason, undefined);
+  assertEquals(owner.state.available, true);
 
   content = false;
   assertEquals(owner.state.mode, "stop");
   assertEquals(owner.state.pending, true);
   assertEquals(owner.state.progress, progress);
   assertEquals(owner.state.reason, "Reconnect to stop");
+  assertEquals(owner.state.available, false);
 
   connected = true;
   progress = undefined;
@@ -331,8 +334,22 @@ for (
       "Previous message still sending",
     ],
     [
-      "disconnected",
+      "disconnected normal prompt admits via Prompt Ledger",
       { connected: false },
+      "send",
+      "send",
+      undefined,
+    ],
+    [
+      "disconnected shell mode stays gated",
+      { connected: false, normal: false },
+      "send",
+      "send",
+      "Reconnecting - message kept",
+    ],
+    [
+      "disconnected non-ledger send stays gated",
+      { connected: false, ledgerAdmittable: false },
       "send",
       "send",
       "Reconnecting - message kept",
@@ -388,7 +405,11 @@ for (
 for (const source of ["enter", "button"] as const) {
   for (
     const [name, change, reason] of [
-      ["disconnect", { connected: false }, "Reconnecting - message kept"],
+      [
+        "disconnect non-ledger",
+        { connected: false, ledgerAdmittable: false },
+        "Reconnecting - message kept",
+      ],
       ["switch", { active: false }, "Composer is no longer active"],
       ["takeover", { suspended: true }, "Answer the pending request first"],
       ["empty", { content: false, running: true }, "Write a message"],

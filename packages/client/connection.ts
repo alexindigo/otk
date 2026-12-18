@@ -219,6 +219,25 @@ function requestStorage(server: string): RequestTrackerOptions["storage"] {
     },
   };
 }
+/** Preserve "OTK is back" outage reachability only while transport is still
+ * reconnecting; clear it once live recovery or an update takes ownership. */
+export function reachedContinuity(
+  previous: ServerContinuity,
+  next: ServerContinuity,
+): ServerContinuity {
+  const { outage } = previous;
+  if (!outage || next.kind === "updated" || next.kind === "live") {
+    return next;
+  }
+  return {
+    ...next,
+    outage: outage.check.kind === "back" ? outage : {
+      since: outage.since,
+      check: { kind: "back", attempts: outage.check.attempts },
+    },
+  };
+}
+
 export class SidecarConnection {
   readonly base: URL;
   readonly attention: RequestLifetimes;
@@ -622,7 +641,15 @@ export class SidecarConnection {
         }
         try {
           if (delivery.frame) receive(delivery.frame, attachment);
-          else watchSilence();
+          else {
+            watchSilence();
+            if (
+              shouldDeferUnreachableGrace({
+                welcomed: this.#welcomed,
+                recovered: attachment.recovered,
+              })
+            ) this.#deferGrace();
+          }
         } catch (cause) {
           if (delivery.credit === undefined) throw cause;
           this.#retire();
@@ -647,6 +674,13 @@ export class SidecarConnection {
           frame.epoch < this.#view.epoch
         ) return;
         watchSilence();
+        if (
+          shouldDeferUnreachableGrace({
+            welcomed: this.#welcomed,
+            recovered: attachment.recovered,
+            frameType: frame.t,
+          })
+        ) this.#deferGrace();
         if (frame.t === "ping") {
           socket.send(JSON.stringify({ t: "pong" }));
           return;
@@ -688,6 +722,15 @@ export class SidecarConnection {
           attachment.confirmsViews = frame.viewAcknowledgements;
           if (!current()) return;
           this.#welcomed = true;
+          this.#cancelAttachment?.();
+          this.#cancelAttachment = undefined;
+          if (
+            shouldDeferUnreachableGrace({
+              welcomed: this.#welcomed,
+              recovered: attachment.recovered,
+              frameType: frame.t,
+            })
+          ) this.#deferGrace();
           this.#principal = frame.requests.principal;
           this.#publishHarnesses(harnesses);
           this.http.policy(this.#policy);
@@ -933,19 +976,8 @@ export class SidecarConnection {
     this.#stopCheckEvents = undefined;
   }
   #publishReached(next: ServerContinuity): void {
-    const { outage } = this.#continuity;
     this.#stopChecks();
-    this.#publish(
-      outage && next.kind !== "updated"
-        ? {
-          ...next,
-          outage: outage.check.kind === "back" ? outage : {
-            since: outage.since,
-            check: { kind: "back", attempts: outage.check.attempts },
-          },
-        }
-        : next,
-    );
+    this.#publish(reachedContinuity(this.#continuity, next));
   }
   dismissOutage(since: number): void {
     if (this.#continuity.outage?.since !== since) return;
@@ -955,6 +987,11 @@ export class SidecarConnection {
   #clearGrace(): void {
     this.#grace?.();
     this.#grace = undefined;
+  }
+  #deferGrace(): void {
+    if (this.#grace === undefined) return;
+    this.#clearGrace();
+    this.#startGrace();
   }
   #retire(): void {
     this.#selectionGeneration++;
@@ -1067,4 +1104,14 @@ export function shouldWakeReconnect(state: {
     return false;
   }
   return state.retryPending || state.attempt > 0;
+}
+
+/** Decide whether an active socket event on a welcomed connection should defer
+ * the startup unreachable grace timer while baseline frames stream. */
+export function shouldDeferUnreachableGrace(state: {
+  welcomed: boolean;
+  recovered: boolean;
+  frameType?: ServerFrame["t"];
+}): boolean {
+  return state.welcomed && !state.recovered && state.frameType !== "ping";
 }

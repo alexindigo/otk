@@ -9,7 +9,11 @@ import {
   fixtureRequestPolicy,
   fixtureRequests,
 } from "../../../tests/support/request-wire.ts";
-import { shouldWakeReconnect, SidecarConnection } from "../connection.ts";
+import {
+  reachedContinuity,
+  shouldWakeReconnect,
+  SidecarConnection,
+} from "../connection.ts";
 import { createReload, ReloadRefused } from "../reload.ts";
 import type { ServerContinuity } from "../server-continuity.ts";
 
@@ -621,6 +625,116 @@ Deno.test("outage health reachability resets reconnect backoff and wakes WS conn
       }),
       false,
     );
+  } finally {
+    connection.stop();
+  }
+});
+
+Deno.test("reachedContinuity preserves outage back state while reconnecting and clears it on live or updated", () => {
+  const checking: ServerContinuity = {
+    kind: "unreachable",
+    since: 10,
+    outage: { since: 10, check: { kind: "checking", attempts: 1 } },
+  };
+  assertEquals(reachedContinuity(checking, checking), {
+    kind: "unreachable",
+    since: 10,
+    outage: { since: 10, check: { kind: "back", attempts: 1 } },
+  });
+  assertEquals(reachedContinuity(checking, { kind: "live" }), {
+    kind: "live",
+  });
+  assertEquals(
+    reachedContinuity(checking, {
+      kind: "live",
+      restarted: { instance: "b", updated: false },
+    }),
+    { kind: "live", restarted: { instance: "b", updated: false } },
+  );
+  assertEquals(
+    reachedContinuity(checking, {
+      kind: "updated",
+      reason: "assets",
+      build: "b",
+    }),
+    { kind: "updated", reason: "assets", build: "b" },
+  );
+});
+
+Deno.test("live WebSocket recovery clears outage after HTTP health answered OTK is back", async () => {
+  const clock = new ManualClock();
+  using _timers = clock.install();
+  const states: ServerContinuity[] = [];
+  let socket!: {
+    onopen?: () => void;
+    onmessage?: (event: { data: string }) => void;
+    onclose?: () => void;
+    readyState: number;
+    close(): void;
+    send(): void;
+  };
+  let healthOk = false;
+  let sessionOk = false;
+  const bootstrap = bootstrapFetch();
+  const connection = new SidecarConnection("http://example.test", {
+    status() {},
+    continuity: (value) => states.push(value),
+    frame() {},
+  }, {
+    page: { build: "same" },
+    policy: fixtureRequestPolicy,
+    fetcher: (url, init) => {
+      if (String(url).endsWith("/health")) {
+        return Promise.resolve(
+          new Response(
+            healthOk ? JSON.stringify({ build: "same" }) : null,
+            {
+              status: healthOk ? 200 : 503,
+              headers: healthOk ? { "content-type": "application/json" } : {},
+            },
+          ),
+        );
+      }
+      if (String(url).endsWith("/session") && !sessionOk) {
+        return Promise.resolve(new Response(null, { status: 503 }));
+      }
+      return bootstrap(url, init);
+    },
+    socket() {
+      socket = { close() {}, send() {}, readyState: WebSocket.OPEN };
+      return socket as unknown as WebSocket;
+    },
+  });
+  try {
+    // 10s grace elapses during slow startup -> unreachable + health checks.
+    clock.advanceTo(10_000);
+    assertEquals(states.at(-1)?.kind, "unreachable");
+    // 1s later health check answers 200 with matching build -> "OTK is back" while WS still reconnecting.
+    healthOk = true;
+    clock.advanceTo(11_000);
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assertEquals(states.at(-1)?.kind, "unreachable");
+    assertEquals(states.at(-1)?.outage?.check, { kind: "back", attempts: 1 });
+    // Now WS connects and completes welcome with matching build -> kind: "live" with outage cleared.
+    sessionOk = true;
+    await connection.connect();
+    socket.onopen!();
+    socket.onmessage!({
+      data: JSON.stringify({
+        t: "welcome",
+        protocol: PROTOCOL_VERSION,
+        messages: fixtureMessagePolicy,
+        requests: fixtureRequests(),
+        sidecar: {
+          build: "same",
+          instance: "inst-1",
+          version: "test",
+          harness: { kind: "test", version: "test", url: "" },
+        },
+      }),
+    });
+    assertEquals(states.at(-1), { kind: "live" });
+    assertEquals(states.at(-1)?.outage, undefined);
   } finally {
     connection.stop();
   }

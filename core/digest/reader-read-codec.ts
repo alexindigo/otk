@@ -10,29 +10,24 @@ declare module "@otk/harness" {
     "reader.foreground": {
       input: ReaderReadInput;
       result: ReaderReadResult;
-      chunk: string;
+      chunk: Uint8Array;
     };
   }
 }
 
 export const readerReadCodec: ProviderReadCodec<"reader.foreground"> = {
+  replyCredit: true,
   *chunks(value) {
     const bytes = new TextEncoder().encode(JSON.stringify(value));
     for (let offset = 0; offset < bytes.length; offset += 32_768) {
-      yield btoa(
-        String.fromCharCode(...bytes.subarray(offset, offset + 32_768)),
-      );
+      yield bytes.slice(offset, offset + 32_768);
     }
   },
   create() {
     const decoder = new TextDecoder(), chunks: string[] = [];
     return {
       append(chunk) {
-        const bytes = Uint8Array.from(
-          atob(chunk),
-          (char) => char.charCodeAt(0),
-        );
-        chunks.push(decoder.decode(bytes, { stream: true }));
+        chunks.push(decoder.decode(chunk, { stream: true }));
       },
       finish() {
         chunks.push(decoder.decode());

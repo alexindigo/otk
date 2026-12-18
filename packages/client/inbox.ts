@@ -164,6 +164,79 @@ export interface InboxProject extends ProjectRecord, Partial<ProjectPlacement> {
    * standalone fixtures that still name it keep type-checking. */
   ageing?: number;
 }
+/** O(1) lookup index over ProjectSummary scope/membership projections. */
+export interface ProjectDirectoryIndex {
+  resolve(directory: string, repoID?: string): string;
+}
+function recordProjectLeaf(
+  map: Map<string, string | null>,
+  directory: string,
+  leaf: string,
+): void {
+  const existing = map.get(directory);
+  if (existing === undefined) map.set(directory, leaf);
+  else if (existing !== leaf) map.set(directory, null);
+}
+/** Build an O(1) scope -> leaf directory index matching `projectDirectory`. */
+export function createProjectDirectoryIndex(
+  summaries: Readonly<Record<string, ProjectSummary>>,
+): ProjectDirectoryIndex {
+  const byDirectory = new Map<string, string | null>();
+  const byRepoDirectory = new Map<string, Map<string, string | null>>();
+  for (const summary of Object.values(summaries)) {
+    let matchedAny: Set<string> | undefined;
+    let matchedByRepo: Map<string, Set<string>> | undefined;
+    if (summary.memberships?.length) {
+      matchedAny = new Set();
+      matchedByRepo = new Map();
+      for (const membership of summary.memberships) {
+        matchedAny.add(membership.directory);
+        recordProjectLeaf(
+          byDirectory,
+          membership.directory,
+          membership.leafDirectory,
+        );
+        let repoMatched = matchedByRepo.get(membership.repoID);
+        if (!repoMatched) {
+          matchedByRepo.set(membership.repoID, repoMatched = new Set());
+        }
+        repoMatched.add(membership.directory);
+        let repoMap = byRepoDirectory.get(membership.repoID);
+        if (!repoMap) {
+          byRepoDirectory.set(membership.repoID, repoMap = new Map());
+        }
+        recordProjectLeaf(
+          repoMap,
+          membership.directory,
+          membership.leafDirectory,
+        );
+      }
+    }
+    const topology = summary.topology;
+    if (!topology || !summary.scopes?.length) continue;
+    const repoMatched = matchedByRepo?.get(topology.repoID);
+    let repoMap = byRepoDirectory.get(topology.repoID);
+    for (const scope of summary.scopes) {
+      if (!matchedAny?.has(scope)) {
+        recordProjectLeaf(byDirectory, scope, topology.leafDirectory);
+      }
+      if (!repoMatched?.has(scope)) {
+        if (!repoMap) {
+          byRepoDirectory.set(topology.repoID, repoMap = new Map());
+        }
+        recordProjectLeaf(repoMap, scope, topology.leafDirectory);
+      }
+    }
+  }
+  return {
+    resolve(directory: string, repoID?: string): string {
+      const hit = repoID === undefined
+        ? byDirectory.get(directory)
+        : byRepoDirectory.get(repoID)?.get(directory);
+      return hit ?? directory;
+    },
+  };
+}
 /** Consume the owner's exact scope projection; never infer membership from paths. */
 export function projectDirectory(
   directory: string,
@@ -291,8 +364,9 @@ export function inboxProjects(
   inbox: InboxSnapshot,
   now: number,
 ): InboxProject[] {
+  const directoryIndex = createProjectDirectoryIndex(inbox.summaries ?? {});
   const resolve = (directory: string, repoID?: string) =>
-    projectDirectory(directory, inbox.summaries ?? {}, repoID);
+    directoryIndex.resolve(directory, repoID);
   entries = entries.map((entry) => ({
     ...entry,
     directory: resolve(entry.directory, entry.projectID),
@@ -440,8 +514,11 @@ export interface InboxChanges {
 export interface InboxModel {
   stop(): void;
   state: InboxState;
-  /** Last accepted task answer for this project in the current connection. */
+  /** Last accepted or retained task answer for this project. */
   projectTasks(directory: string): TaskRecord[] | undefined;
+  /** True when `projectTasks(directory)` is serving cached or retained tasks
+   * while waiting for a fresh live `inbox.snapshot` on this connection. */
+  tasksRevalidating?(directory: string): boolean;
   /** Seed frame-0 cached sidebar metadata before live WS baseline arrives. */
   seed?(cached: {
     projects: readonly ProjectRecord[];
@@ -450,6 +527,10 @@ export interface InboxModel {
   }): void;
   /** Seed frame-0 cached project tasks for a directory before live inbox.snapshot. */
   seedProjectTasks?(directory: string, tasks: readonly TaskRecord[]): void;
+  /** Seed multiple frame-0 cached project task lists in a single reactive flush. */
+  seedProjects?(
+    entries: readonly { directory: string; tasks: readonly TaskRecord[] }[],
+  ): void;
   /** Clear pre-live cached seed (e.g., on principal switch before live baseline). */
   clearSeed?(): void;
   /** Merge background-hydrated project tasks without overwriting fenced live rows. */
@@ -516,6 +597,24 @@ export interface OpenedMark {
   openedAt?: number;
   pendingOrder?: number;
 }
+/** Demote live per-directory task answers into stale-while-revalidate storage
+ * across reconnects without evicting previously cached sibling directories. */
+export function retainProjectTasks(
+  retained: Map<string, TaskRecord[]>,
+  live: ReadonlyMap<string, TaskRecord[]>,
+  summaries: Readonly<Record<string, ProjectSummary>> | ProjectDirectoryIndex,
+): void {
+  const index =
+    typeof (summaries as ProjectDirectoryIndex).resolve === "function"
+      ? summaries as ProjectDirectoryIndex
+      : createProjectDirectoryIndex(
+        summaries as Readonly<Record<string, ProjectSummary>>,
+      );
+  for (const [scope, tasks] of live) {
+    retained.set(index.resolve(scope), tasks);
+  }
+}
+
 /** Connection-local model; the caller owns routing, clock scheduling and errors. */
 export function createInbox(
   rpc: InboxRpc,
@@ -540,21 +639,35 @@ export function createInbox(
     }),
   };
   const clock = factory({ revision: 0 });
-  const seededTaskAnswers = new Map<string, TaskRecord[]>();
+  const retainedTaskAnswers = new Map<string, TaskRecord[]>();
   const taskAnswers = new Map<string, TaskRecord[]>();
+  const liveProjectTasks = new Map<string, TaskRecord[]>();
   const projectTasks = new Map<string, TaskRecord[]>();
+  let directoryIndex: ProjectDirectoryIndex | undefined;
+  const currentDirectoryIndex = (): ProjectDirectoryIndex =>
+    directoryIndex ??= createProjectDirectoryIndex(
+      current.inbox.summaries ?? {},
+    );
+  const resolveDirectory = (directory: string, repoID?: string): string =>
+    currentDirectoryIndex().resolve(directory, repoID);
   let taskScope: string | undefined;
   const resolveTasks = () => {
     projectTasks.clear();
-    const summaries = current.inbox.summaries ?? {};
-    for (const [scope, tasks] of seededTaskAnswers) {
-      projectTasks.set(projectDirectory(scope, summaries), tasks);
+    liveProjectTasks.clear();
+    const index = currentDirectoryIndex();
+    for (const [scope, tasks] of retainedTaskAnswers) {
+      projectTasks.set(index.resolve(scope), tasks);
     }
     for (const [scope, tasks] of taskAnswers) {
-      projectTasks.set(projectDirectory(scope, summaries), tasks);
+      const leaf = index.resolve(scope);
+      liveProjectTasks.set(leaf, tasks);
+      projectTasks.set(leaf, tasks);
     }
   };
   const answerTasks = (scope: string) => {
+    const leaf = resolveDirectory(scope);
+    retainedTaskAnswers.delete(scope);
+    retainedTaskAnswers.delete(leaf);
     taskAnswers.delete(scope);
     taskAnswers.set(scope, current.inbox.tasks);
     resolveTasks();
@@ -565,7 +678,12 @@ export function createInbox(
   };
   const invalidateProjectTasks = () => {
     taskScope = undefined;
-    if (!taskAnswers.size && !projectTasks.size) return;
+    if (!taskAnswers.size) return;
+    retainProjectTasks(
+      retainedTaskAnswers,
+      taskAnswers,
+      currentDirectoryIndex(),
+    );
     taskAnswers.clear();
     resolveTasks();
     advance();
@@ -814,6 +932,7 @@ export function createInbox(
     };
     setDiscoveryFailure(next, next.discoveryFailure);
     current.inbox = serializableInbox(next);
+    directoryIndex = undefined;
     for (const [key, receipt] of entityReceipts) {
       if (receipt.revision <= baselineEntityVersion) entityReceipts.delete(key);
       else {
@@ -827,7 +946,6 @@ export function createInbox(
     }
     const equal = equalRecordContent(previous, current.inbox);
     if (equal) current.inbox = previous;
-    seededTaskAnswers.clear();
     if (value.epoch !== undefined && value.epoch === currentEpoch?.()) {
       taskScope = currentScope?.();
       if (taskScope) answerTasks(taskScope);
@@ -970,8 +1088,7 @@ export function createInbox(
     if (
       !current.inbox.tasks.some(({ id }) => id === task.id) && (
         !scope ||
-        projectDirectory(task.directory, current.inbox.summaries ?? {}) !==
-          projectDirectory(scope, current.inbox.summaries ?? {})
+        resolveDirectory(task.directory) !== resolveDirectory(scope)
       )
     ) return false;
     // Task answers may borrow the previous array, so don't mutate that identity.
@@ -1072,6 +1189,10 @@ export function createInbox(
       void clock.state.revision;
       return projectTasks.get(directory);
     },
+    tasksRevalidating(directory) {
+      void clock.state.revision;
+      return projectTasks.has(directory) && !liveProjectTasks.has(directory);
+    },
     seed(cached) {
       if (current.ready || generation !== undefined) return;
       current.inbox = serializableInbox({
@@ -1096,17 +1217,18 @@ export function createInbox(
           }
           : {}),
       });
+      directoryIndex = undefined;
       if (cached.tasks) {
-        const summaries = current.inbox.summaries ?? {};
+        const index = currentDirectoryIndex();
         const byProject = new Map<string, TaskRecord[]>();
         for (const task of cached.tasks) {
-          const leaf = projectDirectory(task.directory, summaries);
+          const leaf = index.resolve(task.directory);
           const list = byProject.get(leaf) ?? [];
           list.push(task);
           byProject.set(leaf, list);
         }
         for (const [leaf, list] of byProject) {
-          seededTaskAnswers.set(
+          retainedTaskAnswers.set(
             leaf,
             list.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)),
           );
@@ -1127,17 +1249,21 @@ export function createInbox(
         discovery: false,
       });
     },
-    seedProjectTasks(directory, tasks) {
-      if (current.ready || generation !== undefined) return;
-      const summaries = current.inbox.summaries ?? {};
-      const leaf = projectDirectory(directory, summaries);
-      const sorted = [...tasks].sort((a, b) =>
-        a.order - b.order || a.id.localeCompare(b.id)
-      );
+    seedProjects(entries) {
+      if (current.ready || generation !== undefined || !entries.length) return;
+      const index = currentDirectoryIndex();
+      const byLeaf = new Map<string, TaskRecord[]>();
+      for (const entry of entries) {
+        const leaf = index.resolve(entry.directory);
+        const sorted = [...entry.tasks].sort((a, b) =>
+          a.order - b.order || a.id.localeCompare(b.id)
+        );
+        byLeaf.set(leaf, sorted);
+      }
       const kept = current.inbox.tasks.filter((existing) =>
-        projectDirectory(existing.directory, summaries) !== leaf
+        !byLeaf.has(index.resolve(existing.directory))
       );
-      const next = [...kept, ...sorted].sort((a, b) =>
+      const next = [...kept, ...[...byLeaf.values()].flat()].sort((a, b) =>
         a.order - b.order || a.id.localeCompare(b.id)
       );
       const reconciled = reconcileKeyed(
@@ -1149,20 +1275,30 @@ export function createInbox(
         ...current.inbox,
         tasks: reconciled,
       });
-      seededTaskAnswers.set(leaf, sorted);
+      for (const [leaf, sorted] of byLeaf) {
+        retainedTaskAnswers.set(leaf, sorted);
+      }
       resolveTasks();
       advance();
       publish({
         baseline: false,
-        projects: [leaf],
+        projects: [...byLeaf.keys()],
         sessions: [],
         tasks: true,
         discovery: false,
       });
     },
+    seedProjectTasks(directory, tasks) {
+      this.seedProjects!([{ directory, tasks }]);
+    },
     clearSeed() {
       if (current.ready || generation !== undefined) return;
-      seededTaskAnswers.clear();
+      retainedTaskAnswers.clear();
+      taskAnswers.clear();
+      taskScope = undefined;
+      projectTasks.clear();
+      liveProjectTasks.clear();
+      directoryIndex = undefined;
       current.inbox = serializableInbox({
         projects: [],
         tasks: [],
@@ -1170,7 +1306,6 @@ export function createInbox(
         finishes: {},
         pathTemplates: [],
       });
-      invalidateProjectTasks();
       advance();
       publish({
         baseline: true,
@@ -1182,12 +1317,11 @@ export function createInbox(
     },
     mergeProjectTasks(directory, tasks) {
       const incoming = new Map(tasks.map((task) => [task.id, task]));
-      const summaries = current.inbox.summaries ?? {};
-      const leaf = projectDirectory(directory, summaries);
+      const index = currentDirectoryIndex();
+      const leaf = index.resolve(directory);
       const next: TaskRecord[] = [];
       for (const existing of current.inbox.tasks) {
-        const sameProject = projectDirectory(existing.directory, summaries) ===
-          leaf;
+        const sameProject = index.resolve(existing.directory) === leaf;
         if (!sameProject) {
           next.push(existing);
           continue;
@@ -1211,11 +1345,21 @@ export function createInbox(
         next,
         (task) => task.id,
       );
-      if (equalRecordContent(current.inbox.tasks, reconciled)) return;
-      current.inbox = serializableInbox({
-        ...current.inbox,
-        tasks: reconciled,
-      });
+      const leafTasks = reconciled.filter((task) =>
+        index.resolve(task.directory) === leaf
+      );
+      const hadAnswer = projectTasks.has(leaf);
+      const unchanged = equalRecordContent(current.inbox.tasks, reconciled);
+      if (unchanged && hadAnswer) return;
+      if (!unchanged) {
+        current.inbox = serializableInbox({
+          ...current.inbox,
+          tasks: reconciled,
+        });
+      }
+      if (!liveProjectTasks.has(leaf)) {
+        retainedTaskAnswers.set(leaf, leafTasks);
+      }
       resolveTasks();
       advance();
       publish({
@@ -1387,6 +1531,7 @@ export function createInbox(
           changed.add(directory);
         }
         if (!changed.size) return;
+        directoryIndex = undefined;
         resolveTasks();
         clock.update((draft) => {
           draft.revision++;

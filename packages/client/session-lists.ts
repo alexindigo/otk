@@ -61,6 +61,23 @@ export function cachedProjectSessionRows(
     : scoped;
 }
 
+/** Whether an in-flight or queued session list read is a background revalidation
+ * of already-rendered cached or last-good rows (never a cold empty load or
+ * explicit scroll-tail paging). */
+export function isSessionListBackgroundRefresh(list: {
+  covered?: boolean;
+  dirty?: boolean;
+  seeded?: boolean;
+  items: readonly SessionStructure[];
+  readout: ReadState<SessionStructure[]>;
+  replacement?: unknown;
+  pending?: { before?: string };
+}): boolean {
+  if (list.readout.tag !== "loading" && !list.dirty) return false;
+  if (list.pending?.before && !list.replacement) return false;
+  return !!list.covered || (!!list.seeded && list.items.length > 0);
+}
+
 export function createSessionLists(
   rpc: Rpc,
   epoch: () => number,
@@ -426,9 +443,26 @@ export function createSessionLists(
       return list;
     },
     more: (list: List) => read(list, true),
+    /** Read-only snapshot of in-memory root session rows across directories without triggering reads. */
+    peek(directories: readonly string[]): SessionStructure[] {
+      const scopes = new Set(directories);
+      const rows = new Map<string, SessionStructure>();
+      for (const list of lists.values()) {
+        if (
+          !scopes.has(list.input.directory) ||
+          (list.input.query ?? "") !== "" ||
+          list.input.parentID != null
+        ) continue;
+        for (const row of list.structures) {
+          if (!rows.has(row.id)) rows.set(row.id, row);
+        }
+      }
+      return [...rows.values()];
+    },
     confirmed: (list: List) =>
       !!list.covered && !list.dirty &&
       (list.readout.tag === "ready" || list.readout.tag === "empty"),
+    refreshing: (list: List) => isSessionListBackgroundRefresh(list),
     progress: (list: List) =>
       progress.display(sessionListKey(list.input), "Loading sessions"),
     structures(

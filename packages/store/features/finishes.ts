@@ -17,6 +17,7 @@ export interface FinishChange {
   session: string;
   time: number;
   terminal?: number;
+  reconciled?: boolean;
 }
 export class Finishes extends MetadataChanges<FinishChange> {
   protected override changeKey(value: FinishChange): string {
@@ -62,6 +63,26 @@ export class Finishes extends MetadataChanges<FinishChange> {
           session,
           time: Number(row.terminal),
           terminal: Number(row.terminal),
+        }, scope);
+      }
+      return terminal;
+    }, tx);
+  }
+  /** Lower a stale higher retained terminal to an authoritative native terminal. */
+  reconcile(session: string, terminal: number, tx?: StoreWrite): number {
+    if (!Number.isSafeInteger(terminal) || terminal <= 0) {
+      throw new TypeError("Invalid terminal token");
+    }
+    return this.db.write((scope) => {
+      const row = this.db.connection.prepare(
+        "UPDATE session_finishes SET terminal=? WHERE session=? AND terminal>? RETURNING terminal",
+      ).get(terminal, key(session), terminal);
+      if (row) {
+        this.changed({
+          session,
+          time: Number(row.terminal),
+          terminal: Number(row.terminal),
+          reconciled: true,
         }, scope);
       }
       return terminal;

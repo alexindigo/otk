@@ -55,6 +55,43 @@ export async function hydrateInboxViewMetadata(
   if (missing.size) await o.hydrate?.([...missing], signal, view.selected);
 }
 
+/** Project live task:* entity changes for one view, delivering connection-wide
+ * attended tasks, view-listed tasks, and removals when an attended task clears. */
+export function projectTaskEntityChanges(
+  changes: readonly InboxPublication[],
+  deliveredTaskStates: Map<string, EntityState>,
+  o: {
+    isPublishedTask(key: string): boolean;
+    isListedTask(id: string): boolean;
+    hasState(key: string): boolean;
+  },
+): InboxOp[] {
+  const ops: InboxOp[] = [];
+  const taskPrefix = entityKey("task", "");
+  for (const { value } of changes) {
+    if (value.op === "entity.upsert" && value.value.kind === "task") {
+      const key = entityKey("task", value.value.id);
+      if (o.isPublishedTask(key) || o.isListedTask(value.value.id)) {
+        deliveredTaskStates.set(key, value.value);
+        ops.push(value);
+      } else if (deliveredTaskStates.delete(key)) {
+        ops.push({ op: "entity.remove", key });
+      }
+      continue;
+    }
+    if (value.op === "entity.remove" && value.key.startsWith(taskPrefix)) {
+      const id = value.key.slice(taskPrefix.length);
+      if (
+        (!o.isListedTask(id) || !o.hasState(value.key)) &&
+        deliveredTaskStates.delete(value.key)
+      ) {
+        ops.push(value);
+      }
+    }
+  }
+  return ops;
+}
+
 export function openInboxView(
   view: () => ViewLease,
   id: string,
@@ -72,6 +109,8 @@ export function openInboxView(
     entityRevision(): number;
     summaryRevision(): number;
     listedTasks(view: ViewLease): Iterable<string>;
+    publishedTaskKeys(): Iterable<string>;
+    isPublishedTask(key: string): boolean;
     directory(view: ViewLease): string | undefined;
     projectTasks(
       directory: string,
@@ -105,8 +144,9 @@ export function openInboxView(
   const reconcileTaskStates = (): InboxOp[] => {
     if (!delivered) return [];
     const ops: InboxOp[] = [], next = new Map<string, EntityState>();
-    for (const id of o.listedTasks(view())) {
-      const key = entityKey("task", id);
+    const keys = new Set<string>(o.publishedTaskKeys());
+    for (const id of o.listedTasks(view())) keys.add(entityKey("task", id));
+    for (const key of keys) {
       const value = o.states.get(key);
       if (!value || next.has(key)) continue;
       next.set(key, value);
@@ -281,14 +321,18 @@ export function openInboxView(
           op.key.startsWith(entityKey("task", "")))
       );
     const listingChanged = deliveredListing !== o.states.listingRevision;
-    for (const { value } of listingChanged ? [] : changes) {
-      if (value.op !== "entity.upsert" || value.value.kind !== "task") {
-        continue;
-      }
-      const key = entityKey("task", value.value.id);
-      if (!deliveredTaskStates.has(key)) continue;
-      deliveredTaskStates.set(key, value.value);
-      ops.push(value);
+    if (!listingChanged) {
+      let listed: Set<string> | undefined;
+      ops.push(
+        ...projectTaskEntityChanges(changes, deliveredTaskStates, {
+          isPublishedTask: o.isPublishedTask,
+          isListedTask: (taskID) => {
+            listed ??= new Set(o.listedTasks(scope));
+            return listed.has(taskID);
+          },
+          hasState: (key) => o.states.get(key) !== undefined,
+        }),
+      );
     }
     const sessions = new Set(
       changes.flatMap((change) =>

@@ -1600,6 +1600,7 @@ export default function Shell(
                                 >
                                   <SessionProvider ports={ports}>
                                     <SessionView
+                                      canEnqueue={!actions.selectedEntry()?.deleted}
                                       transcriptOverlay={
                                         <TranscriptToastSlot
                                           mount={mountTranscriptLayer}

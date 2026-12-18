@@ -27,6 +27,26 @@ import type { ClientTabs, TabInput } from "./tabs.ts";
 
 const noSessionRows: SessionListRow[] = [];
 
+/** Whether a project's session collection is revalidating already-covered or
+ * cached content without letting an uncovered empty secondary worktree scope
+ * downgrade `projectContents` back to `"loading"`. */
+export function isCollectionRefreshing(
+  tasksKnown: boolean,
+  primaryDirectory: string,
+  lists: readonly {
+    input: { directory: string };
+    confirmed: boolean;
+    refreshing: boolean;
+  }[],
+): boolean {
+  if (!tasksKnown || !lists.length) return false;
+  if (lists.every((page) => page.confirmed || page.refreshing)) return true;
+  const primary = lists.find((page) =>
+    page.input.directory === primaryDirectory
+  );
+  return !!primary && (primary.confirmed || primary.refreshing);
+}
+
 export function createServerSessionRows(o: {
   preview?(
     project: ProjectSelection,
@@ -154,6 +174,15 @@ export function createServerSessionRows(o: {
     const tasksKnown =
       inbox(p.sidecarId).projectTasks(input.directory) !== undefined;
     const answered = tasksKnown && lists.every((page) => owner.confirmed(page));
+    const refreshing = isCollectionRefreshing(
+      tasksKnown,
+      input.directory,
+      lists.map((page) => ({
+        input: page.input,
+        confirmed: owner.confirmed(page),
+        refreshing: owner.refreshing(page),
+      })),
+    );
     const failed = lists.map((list) => list.readout).find((read) =>
       read.tag === "failed"
     );
@@ -164,7 +193,7 @@ export function createServerSessionRows(o: {
       failed
         ? { tag: "failed", cause: failed.cause, value }
         : !answered || !value
-        ? { tag: "loading", value }
+        ? { tag: "loading", value, ...(refreshing ? { refreshing: true } : {}) }
         : { tag: count ? "ready" : "empty", value };
     const entities = input.entities ?? model.entities();
     const scopes = discoveredScopes(input.directory, input.directories);
@@ -213,7 +242,7 @@ export function createServerSessionRows(o: {
     // Native pages on a cold route are not last-good grouped rows. The
     // independent task answer must admit them before the sidebar paints them.
     const visible = tasksKnown
-      ? answered ? rows : facts.beforeAnswer
+      ? answered || refreshing ? rows : facts.beforeAnswer
       : undefined;
     return {
       state: snapshot(visible, facts.count),

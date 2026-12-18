@@ -21,3 +21,12 @@ Deno.test("A10 foreground results keep their contract shape across bounded frame
     assertEquals(result.finish(), value);
   }
 });
+
+Deno.test("readerReadCodec uses replyCredit and binary Uint8Array chunks", function foregroundReadCredit() {
+  assertEquals(readerReadCodec.replyCredit, true);
+  const frames = [
+    ...readerReadCodec.chunks({ served: true, value: { ok: 1 } }, 1),
+  ];
+  assertEquals(frames.length, 1);
+  assertEquals(frames[0] instanceof Uint8Array, true);
+});

@@ -24,6 +24,7 @@ import type {
 import {
   type Disclosures,
   type EntityStateStore,
+  isReadStateBusy,
   lamp,
   type MergedEntry,
   type MergedMetadata,
@@ -145,7 +146,7 @@ export default function ProjectSessions(
     );
   };
   const state = () => props.state.tag;
-  const busy = () => state() === "loading";
+  const busy = () => isReadStateBusy(props.state);
   const failed = () => {
     const read = props.state;
     return read.tag === "failed" ? read.cause : undefined;

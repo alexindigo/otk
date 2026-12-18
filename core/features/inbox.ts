@@ -42,7 +42,10 @@ import type {
 import { ProjectOrderStore, StorageFailure, storageProblem } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import { ProjectSummaries } from "../index/project-summaries.ts";
-import { SessionSupervision } from "../index/supervision.ts";
+import {
+  SessionSupervision,
+  staleRetainedFinish,
+} from "../index/supervision.ts";
 import { EntityStates } from "../index/entity-states.ts";
 import {
   ProjectIdentity,
@@ -110,6 +113,22 @@ const orderMoveReceipt = metadataReceipt(
     return true;
   },
 );
+
+/** Whether a task entity carries active attention or dependencies and should
+ * publish connection-wide (matching project:*), excluding closed tasks. */
+export function taskEntityPublishesGlobally(
+  value: EntityState | undefined,
+  taskClosed: (taskID: string) => boolean,
+): boolean {
+  if (!value || value.kind !== "task") return false;
+  if (
+    value.id.startsWith("task/") &&
+    taskClosed(value.id.slice("task/".length))
+  ) {
+    return false;
+  }
+  return value.state !== "none" || !!value.dependencies;
+}
 
 /** Build pre-hydration supervision metadata from a joined SessionIdentity. */
 export function identityMetadataStub(
@@ -268,14 +287,23 @@ export class InboxFeature implements FrameSource {
   *#listedTasks(view: ViewLease): Iterable<string> {
     const directory = this.#directory(view);
     if (!directory) return;
-    for (
-      const scope of new Set([
-        directory,
-        ...(this.summaries.values.get(directory)?.scopes ?? []),
-      ])
-    ) {
+    const scopes = new Set<string>([
+      directory,
+      ...(this.summaries.values.get(directory)?.scopes ?? []),
+    ]);
+    for (const leaf of this.summaries.leaves(directory)) {
+      scopes.add(leaf);
+      for (const scope of this.summaries.values.get(leaf)?.scopes ?? []) {
+        scopes.add(scope);
+      }
+    }
+    const visitedLeaves = new Set<string>();
+    for (const scope of scopes) {
       const leaf = this.summaries.leaf(scope);
-      yield* this.states.listed(leaf);
+      if (!visitedLeaves.has(leaf)) {
+        visitedLeaves.add(leaf);
+        yield* this.states.listed(leaf);
+      }
       yield taskEntityID("discovered", scope);
     }
   }
@@ -503,6 +531,11 @@ export class InboxFeature implements FrameSource {
       entityRevision: () => this.#publication.entityRevision,
       summaryRevision: () => this.#publication.summaryRevision,
       listedTasks: (view) => this.#listedTasks(view),
+      publishedTaskKeys: () =>
+        [...this.#entityPublication].filter((key) =>
+          key.startsWith(entityKey("task", ""))
+        ),
+      isPublishedTask: (key) => this.#entityPublication.has(key),
       directory: (view) => this.#directory(view),
       projectTasks: (directory, entries) =>
         this.#projectTasks(directory, entries),
@@ -571,9 +604,9 @@ export class InboxFeature implements FrameSource {
   #opened = new Map<string, Map<string, number | null>>();
   #finishes = new Map<string, number>();
   #transcriptMarkListeners = new Set<() => void>();
-  #recordFinish(id: string, time: number): void {
+  #recordFinish(id: string, time: number, reconciled = false): void {
     const previous = this.#finishes.get(id);
-    if (previous !== undefined && previous >= time) return;
+    if (!reconciled && previous !== undefined && previous >= time) return;
     this.#finishes.set(id, time);
   }
   readonly supervision: SessionSupervision;
@@ -739,7 +772,12 @@ export class InboxFeature implements FrameSource {
       if (
         value.kind === "session"
           ? entityRetainsTranscript(value)
-          : value.kind !== "task"
+          : value.kind === "task"
+          ? taskEntityPublishesGlobally(
+            value,
+            (taskID) => !!this.#tasks.get(taskID)?.closed,
+          )
+          : true
       ) {
         this.#entityPublication.add(key);
       } else this.#entityPublication.delete(key);
@@ -952,14 +990,34 @@ export class InboxFeature implements FrameSource {
         {
           evidenceRequest: (directory, roster) =>
             identityOwner.evidenceRequest(directory, roster),
-          reconcileEvidence: (facts) => {
-            const change = identityOwner.reconcileEvidence(facts);
-            for (const entry of this.summaries.evidence(change)) {
-              this.index.hierarchy.entry(entry);
-              this.#observe(entry);
+          reconcileEvidence: async (facts, current = () => true) => {
+            while (current()) {
+              const plan = await identityOwner.prepareEvidence(facts, {
+                current,
+              });
+              if (!plan) {
+                if (!current()) {
+                  return { repos: new Set(), directories: new Set() };
+                }
+                continue;
+              }
+              const change = await runServingTurn(() => {
+                if (!current() || !identityOwner.isPreparedLearnCurrent(plan)) {
+                  return undefined;
+                }
+                const applied = identityOwner.finishPreparedLearn(plan);
+                for (const entry of this.summaries.evidence(applied)) {
+                  this.index.hierarchy.entry(entry);
+                  this.#observe(entry);
+                }
+                if (applied.directories.size) {
+                  this.index.hierarchy.invalidate();
+                }
+                return applied;
+              });
+              if (change) return change;
             }
-            if (change.directories.size) this.index.hierarchy.invalidate();
-            return change;
+            return { repos: new Set(), directories: new Set() };
           },
         },
         evidence.read,
@@ -1096,14 +1154,15 @@ export class InboxFeature implements FrameSource {
         } else this.#projectRanks.delete(change.user);
         if (change.remove.length) this.#summaryDirectories();
       }),
-      stores.finishes.listen(({ session, time, terminal }) => {
+      stores.finishes.listen(({ session, time, terminal, reconciled }) => {
         // A reentrant write can deliver a newer notification first.
         if (
-          terminal === undefined || time < (this.#finishes.get(session) ?? 0)
+          terminal === undefined ||
+          (!reconciled && time < (this.#finishes.get(session) ?? 0))
         ) {
           return;
         }
-        this.#recordFinish(session, time);
+        this.#recordFinish(session, time, reconciled);
         this.summaries.mark(session);
         this.#publication.capture("finishes", session);
         this.#publication.queue(`finish:${session}`, {
@@ -1167,6 +1226,31 @@ export class InboxFeature implements FrameSource {
           this.#invalidateTasks(task.directory);
           changedDirs.add(task.directory);
           this.#tasks.set(task.id, task);
+          if (!!oldTask?.closed !== !!task.closed) {
+            const taskKey = entityKey("task", taskEntityID("task", task.id));
+            const taskState = this.states.get(taskKey);
+            if (
+              taskEntityPublishesGlobally(
+                taskState,
+                (taskID) => !!this.#tasks.get(taskID)?.closed,
+              ) && taskState
+            ) {
+              this.#publication.entityRevision++;
+              this.#entityPublication.add(taskKey);
+              this.#publication.capture("entities", taskKey);
+              this.#publication.queue(`entity:${taskKey}`, {
+                op: "entity.upsert",
+                value: taskState,
+              });
+            } else if (this.#entityPublication.delete(taskKey)) {
+              this.#publication.entityRevision++;
+              this.#publication.capture("entities", taskKey);
+              this.#publication.queue(`entity:${taskKey}`, {
+                op: "entity.remove",
+                key: taskKey,
+              });
+            }
+          }
           this.#publication.capture("tasks", task.id);
           this.#publication.queue(`task:${task.id}`, {
             op: "task.upsert",
@@ -1184,6 +1268,15 @@ export class InboxFeature implements FrameSource {
             changedDirs.add(task.directory);
           }
           this.#tasks.delete(id);
+          const taskKey = entityKey("task", taskEntityID("task", id));
+          if (this.#entityPublication.delete(taskKey)) {
+            this.#publication.entityRevision++;
+            this.#publication.capture("entities", taskKey);
+            this.#publication.queue(`entity:${taskKey}`, {
+              op: "entity.remove",
+              key: taskKey,
+            });
+          }
           this.#publication.capture("tasks", id);
           this.#publication.queue(`task:${id}`, { op: "task.remove", id }, {
             directory: task?.directory ?? "",
@@ -1556,8 +1649,9 @@ export class InboxFeature implements FrameSource {
               ];
             }),
           ]
-          : [...this.states.values()].filter(([, value]) =>
-            value.kind !== "task" || taskStates.has(value.id)
+          : [...this.states.values()].filter(([key, value]) =>
+            value.kind !== "task" || this.#entityPublication.has(key) ||
+            taskStates.has(value.id)
           ),
       ),
       ...(this.#attentionSummary
@@ -1646,13 +1740,24 @@ export class InboxFeature implements FrameSource {
     entries: readonly IndexMetadata[],
   ): ((tx: StoreWrite) => void) | undefined {
     const finishes = new Map<string, number>();
+    const reconciles = new Map<string, number>();
     for (const entry of entries) {
       const terminal = this.#newFinish(entry);
       if (terminal !== undefined && terminal > (finishes.get(entry.id) ?? 0)) {
         finishes.set(entry.id, terminal);
+        reconciles.delete(entry.id);
+        continue;
+      }
+      if (finishes.has(entry.id)) continue;
+      const reconciled = staleRetainedFinish(
+        entry,
+        this.#finishes.get(entry.id),
+      );
+      if (reconciled !== undefined) {
+        reconciles.set(entry.id, reconciled);
       }
     }
-    if (!finishes.size) return;
+    if (!finishes.size && !reconciles.size) return;
     const store = this.stores.finishes;
     return (tx) => {
       // Expose the committed packet before calling any per-key listener.
@@ -1660,8 +1765,14 @@ export class InboxFeature implements FrameSource {
         for (const [id, terminal] of finishes) {
           this.#recordFinish(id, terminal);
         }
+        for (const [id, terminal] of reconciles) {
+          this.#recordFinish(id, terminal, true);
+        }
       });
       for (const [id, terminal] of finishes) store.observe(id, terminal, tx);
+      for (const [id, terminal] of reconciles) {
+        store.reconcile(id, terminal, tx);
+      }
     };
   }
   #observe(
@@ -1675,6 +1786,14 @@ export class InboxFeature implements FrameSource {
     const terminal = this.#newFinish(entry);
     if (terminal !== undefined) {
       s.finishes.observe(entry.id, terminal, tx);
+    } else {
+      const reconciled = staleRetainedFinish(
+        entry,
+        this.#finishes.get(entry.id),
+      );
+      if (reconciled !== undefined) {
+        s.finishes.reconcile(entry.id, reconciled, tx);
+      }
     }
     const supervision = this.states.session(
       entry,

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { NativeProjectFact, NativeProjectListResult } from "@otk/contract";
+import type {
+  NativeDirectoryFact,
+  NativeProjectFact,
+  NativeProjectListResult,
+} from "@otk/contract";
 import type { V2Client } from "./client.ts";
 import {
   type CatalogProject,
@@ -176,6 +180,121 @@ export function reportedProjects(
     });
   }
   return { projects: [...projects.values()], directories };
+}
+
+type NativeDirectoryIdentity = NonNullable<
+  NativeDirectoryFact["identity"]
+>[number];
+type NativeDirectoryInventory = NonNullable<
+  NativeDirectoryIdentity["inventory"]
+>;
+type PackedDirectoryIdentity =
+  & Omit<NativeDirectoryIdentity, "inventory">
+  & { inventoryRef?: string };
+type PackedDirectoryFact =
+  & Omit<NativeDirectoryFact, "identity">
+  & { identity?: PackedDirectoryIdentity[] };
+
+export interface ProjectSeedsWirePayload {
+  projects: NativeProjectFact[];
+  directories: PackedDirectoryFact[];
+  observed: NativeProjectFact[];
+  inventories: Record<string, NativeDirectoryInventory>;
+}
+
+function sameDirectoryInventory(
+  a: NativeDirectoryInventory,
+  b: NativeDirectoryInventory,
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].directory !== b[i].directory || a[i].kind !== b[i].kind) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Deduplicate per-repo worktree inventories once on the worker wire payload so
+ * a repo with hundreds of directories transmits its inventory once, not N times. */
+export function packProjectSeedsPayload(
+  result: NativeProjectListResult & { observed: NativeProjectFact[] },
+): ProjectSeedsWirePayload {
+  const inventories: Record<string, NativeDirectoryInventory> = {};
+  const byRepo = new Map<
+    string,
+    { key: string; rows: NativeDirectoryInventory }[]
+  >();
+  const refFor = (repoID: string, rows: NativeDirectoryInventory): string => {
+    let entries = byRepo.get(repoID);
+    if (!entries) byRepo.set(repoID, entries = []);
+    for (const entry of entries) {
+      if (sameDirectoryInventory(entry.rows, rows)) return entry.key;
+    }
+    const key = entries.length === 0 ? repoID : `${repoID}#${entries.length}`;
+    entries.push({ key, rows });
+    inventories[key] = rows;
+    return key;
+  };
+  const directories: PackedDirectoryFact[] = result.directories.map((dir) => ({
+    ...dir,
+    ...(dir.identity
+      ? {
+        identity: dir.identity.map((fact) => {
+          const { inventory, ...rest } = fact;
+          return inventory === undefined
+            ? rest
+            : { ...rest, inventoryRef: refFor(fact.repoID, inventory) };
+        }),
+      }
+      : {}),
+  }));
+  return {
+    projects: result.projects,
+    directories,
+    observed: result.observed,
+    inventories,
+  };
+}
+
+/** Re-attach one shared immutable inventory array per repo so downstream
+ * normalization and ProjectIdentity keep O(1) pointer equality across all
+ * directories of a repository. */
+export function unpackProjectSeedsPayload(
+  payload:
+    | ProjectSeedsWirePayload
+    | (NativeProjectListResult & { observed: NativeProjectFact[] }),
+): NativeProjectListResult & { observed: NativeProjectFact[] } {
+  if (!("inventories" in payload) || !payload.inventories) return payload;
+  const shared = new Map<string, NativeDirectoryInventory>();
+  for (const [key, rows] of Object.entries(payload.inventories)) {
+    shared.set(
+      key,
+      Object.freeze(rows.map((row) => Object.freeze({ ...row }))),
+    );
+  }
+  const directories: NativeDirectoryFact[] = payload.directories.map((dir) => ({
+    ...dir,
+    ...(dir.identity
+      ? {
+        identity: dir.identity.map((fact) => {
+          const { inventoryRef, ...rest } = fact as PackedDirectoryIdentity & {
+            inventory?: NativeDirectoryInventory;
+          };
+          if (inventoryRef !== undefined) {
+            return { ...rest, inventory: shared.get(inventoryRef) };
+          }
+          return rest;
+        }),
+      }
+      : {}),
+  }));
+  return {
+    projects: payload.projects,
+    directories,
+    observed: payload.observed,
+  };
 }
 export function projectPresentation(project: NativeProject): CatalogProject {
   const color = project.icon?.color;

@@ -450,7 +450,7 @@ export class ProjectIdentity {
   }
 
   /** Prepare only; seeds must remain immutable while this computation is suspended. */
-  async prepareLearn(
+  prepareLearn(
     seeds: readonly ProjectSeed[],
     instance = this.legacyInstance,
     options: {
@@ -460,8 +460,32 @@ export class ProjectIdentity {
       yieldToIO?: (phase: PreparationPhase) => Promise<void>;
     } = {},
   ): Promise<PreparedProjectIdentityLearn | undefined> {
+    return this.#runPreparation(this.#prepareLearn(seeds, instance), options);
+  }
+
+  /** Slice Git evidence reconciliation through the shared 4 ms serving turn. */
+  prepareEvidence(
+    facts: ProjectEvidence,
+    options: {
+      signal?: AbortSignal;
+      current?: () => boolean;
+      startSlice?: () => (rows?: number) => void;
+      yieldToIO?: (phase: PreparationPhase) => Promise<void>;
+    } = {},
+  ): Promise<PreparedProjectIdentityLearn | undefined> {
+    return this.#runPreparation(this.#prepareReconcileEvidence(facts), options);
+  }
+
+  async #runPreparation(
+    work: Preparation<Acceptance | undefined>,
+    options: {
+      signal?: AbortSignal;
+      current?: () => boolean;
+      startSlice?: () => (rows?: number) => void;
+      yieldToIO?: (phase: PreparationPhase) => Promise<void>;
+    } = {},
+  ): Promise<PreparedProjectIdentityLearn | undefined> {
     const generation = this.#generation;
-    const work = this.#prepareLearn(seeds, instance);
     const current = () =>
       !options.signal?.aborted && (options.current?.() ?? true) &&
       generation === this.#generation;
@@ -1083,26 +1107,37 @@ export class ProjectIdentity {
     return this.finishPreparedLearn(this.prepareReconcileEvidence(facts));
   }
   prepareReconcileEvidence(
-    { directory, repository }: ProjectEvidence,
+    facts: ProjectEvidence,
   ): PreparedProjectIdentityLearn {
-    if (repository === undefined) return this.prepareCurrent();
-    const records = new Map(this.#records);
-    const sources = new Set(this.#sources);
-    const current = (r: IdentityRecord) => {
-      const owners = this.#current.get(JSON.stringify([r.source, r.scope]));
-      return sources.has(r.source) && (!owners || owners.has(r.repoID));
-    };
+    return this.#prepared(
+      finishPreparation(this.#prepareReconcileEvidence(facts)),
+    );
+  }
+  *#prepareReconcileEvidence(
+    { directory, repository }: ProjectEvidence,
+  ): Preparation<Acceptance | undefined> {
+    if (repository === undefined) return undefined;
     if (repository === null) {
       const previous = this.#remotes.get(directory);
-      if (!previous || previous.remote === null) return this.prepareCurrent();
-      const remotes = new Map(this.#remotes);
+      if (!previous || previous.remote === null) return undefined;
+      const records = new Map<string, IdentityRecord>();
+      for (const [k, row] of this.#records) {
+        records.set(k, row);
+        yield "snapshot";
+      }
+      const sources = new Set(this.#sources);
+      const remotes = new Map<string, CheckoutRemote>();
+      for (const [k, row] of this.#remotes) {
+        remotes.set(k, row);
+        yield "git-evidence";
+      }
       remotes.set(directory, {
         repository: directory,
         remote: null,
         firstSeen: previous.firstSeen,
         readAt: Date.now(),
       });
-      return this.#prepareCurrentAcceptance(
+      return yield* this.#prepareAcceptance(
         records,
         sources,
         this.#current,
@@ -1110,43 +1145,59 @@ export class ProjectIdentity {
         remotes,
       );
     }
+    const records = new Map<string, IdentityRecord>();
+    for (const [k, row] of this.#records) {
+      records.set(k, row);
+      yield "snapshot";
+    }
+    const sources = new Set(this.#sources);
+    const current = (r: IdentityRecord) => {
+      const owners = this.#current.get(nativeProjectKey(r.source, r.scope));
+      return sources.has(r.source) && (!owners || owners.has(r.repoID));
+    };
     const { checkout } = repository;
-    if (
-      repository.present &&
-      ![...records.values()].some((r) =>
-        current(r) && r.leafDirectory === checkout
-      )
-    ) {
-      const record: IdentityRecord = {
-        source: gitSource,
-        repoID: gitID(checkout),
-        scope: checkout,
-        canonicalRoot: checkout,
-        leafDirectory: checkout,
-        kind: "checkout",
-        availability: "present",
-        proven: true,
-        inventory: "current",
-      };
-      sources.add(gitSource);
-      records.set(key(record), record);
+    if (repository.present) {
+      let hasCheckout = false;
+      for (const r of records.values()) {
+        yield "git-evidence";
+        if (current(r) && r.leafDirectory === checkout) {
+          hasCheckout = true;
+          break;
+        }
+      }
+      if (!hasCheckout) {
+        const record: IdentityRecord = {
+          source: gitSource,
+          repoID: gitID(checkout),
+          scope: checkout,
+          canonicalRoot: checkout,
+          leafDirectory: checkout,
+          kind: "checkout",
+          availability: "present",
+          proven: true,
+          inventory: "current",
+        };
+        sources.add(gitSource);
+        records.set(key(record), record);
+      }
     }
     if (
       checkout !== directory && (repository.evidence === "worktree-metadata" ||
         repository.evidence === "name")
     ) {
       for (const [k, r] of records) {
+        yield "git-evidence";
         if (current(r) && !r.proven && r.scope === directory) {
           records.set(k, { ...r, leafDirectory: checkout, proven: true });
         }
       }
     }
-    const remotes = finishPreparation(this.#prepareEvidence(
+    const remotes = yield* this.#prepareEvidence(
       records,
       new Map([[checkout, repository]]),
       current,
-    ));
-    return this.#prepareCurrentAcceptance(
+    );
+    return yield* this.#prepareAcceptance(
       records,
       sources,
       this.#current,

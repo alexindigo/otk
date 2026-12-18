@@ -25,8 +25,9 @@ import type { ClaudeExternalRuntime } from "./claude-external.ts";
 import {
   affectedProjectDirectories,
   nativeProjectMetadata,
+  type ProjectSeedsWirePayload,
   reportedProject,
-  reportedProjects,
+  unpackProjectSeedsPayload,
   V2ProjectInventory,
 } from "./project-presentation.ts";
 import type {
@@ -173,6 +174,13 @@ function transcriptRead<T>(
 
 function startupCancelled(): DOMException {
   return new DOMException("Opencode V2 bootstrap stopped", "AbortError");
+}
+
+/** Structural topology events that require a full inventory resync.
+ * Routine session/shell SSE events update via per-session metadata refreshes
+ * and must never re-queue "inventory" while a resync is in flight. */
+export function isInventoryInvalidationEvent(type: string): boolean {
+  return /^(worktree\.(updated|resolved)|location\.shutdown)$/.test(type);
 }
 
 /** Managed-service connection, native identity and capability composition. */
@@ -399,6 +407,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
           this.#activityReviewGuard = undefined;
           this.#refresh?.cancel();
           this.#metadataRefresh.clear();
+          this.#inventoryChanges = undefined;
           this.#activeRead = undefined;
           this.#activityCurrent = false;
           this.#requestCoverage.clear();
@@ -869,7 +878,11 @@ export class OpencodeV2ServerAdapter implements Adapter {
         },
         signal,
       );
-      if (result.served) return result.value as LocalProjectsResult;
+      if (result.served) {
+        return unpackProjectSeedsPayload(
+          result.value as ProjectSeedsWirePayload | LocalProjectsResult,
+        );
+      }
     }
     const path = this.config.nativeDbPath;
     if (path) {
@@ -1644,258 +1657,285 @@ export class OpencodeV2ServerAdapter implements Adapter {
       string,
       PendingRoute | undefined
     >();
+    const clearInventoryChanges = () => {
+      if (this.#inventoryChanges === changes) {
+        this.#inventoryChanges = undefined;
+      }
+    };
     const protectedRequests = (kind: PendingRoute["kind"]) =>
       new Set(
         [...changes.values()].filter((row) => row?.kind === kind).map((row) =>
           row!.id
         ),
       );
-    const [active, locations] = await Promise.all([
-      client.read(
-        (api) => api.session.active({ signal }),
+    try {
+      const [active, locations] = await Promise.all([
+        client.read(
+          (api) => api.session.active({ signal }),
+          signal,
+          "activity",
+        ),
+        client.read(
+          (api) => api.debug.location.list({ signal }),
+          signal,
+          "activity",
+        ),
+      ]);
+      const previousShells = new Set(this.#shells.sessions());
+      const shells = await this.#shells.snapshot(
+        client,
+        locations,
         signal,
         "activity",
-      ),
-      client.read(
-        (api) => api.debug.location.list({ signal }),
+      );
+      const directories = new Set(
+        locations.map((location) => location.directory),
+      );
+      let projects: LocalProjectsResult | undefined;
+      try {
+        projects = await this.#readProjectScope(signal, undefined, "activity");
+      } catch (error) {
+        signal.throwIfAborted();
+        this.diagnostic(error);
+      }
+      this.phase?.("v2-projects-and-shells-read");
+      const inventories: (() => void)[] = [];
+      const coverage = new Set<string>();
+      const errors = new Map<string, { code: string; message: string }>();
+      const owners = new Set([
+        ...Object.keys(active),
+        ...this.#running.keys(),
+        ...previousShells,
+        ...shells.map((shell) => shell.sessionID),
+        ...this.pending.unlocatedOwners(),
+        ...[...this.pending.routes()]
+          .filter((row) =>
+            row.sessionID !== "global" && directories.has(row.directory)
+          )
+          .map((row) => row.sessionID),
+        ...this.#retainedSessions.filter(ids.is).map((id) => ids.decode(id)),
+      ]);
+      await runBoundedConcurrency(
+        locations,
+        8,
+        async (location) => {
+          const readers = [
+            [
+              "permission",
+              () =>
+                client.read(
+                  (api) =>
+                    api.permission.request.list({ location }, { signal }),
+                  signal,
+                  "activity",
+                ),
+            ],
+            [
+              "form",
+              () =>
+                client.read(
+                  (api) => api.form.list({ location }, { signal }),
+                  signal,
+                  "activity",
+                ),
+            ],
+          ] as const;
+          await Promise.all(
+            readers.map(async ([kind, read]) => {
+              try {
+                const { data: rows } = await read();
+                signal.throwIfAborted();
+                coverage.add(JSON.stringify([kind, location.directory]));
+                if (kind === "permission") {
+                  const permissions = rows as Parameters<
+                    V2Pending["replacePermissions"]
+                  >[1];
+                  inventories.push(() =>
+                    this.pending.replacePermissions(
+                      location,
+                      permissions.filter((row) =>
+                        this.#acceptsPending(row.sessionID)
+                      ),
+                      protectedRequests("permission"),
+                    )
+                  );
+                } else {
+                  const forms = rows as Parameters<
+                    V2Pending["replaceForms"]
+                  >[1];
+                  inventories.push(() =>
+                    this.pending.replaceForms(
+                      location,
+                      forms.filter((row) =>
+                        this.#acceptsPending(row.sessionID)
+                      ),
+                      protectedRequests("form"),
+                    )
+                  );
+                }
+                for (const row of rows) {
+                  if (
+                    this.pending.settled(kind, row.id) ||
+                    !this.#acceptsPending(row.sessionID)
+                  ) continue;
+                  if (row.sessionID !== "global") owners.add(row.sessionID);
+                }
+              } catch (error) {
+                signal.throwIfAborted();
+                this.diagnostic(error);
+                errors.set(kind, {
+                  code: `inventory.${kind}`,
+                  message: kind === "permission"
+                    ? "Could not refresh pending permissions."
+                    : "Could not refresh pending forms.",
+                });
+              }
+            }),
+          );
+        },
         signal,
-        "activity",
-      ),
-    ]);
-    const previousShells = new Set(this.#shells.sessions());
-    const shells = await this.#shells.snapshot(
-      client,
-      locations,
-      signal,
-      "activity",
-    );
-    const directories = new Set(
-      locations.map((location) => location.directory),
-    );
-    const projects = await this.#readProjectScope(signal);
-    this.phase?.("v2-projects-and-shells-read");
-    const inventories: (() => void)[] = [];
-    const coverage = new Set<string>();
-    const errors = new Map<string, { code: string; message: string }>();
-    const owners = new Set([
-      ...Object.keys(active),
-      ...this.#running.keys(),
-      ...previousShells,
-      ...shells.map((shell) => shell.sessionID),
-      ...this.pending.unlocatedOwners(),
-      ...[...this.pending.routes()]
-        .filter((row) =>
-          row.sessionID !== "global" && directories.has(row.directory)
-        )
-        .map((row) => row.sessionID),
-      ...this.#retainedSessions.filter(ids.is).map((id) => ids.decode(id)),
-    ]);
-    await runBoundedConcurrency(
-      locations,
-      8,
-      async (location) => {
-        const readers = [
-          [
-            "permission",
-            () =>
-              client.read(
-                (api) => api.permission.request.list({ location }, { signal }),
-                signal,
-                "activity",
+      );
+      // A live request can arrive while its directory's inventory is in flight.
+      // Resolve those native owners before allowing the captured inventory to
+      // decide absence. No per-event location read is needed on the stream path.
+      for (const owner of this.pending.unlocatedOwners()) owners.add(owner);
+      const cachedFacts = hydratedFacts(
+        this.config.storage,
+        sessionFactsSource(client.service),
+      );
+      const reader = this.config.reader;
+      const sessions = await hydrateResyncOwners({
+        initialOwners: owners,
+        active,
+        readWorkerFacts: reader
+          ? async (encodedIDs, readSignal) => {
+            const result = await reader(
+              { member: "sessions.facts", input: { ids: encodedIDs } },
+              readSignal,
+            );
+            return result.served
+              ? result.value as WorkerSessionFactsBatch
+              : undefined;
+          }
+          : undefined,
+        readCached: (encodedID, readSignal) =>
+          cachedFacts.read(encodedID, readSignal),
+        readLive: (nativeID, readSignal) =>
+          readSessionActivity(client, nativeID, readSignal, "activity"),
+        signal,
+        diagnostic: this.diagnostic,
+      });
+      signal.throwIfAborted();
+      const transcriptCommit = reconnect
+        ? await this.transcript.resync(client, signal)
+        : undefined;
+      this.phase?.("v2-owner-and-transcript-resync-read");
+      return async (current = () => true) => {
+        try {
+          signal.throwIfAborted();
+          if (!current()) return;
+          this.#generation = generation;
+          this.#reportStream ??= this.config.report.open({}).stream;
+          this.#activityCurrent = true;
+          this.#shells.replace(shells);
+          for (const raw of sessions) {
+            if (this.#errors.accepts(ids.encode(raw.id))) {
+              this.#observeSessionLocation(ids.encode(raw.id), raw.location);
+            }
+          }
+          // An asynchronous inventory owns its captured absence, not newer live
+          // requests. Explicit settlements retain the pending owner's tombstones.
+          for (const row of changes.values()) {
+            if (row) directories.add(row.directory);
+          }
+          clearInventoryChanges();
+          const changedOwners = new Set(
+            [...this.pending.routes()]
+              .filter((row) => row.sessionID !== "global").map((row) =>
+                ids.encode(row.sessionID)
               ),
-          ],
-          [
-            "form",
-            () =>
-              client.read(
-                (api) => api.form.list({ location }, { signal }),
-                signal,
-                "activity",
-              ),
-          ],
-        ] as const;
-        await Promise.all(
-          readers.map(async ([kind, read]) => {
-            try {
-              const { data: rows } = await read();
-              signal.throwIfAborted();
-              coverage.add(JSON.stringify([kind, location.directory]));
-              if (kind === "permission") {
-                const permissions = rows as Parameters<
-                  V2Pending["replacePermissions"]
-                >[1];
-                inventories.push(() =>
-                  this.pending.replacePermissions(
-                    location,
-                    permissions.filter((row) =>
-                      this.#acceptsPending(row.sessionID)
-                    ),
-                    protectedRequests("permission"),
-                  )
-                );
-              } else {
-                const forms = rows as Parameters<V2Pending["replaceForms"]>[1];
-                inventories.push(() =>
-                  this.pending.replaceForms(
-                    location,
-                    forms.filter((row) => this.#acceptsPending(row.sessionID)),
-                    protectedRequests("form"),
-                  )
-                );
-              }
-              for (const row of rows) {
-                if (
-                  this.pending.settled(kind, row.id) ||
-                  !this.#acceptsPending(row.sessionID)
-                ) continue;
-                if (row.sessionID !== "global") owners.add(row.sessionID);
-              }
-            } catch (error) {
-              signal.throwIfAborted();
-              this.diagnostic(error);
-              errors.set(kind, {
-                code: `inventory.${kind}`,
-                message: kind === "permission"
-                  ? "Could not refresh pending permissions."
-                  : "Could not refresh pending forms.",
+          );
+          this.pending.retainLocations(directories);
+          this.pending.uncertain(
+            protectedRequests("form"),
+            protectedRequests("permission"),
+          );
+          for (const apply of inventories) apply();
+          this.phase?.("v2-pending-locations-committed");
+          this.#requestCoverage = coverage;
+          if (reconnect) await transcriptCommit?.();
+          this.phase?.("v2-transcript-resync-committed");
+          if (projects) this.#reportProjects(projects);
+          this.phase?.("v2-project-seeds-published");
+          await applyStartupChunks(
+            sessions,
+            this.config.digest?.publishrows ?? 64,
+            signal,
+            (rows) =>
+              this.#publishSessionBatch(() => {
+                for (const raw of rows) {
+                  if (!this.#errors.accepts(ids.encode(raw.id))) continue;
+                  const previous = this.#running.get(raw.id);
+                  if (active[raw.id]) {
+                    this.#running.set(
+                      raw.id,
+                      millis(raw.time.busy) || previous || Date.now(),
+                    );
+                  } else this.#running.delete(raw.id);
+                  const entry = this.#metadata(raw, !!active[raw.id]);
+                  const ended = previous !== undefined && !active[raw.id] &&
+                      millis(raw.time.idle) > previous
+                    ? millis(raw.time.idle)
+                    : undefined;
+                  // Lost ownership with no newer terminal is just absence of evidence.
+                  this.#execution(entry, ended);
+                }
+              }),
+          );
+          if (signal.aborted || generation !== this.#generation || !current()) {
+            return;
+          }
+          const hydratedIDs = new Set(sessions.map((session) => session.id));
+          for (
+            const sid of new Set([...this.#running.keys(), ...previousShells])
+          ) {
+            if (!active[sid]) this.#running.delete(sid);
+            if (hydratedIDs.has(sid)) continue;
+            const previous = this.#cache.row(ids.encode(sid));
+            if (previous) {
+              this.#upsert({
+                ...previous,
+                status: this.#running.has(sid) || this.#shells.busy(sid)
+                  ? "busy"
+                  : "idle",
+                activityAuthority: "current",
               });
             }
-          }),
-        );
-      },
-      signal,
-    );
-    // A live request can arrive while its directory's inventory is in flight.
-    // Resolve those native owners before allowing the captured inventory to
-    // decide absence. No per-event location read is needed on the stream path.
-    for (const owner of this.pending.unlocatedOwners()) owners.add(owner);
-    const cachedFacts = hydratedFacts(
-      this.config.storage,
-      sessionFactsSource(client.service),
-    );
-    const reader = this.config.reader;
-    const sessions = await hydrateResyncOwners({
-      initialOwners: owners,
-      active,
-      readWorkerFacts: reader
-        ? async (encodedIDs, readSignal) => {
-          const result = await reader(
-            { member: "sessions.facts", input: { ids: encodedIDs } },
-            readSignal,
-          );
-          return result.served
-            ? result.value as WorkerSessionFactsBatch
-            : undefined;
+          }
+          // Request ownership still changes when its session metadata read is
+          // unavailable or its native location disappears from the loaded inventory.
+          for (const entry of this.#cache.entries()) {
+            changedOwners.add(entry.id);
+          }
+          for (const id of changedOwners) this.#reportPendingCoverage(id);
+          for (const error of errors.values()) {
+            this.config.report.status({
+              problem: {
+                outcome: "unavailable",
+                code: error.code,
+                text: error.message,
+              },
+            });
+          }
+          if (!reconnect) this.phase?.("v2-inventory-idle");
+        } finally {
+          clearInventoryChanges();
         }
-        : undefined,
-      readCached: (encodedID, readSignal) =>
-        cachedFacts.read(encodedID, readSignal),
-      readLive: (nativeID, readSignal) =>
-        readSessionActivity(client, nativeID, readSignal, "activity"),
-      signal,
-      diagnostic: this.diagnostic,
-    });
-    signal.throwIfAborted();
-    const transcriptCommit = reconnect
-      ? await this.transcript.resync(client, signal)
-      : undefined;
-    this.phase?.("v2-owner-and-transcript-resync-read");
-    return async (current = () => true) => {
-      signal.throwIfAborted();
-      if (!current()) return;
-      this.#generation = generation;
-      this.#reportStream ??= this.config.report.open({}).stream;
-      this.#activityCurrent = true;
-      this.#shells.replace(shells);
-      for (const raw of sessions) {
-        if (this.#errors.accepts(ids.encode(raw.id))) {
-          this.#observeSessionLocation(ids.encode(raw.id), raw.location);
-        }
-      }
-      // An asynchronous inventory owns its captured absence, not newer live
-      // requests. Explicit settlements retain the pending owner's tombstones.
-      for (const row of changes.values()) {
-        if (row) directories.add(row.directory);
-      }
-      if (this.#inventoryChanges === changes) {
-        this.#inventoryChanges = undefined;
-      }
-      const changedOwners = new Set(
-        [...this.pending.routes()]
-          .filter((row) => row.sessionID !== "global").map((row) =>
-            ids.encode(row.sessionID)
-          ),
-      );
-      this.pending.retainLocations(directories);
-      this.pending.uncertain(
-        protectedRequests("form"),
-        protectedRequests("permission"),
-      );
-      for (const apply of inventories) apply();
-      this.phase?.("v2-pending-locations-committed");
-      this.#requestCoverage = coverage;
-      if (reconnect) await transcriptCommit?.();
-      this.phase?.("v2-transcript-resync-committed");
-      this.#reportProjects(projects);
-      this.phase?.("v2-project-seeds-published");
-      await applyStartupChunks(
-        sessions,
-        this.config.digest?.publishrows ?? 64,
-        signal,
-        (rows) =>
-          this.#publishSessionBatch(() => {
-            for (const raw of rows) {
-              if (!this.#errors.accepts(ids.encode(raw.id))) continue;
-              const previous = this.#running.get(raw.id);
-              if (active[raw.id]) {
-                this.#running.set(
-                  raw.id,
-                  millis(raw.time.busy) || previous || Date.now(),
-                );
-              } else this.#running.delete(raw.id);
-              const entry = this.#metadata(raw, !!active[raw.id]);
-              const ended = previous !== undefined && !active[raw.id] &&
-                  millis(raw.time.idle) > previous
-                ? millis(raw.time.idle)
-                : undefined;
-              // Lost ownership with no newer terminal is just absence of evidence.
-              this.#execution(entry, ended);
-            }
-          }),
-      );
-      if (signal.aborted || generation !== this.#generation || !current()) {
-        return;
-      }
-      const hydratedIDs = new Set(sessions.map((session) => session.id));
-      for (const sid of new Set([...this.#running.keys(), ...previousShells])) {
-        if (!active[sid]) this.#running.delete(sid);
-        if (hydratedIDs.has(sid)) continue;
-        const previous = this.#cache.row(ids.encode(sid));
-        if (previous) {
-          this.#upsert({
-            ...previous,
-            status: this.#running.has(sid) || this.#shells.busy(sid)
-              ? "busy"
-              : "idle",
-            activityAuthority: "current",
-          });
-        }
-      }
-      // Request ownership still changes when its session metadata read is
-      // unavailable or its native location disappears from the loaded inventory.
-      for (const entry of this.#cache.entries()) changedOwners.add(entry.id);
-      for (const id of changedOwners) this.#reportPendingCoverage(id);
-      for (const error of errors.values()) {
-        this.config.report.status({
-          problem: {
-            outcome: "unavailable",
-            code: error.code,
-            text: error.message,
-          },
-        });
-      }
-      if (!reconnect) this.phase?.("v2-inventory-idle");
-    };
+      };
+    } catch (error) {
+      clearInventoryChanges();
+      throw error;
+    }
   }
   #startupBudget() {
     return {
@@ -1998,13 +2038,6 @@ export class OpencodeV2ServerAdapter implements Adapter {
         );
       }
     }
-    if (
-      this.#inventoryChanges &&
-      /^(session\.(execution\.|shell\.|created$|forked$|moved$|deleted$|renamed$|metadata\.updated$|archived$|unarchived$)|shell\.)/
-        .test(event.type)
-    ) {
-      this.#queueInventory(client, signal, generation);
-    }
     if (changedID && generation === this.#generation) {
       if (
         event.type === "session.inbox.delivered" &&
@@ -2104,10 +2137,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       );
       return;
     }
-    if (
-      /^(worktree\.(updated|resolved)|location\.shutdown)$/
-        .test(event.type)
-    ) {
+    if (isInventoryInvalidationEvent(event.type)) {
       this.#queueInventory(client, signal, generation);
       return;
     }
@@ -2159,9 +2189,10 @@ export class OpencodeV2ServerAdapter implements Adapter {
     signal: AbortSignal,
     generation: number,
   ): void {
-    this.#refresh?.request("inventory", async (current) => {
+    this.#refresh?.request("inventory", async () => {
+      const active = () => !signal.aborted && generation === this.#generation;
       const commit = await this.#resync(client, signal, generation, false);
-      if (current() && generation === this.#generation) await commit(current);
+      await commit(active);
     });
   }
   #queueMetadata(

@@ -162,6 +162,16 @@ export interface SessionActions {
   child(id: string): Selection;
 }
 /** Session-bound operations capture their target before asynchronous resolution. */
+/** Whether a fresh composer send should be sealed into the browser's held-send
+ * queue immediately because its server transport is not attached yet. */
+export function shouldHoldOfflineSend(
+  input: OutboxInput,
+  attached: boolean,
+  resuming: boolean,
+): boolean {
+  return !resuming && !attached && input.kind === undefined;
+}
+
 export function createSessionActions(o: {
   resources: ServerResources;
   session:
@@ -700,9 +710,11 @@ export function createSessionActions(o: {
     input: OutboxInput,
     group: IntentGroup,
     records: NonNullable<typeof o.prompts>,
-    { sending = false, origin = "composer", capture }: {
+    { sending = false, resuming = false, origin = "composer", capture }: {
       /** The record is already an unacknowledged intent (no draft). */
       sending?: boolean;
+      /** True when invoked by the offline held-send pump on reconnect. */
+      resuming?: boolean;
       origin?: RequestOrigin;
       capture?: DraftSendCapture;
     } = {},
@@ -723,6 +735,36 @@ export function createSessionActions(o: {
     showLocal();
     let dispatched = false;
     try {
+      if (shouldHoldOfflineSend(input, attached(target), resuming)) {
+        const promptInput = input as OutboxPrompt;
+        const parts = promptInput.parts.some(isRecalledAttachment)
+          ? promptInput.parts
+          : await sendableParts(target, promptInput.parts);
+        const branchScope = "branchScope" in promptInput
+          ? promptInput.branchScope
+          : o.branchHistory?.outboxScope?.(target);
+        const request: OutboxPrompt = {
+          ...promptInput,
+          parts: parts as OutboxPrompt["parts"],
+          mode: "normal",
+          delivery: promptInput.delivery === "steer" ? "steer" : "idle",
+          ...(branchScope ? { branchScope } : {}),
+        };
+        let sealed: boolean;
+        try {
+          sealed = records.seal(messageID, sealedEnvelope(request));
+        } catch {
+          throw new Error(
+            "This message could not be kept in the browser, so it was not sent.",
+          );
+        }
+        if (!sealed) {
+          throw new Error("This prompt is no longer available to send.");
+        }
+        released.add(messageID);
+        showLocal();
+        return { kind: "accepted", messageID };
+      }
       const receipt = await admissions.track(
         sessionKey(target.sidecarId, target.sessionID),
         enqueue(
@@ -791,6 +833,14 @@ export function createSessionActions(o: {
       server.id === target.sidecarId && server.status === "connected"
     );
   }
+  /** Whether the Send's server socket is welcomed and accepting RPCs now
+   * (either settled or still attaching its view baseline). */
+  function attached(target: Selection): boolean {
+    return resources.sidecars.state.list.some((server) =>
+      server.id === target.sidecarId &&
+      (server.status === "connected" || server.attaching === true)
+    );
+  }
   /** Sends this browser holds whose handoff is running now. */
   const inFlight = new Set<string>();
   /** Held Sends the pump owns: a live Send after a recoverable failure, or a
@@ -839,7 +889,7 @@ export function createSessionActions(o: {
       heldSendRequest(target, row),
       new IntentGroup(rpc.intent()),
       records,
-      { sending: true },
+      { sending: true, resuming: true },
     );
   }
   let stopPump: (() => void) | undefined;

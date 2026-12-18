@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type CapabilityName,
   type Message,
   type ProgramsFrame,
   type ProjectLocation,
@@ -25,12 +26,39 @@ export const MAX_CACHED_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
 const PRINCIPAL_PREFIX = "otk.cache.principal.v1:";
 type StoreName = "sidebar" | "transcripts";
 
+export interface CachedServerCapabilities {
+  capabilities: readonly CapabilityName[];
+  defaultInstance?: string;
+  instances?: Record<string, readonly CapabilityName[]>;
+}
+
+/** Resolve whether a cached server capability snapshot declares a capability
+ * for a session (respecting multi-instance owner when known). */
+export function cachedCapabilityDeclared(
+  cached: CachedServerCapabilities | undefined,
+  capability: CapabilityName,
+  sessionID?: string,
+  owner?: string,
+): boolean {
+  if (!cached) return false;
+  if (cached.instances) {
+    const keys = Object.keys(cached.instances);
+    if (keys.length > 0) {
+      if (sessionID && !owner && keys.length > 1) return false;
+      const target = owner ?? cached.defaultInstance ?? keys[0];
+      return cached.instances[target]?.includes(capability) ?? false;
+    }
+  }
+  return cached.capabilities.includes(capability);
+}
+
 export interface CachedRoster {
   programs?: ProgramsFrame;
   projects: ProjectRecord[];
   summaries: Record<string, ProjectSummary>;
   projectOrder?: ProjectOrderFrame;
   projectLocations?: ProjectLocation[];
+  serverCapabilities?: CachedServerCapabilities;
   attentionWatermark?: number;
   savedAt: number;
 }
@@ -39,6 +67,7 @@ export interface CachedProject {
   tasks: TaskRecord[];
   recentSessions: SessionStructure[];
   taskSessions?: Record<string, SessionStructure[]>;
+  sessionOwners?: Record<string, string>;
   taskVersion: number;
   tasksPageSize: number;
   tasksComplete: boolean;
@@ -55,14 +84,16 @@ export interface CachedProjectPreview {
 }
 
 /** Pick the best cached session + TaskDestination preview for an instant project
- * switch from LocalCache before live navigation.default settles. */
+ * switch from LocalCache or retained in-memory state before live navigation.default settles. */
 export function selectCachedProjectPreview(
   cached: CachedProject | undefined,
   preferred?: string,
   extraTasks: readonly TaskRecord[] = [],
+  extraSessions: readonly SessionStructure[] = [],
 ): CachedProjectPreview | undefined {
-  if (!cached && !extraTasks.length) return undefined;
-  const directory = cached?.directory ?? extraTasks[0]?.directory;
+  if (!cached && !extraTasks.length && !extraSessions.length) return undefined;
+  const directory = cached?.directory ?? extraTasks[0]?.directory ??
+    extraSessions[0]?.directory;
   if (!directory) return undefined;
   const taskMap = new Map<string, TaskRecord>();
   for (const task of cached?.tasks ?? []) taskMap.set(task.id, task);
@@ -77,6 +108,7 @@ export function selectCachedProjectPreview(
       for (const row of list) allSessions.set(row.id, row);
     }
   }
+  for (const row of extraSessions) allSessions.set(row.id, row);
   const ownerTask = (sessionID: string): TaskRecord | undefined =>
     openTasks.find((task) =>
       task.sessions.includes(sessionID) || task.reopenSession === sessionID ||
@@ -209,6 +241,9 @@ export function patchCachedProject(
   patch: Partial<CachedProject>,
   fallbackScopesKey = directory,
 ): Omit<CachedProject, "savedAt"> {
+  const sessionOwners = existing?.sessionOwners || patch.sessionOwners
+    ? { ...existing?.sessionOwners, ...patch.sessionOwners }
+    : undefined;
   return {
     directory,
     tasks: existing?.tasks ?? [],
@@ -223,6 +258,7 @@ export function patchCachedProject(
     scopesKey: existing?.scopesKey ?? fallbackScopesKey,
     recentLimit: existing?.recentLimit ?? 0,
     ...patch,
+    ...(sessionOwners ? { sessionOwners } : {}),
   };
 }
 
@@ -312,6 +348,8 @@ export function mergeUpsertOnlyRoster(
     summaries: { ...existing.summaries, ...incoming.summaries },
     projectOrder: incoming.projectOrder ?? existing.projectOrder,
     projectLocations: incoming.projectLocations ?? existing.projectLocations,
+    serverCapabilities: incoming.serverCapabilities ??
+      existing.serverCapabilities,
     attentionWatermark: incoming.attentionWatermark ??
       existing.attentionWatermark,
     savedAt: incoming.savedAt,
@@ -331,6 +369,9 @@ export function mergeUpsertOnlyProject(
   const taskSessions = existing.taskSessions || incoming.taskSessions
     ? { ...existing.taskSessions, ...incoming.taskSessions }
     : undefined;
+  const sessionOwners = existing.sessionOwners || incoming.sessionOwners
+    ? { ...existing.sessionOwners, ...incoming.sessionOwners }
+    : undefined;
   return {
     ...incoming,
     tasks: [...tasks.values()].sort((a, b) =>
@@ -338,6 +379,7 @@ export function mergeUpsertOnlyProject(
     ),
     recentSessions: [...sessions.values()],
     ...(taskSessions ? { taskSessions } : {}),
+    ...(sessionOwners ? { sessionOwners } : {}),
   };
 }
 
