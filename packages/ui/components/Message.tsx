@@ -64,10 +64,13 @@ import TurnPath, {
   TurnPathRow,
   TurnPathSkillStop,
 } from "./TurnPath.tsx";
+import { TurnPathStepFold } from "./TurnPathFold.tsx";
+import { shouldCompactTurnSteps } from "./turn-path-collapse.ts";
 import {
   projectReplyTurnPath,
   turnPathErrorStop,
   type TurnPathSkill,
+  type TurnPathStop,
 } from "./turn-path.ts";
 export interface MessageControl {
   reveal(): void;
@@ -118,6 +121,8 @@ export default function Message(
     openRunWork?(): void;
     lastID?: string;
     pending?: boolean;
+    /** The session's latest terminal reply awaiting acknowledgement. */
+    unseen?: boolean;
     send?: import("@otk/client").TranscriptReply["send"];
     /** The session's Prompt Ledger projection, for this prompt's bubble. */
     prompt?: Pick<import("@otk/client").PromptLedgerView, "view" | "run">;
@@ -409,6 +414,74 @@ export default function Message(
       },
     });
   };
+  function canCompactSteps(stops: readonly TurnPathStop[]): boolean {
+    return shouldCompactTurnSteps({
+      stops,
+      terminal: isAssistantTerminal(props.message),
+      pending: !!props.pending,
+      live: streaming() || progress() || !!props.work?.runs.live ||
+        props.runStatus?.state === "running" ||
+        props.runStatus?.state === "retrying",
+      seen: props.unseen === false,
+    }) && segments().some((segment) =>
+      segment.parts.some((part) =>
+        part.kind === "text"
+      )
+    );
+  }
+  function StepRun(run: {
+    position: "before" | "after";
+    stops: readonly TurnPathStop[];
+    connectAbove: boolean;
+    connectBelow: boolean;
+  }): Element {
+    function stepRows(connectAbove: () => boolean): Element {
+      return (
+        <For each={run.stops} keyed={(stop) => stop.id}>
+          {(stop, index) => {
+            const first = () => !connectAbove() && index() === 0;
+            const last = () =>
+              !run.connectBelow && index() === run.stops.length - 1;
+            return (
+              <Show
+                when={stop().kind === "skill"}
+                fallback={
+                  <TurnPathChipStop
+                    stop={stop()}
+                    first={first()}
+                    last={last()}
+                    onOpenChild={props.onOpenChild}
+                  />
+                }
+              >
+                <TurnPathSkillStop
+                  stop={stop()}
+                  first={first()}
+                  last={last()}
+                  onOpenSkill={openSkill}
+                />
+              </Show>
+            );
+          }}
+        </For>
+      );
+    }
+    return (
+      <Show
+        when={canCompactSteps(run.stops)}
+        fallback={stepRows(() => run.connectAbove)}
+      >
+        <TurnPathStepFold
+          owner={`${props.ownerID ?? props.message.id}:${run.position}`}
+          stops={run.stops}
+          connectAbove={run.connectAbove}
+          connectBelow={run.connectBelow}
+        >
+          {() => stepRows(() => true)}
+        </TurnPathStepFold>
+      </Show>
+    );
+  }
   const showEmptyProsePlaceholder = () => {
     const path = turnPath();
     if (!path || streaming() || progress()) return false;
@@ -566,26 +639,12 @@ export default function Message(
         <Show when={turnPath()} fallback={<MessageBody />}>
           {(path) => (
             <TurnPath>
-              <For each={path().before} keyed={(stop) => stop.id}>
-                {(stop, index) => (
-                  <Show
-                    when={stop().kind === "skill"}
-                    fallback={
-                      <TurnPathChipStop
-                        stop={stop()}
-                        first={!props.connectAbove && index() === 0}
-                        onOpenChild={props.onOpenChild}
-                      />
-                    }
-                  >
-                    <TurnPathSkillStop
-                      stop={stop()}
-                      first={!props.connectAbove && index() === 0}
-                      onOpenSkill={openSkill}
-                    />
-                  </Show>
-                )}
-              </For>
+              <StepRun
+                position="before"
+                stops={path().before}
+                connectAbove={!!props.connectAbove}
+                connectBelow
+              />
               <TurnPathRow
                 kind="reply"
                 stop={path().reply}
@@ -598,28 +657,13 @@ export default function Message(
                   <TurnPathEmpty />
                 </Show>
               </TurnPathRow>
-              <For each={path().after} keyed={(stop) => stop.id}>
-                {(stop, index) => (
-                  <Show
-                    when={stop().kind === "skill"}
-                    fallback={
-                      <TurnPathChipStop
-                        stop={stop()}
-                        last={!props.connectBelow && !hasFailedRuns() &&
-                          !path().end && index() === path().after.length - 1}
-                        onOpenChild={props.onOpenChild}
-                      />
-                    }
-                  >
-                    <TurnPathSkillStop
-                      stop={stop()}
-                      last={!props.connectBelow && !hasFailedRuns() &&
-                        !path().end && index() === path().after.length - 1}
-                      onOpenSkill={openSkill}
-                    />
-                  </Show>
-                )}
-              </For>
+              <StepRun
+                position="after"
+                stops={path().after}
+                connectAbove
+                connectBelow={!!props.connectBelow || hasFailedRuns() ||
+                  !!path().end}
+              />
             </TurnPath>
           )}
         </Show>

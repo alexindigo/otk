@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./TurnPathFold.css" with { type: "text" };
-import { type Element, For, Show } from "solid-js";
+import { createMemo, type Element, For, Show } from "solid-js";
 import { countLabel, elapsed, UNKNOWN_TIME, usageCost } from "@otk/client";
 import { transcriptDisclosureIdentity } from "../features/transcript-context.tsx";
 import Clock from "./Clock.tsx";
 import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
 import TimeText from "./TimeText.tsx";
 import { TurnPathFoldPin, TurnPathMark } from "./TurnPath.tsx";
-import type { SilentTurnFold, TurnPathBadge } from "./turn-path-collapse.ts";
+import {
+  type SilentTurnFold,
+  summarizeTurnStepStops,
+  type TurnPathBadge,
+} from "./turn-path-collapse.ts";
+import type { TurnPathStop } from "./turn-path.ts";
 
 function TurnPathFoldDisclosure(props: {
   kind: "turnPathFold" | "turnPathTurn";
   owner: string;
   title: string;
   startedAt?: number;
-  actions: number;
-  errors: number;
+  actions?: number;
+  errors?: number;
   durationMs?: number;
   cost?: number;
   badges: readonly TurnPathBadge[];
@@ -66,20 +71,31 @@ function TurnPathFoldDisclosure(props: {
               <Clock at={props.startedAt!} />
             </span>
           </Show>
-          <span class="otk-turn-path-fold-fact">
-            {countLabel(props.actions, "action")}
-          </span>
-          <Show when={props.errors > 0}>
-            <span class="otk-turn-path-fold-fact is-error">
-              <TurnPathMark kind="error" />
-              {countLabel(props.errors, "error")}
+          <Show when={props.actions !== undefined}>
+            <span class="otk-turn-path-fold-fact">
+              {countLabel(props.actions!, "action")}
             </span>
           </Show>
-          <span class="otk-turn-path-fold-fact">
-            <Show when={props.durationMs !== undefined} fallback={UNKNOWN_TIME}>
-              <TimeText time={elapsed(props.durationMs!)} />
-            </Show>
-          </span>
+          <Show when={props.errors}>
+            {(errors) => (
+              <span class="otk-turn-path-fold-fact is-error">
+                <TurnPathMark kind="error" />
+                {countLabel(errors(), "error")}
+              </span>
+            )}
+          </Show>
+          <Show
+            when={props.durationMs !== undefined || props.actions !== undefined}
+          >
+            <span class="otk-turn-path-fold-fact">
+              <Show
+                when={props.durationMs !== undefined}
+                fallback={UNKNOWN_TIME}
+              >
+                <TimeText time={elapsed(props.durationMs!)} />
+              </Show>
+            </span>
+          </Show>
           <Show when={props.cost !== undefined}>
             <span class="otk-turn-path-fold-fact">
               {usageCost(props.cost!)}
@@ -131,6 +147,29 @@ function TurnPathFoldDisclosure(props: {
     >
       {() => props.children()}
     </BoundDisclosure>
+  );
+}
+
+export function TurnPathStepFold(props: {
+  owner: string;
+  stops: readonly TurnPathStop[];
+  connectAbove: boolean;
+  connectBelow: boolean;
+  children: () => Element;
+}): Element {
+  const summary = createMemo(() => summarizeTurnStepStops(props.stops));
+  return (
+    <TurnPathFoldDisclosure
+      kind="turnPathTurn"
+      owner={props.owner}
+      title={countLabel(summary().count, "step")}
+      durationMs={summary().durationMs}
+      badges={summary().badges}
+      connectAbove={props.connectAbove}
+      connectBelow={props.connectBelow}
+    >
+      {props.children}
+    </TurnPathFoldDisclosure>
   );
 }
 

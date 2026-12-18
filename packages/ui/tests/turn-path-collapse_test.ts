@@ -2,7 +2,10 @@
 import { assertEquals } from "@std/assert";
 import type { ActivityGroup, TranscriptReply } from "@otk/client";
 import type { Part } from "@otk/protocol";
-import { turnPathRowConnectionsByKey } from "../components/turn-path.ts";
+import {
+  turnPathRowConnectionsByKey,
+  type TurnPathStop,
+} from "../components/turn-path.ts";
 import type { WorkRun } from "../components/work-log.ts";
 
 function reply(id: string, parts: Part[] = []): TranscriptReply {
@@ -204,6 +207,7 @@ Deno.test("fold projection preserves chronology, singleton rows and the unseen t
     sessionUnseen: true,
   };
   const projection = projectSilentTurnFolds(input);
+  assertEquals(projection.unseenReplyKey, "tail");
   assertEquals(projection.keys, [
     "silent-turns:a",
     "prose",
@@ -348,4 +352,60 @@ Deno.test("stop badges count by kind in semantic order regardless of population"
       ["finish", 1, true],
     ],
   );
+});
+
+Deno.test("prose turn steps compact only when at least two stops are settled and seen", async () => {
+  const { shouldCompactTurnSteps } = await import(
+    "../components/turn-path-collapse.ts"
+  );
+  const stops = [{ kind: "tool" }, { kind: "skill" }] as const;
+  const settled = {
+    stops,
+    terminal: true,
+    pending: false,
+    live: false,
+    seen: true,
+  };
+  assertEquals(shouldCompactTurnSteps(settled), true);
+  for (
+    const input of [
+      { ...settled, stops: [] },
+      { ...settled, stops: stops.slice(0, 1) },
+      { ...settled, terminal: false },
+      { ...settled, pending: true },
+      { ...settled, live: true },
+      { ...settled, seen: false },
+    ]
+  ) {
+    assertEquals(shouldCompactTurnSteps(input), false, JSON.stringify(input));
+  }
+});
+
+Deno.test("prose step summary counts projected stops, totals their own duration and reuses badges", async () => {
+  const { summarizeTurnStepStops } = await import(
+    "../components/turn-path-collapse.ts"
+  );
+  const stops: Pick<TurnPathStop, "kind" | "durationMs">[] = [
+    { kind: "tool", durationMs: 900 },
+    { kind: "skill", durationMs: 600 },
+    { kind: "tool", durationMs: 0 },
+    { kind: "tool", durationMs: 500 },
+  ];
+  const summary = summarizeTurnStepStops(stops);
+  assertEquals(summary, {
+    count: 4,
+    durationMs: 2000,
+    badges: [
+      { kind: "skill", count: 1, label: "1 skill load" },
+      { kind: "tool", count: 3, label: "3 tool stops" },
+    ],
+  });
+  assertEquals(summarizeTurnStepStops([{ kind: "tool" }, ...stops]), {
+    count: 5,
+    durationMs: undefined,
+    badges: [
+      summary.badges[0],
+      { kind: "tool", count: 4, label: "4 tool stops" },
+    ],
+  });
 });

@@ -1495,6 +1495,9 @@ export default function SessionView(props: {
                                                               .lastID}
                                                             pending={reply()
                                                               .pending}
+                                                            unseen={silentTurns()
+                                                              .unseenReplyKey ===
+                                                              reply().key}
                                                             completion={completionPort(
                                                               key,
                                                               renderReply,

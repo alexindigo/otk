@@ -43,6 +43,27 @@ export function aggregateTurnPathBadges(
   });
 }
 
+export function shouldCompactTurnSteps(input: {
+  stops: readonly Pick<TurnPathStop, "kind">[];
+  terminal: boolean;
+  pending: boolean;
+  live: boolean;
+  seen: boolean;
+}): boolean {
+  return input.stops.length >= 2 && input.terminal && !input.pending &&
+    !input.live && input.seen;
+}
+
+export function summarizeTurnStepStops(
+  stops: readonly Pick<TurnPathStop, "kind" | "durationMs">[],
+) {
+  return {
+    count: stops.length,
+    durationMs: sumKnown(stops.map((stop) => stop.durationMs)),
+    badges: aggregateTurnPathBadges(stops),
+  };
+}
+
 type SilentTurnWork = Pick<WorkRuns, "actions" | "failed" | "runs" | "live">;
 interface ProtectedRows {
   progressID?: string;
@@ -158,6 +179,7 @@ interface SilentTurnProjection {
   keys: readonly string[];
   folds: ReadonlyMap<string, SilentTurnFold>;
   members: ReadonlyMap<string, FoldMember>;
+  unseenReplyKey?: string;
 }
 
 function sumKnown(items: readonly (number | undefined)[]): number | undefined {
@@ -274,5 +296,10 @@ export function projectSilentTurnFolds(
     intervalStops = [];
   }
   flush();
-  return { keys: folds.size ? keys : input.keys, folds, members };
+  return {
+    keys: folds.size ? keys : input.keys,
+    folds,
+    members,
+    unseenReplyKey: unseen,
+  };
 }
