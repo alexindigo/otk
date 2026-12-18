@@ -62,8 +62,13 @@
 }
 .otk-surface-body > * {
   min-width: 0;
-  min-height: 0;
   max-width: 100%;
+}
+.otk-surface > .otk-surface-body > * {
+  min-height: 0;
+}
+:where(.otk-surface-scroll > .otk-surface-body > *) {
+  flex-shrink: 0;
 }
 .otk-surface-body > :last-child {
   margin-bottom: 0;

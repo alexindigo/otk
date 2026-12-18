@@ -181,10 +181,13 @@ export function createSession(
   const sync = () => {
     const data = selected && entry(selected.sidecarId, selected.sessionID);
     const deleted = data?.deleted;
+    const ready = !!selected && !selected.metadataOnly && !deleted &&
+      (!waitForIndex || indexed.has(selected.sidecarId) || !!data);
+    const hasCachedPreview = !deleted && resource?.state.syncState === "cached";
     store.update((draft) => {
       draft.selection = selected;
       draft.catalogReady = !selected || (!selected.metadataOnly &&
-        (!waitForIndex || indexed.has(selected.sidecarId) || !!data));
+        (ready || hasCachedPreview));
       draft.view = deleted ? "deleted" : "content";
       draft.deleted = deleted ? data : undefined;
       if (deleted) {
@@ -206,7 +209,7 @@ export function createSession(
         draft.clock = undefined;
         draft.latestPrompt = undefined;
         draft.error = undefined;
-      } else if (resource) {
+      } else if (resource && (ready || resource.state.syncState === "cached")) {
         const value = resource.state;
         draft.presence = value.presence;
         draft.info = value.info;
@@ -248,11 +251,16 @@ export function createSession(
       models = undefined;
       releaseCatalog();
     }
+    const preview = !ready && selected && !selected.metadataOnly &&
+        !data?.deleted
+      ? (external ? external.selected : selected)
+      : undefined;
     const value = external
       ? {
         ...external,
         sessions: selected?.metadataOnly ? [] : external.sessions,
         selected: ready ? external.selected : undefined,
+        previewSelected: preview,
       }
       : {
         scope: selected
@@ -263,6 +271,7 @@ export function createSession(
           : undefined,
         sessions: ready ? [selected!] : [],
         selected: ready ? selected : undefined,
+        previewSelected: preview,
       };
     transcripts.setDemand(value);
     const next = selected ? transcripts.get(selected) : undefined;

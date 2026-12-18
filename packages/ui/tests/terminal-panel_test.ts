@@ -7,7 +7,6 @@ import {
 } from "@std/assert";
 import {
   createTerminalPanel,
-  terminalPrompt,
   terminalTabs,
 } from "../features/terminal/model.ts";
 import { createKeyboard } from "../keyboard/dispatcher.ts";
@@ -19,7 +18,8 @@ import {
   TerminalBox,
   terminalRunFailureOwned,
 } from "@otk/client";
-import { insertChip, serialize } from "../components/prompt/model.ts";
+import { emptyDraft, serialize } from "../components/prompt/model.ts";
+import { applyPastedText } from "../components/prompt/paste.ts";
 import type { TerminalInfo } from "@otk/protocol";
 import type { SidecarConnection } from "@otk/client";
 import type { ThemeEngine } from "../theme/engine.ts";
@@ -505,27 +505,47 @@ for (const restore of [true, false]) {
   });
 }
 
-Deno.test("terminal Add to prompt preserves exact fenced selection and bounded label", () => {
-  const text = "original output\n  indented\n";
-  const chip = terminalPrompt(text, "bash");
-  assertEquals(chip, {
-    text: "```text\noriginal output\n  indented\n\n```",
-    label: "Terminal: bash",
-  });
-  assertEquals(terminalPrompt(text, "a".repeat(100)).label.length, 40);
-  const draft = insertChip(
-    { input: "", chips: [], mode: "normal" },
+Deno.test("terminal Add to prompt uses composer paste rules for short inline and summarized text", () => {
+  const short = applyPastedText(
+    emptyDraft(),
+    "original output\r\n  indented\r\n",
     0,
     0,
-    chip.label,
-    { kind: "text", text: chip.text },
-  );
-  assertEquals(
-    serialize(draft).some((part) =>
-      part.kind === "text" && part.text.includes(chip.text)
-    ),
     true,
   );
+  assertEquals(short.draft.chips, []);
+  assertEquals(short.draft.input, "original output\n  indented\n");
+  assertEquals(short.caret, "original output\n  indented\n".length);
+  assertEquals(serialize(short.draft), [{
+    kind: "text",
+    text: "original output\n  indented\n",
+  }]);
+
+  const long = applyPastedText(
+    { ...emptyDraft(), input: "prefix " },
+    "line one\r\nline two\r\nline three",
+    7,
+    7,
+    true,
+  );
+  assertEquals(long.draft.chips.length, 1);
+  assertEquals(long.draft.chips[0].label, "Pasted 3 lines");
+  assertEquals(long.caret, long.draft.chips[0].end! + 1);
+  assertEquals(serialize(long.draft), [{
+    kind: "text",
+    text: "prefix line one\nline two\nline three ",
+  }]);
+
+  const unsummarized = applyPastedText(
+    emptyDraft(),
+    "line one\nline two\nline three",
+    99,
+    99,
+    false,
+  );
+  assertEquals(unsummarized.draft.chips, []);
+  assertEquals(unsummarized.draft.input, "line one\nline two\nline three");
+  assertEquals(unsummarized.caret, "line one\nline two\nline three".length);
 });
 
 Deno.test("terminal tabs retain pane factories by identity through title updates and closure", () => {
@@ -552,19 +572,16 @@ Deno.test("terminal tabs retain pane factories by identity through title updates
   assertEquals(tabs()[0].label, "changed");
 });
 
-Deno.test("terminal selection keeps embedded backtick fences literal through chip serialization", () => {
+Deno.test("terminal selection keeps embedded backtick fences literal through paste chip serialization", () => {
   const selected = "before\n```\nnot prompt prose\n`````text\nafter";
-  const chip = terminalPrompt(selected, "bash");
-  const fenced = "``````text\n" + selected + "\n``````";
-  assertEquals(chip.text, fenced);
-  const draft = insertChip(
-    { input: "", chips: [], mode: "normal" },
-    0,
-    0,
-    chip.label,
-    { kind: "text", text: chip.text },
-  );
-  assertEquals(serialize(draft), [{ kind: "text", text: fenced + " " }]);
+  const pasted = applyPastedText(emptyDraft(), selected, 0, 0, true);
+  assertEquals(pasted.draft.chips.length, 1);
+  assertEquals(pasted.draft.chips[0].label, "Pasted 5 lines");
+  assertEquals(pasted.caret, pasted.draft.chips[0].end! + 1);
+  assertEquals(serialize(pasted.draft), [{
+    kind: "text",
+    text: selected + " ",
+  }]);
 });
 
 Deno.test("local terminal keyboard ownership precedes global Escape and inPrompt bindings", () => {

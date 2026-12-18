@@ -364,9 +364,17 @@ export function deliveryContract(
       f.add("reused", 1);
       if (version === 2) {
         f.native.prepare("INSERT INTO session_message VALUES(?,?,?,?,?,?)").run(
-          "idle-2",
+          "work-reused-2",
           "reused",
           2,
+          "assistant",
+          49,
+          "{}",
+        );
+        f.native.prepare("INSERT INTO session_message VALUES(?,?,?,?,?,?)").run(
+          "idle-2",
+          "reused",
+          3,
           "idle",
           50,
           JSON.stringify({ outcome: "failed" }),
@@ -418,9 +426,17 @@ export function deliveryContract(
   ) => {
     if (version === 2) {
       f.native.prepare("INSERT INTO session_message VALUES(?,?,?,?,?,?)").run(
-        `idle-${key}`,
+        `work-${key}`,
         id,
         2,
+        "assistant",
+        terminal - 1,
+        "{}",
+      );
+      f.native.prepare("INSERT INTO session_message VALUES(?,?,?,?,?,?)").run(
+        `idle-${key}`,
+        id,
+        3,
         "idle",
         terminal,
         JSON.stringify({ outcome: "succeeded" }),

@@ -9,7 +9,7 @@ import {
   fixtureRequestPolicy,
   fixtureRequests,
 } from "../../../tests/support/request-wire.ts";
-import { SidecarConnection } from "../connection.ts";
+import { shouldWakeReconnect, SidecarConnection } from "../connection.ts";
 import { createReload, ReloadRefused } from "../reload.ts";
 import type { ServerContinuity } from "../server-continuity.ts";
 
@@ -496,6 +496,131 @@ Deno.test("a directory invalidation survives a newer selection in that directory
     receive({ t: "harness", state: "reconnecting", epoch });
     receive(changed);
     assertEquals(frames, [changed]);
+  } finally {
+    connection.stop();
+  }
+});
+
+Deno.test("outage health reachability resets reconnect backoff and wakes WS connect immediately unless reloading", async () => {
+  const clock = new ManualClock();
+  using _timers = clock.install();
+  let socket!: {
+    onopen?: () => void;
+    onmessage?: (event: { data: string }) => void;
+    onclose?: () => void;
+    readyState: number;
+    close(): void;
+    send(): void;
+  };
+  let reachable = false;
+  let sessionFetches = 0;
+  let socketOpens = 0;
+  let nextSocket = Promise.withResolvers<void>();
+  const bootstrap = bootstrapFetch();
+  const connection = new SidecarConnection("http://example.test", {
+    status() {},
+    frame() {},
+  }, {
+    policy: {
+      ...fixtureRequestPolicy,
+      retrybase: 1000,
+      retrymax: 30_000,
+    },
+    fetcher: (url, init) => {
+      if (String(url).endsWith("/health")) {
+        return Promise.resolve(
+          new Response(null, { status: reachable ? 200 : 503 }),
+        );
+      }
+      if (String(url).endsWith("/session")) {
+        sessionFetches++;
+        if (!reachable) {
+          return Promise.resolve(new Response(null, { status: 503 }));
+        }
+      }
+      return bootstrap(url, init);
+    },
+    socket() {
+      socketOpens++;
+      socket = { close() {}, send() {}, readyState: WebSocket.OPEN };
+      nextSocket.resolve();
+      return socket as unknown as WebSocket;
+    },
+  });
+  try {
+    reachable = true;
+    await connection.connect();
+    socket.onopen!();
+    socket.onmessage!({
+      data: JSON.stringify({
+        t: "welcome",
+        protocol: PROTOCOL_VERSION,
+        messages: fixtureMessagePolicy,
+        requests: fixtureRequests(),
+        sidecar: {
+          build: "a",
+          instance: "a",
+          version: "test",
+          harness: { kind: "test", version: "test", url: "" },
+        },
+      }),
+    });
+    // Outage starts: escalate WS reconnect backoff up to 30s and elapse 10s grace.
+    reachable = false;
+    socket.onclose!();
+    for (let i = 0; i < 6; i++) {
+      clock.advanceTo(clock.now() + 30_000);
+      for (let t = 0; t < 4; t++) await Promise.resolve();
+    }
+    // Now server becomes healthy right before a health check while WS #retry still has ~20s+ left.
+    reachable = true;
+    const beforeSession = sessionFetches;
+    const beforeSockets = socketOpens;
+    nextSocket = Promise.withResolvers<void>();
+    // Advance just enough for the next 10s health check (less than the 30s WS retry).
+    clock.advanceTo(clock.now() + 10_000);
+    await nextSocket.promise;
+    assert(
+      sessionFetches > beforeSession,
+      `expected health reachability to wake connect() immediately, sessionFetches stayed ${sessionFetches}`,
+    );
+    assert(
+      socketOpens > beforeSockets,
+      `expected health reachability to open a fresh WS immediately, socketOpens stayed ${socketOpens}`,
+    );
+    assertEquals(
+      shouldWakeReconnect({
+        reloading: false,
+        stopped: false,
+        welcomed: false,
+        connecting: false,
+        retryPending: true,
+        attempt: 4,
+      }),
+      true,
+    );
+    assertEquals(
+      shouldWakeReconnect({
+        reloading: true,
+        stopped: false,
+        welcomed: false,
+        connecting: false,
+        retryPending: true,
+        attempt: 4,
+      }),
+      false,
+    );
+    assertEquals(
+      shouldWakeReconnect({
+        reloading: false,
+        stopped: false,
+        welcomed: false,
+        connecting: false,
+        retryPending: false,
+        attempt: 0,
+      }),
+      false,
+    );
   } finally {
     connection.stop();
   }

@@ -804,6 +804,83 @@ Deno.test("detached Copy reads the selected parked singleton without publishing 
   }
 });
 
+Deno.test("prepareSource skips speculative copy-source prefetch while transcript has no live baseline", async () => {
+  const reply = step("step-cached", "turn-cached", 1);
+  const newest = Promise.withResolvers<ReturnType<typeof fixturePage>>();
+  const historyCalls: { params: unknown; options: unknown }[] = [];
+  const connection = new SidecarConnection("http://example.test", {
+    status() {},
+    frame() {},
+  }, { messages: fixtureMessagePolicy });
+  connection.subscribe = () => {};
+  connection.supports = () => false;
+  connection.rpc.call = (method, params, options) => {
+    if (method === "session.messages") {
+      return newest.promise as never;
+    }
+    if (method === "history.messages") {
+      historyCalls.push({ params, options });
+      return Promise.resolve(fixturePage(reply.sessionID, [{
+        ...reply,
+        parts: [{
+          id: "detached-cached",
+          kind: "text",
+          synthetic: false,
+          blocks: [],
+        }],
+      }])) as never;
+    }
+    return Promise.resolve([]) as never;
+  };
+  const owner = createTranscript(
+    { sidecarId: "server", sessionID: reply.sessionID },
+    () => connection,
+    () => undefined,
+    (read) => read(),
+  );
+  try {
+    owner.seedCachedPreview?.([reply], true);
+    owner.temperature("screen");
+    const boundary = {
+      turnID: "turn-cached",
+      firstID: reply.id,
+      lastID: reply.id,
+      complete: true,
+    };
+    owner.projection.boundaries([boundary]);
+    assertEquals(owner.state.syncState, "cached");
+    // Hover/focus on a clockless cached preview must not call history.messages.
+    assertEquals(
+      owner.prepareSource?.(reply.id, (part) => part.id),
+      undefined,
+    );
+    assertEquals(historyCalls, []);
+
+    // Once the live baseline arrives and the singleton is parked, prepareSource
+    // runs with background presentation.
+    newest.resolve(fixturePage(reply.sessionID, [reply]));
+    for (let i = 0; i < 40; i++) await Promise.resolve();
+    assertEquals(owner.state.syncState, "live");
+    owner.projection.boundaries([boundary]);
+    owner.projection.park([reply.id]);
+    await owner.prepareSource?.(reply.id, (part) => part.id);
+    assertEquals(historyCalls.length, 1);
+    assertEquals(historyCalls[0].params, {
+      sessionID: reply.sessionID,
+      before: undefined,
+      scope: { messageIDs: [reply.id], bodyOnly: true },
+    });
+    assertEquals(
+      (historyCalls[0].options as { presentation?: string } | undefined)
+        ?.presentation,
+      "background",
+    );
+  } finally {
+    owner.stop();
+    connection.stop();
+  }
+});
+
 // Addendum 7 (2.279): stored busy handoff deferrals are read as the waits
 // they were; a genuine stored refusal stays one card.
 const storedRecord = (

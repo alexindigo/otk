@@ -721,7 +721,8 @@ test("scalar native history proves the exact run, not an equal-clock winner", as
         ('v1-tool','ses_v1',19,'{"role":"assistant","time":{"completed":20},"finish":"tool-calls"}');
       INSERT INTO session_v2 VALUES('ses_v2','v2','/v2','ses_v2_parent',1,20,20,'failed');
       INSERT INTO session_message VALUES('v2-older','ses_v2',1,'idle',10,'{"outcome":"succeeded"}'),
-        ('v2-end','ses_v2',2,'idle',20,'{"outcome":"failed"}');
+        ('v2-work','ses_v2',2,'assistant',19,'{}'),
+        ('v2-end','ses_v2',3,'idle',20,'{"outcome":"failed"}');
     `);
     const nativeV1 = new DigestNativeDb(file);
     let nativeV2: V2NativeDb | undefined;
@@ -762,7 +763,8 @@ test("scalar native history proves the exact run, not an equal-clock winner", as
       }
       writer.exec(`
         INSERT INTO message VALUES('v1-tie','ses_v1',20,'{"role":"assistant","error":{"name":"APIError"}}');
-        INSERT INTO session_message VALUES('v2-tie','ses_v2',3,'idle',20,'{"outcome":"succeeded"}');
+        INSERT INTO session_message VALUES('v2-tie-work','ses_v2',4,'assistant',20,'{}'),
+          ('v2-tie','ses_v2',5,'idle',20,'{"outcome":"succeeded"}');
       `);
       const ambiguous = current();
       assertEquals(ambiguous.map(({ activity }) => activity?.runID), [

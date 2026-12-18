@@ -6,6 +6,11 @@ import { mapSession } from "../map.ts";
 import { V2NativeDb } from "../native-db.ts";
 import { V2SessionLists } from "../session-lists.ts";
 import { V2Client } from "../client.ts";
+import {
+  applyEffectiveIdle,
+  needsQualifyingIdleCheck,
+  withSessionActivity,
+} from "../recency.ts";
 
 const raw = (id: string, idle: number, updated: number): NativeSession => ({
   id,
@@ -98,4 +103,114 @@ Deno.test("V2 API activity keysets sort across native metadata-order pages witho
   );
   assertEquals(second.items.map((row) => row.id), ["opcv2-ses_metadata"]);
   assertEquals(second.older, null);
+});
+
+Deno.test("withSessionActivity ignores trailing empty succeeded idle and recovers failed terminal across pages", async () => {
+  const controller = new AbortController();
+  const client = new V2Client(
+    { endpoint: { url: "http://127.0.0.1:42" }, version: "2.2.6", pid: 42 },
+    1000,
+    controller.signal,
+    (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      if (url.pathname.endsWith("/message")) {
+        const cursor = url.searchParams.get("cursor");
+        if (!cursor) {
+          return Promise.resolve(Response.json({
+            data: [
+              {
+                id: "msg_empty",
+                type: "idle",
+                outcome: "succeeded",
+                time: { created: 250 },
+              },
+              {
+                id: "msg_sw",
+                type: "agent-switched",
+                time: { created: 210 },
+              },
+            ],
+            cursor: { next: "page-2" },
+          }));
+        }
+        return Promise.resolve(Response.json({
+          data: [
+            {
+              id: "msg_fail",
+              type: "idle",
+              outcome: "failed",
+              time: { created: 200 },
+              error: {
+                type: "provider.content-filter",
+                message: "Blocked by filter",
+              },
+            },
+            {
+              id: "msg_asst",
+              type: "assistant",
+              time: { created: 150 },
+            },
+          ],
+          cursor: {},
+        }));
+      }
+      return Promise.resolve(new Response(null, { status: 404 }));
+    },
+  );
+  const child: NativeSession = {
+    ...raw("ses_child", 250, 150),
+    parentID: "ses_parent",
+    outcome: "succeeded",
+    time: { created: 100, updated: 150, busy: 240, idle: 250 },
+  };
+  const enriched = await withSessionActivity(
+    client,
+    child,
+    controller.signal,
+    "bulk",
+  );
+  assertEquals(enriched.time.idle, 200);
+  assertEquals(enriched.outcome, "failed");
+  assertEquals(enriched.runID, "msg_fail");
+  const mapped = metadata(enriched);
+  assertEquals(mapped.activity?.terminal, 200);
+  assertEquals(mapped.activity?.outcome, "failed");
+  assertEquals(mapped.activity?.runID, "msg_fail");
+  assertEquals(
+    mapped.activity?.terminalFailure?.facts?.reason,
+    "Blocked by filter",
+  );
+  assertEquals(
+    needsQualifyingIdleCheck(child),
+    true,
+    "busy > updated on succeeded triggers qualifying-idle check",
+  );
+  assertEquals(
+    needsQualifyingIdleCheck(
+      { outcome: "succeeded", time: { busy: 200, updated: 250, idle: 250 } },
+      { outcome: "failed", terminal: 200 },
+      false,
+    ),
+    true,
+    "succeeded after failed without observed work triggers check",
+  );
+  assertEquals(
+    needsQualifyingIdleCheck(
+      { outcome: "succeeded", time: { busy: 200, updated: 250, idle: 250 } },
+      { outcome: "failed", terminal: 200 },
+      true,
+    ),
+    false,
+    "observed work clears suspicious succeeded guard",
+  );
+  assertEquals(
+    applyEffectiveIdle(child, undefined, false).time.idle,
+    250,
+    "no idle rows falls back to raw idle",
+  );
+  assertEquals(
+    applyEffectiveIdle(child, undefined, true).time.idle,
+    undefined,
+    "non-qualifying idle rows clear raw idle",
+  );
 });

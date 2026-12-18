@@ -2,6 +2,7 @@
 import {
   type Message,
   type ProgramsFrame,
+  type ProjectLocation,
   type ProjectOrderFrame,
   type ProjectRecord,
   projectSessionHierarchy,
@@ -29,6 +30,7 @@ export interface CachedRoster {
   projects: ProjectRecord[];
   summaries: Record<string, ProjectSummary>;
   projectOrder?: ProjectOrderFrame;
+  projectLocations?: ProjectLocation[];
   attentionWatermark?: number;
   savedAt: number;
 }
@@ -102,12 +104,16 @@ export function selectCachedProjectPreview(
       sessionID,
     );
     if (!hierarchy) return undefined;
+    const resolvedTask = task ??
+      (hierarchy.taskID
+        ? openTasks.find((candidate) => candidate.id === hierarchy.taskID)
+        : undefined);
     return {
       sessionID,
       destination: {
         directory: targetDir,
         hierarchy,
-        ...(task ? { task } : {}),
+        ...(resolvedTask ? { task: resolvedTask } : {}),
       },
     };
   };
@@ -140,6 +146,102 @@ export function selectCachedProjectPreview(
   }
   if (orderedRoots[0]) return build(orderedRoots[0].id);
   return undefined;
+}
+
+/** Look up a specific session across loaded CachedProject records for frame-0 restore preview. */
+export function selectCachedSessionPreview(
+  projects: Iterable<CachedProject>,
+  sessionID: string,
+  extraTasks: readonly TaskRecord[] = [],
+  rootID?: string,
+): CachedProjectPreview | undefined {
+  const candidates = [...projects];
+  const containsSession = (cached: CachedProject, id: string): boolean =>
+    cached.recentSessions.some((row) => row.id === id) ||
+    cached.tasks.some((task) =>
+      task.sessions.includes(id) || task.reopenSession === id
+    ) ||
+    Object.values(cached.taskSessions ?? {}).some((rows) =>
+      rows.some((row) => row.id === id)
+    );
+  const matchingTasks = (directory: string) =>
+    extraTasks.filter((task) => task.directory === directory);
+  for (const cached of candidates) {
+    if (!containsSession(cached, sessionID)) continue;
+    const preview = selectCachedProjectPreview(
+      cached,
+      sessionID,
+      matchingTasks(cached.directory),
+    );
+    if (preview?.sessionID === sessionID) return preview;
+  }
+  if (rootID && rootID !== sessionID) {
+    for (const cached of candidates) {
+      if (!containsSession(cached, rootID)) continue;
+      const synthetic: CachedProject = {
+        ...cached,
+        recentSessions: [
+          ...cached.recentSessions,
+          {
+            id: sessionID,
+            directory: cached.directory,
+            parentID: rootID,
+            title: sessionID,
+            timeCreated: 0,
+          },
+        ],
+      };
+      const preview = selectCachedProjectPreview(
+        synthetic,
+        sessionID,
+        matchingTasks(cached.directory),
+      );
+      if (preview?.sessionID === sessionID) return preview;
+    }
+  }
+  return undefined;
+}
+
+/** Merge a partial update onto an existing CachedProject without dropping sibling fields. */
+export function patchCachedProject(
+  directory: string,
+  existing: CachedProject | undefined,
+  patch: Partial<CachedProject>,
+  fallbackScopesKey = directory,
+): Omit<CachedProject, "savedAt"> {
+  return {
+    directory,
+    tasks: existing?.tasks ?? [],
+    recentSessions: existing?.recentSessions ?? [],
+    ...(existing?.taskSessions ? { taskSessions: existing.taskSessions } : {}),
+    taskVersion: existing?.taskVersion ?? -1,
+    tasksPageSize: existing?.tasksPageSize ?? 0,
+    tasksComplete: existing?.tasksComplete ?? false,
+    tasksCursor: existing?.tasksCursor ?? null,
+    lastActivity: existing?.lastActivity ?? null,
+    sessionCount: existing?.sessionCount ?? null,
+    scopesKey: existing?.scopesKey ?? fallbackScopesKey,
+    recentLimit: existing?.recentLimit ?? 0,
+    ...patch,
+  };
+}
+
+/** Merge a completed default-scope sessions.list page into CachedProject.recentSessions. */
+export function mergeCachedProjectSessions(
+  existing: readonly SessionStructure[],
+  targetDir: string,
+  directory: string,
+  incoming: readonly SessionStructure[],
+  limit: number,
+): SessionStructure[] {
+  const fresh = incoming.slice(0, Math.max(0, limit));
+  const seen = new Set(fresh.map((row) => row.id));
+  const keptOther = existing.filter((row) =>
+    row.directory !== directory && !seen.has(row.id)
+  );
+  return directory === targetDir
+    ? [...fresh, ...keptOther]
+    : [...keptOther, ...fresh];
 }
 
 export interface CachedTranscript {
@@ -209,6 +311,7 @@ export function mergeUpsertOnlyRoster(
     projects: [...projects.values()],
     summaries: { ...existing.summaries, ...incoming.summaries },
     projectOrder: incoming.projectOrder ?? existing.projectOrder,
+    projectLocations: incoming.projectLocations ?? existing.projectLocations,
     attentionWatermark: incoming.attentionWatermark ??
       existing.attentionWatermark,
     savedAt: incoming.savedAt,
@@ -238,6 +341,11 @@ export function mergeUpsertOnlyProject(
   };
 }
 
+/** Strip reactive proxies (e.g. Solid stores) before IndexedDB/memory structured cloning. */
+export function toPlainCacheValue<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 const noopStorage: LocalCacheStorage = {
   get: () => Promise.resolve(undefined),
   put: () => Promise.resolve(),
@@ -256,7 +364,7 @@ export function createMemoryCacheStorage(): LocalCacheStorage {
         structuredClone(stores[s].get(JSON.stringify(k))) as T | undefined,
       ),
     put: (s, k, v) => {
-      stores[s].set(JSON.stringify(k), structuredClone(v));
+      stores[s].set(JSON.stringify(k), structuredClone(toPlainCacheValue(v)));
       return Promise.resolve();
     },
     del: (s, k) => {
@@ -325,10 +433,12 @@ function createIndexedDbStorage(): LocalCacheStorage {
         const r = st.get([...k]);
         r.onsuccess = () => set(r.result as T | undefined);
       }, undefined),
-    put: (s, k, v) =>
-      tx<void>(s, "readwrite", (st) => {
-        st.put(v, [...k]);
-      }, undefined),
+    put: (s, k, v) => {
+      const plain = toPlainCacheValue(v);
+      return tx<void>(s, "readwrite", (st) => {
+        st.put(plain, [...k]);
+      }, undefined);
+    },
     del: (s, k) =>
       tx<void>(s, "readwrite", (st) => {
         st.delete([...k]);
@@ -398,6 +508,9 @@ export class LocalCache {
   }
   project(directory: string): CachedProject | undefined {
     return this.#projects.get(directory);
+  }
+  loadedProjects(): CachedProject[] {
+    return [...this.#projects.values()];
   }
   transcript(sessionID: string): CachedTranscript | undefined {
     const hit = this.#transcripts.get(sessionID);

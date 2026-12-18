@@ -198,7 +198,7 @@ test("visual.toast-compact-geometry-dismiss-and-lamp", {
         const close = card.getByRole("button", { name: dismiss, exact: true });
         await expect(close).toHaveCount(1);
         await expect(close).toHaveAccessibleDescription(
-          "This notification - remove it from the stack.",
+          "Dismiss this notification.",
         );
         await expect(card.getByRole("button", { name: "Dismiss", exact: true }))
           .toHaveCount(0);

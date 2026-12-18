@@ -17,6 +17,7 @@ import {
   requestFactToOp,
   sessionFactToMetadata,
   settledReplyFact,
+  shouldRecordUnsubscribedReceipt,
   snapshotRange,
   snapshotRemovals,
   staleCheckpointParts,
@@ -2194,6 +2195,102 @@ Deno.test("attachHelpers prefers a ready live helper summary over an unavailable
     assert(taskPart.kind === "tool" && taskPart.call.tool === "task");
     assertEquals(taskPart.call.progress, page.helpers[child]);
   } finally {
+    publication.stop();
+  }
+});
+
+Deno.test("internal helper-hold snapshots with no browser subscriber do not emit unsubscribed delivery receipts", function testHelperHoldSnapshotNoUnsubscribedReceipts() {
+  const { bridge, publication, stream } = liveFixture();
+  const retained: unknown[] = [];
+  publication.bindRetention(function retain(_id, event) {
+    retained.push(event);
+  });
+  const receipts: Parameters<typeof publication.replay.delivery.record>[0][] =
+    [];
+  const originalRecord = publication.replay.delivery.record.bind(
+    publication.replay.delivery,
+  );
+  publication.replay.delivery.record = function capture(value) {
+    receipts.push(value);
+    originalRecord(value);
+  };
+  try {
+    // No browser subscriber on session: internal hold snapshot updates state without receipt spam.
+    bridge.transcript({
+      stream,
+      session,
+      snapshot: {
+        messages: [
+          {
+            id: "m1",
+            role: "user",
+            time: { created: 1 },
+            parts: [{ id: "p1", kind: "text", text: "one" }],
+          },
+          {
+            id: "m2",
+            role: "assistant",
+            time: { created: 2, completed: 3 },
+            parts: [{ id: "p2", kind: "text", text: "two" }],
+          },
+          {
+            id: "m3",
+            role: "assistant",
+            time: { created: 4, completed: 5 },
+            parts: [{ id: "p3", kind: "text", text: "three" }],
+          },
+        ],
+      },
+    });
+    assertEquals(retained.length, 3);
+    assertEquals(
+      receipts.filter((r) => r.state === "unsubscribed"),
+      [],
+      "internal snapshot with no browser subscriber must not emit unsubscribed delivery receipts",
+    );
+    // Non-snapshot live upsert on an unsubscribed non-helper session still records its receipt.
+    bridge.transcript({
+      stream,
+      session: other,
+      upsert: {
+        messages: [{
+          id: "live1",
+          role: "assistant",
+          time: { created: 6 },
+          parts: [{ id: "lp1", kind: "text", text: "live" }],
+        }],
+      },
+    });
+    assertEquals(
+      receipts.filter((r) =>
+        r.sessionID === other && r.state === "unsubscribed"
+      )
+        .length,
+      1,
+    );
+    assertEquals(
+      shouldRecordUnsubscribedReceipt({
+        fromSnapshot: true,
+        helperHeld: false,
+      }),
+      false,
+    );
+    assertEquals(
+      shouldRecordUnsubscribedReceipt({
+        fromSnapshot: false,
+        helperHeld: true,
+      }),
+      false,
+    );
+    assertEquals(
+      shouldRecordUnsubscribedReceipt({
+        fromSnapshot: false,
+        helperHeld: false,
+      }),
+      true,
+    );
+  } finally {
+    bridge.close({ stream });
     publication.stop();
   }
 });

@@ -26,6 +26,7 @@ export type PromptTextControl = {
   root(): HTMLElement | undefined;
   selection(): DraftSelection;
   select(range: DraftSelection): void;
+  hasPendingPlacement(): boolean;
   composing(): boolean;
 };
 
@@ -164,6 +165,7 @@ export default function PromptText(props: Props): View {
     root: view,
     selection,
     select,
+    hasPendingPlacement: () => !!placement(),
     composing: () => !!preedit(),
   });
 
@@ -331,8 +333,13 @@ export default function PromptText(props: Props): View {
           onCompositionEnd={compositionEnd}
           onKeyDown={keyDown}
           onKeyUp={refresh}
+          onPointerDown={() => place(undefined)}
           onPointerUp={refresh}
           onSelect={refresh}
+          onFocus={() => {
+            const target = placement();
+            if (target) place({ ...target });
+          }}
           onBlur={props.onBlur}
           onPaste={props.onPaste}
           onCopy={(event) => clipboard(event, false)}

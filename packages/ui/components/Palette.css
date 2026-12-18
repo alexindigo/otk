@@ -1,8 +1,10 @@
+.otk-palette-list-frame {
+  max-height: 55vh;
+}
 .otk-palette-list {
   list-style: none;
   padding: 0;
   margin: var(--space-3) 0 0;
-  max-height: 55vh;
 }
 .otk-palette-list button {
   width: 100%;

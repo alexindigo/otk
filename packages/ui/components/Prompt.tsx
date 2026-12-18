@@ -18,7 +18,6 @@ import {
   type Draft,
   type DraftChange,
   hasDraftContent,
-  insertChip,
   serialize,
 } from "./prompt/model.ts";
 import { createCompletion } from "./prompt/Completion.tsx";
@@ -106,7 +105,11 @@ export default function Composer(
     }
     return {
       element,
-      toEnd: () => text?.select(draftCaret(props.value.input.length)),
+      toEnd: () => {
+        if (!text?.hasPendingPlacement()) {
+          text?.select(draftCaret(props.value.input.length));
+        }
+      },
     };
   };
   let focusBinding: ReturnType<typeof focusOwner.bindComposerFocus> | undefined;
@@ -357,26 +360,6 @@ export default function Composer(
     category: "Prompt",
     enabled: editable,
     run: () => ctx.focus("explicit"),
-  });
-  ownedCommand<{ text: string; label: string }, void>(ports, {
-    id: "prompt.insert-terminal-selection",
-    title: "Insert terminal selection in the draft",
-    category: "Prompt",
-    userFacing: false,
-    arguments: {
-      type: "object",
-      properties: { text: { type: "string" }, label: { type: "string" } },
-    },
-    run: (_context, { text, label }) => {
-      // Preserve the draft update while input is suspended, as the shell did.
-      write((draft) =>
-        insertChip(draft, draft.input.length, draft.input.length, label, {
-          kind: "text",
-          text,
-        })
-      );
-      focus("terminal-add");
-    },
   });
   ownedCommand(ports, {
     id: "prompt.submit",

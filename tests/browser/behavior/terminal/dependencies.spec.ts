@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
-import { messages } from "../../pages/composer.ts";
+import { messages, prompt } from "../../pages/composer.ts";
 import { send } from "../../pages/primary-action.ts";
 import { nativeIdle } from "../../pages/transcript.ts";
 import { sessionContext } from "../../pages/sessions.ts";
@@ -449,7 +449,8 @@ test("terminal.shared-selection-is-submitted-to-the-viewer-not-the-owner", {
     await page.mouse.up();
     await page.getByRole("button", { name: "Add to prompt", exact: true })
       .click();
-    await expect(page.locator(".otk-prompt-pill")).toContainText("Terminal:");
+    await expect(prompt(page)).toContainText("shared-checkout");
+    await expect(page.locator(".otk-prompt-pill")).toHaveCount(0);
     await page.locator(".otk-composer").getByRole("button", {
       name: "Hide terminal",
       exact: true,

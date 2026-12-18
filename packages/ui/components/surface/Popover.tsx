@@ -265,6 +265,8 @@ export default function Popover(props: {
             );
           } else focusControl(origin, options);
         }
+      } else if (!props.tooltipOnly) {
+        ports.keyboard?.focusOwner.surfaceClosed(undefined);
       }
     } finally {
       restoringFocus = false;
@@ -650,6 +652,12 @@ export default function Popover(props: {
                   });
                 }
                 release();
+                if (
+                  !props.tooltipOnly && !restoringFocus &&
+                  !props.restoreOnLightDismiss
+                ) {
+                  ports.keyboard?.focusOwner.surfaceClosed(undefined);
+                }
               }
             }}
             onToggle={() => {

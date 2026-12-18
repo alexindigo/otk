@@ -9,6 +9,7 @@ import {
 } from "@std/path";
 import { HarnessError } from "@otk/harness";
 import { validateKey } from "@otk/store";
+import { ExecutionFailure } from "../requests/failures.ts";
 export const MAX_NATIVE_PATH = 4096;
 export function projectPath(path: string): string {
   validateKey(path, {
@@ -19,6 +20,79 @@ export function projectPath(path: string): string {
   return resolve(
     path.startsWith("~/") ? join(Deno.env.get("HOME")!, path.slice(2)) : path,
   );
+}
+export function projectDirectoryParam(value: unknown): string {
+  try {
+    if (typeof value !== "string") {
+      throw new HarnessError("params", "Expected directory string");
+    }
+    return projectPath(value);
+  } catch (error) {
+    throw new ExecutionFailure({
+      code: "project.directory.invalid",
+      field: "directory",
+      retry: "new-intent",
+      facts: {
+        reason: "Enter a valid project directory path.",
+        outcome: "rejected",
+      },
+    }, error);
+  }
+}
+export async function assertProjectDirectory(
+  directory: string,
+  stat: typeof Deno.stat = Deno.stat,
+): Promise<void> {
+  let info: Deno.FileInfo;
+  try {
+    info = await stat(directory);
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) {
+      throw new ExecutionFailure({
+        code: "project.directory.missing",
+        field: "directory",
+        retry: "new-intent",
+        facts: {
+          reason: "Directory does not exist.",
+          outcome: "rejected",
+        },
+      }, error);
+    }
+    if (error instanceof Deno.errors.NotADirectory) {
+      throw new ExecutionFailure({
+        code: "project.directory.invalid",
+        field: "directory",
+        retry: "new-intent",
+        facts: {
+          reason: "Path is not a directory.",
+          outcome: "rejected",
+        },
+      }, error);
+    }
+    if (error instanceof Deno.errors.PermissionDenied) {
+      throw new ExecutionFailure({
+        code: "project.directory.denied",
+        field: "directory",
+        retry: "new-intent",
+        facts: {
+          reason: "Permission denied reading that directory.",
+          outcome: "rejected",
+        },
+      }, error);
+    }
+    throw error;
+  }
+  if (!info.isDirectory) {
+    throw new ExecutionFailure({
+      code: "project.directory.invalid",
+      field: "directory",
+      retry: "new-intent",
+      facts: {
+        reason: "Path is not a directory.",
+        outcome: "rejected",
+      },
+    });
+  }
 }
 export function pathTemplate(template: string): string {
   const path = projectPath(template);

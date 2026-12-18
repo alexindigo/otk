@@ -23,7 +23,8 @@ Deno.test("a delayed synthetic promotion cannot cover a successor execution", ()
       INSERT INTO session_v2 VALUES ('parent',NULL),('child','parent');
       INSERT INTO session_message VALUES
         ('run-1','child',2,'idle',20,'{"outcome":"succeeded"}'),
-        ('run-2','child',4,'idle',30,'{"outcome":"succeeded"}'),
+        ('work-2','child',5,'assistant',29,'{}'),
+        ('run-2','child',6,'idle',30,'{"outcome":"succeeded"}'),
         ('receipt-1','parent',5,'synthetic',40,'{"metadata":{"source":"subagent","childID":"child","state":"completed"}}');
       INSERT INTO event VALUES ('enqueue-1','parent',3,'session.inbox.enqueued.1',21,'{"inboxID":"receipt-1"}');`);
     const parentID = "opcv2-parent", childID = "opcv2-child";
@@ -75,7 +76,8 @@ Deno.test("a delayed synthetic promotion cannot cover a successor execution", ()
     );
     // Stronger evidence can disprove the old join without proving a new one.
     db.exec(`INSERT INTO session_message VALUES
-      ('same-clock','child',3,'idle',20,'{"outcome":"failed"}');`);
+      ('work-same-clock','child',3,'assistant',20,'{}'),
+      ('same-clock','child',4,'idle',20,'{"outcome":"failed"}');`);
     digest.exec("UPDATE opcv2_delivery_scan SET cursor='',complete=0");
     const ambiguous = index.step(
       { parentID },
@@ -164,9 +166,25 @@ Deno.test("V2 receipt coverage advances across changing parent revisions and sid
     };
     assertEquals(step(100).page.updates, []);
     report(13, 21);
-    message("child", 2, "idle", 30, { outcome: "succeeded" });
+    write.run("child-work-2", "child", 2, "assistant", 25, "{}");
+    write.run(
+      "child-2",
+      "child",
+      3,
+      "idle",
+      30,
+      JSON.stringify({ outcome: "succeeded" }),
+    );
     report(14, 31);
-    message("child", 3, "idle", 40, { outcome: "succeeded" });
+    write.run("child-work-3", "child", 4, "assistant", 35, "{}");
+    write.run(
+      "child-3",
+      "child",
+      5,
+      "idle",
+      40,
+      JSON.stringify({ outcome: "succeeded" }),
+    );
     report(15, 41);
     let found = false;
     let completed = false;
@@ -194,5 +212,122 @@ Deno.test("V2 receipt coverage advances across changing parent revisions and sid
   } finally {
     native.close();
     digest.close();
+  }
+});
+
+Deno.test("V2 delivery scan ignores trailing empty idle when receipt lands between or after the two idles", () => {
+  const native = new DatabaseSync(":memory:");
+  try {
+    native.exec(`
+      CREATE TABLE session_v2(id TEXT PRIMARY KEY, parent_id TEXT);
+      CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, time_created INTEGER, data TEXT);
+      CREATE INDEX session_message_session_seq_idx ON session_message(session_id,seq);
+      INSERT INTO session_v2 VALUES
+        ('parent',NULL),
+        ('child_between','parent'),
+        ('child_after','parent'),
+        ('child_followup','parent');
+      INSERT INTO session_message VALUES
+        ('b_a1','child_between',1,'assistant',150,'{}'),
+        ('b_fail','child_between',2,'idle',200,'{"outcome":"failed"}'),
+        ('b_empty','child_between',3,'idle',250,'{"outcome":"succeeded"}'),
+        ('a_a1','child_after',1,'assistant',150,'{}'),
+        ('a_fail','child_after',2,'idle',200,'{"outcome":"failed"}'),
+        ('a_empty','child_after',3,'idle',250,'{"outcome":"succeeded"}'),
+        ('f_a1','child_followup',1,'assistant',150,'{}'),
+        ('f_fail','child_followup',2,'idle',200,'{"outcome":"failed"}'),
+        ('f_empty','child_followup',3,'idle',250,'{"outcome":"succeeded"}'),
+        ('f_a2','child_followup',4,'assistant',350,'{}'),
+        ('f_real2','child_followup',5,'idle',400,'{"outcome":"succeeded"}'),
+        ('r_between','parent',1,'synthetic',220,'{"metadata":{"source":"subagent","childID":"child_between","state":"error"}}'),
+        ('r_after','parent',2,'synthetic',300,'{"metadata":{"source":"subagent","childID":"child_after","state":"error"}}'),
+        ('r_followup','parent',3,'synthetic',450,'{"metadata":{"source":"subagent","childID":"child_followup","state":"completed"}}');
+    `);
+    const parentID = "opcv2-parent";
+    assertEquals(scanDeliveries(native, parentID, "", 10).updates, [
+      {
+        id: "opcv2-child_between",
+        delivered: {
+          parentID,
+          receipt: "r_between",
+          terminal: 200,
+          runID: "b_fail",
+        },
+      },
+      {
+        id: "opcv2-child_after",
+        delivered: {
+          parentID,
+          receipt: "r_after",
+          terminal: 200,
+          runID: "a_fail",
+        },
+      },
+      {
+        id: "opcv2-child_followup",
+        delivered: {
+          parentID,
+          receipt: "r_followup",
+          terminal: 400,
+          runID: "f_real2",
+        },
+      },
+    ]);
+    const digest = new DatabaseSync(":memory:");
+    try {
+      const migrations = opencodeV2DigestMigrations.migrations;
+      for (
+        const { sql } of migrations.filter((migration) =>
+          migration.version < 11
+        )
+      ) {
+        digest.exec(Deno.readTextFileSync(sql));
+      }
+      digest.prepare(
+        "INSERT INTO opcv2_delivery_scan(parent_id,source,revision,cursor,complete) VALUES(?,?,?,?,1)",
+      ).run(parentID, "source", 1, "[3,9007199254740991]");
+      digest.prepare(
+        "INSERT INTO opcv2_delivery(parent_id,receipt,child_id,terminal,run_id) VALUES(?,?,?,?,?)",
+      ).run(parentID, "r_after", "opcv2-child_after", 250, "a_empty");
+      digest.exec(
+        Deno.readTextFileSync(
+          migrations.find((migration) => migration.version === 11)!.sql,
+        ),
+      );
+      assertEquals(
+        digest.prepare("SELECT count(*) AS n FROM opcv2_delivery").get()?.n,
+        0,
+      );
+      assertEquals(
+        digest.prepare("SELECT count(*) AS n FROM opcv2_delivery_scan").get()
+          ?.n,
+        0,
+      );
+      const index = new DeliveryIndex(
+        digest,
+        "opcv2_delivery",
+        (run) => run(),
+        10,
+      );
+      index.step(
+        { parentID },
+        "source",
+        1,
+        (cursor) => scanDeliveries(native, parentID, cursor, 10),
+      );
+      assertEquals(index.facts(["opcv2-child_after"]), [{
+        id: "opcv2-child_after",
+        delivered: {
+          parentID,
+          receipt: "r_after",
+          terminal: 200,
+          runID: "a_fail",
+        },
+      }]);
+    } finally {
+      digest.close();
+    }
+  } finally {
+    native.close();
   }
 });

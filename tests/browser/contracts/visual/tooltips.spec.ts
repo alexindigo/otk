@@ -2,7 +2,10 @@
 import type { Page } from "@playwright/test";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession, throughDuration } from "../../fixtures/wire.ts";
+import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
+import { seed } from "../../pages/attention.ts";
+import { cssLength } from "../../pages/css-length.ts";
+import { focusNotifications } from "../../pages/notifications.ts";
 
 test.use({ profile: "contract-visual-inbox" });
 
@@ -203,5 +206,69 @@ test.describe("typed request controls", () => {
     await assertHelp(page, "typed form with an override");
     const external = form.getByRole("link", { name: "Open external step" });
     await expect(external).toHaveAccessibleDescription(/open.*new tab/i);
+  });
+});
+
+test.describe("edge-adjacent tooltips", () => {
+  test.use({ profile: "contract-attention-native" });
+  test("visual.edge-tooltip-avoids-narrow-strip-squish", {
+    tag: ["@visual", "@attention", "@isolated", "@contracts"],
+  }, async ({ isolatedState: state, page }) => {
+    await page.setViewportSize({ width: 1280, height: 860 });
+    const session = await seed(state, "Edge tooltip check");
+    const frames = await wire(page);
+    await openSession(state, page, session.id);
+    await state.product("layout.patch", { rightCollapsed: true });
+    await focusNotifications(page);
+    frames.fault({
+      t: "error",
+      code: "fixture",
+      message: "Edge tooltip failure card",
+    });
+    const toastCard = page.locator('.otk-toast[data-kind="error"]');
+    await expect(toastCard).toHaveCount(1);
+    const close = toastCard.getByRole("button", {
+      name: "Dismiss notification",
+      exact: true,
+    });
+    await expect(close).toBeVisible();
+    await expect(close).toHaveAccessibleDescription(
+      "Dismiss this notification.",
+    );
+    await close.hover();
+    const popup = page.locator(".otk-popover-tooltip:popover-open");
+    await expect(popup).toHaveText("Dismiss this notification.");
+    const gutter = await cssLength(popup, "--popover-gutter");
+    const metrics = await popup.evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      return {
+        side: el.dataset.helpSide ?? "",
+        left: box.left,
+        right: box.right,
+        top: box.top,
+        bottom: box.bottom,
+        width: box.width,
+        height: box.height,
+        viewportWidth: document.documentElement.clientWidth,
+        viewportHeight: document.documentElement.clientHeight,
+      };
+    });
+    const anchor = (await close.boundingBox())!;
+    expect(metrics.side).not.toBe("after");
+    expect(metrics.width).toBeGreaterThanOrEqual(140);
+    expect(metrics.height).toBeLessThanOrEqual(48);
+    expect(metrics.left).toBeGreaterThanOrEqual(gutter - 0.5);
+    expect(metrics.right).toBeLessThanOrEqual(
+      metrics.viewportWidth - gutter + 0.5,
+    );
+    expect(metrics.top).toBeGreaterThanOrEqual(gutter - 0.5);
+    expect(metrics.bottom).toBeLessThanOrEqual(
+      metrics.viewportHeight - gutter + 0.5,
+    );
+    const overlapsAnchor = metrics.left < anchor.x + anchor.width &&
+      metrics.right > anchor.x &&
+      metrics.top < anchor.y + anchor.height &&
+      metrics.bottom > anchor.y;
+    expect(overlapsAnchor).toBe(false);
   });
 });

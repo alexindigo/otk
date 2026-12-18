@@ -536,12 +536,13 @@ function OpenTerminal(
     props.connection,
     props.sessionID,
     shell.theme,
-    (text, label) => {
+    (text) => {
       if (props.box.mode !== "expanded") {
-        shell.addToPrompt(text, label);
-        return;
+        return shell.addToPrompt(text);
       }
-      pendingPrompt = () => shell.addToPrompt(text, label);
+      pendingPrompt = () => {
+        void shell.addToPrompt(text);
+      };
       props.box.collapse();
       focus();
     },

@@ -14,6 +14,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type {
   MessagesGetInput,
   MessagesGetResult,
+  ReaderReadInput,
   ReaderReportInput,
   SessionFact,
   SessionID,
@@ -83,6 +84,12 @@ import {
   V2RequestRetention,
 } from "./request-retention.ts";
 import { V2ProjectSeeds } from "./project-seeds.ts";
+import {
+  observedProjectFacts,
+  reportedProjects,
+} from "./project-presentation.ts";
+import type { LocalProjectsResult } from "./local-projects.ts";
+import type { WorkerSessionFactsBatch } from "./resync-owners.ts";
 
 export interface V2NativeConfig {
   serviceFile: string;
@@ -210,6 +217,8 @@ export function indexBackground(
       "images.list",
       "images.attachment",
       "usage.get",
+      "projects.seeds",
+      "sessions.facts",
     ],
   };
 }
@@ -1302,6 +1311,67 @@ export class OpencodeV2DigestSink {
       publish,
     );
     return { projects };
+  }
+  readContract(
+    request: ReaderReadInput,
+    signal: AbortSignal,
+  ): Promise<unknown> | undefined {
+    if (request.member === "projects.seeds") {
+      const { directory } = (request.input ?? {}) as { directory?: string };
+      return this.readProjectSeeds(signal, directory);
+    }
+    if (request.member === "sessions.facts") {
+      const { ids: wanted } = (request.input ?? {}) as {
+        ids?: readonly string[];
+      };
+      return this.readSessionFacts(wanted ?? [], signal);
+    }
+    return undefined;
+  }
+  async readProjectSeeds(
+    signal: AbortSignal,
+    directory?: string,
+  ): Promise<LocalProjectsResult> {
+    const { projects } = await this.projects(signal, undefined, directory);
+    return {
+      ...reportedProjects(projects),
+      observed: observedProjectFacts(projects),
+    };
+  }
+  async readSessionFacts(
+    wanted: readonly string[],
+    signal: AbortSignal,
+  ): Promise<WorkerSessionFactsBatch> {
+    const connection = this.#connection;
+    const { db } = await this.#prepare(signal);
+    this.#check(signal, connection);
+    if (!db) return { native: false, items: [] };
+    const pending = [...new Set(wanted)];
+    pending.forEach(ids.decode);
+    const seen = new Set<string>();
+    const items: SessionFacts[] = [];
+    while (pending.length) {
+      this.#check(signal, connection);
+      if (this.#native !== db || db.identity !== db.fileIdentity()) {
+        throw new Error("Native session source changed");
+      }
+      const keys = pending.splice(0, this.policy.batch).filter((id) =>
+        !seen.has(id)
+      );
+      if (!keys.length) continue;
+      for (const id of keys) seen.add(id);
+      const rows = db.facts(keys);
+      for (const row of rows) {
+        items.push(row);
+        if (row.parentID) {
+          const parent = ids.encode(row.parentID);
+          if (!seen.has(parent)) pending.push(parent);
+        }
+      }
+      if (pending.length) await this.#yield(signal, connection);
+    }
+    this.#check(signal, connection);
+    return { native: true, items };
   }
   catalog(
     signal: AbortSignal,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { type Draft, emptyDraft } from "@otk/client";
+import { CommandHub, type Draft, emptyDraft, serialize } from "@otk/client";
 import { serverPath } from "../components/prompt/attachments.ts";
 import { registerPastePrompt } from "../features/prompt/paste.ts";
 import { PromptRegistry } from "../registries/prompt.ts";
@@ -77,4 +77,74 @@ Deno.test("paste path enrichment is best-effort and never calls fail on find.fil
   await features[0].paste?.(event);
   assertEquals(draft.input, "src/app.ts");
   assertEquals(failures, []);
+});
+
+Deno.test("registerPastePrompt owns prompt.insert-terminal-selection using the exact paste mechanism and focus handoff", async () => {
+  const registry = new PromptRegistry();
+  registerPastePrompt(registry);
+  const commands = new CommandHub();
+  let draft = emptyDraft();
+  let caret: number | undefined;
+  const focused: string[] = [];
+  const cleanups: (() => void)[] = [];
+  const ctx = {
+    commands,
+    mount: (setup: () => void | (() => void)) => {
+      const release = setup();
+      if (release) cleanups.push(release);
+    },
+    acceptFiles: () => {},
+    selection: () => ({ start: draft.input.length, end: draft.input.length }),
+    prefs: () => ({ pasteSummary: true }),
+    change: (
+      update: (current: Draft) => Draft,
+      at?: number | ((next: Draft) => number | undefined),
+    ) => {
+      draft = update(draft);
+      caret = typeof at === "function" ? at(draft) : at;
+      return draft;
+    },
+    supports: () => false,
+    rpc: () => Promise.resolve([]),
+    sessionID: () => "ses_1",
+    active: () => true,
+    settleDraft: (update: (current: Draft) => Draft) => {
+      draft = update(draft);
+      return draft;
+    },
+    focus: (event: string) => {
+      focused.push(event);
+    },
+  } as unknown as Parameters<PromptRegistry["create"]>[0];
+  registry.create(ctx);
+  try {
+    assertEquals(
+      commands.enabled("prompt.insert-terminal-selection", undefined, {
+        text: "short line",
+      }),
+      true,
+    );
+    await commands.run("prompt.insert-terminal-selection", {
+      text: "short line\r\nsecond",
+    });
+    assertEquals(draft.input, "short line\nsecond");
+    assertEquals(draft.chips, []);
+    assertEquals(caret, "short line\nsecond".length);
+    assertEquals(focused, ["terminal-add"]);
+
+    draft = emptyDraft();
+    await commands.run("prompt.insert-terminal-selection", {
+      text: "line 1\r\nline 2\r\nline 3",
+    });
+    assertEquals(draft.chips.length, 1);
+    assertEquals(draft.chips[0].label, "Pasted 3 lines");
+    assertEquals(caret, draft.chips[0].end! + 1);
+    assertEquals(serialize(draft), [{
+      kind: "text",
+      text: "line 1\nline 2\nline 3 ",
+    }]);
+    assertEquals(focused, ["terminal-add", "terminal-add"]);
+  } finally {
+    for (const release of cleanups) release();
+  }
 });

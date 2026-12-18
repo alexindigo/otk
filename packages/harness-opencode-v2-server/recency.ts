@@ -3,6 +3,97 @@ import type { NativeReadLane } from "./native-readiness.ts";
 import type { V2Client } from "./client.ts";
 import type { NativeSession } from "./metadata.ts";
 
+/** Non-work control records that do not start a new turn between two idles. */
+export const NON_WORK_SWITCH_TYPES: readonly string[] = [
+  "location-switched",
+  "model-switched",
+  "agent-switched",
+];
+
+/** Qualifying-idle checks after m.type='idle' (allows callers to keep +m.type='idle'). */
+export function qualifyingIdleBodySql(alias = "m"): string {
+  const switches = NON_WORK_SWITCH_TYPES.map((kind) => `'${kind}'`).join(",");
+  return `json_valid(${alias}.data) AND json_extract(${alias}.data,'$.outcome') IN ('succeeded','failed','interrupted') AND coalesce((SELECT prev.type FROM session_message prev WHERE prev.session_id=${alias}.session_id AND prev.seq<${alias}.seq AND prev.type NOT IN (${switches}) ORDER BY prev.seq DESC LIMIT 1),'')<>'idle'`;
+}
+
+/** Canonical V2 qualifying-idle SQL predicate: an idle record is a real terminal
+ * run iff its immediately preceding non-switch message is not already idle. */
+export function qualifyingIdlePredicateSql(alias = "m"): string {
+  return `${alias}.type='idle' AND ${qualifyingIdleBodySql(alias)}`;
+}
+
+/** In-memory mirror of qualifyingIdlePredicateSql for descending API message lists. */
+export function isQualifyingIdleMessage(
+  message: { type: string; outcome?: unknown },
+  previousNonSwitchType?: string,
+): boolean {
+  return message.type === "idle" &&
+    ["succeeded", "failed", "interrupted"].includes(String(message.outcome)) &&
+    previousNonSwitchType !== "idle";
+}
+
+/** True when raw session metadata may reflect an empty trailing succeeded idle. */
+export function needsQualifyingIdleCheck(
+  raw: {
+    outcome?: unknown;
+    time: { busy?: unknown; updated?: unknown; idle?: unknown };
+  },
+  previous?: { outcome?: unknown; terminal?: number },
+  observedWork = false,
+): boolean {
+  if (raw.outcome !== "succeeded") return false;
+  const idle = time(raw.time.idle);
+  if (idle <= 0) return false;
+  if (time(raw.time.busy) > time(raw.time.updated)) return true;
+  return !observedWork &&
+    previous?.outcome === "failed" &&
+    (previous.terminal ?? 0) > 0 &&
+    idle > (previous.terminal ?? 0);
+}
+
+/** Apply the resolved qualifying idle message onto raw session metadata. */
+export function applyEffectiveIdle<
+  T extends {
+    time: { created: unknown; busy?: unknown; idle?: unknown };
+    outcome?: unknown;
+  },
+>(
+  raw: T,
+  effectiveIdle:
+    | {
+      id?: string;
+      type: "idle";
+      outcome?: unknown;
+      time: { created: unknown };
+      error?: unknown;
+    }
+    | undefined,
+  sawAnyIdle: boolean,
+): T & { runID?: string; terminalError?: unknown } {
+  if (!effectiveIdle) {
+    if (!sawAnyIdle) return raw;
+    const { idle: _ignored, ...restTime } = raw.time;
+    return {
+      ...raw,
+      time: restTime as T["time"],
+      outcome: undefined,
+    };
+  }
+  const idleTime = time(effectiveIdle.time.created);
+  const outcome = effectiveIdle.outcome;
+  return {
+    ...raw,
+    time: { ...raw.time, idle: idleTime },
+    outcome,
+    ...(typeof effectiveIdle.id === "string" && effectiveIdle.id
+      ? { runID: effectiveIdle.id }
+      : {}),
+    ...(outcome === "failed" && effectiveIdle.error !== undefined
+      ? { terminalError: effectiveIdle.error }
+      : {}),
+  };
+}
+
 export async function readSessionActivity(
   client: V2Client,
   sessionID: string,
@@ -77,9 +168,19 @@ export async function withSessionActivity<
   raw: T,
   signal: AbortSignal | undefined,
   lane: NativeReadLane,
-): Promise<T & { activity: number; terminalError?: unknown }> {
+): Promise<T & { activity: number; runID?: string; terminalError?: unknown }> {
   let cursor: string | undefined;
-  let terminalError: unknown;
+  let activity: number | undefined;
+  let sawAnyIdle = false;
+  type IdleRow = {
+    id?: string;
+    type: "idle";
+    outcome?: unknown;
+    time: { created: unknown };
+    error?: unknown;
+  };
+  let pendingIdle: IdleRow | undefined;
+  let effectiveIdle: IdleRow | undefined;
   while (true) {
     signal?.throwIfAborted();
     const page = await client.read(
@@ -92,28 +193,50 @@ export async function withSessionActivity<
       signal,
       lane,
     );
-    const failed = page.data.find((row) =>
-      row.type === "idle" &&
-      row.outcome === "failed" && time(row.time.created) === time(raw.time.idle)
-    );
-    if (failed?.type === "idle" && raw.outcome === "failed") {
-      terminalError = failed.error;
-    }
-    const message = page.data.find((row) => activityKinds.includes(row.type));
-    if (message) {
-      return {
-        ...raw,
-        ...(terminalError ? { terminalError } : {}),
-        activity: Math.max(
-          time(message.time.created),
+    for (const row of page.data) {
+      if (!effectiveIdle) {
+        if (!pendingIdle) {
+          if (row.type === "idle") {
+            sawAnyIdle = true;
+            if (isQualifyingIdleMessage(row)) pendingIdle = row;
+          }
+        } else if (!NON_WORK_SWITCH_TYPES.includes(row.type)) {
+          if (row.type === "idle") {
+            pendingIdle = isQualifyingIdleMessage(row) ? row : undefined;
+          } else if (isQualifyingIdleMessage(pendingIdle, row.type)) {
+            effectiveIdle = pendingIdle;
+            pendingIdle = undefined;
+          }
+        }
+      }
+      if (activity === undefined && activityKinds.includes(row.type)) {
+        activity = Math.max(
+          time(row.time.created),
           time(
-            "completed" in message.time ? message.time.completed : undefined,
+            "completed" in row.time ? row.time.completed : undefined,
           ),
-        ),
+        );
+      }
+    }
+    if (activity !== undefined && !pendingIdle) {
+      return {
+        ...applyEffectiveIdle(raw, effectiveIdle, sawAnyIdle),
+        activity,
       };
     }
     const next = page.cursor.next ?? undefined;
-    if (!page.data.length || !next) return { ...raw, activity: 0 };
+    if (!page.data.length || !next) {
+      if (
+        !effectiveIdle && pendingIdle &&
+        isQualifyingIdleMessage(pendingIdle, undefined)
+      ) {
+        effectiveIdle = pendingIdle;
+      }
+      return {
+        ...applyEffectiveIdle(raw, effectiveIdle, sawAnyIdle),
+        activity: activity ?? 0,
+      };
+    }
     if (cursor === next) {
       throw new Error("Native activity cursor did not advance");
     }

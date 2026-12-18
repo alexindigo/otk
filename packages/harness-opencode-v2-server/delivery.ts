@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { DeliveryScan } from "./delivery-index.ts";
 import { millis, record, text } from "./map.ts";
 import { opencodeV2SessionID as ids, optionalSessionID } from "./ids.ts";
+import { qualifyingIdlePredicateSql } from "./native-db.ts";
 import { interpretTool, toolScalarSQL } from "./tool-interpretation.ts";
 
 export interface Receipt {
@@ -157,12 +158,13 @@ export function scanDeliveries(
     if (r.enqueued != null) revalidated.push(receipt.receipt);
     return [receipt];
   });
+  const qualifyingIdle = qualifyingIdlePredicateSql("m");
   const children = db.prepare(
     `WITH terminals AS (
       SELECT wanted.key AS receipt_index,s.id,s.parent_id,
-        (SELECT max(m.time_created) FROM session_message m WHERE m.session_id=s.id AND m.type='idle' AND m.time_created<=json_extract(wanted.value,'$.received') AND json_valid(m.data) AND json_extract(m.data,'$.outcome') IN ('succeeded','failed','interrupted')) AS terminal
+        (SELECT max(m.time_created) FROM session_message m WHERE m.session_id=s.id AND ${qualifyingIdle} AND m.time_created<=json_extract(wanted.value,'$.received')) AS terminal
       FROM json_each(?) wanted JOIN session_v2 s ON json_extract(wanted.value,'$.childID')=s.id
-    ) SELECT t.*,(SELECT CASE WHEN count(*)=1 THEN min(m.id) END FROM session_message m WHERE m.session_id=t.id AND m.type='idle' AND m.time_created=t.terminal AND json_valid(m.data) AND json_extract(m.data,'$.outcome') IN ('succeeded','failed','interrupted')) AS run_id FROM terminals t`,
+    ) SELECT t.*,(SELECT CASE WHEN count(*)=1 THEN min(m.id) END FROM session_message m WHERE m.session_id=t.id AND ${qualifyingIdle} AND m.time_created=t.terminal) AS run_id FROM terminals t`,
   ).all(
     JSON.stringify(receipts),
   );

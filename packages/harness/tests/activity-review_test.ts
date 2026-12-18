@@ -73,3 +73,28 @@ Deno.test("activity lane completes while background ReadAdmission slot is satura
     releaseBg();
   }
 });
+
+Deno.test("ReadAdmission laneLimits allows bounded concurrent activity reads without widening other lanes", async () => {
+  const gate = new ReadAdmission(undefined, 1, { activity: 4 });
+  const { signal } = new AbortController();
+  const releases = await Promise.all(
+    Array.from(
+      { length: 4 },
+      () => gate.acquire(signal, true, undefined, "activity"),
+    ),
+  );
+  let fifthGranted = false;
+  const fifth = gate.acquire(signal, true, undefined, "activity").then(
+    (release) => {
+      fifthGranted = true;
+      return release;
+    },
+  );
+  await Promise.resolve();
+  assertEquals(fifthGranted, false);
+  releases[0]();
+  const releaseFifth = await fifth;
+  assertEquals(fifthGranted, true);
+  releaseFifth();
+  for (const release of releases.slice(1)) release();
+});

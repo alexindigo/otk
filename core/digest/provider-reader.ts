@@ -53,6 +53,10 @@ import type { DirtySession } from "@otk/harness";
 import type { ReaderDeliveries } from "./protocol.ts";
 
 export interface NativeReader extends Pick<DigestSink, "detail"> {
+  readContract?(
+    input: ReaderReadInput,
+    signal: AbortSignal,
+  ): Promise<unknown> | undefined;
   listSessions?(
     input: SessionsListInput,
     signal: AbortSignal,
@@ -432,7 +436,10 @@ export function createProviderReader(
         });
         return { cursor: next, done: result.complete };
       },
-      async read({ member, input }, { signal }) {
+      async read(request, { signal }) {
+        const ownRead = native.readContract?.(request, signal);
+        if (ownRead !== undefined) return await ownRead;
+        const { member, input } = request;
         switch (member) {
           case "messages.get":
             if (!native.getMessage) break;

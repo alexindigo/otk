@@ -490,6 +490,7 @@ export async function start(
           catalogs: cfg.catalogs,
           attachments: cfg.attachments,
           toolSignIns,
+          reader: digest.bridge.readMember.bind(digest.bridge),
         },
         "initialService" in native ? native.initialService : undefined,
         (error) => diagnostic("warn", `opencode V2 (${instance.id})`, error),

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect, test } from "../../fixtures/evidence.ts";
 import { messages, prompt } from "../../pages/composer.ts";
+import { expectPrompt } from "../../support/prompt.ts";
 import { send } from "../../pages/primary-action.ts";
 import {
   expectNoticeGeometry,
@@ -351,11 +352,9 @@ test(
       });
       await page.getByRole("button", { name: "Add to prompt", exact: true })
         .click();
-      await expect(prompt(page).locator(".otk-prompt-pill")).toHaveCount(1);
+      await expect(prompt(page).locator(".otk-prompt-pill")).toHaveCount(0);
       await expect(page.locator(".otk-prompt-tray")).toHaveCount(0);
-      await expect(prompt(page).locator(".otk-prompt-pill")).toContainText(
-        "Terminal:",
-      );
+      await expectPrompt(prompt(page), "terminal-```-selected-output");
       await expect(prompt(page)).toBeFocused();
       // Give the transcript its viewport back before asserting virtualized rows.
       await page.locator(".otk-composer").getByRole("button", {
@@ -372,7 +371,7 @@ test(
         (await messages(state, id)).filter((row) => row.info.role === "user")
           .flatMap((row) => row.parts).filter((part) => part.type === "text")
           .map((part) => part.text).join("\n")
-      ).toContain("````text\nterminal-```-selected-output\n````");
+      ).toContain("terminal-```-selected-output");
       // Observe the delivered reply and native completion independently of which
       // right-panel view is mounted.
       await expect(
@@ -928,6 +927,103 @@ test("terminal.truncated-replay-falls-back-to-live-btop-checkpoint", {
       "aria-label",
       /fallback-returned/,
     );
+  } finally {
+    await cleanup(state, id);
+  }
+});
+
+test("terminal.context-menu-add-to-prompt-pastes-and-accepts-shift-enter", {
+  tag: "@terminal",
+}, async ({ state, page }) => {
+  const id = await open(state, page, "Terminal context add to prompt");
+  try {
+    await command(
+      page,
+      "printf '\\033[3J\\033[2J\\033[Hshort-paste-line\\r\\n'",
+    );
+    await expect.poll(() => text(page)).toMatch(/^short-paste-line\n/);
+    const metrics = await viewport(page).evaluate((element) => {
+      const canvas = element as HTMLCanvasElement;
+      return {
+        box: canvas.getBoundingClientRect().toJSON(),
+        cell: canvas.getContext("2d")!.measureText("M").width,
+        row: Math.max(1, parseFloat(getComputedStyle(canvas).lineHeight) || 18),
+      };
+    });
+    const { box, cell, row } = metrics;
+    await page.mouse.move(box.x + 4 + 0.5 * cell, box.y + 4 + 0.5 * row);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 4 + 15.5 * cell, box.y + 4 + 0.5 * row, {
+      steps: 10,
+    });
+    await page.mouse.up();
+    await viewport(page).click({
+      button: "right",
+      position: { x: 80, y: 12 },
+    });
+    const addItem = page.getByRole("menuitem", {
+      name: "Add to prompt",
+      exact: true,
+    });
+    await expect(addItem).toBeVisible();
+    await addItem.click();
+    await expect(page.locator(".otk-context-menu:visible")).toHaveCount(0);
+    await expect(prompt(page)).toBeFocused();
+    await expect(prompt(page).locator(".otk-prompt-pill")).toHaveCount(0);
+    await expectPrompt(prompt(page), "short-paste-line");
+
+    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.type("after inline");
+    await expectPrompt(prompt(page), "short-paste-line\nafter inline");
+
+    await command(
+      page,
+      "printf '\\033[3J\\033[2J\\033[Hline-one\\r\\nline-two\\r\\nline-three\\r\\nline-four\\r\\n'",
+    );
+    await expect.poll(() => text(page)).toMatch(
+      /^line-one\nline-two\nline-three\nline-four\n/,
+    );
+    await page.mouse.move(box.x + 4 + 0.5 * cell, box.y + 4 + 0.5 * row);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 4 + 8.5 * cell, box.y + 4 + 3.5 * row, {
+      steps: 15,
+    });
+    await page.mouse.up();
+    await viewport(page).click({
+      button: "right",
+      position: { x: 40, y: Math.round(4 + 1.5 * row) },
+    });
+    await expect(addItem).toBeVisible();
+    await addItem.click();
+    await expect(page.locator(".otk-context-menu:visible")).toHaveCount(0);
+    await expect(prompt(page)).toBeFocused();
+    await expect(prompt(page).locator(".otk-prompt-pill")).toHaveCount(1);
+    await expect(prompt(page).locator(".otk-prompt-pill")).toContainText(
+      "Pasted 4 lines",
+    );
+
+    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.type("after chip");
+    await expectPrompt(
+      prompt(page),
+      "short-paste-line\nafter inlinePasted 4 lines \nafter chip",
+    );
+
+    await page.locator(".otk-composer").getByRole("button", {
+      name: "Hide terminal",
+      exact: true,
+    }).click();
+    await state.queue(["Received pasted terminal selections."]);
+    await send(page).click();
+    await expect.poll(async () =>
+      (await messages(state, id)).filter((row) => row.info.role === "user")
+        .flatMap((row) => row.parts).filter((part) => part.type === "text")
+        .map((part) => part.text).join("\n")
+    ).toBe(
+      "short-paste-line\nafter inline" +
+        "line-one\nline-two\nline-three\nline-four \nafter chip",
+    );
+    await nativeIdle(state, id);
   } finally {
     await cleanup(state, id);
   }
