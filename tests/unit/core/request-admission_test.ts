@@ -93,3 +93,17 @@ Deno.test("T' message pages and history bodies share admission, not reconciliati
   assertEquals(isTranscriptRead("history.messages"), true);
   assertEquals(isTranscriptRead("storage.reconcile"), false);
 });
+
+Deno.test("local tasks.list uses interactive foreground read admission", () => {
+  assertEquals(
+    requestLane({ kind: "read" }, { method: "tasks.list" }),
+    "foreground",
+  );
+  assertEquals(
+    requestLane({ kind: "read" }, {
+      method: "tasks.list",
+      selected: "tstv1-selected",
+    }),
+    "foreground",
+  );
+});

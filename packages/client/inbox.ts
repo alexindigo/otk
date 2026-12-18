@@ -946,7 +946,7 @@ export function createInbox(
     }
     const equal = equalRecordContent(previous, current.inbox);
     if (equal) current.inbox = previous;
-    if (value.epoch !== undefined && value.epoch === currentEpoch?.()) {
+    if (value.epoch !== undefined && value.epoch >= (currentEpoch?.() ?? 0)) {
       taskScope = currentScope?.();
       if (taskScope) answerTasks(taskScope);
       else resolveTasks();

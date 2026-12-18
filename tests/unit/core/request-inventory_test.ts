@@ -594,7 +594,6 @@ test("the shipped registry inventory matches all feature conformance rows and ev
   ];
   // These are speculative/acquisition-only, not the result of a user control.
   const background = new Set([
-    "tasks.list",
     "tasks.sessionsList",
     "sessions.identities",
     "prefs.get",

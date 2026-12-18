@@ -53,9 +53,10 @@ export function summaryMeter(
   const last = derivedValue(entry?.digest.last),
     tokens = reportedTokens(last?.context);
   const model = last?.model;
-  const limit = model && catalog?.value?.providers
+  const matched = model && catalog?.value?.providers
     .find((provider) => provider.id === model.provider)?.models
-    .find((item) => item.id === model.model)?.contextLimit;
+    .find((item) => item.id === model.model);
+  const limit = matched?.contextLimit;
   if (limit !== undefined && Number.isFinite(limit) && limit > 0) {
     return {
       tokens,
@@ -66,7 +67,7 @@ export function summaryMeter(
   }
   return {
     tokens,
-    phase: model &&
+    phase: model && !matched &&
         (catalog?.tag === "first-loading" || catalog?.tag === "refreshing")
       ? "pending"
       : "unknown",

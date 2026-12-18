@@ -100,6 +100,17 @@ export function isProjectTasksFresh(
   );
 }
 
+/** Decide whether a snapshot-delivered task list should overwrite the local
+ * cache entry, healing poisoned empty entries whenever real tasks arrive. */
+export function shouldOverwriteDeliveredTasks(
+  existing: CachedProject | undefined,
+  entry: DeliveredProjectTasks,
+  settings: Pick<HydrationSettings, "tasksPageSize">,
+): boolean {
+  if (!isProjectTasksFresh(existing, entry, settings)) return true;
+  return existing!.tasks.length === 0 && entry.tasks.length > 0;
+}
+
 export function isProjectSessionsFresh(
   cached: CachedProject | undefined,
   summary: Pick<
@@ -201,7 +212,7 @@ function projectsByActivity(
   });
 }
 
-/** D148 priority: current open tasks -> other recent sessions (lastActivity DESC) -> remaining task pages. */
+/** Hydration priority: current open tasks -> lightweight project task pages -> other recent sessions (lastActivity DESC). */
 export function planNextHydrationStep(
   input: HydrationPlanInput,
 ): HydrationStep | null {
@@ -242,24 +253,7 @@ export function planNextHydrationStep(
   const ordered = projectsByActivity(summaries);
   const historyPending = input.historyPending ?? false;
 
-  // 2. Other projects' recent sessions by lastActivity DESC.
-  for (const summary of ordered) {
-    if (summary.directory === currentDirectory) continue;
-    const entry = cached(summary.directory);
-    if (isProjectSessionsFresh(entry, summary, settings)) continue;
-    if (
-      input.attemptedSessions?.get(summary.directory) ===
-        sessionsHydrationStamp(summary, settings, historyPending)
-    ) continue;
-    const step: HydrationStep = {
-      kind: "project-sessions",
-      directory: summary.directory,
-      limit: settings.recentSessionsPerProject,
-    };
-    if (hydrationStepKey(step) !== input.inFlightKey) return step;
-  }
-
-  // 3. Remaining task pages (current project first, then other projects by lastActivity DESC).
+  // 2. Lightweight project task pages (current project first, then other projects by lastActivity DESC).
   const taskOrder = currentSummary
     ? [
       currentSummary,
@@ -288,6 +282,25 @@ export function planNextHydrationStep(
       limit: settings.tasksPageSize,
     };
     if (hydrationStepKey(step) !== input.inFlightKey) return step;
+  }
+
+  // 3. Other projects' recent sessions by lastActivity DESC.
+  if (!input.sessionsAuthBlocked) {
+    for (const summary of ordered) {
+      if (summary.directory === currentDirectory) continue;
+      const entry = cached(summary.directory);
+      if (isProjectSessionsFresh(entry, summary, settings)) continue;
+      if (
+        input.attemptedSessions?.get(summary.directory) ===
+          sessionsHydrationStamp(summary, settings, historyPending)
+      ) continue;
+      const step: HydrationStep = {
+        kind: "project-sessions",
+        directory: summary.directory,
+        limit: settings.recentSessionsPerProject,
+      };
+      if (hydrationStepKey(step) !== input.inFlightKey) return step;
+    }
   }
 
   return null;
@@ -395,7 +408,7 @@ export class MetadataHydrator {
       if (
         this.#stopped ||
         this.#deliveredTasks.get(entry.directory) !== entry.taskVersion ||
-        isProjectTasksFresh(existing, entry, this.#settings)
+        !shouldOverwriteDeliveredTasks(existing, entry, this.#settings)
       ) return;
       await this.#savePatch(entry.directory, summary, existing, {
         tasks: [...entry.tasks].sort((a, b) =>

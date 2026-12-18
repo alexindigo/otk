@@ -8,6 +8,13 @@ import {
   RequestTracker,
   Rpc,
 } from "../mod.ts";
+import {
+  hasSettledFailureRecovery,
+  isBookkeepingRequest,
+  type OperationState,
+  shouldSnapshotOperation,
+  storedOperationDisposition,
+} from "../requests.ts";
 import { DEFAULT_PREFS, type RequestControl } from "@otk/protocol";
 
 Deno.test("restored operation metadata never supplies a blocking operation without a receipt", () => {
@@ -642,4 +649,159 @@ Deno.test("D117: an outbox enqueue is not in either generic request checkpoint",
   assertEquals(sent, []);
   resumed.stop();
   tracker.stop();
+});
+
+Deno.test("2.322: named request custody and stored-operation disposition helpers enforce bookkeeping and dismissal rules", () => {
+  for (
+    const method of [
+      "sessions.seen",
+      "sessions.opened",
+      "projects.visit",
+      "tasks.open",
+      "tasks.promote",
+      "frecency.bump",
+      "sessions.acknowledgeMissing",
+      "layout.project",
+      "layout.tree",
+      "layout.location",
+    ]
+  ) {
+    assertEquals(isBookkeepingRequest(method), true, method);
+  }
+  for (const method of ["session.prompt", "session.rename", "tasks.close"]) {
+    assertEquals(isBookkeepingRequest(method), false, method);
+  }
+
+  assertEquals(hasSettledFailureRecovery("session.prompt"), true);
+  assertEquals(hasSettledFailureRecovery("session.rename"), false);
+  assertEquals(hasSettledFailureRecovery("sessions.seen"), false);
+
+  const base = (
+    overrides: Partial<OperationState>,
+  ): OperationState => ({
+    ref: { clientID: "c", key: "k", window: "w", id: "i" },
+    method: "session.rename",
+    phase: "failed",
+    connection: "reconnecting",
+    seq: 1,
+    ...overrides,
+  });
+
+  assertEquals(shouldSnapshotOperation(base({ phase: "sending" })), true);
+  assertEquals(shouldSnapshotOperation(base({ phase: "succeeded" })), false);
+  assertEquals(shouldSnapshotOperation(base({ phase: "released" })), false);
+  assertEquals(
+    shouldSnapshotOperation(
+      base({ method: "session.rename", phase: "failed" }),
+    ),
+    false,
+  );
+  assertEquals(
+    shouldSnapshotOperation(
+      base({ method: "session.prompt", phase: "failed" }),
+    ),
+    true,
+  );
+  assertEquals(
+    shouldSnapshotOperation(
+      base({
+        method: "session.prompt",
+        phase: "failed",
+        feedbackDismissed: true,
+      }),
+    ),
+    false,
+  );
+
+  // storedOperationDisposition truth table
+  assertEquals(
+    storedOperationDisposition(
+      base({ method: "session.prompt", feedbackDismissed: true }),
+      true,
+      false,
+      "refused",
+    ),
+    "drop",
+  );
+  assertEquals(
+    storedOperationDisposition(
+      base({ method: "session.prompt", phase: "failed" }),
+      true,
+      false,
+      "refused",
+    ),
+    "publish",
+  );
+  assertEquals(
+    storedOperationDisposition(
+      base({ method: "session.rename", phase: "failed" }),
+      true,
+      false,
+      "refused",
+    ),
+    "drop",
+  );
+  assertEquals(
+    storedOperationDisposition(
+      base({ method: "session.rename", phase: "reconciling" }),
+      true,
+      false,
+      "refused",
+    ),
+    "drop",
+  );
+  assertEquals(
+    storedOperationDisposition(
+      base({ method: "session.compact", phase: "reconciling" }),
+      true,
+      false,
+      "current",
+    ),
+    "resume",
+  );
+  assertEquals(
+    storedOperationDisposition(
+      base({ method: "question.reply", phase: "reconciling" }),
+      true,
+      false,
+      "settled",
+    ),
+    "resume",
+  );
+  assertEquals(
+    storedOperationDisposition(
+      base({ method: "session.compact", phase: "reconciling" }),
+      true,
+      false,
+      "unavailable",
+    ),
+    "park",
+  );
+  assertEquals(
+    storedOperationDisposition(
+      base({ method: "session.compact", phase: "reconciling" }),
+      true,
+      true,
+      "absent",
+    ),
+    "park",
+  );
+  assertEquals(
+    storedOperationDisposition(
+      base({ method: "session.compact", phase: "reconciling" }),
+      true,
+      false,
+      "absent",
+    ),
+    "drop",
+  );
+  assertEquals(
+    storedOperationDisposition(
+      base({ method: "session.compact", phase: "reconciling" }),
+      true,
+      false,
+      "orphan",
+    ),
+    "drop",
+  );
 });

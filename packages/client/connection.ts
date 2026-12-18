@@ -320,6 +320,7 @@ export class SidecarConnection {
   #attachments?: import("@otk/protocol").AttachmentPolicy;
   #auth?: AuthStatus;
   #view: ViewLease = { epoch: 0, crumbs: [], rows: [] };
+  #directoryEpoch = 0;
   #selectionGeneration = 0;
   #page: "waiting" | "accepted" | "settled" = "waiting";
   #attachment?: SocketAttachment;
@@ -361,6 +362,10 @@ export class SidecarConnection {
   get viewEpoch(): number {
     return this.#view.epoch;
   }
+  /** The epoch that last changed the view lease's project directory. */
+  get viewDirectoryEpoch(): number {
+    return this.#directoryEpoch;
+  }
   /** The project directory the current view lease names, if any. */
   get viewDirectory(): string | undefined {
     return this.#view.directory;
@@ -375,16 +380,19 @@ export class SidecarConnection {
       JSON.stringify({ ...this.#view, epoch: undefined }) ===
         JSON.stringify({ ...value, epoch: undefined })
     ) return;
+    const directoryChanged = value.directory !== this.#view.directory;
     if (value.selected !== this.#view.selected) {
       this.#selectionGeneration++;
       this.#page = "waiting";
     }
+    const nextEpoch = this.#view.epoch + 1;
+    if (directoryChanged) this.#directoryEpoch = nextEpoch;
     this.#view = {
       ...value,
       crumbs: [...value.crumbs],
       rows: [...value.rows],
       references: value.references?.slice(),
-      epoch: this.#view.epoch + 1,
+      epoch: nextEpoch,
     };
     this.#reconcileView();
   }
@@ -667,11 +675,14 @@ export class SidecarConnection {
         // List invalidations belong to their directory, not the selection
         // that observed the change. Inbox patches and settlement edges have
         // their own revision fences across view changes.
+        const minEpoch = frame.t === "inbox.snapshot"
+          ? this.#directoryEpoch
+          : this.#view.epoch;
         if (
           frame.t !== "load.chunk" && frame.t !== "inbox.patch" &&
           frame.t !== "inbox.settlement" && frame.t !== "sessions.changed" &&
           frame.epoch !== undefined &&
-          frame.epoch < this.#view.epoch
+          frame.epoch < minEpoch
         ) return;
         watchSilence();
         if (

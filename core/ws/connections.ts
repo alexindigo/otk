@@ -128,6 +128,16 @@ export interface ConnectionRequests {
     listen(listener: (user: string) => void): () => void;
   };
 }
+/** Decide whether an incoming view lease requires a fresh inbox.snapshot
+ * baseline: true before the first baseline or whenever directory changes. */
+export function shouldRunInboxSnapshot(
+  hasInboxSnapshot: boolean,
+  snapshotDirectory: string | undefined,
+  nextDirectory: string | undefined,
+): boolean {
+  return !hasInboxSnapshot || nextDirectory !== snapshotDirectory;
+}
+
 /** Socket recipients own delivery and leases, never action execution. */
 export class Connections {
   readonly contentDelivery = new ContentDeliveryDiagnostics("fanout");
@@ -522,7 +532,7 @@ export class Connections {
     };
     const inbox = new InboxDelivery({
       wake: () => c.outbox.bulkAvailable(),
-      rebaseline: () => void snapshots(true),
+      rebaseline: () => void snapshots("onlyInbox"),
       watchCredit: () => {
         const timer = setTimeout(
           () => retire("Inbox credit unavailable"),
@@ -587,8 +597,15 @@ export class Connections {
       }));
       if (source.close) releases.add(() => source.close!());
     }
-    const snapshots = async (onlyInbox = false) => {
+    let hasInboxSnapshot = false;
+    let inboxSnapshotDirectory: string | undefined;
+    const snapshots = async (
+      mode: "full" | "onlyInbox" | "skipInbox" = "full",
+    ) => {
+      const onlyInbox = mode === "onlyInbox";
+      const skipInbox = mode === "skipInbox";
       const epoch = c.view.epoch;
+      const directory = c.view.directory;
       const current = () =>
         !controller.signal.aborted && c.view.epoch === epoch;
       let stagedLegacy = false, legacySent = false, othersInstalled = false;
@@ -599,6 +616,8 @@ export class Connections {
         ) this.#send(c, { t: "view.ready", epoch });
       };
       const offer = (wire: InboxWire) => {
+        hasInboxSnapshot = true;
+        inboxSnapshotDirectory = directory;
         this.#flushProjectFrames(c);
         if (!inbox.credited && !onlyInbox) stagedLegacy = true;
         inbox.offer(
@@ -615,6 +634,7 @@ export class Connections {
       try {
         for (const source of c.sources) {
           if (source.inboxSnapshot) {
+            if (skipInbox) continue;
             await source.inboxSnapshot(controller.signal, (wire) => {
               if (current()) offer(wire);
             });
@@ -625,7 +645,7 @@ export class Connections {
           const frame = await source.snapshot(controller.signal);
           if (!current()) return;
           if (frame.t === "inbox.snapshot") {
-            offer([JSON.stringify({ ...frame, epoch })]);
+            if (!skipInbox) offer([JSON.stringify({ ...frame, epoch })]);
           } else this.#send(c, { ...frame, epoch });
         }
         othersInstalled = true;
@@ -907,9 +927,14 @@ export class Connections {
               c.view.pageSettled,
           };
           this.requests.coordinator.transcriptFactsChanged(recipient);
+          const runInbox = shouldRunInboxSnapshot(
+            hasInboxSnapshot,
+            inboxSnapshotDirectory,
+            next.directory,
+          );
           changed();
           c.index.refresh();
-          await snapshots();
+          await snapshots(runInbox ? "full" : "skipInbox");
         } else if (frame.t === "subscribe" || frame.t === "unsubscribe") {
           const id = sessionID(raw)!;
           this.requests.requested?.();

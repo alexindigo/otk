@@ -274,7 +274,7 @@ Deno.test("MetadataHydrator enforces single-concurrency D148 order, reprioritize
   });
   cache.setPrincipal("alice");
 
-  // Verify pure priority order: current open task -> other recent sessions (lastActivity DESC) -> task pages.
+  // Verify pure priority order: current open task -> lightweight project task pages -> other recent sessions (lastActivity DESC).
   const summaries = {
     "/cur": summary("/cur", { taskVersion: 1, lastActivity: 100 }),
     "/hot": summary("/hot", { taskVersion: 1, lastActivity: 500 }),
@@ -394,14 +394,14 @@ Deno.test("MetadataHydrator enforces single-concurrency D148 order, reprioritize
   assertEquals(order, [
     "taskSessions:t-open",
     "taskSessions:t-hot",
-    // Other projects' recent sessions ordered by lastActivity DESC (/warm=300 before /cur=100)
-    "projectSessions:/warm:10",
-    "projectSessions:/cur:10",
     // Task pages: current project (/hot) first with 2-page cursor continuation, then /warm, then /cur
     "projectTasks:/hot:start:2",
     "projectTasks:/hot:1:h2:2",
     "projectTasks:/warm:start:2",
     "projectTasks:/cur:start:2",
+    // Other projects' recent sessions ordered by lastActivity DESC (/warm=300 before /cur=100)
+    "projectSessions:/warm:10",
+    "projectSessions:/cur:10",
   ]);
   assertEquals(cache.project("/hot")?.tasks.map((t) => t.id), [
     "h1",
@@ -835,4 +835,60 @@ Deno.test("MetadataHydrator does not tight-loop on a rejecting tasks.sessionsLis
   ]);
   assertEquals(delivered.at(-1), "t2:tstv1-t2-5");
   hydrator.stop();
+});
+
+Deno.test("planNextHydrationStep schedules lightweight project-tasks before heavy project-sessions while skipping delivered taskVersion=0 projects", () => {
+  const summaries = {
+    "/cur": summary("/cur", { taskVersion: 2, lastActivity: 100 }),
+    "/empty": summary("/empty", { taskVersion: 0, lastActivity: 900 }),
+    "/cold-a": summary("/cold-a", { taskVersion: 3, lastActivity: 500 }),
+    "/cold-b": summary("/cold-b", { taskVersion: 1, lastActivity: 200 }),
+  };
+  const delivered = new Map(
+    deliveredProjectTasks({ summaries, tasks: [], covered: "/cur" }).map((
+      entry,
+    ) => [entry.directory, entry.taskVersion]),
+  );
+  // /cur is covered and /empty has taskVersion=0, so /cold-a project-tasks must
+  // schedule ahead of /empty or /cold-a project-sessions.
+  assertEquals(
+    planNextHydrationStep({
+      currentDirectory: "/cur",
+      summaries,
+      tasks: [],
+      cached: () => undefined,
+      settings: defaultSettings,
+      deliveredTaskVersion: (dir) => delivered.get(dir),
+    }),
+    {
+      kind: "project-tasks",
+      directory: "/cold-a",
+      cursor: undefined,
+      limit: 50,
+    },
+  );
+  // Once /cold-a and /cold-b tasks are fresh, project-sessions resumes by lastActivity DESC.
+  const tasksCached = (dir: string) =>
+    dir === "/cold-a" || dir === "/cold-b"
+      ? cachedProject(dir, {
+        taskVersion: summaries[dir].taskVersion ?? 0,
+        lastActivity: 0,
+        sessionCount: 0,
+      })
+      : undefined;
+  assertEquals(
+    planNextHydrationStep({
+      currentDirectory: "/cur",
+      summaries,
+      tasks: [],
+      cached: tasksCached,
+      settings: defaultSettings,
+      deliveredTaskVersion: (dir) => delivered.get(dir),
+    }),
+    {
+      kind: "project-sessions",
+      directory: "/empty",
+      limit: 10,
+    },
+  );
 });

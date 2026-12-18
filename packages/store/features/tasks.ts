@@ -16,6 +16,9 @@ export const tasksMigrations: FeatureMigrations = {
   }, {
     version: 4,
     sql: new URL("./migrations/tasks/004.sql", import.meta.url),
+  }, {
+    version: 5,
+    sql: new URL("./migrations/tasks/005.sql", import.meta.url),
   }],
 };
 export function bumpTaskVersion(db: OtkDb, directory: string): number {
@@ -29,7 +32,7 @@ export function readTaskVersions(db: OtkDb): Map<string, number> {
   const versions = new Map<string, number>();
   for (
     const row of db.connection.prepare(
-      "SELECT directory, version FROM task_versions",
+      "SELECT directory, MAX(version) AS version FROM (SELECT directory, version FROM task_versions UNION ALL SELECT DISTINCT directory, 1 AS version FROM tasks) GROUP BY directory",
     ).all()
   ) {
     versions.set(String(row.directory), Number(row.version));
@@ -91,10 +94,11 @@ export class Tasks extends MetadataChanges<TaskChange> {
     return readTaskVersions(this.db);
   }
   taskVersion(directory: string): number {
+    const dir = key(directory);
     const row = this.db.connection.prepare(
-      "SELECT version FROM task_versions WHERE directory=?",
-    ).get(key(directory));
-    return row ? Number(row.version) : 0;
+      "SELECT COALESCE(MAX(version), 0) AS version FROM (SELECT version FROM task_versions WHERE directory=? UNION ALL SELECT 1 AS version WHERE EXISTS (SELECT 1 FROM tasks WHERE directory=?))",
+    ).get(dir, dir);
+    return Number(row?.version ?? 0);
   }
   get(id: string): TaskRecord {
     const task = this.#read("WHERE t.id=?", [key(id)])[0];
