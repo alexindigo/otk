@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Activity, ExternalPart, NativeSource, Part } from "@otk/protocol";
+import type {
+  Activity,
+  ExternalPart,
+  NativeSource,
+  Part,
+  SkillCall,
+} from "@otk/protocol";
 import {
   type ActivityGroup,
   elapsed,
@@ -12,12 +18,21 @@ import type { WorkRun } from "./work-log.ts";
 export type TurnPathKind =
   | "reply"
   | "tool"
+  | "skill"
   | "permission-allowed"
   | "permission-rejected"
   | "permission-pending"
   | "error"
   | "finish"
   | "end";
+
+export interface TurnPathSkill {
+  name: string;
+  text: string;
+  directory?: string;
+  paths?: string[];
+  status: SkillCall["status"];
+}
 
 export interface TurnPathStop {
   id: string;
@@ -32,6 +47,8 @@ export interface TurnPathStop {
   runKey?: string;
   /** Child session link for milestone stops when available. */
   childSessionID?: string;
+  /** Skill payload for dedicated `"skill"` stops. */
+  skill?: TurnPathSkill;
   /** Real start timestamp (epoch ms) when known. */
   startedAt?: number;
   /** Real elapsed duration in ms when known. */
@@ -91,20 +108,26 @@ export function formatTurnPathTiming(
 
 function partOrdinals(
   segments: readonly TranscriptReply["segments"][number][],
-): { ordinals: Map<string, number>; firstProse: number } {
+): {
+  ordinals: Map<string, number>;
+  partsByID: Map<string, Part>;
+  firstProse: number;
+} {
   const ordinals = new Map<string, number>();
+  const partsByID = new Map<string, Part>();
   let index = 0;
   let firstProse = Infinity;
   for (const segment of segments) {
     for (const part of segment.parts) {
       ordinals.set(part.id, index);
+      partsByID.set(part.id, part);
       if (part.kind === "text" && firstProse === Infinity) {
         firstProse = index;
       }
       index++;
     }
   }
-  return { ordinals, firstProse };
+  return { ordinals, partsByID, firstProse };
 }
 
 function runPosition(
@@ -119,11 +142,61 @@ function runPosition(
   return first;
 }
 
-/** Convert non-thinking WorkRuns into concise Variant C tool/delegation stops. */
+/** Quiet fallback message when a skill call has not returned text yet or is empty. */
+export function skillEmptyMessage(status: TurnPathSkill["status"]): string {
+  return status === "pending" || status === "running"
+    ? "Skill content is still loading."
+    : "No skill content returned.";
+}
+
+/** Extract the skill payload when a non-failed single-part WorkRun is a `skill` tool call. */
+export function skillStopPayload(
+  run: WorkRun,
+  partsByID?: ReadonlyMap<string, Part>,
+): TurnPathSkill | undefined {
+  if (run.failed || run.partIDs.length !== 1 || !partsByID) return undefined;
+  const part = partsByID.get(run.partIDs[0]);
+  if (part?.kind !== "tool" || part.call.tool !== "skill") return undefined;
+  const call = part.call;
+  const name = call.name.trim() || run.label.trim() || "skill";
+  const content = call.outputContent;
+  if (content?.kind === "skill") {
+    return {
+      name,
+      text: content.text || call.output || "",
+      ...(content.directory ? { directory: content.directory } : {}),
+      ...(content.paths.length ? { paths: content.paths } : {}),
+      status: call.status,
+    };
+  }
+  const text = content?.kind === "text"
+    ? (content.text || call.output || "")
+    : (call.output ?? "");
+  return {
+    name,
+    text,
+    status: call.status,
+  };
+}
+
+/** Convert non-thinking WorkRuns into concise Variant C tool/delegation/skill stops. */
 export function turnPathRunStop(
   ownerID: string,
   run: WorkRun,
+  partsByID?: ReadonlyMap<string, Part>,
 ): TurnPathStop {
+  const skill = skillStopPayload(run, partsByID);
+  if (skill) {
+    return {
+      id: `${ownerID}:run:${run.key}`,
+      kind: "skill",
+      label: skill.name,
+      preview: `Load skill ${skill.name}`,
+      runKey: run.key,
+      skill,
+      ...timingFields(run.start, runDuration(run)),
+    };
+  }
   const agent = run.agent ? capitalize(run.agent) : undefined;
   const label = run.label.trim() || (agent ?? "Action");
   const detail = agent && !label.toLowerCase().startsWith(agent.toLowerCase())
@@ -177,12 +250,12 @@ export function projectReplyTurnPath(input: {
   replyStartedAt?: number;
   replyDurationMs?: number;
 }): ReplyTurnPath {
-  const { ordinals, firstProse } = partOrdinals(input.segments);
+  const { ordinals, partsByID, firstProse } = partOrdinals(input.segments);
   const before: TurnPathStop[] = [];
   const after: TurnPathStop[] = [];
   for (const run of input.runs ?? []) {
     if (run.lane === "thinking" || run.failed) continue;
-    const stop = turnPathRunStop(input.ownerID, run);
+    const stop = turnPathRunStop(input.ownerID, run, partsByID);
     if (runPosition(run, ordinals) < firstProse) before.push(stop);
     else after.push(stop);
   }

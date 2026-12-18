@@ -12,6 +12,8 @@ import {
   projectIntervalStops,
   projectMilestoneStop,
   projectReplyTurnPath,
+  skillEmptyMessage,
+  skillStopPayload,
   turnPathErrorStop,
   turnPathRowConnections,
   turnPathRowConnectionsByKey,
@@ -1015,4 +1017,242 @@ Deno.test("permissionStopTargets and permissionStopDetail extract parameters and
     permissionStopDetail([{ activity: baseActivity }]),
     "external_directory",
   );
+});
+
+Deno.test("skillStopPayload, turnPathRunStop, and projectReplyTurnPath classify structured, text, fallback, pending, and failed skill runs", () => {
+  const structuredPart: Part = {
+    kind: "tool",
+    id: "p-skill-struct",
+    call: {
+      tool: "skill",
+      callID: "c-skill-struct",
+      name: "git-commit-hygiene",
+      status: "completed",
+      time: { start: 1000, end: 1200 },
+      outputContent: {
+        kind: "skill",
+        text: "# Git Commit Hygiene\n\nKeep commit messages brief.",
+        directory: "/repo/skills/git-commit-hygiene",
+        paths: ["/repo/skills/git-commit-hygiene/SKILL.md"],
+      },
+    },
+  };
+  const textPart: Part = {
+    kind: "tool",
+    id: "p-skill-text",
+    call: {
+      tool: "skill",
+      callID: "c-skill-text",
+      name: "ui-design",
+      status: "completed",
+      time: { start: 1300, end: 1450 },
+      outputContent: {
+        kind: "text",
+        text: "# UI Design\n\nUniform padding.",
+      },
+    },
+  };
+  const rawFallbackPart: Part = {
+    kind: "tool",
+    id: "p-skill-raw",
+    call: {
+      tool: "skill",
+      callID: "c-skill-raw",
+      name: "plan-fidelity",
+      status: "completed",
+      time: { start: 1500, end: 1600 },
+      output: "# Plan Fidelity\n\nResearch first.",
+    },
+  };
+  const pendingPart: Part = {
+    kind: "tool",
+    id: "p-skill-pending",
+    call: {
+      tool: "skill",
+      callID: "c-skill-pending",
+      name: "systematic-debugging",
+      status: "running",
+      time: { start: 1700 },
+    },
+  };
+  const failedPart: Part = {
+    kind: "tool",
+    id: "p-skill-fail",
+    call: {
+      tool: "skill",
+      callID: "c-skill-fail",
+      name: "missing-skill",
+      status: "error",
+      error: "Skill not found",
+      time: { start: 1800, end: 1900 },
+    },
+  };
+  const readPart: Part = {
+    kind: "tool",
+    id: "p-read",
+    call: {
+      tool: "read",
+      callID: "c-read",
+      path: "/repo/README.md",
+      loaded: [],
+      status: "completed",
+      time: { start: 1950, end: 2000 },
+    },
+  };
+  const prosePart: Part = {
+    kind: "text",
+    id: "p-prose",
+    synthetic: false,
+    blocks: [],
+  };
+  const partsByID = new Map<string, Part>([
+    structuredPart,
+    textPart,
+    rawFallbackPart,
+    pendingPart,
+    failedPart,
+    readPart,
+    prosePart,
+  ].map((part) => [part.id, part]));
+
+  const structRun = run({
+    key: "r-skill-struct",
+    label: "Load skill git-commit-hygiene",
+    partIDs: ["p-skill-struct"],
+    start: 1000,
+    end: 1200,
+  });
+  assertEquals(skillStopPayload(structRun, partsByID), {
+    name: "git-commit-hygiene",
+    text: "# Git Commit Hygiene\n\nKeep commit messages brief.",
+    directory: "/repo/skills/git-commit-hygiene",
+    paths: ["/repo/skills/git-commit-hygiene/SKILL.md"],
+    status: "completed",
+  });
+  assertEquals(turnPathRunStop("reply:u1", structRun, partsByID), {
+    id: "reply:u1:run:r-skill-struct",
+    kind: "skill",
+    label: "git-commit-hygiene",
+    preview: "Load skill git-commit-hygiene",
+    runKey: "r-skill-struct",
+    skill: {
+      name: "git-commit-hygiene",
+      text: "# Git Commit Hygiene\n\nKeep commit messages brief.",
+      directory: "/repo/skills/git-commit-hygiene",
+      paths: ["/repo/skills/git-commit-hygiene/SKILL.md"],
+      status: "completed",
+    },
+    startedAt: 1000,
+    durationMs: 200,
+  });
+
+  // outputContent kind="text" and raw call.output fallbacks.
+  assertEquals(
+    skillStopPayload(
+      run({ key: "r-text", partIDs: ["p-skill-text"] }),
+      partsByID,
+    ),
+    {
+      name: "ui-design",
+      text: "# UI Design\n\nUniform padding.",
+      status: "completed",
+    },
+  );
+  assertEquals(
+    skillStopPayload(
+      run({ key: "r-raw", partIDs: ["p-skill-raw"] }),
+      partsByID,
+    ),
+    {
+      name: "plan-fidelity",
+      text: "# Plan Fidelity\n\nResearch first.",
+      status: "completed",
+    },
+  );
+
+  // Pending/running skill call still emits kind="skill" with empty text + live status.
+  const pendingRun = run({
+    key: "r-pending",
+    label: "Load skill systematic-debugging",
+    partIDs: ["p-skill-pending"],
+    live: true,
+    start: 1700,
+  });
+  assertEquals(skillStopPayload(pendingRun, partsByID), {
+    name: "systematic-debugging",
+    text: "",
+    status: "running",
+  });
+
+  // Failed skill call must NOT classify as "skill"; stays red "error" stop.
+  const failedSkillRun = run({
+    key: "r-skill-fail",
+    label: "Load skill missing-skill",
+    partIDs: ["p-skill-fail"],
+    failed: true,
+    failureReason: "Skill not found",
+    start: 1800,
+    end: 1900,
+  });
+  assertEquals(skillStopPayload(failedSkillRun, partsByID), undefined);
+  assertEquals(turnPathErrorStop("reply:u1", failedSkillRun).kind, "error");
+
+  // Non-skill and multi-part runs stay generic "tool" stops.
+  assertEquals(
+    skillStopPayload(run({ key: "r-read", partIDs: ["p-read"] }), partsByID),
+    undefined,
+  );
+  assertEquals(
+    skillStopPayload(
+      run({ key: "r-multi", partIDs: ["p-skill-struct", "p-skill-text"] }),
+      partsByID,
+    ),
+    undefined,
+  );
+
+  // projectReplyTurnPath emits kind="skill" before/after prose and skips failed skill runs.
+  const path = projectReplyTurnPath({
+    ownerID: "reply:u1",
+    segments: [{
+      messageID: "a1",
+      parts: [
+        structuredPart,
+        readPart,
+        prosePart,
+        rawFallbackPart,
+        failedPart,
+      ],
+    }],
+    runs: [
+      structRun,
+      run({ key: "r-read", label: "Read README.md", partIDs: ["p-read"] }),
+      run({
+        key: "r-raw",
+        label: "Load skill plan-fidelity",
+        partIDs: ["p-skill-raw"],
+      }),
+      failedSkillRun,
+    ],
+    showWorkStrip: true,
+  });
+  assertEquals(path.before.map((s) => [s.kind, s.label]), [
+    ["skill", "git-commit-hygiene"],
+    ["tool", "Read README.md"],
+  ]);
+  assertEquals(path.after.map((s) => [s.kind, s.label]), [
+    ["skill", "plan-fidelity"],
+  ]);
+});
+
+Deno.test("skillEmptyMessage distinguishes loading from empty skill calls", () => {
+  assertEquals(
+    skillEmptyMessage("pending"),
+    "Skill content is still loading.",
+  );
+  assertEquals(
+    skillEmptyMessage("running"),
+    "Skill content is still loading.",
+  );
+  assertEquals(skillEmptyMessage("completed"), "No skill content returned.");
+  assertEquals(skillEmptyMessage("error"), "No skill content returned.");
 });

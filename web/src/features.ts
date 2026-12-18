@@ -39,6 +39,7 @@ import {
   registerSearchTool,
   registerSessionsPanel,
   registerShellPrompt,
+  registerSkillPreviewDialog,
   registerSkillsPrompt,
   registerSkillTool,
   registerSlashPrompt,
@@ -82,6 +83,7 @@ export function applicationUi(): UiRegistries {
   registerFilePart(ui.parts);
   registerImageDialog(ui.dialogs);
   registerFilePreviewDialog(ui.dialogs);
+  registerSkillPreviewDialog(ui.dialogs);
   registerAgentPart(ui.parts);
   registerCompactionPart(ui.parts);
   registerUnknownPart(ui.parts);

@@ -1036,3 +1036,302 @@ test(
     await expect(histNote).toHaveCount(0);
   },
 );
+
+test(
+  "messages.turn-path-skill-stop-yellow-icon-link-preview-and-failed-error",
+  {
+    tag: ["@messages"],
+  },
+  async ({ state, page }) => {
+    await page.setViewportSize({ width: 1440, height: 960 });
+    const socket = await wire(page);
+    const session = await state.native<{ id: string }>("/session", "POST", {
+      title: "Skill spine stop",
+    });
+    await openSession(state, page, session.id, {
+      leftCollapsed: false,
+      rightCollapsed: true,
+    });
+
+    const seedProse = "Seed turn for skill spine proof.";
+    await state.queue([seedProse]);
+    await prompt(page, "Seed session clock.");
+    await settledNativeReply(state, session.id, seedProse);
+    await expect(page.locator(".otk-response-progress")).toHaveCount(0);
+
+    const latestClock = (): ContentClock => {
+      let clock: ContentClock | undefined;
+      for (const frame of socket.received) {
+        if (
+          frame.t === "content" && frame.sessionID === session.id &&
+          frame.clock
+        ) {
+          const next = frame.clock as ContentClock;
+          if (!clock || clock.epoch !== next.epoch || next.seq > clock.seq) {
+            clock = { ...next };
+          }
+        } else if (frame.t === "load.chunk") {
+          const data = frame.data as {
+            kind?: string;
+            page?: {
+              sessionID?: string;
+              clock?: ContentClock;
+              catchup?: { clock: ContentClock }[];
+            };
+          } | undefined;
+          if (
+            data?.kind === "message-page" &&
+            data.page?.sessionID === session.id
+          ) {
+            const clocks = [
+              ...(data.page.clock ? [data.page.clock] : []),
+              ...(data.page.catchup ?? []).map((item) => item.clock),
+            ];
+            for (const next of clocks) {
+              if (
+                !clock || clock.epoch !== next.epoch || next.seq > clock.seq
+              ) {
+                clock = { ...next };
+              }
+            }
+          }
+        }
+      }
+      if (!clock) throw new Error("Missing content clock for session");
+      return clock;
+    };
+
+    let emittedSeq = 0;
+    const emitUpsert = (message: Message) => {
+      const latest = latestClock();
+      emittedSeq = Math.max(latest.seq, emittedSeq) + 1;
+      socket.fault({
+        t: "content",
+        sessionID: session.id,
+        clock: { ...latest, seq: emittedSeq },
+        event: { op: "message.upsert", message },
+      });
+    };
+
+    const baseTime = Date.now() + 10_000;
+    const skillName = "git-commit-hygiene";
+    const skillText =
+      "# Git Commit Hygiene\n\nKeep commit messages terse and self-contained.";
+    const skillDir = `${state.directory}/skills/${skillName}`;
+    const skillFile = `${skillDir}/SKILL.md`;
+    const skillReplyProse = "Skill loaded and ready to apply.";
+
+    emitUpsert({
+      id: "assistant-skill-ok",
+      sessionID: session.id,
+      role: "assistant",
+      agent: "build",
+      model: { provider: "fixture", model: "scripted" },
+      time: { created: baseTime, completed: baseTime + 400 },
+      tokens: {
+        input: 1,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts: [
+        {
+          kind: "tool",
+          id: "part-skill-ok",
+          call: {
+            tool: "skill",
+            callID: "call-skill-ok",
+            name: skillName,
+            status: "completed",
+            time: { start: baseTime, end: baseTime + 150 },
+            outputContent: {
+              kind: "skill",
+              text: skillText,
+              directory: skillDir,
+              paths: [skillFile],
+            },
+          },
+        },
+        {
+          kind: "text",
+          id: "part-skill-prose",
+          synthetic: false,
+          blocks: [{
+            b: "paragraph",
+            inline: [{ i: "text", text: skillReplyProse }],
+          }],
+        },
+      ],
+    });
+
+    const skillReply = page.locator('[data-message="assistant-skill-ok"]');
+    await expect(skillReply.getByText(skillReplyProse)).toBeVisible();
+
+    const skillRow = skillReply.locator('[data-turn-path-kind="skill"]');
+    await expect(skillRow).toHaveCount(1);
+    await expect(skillRow).toBeVisible();
+
+    // No pill box, no disclosure chevron, no inline detail note.
+    await expect(skillRow.locator(".otk-turn-path-chip")).toHaveCount(0);
+    await expect(skillRow.locator(".otk-disclosure-chevron")).toHaveCount(0);
+    await expect(skillRow.locator(".otk-turn-path-note")).toHaveCount(0);
+
+    // Quiet "Load skill" prefix + direct link button for the skill name.
+    await expect(skillRow.locator(".otk-turn-path-skill-prefix")).toHaveText(
+      "Load skill",
+    );
+    const skillLink = skillRow.locator(".otk-turn-path-skill-link");
+    await expect(skillLink).toHaveText(skillName);
+
+    // Yellow hammer+wrench icon mark in --otk-lamp-finished at shield scale,
+    // structurally centered with the link, and 0px vertical rail gap to the reply row.
+    const facts = await skillReply.evaluate((article) => {
+      const skill = article.querySelector('[data-turn-path-kind="skill"]')!;
+      const reply = article.querySelector('[data-turn-path-kind="reply"]')!;
+      const skillMark = skill.querySelector(".otk-turn-path-mark")!;
+      const replyMark = reply.querySelector(".otk-turn-path-mark")!;
+      const skillSvg = skillMark.querySelector("svg")!;
+      const skillLinkEl = skill.querySelector(".otk-turn-path-skill-link")!;
+      const skillPin = skill.querySelector(".otk-turn-path-pin")!;
+      const replyPin = reply.querySelector(".otk-turn-path-pin")!;
+      const probe = document.createElement("span");
+      probe.style.color = "var(--otk-lamp-finished)";
+      document.body.append(probe);
+      const expectedYellow = getComputedStyle(probe).color;
+      probe.remove();
+
+      const skillMarkRect = skillMark.getBoundingClientRect();
+      const replyMarkRect = replyMark.getBoundingClientRect();
+      const skillLinkRect = skillLinkEl.getBoundingClientRect();
+      const skillPinRect = skillPin.getBoundingClientRect();
+      const replyPinRect = replyPin.getBoundingClientRect();
+      return {
+        isSkillMark: skillMark.classList.contains("is-skill"),
+        markColor: getComputedStyle(skillMark).color,
+        expectedYellow,
+        svgPaths: skillSvg.querySelectorAll("path").length,
+        markWidth: Math.round(skillMarkRect.width),
+        markHeight: Math.round(skillMarkRect.height),
+        skillMarkCenterX: skillMarkRect.left + skillMarkRect.width / 2,
+        replyMarkCenterX: replyMarkRect.left + replyMarkRect.width / 2,
+        skillMarkCenterY: skillMarkRect.top + skillMarkRect.height / 2,
+        skillLinkCenterY: skillLinkRect.top + skillLinkRect.height / 2,
+        railGap: replyPinRect.top - skillPinRect.bottom,
+        skillAfterDisplay: getComputedStyle(skillPin, "::after").display,
+        replyBeforeDisplay: getComputedStyle(replyPin, "::before").display,
+      };
+    });
+    expect(facts.isSkillMark).toBe(true);
+    expect(facts.markColor).toBe(facts.expectedYellow);
+    expect(facts.svgPaths).toBeGreaterThanOrEqual(2);
+    expect(facts.markWidth).toBe(16);
+    expect(facts.markHeight).toBe(16);
+    expect(Math.abs(facts.skillMarkCenterX - facts.replyMarkCenterX))
+      .toBeLessThanOrEqual(1);
+    expect(Math.abs(facts.skillMarkCenterY - facts.skillLinkCenterY))
+      .toBeLessThanOrEqual(1);
+    expect(Math.abs(facts.railGap)).toBeLessThanOrEqual(1);
+    expect(facts.skillAfterDisplay).not.toBe("none");
+    expect(facts.replyBeforeDisplay).not.toBe("none");
+
+    // Clicking the skill link opens the skill-preview dialog with skill text + ToolPath facts,
+    // and pressing Escape closes it and restores focus to the link.
+    await skillLink.click();
+    const dialog = page.locator('dialog[open][data-dialog="skill-preview"]');
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator("h2")).toHaveText(`Skill: ${skillName}`);
+    await expect(
+      dialog.getByText(`skills/${skillName}`, { exact: true }),
+    ).toBeVisible();
+    await expect(
+      dialog.getByText(`skills/${skillName}/SKILL.md`, { exact: true }),
+    ).toBeVisible();
+    await expect(
+      dialog.getByText("Keep commit messages terse and self-contained."),
+    ).toBeVisible();
+
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(skillLink).toBeFocused();
+
+    // Clicking the yellow icon bead also opens the skill-preview dialog,
+    // and clicking the dialog close button restores focus to the bead.
+    const skillBead = skillRow.locator(".otk-turn-path-bead");
+    await skillBead.click();
+    await expect(dialog).toBeVisible();
+    await expect(
+      dialog.getByText("Keep commit messages terse and self-contained."),
+    ).toBeVisible();
+    await dialog.getByRole("button", { name: `Close Skill: ${skillName}` })
+      .click();
+    await expect(dialog).toHaveCount(0);
+    await expect(skillBead).toBeFocused();
+
+    // Failed skill tool call stays a loud red error stop on the spine.
+    emitUpsert({
+      id: "user-skill-fail",
+      sessionID: session.id,
+      role: "user",
+      time: { created: baseTime + 900 },
+      parts: [{
+        kind: "text",
+        id: "user-skill-fail:text",
+        synthetic: false,
+        blocks: [{
+          b: "paragraph",
+          inline: [{ i: "text", text: "Try loading a missing skill." }],
+        }],
+      }],
+    });
+    const failedProse = "Could not load missing skill.";
+    emitUpsert({
+      id: "assistant-skill-fail",
+      sessionID: session.id,
+      role: "assistant",
+      replyTo: "user-skill-fail",
+      agent: "build",
+      model: { provider: "fixture", model: "scripted" },
+      time: { created: baseTime + 1000, completed: baseTime + 1200 },
+      tokens: {
+        input: 1,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts: [
+        {
+          kind: "tool",
+          id: "part-skill-fail",
+          call: {
+            tool: "skill",
+            callID: "call-skill-fail",
+            name: "missing-skill",
+            status: "error",
+            error: "Skill not found",
+            time: { start: baseTime + 1000, end: baseTime + 1100 },
+          },
+        },
+        {
+          kind: "text",
+          id: "part-skill-fail-prose",
+          synthetic: false,
+          blocks: [{
+            b: "paragraph",
+            inline: [{ i: "text", text: failedProse }],
+          }],
+        },
+      ],
+    });
+
+    const failedReply = page.locator('[data-message="assistant-skill-fail"]');
+    await expect(failedReply.getByText(failedProse)).toBeVisible();
+    await expect(failedReply.locator('[data-turn-path-kind="skill"]'))
+      .toHaveCount(0);
+    await expect(failedReply.locator('[data-turn-path-kind="error"]'))
+      .toHaveCount(1);
+  },
+);
