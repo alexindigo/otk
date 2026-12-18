@@ -13,6 +13,7 @@ export interface ExternalToolRegistration {
   standalone?: boolean;
   probe(signal: AbortSignal): Promise<ToolEvidence>;
   launch?(): SignInTerminalLaunch | undefined;
+  signOut?(signal: AbortSignal): Promise<void>;
 }
 
 interface Entry {
@@ -20,6 +21,7 @@ interface Entry {
   lastGood?: "signed-in" | "signed-out";
   checkedAt?: number;
   pending?: Promise<void>;
+  signingOut?: Promise<void>;
 }
 
 export class ExternalToolSignIns {
@@ -67,6 +69,7 @@ export class ExternalToolSignIns {
       state: entry.state,
       ...(entry.lastGood ? { lastGood: entry.lastGood } : {}),
       ...(tool.launch ? { signIn: true } : {}),
+      ...(tool.signOut ? { signOut: true } : {}),
     };
   }
 
@@ -83,30 +86,64 @@ export class ExternalToolSignIns {
   launch(id: string): SignInTerminalLaunch | undefined {
     const tool = this.#tools.get(id);
     if (!tool?.launch) return;
-    if (this.#entry(id).state !== "signed-out") return;
+    const entry = this.#entry(id);
+    if (entry.state !== "signed-out" || entry.signingOut) return;
     return tool.launch();
+  }
+
+  async signOut(id: string, signal?: AbortSignal): Promise<void> {
+    const tool = this.#tools.get(id);
+    if (!tool?.signOut) {
+      throw new Error("This tool cannot sign out from Settings.");
+    }
+    const entry = this.#entry(id);
+    const lifetime = this.#lifetime.signal;
+    const generation = this.#generation;
+    const active = signal ? AbortSignal.any([lifetime, signal]) : lifetime;
+    const current = () => !lifetime.aborted && generation === this.generation();
+    // Queue behind existing auth work; refreshes during logout join its readback.
+    const previous = entry.signingOut ?? entry.pending ?? Promise.resolve();
+    const pending = previous.catch(() => {}).then(async () => {
+      active.throwIfAborted();
+      if (!current()) throw new Error("This tool is no longer available here.");
+      try {
+        await tool.signOut!(active);
+      } finally {
+        if (current()) await this.#probe(tool, entry);
+      }
+      active.throwIfAborted();
+      if (!current()) throw new Error("This tool is no longer available here.");
+    });
+    entry.signingOut = pending;
+    try {
+      await pending;
+    } finally {
+      if (entry.signingOut === pending) entry.signingOut = undefined;
+    }
   }
 
   refresh(id: string): Promise<void> | undefined {
     const tool = this.#tools.get(id);
     if (!tool) return;
     const entry = this.#entry(id);
+    return entry.signingOut?.catch(() => {}) ?? this.#probe(tool, entry);
+  }
+
+  #probe(tool: ExternalToolRegistration, entry: Entry): Promise<void> {
     if (entry.pending) return entry.pending;
     const lifetime = this.#lifetime.signal;
     const generation = this.#generation;
-    const timeout = AbortSignal.timeout(5_000);
-    const signal = AbortSignal.any([lifetime, timeout]);
     const publishChecking = entry.state !== "checking";
     entry.state = "checking";
     const settle = async () => {
       let state: ToolEvidence = "unavailable";
       try {
-        state = await tool.probe(signal);
+        state = await tool.probe(lifetime);
       } catch {
         /* Status is unknown; raw diagnostics may contain credentials. */
       }
       if (lifetime.aborted || generation !== this.generation()) return;
-      entry.state = timeout.aborted ? "unavailable" : state;
+      entry.state = state;
       if (entry.state === "signed-in" || entry.state === "signed-out") {
         entry.lastGood = entry.state;
       }

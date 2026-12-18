@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
 import {
   agyEvidence,
   claudeEvidence,
@@ -24,22 +24,50 @@ Deno.test("external tool status rejects ambiguous or failed results", () => {
   );
 });
 
-Deno.test("external registrations choose their own commands and home", async () => {
-  const probes: string[][] = [];
-  const tools = externalToolCommands("/isolated", "container", (argv) => {
-    probes.push([...argv]);
-    return Promise.resolve({ code: 127, stdout: "", stderr: "" });
-  }, (argv) => ({ argv, cwd: "/isolated" }));
-  await Promise.all(
-    tools.map((tool) => tool.probe(new AbortController().signal)),
-  );
-  assertEquals(probes[0], ["claude", "auth", "status"]);
-  assertEquals(probes[1].slice(-2), ["probe", "/isolated"]);
-  assertEquals(tools[0].launch?.()?.argv, [
-    "claude",
-    "auth",
-    "login",
-    "--claudeai",
-  ]);
-  assertEquals(tools[1].launch?.()?.argv.slice(-2), ["login", "/isolated"]);
-});
+for (const scope of ["host", "container"] as const) {
+  Deno.test(`external registrations choose their own commands and home on ${scope}`, async () => {
+    const program = "claude";
+    const signal = new AbortController().signal;
+    const calls: string[][] = [];
+    let code = 0;
+    const [native, profile] = externalToolCommands(
+      "/isolated",
+      scope,
+      (argv, active) => {
+        assertEquals(active, signal);
+        calls.push([...argv]);
+        return Promise.resolve({ code, stdout: "private", stderr: "private" });
+      },
+      (argv) => ({ argv, cwd: "/isolated" }),
+      (action, home) => ["fixture", action, home],
+    );
+    await native.probe(signal);
+    await profile.probe(signal);
+    assertEquals(native.launch?.()?.argv, [
+      program,
+      "auth",
+      "login",
+      "--claudeai",
+    ]);
+    assertEquals(profile.launch?.()?.argv, ["fixture", "login", "/isolated"]);
+    await native.signOut!(signal);
+    await profile.signOut!(signal);
+    assertEquals(calls, [
+      [program, "auth", "status"],
+      ["fixture", "probe", "/isolated"],
+      [program, "auth", "logout"],
+      ["fixture", "logout", "/isolated"],
+    ]);
+    code = 1;
+    await assertRejects(
+      () => native.signOut!(signal),
+      Error,
+      `Could not sign out of ${native.name}.`,
+    );
+    await assertRejects(
+      () => profile.signOut!(signal),
+      Error,
+      "Could not sign out of Antigravity.",
+    );
+  });
+}

@@ -554,6 +554,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "providers.list",
     "providers.tools",
     "providers.tool.refresh",
+    "providers.tool.signOut",
     "providers.watch",
     "providers.start",
     "providers.status",
@@ -616,7 +617,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     }
     assertEquals(counts, {
       read: 54,
-      native: 33,
+      native: 34,
       local: 39,
       "prepared-local": 13,
       lease: 3,

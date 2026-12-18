@@ -18,6 +18,7 @@ export interface ExternalProviderSource {
   toolID?: string;
   reason?: string;
   signIn?: boolean;
+  signOut?: boolean;
 }
 
 export interface ExternalToolRow {
@@ -30,6 +31,7 @@ export interface ExternalToolsCapability {
   list(): ExternalToolRow[];
   refresh(id: string): void;
   launch(id: string): SignInTerminalLaunch | undefined;
+  signOut?(id: string, signal?: AbortSignal): Promise<void>;
 }
 
 export type ToolSignIn = { kind: "tool"; toolID: string };
@@ -176,6 +178,10 @@ export interface ProviderRpcMethods {
     params: ProviderInstanceSelector & { toolID: string };
     result: null;
   };
+  "providers.tool.signOut": {
+    params: ProviderDialogTarget & { toolID: string };
+    result: null;
+  };
   "providers.status": { params: { id: string }; result: ProviderAttemptState };
   "providers.complete": { params: { id: string; code: string }; result: null };
   "providers.cancel": { params: { id: string }; result: null };
@@ -197,6 +203,12 @@ export const providerRequestMetadata: Readonly<
     kind: "read",
     pending: "Checking sign-in",
     presentation: "feature-owned",
+  },
+  "providers.tool.signOut": {
+    kind: "mutation",
+    pending: "Signing out",
+    presentation: "feature-owned",
+    privatePayload: true,
   },
   "providers.list": {
     kind: "read",

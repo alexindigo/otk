@@ -1,14 +1,135 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertStrictEquals } from "@std/assert";
-import type { ProviderIntegration } from "@otk/protocol";
+import type {
+  ExternalProviderSource,
+  ExternalToolRow,
+  ProviderIntegration,
+} from "@otk/protocol";
 import {
   operationFailureNote,
   type OperationReport,
 } from "../failure-features.ts";
 import { RequestFailure } from "../failures.ts";
-import { createProviderControls, externalProviderView } from "../providers.ts";
+import {
+  createProviderControls,
+  externalProviderView,
+  externalToolMenuActions,
+} from "../providers.ts";
 import { Rpc } from "../rpc.ts";
 import { createState } from "../state.ts";
+
+Deno.test("only tools that can sign out and are signed in offer account actions", () => {
+  const source: ExternalProviderSource = {
+    description: "Fixture tool",
+    state: "signed-in",
+    signOut: true,
+    signIn: true,
+  };
+  assertEquals(externalToolMenuActions(source), {
+    signOut: true,
+    switchAccount: true,
+  });
+  assertEquals(externalToolMenuActions({ ...source, signIn: undefined }), {
+    signOut: true,
+    switchAccount: false,
+  });
+  for (
+    const unavailable of [
+      undefined,
+      { ...source, signOut: false },
+      { ...source, state: "checking", lastGood: "signed-in" },
+      { ...source, state: "unavailable", lastGood: "signed-in" },
+      { ...source, state: "signed-out" },
+      { ...source, state: "sign-in-needed" },
+    ] satisfies (ExternalProviderSource | undefined)[]
+  ) {
+    assertEquals(externalToolMenuActions(unavailable), {
+      signOut: false,
+      switchAccount: false,
+    });
+  }
+});
+
+Deno.test("sign out uses its pinned dialog and waits for the latest tools readback", async () => {
+  const rpc = new Rpc(() => {});
+  const scope = {
+    instance: "test",
+    generation: "generation",
+    principal: "view",
+  };
+  const requests: unknown[] = [];
+  const first = Promise.withResolvers<ExternalToolRow[]>();
+  const latest = Promise.withResolvers<ExternalToolRow[]>();
+  const reading = Promise.withResolvers<void>();
+  const reports: OperationReport[] = [];
+  let reads = 0;
+  let rejected = false;
+  Object.assign(rpc, {
+    call(method: string, params: unknown) {
+      if (method === "providers.tools") {
+        if (++reads === 1) {
+          reading.resolve();
+          return first.promise;
+        }
+        return latest.promise;
+      }
+      requests.push({ method, params });
+      return rejected
+        ? Promise.reject(new Error("refused"))
+        : Promise.resolve(null);
+    },
+  });
+  const controls = createProviderControls(rpc, createState, scope, {
+    externalTools: true,
+    report: (report) => {
+      reports.push(report);
+    },
+  });
+  const tools = controls.tools();
+  let complete = false;
+  const result = controls.signOutTool("tool", "Fixture", tools.refresh).then(
+    (ok) => {
+      complete = true;
+      return ok;
+    },
+  );
+  await reading.promise;
+  assertEquals(controls.toolSignOutPending("tool"), true);
+  assertEquals(controls.toolSignOutPending("other"), false);
+  assertEquals(
+    await controls.signOutTool("tool", "Fixture", tools.refresh),
+    false,
+  );
+  const watch = tools.refresh();
+  first.resolve([]);
+  await Promise.resolve();
+  assertEquals(complete, false);
+  const signedOut: ExternalToolRow = {
+    id: "tool",
+    name: "Fixture",
+    source: { description: "Fixture", state: "signed-out" },
+  };
+  latest.resolve([signedOut]);
+  assertEquals(await result, true);
+  assertEquals(controls.toolSignOutPending("tool"), false);
+  assertEquals(tools.state.rows, [signedOut]);
+  await watch;
+  assertEquals(requests, [{
+    method: "providers.tool.signOut",
+    params: { ...scope, toolID: "tool" },
+  }]);
+  assertEquals(reports, []);
+  rejected = true;
+  assertEquals(
+    await controls.signOutTool("tool", "Fixture", tools.refresh),
+    false,
+  );
+  assertEquals(reads, 2);
+  assertEquals(reports.length, 1);
+  assertEquals(reports[0].facts?.action, "providers.tool.signOut");
+  assertEquals(reports[0].facts?.target?.label, "Fixture");
+  tools.dispose();
+});
 
 Deno.test("container sign-in completes by connecting after the source reports signed in", async () => {
   const external = {

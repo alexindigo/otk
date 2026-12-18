@@ -33,8 +33,10 @@ function providerMethod(
       id: fact.id,
       label,
       fields,
-      source: source && {
+      source: source && omitUndefined({
         ...source,
+        // This host does not expose the place's external-tools capability.
+        signOut: undefined,
         state: state === "checking"
           ? "checking"
           : state === "signed-in"
@@ -49,7 +51,7 @@ function providerMethod(
           : lastGood === "signed-out"
           ? "signed-out"
           : undefined,
-      },
+      }),
     });
   }
   return {

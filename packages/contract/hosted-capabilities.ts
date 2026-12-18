@@ -154,6 +154,7 @@ export interface ProviderMethodFact {
     toolID?: string;
     reason?: string;
     signIn?: boolean;
+    signOut?: boolean;
   };
 }
 /** Draft 9 A6 row 10. @implementedBy adapter */
