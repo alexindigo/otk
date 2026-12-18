@@ -4,12 +4,19 @@ import type {
   ContentSession,
   HierarchySession,
   RpcParams,
+  RpcResult,
   TaskCreateCorrelation,
 } from "@otk/protocol";
-import type { Requests, Seen, StoreWrite, Tasks } from "@otk/store";
+import type {
+  PermissionStore,
+  Requests,
+  Seen,
+  StoreWrite,
+  Tasks,
+} from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import { localWrite, nativeExecution } from "../requests/policies.ts";
-import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
+import type { RpcContext, RpcRegistry, SessionTarget } from "../ws/registry.ts";
 import { object, text } from "../ws/params.ts";
 import { projectPath } from "./project-scan.ts";
 import { pendingTaskCreate, placedTaskCreate } from "./inbox-receipts.ts";
@@ -19,6 +26,10 @@ import {
   decodeCreatedSession,
   encodeCreatedSession,
 } from "./session-receipts.ts";
+import {
+  applyInitialSessionAuto,
+  createdSessionApproval,
+} from "./approvals.ts";
 
 const CORRELATION_KEY_PATTERN = /^[0-9a-f-]{36}$/;
 
@@ -69,6 +80,7 @@ export function taskCreate(
     ids: string[],
     roots: string[],
   ) => import("@otk/protocol").TaskProjectionReceipt,
+  permissions?: PermissionStore,
 ) {
   const reservations = new Set(requests?.taskCreateReservations());
   const pending = (root: HierarchySession): boolean => {
@@ -221,11 +233,13 @@ export function taskCreate(
                   state: "complete",
                   result: place(
                     { ...ctx, execution },
+                    target,
                     record.scope_resource ?? undefined,
                     receipt.directory,
                     admitCreated(target, session),
                     receipt.name,
                     receipt.key,
+                    receipt.permissionAuto,
                   ),
                 };
               }
@@ -248,6 +262,15 @@ export function taskCreate(
           const correlationKey = parseCreateCorrelationKey(
             text(p, "correlationKey", true),
           );
+          const permissionAuto = p.permissionAuto;
+          if (
+            permissionAuto !== undefined && typeof permissionAuto !== "boolean"
+          ) {
+            throw new HarnessError(
+              "params",
+              "Expected a session approval choice",
+            );
+          }
           const waitFor = p.waitFor === undefined
             ? undefined
             : object(p.waitFor);
@@ -277,6 +300,7 @@ export function taskCreate(
             ...(instance === undefined ? {} : { instance }),
             ...(slot === undefined ? {} : { slot }),
             ...(correlationKey === undefined ? {} : { correlationKey }),
+            ...(permissionAuto === undefined ? {} : { permissionAuto }),
           };
           if (p.taskID !== undefined && p.directory === undefined) {
             return {
@@ -297,6 +321,12 @@ export function taskCreate(
           );
         },
         async handler(ctx, p) {
+          if (p.permissionAuto !== undefined && !permissions) {
+            throw new HarnessError(
+              "permission",
+              "Session approvals are unavailable",
+            );
+          }
           const taskID = "taskID" in p ? p.taskID : undefined;
           const before = "taskID" in p ? tasks.get(p.taskID) : undefined;
           const directory = "directory" in p ? p.directory : before!.directory;
@@ -341,15 +371,17 @@ export function taskCreate(
                 return task.sessions.includes(admitted.id);
               });
               if (existingTask) {
-                return { task: existingTask, session: admitted };
+                return creationResult(target, existingTask, admitted);
               }
               return place(
                 ctx,
+                target,
                 taskID,
                 directory,
                 admitted,
                 name,
                 p.correlationKey,
+                p.permissionAuto,
               );
             }
           }
@@ -358,7 +390,12 @@ export function taskCreate(
           const correlation: TaskCreateCorrelation = nativeID
             ? { kind: "identity", key: nativeID }
             : { kind: "marker", key: p.correlationKey ?? crypto.randomUUID() };
-          const receipt = { ...correlation, directory, name };
+          const receipt = {
+            ...correlation,
+            directory,
+            name,
+            permissionAuto: p.permissionAuto,
+          };
           await execution?.checkpoint(
             pendingTaskCreate.kind,
             pendingTaskCreate.encode(receipt),
@@ -385,20 +422,68 @@ export function taskCreate(
               confirmed: encodeCreatedSession(session),
             }),
           );
-          return place(ctx, taskID, directory, session, name, receipt.key);
+          return place(
+            ctx,
+            target,
+            taskID,
+            directory,
+            session,
+            name,
+            receipt.key,
+            receipt.permissionAuto,
+          );
         },
       });
+      function creationResult(
+        target: SessionTarget,
+        task: RpcResult<"tasks.createSession">["task"],
+        session: ContentSession,
+      ): RpcResult<"tasks.createSession"> {
+        if (!permissions) return { task, session };
+        const instance = target.sessionAdmission?.instanceID ??
+          (index.defaultInstance || "host");
+        return {
+          task,
+          session,
+          approval: createdSessionApproval(permissions, instance, session),
+        };
+      }
       function place(
         ctx: RpcContext,
+        target: SessionTarget,
         taskID: string | undefined,
         directory: string,
         session: ContentSession,
         name: string | undefined,
         key: string,
+        permissionAuto?: boolean,
       ) {
         const result = localWrite(
           ctx,
-          (tx) => placeSession(ctx, session, { taskID, directory, name }, tx),
+          (tx) => {
+            const { task } = placeSession(
+              ctx,
+              session,
+              { taskID, directory, name },
+              tx,
+            );
+            if (permissionAuto !== undefined) {
+              if (!permissions || index.getMetadata(session.id)?.deleted) {
+                throw new HarnessError(
+                  "permission",
+                  "Session approvals are unavailable",
+                );
+              }
+              applyInitialSessionAuto(
+                permissions,
+                target.sessionAdmission,
+                session.id,
+                permissionAuto,
+                tx,
+              );
+            }
+            return creationResult(target, task, session);
+          },
           placedTaskCreate,
         );
         reservations.delete(key);

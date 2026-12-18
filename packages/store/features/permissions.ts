@@ -108,9 +108,13 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
     return row === undefined ? undefined : !!row.enabled;
   }
   projectPolicy(instance: string, project: string): boolean {
-    return !!this.db.connection.prepare(
+    return this.projectChoice(instance, project) === true;
+  }
+  projectChoice(instance: string, project: string): boolean | undefined {
+    const row = this.db.connection.prepare(
       "SELECT enabled FROM permission_project WHERE instance=? AND project=?",
-    ).get(key(instance), key(project))?.enabled;
+    ).get(key(instance), key(project));
+    return row === undefined ? undefined : !!row.enabled;
   }
   policies(): {
     session: Map<string, boolean>;

@@ -117,6 +117,101 @@ const deferred = <T>() => {
   return { promise, resolve };
 };
 
+test("permission preview reads the placed native project without borrowing Host policy", async () => {
+  const db = new OtkDb(await fixture(), [
+    permissionMigrations,
+    sessionOwnersMigrations,
+  ], { busyms: 5000 });
+  const store = new PermissionStore(db);
+  const directory = "/owned";
+  const reads: string[] = [];
+  function harness(projectID: string): Harness {
+    const instance = backend({
+      listPermissions: () => Promise.resolve([]),
+      replyPermission: () => Promise.resolve(),
+    });
+    return {
+      ...instance,
+      capabilities: {
+        ...instance.capabilities,
+        projectEdit: {
+          read: (directory) => {
+            reads.push(projectID);
+            return Promise.resolve({
+              directory,
+              projectID,
+              values: { name: "", color: "", icon: "", startScript: "" },
+              fields: [],
+              colors: [],
+              hints: [],
+            });
+          },
+          prepare: () => Promise.reject(new Error("Read-only fixture")),
+        },
+      },
+    };
+  }
+  const host = harness("host-project"),
+    container = harness("container-project");
+  const instances = new InstanceRegistry(
+    { id: "host", kind: "test" },
+    host,
+    undefined,
+    true,
+  );
+  const peer = instances.add({ id: "container", kind: "test" }, container);
+  instances.default.connectionState = "connected";
+  peer.container = { status: "running" };
+  peer.connectionState = "connected";
+  let placement = "host";
+  const approvals = new PermissionFeature(
+    store,
+    new IndexStore(),
+    undefined,
+    instances,
+  );
+  const rpc = new RpcRegistry(host, db);
+  rpc.bindSessions(
+    instances,
+    new OwnershipMap(new SessionOwners(db), () => {}),
+    { resolve: () => placement },
+  );
+  approvals.register(rpc);
+  try {
+    store.setProject("host", "host-project", true);
+    store.setProject("host", "container-project", true);
+    store.setProject("container", "container-project", false);
+    assertEquals(await rpc.dispatch("permission.preview", { directory }), {
+      ready: true,
+      effective: true,
+      projectEnabled: true,
+    });
+    assertEquals(
+      await rpc.dispatch("permission.preview", {
+        directory,
+        instance: "container",
+      }),
+      { ready: true, effective: false, projectEnabled: false },
+    );
+    peer.container = { status: "stopped" };
+    placement = "container";
+    const unresolved = await rpc.dispatch("permission.preview", {
+      directory,
+    }) as {
+      ready: boolean;
+      effective: boolean;
+      projectEnabled: boolean | null;
+    };
+    assertEquals(unresolved.ready, false);
+    assertEquals(unresolved.effective, false);
+    assertEquals(unresolved.projectEnabled, null);
+    assertEquals(reads, ["host-project", "container-project"]);
+  } finally {
+    approvals.close();
+    db.close();
+  }
+});
+
 test("approval attention distinguishes inherited auto policy waiting from a human ask", async () => {
   const db = new OtkDb(await fixture(), [permissionMigrations], {
     busyms: 5000,

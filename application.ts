@@ -317,6 +317,7 @@ export async function startApplication(
       refresh: () => holder.refresh(),
       sign: (key, data, flags) => holder.sign(key, data, flags),
     });
+    const permissionStore = new PermissionStore(store);
     const inbox = new InboxFeature(
       {
         projects: new Projects(store),
@@ -325,6 +326,7 @@ export async function startApplication(
         signingPeers,
         tasks,
         seen,
+        permissions: permissionStore,
         finishes: new Finishes(store),
         templates: new ProjectTemplates(store),
         checkouts: new Checkouts(store),
@@ -613,7 +615,6 @@ export async function startApplication(
     if (catalogs) sources.push(catalogs);
     registerResources(rpc);
     const runtimes = [...instances.values()];
-    const permissionStore = new PermissionStore(store);
     const approvals = instances.expandable || runtimes.some((owner) =>
         owner.harness.capabilities.permissions
       )

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { HarnessError } from "@otk/harness";
 import {
   OtkDb,
+  permissionMigrations,
+  PermissionStore,
   Seen,
   seenMigrations,
   SessionOwners,
@@ -10,7 +12,7 @@ import {
   Tasks,
   tasksMigrations,
 } from "@otk/store";
-import { OperationFailure } from "@otk/protocol";
+import { OperationFailure, type ReceiptData } from "@otk/protocol";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
@@ -23,6 +25,7 @@ import {
 import { fixture } from "./support.ts";
 import { test } from "../../support/resources.ts";
 import { stub } from "./rpc_test.ts";
+import type { RequestExecution } from "../../../core/requests/types.ts";
 
 Deno.test("parseCreateCorrelationKey validates UUID markers and normalizes casing", () => {
   const key = "11111111-2222-3333-4444-555555555555";
@@ -212,6 +215,128 @@ test("tasks.createSession reuses marker-correlated sessions idempotently and for
     );
     assertEquals(createCalls, 1);
   } finally {
+    db.close();
+  }
+});
+
+test("tasks.createSession commits each permission choice and recovers without resetting a live edit", async () => {
+  const db = new OtkDb(await fixture(), [
+    tasksMigrations,
+    seenMigrations,
+    permissionMigrations,
+  ], { busyms: 5000 });
+  const directory = "/workspace/project";
+  const tasks = new Tasks(db);
+  const permissions = new PermissionStore(db);
+  permissions.setProject("host", "p", true);
+  const published: { id: string; placed: boolean }[] = [];
+  const stop = permissions.listen((change) => {
+    if (change.kind === "policy" && change.scope === "session") {
+      published.push({
+        id: change.id,
+        placed: tasks.list().some((task) => task.sessions.includes(change.id)),
+      });
+    }
+  });
+  const harness = stub();
+  let creates = 0;
+  harness.core.createSession = (input) =>
+    Promise.resolve({
+      id: `tstv1-created-${++creates}`,
+      directory: input.directory,
+      title: "Created",
+      projectID: "p",
+      archived: false,
+      time: { created: 1, updated: 1 },
+    });
+  const rpc = new RpcRegistry(harness, db);
+  taskCreate(
+    tasks,
+    new Seen(db),
+    new IndexStore(),
+    () => "local",
+    () => {},
+    undefined,
+    undefined,
+    permissions,
+  ).register(rpc);
+  const policy = rpc.policy("tasks.createSession")!;
+  let checkpoint: ReceiptData | undefined;
+  let completion: ReceiptData | undefined;
+  let interrupted = false;
+  const execution: RequestExecution = {
+    key: { clientID: "test", key: "test", window: "test" },
+    signal: new AbortController().signal,
+    progress() {},
+    beforeEffect: () => Promise.resolve(),
+    checkpoint(_kind, receipt) {
+      checkpoint = receipt;
+      return Promise.resolve();
+    },
+    local(run, encode) {
+      return db.write((tx) => {
+        const result = run(tx), receipt = encode(result);
+        if (interrupted) throw new Error("Interrupted local transaction");
+        completion = receipt;
+        return result;
+      });
+    },
+  };
+  function recover(receipt: ReceiptData) {
+    return policy.recover(
+      rpc.context,
+      {
+        receipt_kind: receipt.kind,
+        receipt_json: JSON.stringify(receipt.value),
+      } as Parameters<typeof policy.recover>[1],
+      execution,
+    );
+  }
+  try {
+    for (const choice of [true, false, undefined]) {
+      const result = await rpc.prepare("tasks.createSession", {
+        directory,
+        permissionAuto: choice,
+      }).run(execution) as import("@otk/protocol").RpcResult<
+        "tasks.createSession"
+      >;
+      assertEquals(permissions.sessionPolicy(result.session.id), choice);
+      assertEquals(result.approval, {
+        selected: choice ?? null,
+        effective: choice ?? true,
+        projectEnabled: true,
+      });
+    }
+    interrupted = true;
+    await assertRejects(
+      () =>
+        rpc.prepare("tasks.createSession", {
+          directory,
+          permissionAuto: true,
+        }).run(execution),
+      Error,
+      "Interrupted local transaction",
+    );
+    const recoveredID = "tstv1-created-4";
+    assertEquals(permissions.sessionPolicy(recoveredID), undefined);
+    assert(!tasks.list().some((task) => task.sessions.includes(recoveredID)));
+    assertEquals(published, [
+      { id: "tstv1-created-1", placed: true },
+      { id: "tstv1-created-2", placed: true },
+    ]);
+    assert(checkpoint);
+    interrupted = false;
+    assertEquals((await recover(checkpoint)).state, "complete");
+    assertEquals(permissions.sessionPolicy(recoveredID), true);
+    assert(tasks.list().some((task) => task.sessions.includes(recoveredID)));
+    assertEquals(published.at(-1), { id: recoveredID, placed: true });
+    assert(completion);
+    permissions.setAuto(recoveredID, false);
+    assertEquals((await recover(completion)).state, "complete");
+    assertEquals(permissions.sessionPolicy(recoveredID), false);
+    assertEquals(creates, 4);
+  } finally {
+    stop();
     db.close();
   }
 });
