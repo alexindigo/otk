@@ -18,7 +18,12 @@ import {
   targetSocketName,
   writeBrokerMetadata,
 } from "@otk/targets";
-import type { TargetsFeature } from "./targets.ts";
+import {
+  isOperationAllowed,
+  type ResolvedCallerTarget,
+  type TargetBrokerOperation,
+  type TargetsFeature,
+} from "./targets.ts";
 
 /** Maximum concurrent in-flight broker jobs per container lease. */
 export const DEFAULT_MAX_JOBS_PER_LEASE = 32;
@@ -39,7 +44,9 @@ export type TargetJobOperation =
   | "pull"
   | "start"
   | "stop"
-  | "snapshot";
+  | "snapshot"
+  | "fork"
+  | "destroy";
 
 export interface TargetBrokerProfile {
   readonly scope: TargetScope;
@@ -67,6 +74,7 @@ export interface ActiveTargetJob {
   readonly leaseID: string;
   readonly scope: TargetScope;
   readonly targetID: string;
+  readonly poolID?: string;
   readonly operation: TargetJobOperation;
   readonly abort: AbortController;
 }
@@ -245,6 +253,44 @@ function errorResponse(
   );
 }
 
+function cancelledResponse(): Response {
+  return errorResponse("Target operation cancelled", 499, "cancelled");
+}
+
+/** Cancel the underlying stream as well as the local read when a tracked job ends. */
+async function readJobRequestBody(
+  request: Request,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  const reader = request.body?.getReader();
+  if (!reader) return signal.aborted ? undefined : "";
+  const cancelRead = () => {
+    // A pending read settles on cancel even if the source's cleanup takes longer.
+    void reader.cancel(signal.reason).catch(() => {});
+  };
+  const decoder = new TextDecoder();
+  let text = "";
+  signal.addEventListener("abort", cancelRead, { once: true });
+  try {
+    if (signal.aborted) {
+      cancelRead();
+      return undefined;
+    }
+    while (true) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) return undefined;
+      if (done) return text + decoder.decode();
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch (error) {
+    if (signal.aborted) return undefined;
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", cancelRead);
+    reader.releaseLock();
+  }
+}
+
 function decodeSegment(segment: string): string | undefined {
   try {
     return decodeURIComponent(segment);
@@ -253,37 +299,86 @@ function decodeSegment(segment: string): string | undefined {
   }
 }
 
-function resolveGranted(
+function resolveTargetForOperation(
   feature: TargetsFeature,
   scope: TargetScope,
   targetID: string,
+  operation: TargetBrokerOperation,
   onError: (context: string, error: unknown) => void,
 ):
   | {
     readonly ok: true;
-    readonly target: TargetRecord;
-    readonly provider: TargetProvider;
+    readonly resolved: ResolvedCallerTarget;
   }
   | { readonly ok: false; readonly response: Response } {
-  const target = feature.getTarget(targetID);
-  if (!target || !feature.isGrantedLive(scope, targetID)) {
+  const result = feature.resolveForCaller(scope, targetID);
+  if (!result.ok) {
+    if (result.reason === "unavailable") {
+      onError(
+        `provider-unavailable:${targetID}`,
+        new Error(`Target provider unavailable: ${result.providerKind}`),
+      );
+      return {
+        ok: false,
+        response: errorResponse("Target unavailable", 503, "unavailable"),
+      };
+    }
     return {
       ok: false,
       response: errorResponse("Target not found", 404, "not_found"),
     };
   }
-  const provider = feature.provider(target.provider);
-  if (!provider) {
-    onError(
-      `provider-unavailable:${targetID}`,
-      new Error(`Target provider unavailable: ${target.provider}`),
-    );
+  if (!isOperationAllowed(result.resolved.kind, operation)) {
+    if (operation === "destroy") {
+      if (result.resolved.kind === "static") {
+        return {
+          ok: false,
+          response: errorResponse(
+            "Static targets cannot be destroyed",
+            403,
+            "cannot_destroy_static",
+          ),
+        };
+      }
+      return {
+        ok: false,
+        response: errorResponse(
+          "Pool targets cannot be destroyed",
+          403,
+          "cannot_destroy_pool",
+        ),
+      };
+    }
+    if (operation === "fork") {
+      return {
+        ok: false,
+        response: errorResponse(
+          "Target does not support fork",
+          403,
+          "mode_not_supported",
+        ),
+      };
+    }
+    if (result.resolved.kind === "pool") {
+      return {
+        ok: false,
+        response: errorResponse(
+          "Pool targets only support fork; fork an instance first",
+          403,
+          "pool_operation_forbidden",
+        ),
+      };
+    }
     return {
       ok: false,
-      response: errorResponse("Target unavailable", 503, "unavailable"),
+      response: errorResponse(
+        "Operation not allowed for this target",
+        403,
+        "operation_forbidden",
+      ),
     };
   }
-  return { ok: true, target, provider };
+  return { ok: true, resolved: result.resolved };
 }
 
 function registerJob(
@@ -293,6 +388,7 @@ function registerJob(
   operation: TargetJobOperation,
   requestSignal: AbortSignal,
   maxJobsPerLease: number,
+  poolID?: string,
 ):
   | {
     readonly ok: true;
@@ -323,6 +419,7 @@ function registerJob(
     leaseID: caller.leaseID,
     scope: caller.scope,
     targetID,
+    ...(poolID ? { poolID } : {}),
     operation,
     abort,
   };
@@ -560,6 +657,7 @@ async function runTrackedJob(
   context: string,
   onError: (context: string, error: unknown) => void,
   fn: (job: ActiveTargetJob) => Promise<Response>,
+  poolID?: string,
 ): Promise<Response> {
   const tracked = registerJob(
     activeJobs,
@@ -568,6 +666,7 @@ async function runTrackedJob(
     operation,
     requestSignal,
     maxJobsPerLease,
+    poolID,
   );
   if (!tracked.ok) return tracked.response;
   try {
@@ -641,12 +740,24 @@ export async function answerTargetBrokerRequest(
 
   if (request.method === "GET" && path === "/targets") {
     const granted = feature.targetsForScope(scope);
-    const items = await mapBoundedConcurrency(
+    const forks = feature.readyForksForScope(scope);
+    const staticAndPoolItems = await mapBoundedConcurrency(
       granted,
       statusConcurrency,
       async (target) => {
         const provider = feature.provider(target.provider);
         const workspace = provider?.workspaceOf(target.config) ?? "";
+        const mode = target.mode === "pool" ? "pool" : "static";
+        if (mode === "pool") {
+          return {
+            id: target.id,
+            label: target.label,
+            mode,
+            state: "pool",
+            workspace,
+            capabilities: target.capabilities,
+          };
+        }
         const state = await probeTargetState(target, provider, {
           signal: request.signal,
           timeoutMs: statusProbeTimeoutMs,
@@ -656,13 +767,38 @@ export async function answerTargetBrokerRequest(
         return {
           id: target.id,
           label: target.label,
+          mode,
           state,
           workspace,
           capabilities: target.capabilities,
         };
       },
     );
-    return jsonResponse({ targets: items });
+    const forkItems = await mapBoundedConcurrency(
+      forks,
+      statusConcurrency,
+      async ({ fork, target }) => {
+        const provider = feature.provider(target.provider);
+        const workspace = provider?.workspaceOf(target.config) ?? "";
+        const state = await probeTargetState(target, provider, {
+          signal: request.signal,
+          timeoutMs: statusProbeTimeoutMs,
+          cache: statusCache,
+          onError,
+        });
+        return {
+          id: fork.id,
+          label: fork.label,
+          mode: "fork",
+          poolID: fork.poolID,
+          ttlExpiresAt: fork.ttlExpiresAt,
+          state,
+          workspace,
+          capabilities: target.capabilities,
+        };
+      },
+    );
+    return jsonResponse({ targets: [...staticAndPoolItems, ...forkItems] });
   }
 
   const parts = path.split("/").filter(Boolean);
@@ -683,6 +819,48 @@ export async function answerTargetBrokerRequest(
     return jsonResponse({ cancelled: true });
   }
 
+  if (
+    request.method === "DELETE" && parts[0] === "targets" && parts.length === 2
+  ) {
+    const targetID = decodeSegment(parts[1]);
+    if (!targetID) {
+      return errorResponse("Invalid target ID", 400, "invalid_request");
+    }
+    const admitted = resolveTargetForOperation(
+      feature,
+      scope,
+      targetID,
+      "destroy",
+      onError,
+    );
+    if (!admitted.ok) return admitted.response;
+    return await runTrackedJob(
+      activeJobs,
+      caller,
+      targetID,
+      "destroy",
+      request.signal,
+      maxJobsPerLease,
+      `destroy:${targetID}`,
+      onError,
+      async (job) => {
+        const fresh = resolveTargetForOperation(
+          feature,
+          scope,
+          targetID,
+          "destroy",
+          onError,
+        );
+        if (!fresh.ok) return fresh.response;
+        if (job.abort.signal.aborted) return cancelledResponse();
+        await feature.destroyFork(targetID, { signal: job.abort.signal });
+        statusCache?.delete(targetID);
+        return jsonResponse({ id: targetID, destroyed: true });
+      },
+      admitted.resolved.poolID,
+    );
+  }
+
   if (parts[0] !== "targets" || parts.length < 3) {
     return errorResponse(
       "Unknown compute target broker route",
@@ -694,9 +872,6 @@ export async function answerTargetBrokerRequest(
   if (!targetID) {
     return errorResponse("Invalid target ID", 400, "invalid_request");
   }
-
-  const admitted = resolveGranted(feature, scope, targetID, onError);
-  if (!admitted.ok) return admitted.response;
   const action = parts[2];
 
   const handleError = (context: string, error: unknown): Response => {
@@ -705,15 +880,125 @@ export async function answerTargetBrokerRequest(
     return errorResponse(safe.safeMessage, safe.status, safe.code);
   };
 
+  const cancelledBody = (operation: TargetBrokerOperation): Response => {
+    const fresh = resolveTargetForOperation(
+      feature,
+      scope,
+      targetID,
+      operation,
+      onError,
+    );
+    return fresh.ok ? cancelledResponse() : fresh.response;
+  };
+
+  if (request.method === "POST" && action === "fork" && parts.length === 3) {
+    const admitted = resolveTargetForOperation(
+      feature,
+      scope,
+      targetID,
+      "fork",
+      onError,
+    );
+    if (!admitted.ok) return admitted.response;
+    return await runTrackedJob(
+      activeJobs,
+      caller,
+      targetID,
+      "fork",
+      request.signal,
+      maxJobsPerLease,
+      `fork:${targetID}`,
+      onError,
+      async (job) => {
+        let body: Record<string, unknown> = {};
+        const rawText = await readJobRequestBody(request, job.abort.signal);
+        if (rawText === undefined) return cancelledBody("fork");
+        if (rawText.trim()) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(rawText);
+          } catch {
+            return errorResponse(
+              "Expected JSON body for fork",
+              400,
+              "invalid_request",
+            );
+          }
+          if (
+            typeof parsed !== "object" || parsed === null ||
+            Array.isArray(parsed)
+          ) {
+            return errorResponse(
+              "Expected JSON object for fork",
+              400,
+              "invalid_request",
+            );
+          }
+          body = parsed as Record<string, unknown>;
+        }
+        if (body.name !== undefined && typeof body.name !== "string") {
+          return errorResponse(
+            "fork name must be a string",
+            400,
+            "invalid_request",
+          );
+        }
+        if (
+          body.ttlHours !== undefined &&
+          (typeof body.ttlHours !== "number" ||
+            !Number.isFinite(body.ttlHours) || body.ttlHours <= 0)
+        ) {
+          return errorResponse(
+            "ttlHours must be a positive number",
+            400,
+            "invalid_request",
+          );
+        }
+        // Re-check live grant and pool mode after awaiting request body.
+        const fresh = resolveTargetForOperation(
+          feature,
+          scope,
+          targetID,
+          "fork",
+          onError,
+        );
+        if (!fresh.ok) return fresh.response;
+        if (job.abort.signal.aborted) return cancelledResponse();
+        const created = await feature.forkFromPool(scope, targetID, {
+          name: body.name,
+          ttlHours: body.ttlHours,
+          signal: job.abort.signal,
+        });
+        return jsonResponse({
+          id: created.fork.id,
+          poolID: created.fork.poolID,
+          label: created.fork.label,
+          state: created.fork.state,
+          workspace: created.workspace,
+          ttlExpiresAt: created.fork.ttlExpiresAt,
+        }, 201);
+      },
+      admitted.resolved.poolID,
+    );
+  }
+
   if (request.method === "GET" && action === "status" && parts.length === 3) {
+    const admitted = resolveTargetForOperation(
+      feature,
+      scope,
+      targetID,
+      "status",
+      onError,
+    );
+    if (!admitted.ok) return admitted.response;
     try {
-      const status = await admitted.provider.status(
-        admitted.target,
+      const status = await admitted.resolved.provider.status(
+        admitted.resolved.target,
         request.signal,
       );
       statusCache?.set(
-        admitted.target.id,
-        admitted.target.revision,
+        admitted.resolved.target.id,
+        admitted.resolved.target.revision,
         status.state,
       );
       return jsonResponse({
@@ -728,6 +1013,14 @@ export async function answerTargetBrokerRequest(
   }
 
   if (request.method === "POST" && action === "start" && parts.length === 3) {
+    const admitted = resolveTargetForOperation(
+      feature,
+      scope,
+      targetID,
+      "start",
+      onError,
+    );
+    if (!admitted.ok) return admitted.response;
     return await runTrackedJob(
       activeJobs,
       caller,
@@ -738,10 +1031,17 @@ export async function answerTargetBrokerRequest(
       `start:${targetID}`,
       onError,
       async (job) => {
-        const fresh = resolveGranted(feature, scope, targetID, onError);
+        const fresh = resolveTargetForOperation(
+          feature,
+          scope,
+          targetID,
+          "start",
+          onError,
+        );
         if (!fresh.ok) return fresh.response;
         if (
-          !fresh.target.capabilities.lifecycle?.start || !fresh.provider.start
+          !fresh.resolved.target.capabilities.lifecycle?.start ||
+          !fresh.resolved.provider.start
         ) {
           return errorResponse(
             "Target start capability is not enabled",
@@ -749,14 +1049,26 @@ export async function answerTargetBrokerRequest(
             "capability_disabled",
           );
         }
-        await fresh.provider.start(fresh.target, job.abort.signal);
+        await fresh.resolved.provider.start(
+          fresh.resolved.target,
+          job.abort.signal,
+        );
         statusCache?.delete(targetID);
         return jsonResponse({ ok: true });
       },
+      admitted.resolved.poolID,
     );
   }
 
   if (request.method === "POST" && action === "stop" && parts.length === 3) {
+    const admitted = resolveTargetForOperation(
+      feature,
+      scope,
+      targetID,
+      "stop",
+      onError,
+    );
+    if (!admitted.ok) return admitted.response;
     return await runTrackedJob(
       activeJobs,
       caller,
@@ -767,10 +1079,17 @@ export async function answerTargetBrokerRequest(
       `stop:${targetID}`,
       onError,
       async (job) => {
-        const fresh = resolveGranted(feature, scope, targetID, onError);
+        const fresh = resolveTargetForOperation(
+          feature,
+          scope,
+          targetID,
+          "stop",
+          onError,
+        );
         if (!fresh.ok) return fresh.response;
         if (
-          !fresh.target.capabilities.lifecycle?.stop || !fresh.provider.stop
+          !fresh.resolved.target.capabilities.lifecycle?.stop ||
+          !fresh.resolved.provider.stop
         ) {
           return errorResponse(
             "Target stop capability is not enabled",
@@ -778,14 +1097,26 @@ export async function answerTargetBrokerRequest(
             "capability_disabled",
           );
         }
-        await fresh.provider.stop(fresh.target, job.abort.signal);
+        await fresh.resolved.provider.stop(
+          fresh.resolved.target,
+          job.abort.signal,
+        );
         statusCache?.delete(targetID);
         return jsonResponse({ ok: true });
       },
+      admitted.resolved.poolID,
     );
   }
 
   if (request.method === "POST" && action === "exec" && parts.length === 3) {
+    const admitted = resolveTargetForOperation(
+      feature,
+      scope,
+      targetID,
+      "exec",
+      onError,
+    );
+    if (!admitted.ok) return admitted.response;
     const tracked = registerJob(
       activeJobs,
       caller,
@@ -793,13 +1124,19 @@ export async function answerTargetBrokerRequest(
       "exec",
       request.signal,
       maxJobsPerLease,
+      admitted.resolved.poolID,
     );
     if (!tracked.ok) return tracked.response;
     let handoff = false;
     try {
       let body: Record<string, unknown>;
       try {
-        body = await request.json() as Record<string, unknown>;
+        const rawText = await readJobRequestBody(
+          request,
+          tracked.job.abort.signal,
+        );
+        if (rawText === undefined) return cancelledBody("exec");
+        body = JSON.parse(rawText) as Record<string, unknown>;
       } catch {
         return errorResponse(
           "Expected JSON body for exec",
@@ -850,16 +1187,16 @@ export async function answerTargetBrokerRequest(
         }
       }
       // Re-check live grant after awaiting the request body.
-      const fresh = resolveGranted(feature, scope, targetID, onError);
+      const fresh = resolveTargetForOperation(
+        feature,
+        scope,
+        targetID,
+        "exec",
+        onError,
+      );
       if (!fresh.ok) return fresh.response;
-      if (tracked.job.abort.signal.aborted) {
-        return errorResponse(
-          "Target operation cancelled",
-          499,
-          "cancelled",
-        );
-      }
-      const iterable = fresh.provider.exec(fresh.target, {
+      if (tracked.job.abort.signal.aborted) return cancelledResponse();
+      const iterable = fresh.resolved.provider.exec(fresh.resolved.target, {
         argv: body.argv,
         cwd,
         env,
@@ -886,6 +1223,14 @@ export async function answerTargetBrokerRequest(
   }
 
   if (request.method === "POST" && action === "sync" && parts.length === 3) {
+    const admitted = resolveTargetForOperation(
+      feature,
+      scope,
+      targetID,
+      "sync",
+      onError,
+    );
+    if (!admitted.ok) return admitted.response;
     if (!request.body) {
       return errorResponse(
         "sync requires a tar request body",
@@ -914,17 +1259,24 @@ export async function answerTargetBrokerRequest(
       "sync",
       request.signal,
       maxJobsPerLease,
+      admitted.resolved.poolID,
     );
     if (!tracked.ok) return tracked.response;
     try {
-      const fresh = resolveGranted(feature, scope, targetID, onError);
+      const fresh = resolveTargetForOperation(
+        feature,
+        scope,
+        targetID,
+        "sync",
+        onError,
+      );
       if (!fresh.ok) return fresh.response;
       const subdir = url.searchParams.get("subdir") || undefined;
       const bounded = createBoundedByteStream(
         request.body,
         defaultSyncMaxBytes,
       );
-      const result = await fresh.provider.sync(fresh.target, {
+      const result = await fresh.resolved.provider.sync(fresh.resolved.target, {
         subdir,
         stream: bounded,
         maxBytes: defaultSyncMaxBytes,
@@ -939,6 +1291,14 @@ export async function answerTargetBrokerRequest(
   }
 
   if (request.method === "GET" && action === "pull" && parts.length === 3) {
+    const admitted = resolveTargetForOperation(
+      feature,
+      scope,
+      targetID,
+      "pull",
+      onError,
+    );
+    if (!admitted.ok) return admitted.response;
     const remotePath = url.searchParams.get("path");
     if (!remotePath) {
       return errorResponse(
@@ -954,13 +1314,20 @@ export async function answerTargetBrokerRequest(
       "pull",
       request.signal,
       maxJobsPerLease,
+      admitted.resolved.poolID,
     );
     if (!tracked.ok) return tracked.response;
     let handoff = false;
     try {
-      const fresh = resolveGranted(feature, scope, targetID, onError);
+      const fresh = resolveTargetForOperation(
+        feature,
+        scope,
+        targetID,
+        "pull",
+        onError,
+      );
       if (!fresh.ok) return fresh.response;
-      const iterable = fresh.provider.pull(fresh.target, {
+      const iterable = fresh.resolved.provider.pull(fresh.resolved.target, {
         path: remotePath,
         signal: tracked.job.abort.signal,
       });
@@ -983,6 +1350,15 @@ export async function answerTargetBrokerRequest(
   }
 
   if (action === "snapshots") {
+    const admitted = resolveTargetForOperation(
+      feature,
+      scope,
+      targetID,
+      "snapshot",
+      onError,
+    );
+    if (!admitted.ok) return admitted.response;
+
     if (request.method === "GET" && parts.length === 3) {
       return await runTrackedJob(
         activeJobs,
@@ -994,20 +1370,27 @@ export async function answerTargetBrokerRequest(
         `snapshot-list:${targetID}`,
         onError,
         async (job) => {
-          const fresh = resolveGranted(feature, scope, targetID, onError);
+          const fresh = resolveTargetForOperation(
+            feature,
+            scope,
+            targetID,
+            "snapshot",
+            onError,
+          );
           if (!fresh.ok) return fresh.response;
           const denied = requireSnapshotCapability(
-            fresh.target,
-            fresh.provider,
+            fresh.resolved.target,
+            fresh.resolved.provider,
             "list",
           );
           if (denied) return denied;
-          const snapshots = await fresh.provider.snapshots!.list(
-            fresh.target,
+          const snapshots = await fresh.resolved.provider.snapshots!.list(
+            fresh.resolved.target,
             job.abort.signal,
           );
           return jsonResponse({ snapshots });
         },
+        admitted.resolved.poolID,
       );
     }
 
@@ -1022,10 +1405,15 @@ export async function answerTargetBrokerRequest(
         `snapshot-create:${targetID}`,
         onError,
         async (job) => {
-          const body = await request.json().catch(() => ({})) as Record<
-            string,
-            unknown
-          >;
+          let body: Record<string, unknown> = {};
+          const rawText = await readJobRequestBody(request, job.abort.signal)
+            .catch(() => "");
+          if (rawText === undefined) return cancelledBody("snapshot");
+          try {
+            body = JSON.parse(rawText) as Record<string, unknown>;
+          } catch {
+            // An unreadable or malformed body has no valid name.
+          }
           if (typeof body.name !== "string" || !body.name.trim()) {
             return errorResponse(
               "Snapshot create requires a name",
@@ -1034,28 +1422,29 @@ export async function answerTargetBrokerRequest(
             );
           }
           // Re-check live grant and snapshot capability after awaiting body.
-          const fresh = resolveGranted(feature, scope, targetID, onError);
+          const fresh = resolveTargetForOperation(
+            feature,
+            scope,
+            targetID,
+            "snapshot",
+            onError,
+          );
           if (!fresh.ok) return fresh.response;
-          if (job.abort.signal.aborted) {
-            return errorResponse(
-              "Target operation cancelled",
-              499,
-              "cancelled",
-            );
-          }
+          if (job.abort.signal.aborted) return cancelledResponse();
           const denied = requireSnapshotCapability(
-            fresh.target,
-            fresh.provider,
+            fresh.resolved.target,
+            fresh.resolved.provider,
             "create",
           );
           if (denied) return denied;
-          const created = await fresh.provider.snapshots!.create(
-            fresh.target,
+          const created = await fresh.resolved.provider.snapshots!.create(
+            fresh.resolved.target,
             body.name.trim(),
             job.abort.signal,
           );
           return jsonResponse(created, 201);
         },
+        admitted.resolved.poolID,
       );
     }
 
@@ -1077,22 +1466,29 @@ export async function answerTargetBrokerRequest(
         `snapshot-revert:${targetID}`,
         onError,
         async (job) => {
-          const fresh = resolveGranted(feature, scope, targetID, onError);
+          const fresh = resolveTargetForOperation(
+            feature,
+            scope,
+            targetID,
+            "snapshot",
+            onError,
+          );
           if (!fresh.ok) return fresh.response;
           const denied = requireSnapshotCapability(
-            fresh.target,
-            fresh.provider,
+            fresh.resolved.target,
+            fresh.resolved.provider,
             "revert",
           );
           if (denied) return denied;
-          await fresh.provider.snapshots!.revert(
-            fresh.target,
+          await fresh.resolved.provider.snapshots!.revert(
+            fresh.resolved.target,
             name,
             job.abort.signal,
           );
           statusCache?.delete(targetID);
           return jsonResponse({ ok: true });
         },
+        admitted.resolved.poolID,
       );
     }
 
@@ -1111,21 +1507,28 @@ export async function answerTargetBrokerRequest(
         `snapshot-delete:${targetID}`,
         onError,
         async (job) => {
-          const fresh = resolveGranted(feature, scope, targetID, onError);
+          const fresh = resolveTargetForOperation(
+            feature,
+            scope,
+            targetID,
+            "snapshot",
+            onError,
+          );
           if (!fresh.ok) return fresh.response;
           const denied = requireSnapshotCapability(
-            fresh.target,
-            fresh.provider,
+            fresh.resolved.target,
+            fresh.resolved.provider,
             "delete",
           );
           if (denied) return denied;
-          await fresh.provider.snapshots!.delete(
-            fresh.target,
+          await fresh.resolved.provider.snapshots!.delete(
+            fresh.resolved.target,
             name,
             job.abort.signal,
           );
           return jsonResponse({ ok: true });
         },
+        admitted.resolved.poolID,
       );
     }
   }
@@ -1172,7 +1575,8 @@ export class TargetBroker {
   cancelScopeTarget(scope: TargetScope, targetID: string): void {
     for (const active of this.#activeJobs.values()) {
       if (
-        active.targetID === targetID &&
+        active.operation !== "destroy" &&
+        (active.targetID === targetID || active.poolID === targetID) &&
         active.scope.kind === scope.kind &&
         active.scope.id === scope.id
       ) {
@@ -1183,7 +1587,10 @@ export class TargetBroker {
 
   cancelTarget(targetID: string): void {
     for (const active of this.#activeJobs.values()) {
-      if (active.targetID === targetID) {
+      if (
+        active.operation !== "destroy" &&
+        (active.targetID === targetID || active.poolID === targetID)
+      ) {
         active.abort.abort();
       }
     }

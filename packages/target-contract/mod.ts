@@ -225,6 +225,49 @@ export interface TargetSnapshot {
   readonly state?: string;
 }
 
+export interface TargetPoolForkInput {
+  readonly instanceID: string;
+  readonly installID: string;
+  readonly ttlExpiresAt: number;
+  readonly name?: string;
+}
+
+export interface TargetPoolForkResult {
+  readonly externalRef: string;
+  readonly config: Readonly<Record<string, unknown>>;
+  readonly destroyMeta: Readonly<Record<string, unknown>>;
+}
+
+export interface TargetManagedInstance {
+  readonly instanceID: string;
+  readonly externalRef: string;
+  readonly destroyMeta: Readonly<Record<string, unknown>>;
+  readonly createdAt?: number;
+}
+
+export interface TargetPoolCapability {
+  fork(
+    pool: TargetRecord,
+    input: TargetPoolForkInput,
+    signal?: AbortSignal,
+  ): Promise<TargetPoolForkResult>;
+  /** Destroy the resource, or resolve normally if it is already absent. */
+  destroy(
+    destroyMeta: Readonly<Record<string, unknown>>,
+    externalRef: string,
+    signal?: AbortSignal,
+  ): Promise<void>;
+  /**
+   * List all resources for this pool and installation, including those from
+   * interrupted creates. Reject if discovery cannot establish a complete list.
+   */
+  listManaged(
+    pool: TargetRecord,
+    installID: string,
+    signal?: AbortSignal,
+  ): Promise<readonly TargetManagedInstance[]>;
+}
+
 export interface TargetProvider {
   readonly kind: string;
   readonly descriptor: TargetProviderDescriptor;
@@ -272,5 +315,6 @@ export interface TargetProvider {
       signal?: AbortSignal,
     ): Promise<void>;
   };
+  readonly pool?: TargetPoolCapability;
   close?(): Promise<void>;
 }

@@ -18,6 +18,13 @@ export function TargetSettingsPort(props: { owner: Targets; fail: Failure }) {
   const remove = ownedAction("Remove compute target", owner.remove, {
     arguments: { type: "string" },
   });
+  const destroyFork = ownedAction(
+    "Destroy compute target fork",
+    owner.destroyFork,
+    {
+      arguments: { type: "string" },
+    },
+  );
   return (
     <TargetSettings
       settings={owner.settings}
@@ -57,6 +64,16 @@ export function TargetSettingsPort(props: { owner: Targets; fail: Failure }) {
           shown: () => !owner.settings?.targets.some((item) => item.id === id),
           unshown: "The compute target was not removed.",
           recovery: "Check the targets list and try again.",
+        })}
+      destroyForkAction={(id) =>
+        commands.control(destroyFork.commandId, id, {
+          target: {
+            label: owner.settings?.forks.find((item) => item.id === id)
+              ?.label,
+          },
+          shown: () => !owner.settings?.forks.some((item) => item.id === id),
+          unshown: "The target fork was not destroyed.",
+          recovery: "Check the active forks list and try again.",
         })}
       onGrant={(scope, targetID, granted) =>
         void owner.setGrant(scope, targetID, granted).catch(props.fail)}

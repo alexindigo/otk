@@ -5,6 +5,7 @@ import type {
   FormField,
   ServerFrame,
   TargetCapabilitiesView,
+  TargetForkSummary,
   TargetGrantInput,
   TargetMode,
   TargetProviderDescriptor as ProtocolTargetProviderDescriptor,
@@ -16,14 +17,20 @@ import type {
 import type {
   ComputeTargetsStore,
   StoredComputeTarget,
+  StoredForkState,
+  StoredTargetFork,
   StoreWrite,
 } from "@otk/store";
-import type {
-  TargetCapabilities,
-  TargetProvider,
-  TargetProviderDescriptor,
-  TargetProviderField,
-  TargetRecord,
+import {
+  type TargetCapabilities,
+  TargetError,
+  type TargetManagedInstance,
+  type TargetPoolCapability,
+  type TargetPoolForkResult,
+  type TargetProvider,
+  type TargetProviderDescriptor,
+  type TargetProviderField,
+  type TargetRecord,
 } from "@otk/target-contract";
 import {
   localResultExecution,
@@ -35,14 +42,40 @@ import type { FrameSource } from "../ws/connections.ts";
 import { object, text } from "../ws/params.ts";
 import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
 
-const TARGET_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+/** Static/pool target ID pattern; reserves `f-` exclusively for server-generated forks. */
+export const TARGET_ID_PATTERN = /^(?!f-)[a-z0-9][a-z0-9._-]{0,63}$/;
+/** Server-generated ephemeral fork ID pattern (`f-<hex>`), disjoint from `TARGET_ID_PATTERN`. */
+export const FORK_ID_PATTERN = /^f-[a-f0-9]{8,32}$/;
+
+export const DEFAULT_POOL_MAX_INSTANCES = 4;
+export const DEFAULT_POOL_DEFAULT_TTL_HOURS = 2;
+export const DEFAULT_POOL_MAX_TTL_HOURS = 24;
+
+export function generateForkID(): string {
+  return `f-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+}
+
+export function isForkID(id: string): boolean {
+  return FORK_ID_PATTERN.test(id);
+}
 
 export function validateTargetID(id: string): string {
   const trimmed = id.trim();
   if (!TARGET_ID_PATTERN.test(trimmed)) {
     throw new HarnessError(
       "params",
-      "Target ID must match ^[a-z0-9][a-z0-9._-]{0,63}$",
+      "Target ID must match ^[a-z0-9][a-z0-9._-]{0,63}$ and cannot start with reserved prefix f-",
+    );
+  }
+  return trimmed;
+}
+
+export function validateForkID(id: string): string {
+  const trimmed = id.trim();
+  if (!FORK_ID_PATTERN.test(trimmed)) {
+    throw new HarnessError(
+      "params",
+      "Fork ID must match ^f-[a-f0-9]{8,32}$",
     );
   }
   return trimmed;
@@ -161,6 +194,55 @@ export function validateTargetMode(value: unknown): TargetMode {
   );
 }
 
+export interface TargetPoolLimits {
+  readonly maxInstances: number;
+  readonly maxScopeInstances: number;
+  readonly defaultTtlHours: number;
+  readonly maxTtlHours: number;
+}
+
+function positiveInt(value: unknown, fallback: number): number {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 1) {
+    return value;
+  }
+  return fallback;
+}
+
+function positiveNumber(value: unknown, fallback: number): number {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  return fallback;
+}
+
+/** Extract effective pool quotas and TTL bounds from a pool target's configuration. */
+export function poolLimitsOf(pool: TargetRecord): TargetPoolLimits {
+  const maxInstances = positiveInt(
+    pool.config.maxInstances,
+    DEFAULT_POOL_MAX_INSTANCES,
+  );
+  const rawScopeMax = pool.config.maxInstancesPerScope ??
+    pool.config.maxScopeInstances;
+  const maxScopeInstances = Math.min(
+    maxInstances,
+    positiveInt(rawScopeMax, maxInstances),
+  );
+  const maxTtlHours = positiveNumber(
+    pool.config.maxTtlHours,
+    DEFAULT_POOL_MAX_TTL_HOURS,
+  );
+  const defaultTtlHours = Math.min(
+    maxTtlHours,
+    positiveNumber(pool.config.defaultTtlHours, DEFAULT_POOL_DEFAULT_TTL_HOURS),
+  );
+  return {
+    maxInstances,
+    maxScopeInstances,
+    defaultTtlHours,
+    maxTtlHours,
+  };
+}
+
 function toProtocolField(field: TargetProviderField): FormField {
   const base = {
     key: field.key,
@@ -274,6 +356,10 @@ function removeParams(raw: Record<string, unknown>): { id: string } {
   return { id: validateTargetID(text(raw, "id")!) };
 }
 
+function destroyForkParams(raw: Record<string, unknown>): { id: string } {
+  return { id: validateForkID(text(raw, "id")!) };
+}
+
 function receiptValue(value: unknown): true {
   if (value !== true) throw new TypeError("Invalid targets change receipt");
   return true;
@@ -342,18 +428,19 @@ function targetsResource() {
   return { resource: "targets" };
 }
 
-const INTERNAL_MODE_KEY = "__otkMode";
+const LEGACY_INTERNAL_MODE_KEY = "__otkMode";
 
 export function targetModeFromStored(row: StoredComputeTarget): TargetMode {
-  return row.config[INTERNAL_MODE_KEY] === "pool" ? "pool" : "static";
+  if (row.mode === "pool") return "pool";
+  return row.config[LEGACY_INTERNAL_MODE_KEY] === "pool" ? "pool" : "static";
 }
 
 function stripInternalConfigKeys(
   config: Readonly<Record<string, unknown>>,
 ): Record<string, unknown> {
-  if (!(INTERNAL_MODE_KEY in config)) return { ...config };
+  if (!(LEGACY_INTERNAL_MODE_KEY in config)) return { ...config };
   const out = { ...config };
-  delete out[INTERNAL_MODE_KEY];
+  delete out[LEGACY_INTERNAL_MODE_KEY];
   return out;
 }
 
@@ -389,6 +476,20 @@ export function storedToTargetSummary(
   };
 }
 
+export function storedToForkSummary(row: StoredTargetFork): TargetForkSummary {
+  return {
+    id: row.id,
+    poolID: row.poolID,
+    provider: row.provider,
+    state: row.state,
+    ownerScope: { ...row.ownerScope },
+    label: row.label,
+    ttlExpiresAt: row.ttlExpiresAt,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
 export const TARGET_SECURITY_FIELDS = [
   "host",
   "sshUser",
@@ -415,6 +516,83 @@ export function diffTargetSecurityFields(
   return changedFields;
 }
 
+export type TargetBrokerOperation =
+  | "status"
+  | "exec"
+  | "sync"
+  | "pull"
+  | "start"
+  | "stop"
+  | "snapshot"
+  | "fork"
+  | "destroy";
+
+export type ResolvedCallerTarget =
+  | {
+    readonly kind: "static";
+    readonly target: TargetRecord;
+    readonly provider: TargetProvider;
+    readonly poolID?: undefined;
+  }
+  | {
+    readonly kind: "pool";
+    readonly target: TargetRecord;
+    readonly provider: TargetProvider;
+    readonly poolID: string;
+  }
+  | {
+    readonly kind: "fork";
+    readonly target: TargetRecord;
+    readonly provider: TargetProvider;
+    readonly fork: StoredTargetFork;
+    readonly pool: TargetRecord;
+    readonly poolID: string;
+  };
+
+export type ResolveCallerResult =
+  | { readonly ok: true; readonly resolved: ResolvedCallerTarget }
+  | { readonly ok: false; readonly reason: "not_found" }
+  | {
+    readonly ok: false;
+    readonly reason: "unavailable";
+    readonly providerKind: string;
+  };
+
+export function isOperationAllowed(
+  kind: ResolvedCallerTarget["kind"],
+  operation: TargetBrokerOperation,
+): boolean {
+  if (kind === "pool") return operation === "fork";
+  if (kind === "static") {
+    return operation !== "fork" && operation !== "destroy";
+  }
+  return operation !== "fork";
+}
+
+export interface ForkFromPoolInput {
+  readonly name?: string;
+  readonly ttlHours?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface ForkFromPoolResult {
+  readonly fork: StoredTargetFork;
+  readonly workspace: string;
+}
+
+export interface DestroyForkOptions {
+  readonly signal?: AbortSignal;
+  /** Reconciliation may only claim the state it observed and must skip live operations. */
+  readonly expectedState?: StoredForkState;
+  readonly managedResource?: TargetManagedInstance;
+  readonly deleteRow?: (forkID: string) => void;
+}
+
+export interface DestroyForkResult {
+  readonly destroyed: boolean;
+  readonly alreadyGone: boolean;
+}
+
 export interface TargetsFeatureHooks {
   onRevoke?(scope: TargetScope, targetID: string): Promise<void> | void;
   onRemove?(targetID: string): Promise<void> | void;
@@ -425,11 +603,13 @@ export interface TargetsFeatureHooks {
   scopeActive?(scope: TargetScope): boolean;
 }
 
-/** Server-owned compute targets registry, live scope grants, and RPC surface. */
+/** Server-owned compute targets registry, live scope grants, ephemeral pools, and RPC surface. */
 export class TargetsFeature implements FrameSource {
   readonly #providers = new Map<string, TargetProvider>();
   readonly #listeners = new Set<(frame: ServerFrame) => void>();
   readonly #hooks = new Set<TargetsFeatureHooks>();
+  readonly #creating = new Set<string>();
+  readonly #destroying = new Map<string, Promise<DestroyForkResult>>();
   #knownGrants: Set<string>;
   #frame: TargetsFrame;
   #body: string;
@@ -482,6 +662,23 @@ export class TargetsFeature implements FrameSource {
     };
   }
 
+  #forkToTargetRecord(
+    fork: StoredTargetFork,
+    pool: TargetRecord,
+  ): TargetRecord {
+    return {
+      id: fork.id,
+      label: fork.label,
+      provider: fork.provider,
+      mode: "static",
+      config: { ...fork.config },
+      capabilities: pool.capabilities,
+      revision: pool.revision,
+      createdAt: fork.createdAt,
+      updatedAt: fork.updatedAt,
+    };
+  }
+
   providerDescriptors(): ProtocolTargetProviderDescriptor[] {
     return [...this.#providers.values()]
       .sort((a, b) => a.kind.localeCompare(b.kind))
@@ -492,6 +689,7 @@ export class TargetsFeature implements FrameSource {
     targets: ComputeTargetSummary[];
     grants: TargetsFrame["grants"];
     providers: ProtocolTargetProviderDescriptor[];
+    forks: TargetForkSummary[];
   } {
     const targets = this.store.list().map((row) => this.#summary(row));
     const grants = this.store.grants().map((grant) => ({
@@ -500,7 +698,8 @@ export class TargetsFeature implements FrameSource {
       grantedAt: grant.grantedAt,
     }));
     const providers = this.providerDescriptors();
-    return { targets, grants, providers };
+    const forks = this.store.listForks().map(storedToForkSummary);
+    return { targets, grants, providers, forks };
   }
 
   #isScopeActive(scope: TargetScope): boolean {
@@ -514,17 +713,15 @@ export class TargetsFeature implements FrameSource {
 
   async #notifyRevoke(scope: TargetScope, targetID: string): Promise<void> {
     await Promise.allSettled(
-      [...this.#hooks].map((hooks) =>
-        Promise.resolve(hooks.onRevoke?.(scope, targetID))
+      [...this.#hooks].map(async (hooks) =>
+        await hooks.onRevoke?.(scope, targetID)
       ),
     );
   }
 
   async #notifyRemove(targetID: string): Promise<void> {
     await Promise.allSettled(
-      [...this.#hooks].map((hooks) =>
-        Promise.resolve(hooks.onRemove?.(targetID))
-      ),
+      [...this.#hooks].map(async (hooks) => await hooks.onRemove?.(targetID)),
     );
   }
 
@@ -533,8 +730,8 @@ export class TargetsFeature implements FrameSource {
     changedSecurityFields: readonly string[],
   ): Promise<void> {
     await Promise.allSettled(
-      [...this.#hooks].map((hooks) =>
-        Promise.resolve(hooks.onEdit?.(targetID, changedSecurityFields))
+      [...this.#hooks].map(async (hooks) =>
+        await hooks.onEdit?.(targetID, changedSecurityFields)
       ),
     );
   }
@@ -636,9 +833,409 @@ export class TargetsFeature implements FrameSource {
     return out;
   }
 
+  /** Ready ephemeral forks owned by `scope` whose parent pool grant is still live. */
+  readyForksForScope(
+    scope: TargetScope,
+  ): {
+    readonly fork: StoredTargetFork;
+    readonly target: TargetRecord;
+    readonly pool: TargetRecord;
+  }[] {
+    if (!this.#isScopeActive(scope)) return [];
+    const forks = this.store.listForks({
+      ownerScope: scope,
+      state: "ready",
+    });
+    const out: {
+      readonly fork: StoredTargetFork;
+      readonly target: TargetRecord;
+      readonly pool: TargetRecord;
+    }[] = [];
+    for (const fork of forks) {
+      if (!this.isGrantedLive(scope, fork.poolID)) continue;
+      const poolRow = this.store.get(fork.poolID);
+      if (!poolRow) continue;
+      const pool = this.#record(poolRow);
+      out.push({
+        fork,
+        pool,
+        target: this.#forkToTargetRecord(fork, pool),
+      });
+    }
+    return out;
+  }
+
+  /** Unified caller resolution for static targets, pool targets, and caller-owned ready forks. */
+  resolveForCaller(scope: TargetScope, id: string): ResolveCallerResult {
+    if (!this.#isScopeActive(scope)) {
+      return { ok: false, reason: "not_found" };
+    }
+    const fork = this.store.getFork(id);
+    if (fork) {
+      if (
+        fork.state !== "ready" ||
+        fork.ownerScope.kind !== scope.kind ||
+        fork.ownerScope.id !== scope.id ||
+        !this.isGrantedLive(scope, fork.poolID)
+      ) {
+        return { ok: false, reason: "not_found" };
+      }
+      const poolRow = this.store.get(fork.poolID);
+      if (!poolRow) return { ok: false, reason: "not_found" };
+      const provider = this.#providers.get(fork.provider);
+      if (!provider) {
+        return {
+          ok: false,
+          reason: "unavailable",
+          providerKind: fork.provider,
+        };
+      }
+      const pool = this.#record(poolRow);
+      return {
+        ok: true,
+        resolved: {
+          kind: "fork",
+          fork,
+          pool,
+          poolID: fork.poolID,
+          provider,
+          target: this.#forkToTargetRecord(fork, pool),
+        },
+      };
+    }
+
+    const row = this.store.get(id);
+    if (!row || !this.isGrantedLive(scope, id)) {
+      return { ok: false, reason: "not_found" };
+    }
+    const provider = this.#providers.get(row.provider);
+    if (!provider) {
+      return { ok: false, reason: "unavailable", providerKind: row.provider };
+    }
+    const target = this.#record(row);
+    if (target.mode === "pool") {
+      return {
+        ok: true,
+        resolved: {
+          kind: "pool",
+          target,
+          provider,
+          poolID: target.id,
+        },
+      };
+    }
+    return {
+      ok: true,
+      resolved: {
+        kind: "static",
+        target,
+        provider,
+      },
+    };
+  }
+
   getTarget(id: string): TargetRecord | undefined {
     const row = this.store.get(id);
     return row ? this.#record(row) : undefined;
+  }
+
+  listPools(): TargetRecord[] {
+    return this.store.list()
+      .map((row) => this.#record(row))
+      .filter((target) => target.mode === "pool");
+  }
+
+  /** Fork an ephemeral instance from a granted pool with durable pre-create intent and post-fork grant verification. */
+  async forkFromPool(
+    scope: TargetScope,
+    poolID: string,
+    input: ForkFromPoolInput = {},
+  ): Promise<ForkFromPoolResult> {
+    const resolved = this.resolveForCaller(scope, poolID);
+    if (!resolved.ok) {
+      if (resolved.reason === "unavailable") {
+        throw new TargetError("unavailable", "Target unavailable", {
+          status: 503,
+        });
+      }
+      throw new TargetError("not_found", "Target not found", { status: 404 });
+    }
+    if (resolved.resolved.kind !== "pool") {
+      throw new TargetError(
+        "mode_not_supported",
+        "Target does not support fork",
+        { status: 403 },
+      );
+    }
+    const { target: pool, provider } = resolved.resolved;
+    if (!provider.pool || typeof provider.pool.listManaged !== "function") {
+      throw new TargetError(
+        "capability_disabled",
+        "Target provider does not support pooling",
+        { status: 403 },
+      );
+    }
+    if (input.ttlHours !== undefined) {
+      if (
+        typeof input.ttlHours !== "number" ||
+        !Number.isFinite(input.ttlHours) ||
+        input.ttlHours <= 0
+      ) {
+        throw new TargetError(
+          "invalid_request",
+          "ttlHours must be a positive number",
+          { status: 400 },
+        );
+      }
+    }
+    const trimmedName = input.name?.trim() || undefined;
+    if (trimmedName && trimmedName.length > 64) {
+      throw new TargetError(
+        "invalid_request",
+        "Fork name must be 64 characters or fewer",
+        { status: 400 },
+      );
+    }
+
+    const limits = poolLimitsOf(pool);
+    const effectiveTtlHours = Math.min(
+      input.ttlHours ?? limits.defaultTtlHours,
+      limits.maxTtlHours,
+    );
+    const now = this.store.clock();
+    const ttlExpiresAt = now + Math.round(effectiveTtlHours * 3_600_000);
+    const instanceID = generateForkID();
+    const installID = this.store.installation();
+    const label = trimmedName ?? `${pool.label} (${instanceID})`;
+
+    const reserved = this.store.reserveForkIntent({
+      id: instanceID,
+      poolID: pool.id,
+      provider: pool.provider,
+      ownerScope: scope,
+      label,
+      ttlExpiresAt,
+      maxPoolInstances: limits.maxInstances,
+      maxScopeInstances: limits.maxScopeInstances,
+      initialDestroyMeta: {
+        provider: pool.provider,
+        poolID: pool.id,
+        instanceID,
+        installID,
+      },
+    });
+    if (!reserved.ok) {
+      if (reserved.reason === "pool_limit") {
+        throw new TargetError(
+          "pool_limit",
+          `Pool instance limit (${limits.maxInstances}) reached`,
+          { status: 429 },
+        );
+      }
+      if (reserved.reason === "scope_limit") {
+        throw new TargetError(
+          "scope_limit",
+          `Scope instance limit (${limits.maxScopeInstances}) reached`,
+          { status: 429 },
+        );
+      }
+      throw new TargetError("not_found", "Target not found", { status: 404 });
+    }
+    this.#creating.add(instanceID);
+    let created: TargetPoolForkResult;
+    try {
+      this.#publish();
+      created = await provider.pool.fork(
+        pool,
+        {
+          instanceID,
+          installID,
+          ttlExpiresAt,
+          ...(trimmedName ? { name: trimmedName } : {}),
+        },
+        input.signal,
+      );
+    } catch (error) {
+      this.store.markForkFailed(instanceID);
+      this.#publish();
+      throw error;
+    } finally {
+      this.#creating.delete(instanceID);
+    }
+
+    let ready: StoredTargetFork;
+    try {
+      if (!this.isGrantedLive(scope, pool.id) || !this.store.get(pool.id)) {
+        throw new TargetError("not_found", "Target not found", { status: 404 });
+      }
+      if (input.signal?.aborted) {
+        throw new TargetError("cancelled", "Target operation cancelled", {
+          status: 499,
+        });
+      }
+      const committed = this.store.markForkReady(
+        instanceID,
+        created.externalRef,
+        created.config,
+        created.destroyMeta,
+      );
+      if (!committed) {
+        throw new TargetError(
+          "cancelled",
+          "Target fork was destroyed during creation",
+          { status: 409 },
+        );
+      }
+      ready = committed;
+    } catch (error) {
+      await this.#discardCreatedFork(instanceID, provider.pool, created);
+      throw error;
+    }
+    this.#publish();
+    return {
+      fork: ready,
+      workspace: provider.workspaceOf(ready.config),
+    };
+  }
+
+  async #discardCreatedFork(
+    forkID: string,
+    pool: TargetPoolCapability,
+    created: TargetPoolForkResult,
+  ): Promise<void> {
+    let recorded: StoredTargetFork | undefined;
+    try {
+      // Save the teardown handle independently of the unusable runtime config.
+      recorded = this.store.markForkFailed(forkID, created);
+    } catch {
+      // If storage is unavailable, still attempt provider cleanup.
+    }
+    try {
+      if (recorded) await this.destroyFork(forkID);
+      else await pool.destroy(created.destroyMeta, created.externalRef);
+    } catch {
+      // The reaper can retry the saved handle or recover by pool discovery.
+    }
+  }
+
+  async #discoverFork(
+    fork: StoredTargetFork,
+    provider: TargetPoolCapability,
+    signal?: AbortSignal,
+  ): Promise<TargetManagedInstance | undefined> {
+    const pool = this.store.get(fork.poolID);
+    if (!pool || typeof provider.listManaged !== "function") {
+      throw new TargetError("unavailable", "Cannot verify resource absence", {
+        status: 503,
+      });
+    }
+    const managed = await provider.listManaged(
+      this.#record(pool),
+      this.store.installation(),
+      signal,
+    );
+    return managed.find((item) => item.instanceID === fork.id);
+  }
+
+  /** Single-flight compare-and-set fork destruction; deletes DB row ONLY after verified provider destruction. */
+  destroyFork(
+    forkID: string,
+    options: DestroyForkOptions = {},
+  ): Promise<DestroyForkResult> {
+    const existing = this.#destroying.get(forkID);
+    if (existing) {
+      if (options.expectedState) {
+        return Promise.resolve({ destroyed: false, alreadyGone: false });
+      }
+      return existing.then((result) =>
+        result.destroyed || result.alreadyGone
+          ? result
+          : this.destroyFork(forkID, options)
+      );
+    }
+
+    const run = async (): Promise<DestroyForkResult> => {
+      options.signal?.throwIfAborted();
+      if (this.#creating.has(forkID)) {
+        if (options.expectedState) {
+          return { destroyed: false, alreadyGone: false };
+        }
+        // Make the ready write fail without deleting the live creator's intent.
+        this.store.markForkFailed(forkID);
+        throw new TargetError(
+          "cancelled",
+          "Fork cancellation requested; creation is still settling",
+          { status: 409 },
+        );
+      }
+      const claimed = this.store.compareAndSetDestroying(forkID, {
+        allowRetryDestroying: true,
+        expectedState: options.expectedState,
+      });
+      if (!claimed) {
+        const alreadyGone = !this.store.getFork(forkID);
+        if (!alreadyGone && !options.expectedState) {
+          throw new TargetError("unavailable", "Fork destruction pending", {
+            status: 409,
+          });
+        }
+        return { destroyed: false, alreadyGone };
+      }
+      this.#publish();
+      await this.#notifyRemove(forkID);
+
+      const provider = this.#providers.get(claimed.provider);
+      if (!provider?.pool) {
+        this.store.markForkFailed(forkID);
+        this.#publish();
+        throw new TargetError(
+          "unavailable",
+          "Target provider unavailable",
+          { status: 503 },
+        );
+      }
+
+      let resource = claimed.externalRef
+        ? { externalRef: claimed.externalRef, destroyMeta: claimed.destroyMeta }
+        : options.managedResource;
+      try {
+        if (!resource) {
+          resource = await this.#discoverFork(
+            claimed,
+            provider.pool,
+            options.signal,
+          );
+          options.signal?.throwIfAborted();
+        }
+        if (resource) {
+          await provider.pool.destroy(
+            resource.destroyMeta,
+            resource.externalRef,
+            options.signal,
+          );
+        }
+      } catch (error) {
+        this.store.markForkFailed(forkID, resource);
+        this.#publish();
+        throw error;
+      }
+
+      // A finalization failure leaves a reclaimable `destroying` row. The
+      // provider must tolerate the next attempt finding the resource absent.
+      if (options.deleteRow) {
+        options.deleteRow(forkID);
+      } else {
+        this.store.deleteForkRecord(forkID);
+      }
+      this.#publish();
+      return { destroyed: true, alreadyGone: false };
+    };
+
+    const pending = Promise.resolve().then(run).finally(() => {
+      this.#destroying.delete(forkID);
+    });
+    this.#destroying.set(forkID, pending);
+    return pending;
   }
 
   close(): void {
@@ -703,6 +1300,15 @@ export class TargetsFeature implements FrameSource {
             `Provider ${input.provider} does not support mode "${mode}"`,
           );
         }
+        if (
+          existing && targetModeFromStored(existing) !== mode &&
+          this.store.countForksForPool(input.id) > 0
+        ) {
+          throw new HarnessError(
+            "params",
+            `Cannot change mode for target ${input.id} while active forks exist; destroy active forks first`,
+          );
+        }
         let validatedConfig: Readonly<Record<string, unknown>>;
         try {
           validatedConfig = await provider.validateConfig(input.config, {
@@ -717,9 +1323,6 @@ export class TargetsFeature implements FrameSource {
             error instanceof Error ? error.message : String(error),
           );
         }
-        const persistedConfig = mode === "pool"
-          ? { ...validatedConfig, [INTERNAL_MODE_KEY]: "pool" }
-          : validatedConfig;
         const capabilities = intersectProviderCapabilities(
           input.capabilities,
           provider,
@@ -733,6 +1336,15 @@ export class TargetsFeature implements FrameSource {
               `Cannot change provider for existing target ${input.id}`,
             );
           }
+          if (
+            current && targetModeFromStored(current) !== mode &&
+            this.store.countForksForPool(input.id) > 0
+          ) {
+            throw new HarnessError(
+              "params",
+              `Cannot change mode for target ${input.id} while active forks exist; destroy active forks first`,
+            );
+          }
           previousConfig = current
             ? stripInternalConfigKeys(current.config)
             : undefined;
@@ -740,7 +1352,8 @@ export class TargetsFeature implements FrameSource {
             id: input.id,
             label: input.label,
             provider: input.provider,
-            config: persistedConfig,
+            mode,
+            config: validatedConfig,
             capabilities: capabilities as Record<string, unknown>,
           }, tx);
           return this.#summary(stored);
@@ -763,6 +1376,13 @@ export class TargetsFeature implements FrameSource {
       handler: async (ctx, { id }) => {
         let removed = false;
         localWrite(ctx, (tx) => {
+          const activeForks = this.store.countForksForPool(id);
+          if (activeForks > 0) {
+            throw new HarnessError(
+              "params",
+              `Cannot remove pool "${id}" while ${activeForks} active fork(s) exist; destroy active forks first`,
+            );
+          }
           removed = this.store.remove(id, tx);
           return true as const;
         }, changed);
@@ -820,6 +1440,35 @@ export class TargetsFeature implements FrameSource {
           await this.#notifyRevoke(scope, targetID);
         }
         return result;
+      },
+    });
+
+    rpc.register("targets.fork.destroy", {
+      execution: localResultExecution(targetsResource, changed, saved),
+      params: destroyForkParams,
+      handler: async (ctx, { id }) => {
+        let wroteReceipt = false;
+        try {
+          await this.destroyFork(id, {
+            signal: ctx.execution?.signal ?? ctx.request?.signal,
+            deleteRow: (forkID) => {
+              localWrite(ctx, (tx) => {
+                this.store.deleteForkRecord(forkID, tx);
+                return true as const;
+              }, changed);
+              wroteReceipt = true;
+            },
+          });
+        } catch (error) {
+          throw new HarnessError(
+            "params",
+            error instanceof Error ? error.message : String(error),
+          );
+        }
+        if (!wroteReceipt) {
+          localWrite(ctx, () => true as const, changed);
+        }
+        return { revision: this.#publish().revision };
       },
     });
   }

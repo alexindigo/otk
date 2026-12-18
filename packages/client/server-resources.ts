@@ -571,6 +571,7 @@ export function createServerResources(o: {
       remove: (input) => rpc().call("targets.remove", input),
       grant: (input) => rpc().call("targets.grant", input),
       revoke: (input) => rpc().call("targets.revoke", input),
+      destroyFork: (input) => rpc().call("targets.fork.destroy", input),
     });
     targetReplicas.set(id, replica);
     return replica;
