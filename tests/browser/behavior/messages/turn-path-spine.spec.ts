@@ -3,6 +3,7 @@ import type {
   AssistantMessage,
   ContentClock,
   Message,
+  Part,
   ToolCall,
 } from "@otk/protocol";
 import { expect, test } from "../../fixtures/evidence.ts";
@@ -1579,3 +1580,281 @@ test(
       .toHaveCount(1);
   },
 );
+
+test("messages.turn-path-prose-steps-compact-only-after-seen-and-settled", {
+  tag: ["@messages"],
+}, async ({ state, page }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const socket = await wire(page);
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Prose step folds",
+  });
+  await openSession(state, page, session.id, {
+    leftCollapsed: false,
+    rightCollapsed: true,
+  });
+
+  function setHidden(hidden: boolean) {
+    return page.evaluate((hidden) => {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        value: hidden,
+      });
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        value: hidden ? "hidden" : "visible",
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  }
+
+  await setHidden(true);
+  const seedText = "This finish is still unseen.";
+  await state.queue([seedText]);
+  await state.product("session.prompt", {
+    sessionID: session.id,
+    mode: "normal",
+    parts: [{ kind: "text", text: "Give me a reply while away." }],
+  });
+  await settledNativeReply(state, session.id, seedText);
+  await expect(page.getByText(seedText, { exact: true })).toBeVisible();
+  const status = async () => {
+    const { inbox } = await state.product("inbox.get", {});
+    return Object.values(inbox.entities ?? {}).find((value) =>
+      value.kind === "session" && value.id === session.id
+    )?.counts.unseen ?? 0;
+  };
+  await expect.poll(status).toBe(1);
+  let injectedSeq = 0;
+
+  function upsert(message: AssistantMessage) {
+    // Native publication can advance while the test is reading the transcript.
+    const clock = socket.received.slice().reverse().find((frame) =>
+      frame.t === "content" && frame.sessionID === session.id && frame.clock
+    )?.clock as ContentClock | undefined;
+    if (!clock) throw new Error("Missing content clock for the seed reply");
+    injectedSeq = Math.max(clock.seq, injectedSeq) + 1;
+    socket.fault({
+      t: "content",
+      sessionID: session.id,
+      clock: { ...clock, seq: injectedSeq },
+      event: { op: "message.upsert", message },
+    });
+    return page.locator(`[data-message="${message.id}"]`);
+  }
+
+  const start = Date.now() + 10_000;
+  const skillName = "fixture-prose-skill";
+  function steps(id: string, at: number): Part[] {
+    const calls: ToolCall[] = [
+      {
+        tool: "skill",
+        callID: `${id}:skill`,
+        name: skillName,
+        output: "Apply the fixture skill.",
+        status: "completed",
+        time: { start: at, end: at + 500 },
+      },
+      {
+        tool: "read",
+        callID: `${id}:read`,
+        path: `${state.directory}/prose-fold.txt`,
+        loaded: [],
+        status: "completed",
+        time: { start: at + 500, end: at + 1000 },
+      },
+      {
+        tool: "bash",
+        callID: `${id}:bash`,
+        command: "true",
+        output: "",
+        status: "completed",
+        time: { start: at + 1000, end: at + 1500 },
+      },
+      {
+        tool: "search",
+        callID: `${id}:search`,
+        mode: "glob",
+        pattern: "*.txt",
+        status: "completed",
+        time: { start: at + 1500, end: at + 2000 },
+      },
+    ];
+    return calls.map((call) => ({ kind: "tool", id: call.callID, call }));
+  }
+
+  function message(
+    id: string,
+    at: number,
+    text: string,
+    before: Part[],
+    after: Part[] = [],
+  ): AssistantMessage {
+    return {
+      id,
+      sessionID: session.id,
+      role: "assistant",
+      agent: "build",
+      model: { provider: "fixture", model: "scripted" },
+      time: { created: at, completed: at + 2400 },
+      tokens: {
+        input: 1,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts: [
+        ...before,
+        {
+          kind: "text",
+          id: `${id}:text`,
+          synthetic: false,
+          blocks: [{ b: "paragraph", inline: [{ i: "text", text }] }],
+        },
+        ...after,
+      ],
+    };
+  }
+
+  const answer = "Four steps produced this answer.";
+  const reply = upsert(
+    message("steps-before", start, answer, steps("before", start)),
+  );
+  const fold = reply.getByRole("button", { name: "4 steps", exact: true });
+  const rows = reply.locator(
+    '[data-turn-path-kind="skill"], [data-turn-path-kind="tool"]',
+  );
+  await expect(reply.getByText(answer)).toBeVisible();
+  await expect(rows).toHaveCount(4);
+  await expect(fold).toHaveCount(0);
+
+  await setHidden(false);
+  await expect.poll(status).toBe(0);
+  await expect(fold).toBeVisible();
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await expect(fold.locator(".otk-turn-path-fold-sign")).toHaveCSS(
+    "width",
+    "16px",
+  );
+  await expect(fold.locator(".otk-turn-path-fold-plus"))
+    .not.toHaveCSS("display", "none");
+  await expect(fold.locator(".otk-turn-path-fold-fact")).toHaveText([
+    "4 steps",
+    "2s",
+  ]);
+  const badges = fold.locator(".otk-turn-path-fold-badge");
+  await expect(badges).toHaveText(["x 1", "x 3"]);
+  await expect(badges.nth(0).locator(".otk-turn-path-mark.is-skill svg"))
+    .toBeVisible();
+  await expect(badges.nth(1).locator(".otk-turn-path-mark.is-tool"))
+    .toBeVisible();
+  await expect(fold.locator(".otk-fold-card-chevron svg")).toBeVisible();
+  await expect(rows).toHaveCount(0);
+
+  const rail = await reply.evaluate((article) => {
+    const foldPin = article.querySelector(".otk-turn-path-pin.is-fold-toggle")!;
+    const replyPin = article.querySelector(
+      '[data-turn-path-kind="reply"] .otk-turn-path-pin',
+    )!;
+    const a = foldPin.getBoundingClientRect();
+    const b = replyPin.getBoundingClientRect();
+    return {
+      gap: b.top - a.bottom,
+      centerDelta: a.left + a.width / 2 - b.left - b.width / 2,
+      widths: [
+        getComputedStyle(foldPin, "::after"),
+        getComputedStyle(replyPin, "::before"),
+      ].map((style) =>
+        style.display === "none" ? "hidden" : style.borderLeftWidth
+      ),
+    };
+  });
+  expect(rail).toEqual({ gap: 0, centerDelta: 0, widths: ["1px", "1px"] });
+
+  await fold.locator(".otk-turn-path-fold-sign").click();
+  await expect(fold).toHaveAttribute("aria-expanded", "true");
+  await expect(fold.locator(".otk-turn-path-fold-plus"))
+    .toHaveCSS("display", "none");
+  await expect(rows).toHaveCount(4);
+  for (const row of await rows.all()) await expect(row).toBeVisible();
+  const skill = reply.locator(".otk-turn-path-skill-link");
+  await expect(skill).toHaveText(skillName);
+  const mark = reply.locator(
+    '[data-turn-path-kind="skill"] .otk-turn-path-mark',
+  );
+  await expect(mark).toHaveCSS(
+    "color",
+    await mark.evaluate((element) => {
+      const probe = document.createElement("span");
+      probe.style.color = "var(--otk-lamp-finished)";
+      element.append(probe);
+      const color = getComputedStyle(probe).color;
+      probe.remove();
+      return color;
+    }),
+  );
+  await skill.focus();
+  await page.keyboard.press("Escape");
+  await expect(fold).toBeFocused();
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await expect(rows).toHaveCount(0);
+
+  const later = start + 3000;
+  const single = upsert(message(
+    "one-step",
+    later,
+    "One step stays on the spine.",
+    steps("one", later).slice(1, 2),
+  ));
+  await expect(single.locator('[data-turn-path-kind="tool"]')).toBeVisible();
+  await expect(single.locator(".otk-turn-path-fold-toggle")).toHaveCount(0);
+
+  const afterTime = later + 3000;
+  const additionalSteps: Part[] = [
+    ...steps("after", afterTime).slice(1, 3),
+    {
+      kind: "tool",
+      id: "after:failed-read",
+      call: {
+        tool: "read",
+        callID: "after:failed-read",
+        path: `${state.directory}/missing.txt`,
+        loaded: [],
+        status: "error",
+        error: "File not found.",
+        time: { start: afterTime + 1500, end: afterTime + 2000 },
+      },
+    },
+  ];
+  const after = upsert(message(
+    "steps-after",
+    afterTime,
+    "The answer precedes its two follow-up steps.",
+    [],
+    additionalSteps,
+  ));
+  const afterFold = after.getByRole("button", { name: "2 steps", exact: true });
+  await expect(afterFold).toBeVisible();
+  await expect(after.locator('[data-turn-path-kind="tool"]')).toHaveCount(0);
+  await expect(after.locator('[data-turn-path-kind="error"]')).toBeVisible();
+  await afterFold.click();
+  await expect(after.locator('[data-turn-path-kind="tool"]')).toHaveCount(2);
+  await afterFold.click();
+  await expect(after.locator('[data-turn-path-kind="tool"]')).toHaveCount(0);
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+
+  const runningTime = afterTime + 3000;
+  const running = upsert({
+    ...message(
+      "running-steps",
+      runningTime,
+      "A running reply keeps its steps visible.",
+      steps("running", runningTime).slice(1),
+    ),
+    time: { created: runningTime },
+  });
+  await expect(running.locator('[data-turn-path-kind="tool"]')).toHaveCount(3);
+  await expect(running.locator(".otk-turn-path-fold-toggle")).toHaveCount(0);
+});
