@@ -444,6 +444,7 @@ export function createTranscript(
     signal: AbortSignal,
     retryRecovery = false,
     reading: () => void = () => {},
+    streamedSuperseded?: (value: TranscriptSuperseded) => void,
   ) => {
     const deadline = AbortSignal.timeout(75_000);
     const requestSignal = AbortSignal.any([signal, deadline]);
@@ -485,8 +486,7 @@ export function createTranscript(
             return;
           }
           if (isTranscriptSuperseded(page)) {
-            if (request.streamed) reconcileSuperseded(page);
-            else early.resolve(page);
+            return page;
           } else if (!request.streamed) {
             early.resolve({ kind: "current", value: page });
           } else {
@@ -502,6 +502,16 @@ export function createTranscript(
       (previous?.signal === signal && previous.waitingForCoverage()
         ? previous.done.then(admit)
         : admit())
+        .then((outcome) => {
+          // A terminal RPC result can wake its consumer only after admission
+          // has been returned. Streamed bodies still paint inside the permit.
+          if (!outcome) return;
+          if (outcome.kind === "superseded" && pending?.streamed) {
+            if (boundaryRead === pending && !pending.signal.aborted) {
+              streamedSuperseded?.(outcome);
+            }
+          } else early.resolve(outcome);
+        })
         .catch((error) => {
           const cause = deadline.aborted && !signal.aborted
             ? new Error(
@@ -754,6 +764,11 @@ export function createTranscript(
       });
     }
   };
+  const workKey = entities && entityKey("session", target.sessionID);
+  const syncWork = () =>
+    projection.busy(
+      !!workKey && !!entities && sessionRunning(entities, workKey),
+    );
   let updating = false;
   const setState = (change: (draft: TranscriptState) => void) => {
     // Applying a page's attention events can synchronously notify this owner.
@@ -765,6 +780,7 @@ export function createTranscript(
     } finally {
       updating = false;
     }
+    syncWork();
     state.messageIDs = projection.state.messageIDs;
     state.messagesByID = projection.state.messagesByID;
     state.replyIDs = projection.state.replyIDs;
@@ -867,9 +883,7 @@ export function createTranscript(
   // It is not a metadata read, page or content clock.
   let creation = false;
   let creationHasMessage = false;
-  let authority: TranscriptVersion | undefined,
-    minimum: TranscriptVersion | undefined;
-  let minimumOwner: TranscriptOwnerKey | undefined;
+  let authority: TranscriptVersion | undefined;
   function readOwner(instanceID?: string): TranscriptOwnerKey {
     return {
       sessionID: target.sessionID,
@@ -878,28 +892,79 @@ export function createTranscript(
     };
   }
   let nativeConnected = true;
-  let requestedWitness: TranscriptReadWitness | undefined;
-  let scheduledWitness: TranscriptReadWitness | undefined;
+  // Observation is a scheduling floor, not permission to paint. Each admitted
+  // boundary captures its own witness and never rewrites it from later events.
+  let observedWitness: TranscriptReadWitness | undefined;
+  let scheduledWake: { request: number } | undefined;
+
+  function witnessOwner(): TranscriptOwnerKey {
+    const key = readOwner(state.info?.owner);
+    return key.instanceID !== undefined ? key : observedWitness?.owner ?? key;
+  }
+
+  function witnessVersionOrder(
+    value: TranscriptReadWitness,
+    previous: TranscriptReadWitness,
+  ): number | undefined {
+    return compareOwnedTranscriptVersion(
+      value.owner,
+      value.version,
+      previous.owner,
+      previous.version,
+    );
+  }
 
   function witnessAdvanced(
     value: TranscriptReadWitness,
     previous?: TranscriptReadWitness,
   ): boolean {
     if (!previous) return true;
-    const order = compareOwnedTranscriptVersion(
-      value.owner,
-      value.version,
-      previous.owner,
-      previous.version,
-    );
+    const order = witnessVersionOrder(value, previous);
     return order === undefined || order > 0 || order === 0 && !!value.clock &&
         !!previous.clock && (value.clock.epoch !== previous.clock.epoch ||
           value.clock.seq > previous.clock.seq);
   }
 
+  function readWitness(): TranscriptReadWitness | undefined {
+    const accepted = authority && lastClock && {
+      owner: readOwner(state.info?.owner),
+      version: authority,
+      clock: lastClock,
+    };
+    const observed = observedWitness;
+    if (!observed) return accepted;
+    if (!accepted || witnessVersionOrder(accepted, observed) === undefined) {
+      return observed;
+    }
+    if (
+      !observed.clock || observed.clock.epoch === accepted.clock.epoch &&
+        observed.clock.seq < accepted.clock.seq
+    ) {
+      return { ...observed, clock: accepted.clock };
+    }
+    return observed;
+  }
+
+  function observeWitness(value: TranscriptReadWitness): boolean {
+    const known = readWitness();
+    const previous = observedWitness && known;
+    const order = previous && witnessVersionOrder(value, previous);
+    const next = !value.clock && known &&
+        witnessVersionOrder(value, known) !== undefined
+      ? { ...value, clock: known.clock }
+      : value;
+    if (
+      !witnessAdvanced(next, previous) &&
+      !(order === 0 && next.clock && !previous?.clock)
+    ) return false;
+    observedWitness = next;
+    return true;
+  }
+
   /** Discard only the replaced acquisition. The accepted projection stays visible. */
   function reconcileSuperseded(
     result: TranscriptSuperseded,
+    consumed: TranscriptReadWitness | undefined,
     after?: () => Promise<void>,
   ): void {
     // A superseded read may settle without admitting a successor.
@@ -907,31 +972,25 @@ export function createTranscript(
     const key = transcriptInvalidationOwner({
       ...result.owner,
       version: result.version,
-    }, readOwner(state.info?.owner));
-    if (!key) return;
-    const pending = scheduledWitness;
-    const value = minimum && minimumOwner && (compareOwnedTranscriptVersion(
-          key,
-          result.version,
-          minimumOwner,
-          minimum,
-        ) ?? 0) < 0
-      ? { owner: minimumOwner, version: minimum }
-      : { ...result, owner: key };
-    minimum = value.version;
-    minimumOwner = value.owner;
-    if (!witnessAdvanced(value, pending ?? requestedWitness)) return;
-    scheduledWitness = value;
-    if (pending) return;
+    }, witnessOwner());
+    if (key) observeWitness({ ...result, owner: key });
+    // Even an identical or stale reply can settle a read that never consumed
+    // an invalidation already seen while it was in flight.
+    if (!observedWitness || !witnessAdvanced(observedWitness, consumed)) return;
+    const request = load;
+    if (scheduledWake?.request === request) return;
+    const wake = scheduledWake = { request };
     const lifetime = generation;
     queueMicrotask(() => {
-      if (lifetime !== generation || !selected || !scheduledWitness) return;
-      const latest = scheduledWitness;
-      scheduledWitness = undefined;
-      if (!witnessAdvanced(latest, requestedWitness)) return;
-      void reacquireNewest("resync", false, latest).then(() => {
+      if (scheduledWake !== wake) return;
+      scheduledWake = undefined;
+      if (
+        !current(lifetime, request) || !selected || fetching ||
+        !observedWitness || !witnessAdvanced(observedWitness, consumed)
+      ) return;
+      void reacquireNewest("resync").then(() => {
         if (
-          lifetime === generation && !fetching && !missing && !scheduledWitness
+          lifetime === generation && !fetching && !missing && !scheduledWake
         ) return after?.();
       });
     });
@@ -942,7 +1001,20 @@ export function createTranscript(
     count: number;
   } | undefined;
   let controller: AbortController | undefined;
-  let attentionController: AbortController | undefined;
+  type AttentionKind = "permission" | "question";
+  type AttentionProof = {
+    abort: AbortController;
+    owner?: string;
+    supported: boolean;
+    pending: boolean;
+    retry: boolean;
+  };
+  const attentionProofs = new Map<AttentionKind, AttentionProof>();
+  const retireAttention = () => {
+    for (const proof of attentionProofs.values()) proof.abort.abort();
+    attentionProofs.clear();
+    attentionReads = undefined;
+  };
   let range: TranscriptRange | undefined;
   let readingRange: TranscriptRange | undefined;
   const visited = new Set<string>(), pins = new Map<string, number>();
@@ -1053,7 +1125,7 @@ export function createTranscript(
     fetching = false;
     inFlight = undefined;
     bridging = undefined;
-    attentionReads = undefined;
+    retireAttention();
     setState((draft) => {
       draft.loading = false;
       draft.paging = false;
@@ -1070,22 +1142,51 @@ export function createTranscript(
     clock = frame.clock;
     return true;
   };
-  const refreshAttention = () => {
+  const refreshAttention = (
+    cause: "refresh" | "bootstrap" = "refresh",
+    only?: AttentionKind,
+  ): void => {
     if (!selected || state.temperature !== "screen") return;
-    attentionController?.abort();
-    const abort = attentionController = new AbortController();
     const target = selected,
       id = generation,
       sidecar = connection(target.sidecarId);
-    const valid = () =>
-      id === generation && !abort.signal.aborted &&
-      state.temperature === "screen";
-    const attention = attentionReads = {
-      events: new Map<string, ContentOp>(),
-      bytes: 0,
-      count: 0,
-    };
-    const optional = async (kind: "permission" | "question") => {
+    const optional = async (kind: AttentionKind) => {
+      const owner = requestEntry(target.sessionID)?.owner;
+      const supported = sidecar.supports(
+        kind === "permission" ? "permissions" : "questions",
+        owner,
+      );
+      const previous = attentionProofs.get(kind);
+      if (
+        cause === "bootstrap" && previous && previous.owner === owner &&
+        previous.supported === supported
+      ) {
+        // Let the admitted read settle. A failed read still owes the recovery
+        // that this bootstrap edge would have started.
+        if (previous.pending) previous.retry = true;
+        return;
+      }
+      previous?.abort.abort();
+      const abort = new AbortController();
+      const proof: AttentionProof = {
+        abort,
+        owner,
+        supported,
+        pending: true,
+        retry: false,
+      };
+      attentionProofs.set(kind, proof);
+      const valid = () =>
+        id === generation && !abort.signal.aborted &&
+        state.temperature === "screen";
+      const attention = kind === "question"
+        ? attentionReads = {
+          events: new Map<string, ContentOp>(),
+          bytes: 0,
+          count: 0,
+        }
+        : undefined;
+      let succeeded = false;
       try {
         if (kind === "permission") {
           await sidecar.readPermissions(
@@ -1093,13 +1194,12 @@ export function createTranscript(
             requestEntry,
             abort.signal,
           );
-        } else {
-          const questions =
-            sidecar.supports("questions", requestEntry(target.sessionID)?.owner)
-              ? await sidecar.rpc.call("question.list", {
-                sessionID: target.sessionID,
-              }, abort.signal)
-              : [];
+        } else if (attention) {
+          const questions = supported
+            ? await sidecar.rpc.call("question.list", {
+              sessionID: target.sessionID,
+            }, abort.signal)
+            : [];
           if (!valid()) return;
           setState((draft) => {
             requests.replace(
@@ -1118,6 +1218,9 @@ export function createTranscript(
             draft.content = content;
           });
         }
+        // Inventory RPCs themselves fence successful reads to a ready native
+        // generation. Native loss and welcome retire the local proof below.
+        succeeded = sidecar.connected;
       } catch (error) {
         if (valid() && !isCancellation(error)) {
           setState((draft) => {
@@ -1125,13 +1228,20 @@ export function createTranscript(
           });
         }
       } finally {
-        if (kind === "question" && attentionReads === attention) {
+        if (attention && attentionReads === attention) {
           attentionReads = undefined;
+        }
+        if (attentionProofs.get(kind) === proof) {
+          if (succeeded) proof.pending = false;
+          else {
+            attentionProofs.delete(kind);
+            if (proof.retry && valid()) refreshAttention("bootstrap", kind);
+          }
         }
       }
     };
-    void optional("permission");
-    void optional("question");
+    if (!only || only === "permission") void optional("permission");
+    if (!only || only === "question") void optional("question");
   };
   type NewestCause =
     | "open"
@@ -1173,8 +1283,12 @@ export function createTranscript(
     clock = lastClock = replay.at(-1)?.clock ?? page.clock;
     if (clock.epoch !== mutationEpoch) resetMutations(clock.epoch);
     for (const frame of [...page.catchup, ...replay]) noteMutation(frame);
-    authority = minimum = page.version;
-    minimumOwner = readOwner(page.session.owner);
+    authority = page.version;
+    observedWitness = {
+      owner: readOwner(page.session.owner),
+      version: authority,
+      clock,
+    };
     baseline(items);
     buffer = [];
     bufferBytes = 0;
@@ -1244,7 +1358,6 @@ export function createTranscript(
   const reacquireNewest = async (
     cause: NewestCause,
     retryRecovery = false,
-    witness?: TranscriptReadWitness,
   ) => {
     if (!selected) return;
     if (!policy()) return;
@@ -1265,10 +1378,6 @@ export function createTranscript(
       return;
     }
     const recovering = missing;
-    requestedWitness = witness ??
-      (minimum && minimumOwner
-        ? { owner: minimumOwner, version: minimum, clock: state.clock }
-        : undefined);
     const target = selected, id = generation, request = ++load;
     const progressGeneration = `${id}:${request}`;
     readLabel = "Loading messages";
@@ -1277,6 +1386,13 @@ export function createTranscript(
     inFlight = undefined;
     bridging = undefined;
     const abort = controller = new AbortController();
+    let consumed: TranscriptReadWitness | undefined;
+    let painted: TranscriptReadWitness | undefined;
+    const replaced = (result: TranscriptSuperseded) => {
+      if (!current(id, request)) return;
+      fetching = false;
+      reconcileSuperseded(result, painted ?? consumed);
+    };
     fetching = true;
     buffer = [];
     bufferBytes = 0;
@@ -1301,13 +1417,14 @@ export function createTranscript(
         abort.signal,
         retryRecovery,
         () => {
+          consumed = readWitness();
           readStage("reading", progressGeneration);
         },
+        replaced,
       );
       if (!current(id, request)) return;
       if (outcome.kind === "superseded") {
-        fetching = false;
-        reconcileSuperseded(outcome);
+        replaced(outcome);
         return;
       }
       if (outcome.kind === "failed") throw outcome.reason;
@@ -1320,18 +1437,15 @@ export function createTranscript(
       if (page.load && !coverage(page.load)) {
         throw new Error("Invalid message coverage");
       }
+      const witness = {
+        owner: readOwner(page.session.owner),
+        version: page.version,
+      };
       if (
-        minimum && minimumOwner && (compareOwnedTranscriptVersion(
-            readOwner(page.session.owner),
-            page.version,
-            minimumOwner,
-            minimum,
-          ) ?? 0) < 0
+        observedWitness &&
+        (witnessVersionOrder(witness, observedWitness) ?? 0) < 0
       ) {
-        fetching = false;
-        reconcileSuperseded(
-          supersededTranscript({ owner: minimumOwner, version: minimum }),
-        );
+        replaced(supersededTranscript(observedWitness));
         return;
       }
       if (
@@ -1347,11 +1461,9 @@ export function createTranscript(
           // are still in flight. The new read's marker fences those frames;
           // matching-epoch frames and everything after it still prove continuity.
           if (at < replayStart) continue;
-          fetching = false;
-          reconcileSuperseded(
+          replaced(
             supersededTranscript({
-              owner: readOwner(page.session.owner),
-              version: page.version,
+              ...witness,
               clock: frame.clock,
             }),
           );
@@ -1359,11 +1471,9 @@ export function createTranscript(
         }
         if (frame.clock.seq <= nextClock.seq) continue;
         if (frame.clock.seq !== nextClock.seq + 1) {
-          fetching = false;
-          reconcileSuperseded(
+          replaced(
             supersededTranscript({
-              owner: readOwner(page.session.owner),
-              version: page.version,
+              ...witness,
               clock: frame.clock,
             }),
           );
@@ -1372,6 +1482,9 @@ export function createTranscript(
         nextClock = frame.clock;
         replay.push(frame);
       }
+      // If bodies painted early, subsequent metadata retirement compares with
+      // the body that actually painted, not the earlier admission baseline.
+      painted = { ...witness, clock: nextClock };
       reconcileNewest(page, replay, cause);
       recoveryAttempted = false;
       queueMicrotask(reserve);
@@ -1509,7 +1622,7 @@ export function createTranscript(
     load++;
     boundaryRead = undefined;
     controller?.abort();
-    attentionController?.abort();
+    retireAttention();
     if (selected && subscribed) {
       connection(selected.sidecarId).subscribe(selected.sessionID, false);
     }
@@ -1518,10 +1631,6 @@ export function createTranscript(
     const deleted = selection &&
       entry(selection.sidecarId, selection.sessionID);
     const nextView = deleted?.deleted ? "deleted" : "content";
-    projection.busy(
-      !!entities &&
-        sessionRunning(entities, entityKey("session", target.sessionID)),
-    );
     view = nextView;
     completed.clear();
     liveCompleted.clear();
@@ -1530,9 +1639,8 @@ export function createTranscript(
     clock = lastClock = undefined;
     resetMutations();
     resuming = false;
-    authority = minimum = undefined;
-    minimumOwner = undefined;
-    requestedWitness = scheduledWitness = undefined;
+    authority = undefined;
+    observedWitness = scheduledWake = undefined;
     acquired.clear();
     // Body acquisition can reset without retiring the tab's interaction scope.
     // Deletion and stop own retirement of disclosure choices and anchors.
@@ -1542,7 +1650,6 @@ export function createTranscript(
     fetching = false;
     hasBaseline = false;
     uninterruptedLive = false;
-    attentionReads = undefined;
     setState((draft) => {
       draft.selection = selection;
       draft.catalogReady = true;
@@ -1865,10 +1972,7 @@ export function createTranscript(
       } else if (previous === "cold") open(target);
       else {
         if (value === "screen") refreshAttention();
-        else {
-          attentionController?.abort();
-          attentionReads = undefined;
-        }
+        else retireAttention();
         trim();
         reserve();
       }
@@ -2018,6 +2122,11 @@ export function createTranscript(
       if (sidecarId !== target.sidecarId) return;
       if (frame.t === "harness") {
         const linked = frame.state === "connected";
+        const owner = requestEntry(target.sessionID)?.owner;
+        if (
+          (frame.target?.status ?? frame.state) !== "connected" &&
+          (!frame.target || !owner || frame.target.id === owner)
+        ) retireAttention();
         if (!linked) uninterruptedLive = false;
         if (nativeConnected !== linked) {
           nativeConnected = linked;
@@ -2088,10 +2197,7 @@ export function createTranscript(
       }
       if (indexed) {
         requests.retireSessions((id) => !!entry(sidecarId, id)?.deleted);
-        const busyChanged = projection.busy(
-          !!entities &&
-            sessionRunning(entities, entityKey("session", target.sessionID)),
-        );
+        const busyChanged = syncWork();
         if (projection.helpers(helper) || busyChanged) {
           setState((draft) => {
             draft.content = attach(contentMetadata(draft.content));
@@ -2110,33 +2216,19 @@ export function createTranscript(
       }
       if (view === "deleted") return;
       if (frame.t === "bootstrap.complete") {
-        refreshAttention();
+        refreshAttention("bootstrap");
         return;
       }
       if (frame.t === "transcript.invalidated") {
-        const key = transcriptInvalidationOwner(
-          frame,
-          readOwner(state.info?.owner),
-        );
+        const key = transcriptInvalidationOwner(frame, witnessOwner());
         if (!key) return;
-        if (
-          minimum && minimumOwner && (compareOwnedTranscriptVersion(
-              key,
-              frame.version,
-              minimumOwner,
-              minimum,
-            ) ?? 1) <= 0
-        ) {
-          return;
-        }
-        minimum = frame.version;
-        minimumOwner = key;
+        if (!observeWitness({ owner: key, version: frame.version })) return;
         if (
           authority && (compareOwnedTranscriptVersion(
               readOwner(state.info?.owner),
               authority,
               key,
-              minimum,
+              frame.version,
             ) ?? -1) >= 0
         ) {
           return;
@@ -2148,17 +2240,13 @@ export function createTranscript(
         uninterruptedLive = false;
         sources.invalidate();
         missing = true;
-        void reacquireNewest("invalidated", false, {
-          owner: key,
-          version: minimum,
-        });
+        void reacquireNewest("invalidated");
         return;
       }
       if (frame.t === "welcome") {
+        retireAttention();
         uninterruptedLive = false;
-        minimum = undefined;
-        minimumOwner = undefined;
-        requestedWitness = scheduledWitness = undefined;
+        observedWitness = scheduledWake = undefined;
         resuming =
           connection(sidecarId).resumingTranscript?.(target.sessionID) ?? false;
         if (!resuming) {
@@ -2190,10 +2278,25 @@ export function createTranscript(
             (id) => entry(sidecarId, id),
           )
         ) {
-          // Scoped index credit can deliver the request before its asking
-          // session's ancestry. Reacquire from the pending owner, rather than
-          // discard the only event or guess that the request is unrelated.
-          if (!entry(sidecarId, frame.sessionID)) refreshAttention();
+          // Route evidence can trail live attention under Inbox credit.
+          // Join the permission owner's scoped inventory without restarting
+          // it (or refreshing the unrelated question lifetime).
+          if (
+            (frame.event.op === "question.upsert" ||
+              frame.event.op === "question.remove") &&
+            !entry(sidecarId, frame.sessionID)
+          ) refreshAttention();
+          if (
+            frame.event.op === "permission.upsert" &&
+            state.temperature === "screen" &&
+            !entry(sidecarId, frame.sessionID)
+          ) {
+            void connection(sidecarId).readPermissions(
+              selected.sessionID,
+              requestEntry,
+              attentionProofs.get("permission")?.abort.signal,
+            ).catch(() => {});
+          }
           return;
         }
       } else if (frame.sessionID !== selected.sessionID) return;
@@ -2406,12 +2509,26 @@ export function createTranscript(
           }`;
           readLabel = "Loading earlier messages";
           readStage("queued", progressGeneration);
+          let consumed: TranscriptReadWitness | undefined;
+          const replaced = (result: TranscriptSuperseded) => {
+            if (!current(id, request) || !boundary.current()) return;
+            reconcileSuperseded(
+              result,
+              consumed,
+              () => paginate(gapKey, requested, until, limit - i),
+            );
+          };
           const outcome = await readBoundary(
             before,
             controller!.signal,
             false,
             () => {
+              consumed = readWitness();
               readStage("reading", progressGeneration);
+            },
+            (result) => {
+              // Its bodies already painted, so only repair the head.
+              if (current(id, request)) reconcileSuperseded(result, consumed);
             },
           );
           if (!current(id, request)) return;
@@ -2422,10 +2539,7 @@ export function createTranscript(
             continue;
           }
           if (outcome.kind === "superseded") {
-            reconcileSuperseded(
-              outcome,
-              () => paginate(gapKey, requested, until, limit - i),
-            );
+            replaced(outcome);
             return;
           }
           if (outcome.kind === "failed") throw outcome.reason;
@@ -2451,13 +2565,12 @@ export function createTranscript(
               ) ?? -1) !== 0 ||
             mutationEpoch === page.clock.epoch && page.clock.seq < mutationFloor
           ) {
-            reconcileSuperseded(
+            replaced(
               supersededTranscript({
                 owner: readOwner(page.session.owner),
                 version: page.version,
                 clock: clock ?? page.clock,
               }),
-              () => paginate(gapKey, requested, until, limit - i),
             );
             return;
           }
@@ -2602,12 +2715,7 @@ export function createTranscript(
     return work;
   };
   const refreshWork = () => {
-    if (
-      projection.busy(
-        !!entities &&
-          sessionRunning(entities, entityKey("session", target.sessionID)),
-      )
-    ) {
+    if (syncWork()) {
       setState((draft) => {
         draft.content = attach(contentMetadata(draft.content));
       });
@@ -2615,7 +2723,7 @@ export function createTranscript(
   };
   const stopEntities = entities?.observeChanges(
     refreshWork,
-    entityKey("session", target.sessionID),
+    workKey,
   );
   refreshWork();
   return owner;

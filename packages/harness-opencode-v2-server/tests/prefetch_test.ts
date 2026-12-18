@@ -4,6 +4,7 @@ import {
 } from "../../../tests/support/transcript-publication.ts";
 import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import type { MessagePage } from "../../../tests/support/transcript-observation.ts";
 import type { MessagePolicy } from "../native-policies.ts";
 import type { V2Client } from "../client.ts";
 import type { NativeMessage, NativeSession } from "../messages.ts";
@@ -46,6 +47,10 @@ function fixture(
   source = "sql:fixture:1",
   replyTo?: string,
   olderRows = older,
+  requestTranscriptCoverage?: (
+    sessionID: string,
+    priority: "attention" | "background",
+  ) => void,
 ) {
   let bodies = 0, scalars = 0, coverage = 0, failedFacts = false;
   const speculative: { optional?: boolean; priority?: string }[] = [];
@@ -116,6 +121,7 @@ function fixture(
       coverage++;
       return cover ? cover() : Promise.resolve(facts(newest).metadata);
     },
+    requestTranscriptCoverage,
     content: () => {},
     invalidated: () => {},
     diagnostic: () => {},
@@ -929,25 +935,47 @@ Deno.test("V2 Q6 prefetch is optional, one successor only, and a hit skips both 
     await f.value.stop();
   }
 });
-Deno.test("V2 page publishes its body before scalar coverage and never reads that body twice", async () => {
-  const gate = Promise.withResolvers<TranscriptFacts["metadata"]>(),
-    painted = Promise.withResolvers<void>();
-  const f = fixture(undefined, () => gate.promise);
-  try {
-    let finished = false;
-    const page = f.value.page(id, undefined, undefined, () => painted.resolve())
-      .then((value) => {
-        finished = true;
-        return value;
+Deno.test("V2 page settles before held digest coverage and never reads its body twice", async () => {
+  const gate = Promise.withResolvers<void>();
+  const requested: string[][] = [], covered: string[][] = [];
+  let coverage: Promise<void> | undefined;
+  const f = fixture(
+    undefined,
+    () => {
+      throw new Error("The page must not call the legacy coverage read");
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    (id, priority) => {
+      requested.push([id, priority]);
+      coverage = gate.promise.then(() => {
+        covered.push([id, priority]);
       });
-    await painted.promise;
-    assertEquals(finished, false);
-    assertEquals(f.counts(), { bodies: 1, scalars: 1, coverage: 1 });
-    gate.resolve(facts(newest).metadata);
-    await page;
+      return coverage;
+    },
+  );
+  try {
+    let published: MessagePage | undefined;
+    const page = await f.value.page(id, undefined, undefined, (value) => {
+      published = value;
+      assertEquals(requested, [], "coverage follows page publication");
+    });
+    assertEquals(published, page);
+    assertEquals(page.items.map((row) => row.id), newest.map((row) => row.id));
+    assertEquals(page.prompt, facts(newest).metadata.prompt);
+    assert(page.older);
+    assertEquals(requested, [[id, "background"]]);
+    assertEquals(covered, [], "the page settled while coverage was held");
+    assertEquals(f.counts(), { bodies: 1, scalars: 1, coverage: 0 });
+    gate.resolve();
+    await coverage;
+    assertEquals(covered, [[id, "background"]]);
     assertEquals(f.counts().bodies, 1);
   } finally {
-    gate.resolve(facts(newest).metadata);
+    gate.resolve();
+    await coverage;
     await f.value.stop();
   }
 });
@@ -975,3 +1003,38 @@ Deno.test("V2 mutation cancels speculative ownership and fences a late prefetch 
     await f.value.stop();
   }
 });
+
+for (const foreground of [false, true]) {
+  Deno.test(`V2 page settles from read-owned facts (foreground=${foreground})`, async () => {
+    const legacyCalled = Promise.withResolvers<never>();
+    const legacyGate = Promise.withResolvers<TranscriptFacts["metadata"]>();
+    const demands: string[][] = [];
+    const f = fixture(
+      undefined,
+      () => {
+        legacyCalled.reject(new Error("Page called the legacy coverage read"));
+        return legacyGate.promise;
+      },
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      (id, priority) => demands.push([id, priority]),
+    );
+    try {
+      let painted: TranscriptFacts["metadata"]["prompt"];
+      const request = f.value.page(id, undefined, undefined, (page) => {
+        painted = page.prompt;
+        assertEquals(demands, [], "coverage must follow the sealed page");
+      }, foreground);
+      const page = await Promise.race([request, legacyCalled.promise]);
+      assertEquals(painted, { id: "msg_19" });
+      assertEquals(page.prompt, painted);
+      assertEquals(f.counts(), { bodies: 1, scalars: 1, coverage: 0 });
+      assertEquals(demands, [[id, foreground ? "attention" : "background"]]);
+    } finally {
+      legacyGate.resolve(facts(newest).metadata);
+      await f.value.stop();
+    }
+  });
+}

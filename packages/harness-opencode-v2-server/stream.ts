@@ -66,11 +66,17 @@ export interface StreamPorts {
     signal: AbortSignal,
     generation: number,
   ): Promise<() => void | Promise<void>>;
+  history?(
+    client: V2Client,
+    signal: AbortSignal,
+    generation: number,
+  ): Promise<void>;
   event(
     event: V2Event,
     client: V2Client,
     signal: AbortSignal,
     generation: number,
+    replay?: boolean,
   ): void | Promise<void>;
   connected(client: V2Client, generation: number): void;
   disconnected(generation: number): void;
@@ -227,6 +233,7 @@ export class V2Stream {
       );
     };
     let bootstrap: Promise<void> | undefined, booted = false;
+    let history: Promise<void> | undefined;
     const queue: V2Event[] = [];
     let queuedBytes = 0;
     const seen = new Set<string>();
@@ -268,7 +275,7 @@ export class V2Stream {
     const reporting = this.ports.dispatch
       ? setInterval(report, 1000)
       : undefined;
-    const process = async (event: V2Event) => {
+    const process = async (event: V2Event, replay: boolean) => {
       signal.throwIfAborted();
       if (event.id && seen.has(event.id)) return;
       const aggregate = event.durable?.aggregateID;
@@ -278,7 +285,7 @@ export class V2Stream {
       ) return;
       // Any failed projection needs canonical resync. Logging and continuing
       // would leave a permanently absent fact under an apparently healthy clock.
-      await this.ports.event(event, client, signal, generation);
+      await this.ports.event(event, client, signal, generation, replay);
       signal.throwIfAborted();
       if (typeof aggregate === "string") {
         sequences.set(aggregate, event.durable!.seq);
@@ -292,7 +299,7 @@ export class V2Stream {
         if (seen.size > 4096) seen.delete(seen.values().next().value!);
       }
     };
-    const apply = async (event: V2Event, at = Date.now()) => {
+    const apply = async (event: V2Event, at = Date.now(), replay = false) => {
       const started = performance.now();
       active = { event, at, started };
       if (event.created !== undefined) {
@@ -300,7 +307,8 @@ export class V2Stream {
         maxNativeLagMs = Math.max(maxNativeLagMs, nativeLagMs);
       }
       try {
-        await process(event);
+        await process(event, replay);
+        signal.throwIfAborted();
         handled++;
       } finally {
         handlerMs = performance.now() - started;
@@ -381,13 +389,18 @@ export class V2Stream {
           await commit();
           while (queue.length) {
             const pending = queue.shift()!;
-            queuedBytes -=
-              new TextEncoder().encode(JSON.stringify(pending)).byteLength;
-            await apply(pending);
+            queuedBytes -= new TextEncoder().encode(JSON.stringify(pending))
+              .byteLength;
+            await apply(pending, Date.now(), true);
           }
           signal.throwIfAborted();
           booted = true;
           ready();
+          history = this.ports.history?.(client, signal, generation).catch(
+            (error) => {
+              if (!signal.aborted) this.ports.diagnostic(error);
+            },
+          );
         })();
         void bootstrap.catch((error) => owner.abort(error));
         return;
@@ -519,6 +532,7 @@ export class V2Stream {
       reader?.releaseLock();
       await bootstrap?.catch(() => {});
       await dispatch;
+      await history;
       backlog.clear();
       backlogBytes = 0;
       report();

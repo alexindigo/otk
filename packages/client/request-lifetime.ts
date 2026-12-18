@@ -6,9 +6,11 @@ import {
   type FormRequest,
   type InputPhase,
   inputTransition,
+  type PendingReplyResult,
   type PermissionReply,
   type PermissionRequest,
   type QuestionRequest,
+  type ReplyResolvedAbsent,
   type SessionLookup,
 } from "@otk/protocol";
 import { type EntryChanges, permissionRouting } from "./entry-observations.ts";
@@ -17,7 +19,7 @@ import type { DisclosureIdentity } from "./disclosure.ts";
 import { formQuestionID } from "./forms.ts";
 import { type Feedback, RequestFailure } from "./failures.ts";
 import { actionFeedback, errorFeedback } from "./failure-features.ts";
-import type { RequestOptions } from "./requests.ts";
+import type { ClientIntent, RequestOptions } from "./requests.ts";
 import type { QuestionResponse, Rpc } from "./rpc.ts";
 import { createQuestionForm, type QuestionForm } from "./question-form.ts";
 import type { StateFactory } from "./state.ts";
@@ -49,6 +51,31 @@ export type AttentionRequest =
   | PermissionRequest
   | QuestionRequest
   | FormRequest;
+
+/** An interruption can retain a displayed identity, never admit a new one.
+ * Candidates are verified, pending, non-dismissed lifetimes. */
+export function surfaceRequest<T extends PermissionRequest | QuestionRequest>(
+  candidates: readonly T[],
+  previous: T | undefined,
+  transport: boolean,
+  ready: (request: T) => boolean,
+  offered: (request: T) => boolean | undefined,
+  dirty: (request: T) => boolean = () => false,
+): T[] {
+  const retained = previous &&
+    candidates.find((request) =>
+      request.id === previous.id && request.sessionID === previous.sessionID
+    );
+  if (!transport) return retained && dirty(retained) ? [retained] : [];
+  // Loss of freshness and the readiness frame can arrive in either order.
+  // An explicit absence still drops the identity from candidates entirely.
+  if (retained && (!ready(retained) || offered(retained) === undefined)) {
+    return [retained];
+  }
+  return candidates.filter((request) =>
+    ready(request) && offered(request) === true
+  );
+}
 
 /** PermissionRequest.kind names the tool, not the request family. */
 export function attentionRequestKind(request: AttentionRequest): RequestKind {
@@ -82,6 +109,10 @@ export interface RequestLifetime extends InputPhase {
   form?: FormRequest;
   draft?: unknown;
   response?: RequestResponse;
+  replyIntent?: Pick<ClientIntent, "clientID" | "key"> & {
+    action: RequestResponseAction;
+  };
+  resolvedAbsent?: ReplyResolvedAbsent;
   scopes?: Set<string>;
   /** Client-local receipt clock of this identity; never a server timestamp. */
   arrivedAt?: number;
@@ -119,6 +150,7 @@ type PermissionAttempt = {
   count: number;
   bytes: number;
   routingChanged: boolean;
+  expected: Map<string, readonly string[]>;
 };
 type PermissionRead = {
   source: PermissionSource;
@@ -134,6 +166,7 @@ type PermissionRecovery = {
 export class RequestLifetimes {
   #records = new Map<string, RequestLifetime>();
   #unverified = new WeakSet<RequestLifetime>();
+  #restoredReplies = new WeakSet<RequestLifetime>();
   #questionForms = new Map<string, string>();
   #consumed = new WeakSet<RequestLifetime>();
   #listeners = new Set<() => void>();
@@ -171,13 +204,23 @@ export class RequestLifetimes {
   }
   snapshot(): unknown {
     return [...this.#records].flatMap(([id, { response: _, ...row }]) =>
-      row.draft !== undefined || row.dismissed ? [[id, row]] : []
+      row.draft !== undefined || row.dismissed || row.replyIntent ||
+        row.resolvedAbsent
+        ? [[id, row]]
+        : []
     );
   }
   restore(value: unknown): void {
     for (const [key, row] of value as [string, RequestLifetime][]) {
       // Saved input is custody, not fresh server authority or a new arrival.
-      const restored = { ...row, arrivedAt: undefined };
+      const restored: RequestLifetime = { ...row, arrivedAt: undefined };
+      if (row.replyIntent) {
+        this.#restoredReplies.add(restored);
+        restored.response = {
+          state: "sending",
+          action: row.replyIntent.action,
+        };
+      }
       this.#unverified.add(restored);
       this.#records.set(key, restored);
       if (row.form?.questionID) {
@@ -327,6 +370,7 @@ export class RequestLifetimes {
       count: 0,
       bytes: 0,
       routingChanged: false,
+      expected: new Map<string, readonly string[]>(),
     } satisfies PermissionAttempt;
     const { controller, events } = attempt;
     const { entry, load } = read.source;
@@ -338,8 +382,9 @@ export class RequestLifetimes {
         const loaded = await load(controller.signal);
         if (!current()) return;
         this.#atomic(() => {
-          const rows = loaded.filter((row) =>
-            !this.#newerPermissionOwner(row, attempt.liveRevision)
+          const rows = this.#reconcilePermissionInventory(
+            loaded,
+            attempt.liveRevision,
           );
           const inventorySessions = new Map(
             rows.map(({ id, sessionID }) => [id, sessionID]),
@@ -362,10 +407,17 @@ export class RequestLifetimes {
             live,
           );
           const inventory = this.permissions(scope, entry);
-          // A read begun before a route change cannot prove completeness.
-          if (inventory.length && !attempt.routingChanged) {
+          const ids = new Set(inventory.map((r) => r.id));
+          // An ancestry change may expose unobserved descendants. A fresh key
+          // publication alone does not invalidate an inventory that covers it.
+          if (
+            ids.size && !attempt.routingChanged &&
+            [...attempt.expected.values()].every((keys) =>
+              keys.every((id) => ids.has(id))
+            )
+          ) {
             this.#permissionScopes.set(scope, {
-              ids: new Set(inventory.map((r) => r.id)),
+              ids,
               source: read.source,
             });
           }
@@ -383,10 +435,24 @@ export class RequestLifetimes {
       }
     })();
   }
-  #newerPermissionOwner(row: PermissionRequest, liveRevision: number): boolean {
-    const owner = this.get("permission", row.id);
-    return !!owner && owner.sessionID !== row.sessionID &&
-      (this.#permissionLiveOwnership.get(owner) ?? 0) > liveRevision;
+  #reconcilePermissionInventory(
+    rows: readonly PermissionRequest[],
+    liveRevision: number,
+  ): PermissionRequest[] {
+    return rows.flatMap((row) => {
+      const live = this.get("permission", row.id);
+      if (
+        !live || (this.#permissionLiveOwnership.get(live) ?? 0) <= liveRevision
+      ) {
+        return [row];
+      }
+      // A scoped answer can prove ancestry before index credit reaches it.
+      // Keep that routing proof, but never rewind the live body or owner.
+      return live.sessionID === row.sessionID && live.state === "pending" &&
+          live.permission
+        ? [live.permission]
+        : [];
+    });
   }
   #abortPermissionRead(scope: string, read: PermissionRead): void {
     this.#permissionReads.delete(scope);
@@ -416,6 +482,21 @@ export class RequestLifetimes {
       }
     }
   }
+  #journalPermission(
+    read: PermissionRead,
+    id: string,
+    op: PermissionOp,
+  ): boolean {
+    const attempt = read.attempt!;
+    const { budget } = read.source;
+    attempt.bytes += JSON.stringify(op).length * 2;
+    if (
+      !budget || ++attempt.count > budget.replayops ||
+      attempt.bytes > budget.replaybytes
+    ) return false;
+    attempt.events.set(id, op);
+    return true;
+  }
   /** New routing facts invalidate coverage before notification consumers run. */
   observePermissionScopes(change: EntryChanges, entry: SessionLookup): void {
     const previousEntries = new Map(
@@ -437,25 +518,43 @@ export class RequestLifetimes {
       row.state === "pending" && row.permission ? [row.permission] : []
     );
     const recover = new Map<string, PermissionSource>();
+    const overflow = new Map<string, PermissionSource>();
     for (const [scope, read] of this.#permissionReads) {
       const attempt = read.attempt!;
-      if (
-        relevant.some(({ id }) =>
-          belongsToSession(id, scope, beforeEntry) ||
-          belongsToSession(id, scope, read.source.entry)
-        )
-      ) attempt.routingChanged = true;
-      if (
-        pending.some((request) =>
-          !attempt.events.has(request.id) &&
-          this.#entersPermissionScope(
-            request,
-            scope,
-            beforeEntry,
-            read.source.entry,
-          )
-        )
-      ) recover.set(scope, read.source);
+      for (const { id, after } of relevant) {
+        const before = belongsToSession(id, scope, beforeEntry);
+        const included = belongsToSession(id, scope, read.source.entry);
+        if (before !== included) attempt.routingChanged = true;
+        const route = included ? permissionRouting(after) : undefined;
+        if (route?.fresh) attempt.expected.set(id, route.keys);
+        else attempt.expected.delete(id);
+      }
+      for (const request of pending) {
+        if (attempt.events.has(request.id)) continue;
+        const before = this.#permissionRoute(request, scope, beforeEntry);
+        if (
+          before === "in" ||
+          !this.#permissionInScope(request, scope, read.source.entry)
+        ) continue;
+        const row = this.get("permission", request.id)!;
+        if (
+          before === "unknown" &&
+          (this.#permissionLiveOwnership.get(row) ?? 0) > attempt.liveRevision
+        ) {
+          if (
+            !this.#journalPermission(read, request.id, {
+              op: "permission.upsert",
+              request,
+            })
+          ) {
+            overflow.set(scope, read.source);
+            break;
+          }
+        } else {
+          recover.set(scope, read.source);
+          break;
+        }
+      }
     }
     for (const [scope, { ids, source }] of this.#permissionScopes) {
       if (
@@ -484,6 +583,9 @@ export class RequestLifetimes {
     this.#atomic(() => {
       for (const [scope, source] of recover) {
         this.#recoverPermissionScope(scope, source);
+      }
+      for (const [scope, source] of overflow) {
+        this.#recoverPermissionScope(scope, source, true);
       }
     });
   }
@@ -523,10 +625,9 @@ export class RequestLifetimes {
         const previous = this.get("permission", id)?.permission;
         const moved = op.op === "permission.upsert" && previous &&
           previous.sessionID !== op.request.sessionID;
-        let bytes: number | undefined;
         for (const [scope, read] of this.#permissionReads) {
           const attempt = read.attempt!;
-          const { entry, budget } = read.source;
+          const { entry } = read.source;
           if (
             moved && op.op === "permission.upsert" &&
             this.#permissionInScope(previous, scope, entry) &&
@@ -539,16 +640,13 @@ export class RequestLifetimes {
           }
           if (
             op.op === "permission.upsert"
-              ? this.#permissionRoute(op.request, scope, entry) === "outside"
+              ? !this.#permissionInScope(op.request, scope, entry)
               : !attempt.events.has(id) &&
                 !this.#permissionScopes.get(scope)?.ids.has(id)
           ) continue;
-          attempt.bytes += bytes ??= JSON.stringify(op).length * 2;
-          if (
-            !budget || ++attempt.count > budget.replayops ||
-            attempt.bytes > budget.replaybytes
-          ) overflow.set(scope, read.source);
-          else attempt.events.set(id, op);
+          if (!this.#journalPermission(read, id, op)) {
+            overflow.set(scope, read.source);
+          }
         }
         if (op.op === "permission.upsert") {
           if (moved) this.#retirePermissionScopes(id);
@@ -726,6 +824,7 @@ export class RequestLifetimes {
           row.draft = undefined;
           this.#consumed.add(row);
         }
+        row.replyIntent = undefined;
         this.#retire(kind, id, "settled-locally", "local response confirmed");
         this.#changed();
       });
@@ -738,17 +837,23 @@ export class RequestLifetimes {
     action: RequestResponseAction,
     send: () => Promise<unknown>,
     answers?: string[][],
+    intent?: ClientIntent,
   ): Promise<void> {
     const row = this.get(kind, id);
     if (row?.state !== "pending" || row.response?.state === "sending") return;
     const response: RequestResponse = { state: "sending", action, answers };
     const settle = this.settlement(kind, id);
+    if (intent) {
+      row.replyIntent = { clientID: intent.clientID, key: intent.key, action };
+    }
     row.response = response;
     this.#changed();
     try {
-      await send();
-      settle();
+      const result = await send();
+      if (isReplyResolvedAbsent(result)) this.#resolveAbsent(kind, row, result);
+      else settle();
     } catch (cause) {
+      if (row.replyIntent?.key === intent?.key) row.replyIntent = undefined;
       if (this.get(kind, id) !== row || row.response !== response) return;
       row.response = {
         state: "refused",
@@ -760,6 +865,51 @@ export class RequestLifetimes {
       };
       this.#changed();
       throw cause;
+    }
+  }
+  #resolveAbsent(
+    kind: RequestKind,
+    row: RequestLifetime,
+    result: ReplyResolvedAbsent,
+  ): void {
+    if (this.get(kind, row.id) !== row || row.resolvedAbsent) return;
+    this.#atomic(() => {
+      row.resolvedAbsent = result;
+      row.replyIntent = undefined;
+      this.#retire(kind, row.id, "settled-remotely", "resolved-absent");
+      this.#changed();
+    });
+  }
+  /** Managed reload hands the captured identity back to the original receipt. */
+  receiveReplyResult(
+    state: Readonly<import("./requests.ts").OperationState>,
+    result?: unknown,
+  ): void {
+    if (state.phase !== "succeeded" && state.phase !== "failed") return;
+    const kind = state.method === "permission.reply"
+      ? "permission"
+      : state.method === "question.reply" || state.method === "question.reject"
+      ? "question"
+      : undefined;
+    if (!kind) return;
+    for (const row of this.#records.values()) {
+      const intent = row.replyIntent;
+      if (
+        intent?.key !== state.ref.key || intent.clientID !== state.ref.clientID
+      ) continue;
+      if (!this.#restoredReplies.has(row)) return;
+      this.#restoredReplies.delete(row);
+      if (isReplyResolvedAbsent(result)) this.#resolveAbsent(kind, row, result);
+      else if (state.phase === "succeeded") {
+        this.settlement(kind, row.id)();
+        row.replyIntent = undefined;
+        this.#changed();
+      } else if (state.phase === "failed") {
+        row.replyIntent = undefined;
+        row.response = undefined;
+        this.#changed();
+      }
+      return;
     }
   }
   dispatch(
@@ -776,6 +926,8 @@ export class RequestLifetimes {
         input.requestID,
         input.optionId,
         () => admit(() => rpc.call("permission.reply", input, options)),
+        undefined,
+        options?.intent,
       );
     }
     if (reply.kind === "question") {
@@ -799,6 +951,7 @@ export class RequestLifetimes {
               : dismiss()
           ),
         answers,
+        options?.intent,
       );
     }
     if ("answer" in reply) {
@@ -862,6 +1015,7 @@ export class RequestLifetimes {
     if (kind === "permission") this.#retirePermissionScopes(id);
     Object.assign(row, phase);
     row.response = undefined;
+    if (state === "settled-locally") row.replyIntent = undefined;
     row.reason = reason;
     this.#records.set(key(kind, row.id), row);
     this.#retireFolds(row);
@@ -1131,4 +1285,27 @@ export class RequestLifetimes {
   dismissed(scope: string, entry: SessionLookup): RequestLifetime[] {
     return this.#pending(scope, entry).filter((row) => row.dismissed);
   }
+  /** Only an unresolved result needs copy; the correlated tool renders itself. */
+  absentReplies(scope: string, entry: SessionLookup): RequestLifetime[] {
+    return [...this.#records.values()].filter((row) =>
+      row.resolvedAbsent && !row.resolvedAbsent.transcript &&
+      this.#inScope(row, scope, entry) && !!row.sessionID &&
+      !this.#deleted(row.sessionID)
+    );
+  }
+}
+
+export function isReplyResolvedAbsent(
+  result: unknown,
+): result is Exclude<PendingReplyResult, null> {
+  return !!result && typeof result === "object" &&
+    "state" in result && result.state === "resolved-absent";
+}
+
+export function absentReplyText(row: RequestLifetime): string[] {
+  if (typeof row.draft === "string") return row.draft ? [row.draft] : [];
+  const form = row.draft as import("./forms.ts").FormState | undefined;
+  return Object.values(form?.drafts ?? {}).flatMap((draft) =>
+    draft.choice?.own ? [draft.choice.own] : []
+  );
 }

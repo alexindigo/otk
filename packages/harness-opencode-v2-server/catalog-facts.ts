@@ -91,8 +91,11 @@ export interface CatalogReadOptions {
   signal?: AbortSignal;
   warm?: AbortSignal;
   optional?: boolean;
+  catalog?: true;
+  onAdmitted?(): void;
 }
 export interface CatalogReadPort {
+  readonly reportsAdmission?: true;
   read<K extends keyof NativeCatalogReads>(
     kind: K,
     input: NativeCatalogReads[K]["input"],

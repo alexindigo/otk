@@ -10,6 +10,7 @@ import { mapMessage, mapPart, mapSession } from "../map.ts";
 import type { Session } from "../types.ts";
 import type { PrefetchPage } from "../message-prefetch.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
+import { bounded } from "../../../tests/support/resources.ts";
 import type { SessionErrorState } from "@otk/protocol";
 import { sessionErrorMessage } from "@otk/protocol";
 
@@ -303,8 +304,8 @@ for (const update of ["body", "selection"] as const) {
       assertEquals(page.prompt, selection());
       assertEquals(
         published?.prompt,
-        { ...selection(), agent: "build" },
-        "body publication retains last-good worker selection until coverage settles",
+        selection(),
+        "body publication already carries the read-owned worker selection",
       );
       assertEquals(
         JSON.stringify(page.items[0].parts).includes("Refreshed prompt"),
@@ -520,8 +521,10 @@ Deno.test("@load @messages prefetched bodies and scalar metadata reuse current r
   }
 });
 
-Deno.test("@load @messages native page publishes atomic bodies before held metadata without another native read", async () => {
+Deno.test("@load @messages native page publishes atomic bodies and completes before held coverage without another native read", async () => {
   const settings = cfg(), held = Promise.withResolvers<void>();
+  const edges: string[] = [];
+  let coverage: Promise<void> | undefined;
   let reads = 0;
   const raw: Session = {
     id: "s",
@@ -556,33 +559,54 @@ Deno.test("@load @messages native page publishes atomic bodies before held metad
     info: (value) => Promise.resolve(mapSession(value)),
     decorate: (message) => message,
     summaries: () => ({}),
-    metadata: async () => {
-      await held.promise;
-      return { prompt: { id: "m" }, boundaries: [] };
+    metadata: () => Promise.resolve({ prompt: { id: "m" }, boundaries: [] }),
+    requestCoverage: (id, priority, boundary) => {
+      assertEquals([id, priority, boundary], [
+        "opcv1-s",
+        "background",
+        { messageID: "m", created: 1 },
+      ]);
+      edges.push("coverage-requested");
+      return coverage = held.promise.then(() => {
+        edges.push("coverage-settled");
+      });
     },
   });
-  let settled = false;
   const result = transcript.page(
     "opcv1-s",
     undefined,
     undefined,
-    published.resolve,
+    (page) => {
+      edges.push("body");
+      published.resolve(page);
+    },
   )
     .then((page) => {
-      settled = true;
+      edges.push("terminal");
       return page;
     });
   try {
-    const page = await published.promise;
+    const [page, terminal] = await bounded(
+      "native body publication and read-owned terminal page",
+      Promise.all([published.promise, result]),
+    );
     assertEquals(page.items.map((item) => item.id), ["m"]);
-    assertEquals(settled, false);
     assertEquals(reads, 1);
+    assertEquals(terminal.prompt?.id, "m");
+    assertEquals(edges, ["body", "coverage-requested", "terminal"]);
     held.resolve();
-    assertEquals((await result).prompt?.id, "m");
+    await coverage;
+    assertEquals(edges, [
+      "body",
+      "coverage-requested",
+      "terminal",
+      "coverage-settled",
+    ]);
     assertEquals(reads, 1);
   } finally {
     held.resolve();
     await result;
+    await coverage;
   }
 });
 

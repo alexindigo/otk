@@ -39,6 +39,8 @@ export interface SessionPorts {
   connectionKey?(): unknown;
   /** Both serving transport and native link are live; unknown is not live. */
   connected?(): boolean;
+  /** Request effects can park for native readiness on a live OTK socket. */
+  requestConnected?(): boolean;
   onToolCompleted?: ToolCompletionSource;
   modelCatalog?: ModelCatalogOwner;
   directoryCatalog?: DirectoryCatalogLease;

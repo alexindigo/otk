@@ -16,6 +16,15 @@ import type { V2Event } from "./stream.ts";
 export type NativeMessage = Awaited<
   ReturnType<OpenCodeClient["message"]["list"]>
 >["data"][number];
+export type MessageReadPurpose = "foreground" | "history";
+
+function messageReadLane(
+  purpose: MessageReadPurpose | undefined,
+  defaultLane: NativeReadLane,
+): NativeReadLane {
+  if (purpose === "history") return "background";
+  return purpose === "foreground" ? "interactive" : defaultLane;
+}
 import type { NativeSession } from "./metadata.ts";
 export type { NativeSession } from "./metadata.ts";
 /** Exact stock inventory, not prefix suppression: future subtypes stay records. */
@@ -285,6 +294,7 @@ export class Messages {
     id: string,
     cursor: string,
     signal: AbortSignal,
+    purpose?: MessageReadPurpose,
   ): Promise<NativePage> {
     const result = await this.client().read(
       (api) =>
@@ -294,7 +304,7 @@ export class Messages {
           limit: SCAN_ROWS,
         }, { signal }),
       signal,
-      "interactive",
+      messageReadLane(purpose, "interactive"),
     );
     return {
       items: [...result.data],
@@ -309,7 +319,7 @@ export class Messages {
     cursor?: string,
     signal?: AbortSignal,
     type?: NativeMessage["type"],
-    lane: "bulk" | "background" = "bulk",
+    purpose?: MessageReadPurpose,
   ): Promise<NativePage> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > SCAN_ROWS) {
       throw new RangeError("Invalid message page size");
@@ -323,7 +333,7 @@ export class Messages {
           ...(type ? { type } : {}),
         }, { signal }),
       signal,
-      lane,
+      messageReadLane(purpose, "bulk"),
     );
     return {
       items: [...result.data].reverse(),
@@ -336,6 +346,7 @@ export class Messages {
     id: string,
     messageID: string,
     signal?: AbortSignal,
+    purpose?: MessageReadPurpose,
   ): Promise<NativeMessage> {
     return await this.client().read(
       (api) =>
@@ -343,7 +354,7 @@ export class Messages {
           signal,
         }),
       signal,
-      "interactive",
+      messageReadLane(purpose, "interactive"),
     );
   }
   async exact(
@@ -407,11 +418,19 @@ export class Messages {
     id: string,
     cutoff: string,
     signal: AbortSignal,
+    purpose?: MessageReadPurpose,
   ): Promise<NativePage> {
     let cursor: string | undefined;
     do {
       signal.throwIfAborted();
-      const page = await this.page(id, 10, cursor, signal);
+      const page = await this.page(
+        id,
+        10,
+        cursor,
+        signal,
+        undefined,
+        purpose,
+      );
       const boundary = page.items.findIndex((message) => message.id === cutoff);
       if (boundary !== -1) {
         return { items: page.items.slice(0, boundary), next: page.next };

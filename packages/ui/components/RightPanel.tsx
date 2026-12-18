@@ -28,6 +28,7 @@ export default function RightPanel(props: {
   regionID?: string;
   collapseToggle?: Element;
   ready: boolean;
+  controlsReady: boolean;
   supports(capability: CapabilityName): boolean;
   onLayout(patch: Partial<Preferences["shellLayout"]>): Promise<void>;
 }): import("solid-js").Element {
@@ -53,6 +54,7 @@ export default function RightPanel(props: {
   const width = resize.width;
   const native = nativeAttributes(() => resize.handlers);
   const save = async (patch: Partial<Preferences["shellLayout"]>) => {
+    if (!props.ready) return;
     try {
       await props.onLayout(patch);
     } catch (error) {
@@ -67,10 +69,11 @@ export default function RightPanel(props: {
         aria-label="Right panel views"
         aria-orientation={input.rail ? "vertical" : "horizontal"}
       >
-        <For each={props.ready ? views() : []} keyed={(v) => v.id}>
+        <For each={props.controlsReady ? views() : []} keyed={(v) => v.id}>
           {(view) => (
             <button
               type="button"
+              disabled={!props.ready}
               {...selection({
                 class: "otk-icon-button" +
                   (input.rail ? " otk-panel-rail-button" : ""),

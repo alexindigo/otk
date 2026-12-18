@@ -9,12 +9,18 @@ export function connectionPublication(
   return {
     index: sink.index,
     retainedSessions: sink.retainedSessions,
-    retainedTerminalSessions: sink.retainedTerminalSessions,
+    ...(sink.retainedTerminalSessions && {
+      retainedTerminalSessions(candidates: readonly string[]) {
+        return signal.aborted ? [] : sink.retainedTerminalSessions!(candidates);
+      },
+    }),
     error: (value) => {
       if (!signal.aborted) sink.error?.(value);
     },
-    projectSeeds: (values) => {
-      if (!signal.aborted) sink.projectSeeds?.(values);
+    projectSeeds: (values, current = () => true) => {
+      if (!signal.aborted && current()) {
+        return sink.projectSeeds?.(values, () => !signal.aborted && current());
+      }
     },
     projectMetadata: (project, source) =>
       !signal.aborted && (sink.projectMetadata?.(project, source) ?? false),
@@ -41,6 +47,9 @@ export function connectionPublication(
     },
     heldRepair: (id, target) => {
       if (!signal.aborted) sink.heldRepair?.(id, target);
+    },
+    historyStarted: () => {
+      if (!signal.aborted) sink.historyStarted?.();
     },
     bootstrapComplete: () => {
       if (!signal.aborted) sink.bootstrapComplete();

@@ -206,6 +206,8 @@ Deno.test("V2 permissions preserve asking owner and distinguish decline from exp
     "A retired identity never reaches native again",
   );
   assertEquals(f.fences(), 1);
+  // Only the retired identity was made unavailable; the next fixture answers.
+  f.response(() => Promise.resolve(new Response(null, { status: 204 })));
   f.pending.acceptPermission({ directory: "/repo" }, {
     id: "per_feedback",
     sessionID: "ses_helper",
@@ -229,7 +231,7 @@ for (
     { message: "already settled elsewhere" },
   ]
 ) {
-  Deno.test(`V2 permission 404 retires identity across stale inventory, events and replies: ${JSON.stringify(body)}`, async () => {
+  Deno.test(`V2 permission absence needs inventory after 404: ${JSON.stringify(body)}`, async () => {
     const f = fixture(), location = { directory: "/repo" };
     const request = {
       id: "per_gone",
@@ -244,13 +246,20 @@ for (
       requestID: request.id,
       optionId: "once" as const,
     };
-    await f.pending.permissions.replyPermission(reply, f.operation);
+    await assertRejects(
+      () => f.pending.permissions.replyPermission(reply, f.operation),
+      OperationFailure,
+    );
+    assertEquals(f.pending.settled("permission", request.id), false);
+    assertEquals(f.calls.length, 1);
+    f.response(() => Promise.resolve(Response.json({ data: [] })));
+    assertEquals(await f.pending.permissions.currentPermissions!(helper), []);
     assertEquals(f.pending.settled("permission", request.id), true);
     f.pending.replacePermissions(location, [request]);
     f.pending.acceptPermission(location, request);
     await f.pending.permissions.replyPermission(reply, f.operation);
     assertEquals(await f.pending.permissions.listPermissions(root), []);
-    assertEquals(f.calls.length, 1);
+    assertEquals(f.calls.length, 2);
   });
 }
 Deno.test("V2 global-owner forms retain location and typed answers, failures retain pending drafts", async () => {

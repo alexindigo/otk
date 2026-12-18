@@ -29,6 +29,7 @@ import {
   connectRequests,
   fixtureFailure,
   type FixtureRequest,
+  fixtureRequests,
   replyRequest,
 } from "../../../tests/support/request-wire.ts";
 import { createState, type StateFactory } from "../state.ts";
@@ -952,6 +953,97 @@ for (const boundary of ["baseline", "projection"]) {
         "projection-error",
       );
       assertEquals(transcript.deliveryDiagnostics?.get("a").accepted?.seq, 0);
+    } finally {
+      f.stop();
+    }
+  });
+}
+
+for (const edge of ["pending", "settled"] as const) {
+  Deno.test(`Bootstrap reuses ${edge} attention proof and retries only failures`, async () => {
+    const f = fixture(policy);
+    f.connection.supports = (capability) =>
+      capability === "permissions" || capability === "questions";
+    const bootstrap = () =>
+      f.owner.receive("server", { t: "bootstrap.complete" }, true);
+    try {
+      f.owner.setDemand({
+        scope: scope(),
+        sessions: [target("a")],
+        selected: target("a"),
+      });
+      const [permission, question] = f.requests.splice(0, 2);
+      assertEquals([permission.method, question.method], [
+        "permission.list",
+        "question.list",
+      ]);
+      if (edge === "pending") {
+        bootstrap();
+        assertEquals(f.requests.map(({ method }) => method), [
+          "session.messages",
+        ]);
+      }
+      replyRequest(f.connection.rpc, permission, []);
+      replyRequest(f.connection.rpc, question, undefined, fixtureFailure());
+      await turns();
+      if (edge === "settled") bootstrap();
+      assertEquals(f.requests.map(({ method }) => method), [
+        "session.messages",
+        "question.list",
+      ]);
+      replyRequest(f.connection.rpc, f.requests.pop()!, []);
+      await turns();
+      bootstrap();
+      assertEquals(f.requests.map(({ method }) => method), [
+        "session.messages",
+      ]);
+    } finally {
+      f.stop();
+    }
+  });
+}
+
+for (const lost of ["native", "transport"] as const) {
+  Deno.test(`Bootstrap can recover permission inventory after ${lost} authority loss`, async () => {
+    const f = fixture(policy);
+    f.connection.supports = (capability) => capability === "permissions";
+    // Keep transport resume pending so only the bootstrap trigger can read.
+    f.connection.resumingTranscript = () => true;
+    try {
+      f.owner.setDemand({
+        scope: scope(),
+        sessions: [target("a")],
+        selected: target("a"),
+      });
+      const first = f.requests.shift()!;
+      assertEquals(first.method, "permission.list");
+      replyRequest(f.connection.rpc, first, []);
+      await turns();
+      if (lost === "native") {
+        f.owner.receive("server", {
+          t: "harness",
+          state: "reconnecting",
+        }, true);
+        f.owner.receive("server", { t: "harness", state: "connected" }, true);
+      } else {
+        f.owner.receive("server", {
+          t: "welcome",
+          protocol: 1,
+          messages: policy,
+          requests: fixtureRequests(),
+          sidecar: {
+            version: "test",
+            build: "test",
+            instance: "test",
+            harness: { kind: "test", version: "test", url: "" },
+          },
+        }, true);
+      }
+      f.owner.receive("server", { t: "bootstrap.complete" }, true);
+      assertEquals(
+        f.requests.map(({ method }) => method),
+        ["session.messages", "permission.list"],
+      );
     } finally {
       f.stop();
     }

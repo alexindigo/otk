@@ -6,6 +6,7 @@ import type { Directory } from "./directory.ts";
 import type { RawQuestion } from "./types.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import type { PendingQuestions } from "./pending-questions.ts";
+import { replyIdentity, replyTerminal } from "./pending-reply.ts";
 
 export function questions(
   client: Client,
@@ -36,6 +37,57 @@ export function questions(
     }
   };
   return {
+    pendingReply: {
+      identify(id) {
+        const row = pending.get(id);
+        return row &&
+          replyIdentity(
+            id,
+            row.request.sessionID,
+            row.directory ?? directory.cached(row.request.sessionID),
+            row.request.toolSource,
+          );
+      },
+      async current(identity, signal) {
+        const rows = await client.json<RawQuestion[]>("/question", {
+          lane: "control",
+          query: { directory: identity.directory },
+          signal,
+        });
+        return rows.some((row) =>
+            row.id === identity.requestID &&
+            ids.encode(row.sessionID) === identity.sessionID &&
+            (!identity.tool ||
+              row.tool?.callID === identity.tool.callID &&
+                row.tool?.messageID === identity.tool.messageID)
+          )
+          ? true
+          : undefined;
+      },
+      terminal: (identity, signal) => replyTerminal(client, identity, signal),
+    },
+    async currentQuestion(requestID, signal) {
+      const original = pending.get(requestID);
+      if (!original) return false;
+      const dir = original.directory ??
+        await directory.resolve(original.request.sessionID, signal);
+      const capture = pending.capture(dir);
+      try {
+        const rows = (await client.json<RawQuestion[]>("/question", {
+          lane: "interactive",
+          query: { directory: dir },
+          signal,
+        })).map(mapQuestion);
+        signal?.throwIfAborted();
+        const served = capture.commit(rows);
+        const current = pending.get(requestID);
+        return served && rows.some(({ id, sessionID }) =>
+          id === requestID && sessionID === original.request.sessionID
+        ) && current?.request.sessionID === original.request.sessionID;
+      } finally {
+        capture.release();
+      }
+    },
     async listQuestions(sessionID, signal) {
       const dir = await directory.resolve(sessionID, signal);
       await ensure(dir, signal);
@@ -89,6 +141,9 @@ export function mapQuestion(raw: RawQuestion): QuestionRequest {
   return {
     id: raw.id,
     sessionID: ids.encode(raw.sessionID),
+    ...(raw.tool?.callID && raw.tool?.messageID
+      ? { toolSource: raw.tool }
+      : {}),
     questions: raw.questions.map((q) => ({
       header: q.header,
       text: q.question,

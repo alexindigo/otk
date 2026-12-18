@@ -39,6 +39,8 @@ export interface ProjectTopology {
 export interface ProjectSeed {
   presentation?: ProjectPresentation;
   nativeProject?: Pick<ProjectMetadata, "updated" | "topology">;
+  /** All native projects matching this directory in inventory, including multi-owner roots. */
+  observedProjects?: readonly { id: string; topology: string }[];
   directory: string;
   identities?: readonly ProjectIdentityFact[];
   topology?: ProjectTopology | null;

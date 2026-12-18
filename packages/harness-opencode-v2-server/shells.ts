@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { isShellNotFoundError } from "@opencode/client";
 import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
-import type { ActionOperation } from "./client.ts";
-import type { OpenCodeClient, V2Client } from "./client.ts";
+import {
+  type ActionOperation,
+  type OpenCodeClient,
+  type V2Client,
+  V2HttpFailure,
+} from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { interrupt } from "./interrupt.ts";
 import type { V2Event } from "./stream.ts";
@@ -10,6 +15,9 @@ type Location = { directory: string; workspaceID?: string };
 type Info = Awaited<
   ReturnType<OpenCodeClient["shell"]["list"]>
 >["data"][number];
+type ShellOwner =
+  | { state: "running"; location: Location }
+  | { state: "terminal" | "absent" | "ambiguous" | "foreign" };
 
 /** V2 parks user-shell results (including launch failures) with resume:false.
  * A model shell's background result has a job ID and wakes the runner. */
@@ -208,22 +216,120 @@ export class V2Shells {
     this.#remove(id);
     return { sessionID, ended: event.created };
   }
-  /** Only a shell in the captured session's native roster can be terminated. */
+  /** Stock V2 shells do not move with the session. Its current directory is a
+   * candidate for a positive match, but a miss there is not negative evidence. */
+  async #exactOwner(
+    client: V2Client,
+    sessionID: string,
+    shellID: string,
+    signal?: AbortSignal,
+  ): Promise<ShellOwner> {
+    const original = this.#bySession.get(sessionID)?.get(shellID)?.location;
+    let location = original;
+    if (!location) {
+      const session = await client.read(
+        (api) => api.session.get({ sessionID }, { signal }),
+        signal,
+        "interactive",
+      );
+      if (session?.id !== sessionID) return { state: "ambiguous" };
+      location = session.location;
+    }
+    // The 2.2.6 public shell routes cannot select a workspace-specific instance.
+    if (!location?.directory || location.workspaceID !== undefined) {
+      return { state: "ambiguous" };
+    }
+    const route = { id: shellID, location: { directory: location.directory } };
+    try {
+      const result = await client.read(
+        (api) => api.shell.get(route, { signal }),
+        signal,
+        "interactive",
+      );
+      const info = result?.data;
+      if (
+        result?.location?.directory !== route.location.directory ||
+        info?.id !== shellID || typeof info.metadata?.sessionID !== "string"
+      ) {
+        return { state: "ambiguous" };
+      }
+      if (info.metadata.sessionID !== sessionID) return { state: "foreign" };
+      if (info.status === "running") {
+        return { state: "running", location: route.location };
+      }
+      if (
+        info.status === "exited" || info.status === "timeout" ||
+        info.status === "killed"
+      ) return { state: "terminal" };
+      return { state: "ambiguous" };
+    } catch (cause) {
+      signal?.throwIfAborted();
+      const error = cause instanceof OperationFailure ? cause.cause : undefined;
+      if (
+        !client.signal.aborted && error instanceof V2HttpFailure &&
+        error.status === 404 && isShellNotFoundError(error.cause) &&
+        error.cause.id === shellID
+      ) {
+        return { state: original ? "absent" : "ambiguous" };
+      }
+      throw cause;
+    }
+  }
+
+  async lookupOwner(
+    client: V2Client,
+    id: string,
+    shellID: string,
+    signal?: AbortSignal,
+  ): Promise<"absent" | "present" | "ambiguous"> {
+    const { state } = await this.#exactOwner(
+      client,
+      ids.decode(id),
+      shellID,
+      signal,
+    );
+    if (state === "absent") return "absent";
+    return state === "running" || state === "terminal"
+      ? "present"
+      : "ambiguous";
+  }
+
+  /** Only a confirmed running shell at its exact native location may be deleted. */
   async terminate(
     client: V2Client,
     id: string,
     shellID: string,
     operation?: ActionOperation,
   ): Promise<void> {
-    const shell = this.#bySession.get(ids.decode(id))?.get(shellID);
-    if (!shell || !await this.#terminate(client, shell, operation)) {
+    const owner = await this.#exactOwner(
+      client,
+      ids.decode(id),
+      shellID,
+      operation?.signal,
+    );
+    if (owner.state === "absent" || owner.state === "terminal") {
+      throw missingShell();
+    }
+    if (owner.state !== "running") {
+      throw new OperationFailure("rejected", "native.rejected", undefined, {
+        reason:
+          "Could not confirm that this shell belongs to the session at its native location.",
+      });
+    }
+    if (
+      !await this.#terminate(
+        client,
+        { id: shellID, location: owner.location },
+        operation,
+      )
+    ) {
       throw missingShell();
     }
     // Exit/deletion events own the roster, not the caller or its HTTP receipt.
   }
   async #terminate(
     client: V2Client,
-    shell: RunningShell,
+    shell: Pick<RunningShell, "id" | "location">,
     operation?: ActionOperation,
   ): Promise<boolean> {
     return (await client.effect(

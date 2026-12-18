@@ -10,27 +10,6 @@ import { RequestTracker } from "./requests.ts";
 import type { Operation, RequestOptions } from "./requests.ts";
 import type { RequestTrackerOptions } from "./requests.ts";
 
-/** Check the serving HTTP endpoint, without waiting for its body. */
-export function serverReachable(
-  base: URL,
-  fetcher: typeof fetch = fetch,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  return serverHealthResponse(base, fetcher, signal).then((r) => !!r?.ok);
-}
-
-function serverHealthResponse(
-  base: URL,
-  fetcher: typeof fetch,
-  signal?: AbortSignal,
-): Promise<Response | undefined> {
-  const timeout = AbortSignal.timeout(5000);
-  return fetcher(new URL("health", base), {
-    cache: "no-store",
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  }).catch(() => undefined);
-}
-
 export type ServerHealth =
   | { kind: "unreachable" }
   | { kind: "reachable"; identity?: { build: string; protocol: number } };
@@ -179,12 +158,14 @@ export class HttpRequests {
   policy(value: NonNullable<HttpRequestsOptions["policy"]>): void {
     this.#policy = value;
   }
+  /** The serving endpoint's health. Only the connection's reachability owner
+   * reads it; nothing else probes again and decides differently. */
   async health(signal: AbortSignal, identify: boolean): Promise<ServerHealth> {
-    const response = await serverHealthResponse(
-      this.options.base,
-      this.options.fetcher ?? fetch,
-      signal,
-    );
+    const fetcher = this.options.fetcher ?? fetch;
+    const response = await fetcher(new URL("health", this.options.base), {
+      cache: "no-store",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+    }).catch(() => undefined);
     if (!response?.ok) return { kind: "unreachable" };
     if (identify) {
       const value = await response.json().catch(() => undefined);

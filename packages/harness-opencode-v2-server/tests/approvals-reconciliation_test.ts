@@ -21,11 +21,21 @@ test("native permission 404 retires automatic reply through resync and snapshot 
     resources: ["file.ts"],
   };
   let posts = 0;
+  const checked = Promise.withResolvers<void>();
+  const absence = Promise.withResolvers<void>();
   const client = new V2Client(
     { endpoint: { url: "http://localhost:4000" }, pid: 1, version: "2.2.6" },
     1000,
     new AbortController().signal,
-    () => {
+    async (input, init) => {
+      const method = init?.method ??
+        (input instanceof Request ? input.method : "GET");
+      if (method !== "POST") {
+        if (!posts) return Response.json({ data: [request] });
+        checked.resolve();
+        await absence.promise;
+        return Response.json({ data: [] });
+      }
       posts++;
       return Promise.resolve(
         Response.json({ message: "settled elsewhere" }, { status: 404 }),
@@ -42,6 +52,15 @@ test("native permission 404 retires automatic reply through resync and snapshot 
     pending.acceptPermission(location, request);
     store.setAuto(root, true);
     index.reset([entry(root)]);
+    await checked.promise;
+    assertEquals(pending.settled("permission", request.id), false);
+    assertEquals(
+      store.list([root], undefined, 100).some((row) =>
+        row.outcome === "confirmed"
+      ),
+      false,
+    );
+    absence.resolve();
     await waitFor(() => pending.settled("permission", request.id), Boolean);
     for (let n = 0; n < 4; n++) {
       pending.replacePermissions(location, [request]);
@@ -55,6 +74,7 @@ test("native permission 404 retires automatic reply through resync and snapshot 
     assertEquals(posts, 1);
     assertEquals(store.list([root], undefined, 100).length, 1);
   } finally {
+    absence.resolve();
     feature.close();
     db.close();
   }

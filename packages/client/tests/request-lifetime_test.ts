@@ -5,6 +5,7 @@ import {
   requestDisclosureIdentity,
   RequestLifetimes,
   requestRefusal,
+  surfaceRequest,
 } from "../request-lifetime.ts";
 import {
   createDisclosures,
@@ -19,6 +20,59 @@ import type {
   QuestionRequest,
 } from "@otk/protocol";
 
+Deno.test("native handoff keeps a displayed request, not a retained draft or new ask", () => {
+  const owner = new RequestLifetimes();
+  const next = { ...permission, id: "next" };
+  owner.restore([[`permission:${next.id}`, {
+    id: next.id,
+    kind: "permission",
+    state: "pending",
+    permission: next,
+    draft: "Not evidence",
+  }]]);
+  owner.receive({ op: "permission.upsert", request: permission });
+  const pick = (previous: PermissionRequest | undefined, ready: boolean) =>
+    surfaceRequest(
+      owner.permissions(),
+      previous,
+      true,
+      () => ready,
+      () => true,
+    );
+  assertEquals(pick(undefined, false), []);
+  assertEquals(pick(undefined, true), [permission]);
+  owner.receive({ op: "permission.upsert", request: next });
+  assertEquals(pick(permission, false), [permission]);
+  // Evidence can go stale before the readiness frame reaches the browser.
+  assertEquals(
+    surfaceRequest(
+      owner.permissions(),
+      permission,
+      true,
+      () => true,
+      () => undefined,
+    ),
+    [permission],
+  );
+  assertEquals(
+    surfaceRequest(
+      owner.permissions(),
+      undefined,
+      true,
+      () => true,
+      () => undefined,
+    ),
+    [],
+  );
+  owner.receive({
+    op: "permission.remove",
+    requestID: permission.id,
+    sessionID: permission.sessionID,
+  });
+  assertEquals(pick(permission, false), []);
+  assertEquals(pick(permission, true), [next]);
+});
+
 Deno.test("a restored question holds its draft without blocking until native confirms it", () => {
   const before = new RequestLifetimes();
   before.receive({ op: "question.upsert", request: question });
@@ -30,6 +84,48 @@ Deno.test("a restored question holds its draft without blocking until native con
   after.receive({ op: "question.upsert", request: question });
   assertEquals(after.questions(), [question]);
   assertEquals(after.get("question", question.id)?.draft, "Unsubmitted answer");
+});
+
+Deno.test("the exact restored receipt publishes absence without consuming the unconfirmed answer", async () => {
+  const before = new RequestLifetimes();
+  before.receive({ op: "question.upsert", request: question });
+  before.draft("question", question.id, "Keep this input");
+  const sent = Promise.withResolvers<null>();
+  const intent = { key: "intent", clientID: "client" };
+  const pending = before.respond(
+    "question",
+    question.id,
+    "answer",
+    () => sent.promise,
+    [["Keep this input"]],
+    intent,
+  );
+  const after = new RequestLifetimes();
+  after.restore(before.snapshot());
+  assertEquals(after.questions(), []);
+  const state = {
+    method: "question.reply",
+    phase: "succeeded",
+    connection: "connected",
+    seq: 5,
+    ref: { ...intent, window: "original-window", id: "attempt" },
+  } as const;
+  after.receiveReplyResult({ ...state, ref: { ...state.ref, key: "other" } }, {
+    state: "resolved-absent",
+  });
+  assertEquals(after.absentReplies(question.sessionID, () => undefined), []);
+  after.receiveReplyResult(state, { state: "resolved-absent" });
+  assertEquals(
+    after.absentReplies(question.sessionID, () => undefined).map((row) =>
+      row.draft
+    ),
+    ["Keep this input"],
+  );
+  assertEquals(after.questions(), []);
+  assertEquals(after.get("question", question.id)?.replyIntent, undefined);
+  sent.resolve(null);
+  await pending;
+  assertEquals(before.get("question", question.id)?.draft, undefined);
 });
 
 Deno.test("request owner publishes sending before dispatch and retains refusal by ID", async function requestResponseLifetime() {
@@ -267,6 +363,28 @@ Deno.test("a permission replay overflow immediately re-reads the same scope", as
   assertEquals(await read, [permission]);
   assertEquals(owner.permissions(scope), [permission]);
   assertEquals(owner.permissionRecovery(scope), undefined);
+});
+
+Deno.test("unrouted permission traffic leaves a scoped read intact and keeps newer inventory-proven input", async () => {
+  const owner = new RequestLifetimes();
+  const scope = permission.sessionID;
+  const old = { ...permission, sessionID: "child" };
+  const live = { ...old, title: "Updated during read" };
+  const held = Promise.withResolvers<PermissionRequest[]>();
+  const signals: AbortSignal[] = [];
+  const read = owner.readPermissions(scope, () => undefined, (signal) => {
+    signals.push(signal);
+    return held.promise;
+  }, { replayops: 1, replaybytes: 8192 });
+  owner.receive({ op: "permission.upsert", request: live });
+  owner.receive({
+    op: "permission.upsert",
+    request: { ...old, id: "unrelated", sessionID: "elsewhere" },
+  });
+  held.resolve([old]);
+  assertEquals(await read, [live]);
+  assertEquals(signals.map(({ aborted }) => aborted), [false]);
+  assertEquals(owner.permissions(scope), [live]);
 });
 
 Deno.test("a second permission overflow stays visible and Retry gets a fresh read", async () => {
@@ -829,6 +947,26 @@ Deno.test("retirement while a response is pending fences its late completion and
   owner.replace("question", [question], "parent", entry);
   assertEquals(owner.questions(), []);
   assertEquals(owner.get("question", "q")?.state, "settled-remotely");
+});
+Deno.test("confirmation releases reply custody after native retirement wins delivery", async () => {
+  const owner = new RequestLifetimes();
+  owner.receive({ op: "question.upsert", request: question });
+  const rpc = Promise.withResolvers<void>();
+  const response = owner.respond(
+    "question",
+    "q",
+    "dismiss",
+    () => rpc.promise,
+    undefined,
+    { clientID: "client", key: "dismiss" },
+  );
+  owner.receive({ op: "question.remove", requestID: "q", sessionID: "child" });
+  assertEquals(owner.get("question", "q")?.replyIntent?.key, "dismiss");
+  rpc.resolve();
+  await response;
+  assertEquals(owner.snapshot(), []);
+  owner.replace("question", [question], "parent", entry);
+  assertEquals(owner.questions(), []);
 });
 Deno.test("failed reconnect inventory cannot change a locally dismissed request or its draft", async () => {
   const owner = new RequestLifetimes();

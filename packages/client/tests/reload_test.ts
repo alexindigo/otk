@@ -104,10 +104,9 @@ Deno.test("pendingChoiceBytes preserves each keyed part until explicitly dropped
   assertEquals(await bytes.read("other", "requested"), "another image");
 });
 
-Deno.test("Reload checkpoints before probing and stays put when unreachable", async () => {
-  const steps: string[] = [];
+function steppedReload(steps: string[]) {
   let saved: string | null = null;
-  const reload = createReload({
+  return createReload({
     storage: {
       getItem: () => saved,
       setItem: (_key: string, value: string) => {
@@ -115,14 +114,30 @@ Deno.test("Reload checkpoints before probing and stays put when unreachable", as
         saved = value;
       },
     },
-    reachable: () => {
-      steps.push("probe");
-      return Promise.resolve(false);
-    },
     navigate: () => steps.push("navigate"),
   });
-  await assertRejects(() => reload.run(), ReloadRefused);
-  assertEquals(steps, ["checkpoint", "probe"]);
+}
+
+Deno.test("Reload saves the tab's work, then navigates", async () => {
+  const steps: string[] = [];
+  await steppedReload(steps).run();
+  assertEquals(steps, ["checkpoint", "navigate"]);
+});
+
+Deno.test("Reload spends an automatic attempt only as it navigates", async () => {
+  const steps: string[] = [];
+  const reload = steppedReload(steps);
+  await reload.run(() => {
+    steps.push("spend");
+    return false;
+  });
+  assertEquals(steps, ["checkpoint", "spend"]);
+  steps.length = 0;
+  await reload.run(() => {
+    steps.push("spend");
+    return true;
+  });
+  assertEquals(steps, ["checkpoint", "spend", "navigate"]);
 });
 
 Deno.test("input writes through before unload and its owner can retry an interrupted write", async () => {
@@ -361,6 +376,35 @@ Deno.test("D85 generic request checkpoints never replay feature-owned guarded la
   restored.stop();
 });
 
+Deno.test("D85 retired chrome attempt cannot resend input requested by a replacement socket", async () => {
+  const frames: RequestControl[] = [];
+  const tracker = new RequestTracker({ send: (frame) => frames.push(frame) });
+  const { window } = fixtureRequests();
+  tracker.connect(window, 10);
+  let current = true;
+  const old = tracker.capture("layout.patch", {
+    rightView: "images",
+    expectedLayout: { epoch: "old", order: 0 },
+  }, { choice: { isCurrent: () => current, dispatched() {} } });
+  tracker.disconnect();
+  tracker.connect({ ...window, id: "new-window" }, 10);
+  assertEquals(frames.map(({ t }) => t), ["request", "request.resume"]);
+  current = false;
+  tracker.receive({
+    t: "request.rejected",
+    ref: old.state.ref,
+    error: {
+      code: "request.input-required",
+      retry: "same-intent",
+      diagnosticID: "old-choice",
+    },
+  });
+  await assertRejects(() => old.result);
+  assertEquals(frames.map(({ t }) => t), ["request", "request.resume"]);
+  assertEquals(tracker.operations(), []);
+  tracker.stop();
+});
+
 Deno.test("opaque checkpoints preserve exact bytes without blocking new saves or readable sibling input", async () => {
   const key = "reload";
   const opaque = ' \r\n["unsaved α\u0000';
@@ -452,7 +496,7 @@ Deno.test("if storage refuses quarantine, do not overwrite the only copy", async
 Deno.test("Reload publishes one shared pending checkpoint and releases it on refusal", async () => {
   const saved = new Map<string, string>();
   const entered = Promise.withResolvers<void>();
-  const health = Promise.withResolvers<boolean>();
+  const flushed = Promise.withResolvers<void>();
   let writes = 0, navigations = 0;
   const reload = createReload({
     storage: {
@@ -462,9 +506,18 @@ Deno.test("Reload publishes one shared pending checkpoint and releases it on ref
         saved.set(key, value);
       },
     },
-    reachable() {
-      entered.resolve();
-      return health.promise;
+    // Draft attachments that this page could not keep refuse the reload.
+    files: {
+      lookup() {
+        throw new Error("No attachments in this checkpoint");
+      },
+      load: () => Promise.resolve(),
+      read: () => undefined,
+      flush() {
+        entered.resolve();
+        return flushed.promise;
+      },
+      retained: () => false,
     },
     navigate() {
       navigations++;
@@ -475,9 +528,9 @@ Deno.test("Reload publishes one shared pending checkpoint and releases it on ref
   assertEquals(reload.state.pending, true);
   await entered.promise;
   assertEquals(reload.run() === first, true);
-  assertEquals(writes, 1);
-  health.resolve(false);
+  flushed.resolve();
   await assertRejects(() => first, ReloadRefused);
+  assertEquals(writes, 1);
   assertEquals(reload.state.pending, false);
   assertEquals(navigations, 0);
   await assertRejects(() => reload.run(), ReloadRefused);

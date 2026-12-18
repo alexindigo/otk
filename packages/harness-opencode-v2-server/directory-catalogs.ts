@@ -22,6 +22,7 @@ type Acquire<K extends keyof DirectoryCatalogKinds> = (
   owner: string,
   intent: CatalogDemandIntent,
   promotion?: AbortSignal,
+  onAdmitted?: () => void,
 ) => Promise<DirectoryCatalogKinds[K]>;
 export type SnapshotCatalogKind = "agents" | "models";
 type SnapshotValues = Pick<DirectoryCatalogKinds, SnapshotCatalogKind>;
@@ -68,7 +69,15 @@ interface Resource {
   observation?: CatalogFileWatch;
   fileRefs: number;
   fileObservers: number;
+  filesRevision: number;
   fileController: AbortController;
+}
+
+function shouldPublishKind(
+  resource: Resource,
+  kind: keyof DirectoryCatalogKinds,
+): boolean {
+  return kind !== "files" || resource.fileObservers > 0;
 }
 export interface CatalogLease {
   snapshot(): DirectoryCatalog;
@@ -235,6 +244,7 @@ export class DirectoryCatalogs {
         subscriptions: 0,
         fileRefs: 0,
         fileObservers: 0,
+        filesRevision: 0,
         fileController: new AbortController(),
         controller: new AbortController(),
         kinds: new Map(),
@@ -414,6 +424,13 @@ export class DirectoryCatalogs {
       resource.observation = undefined;
     }
     if (--resource.fileRefs !== 0) return;
+    const previous = resource.kinds.get("files");
+    if (previous) {
+      resource.filesRevision = Math.max(
+        resource.filesRevision,
+        previous.state.revision + 1,
+      );
+    }
     resource.fileController.abort();
     resource.kinds.delete("files");
     resource.files = new CatalogFiles(
@@ -422,6 +439,14 @@ export class DirectoryCatalogs {
       resource.owner,
       this.options.pending,
     );
+    if (
+      previous &&
+      (previous.state.state === "unavailable" ||
+        previous.state.value !== undefined) &&
+      resource.listeners.size
+    ) {
+      this.#publish(resource);
+    }
   }
   #snapshot(resource: Resource): DirectoryCatalog {
     return structuredClone({
@@ -439,7 +464,10 @@ export class DirectoryCatalogs {
           ) => [
             kind,
             resource.kinds.get(kind)?.state ??
-              { state: "digesting", revision: 0 },
+              {
+                state: "digesting",
+                revision: kind === "files" ? resource.filesRevision : 0,
+              },
           ]),
       ),
     }) as DirectoryCatalog;
@@ -483,7 +511,10 @@ export class DirectoryCatalogs {
     let item = resource.kinds.get(kind);
     if (!item) {
       item = {
-        state: { state: "digesting", revision: 0 },
+        state: {
+          state: "digesting",
+          revision: kind === "files" ? resource.filesRevision : 0,
+        },
         dirty: true,
         intent: intent ?? "consumer",
       };
@@ -525,7 +556,7 @@ export class DirectoryCatalogs {
             state: "digesting",
             failure: undefined,
           };
-          this.#publish(resource);
+          if (shouldPublishKind(resource, kind)) this.#publish(resource);
           const acquisition = new AbortController();
           current.acquisition = acquisition;
           // A contribution opts in to live promotion by supplying a read
@@ -564,7 +595,7 @@ export class DirectoryCatalogs {
                 value,
               };
               this.#save(resource.directory, kind, value);
-              this.#publish(resource);
+              if (shouldPublishKind(resource, kind)) this.#publish(resource);
             }
           } catch (error) {
             signal.throwIfAborted();
@@ -577,13 +608,15 @@ export class DirectoryCatalogs {
             const cause = deadline.signal.aborted
               ? deadline.signal.reason
               : error;
-            current.state = {
-              ...current.state,
-              state: "unavailable",
-              transferState: undefined,
-              failure: catalogFailureForPublication(current, cause),
-            };
-            this.#publish(resource);
+            if (shouldPublishKind(resource, kind)) {
+              current.state = {
+                ...current.state,
+                state: "unavailable",
+                transferState: undefined,
+                failure: catalogFailureForPublication(current, cause),
+              };
+              this.#publish(resource);
+            }
             this.options.diagnostic?.(cause);
             throw cause;
           } finally {

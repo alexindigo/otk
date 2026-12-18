@@ -10,6 +10,7 @@ import {
   type ShellLayout,
   type ShellLayoutCommit,
   type ShellLayoutCommits,
+  type ShellLayoutContinuity,
   type ShellLayoutField,
 } from "@otk/protocol";
 import { RequestFailure } from "./failures.ts";
@@ -23,11 +24,17 @@ import type { ClientIntent, RequestOptions } from "./requests.ts";
 import { createState, type StateFactory } from "./state.ts";
 
 type Value = NonNullable<ShellLayout[ShellChromeField]>;
+type ContinuityBase = {
+  token: string | null;
+  value?: Value;
+  principal?: string;
+};
 type DurableChoice = {
   value: Value;
   intent: ClientIntent;
   at: number;
   revision?: LayoutRevision;
+  base?: ContinuityBase;
   admission?: NonNullable<RequestOptions["choice"]>["admission"];
 };
 type Choice = DurableChoice & {
@@ -97,9 +104,44 @@ function writeField(
   }
 }
 
-function matches(mark: ShellLayoutCommit | undefined, choice: Choice): boolean {
-  return mark?.request?.key === choice.intent.key &&
-    mark.request.clientID === choice.intent.clientID;
+function isChromeField(field: ShellLayoutField): field is ShellChromeField {
+  return SHELL_CHROME_FIELDS.some((name) => name === field);
+}
+
+function matches(
+  request: ShellLayoutCommit["request"] | undefined,
+  choice: Choice,
+): boolean {
+  return request?.key === choice.intent.key &&
+    request.clientID === choice.intent.clientID;
+}
+
+/** Epoch/order is still the CAS; only durable evidence authorizes a new intent. */
+function reconcileLayoutChoice(
+  choice: Choice,
+  actual: LayoutRevision | undefined,
+  mark: ShellLayoutCommit | undefined,
+  saved: ContinuityBase | undefined,
+  witness: ShellLayoutContinuity[ShellChromeField] | undefined,
+): "keep" | "advance" | "rebase" | "adopt" {
+  if (matches(mark?.request, choice)) return "advance";
+  const expected = choice.revision;
+  if (!actual || !expected) return "keep";
+  if (actual.epoch === expected.epoch) {
+    return actual.order > expected.order ? "adopt" : "keep";
+  }
+  const base = choice.base;
+  if (
+    !base || !saved || base.principal !== saved.principal ||
+    (choice.admission && choice.admission.principal !== saved.principal)
+  ) return "adopt";
+  // A persisted attribution can predate an unstamped write by an older peer.
+  if (matches(witness?.request, choice) && saved.value === choice.value) {
+    return "advance";
+  }
+  return saved.token === base.token && saved.value === base.value
+    ? "rebase"
+    : "adopt";
 }
 
 function restore(value: unknown, field: ShellLayoutField): DurableChoice {
@@ -111,19 +153,28 @@ function restore(value: unknown, field: ShellLayoutField): DurableChoice {
     typeof item.value !== (field === "rightView" ? "string" : "boolean") ||
     (item.revision && (typeof item.revision.epoch !== "string" ||
       !Number.isSafeInteger(item.revision.order) || item.revision.order < 0)) ||
+    (item.base !== undefined && (!isChromeField(field) || !item.base ||
+      (item.base.token !== null && typeof item.base.token !== "string") ||
+      (item.base.value === undefined
+        ? field !== "rightView"
+        : typeof item.base.value !==
+          (field === "rightView" ? "string" : "boolean")) ||
+      (item.base.principal !== undefined &&
+        typeof item.base.principal !== "string"))) ||
     (item.admission && (typeof item.admission.window !== "string" ||
       (item.admission.principal !== undefined &&
         typeof item.admission.principal !== "string")))
   ) {
     throw new TypeError("Invalid saved layout choice");
   }
-  const { value: selected, at, revision, admission, intent } = item;
-  return { value: selected, at, revision, admission, intent };
+  const { value: selected, at, revision, base, admission, intent } = item;
+  return { value: selected, at, revision, base, admission, intent };
 }
 
 /** The preference snapshot and the newest local choice publish together. */
 export function createShellLayout(o: {
   factory?: StateFactory;
+  principal?(): string | undefined;
   intent(): ClientIntent;
   persist(
     patch: Partial<ShellLayout>,
@@ -155,6 +206,7 @@ export function createShellLayout(o: {
 }): ShellLayoutOwner {
   let accepted = { ...DEFAULT_PREFS.shellLayout };
   let commits: ShellLayoutCommits | undefined;
+  let continuity: Partial<ShellLayoutContinuity> = {};
   let booted = false;
   let storage = o.storage?.area;
   const retired = new Set<string>();
@@ -180,11 +232,14 @@ export function createShellLayout(o: {
 
   function remember() {
     if (!storage || !o.storage) return;
-    const encode = ({ value, intent, at, revision, admission }: Choice) => ({
+    const encode = (
+      { value, intent, at, revision, base, admission }: Choice,
+    ) => ({
       value,
       intent,
       at,
       revision,
+      base,
       admission,
     });
     try {
@@ -204,9 +259,7 @@ export function createShellLayout(o: {
             ...entry,
             parked: entry.parked || pending.has(entry.field),
           })),
-        ].filter(({ field }) =>
-          SHELL_CHROME_FIELDS.some((name) => name === field) === layout
-        );
+        ].filter(({ field }) => isChromeField(field) === layout);
         if (entries.length) {
           storage.setItem(
             key,
@@ -230,6 +283,7 @@ export function createShellLayout(o: {
 
   function load() {
     if (!o.storage) return;
+    let loading = true;
     try {
       if (!storage) throw new Error("Browser storage is unavailable");
       const stored = [o.storage.key, `${o.storage.key}:disclosure`].flatMap((
@@ -258,26 +312,31 @@ export function createShellLayout(o: {
           }),
           pair,
           (active, keep) => {
-            const mark = commits?.fields[field];
-            const actual = revision(field);
-            const expected = pair.flight.revision;
             if (pending.has(field)) {
               retained.set(key, { field, pair, parked: true });
-            } else if (matches(mark, pair.flight)) {
-              retained.delete(key);
-              if (pair.queued) {
-                pending.set(field, { flight: pair.queued });
+            } else {
+              const decision = layoutDecision(field, pair.flight);
+              if (decision !== "keep") {
+                retained.delete(key);
+                if (decision === "advance" && pair.queued) {
+                  pending.set(field, {
+                    flight: isChromeField(field)
+                      ? againstSaved(field, pair.queued)
+                      : pair.queued,
+                  });
+                } else if (decision === "rebase") rebase(field, pair);
+              } else if (keep) retained.set(key, { field, pair, parked: true });
+              else {
+                retained.delete(key);
+                if (active) {
+                  if (isChromeField(field) && active.flight === pair.queued) {
+                    againstSaved(field, active.flight);
+                  }
+                  pending.set(field, active);
+                }
               }
-            } else if (
-              actual && expected &&
-              (actual.epoch !== expected.epoch || actual.order > expected.order)
-            ) {
-              retained.delete(key);
-            } else if (keep) retained.set(key, { field, pair, parked: true });
-            else {
-              retained.delete(key);
-              if (active) pending.set(field, active);
             }
+            if (loading) return;
             remember();
             publish();
             pump();
@@ -287,6 +346,8 @@ export function createShellLayout(o: {
     } catch (cause) {
       pending.clear();
       diagnostic(cause);
+    } finally {
+      loading = false;
     }
   }
 
@@ -320,6 +381,36 @@ export function createShellLayout(o: {
       { epoch: commits.epoch, order: commits.fields[field]?.order ?? 0 };
   }
 
+  function witness(field: ShellLayoutField) {
+    return isChromeField(field) ? continuity[field] : undefined;
+  }
+
+  function savedBase(field: ShellLayoutField): ContinuityBase | undefined {
+    const current = witness(field);
+    if (current === undefined) return;
+    return {
+      token: current?.token ?? null,
+      value: readField(accepted, field),
+      principal: o.principal?.(),
+    };
+  }
+
+  function layoutDecision(field: ShellLayoutField, choice: Choice) {
+    return reconcileLayoutChoice(
+      choice,
+      revision(field),
+      commits?.fields[field],
+      savedBase(field),
+      witness(field),
+    );
+  }
+
+  function againstSaved(field: ShellLayoutField, choice: Choice): Choice {
+    choice.revision = revision(field);
+    if (isChromeField(field)) choice.base = savedBase(field);
+    return choice;
+  }
+
   function supersede(field: ShellLayoutField, pair: Pair) {
     pending.delete(field);
     pair.flight.done?.resolve();
@@ -327,11 +418,17 @@ export function createShellLayout(o: {
   }
 
   function advance(field: ShellLayoutField, pair: Pair) {
-    pair.flight.done?.resolve();
-    advanceIntent(pending, field, pair, (key, choice) => {
-      choice.revision = revision(key);
-      return choice;
+    if (advanceIntent(pending, field, pair, againstSaved)) {
+      pair.flight.done?.resolve();
+    }
+  }
+
+  function rebase(field: ShellLayoutField, pair: Pair) {
+    const { value, at, done } = pair.queued ?? pair.flight;
+    pending.set(field, {
+      flight: againstSaved(field, { value, at, done, intent: o.intent() }),
     });
+    if (pair.queued) pair.flight.done?.resolve();
   }
 
   function pump() {
@@ -340,13 +437,16 @@ export function createShellLayout(o: {
       const choice = pair.flight;
       if (choice.started) continue;
       choice.started = true;
-      choice.revision ??= revision(field);
+      if (!choice.revision) againstSaved(field, choice);
       remember();
       void Promise.resolve().then(async () => {
         if (pending.get(field) !== pair) return;
         try {
           const admission: RequestOptions["choice"] = {
             admission: choice.admission,
+            ...(isChromeField(field) && choice.base && {
+              isCurrent: () => pending.get(field) === pair,
+            }),
             dispatched(admission) {
               choice.admission = admission;
               remember();
@@ -385,6 +485,8 @@ export function createShellLayout(o: {
             cause instanceof RequestFailure &&
             cause.failure.code === LAYOUT_SUPERSEDED
           ) {
+            // A rejection is only a CAS verdict, not the newer saved value.
+            if (choice.base) return;
             supersede(field, pair);
           } else {
             const choice = pair.queued ?? pair.flight;
@@ -424,6 +526,7 @@ export function createShellLayout(o: {
         value,
         intent: o.intent(),
         at: Date.now(),
+        base: savedBase(field),
         done,
       };
       failed.delete(field);
@@ -451,6 +554,9 @@ export function createShellLayout(o: {
       if (incoming && commits && !sameEpoch) retired.add(commits.epoch);
       const next = { ...frame.prefs.shellLayout };
       const fields = { ...(sameEpoch ? commits?.fields : undefined) };
+      const nextContinuity = {
+        ...(sameEpoch ? continuity : incoming?.continuity),
+      };
       const known = new Set<ShellLayoutField>([
         ...SHELL_CHROME_FIELDS,
         ...Object.keys(commits?.fields ?? {}).filter(isLayoutField),
@@ -463,30 +569,35 @@ export function createShellLayout(o: {
           (mark && mark.order > (fields[field]?.order ?? 0))
         ) {
           if (mark) fields[field] = mark;
+          if (mark && sameEpoch && isChromeField(field)) {
+            nextContinuity[field] = incoming?.continuity?.[field];
+          }
           if (booted && mark) failed.delete(field);
         } else if (
           Object.hasOwn(fields, field) ||
-          SHELL_CHROME_FIELDS.some((name) => name === field)
+          isChromeField(field)
         ) {
           writeField(next, field, readField(accepted, field));
         }
       }
       if (incoming) commits = { epoch: incoming.epoch, fields };
+      continuity = nextContinuity;
       accepted = next;
       if (!booted) {
         booted = true;
         load();
       }
       for (const [field, pair] of pending) {
-        const mark = commits?.fields[field];
-        const actual = revision(field);
-        const expected = pair.flight.revision;
-        if (matches(mark, pair.flight)) advance(field, pair);
-        else if (
-          actual && expected &&
-          (actual.epoch !== expected.epoch || actual.order > expected.order)
-        ) {
-          supersede(field, pair);
+        switch (layoutDecision(field, pair.flight)) {
+          case "advance":
+            advance(field, pair);
+            break;
+          case "adopt":
+            supersede(field, pair);
+            break;
+          case "rebase":
+            rebase(field, pair);
+            break;
         }
       }
       remember();

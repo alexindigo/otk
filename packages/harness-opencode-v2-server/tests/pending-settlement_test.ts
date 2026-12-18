@@ -8,6 +8,72 @@ import { pendingReport, V2Pending } from "../pending.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";
 import { observeRequestProjection } from "../../../tests/support/request-observation.ts";
 
+for (const outcome of ["pending", "unknown", "event"] as const) {
+  Deno.test(`V2 automatic permission verification: ${outcome}`, async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const location = { directory: "/repo", workspaceID: "workspace" };
+    const raw = {
+      id: "request",
+      sessionID: "ses_one",
+      action: "read",
+      resources: ["README.md"],
+      source: { id: "call", messageID: "msg" },
+    };
+    const reads: unknown[] = [];
+    const client = {
+      async effect() {
+        entered.resolve();
+        await release.promise;
+      },
+      read: (run: (api: unknown) => Promise<unknown>) =>
+        run({
+          permission: {
+            request: {
+              list: (input: unknown) => {
+                reads.push(input);
+                return outcome === "unknown"
+                  ? Promise.reject(new Error("Inventory unavailable"))
+                  : Promise.resolve({ data: [raw] });
+              },
+            },
+          },
+        }),
+    } as unknown as V2Client;
+    const owner = new V2Pending(() => client, () => undefined, () => {});
+    owner.acceptPermission(location, raw);
+    const reply = owner.permissions.replyPermission(
+      {
+        sessionID: "opcv2-ses_one",
+        requestID: raw.id,
+        optionId: "once",
+      },
+      undefined,
+      true,
+    );
+    await entered.promise;
+    assertEquals(reads, []);
+    if (outcome === "event") owner.settle("permission", raw.id, raw.sessionID);
+    release.resolve();
+    if (outcome === "event") {
+      await reply;
+      assertEquals(reads, []);
+      assertEquals(owner.settled("permission", raw.id), true);
+    } else {
+      const failure = await assertRejects(() => reply, OperationFailure);
+      assertEquals(
+        failure.outcome,
+        outcome === "pending" ? "rejected" : "unknown",
+      );
+      if (outcome === "pending") {
+        assertEquals(failure.code, "permission.still-pending");
+      }
+      assertEquals(reads, [{ location }]);
+      assertEquals(owner.settled("permission", raw.id), false);
+    }
+  });
+}
+
 for (const kind of ["permission", "form", "question"] as const) {
   Deno.test(`a retired ${kind} route does not confirm settlement while a reply is in flight`, async () => {
     const entered = Promise.withResolvers<void>();

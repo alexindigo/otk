@@ -65,10 +65,16 @@ export type CommandAvailability = { available: true } | {
   /** A transition to the current place is not an offered action. */
   hidden?: true;
 };
-export type ActionOutcome = { kind: "shown" } | {
+/** The owner retired this invocation in favor of a new intent, not a refusal. */
+export const actionSuperseded = Symbol("action superseded");
+export type ActionFeedback = {
   kind: "refused" | "failed";
   feedback: Feedback;
 };
+export type ActionOutcome =
+  | { kind: "shown" }
+  | { kind: "superseded" }
+  | ActionFeedback;
 /** The only native action-control input: no separate handler or disabled flag. */
 export interface ActionControl {
   /** The command whose public metadata describes this bound action. */
@@ -373,6 +379,9 @@ export class CommandHub {
               published,
             });
             if (finished) return;
+            if (result === actionSuperseded) {
+              return finish({ kind: "superseded" });
+            }
             if (result !== false && await options.shown?.()) published();
             else finish(refuse(options.unshown));
           } catch (cause) {

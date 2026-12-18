@@ -87,7 +87,7 @@ Deno.test("action control rechecks availability and presents every non-shown out
   const refused = await action.run();
   assertEquals(refused.kind, "refused");
   assert(
-    refused.kind !== "shown" && refused.feedback.text.includes("Already open"),
+    "feedback" in refused && refused.feedback.text.includes("Already open"),
   );
   assert(refused.feedback.failure?.action.includes("Open fixture"));
   assertEquals(calls, 0);
@@ -122,7 +122,7 @@ Deno.test("action control refuses unobserved and false outcomes, catches sync an
       result.kind,
       mode === "throw" || mode === "reject" ? "failed" : "refused",
     );
-    assert(result.kind !== "shown" && result.feedback.text.length > 0);
+    assert("feedback" in result && result.feedback.text.length > 0);
     assert(!result.feedback.text.includes("private diagnostic"));
     assert(
       result.feedback.failure?.recovery ===
@@ -148,7 +148,7 @@ Deno.test("action controls cannot become silent when their command owner retires
   release();
   const result = await action.run();
   assertEquals(result.kind, "refused");
-  assert(result.kind !== "shown" && result.feedback.text.includes("inactive"));
+  assert("feedback" in result && result.feedback.text.includes("inactive"));
 });
 
 Deno.test("action outcomes retain their invoking owner after registration replacement", async () => {
@@ -180,7 +180,7 @@ Deno.test("action outcomes retain their invoking owner after registration replac
   reject(new Error("private original diagnostic"));
   const outcome = await pending;
   assertEquals(outcome.kind, "failed");
-  assert(outcome.kind !== "shown");
+  assert("feedback" in outcome);
   assert(outcome.feedback.failure?.action.includes("Open original"));
   assert(!outcome.feedback.text.includes("replacement"));
 });

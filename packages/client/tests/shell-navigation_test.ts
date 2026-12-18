@@ -18,6 +18,7 @@ import {
 } from "@otk/protocol";
 import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
+import { hashFor, route, sameSessionIdentity } from "../session.ts";
 import {
   shellEntry,
   shellFixture,
@@ -27,6 +28,19 @@ import {
 
 const settled = (): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, 0));
+
+Deno.test("Open pane identity survives canonical route respelling, but requires the exact server and session", function openPaneIdentity() {
+  const requested = route("#/local/opcv2-ses_helper")!;
+  const shown = route("#/local/opcv2-ses_root/opcv2-ses_helper")!;
+  assert(hashFor(shown) !== hashFor(requested));
+  assert(sameSessionIdentity(shown, requested));
+  assert(sameSessionIdentity(requested, shown));
+  assert(!sameSessionIdentity(undefined, requested));
+  assert(!sameSessionIdentity({ ...shown, sidecarId: "other" }, requested));
+  assert(
+    !sameSessionIdentity({ ...shown, sessionID: "opcv2-ses_other" }, requested),
+  );
+});
 
 for (
   const path of [
@@ -508,6 +522,7 @@ function fixture(
   autoStart = true,
   observeReports = false,
   draftOwner?: ReturnType<typeof client.createDrafts>,
+  synchronousOpenPane = true,
 ) {
   const f = shellFixture({
       selected: "tstv1-selected",
@@ -589,6 +604,7 @@ function fixture(
       : undefined,
     environment,
     factory,
+    synchronousOpenPane,
     presence: () => presence,
     confirm: (message, options) => {
       messages.push(message);
@@ -1632,6 +1648,170 @@ Deno.test("an accepted helper route selects the owning task without changing its
   }
 });
 
+function deferredOpenFixture() {
+  const f = fixture("", undefined, true, true, true, undefined, false);
+  const root = shellEntry("tstv1-selected");
+  const helper = shellEntry("tstv1-helper", "/p", root.id);
+  const target = { sidecarId: "local", sessionID: helper.id };
+  const destination = Promise.withResolvers<TaskDestination>();
+  const requested = Promise.withResolvers<void>();
+  const writeStarted = Promise.withResolvers<void>();
+  const write = Promise.withResolvers<null>();
+  const rpc = f.resources.sidecars.connection("local").rpc;
+  const call = rpc.call.bind(rpc);
+  let lookups = 0;
+  rpc.call = (method, params, options) => {
+    const id = (params as { sessionID?: string }).sessionID;
+    if (id === helper.id && method === "tasks.destination") {
+      lookups++;
+      requested.resolve();
+      return destination.promise as never;
+    }
+    if (id === helper.id && method === "sessions.opened") {
+      writeStarted.resolve();
+      return write.promise as never;
+    }
+    return call(method, params, options);
+  };
+  const hub = new client.CommandHub();
+  const presented: (client.Selection | undefined)[] = [];
+  let committed: client.Selection | undefined;
+  function commit(selection?: client.Selection) {
+    committed = selection;
+    f.navigation.observePane(selection);
+  }
+  for (const id of ["session.child", "session.open", "session.open-target"]) {
+    hub.register({
+      id,
+      title: "Open",
+      category: "Session",
+      run(context) {
+        function published() {
+          presented.push(committed);
+          context.published?.();
+        }
+        return id === "session.child"
+          ? f.navigation.openChild(helper.id, published)
+          : f.navigation.openSessionInTask(target, published);
+      },
+    });
+  }
+  return {
+    ...f,
+    root,
+    target,
+    presented,
+    commit,
+    open: (command: string) =>
+      hub.control(command, undefined, {
+        target,
+        unshown: "No session opened",
+        recovery: "Try again",
+      }).run(),
+    requested: requested.promise,
+    lookups: () => lookups,
+    reject: destination.reject,
+    settleDestination() {
+      destination.resolve({
+        directory: helper.directory,
+        hierarchy: projectSessionHierarchy([root, helper], []).get(helper.id)!,
+      });
+      return writeStarted.promise;
+    },
+    stop() {
+      f.stop();
+      write.resolve(null);
+    },
+  };
+}
+
+for (
+  const command of ["session.child", "session.open", "session.open-target"]
+) {
+  Deno.test(`${command} waits for the exact committed pane after destination succeeds`, async () => {
+    const f = deferredOpenFixture();
+    try {
+      const parent = { sidecarId: "local", sessionID: f.root.id };
+      assert(await f.navigation.viewSession(parent));
+      f.commit(f.navigation.pane().session);
+      const opening = f.open(command);
+      await f.requested;
+      assertEquals(f.navigation.destinationLoad()?.phase, "loading");
+      f.commit();
+      await f.settleDestination();
+      assert(sameSessionIdentity(f.navigation.pane().session, f.target));
+      assertEquals(f.presented, []);
+      const joined = f.navigation.openSessionInTask(route(f.location.hash)!);
+      assertEquals(f.lookups(), 1);
+
+      f.commit({ ...f.target, sidecarId: "remote" });
+      f.commit({ ...f.target, sessionID: f.root.id });
+      assertEquals(f.presented, []);
+
+      const exact = { ...f.target, rootID: f.root.id };
+      f.commit(exact);
+      assertEquals(await opening, { kind: "shown" });
+      assertEquals(await joined, true);
+      f.commit(exact);
+      assertEquals(f.presented, [exact]);
+    } finally {
+      f.stop();
+    }
+  });
+}
+
+Deno.test("Open checks the current committed pane when it becomes eligible, even without a new pane commit", async () => {
+  const f = deferredOpenFixture();
+  try {
+    const exact = { sidecarId: "local", sessionID: f.root.id };
+    assert(await f.navigation.viewSession(exact));
+    f.commit(f.navigation.pane().session);
+    assertEquals(await f.navigation.openSessionInTask(exact), true);
+  } finally {
+    f.stop();
+  }
+});
+
+for (const successor of ["Settings", "dispose", "another route"]) {
+  Deno.test(`Open is quiet when ${successor} supersedes its uncommitted pane`, async () => {
+    const f = deferredOpenFixture();
+    try {
+      const opening = f.open("session.open");
+      await f.requested;
+      await f.settleDestination();
+      if (successor === "Settings") f.navigation.showSettings();
+      else if (successor === "dispose") f.navigation.stop();
+      else {
+        assert(f.navigation.navigate({
+          sidecarId: "remote",
+          sessionID: f.target.sessionID,
+        }));
+      }
+      f.commit(f.target);
+      assertEquals(await opening, { kind: "superseded" });
+      assertEquals(f.presented, []);
+      assertEquals(f.reports, []);
+    } finally {
+      f.stop();
+    }
+  });
+}
+
+Deno.test("Open still refuses when its destination lookup rejects", async () => {
+  const f = deferredOpenFixture();
+  try {
+    const opening = f.open("session.open-target");
+    await f.requested;
+    f.reject(new Error("Destination rejected"));
+    assertEquals((await opening).kind, "refused");
+    assertEquals(f.reports.map((report) => report.kind), ["failure"]);
+    assertEquals(f.navigation.destinationLoad()?.phase, "unavailable");
+    assertEquals(f.presented, []);
+  } finally {
+    f.stop();
+  }
+});
+
 for (const known of [true, false]) {
   for (const successor of ["another session", "Settings"]) {
     Deno.test(`Open to a ${known ? "known" : "resolving"} session before ${successor} reports only its own presentation`, async () => {
@@ -1649,23 +1829,18 @@ for (const known of [true, false]) {
           ? held.promise as never
           : call(method, params, options);
       const presentations: (client.Selection | undefined)[] = [];
-      let observed: boolean | undefined;
       try {
         f.entries("local", known ? [row, other] : [other]);
         const opening = f.navigation.openSessionInTask(target, () => {
           presentations.push(f.navigation.pane().session);
-        }).then((value) => {
-          observed = value;
-          return value;
         });
         assertEquals(f.location.hash, "#/local/tstv1-a");
         assertEquals(f.navigation.pane().session, known ? target : undefined);
         assertEquals(presentations, known ? [target] : []);
-        await settled();
-        assertEquals(observed, undefined);
+        if (known) assertEquals(await opening, true);
         if (successor === "Settings") f.navigation.showSettings();
         else assert(f.navigation.navigate(next));
-        assertEquals(await opening, false);
+        if (!known) assertEquals(await opening, client.actionSuperseded);
         held.resolve({
           directory: row.directory,
           hierarchy: projectSessionHierarchy([row], []).get(row.id)!,

@@ -11,7 +11,17 @@ test("selected digest bootstrap prepares attention and publishes metadata within
   const root = await tempDir("metadata-budget-");
   const settings = cfg();
   settings.harness.db = root + "/absent.db";
-  const index = new SessionIndex();
+  const packets: number[] = [];
+  const published: string[] = [];
+  let packetRows = 0;
+  const index = new class extends SessionIndex {
+    override startupPacket(apply: () => void) {
+      packetRows = 0;
+      const result = super.startupPacket(apply);
+      if (packetRows) packets.push(packetRows);
+      return result;
+    }
+  }();
   let tick = 0, preparing = false, historyReads = 0;
   const prepared = new Map<number, Set<string>>();
   const clone = globalThis.structuredClone;
@@ -65,6 +75,7 @@ test("selected digest bootstrap prepares attention and publishes metadata within
     detail: () => Promise.reject(new Error("Not requested")),
     transcriptMetadata: () => Promise.reject(new Error("Not requested")),
     read: ((kind: string) => {
+      if (kind === "supervision.terminals") return Promise.resolve([]);
       if (kind === "activity.status" || kind === "activity.permissions") {
         return Promise.resolve([]);
       }
@@ -124,7 +135,6 @@ test("selected digest bootstrap prepares attention and publishes metadata within
     digest,
   );
   const rows = new Map<number, number>(), ready = Promise.withResolvers<void>();
-  const packets: number[] = [];
   const pulse = setInterval(() => tick++, 0);
   const record = (count: number) =>
     rows.set(tick, (rows.get(tick) ?? 0) + count);
@@ -135,11 +145,14 @@ test("selected digest bootstrap prepares attention and publishes metadata within
       indexReset: (entries) => {
         preparing = false;
         packets.push(entries.length);
+        published.push(...entries.map(({ id }) => id));
         record(entries.length);
         index.resetMetadata(entries);
       },
       indexUpsert: (entry) => {
         preparing = false;
+        packetRows++;
+        published.push(entry.id);
         record(1);
         index.upsertMetadata(entry);
       },
@@ -166,7 +179,13 @@ test("selected digest bootstrap prepares attention and publishes metadata within
       "Catalog preparation must yield within its row budget without copying turn history",
     );
     assertEquals([...rows.values()].reduce((a, b) => a + b, 0), 8);
-    assertEquals(packets, [2, 2, 2, 2]);
+    assertEquals(published, entries.map(({ id }) => id));
+    assertEquals(packets.reduce((total, count) => total + count, 0), 8);
+    assertEquals(
+      packets.every((count) => count <= 2),
+      true,
+      JSON.stringify(packets),
+    );
     assertEquals(
       Math.max(...rows.values()) <= 2,
       true,

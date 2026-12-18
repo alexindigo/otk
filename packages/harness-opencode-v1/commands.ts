@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { nativeCommandModel, nativeVariant } from "./selection.ts";
 import { type CommandsCapability, HarnessError } from "@otk/harness";
-import type { AttachmentPolicy, CommandOption } from "@otk/protocol";
+import type {
+  AttachmentPolicy,
+  CommandOption,
+  OperationContext,
+} from "@otk/protocol";
 import type { Client } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import { awaitLaunch, type Launch } from "./shell.ts";
@@ -16,7 +20,51 @@ export function commands(
   launch: Launch,
   catalogs?: DirectoryCatalogs,
   policy?: AttachmentPolicy,
+  preparationFailed?: (
+    sessionID: string,
+    error: unknown,
+    operation?: OperationContext,
+  ) => void | Promise<void>,
 ): CommandsCapability {
+  async function prepareCommand(
+    input: Parameters<CommandsCapability["command"]>[0],
+    operation?: OperationContext,
+  ) {
+    const messageID = input.messageID ?? submissionID();
+    const dir = await directory.resolve(input.sessionID);
+    if (input.skill) {
+      const native = await client.json<{ name: string; source?: string }[]>(
+        "/command",
+        {
+          lane: "interactive",
+          query: { directory: dir },
+          signal: operation?.signal,
+        },
+      );
+      const command = native.find((command) =>
+        command.name === input.skill!.name
+      );
+      if (command?.source !== "skill") {
+        throw new HarnessError(
+          "command",
+          command
+            ? skillConflict(input.skill.name)
+            : "That skill is no longer available",
+        );
+      }
+    }
+    const session = ids.decode(input.sessionID);
+    const body = {
+      messageID,
+      command: input.skill?.name ?? input.command,
+      arguments: input.arguments,
+      agent: input.agent,
+      variant: nativeVariant(input.variant),
+      model: input.model ? nativeCommandModel(input.model) : undefined,
+      parts: await mapPromptParts(input.parts || [], dir, operation, policy),
+    };
+    return { session, dir, body };
+  }
   return {
     async listCommands(sessionID, signal) {
       const dir = await directory.resolve(sessionID, signal);
@@ -41,57 +89,31 @@ export function commands(
       return mergeCommands(mapCommands(commands), skills);
     },
     async command(input, operation) {
-      const messageID = input.messageID ?? submissionID();
-      const dir = await directory.resolve(input.sessionID);
-      if (input.skill) {
-        const native = await client.json<{ name: string; source?: string }[]>(
-          "/command",
-          {
-            lane: "interactive",
-            query: { directory: dir },
-            signal: operation?.signal,
-          },
-        );
-        const command = native.find((command) =>
-          command.name === input.skill!.name
-        );
-        if (command?.source !== "skill") {
-          throw new HarnessError(
-            "command",
-            command
-              ? skillConflict(input.skill.name)
-              : "That skill is no longer available",
-          );
-        }
-      }
+      // Preparation owns only failures before handoff. A launched HTTP
+      // rejection is recorded by the launch lifetime, never here.
+      const prepared = await prepareCommand(input, operation).catch(
+        async function recordPreparationFailure(error) {
+          if (!operation?.signal.aborted) {
+            await preparationFailed?.(input.sessionID, error, operation);
+          }
+          throw error;
+        },
+      );
       const launched = launch(
         input.sessionID,
         "command",
-        `/session/${encodeURIComponent(ids.decode(input.sessionID))}/command`,
+        `/session/${encodeURIComponent(prepared.session)}/command`,
         {
           lane: "interactive",
           method: "POST",
-          query: { directory: dir },
+          query: { directory: prepared.dir },
           classification: "effect",
           ...(operation ? { operation } : {}),
-          body: {
-            messageID,
-            command: input.skill?.name ?? input.command,
-            arguments: input.arguments,
-            agent: input.agent,
-            variant: nativeVariant(input.variant),
-            model: input.model ? nativeCommandModel(input.model) : undefined,
-            parts: await mapPromptParts(
-              input.parts || [],
-              dir,
-              operation,
-              policy,
-            ),
-          },
+          body: prepared.body,
         },
       );
       await awaitLaunch(launched, !!operation);
-      return { messageID, state: "accepted" };
+      return { messageID: prepared.body.messageID, state: "accepted" };
     },
   };
 }

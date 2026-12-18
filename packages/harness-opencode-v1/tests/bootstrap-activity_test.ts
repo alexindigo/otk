@@ -46,7 +46,10 @@ test("seed-only reconciliation clears previously observed busy activity using de
         hints: [],
       }),
     catalog: () => Promise.reject(new Error("No startup session catalog")),
-    read: () => Promise.reject(new Error("No native activity candidate")),
+    read: (kind) =>
+      kind === "supervision.terminals"
+        ? Promise.resolve([])
+        : Promise.reject(new Error("No native activity candidate")),
     detail: () => Promise.reject(new Error("Not requested")),
     transcriptMetadata: () => Promise.reject(new Error("Not requested")),
     observe() {},

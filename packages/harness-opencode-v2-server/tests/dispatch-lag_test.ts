@@ -24,6 +24,7 @@ async function fixture(options?: {
   stored?: SessionFacts[];
   retainedSessions?: string[];
   publish?: Parameters<typeof observedCatalogIndex>[0];
+  nativeReady?(): void;
   cold?: {
     permissions: Parameters<
       OpencodeV2ServerAdapter["pending"]["replacePermissions"]
@@ -45,13 +46,15 @@ async function fixture(options?: {
     projectID: "project",
     parentID: undefined as string | undefined,
     location: { directory: "/repo" },
-    time: { created: 1, updated: 1 },
+    time: { created: 1, updated: 1, busy: undefined as number | undefined },
   };
   const sessions = new Map([[native.id, native]]);
   let hold: Promise<void> | undefined;
+  let activeHold: Promise<void> | undefined;
   let inventoryHold: Promise<void> | undefined;
   const locations: { directory: string }[] = cold ? [native.location] : [];
   let publications = 0;
+  const historyComplete = Promise.withResolvers<void>();
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   const server = Deno.serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
@@ -61,13 +64,14 @@ async function fixture(options?: {
       if (path === "/api/info") {
         return Response.json({ version: "2.2.6", pid: 42 });
       }
-      if (path === "/api/session/active") return Response.json({ data: {} });
-      if (path === "/api/project") {
-        return Response.json(
-          options?.terminalHistory
-            ? [{ id: "project", canonical: "/repo" }]
-            : [],
-        );
+      if (path === "/api/session/active") {
+        await activeHold;
+        return Response.json({
+          data: native.time.busy ? { [native.id]: {} } : {},
+        });
+      }
+      if (path === "/api/project" && options?.terminalHistory) {
+        return Response.json([{ id: "project", canonical: "/repo" }]);
       }
       if (path === "/api/debug/location") return Response.json(locations);
       if (path === "/api/permission/request") {
@@ -86,6 +90,12 @@ async function fixture(options?: {
         return Response.json({ data: [], cursor: {} });
       }
       if (cold?.message.path === path) return await cold.message.respond();
+      if (path.startsWith("/api/session/ses_dispatch/message/")) {
+        return Response.json(
+          { _tag: "MessageNotFoundError", message: "missing" },
+          { status: 404 },
+        );
+      }
       if (path === "/api/event") {
         return new Response(
           new ReadableStream<Uint8Array>({
@@ -94,11 +104,6 @@ async function fixture(options?: {
               value.enqueue(new TextEncoder().encode(
                 'data: {"type":"server.connected","data":{}}\n\n',
               ));
-              request.signal.addEventListener("abort", () => {
-                try {
-                  value.close();
-                } catch { /* already retired */ }
-              }, { once: true });
             },
           }),
           { headers: { "content-type": "text/event-stream" } },
@@ -169,7 +174,9 @@ async function fixture(options?: {
   const starting = core.start({
     index,
     retainedSessions: options?.retainedSessions,
-    connection() {},
+    connection(state) {
+      if (state === "connected") options?.nativeReady?.();
+    },
     indexReset() {},
     indexRemove: (id) => index.remove(id),
     content(id, op) {
@@ -181,7 +188,9 @@ async function fixture(options?: {
       }
     },
     invalidate() {},
-    bootstrapComplete() {},
+    bootstrapComplete() {
+      historyComplete.resolve();
+    },
     indexUpsert: (entry) => {
       publications++;
       index.upsertMetadata(entry);
@@ -216,6 +225,7 @@ async function fixture(options?: {
     ));
   return {
     adapter,
+    historyComplete: historyComplete.promise,
     core,
     starting,
     locations,
@@ -240,6 +250,9 @@ async function fixture(options?: {
     },
     holdInventory(value: Promise<void> | undefined) {
       inventoryHold = value;
+    },
+    holdActive(value: Promise<void> | undefined) {
+      activeHold = value;
     },
     async close() {
       await core.stop();
@@ -371,6 +384,70 @@ async function until(check: () => boolean) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
 }
+
+type PublishedRow = Parameters<
+  NonNullable<Parameters<typeof observedCatalogIndex>[0]>
+>[0];
+
+test("V2 native admission stays visible until the execution projection takes over", async () => {
+  const publications: PublishedRow[] = [];
+  const f = await fixture({
+    retainedSessions: ["opcv2-ses_dispatch"],
+    publish: (entry) => publications.push(entry),
+  });
+  const hold = Promise.withResolvers<void>();
+  const sessionID = f.native.id;
+  const work = (entry?: PublishedRow) =>
+    entry?.activity?.completion?.continuation?.includes("native-admission") ||
+    entry?.status === "busy";
+  const started = "session.execution.started";
+  try {
+    await bounded("historical catch-up", f.historyComplete);
+    f.send({
+      type: "session.inbox.enqueued",
+      data: { sessionID, inboxID: "msg_prompt" },
+    });
+    await until(() => work(publications.at(-1)));
+    const first = publications.length - 1;
+    f.send({
+      type: "session.inbox.delivered",
+      data: { sessionID, inboxID: "msg_prompt" },
+    });
+    const reads = f.calls.filter((path) =>
+      path === "/api/session/active"
+    ).length;
+    f.native.time.busy = 10;
+    f.holdActive(hold.promise);
+    f.send({ type: started, created: 10, data: { sessionID } });
+    await until(() =>
+      f.calls.filter((path) => path === "/api/session/active").length > reads
+    );
+    assertEquals(work(publications.at(-1)), true);
+    hold.resolve();
+    await until(() => publications.at(-1)?.status === "busy");
+    assertEquals(publications.slice(first).every(work), true);
+    assertEquals(publications.at(-1)?.activity?.completion, undefined);
+
+    f.send({
+      type: "session.inbox.enqueued",
+      data: { sessionID, inboxID: "msg_steer" },
+    });
+    await until(() =>
+      publications.at(-1)?.activity?.completion?.continuation?.includes(
+        "native-admission",
+      ) === true
+    );
+    f.send({
+      type: "session.inbox.delivered",
+      data: { sessionID, inboxID: "msg_steer" },
+    });
+    await until(() => publications.at(-1)?.activity?.completion === undefined);
+    assertEquals(publications.slice(first).every(work), true);
+  } finally {
+    hold.resolve();
+    await f.close();
+  }
+});
 
 test("V2 enriches cold inventory shell permissions before generation readiness", async function testColdPermissionDetail() {
   const allowReady = Promise.withResolvers<void>();

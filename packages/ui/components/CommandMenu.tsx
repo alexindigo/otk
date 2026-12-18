@@ -11,6 +11,7 @@ import {
 import {
   type ActionControl,
   type ActionOutcome,
+  actionSuperseded,
   type ContextAction,
   contextGroups,
   type ContextTarget,
@@ -142,8 +143,9 @@ export default function CommandMenu(props: {
       ) focus?.pending();
     });
     try {
-      await commands.runContext(action, context);
+      const result = await commands.runContext<unknown>(action, context);
       if (current === generation) menu.close(false);
+      if (result === actionSuperseded) return { kind: "superseded" };
       return { kind: "shown" };
     } catch (cause) {
       // The command owner retains the occurrence even if its menu has closed.

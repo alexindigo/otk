@@ -86,11 +86,12 @@ export class V2NativeDb {
   }
   prove(projects: readonly { id: string; canonical: string }[]): boolean {
     this.observe?.("project-proof");
-    const rows = this.db.prepare("SELECT id,worktree FROM project ORDER BY id")
+    const rows = this.db.prepare("SELECT id,worktree FROM project")
       .all();
-    return projects.length === rows.length &&
-      projects.every((p) =>
-        rows.some((r) => r.id === p.id && r.worktree === p.canonical)
+    const paths = new Map(rows.map((row) => [row.id, row.worktree]));
+    return projects.length === rows.length && paths.size === rows.length &&
+      projects.every(({ id, canonical }) =>
+        paths.get(id) === canonical && paths.delete(id)
       );
   }
   #projection(): string {
@@ -229,11 +230,24 @@ export class V2NativeDb {
   /** Only proven finishes are startup supervision demand, never an idle catalog. */
   terminals(after: string, limit: number): NativeMetadata[] {
     this.observe?.("supervision-terminals");
-    return this.db.prepare(
-      `SELECT * FROM (SELECT ${this.#projection()} FROM session_v2 s WHERE s.id>?) WHERE (time_idle>0 AND idle_outcome IN ('succeeded','failed','interrupted')) OR (parent_id IS NULL AND terminal>0) ORDER BY id LIMIT ?`,
-    ).all(after ? ids.decode(after) : "", limit).map((row) =>
-      this.#metadata(row)
+    return this.#terminalRows(
+      "session_v2 s WHERE s.id>?",
+      after ? ids.decode(after) : "",
+      limit,
     );
+  }
+  terminalsByID(keys: readonly string[]): SessionMetadata[] {
+    this.observe?.("supervision-terminals-keyed");
+    return this.#terminalRows(
+      "json_each(?) wanted CROSS JOIN session_v2 s ON s.id=wanted.value",
+      JSON.stringify([...new Set(keys.map(ids.decode))]),
+      keys.length,
+    );
+  }
+  #terminalRows(source: string, parameter: string, limit: number) {
+    return this.db.prepare(
+      `SELECT * FROM (SELECT ${this.#projection()} FROM ${source}) WHERE (time_idle>0 AND idle_outcome IN ('succeeded','failed','interrupted')) OR (parent_id IS NULL AND terminal>0) ORDER BY id LIMIT ?`,
+    ).all(parameter, limit).map((row) => this.#metadata(row));
   }
   facts(keys: readonly string[]): SessionFacts[] {
     this.observe?.("session-facts");

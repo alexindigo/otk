@@ -3,7 +3,9 @@ const lanes = [
   "interactive",
   "bulk",
   "control",
+  "activity",
   "isolated",
+  "catalog",
   "background",
 ] as const;
 export type NativeReadLane = typeof lanes[number];

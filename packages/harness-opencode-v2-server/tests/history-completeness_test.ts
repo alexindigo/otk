@@ -12,6 +12,7 @@ import {
 import { DatabaseSync } from "node:sqlite";
 import { observeTranscript } from "../../../tests/support/transcript-observation.ts";
 import type { MessagePolicy } from "../native-policies.ts";
+import type { NativeReadLane } from "../read-admission.ts";
 import type { V2Client } from "../client.ts";
 import { mapMessage } from "../map.ts";
 import {
@@ -58,16 +59,20 @@ function fakeHistory(retryms = 1000) {
   const failure: { next?: Error } = {};
   const diagnostics: unknown[] = [];
   const gets: string[] = [];
+  const getLanes: (NativeReadLane | undefined)[] = [];
   const { projection, content } = observeTranscript();
-  const reads: { limit: number; cursor?: string }[] = [];
+  const reads: { limit: number; cursor?: string; lane?: NativeReadLane }[] = [];
   const session = {
     id: "ses_history",
     projectID: "project",
     location: { directory: "/project" },
     time: { created: 1, updated: 1 },
   };
-  function historyPage(input: { limit: number; cursor?: string }) {
-    reads.push(input);
+  function historyPage(
+    input: { limit: number; cursor?: string },
+    lane?: NativeReadLane,
+  ) {
+    reads.push({ ...input, lane });
     const cursor = input.cursor
       ? JSON.parse(atob(input.cursor.replaceAll("-", "+").replaceAll("_", "/")))
       : undefined;
@@ -89,7 +94,11 @@ function fakeHistory(retryms = 1000) {
   const client = {
     service: { version: "2.2.6" },
     failureFacts: requestFailureFacts,
-    read: <T>(run: (api: unknown) => Promise<T>) =>
+    read: <T>(
+      run: (api: unknown) => Promise<T>,
+      _signal?: AbortSignal,
+      lane?: NativeReadLane,
+    ) =>
       run({
         session: {
           get: () => Promise.resolve(session),
@@ -97,6 +106,7 @@ function fakeHistory(retryms = 1000) {
           message: {
             get: ({ messageID }: { messageID: string }) => {
               gets.push(messageID);
+              getLanes.push(lane);
               return failure.next
                 ? (() => {
                   const error = failure.next;
@@ -111,7 +121,7 @@ function fakeHistory(retryms = 1000) {
         },
         message: {
           list: (input: Parameters<typeof historyPage>[0]) =>
-            Promise.resolve(historyPage(input)),
+            Promise.resolve(historyPage(input, lane)),
         },
       }),
   } as unknown as V2Client;
@@ -144,6 +154,7 @@ function fakeHistory(retryms = 1000) {
     diagnostics,
     session,
     historyPage,
+    getLanes,
   };
 }
 
@@ -272,6 +283,61 @@ test("native history repairs a missed compaction, prompt and reply without a liv
     );
   } finally {
     await x.core.stop();
+  }
+});
+
+Deno.test("V2 Transcript.check uses background for native head, point, forward and facts fallbacks", async () => {
+  const x = fixture();
+  // Without SQL or a synthetic facts provider, check must read native pages.
+  x.transcript.options.facts = undefined;
+  x.rows.push(reply("acquired", 2));
+  try {
+    x.projection.reset((await x.transcript.page(sessionID)).items);
+    await x.transcript.check(sessionID);
+    x.reads.length = x.gets.length = x.getLanes.length = 0;
+
+    x.rows.push(prompt("append", 3));
+    await x.transcript.event({
+      type: "session.message.content.updated",
+      data: { sessionID: "ses_history", messageID: "acquired", content: [] },
+    });
+    await x.transcript.check(sessionID);
+
+    assertEquals(x.gets, ["acquired"]);
+    assertEquals(x.getLanes, ["background"]);
+    assert(x.reads.some((read) => read.limit === 1), "native head fallback");
+    assert(
+      x.reads.some((read) => read.cursor === nativeForwardCursor("acquired")),
+      "bounded forward scan",
+    );
+    assert(
+      x.reads.some((read) => !read.cursor && read.limit > 1),
+      "native facts fallback",
+    );
+    assert(x.reads.every((read) => read.lane === "background"));
+  } finally {
+    await x.transcript.stop();
+  }
+});
+
+Deno.test("V2 direct exact and page reads retain their interactive and bulk defaults", async () => {
+  const x = fixture();
+  try {
+    const signal = new AbortController().signal;
+    await x.transcript.reader.exact(sessionID, "before", signal);
+    await x.transcript.reader.page(sessionID, 10, undefined, signal);
+    await x.transcript.reader.page(
+      sessionID,
+      10,
+      undefined,
+      signal,
+      undefined,
+      "foreground",
+    );
+    assertEquals(x.getLanes, ["interactive"]);
+    assertEquals(x.reads.map((read) => read.lane), ["bulk", "interactive"]);
+  } finally {
+    await x.transcript.stop();
   }
 });
 
@@ -452,28 +518,80 @@ Deno.test("an advancing native head reuses the exact recovered anchor", async ()
   }
 });
 
-Deno.test("history rechecks a recovered anchor edited before a newer head appears", async () => {
+Deno.test("history rechecks an edited recovered anchor with background facts and head reads", async () => {
   const x = fixture();
   x.rows[0] = reply("anchor", 1);
+  const reads: {
+    kind: string;
+    messageID?: string;
+    lane?: "foreground" | "background";
+  }[] = [];
   try {
     x.projection.reset((await x.transcript.page(sessionID)).items);
-    useHead(x, () => ({
-      id: x.rows.at(-1)!.id,
-      seq: x.rows.length,
-      updated: x.rows.length,
-    }));
+    x.transcript.options.facts = (
+      input,
+      _signal,
+      _messages,
+      _observed,
+      lane,
+    ) => {
+      reads.push({ kind: "facts", lane });
+      return Promise.resolve(factsFrom(
+        x.rows.map((row, i) => scalarMessage(row, i + 1)),
+        input.messages,
+        input.cutoff,
+      ));
+    };
+    x.transcript.options.head = (input) => {
+      reads.push({
+        kind: "head",
+        messageID: input.messageID,
+        lane: "background",
+      });
+      const seq = input.messageID
+        ? x.rows.findIndex((row) => row.id === input.messageID) + 1
+        : x.rows.length;
+      return Promise.resolve({
+        id: x.rows[seq - 1].id,
+        seq,
+        updated: x.rows.length,
+      });
+    };
+    await x.transcript.check(sessionID);
+    reads.length = 0;
     x.transcript.recovery.touch(sessionID, "anchor", "text");
     x.transcript.recovery.terminal(sessionID, "anchor");
     while (x.transcript.recovery.snapshot(sessionID).length) {
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
-    await x.transcript.check(sessionID);
+    assert(
+      reads.some((read) => read.kind === "facts" && read.lane === "foreground"),
+      "Fine recovery retains the foreground facts read",
+    );
+    reads.length = 0;
     x.rows[0] = {
       ...reply("anchor", 1),
       content: [{ type: "text", text: "Edited before append" }],
     } as NativeMessage;
     x.rows.push(reply("new-head", 2));
     await x.transcript.check(sessionID);
+    assert(
+      reads.some((read) =>
+        read.kind === "head" && read.messageID === undefined
+      ),
+      "History checks the latest head",
+    );
+    assert(
+      reads.some((read) => read.kind === "head" && read.messageID === "anchor"),
+      "History rechecks the recovered anchor's witness",
+    );
+    assert(
+      reads.some((read) => read.kind === "facts"),
+      "History reads facts for newly acquired rows",
+    );
+    assert(
+      reads.every((read) => read.lane === "background"),
+    );
     assertEquals(x.projection.state.messageIDs, ["anchor", "new-head"]);
     assert(
       JSON.stringify(x.projection.messages()).includes("Edited before append"),

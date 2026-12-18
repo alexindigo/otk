@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { derivedValue } from "@otk/protocol";
+import { derivedValue, OperationFailure } from "@otk/protocol";
 import { cfg } from "../../../tests/support/config.ts";
 import { assertAlmostEquals, assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
@@ -11,7 +11,7 @@ import {
   OpencodeV1DigestSink,
 } from "@otk/harness-opencode-v1";
 import type { DigestDelta, SessionMetadata } from "@otk/protocol";
-import type { DigestPublication } from "@otk/harness";
+import type { DigestBoundary, DigestPublication } from "@otk/harness";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 
 const policy = {
@@ -159,6 +159,134 @@ test("terminal inventory accepts native session identity verification without pr
     f.close();
   }
 });
+test("terminal inventory distinguishes missing authority from verified empty", async () => {
+  const f = await fixture();
+  try {
+    const signal = new AbortController().signal;
+    const terminals = f.sink.readers["supervision.terminals"]!;
+    const error = await assertRejects(
+      async () => await terminals({ after: "" }, signal),
+      OperationFailure,
+    );
+    assertEquals(error.code, "native.unavailable");
+    await f.sink.projects(signal);
+    assertEquals(await terminals({ after: "" }, signal), []);
+  } finally {
+    f.close();
+  }
+});
+test("V1 keyed terminal history uses the scan's eligibility and source proof", async () => {
+  const f = await fixture();
+  try {
+    const signal = new AbortController().signal;
+    const keyed = f.sink.readers["supervision.terminalsByID"]!;
+    const ids = ["opcv1-ses_one", "opcv1-ses_idle", "opcv1-ses_missing"];
+    await assertRejects(() => keyed({ ids }, signal), OperationFailure);
+    f.seed("answer", .25, 10);
+    await f.sink.catalog(signal);
+    f.native.exec(
+      `INSERT INTO session (id,directory,project_id,title,time_created,time_updated)
+      VALUES ('ses_idle','/p','p','Idle',1,2)`,
+    );
+    const page = await f.sink.readers["supervision.terminals"]!(
+      { after: "" },
+      signal,
+    );
+    assertEquals(page.map(({ id }) => id), [ids[0]]);
+    assertEquals(await keyed({ ids }, signal), page);
+    assertEquals(await keyed({ ids: ids.slice(1) }, signal), []);
+  } finally {
+    f.close();
+  }
+});
+
+test("V1 foreground metadata preserves handoff, question and turn facts without cold digest publication", async () => {
+  const demanded: unknown[] = [];
+  const f = await fixture(undefined, undefined, (id, priority) => {
+    demanded.push([id, priority]);
+  });
+  try {
+    const id = "opcv1-ses_one";
+    const signal = new AbortController().signal;
+    const boundary = { messageID: "user", created: 1 };
+    const user = f.native.prepare(
+      "INSERT INTO message VALUES(?,'ses_one',?)",
+    );
+    for (
+      const [key, created, agent, variant] of [
+        ["user", 1, "plan", "low"],
+        ["handoff", 30, "build", "high"],
+      ] as const
+    ) {
+      user.run(
+        key,
+        JSON.stringify({
+          role: "user",
+          agent,
+          model: { providerID: "fake", modelID: "scripted", variant },
+          time: { created },
+        }),
+      );
+    }
+    f.seed("reply", .25, 10);
+    const part = f.native.prepare("INSERT INTO part VALUES(?,?,'ses_one',?)");
+    part.run("prompt", "user", JSON.stringify({ type: "text", text: "Plan" }));
+    part.run(
+      "handoff-part",
+      "handoff",
+      JSON.stringify({
+        type: "text",
+        text: "Build",
+        synthetic: true,
+      }),
+    );
+    part.run(
+      "question-part",
+      "reply",
+      JSON.stringify({
+        type: "tool",
+        tool: "question",
+        callID: "ask",
+        state: { status: "completed", time: { start: 12, end: 18 } },
+      }),
+    );
+    f.failNextPublication();
+    const facts = await f.sink.transcriptMetadata(
+      id,
+      ["user"],
+      signal,
+      undefined,
+      boundary,
+      true,
+    );
+    assertEquals(facts.prompt, {
+      id: "user",
+      agent: "build",
+      model: { provider: "fake", model: "scripted" },
+      variant: "high",
+    });
+    assertEquals(facts.boundaries, [{
+      turnID: "user",
+      firstID: "reply",
+      lastID: "reply",
+      complete: true,
+    }]);
+    assertEquals(facts.questionTurns?.map((turn) => turn.calls), [["ask"]]);
+    assertEquals(f.values.size, 0, "the coverage owner hydrates the cold row");
+    assertEquals(f.queries.scans, 0);
+    assertEquals(demanded, [], "the facts read does not request coverage");
+    await assertRejects(
+      () => f.sink.hydrate([id], signal),
+      Error,
+      "injected publication failure",
+    );
+    await f.cover(boundary, signal);
+    assertEquals(derivedValue(f.values.get(id)!.summary.total)?.cost, .25);
+  } finally {
+    f.close();
+  }
+});
+
 test("requested metadata coverage is descending, inclusive and extensible without sweeping old baselines", async () => {
   const f = await fixture();
   try {
@@ -175,16 +303,17 @@ test("requested metadata coverage is descending, inclusive and extensible withou
       ).run(created, id);
     }
     await f.sink.catalog(signal);
-    await f.sink.transcriptMetadata("opcv1-ses_one", [], signal, undefined, {
-      messageID: "b",
-      created: 4,
-    });
-    assertEquals(
+    const id = "opcv1-ses_one";
+    const newest = { messageID: "b", created: 4 };
+    const older = { messageID: "a", created: 2 };
+    const rows = () =>
       f.derived.prepare(
         "SELECT message_id FROM opcv1_messages ORDER BY time_created DESC,message_id DESC",
-      ).all().map((r) => r.message_id),
-      ["x", "b"],
-    );
+      ).all().map((r) => r.message_id);
+    await f.sink.transcriptMetadata(id, [], signal, undefined, newest);
+    assertEquals(rows(), [], "metadata settles before the first scan");
+    await f.cover(newest, signal);
+    assertEquals(rows(), ["x", "b"]);
     assertEquals(f.values.get("opcv1-ses_one")!.summary.state, "digesting");
     assertEquals(
       derivedValue(f.values.get("opcv1-ses_one")!.summary.total)?.cost,
@@ -195,16 +324,10 @@ test("requested metadata coverage is descending, inclusive and extensible withou
         ?.complete_revision,
       null,
     );
-    await f.sink.transcriptMetadata("opcv1-ses_one", [], signal, undefined, {
-      messageID: "a",
-      created: 2,
-    });
-    assertEquals(
-      f.derived.prepare(
-        "SELECT message_id FROM opcv1_messages ORDER BY time_created DESC,message_id DESC",
-      ).all().map((r) => r.message_id),
-      ["x", "b", "y", "a"],
-    );
+    await f.sink.transcriptMetadata(id, [], signal, undefined, older);
+    assertEquals(rows(), ["x", "b"], "metadata does not extend coverage");
+    await f.cover(older, signal);
+    assertEquals(rows(), ["x", "b", "y", "a"]);
     assertEquals(
       f.derived.prepare("SELECT requested_message FROM opcv1_scan").get()
         ?.requested_message,
@@ -218,10 +341,9 @@ test("requested metadata coverage is descending, inclusive and extensible withou
     assertEquals(f.values.get("opcv1-ses_one")!.summary.state, "ready");
     f.native.prepare("DELETE FROM message WHERE id='z'").run();
     f.sink.invalidate("opcv1-ses_one", 2);
-    await f.sink.transcriptMetadata("opcv1-ses_one", [], signal, undefined, {
-      messageID: "b",
-      created: 4,
-    });
+    await f.sink.transcriptMetadata(id, [], signal, undefined, newest);
+    assertEquals(f.sink.covered(id, newest), false);
+    await f.cover(newest, signal);
     assertEquals(
       derivedValue(f.values.get("opcv1-ses_one")!.summary.total)?.cost,
       1.25,
@@ -232,6 +354,33 @@ test("requested metadata coverage is descending, inclusive and extensible withou
       derivedValue(f.values.get("opcv1-ses_one")!.summary.total)?.cost,
       1,
     );
+  } finally {
+    f.close();
+  }
+});
+
+test("V1 warm transcript facts are independent of digest publication and scan writes", async () => {
+  const f = await fixture();
+  const signal = new AbortController().signal;
+  const id = "opcv1-ses_one";
+  try {
+    f.seed("reply", .25, 10);
+    f.failNextPublication();
+    const facts = await f.sink.transcriptMetadata(
+      id,
+      ["user"],
+      signal,
+      undefined,
+      { messageID: "reply", created: 10 },
+    );
+    assertEquals(facts.boundaries, [{
+      turnID: "user",
+      firstID: "reply",
+      lastID: "reply",
+      complete: true,
+    }]);
+    assertEquals(f.values.size, 0);
+    assertEquals(f.queries.scans, 0);
   } finally {
     f.close();
   }
@@ -255,12 +404,13 @@ test("a time-budget subdivision cannot complete a short SQL boundary range befor
   try {
     for (const id of ["a", "b", "c", "d", "e"]) f.seed(id, .25, 10);
     const signal = new AbortController().signal,
-      boundary = { messageID: "b", created: 10 };
+      boundary = { messageID: "b", created: 10 },
+      id = "opcv1-ses_one";
     await f.sink.catalog(signal);
     await f.sink.step(
       {
         provider: f.sink.identity,
-        sessionID: "opcv1-ses_one",
+        sessionID: id,
         updated: 2,
         revision: 1,
         boundary,
@@ -274,13 +424,15 @@ test("a time-budget subdivision cannot complete a short SQL boundary range befor
       ),
       ["e"],
     );
-    assertEquals(f.sink.covered("opcv1-ses_one", boundary), false);
-    await f.sink.transcriptMetadata(
-      "opcv1-ses_one",
-      [],
-      signal,
-      undefined,
-      boundary,
+    assertEquals(f.sink.covered(id, boundary), false);
+    await f.sink.transcriptMetadata(id, [], signal, undefined, boundary);
+    assertEquals(f.sink.covered(id, boundary), false);
+    await f.cover(boundary, signal);
+    assertEquals(
+      f.derived.prepare(
+        "SELECT message_id FROM opcv1_messages ORDER BY time_created DESC,message_id DESC",
+      ).all().map((row) => row.message_id),
+      ["e", "d", "c", "b"],
     );
     assertEquals(
       derivedValue(f.values.get("opcv1-ses_one")!.summary.total)?.cost,
@@ -418,6 +570,7 @@ test("accepted deletion is durable without inventory, idempotent, generation-fen
 async function fixture(
   wait?: <T>(readiness: Promise<T>) => Promise<T>,
   admission?: (signal: AbortSignal) => Promise<() => void>,
+  requestTranscript?: (id: string, priority?: "attention") => void,
 ) {
   const root = await tempDir("native-digest-");
   const path = join(root, "native.db");
@@ -645,7 +798,7 @@ async function fixture(
         throw new Error(`Unexpected native request ${path}`);
       }) as typeof fetch,
       (path) => new CountedDb(path),
-      { wait, admission },
+      { wait, admission, requestTranscript },
     );
   let sink = create();
   const seed = (
@@ -691,6 +844,28 @@ async function fixture(
     } while (cursor);
     return values.get(job.sessionID)!;
   };
+  const cover = async (boundary: DigestBoundary, signal: AbortSignal) => {
+    const sessionID = "opcv1-ses_one";
+    const saved = values.get(sessionID)!;
+    sink.noteTranscriptCoverage(sessionID, boundary);
+    let cursor: string | undefined;
+    let slices = 0;
+    while (!sink.covered(sessionID, boundary)) {
+      cursor = await sink.step(
+        {
+          provider: sink.identity,
+          sessionID,
+          updated: saved.metadata.timeUpdated,
+          revision: saved.summary.revision,
+          boundary,
+          cursor,
+        },
+        { rows: policy.batch, until: Infinity },
+        signal,
+      );
+      if (++slices > 50) throw new Error("Unbounded transcript coverage scan");
+    }
+  };
   return {
     get sink() {
       return sink;
@@ -714,6 +889,7 @@ async function fixture(
     },
     seed,
     scan,
+    cover,
     queries,
     apiPages,
     projects(value: typeof projectInventory) {
@@ -861,22 +1037,31 @@ test("API demand stops inside a page and resumes through the native cursor owner
       { rows: 2, until: Infinity },
       signal,
     );
-    await f.sink.transcriptMetadata("opcv1-ses_one", [], signal, undefined, {
-      messageID: "e",
-      created: 10,
-    });
+    const id = "opcv1-ses_one";
+    const boundary = { messageID: "e", created: 10 };
+    const facts = await f.sink.transcriptMetadata(
+      id,
+      [],
+      signal,
+      undefined,
+      boundary,
+    );
+    assertEquals(facts.prompt?.id, "e");
+    assertEquals(f.sink.covered(id, boundary), false);
+    assertEquals(f.apiPages, [null], "only the bounded prompt projection ran");
+    await f.cover(boundary, signal);
     assertEquals(
       f.derived.prepare("SELECT message_id FROM opcv1_messages").all().map(
         (row) => row.message_id,
       ),
       ["e"],
     );
-    assertEquals(
-      f.apiPages.length,
-      2,
-      "one bounded metadata page plus the bounded prompt projection",
-    );
+    assertEquals(f.apiPages, [null, null], "one additional coverage page");
+    const cursor = f.derived.prepare("SELECT api_cursor FROM opcv1_scan").get()
+      ?.api_cursor;
+    assertEquals(typeof cursor, "string");
     await f.scan();
+    assertEquals(f.apiPages[2], cursor, "resume with the stored native cursor");
     assertEquals(
       derivedValue(f.values.get("opcv1-ses_one")!.summary.total)?.cost,
       1,
@@ -945,10 +1130,11 @@ test("API boundary ties follow the source's binary message identity order", asyn
       { rows: 2, until: Infinity },
       signal,
     );
-    await f.sink.transcriptMetadata("opcv1-ses_one", [], signal, undefined, {
-      messageID: "a",
-      created: 10,
-    });
+    const id = "opcv1-ses_one";
+    const boundary = { messageID: "a", created: 10 };
+    await f.sink.transcriptMetadata(id, [], signal, undefined, boundary);
+    assertEquals(f.sink.covered(id, boundary), false);
+    await f.cover(boundary, signal);
     assertEquals(
       f.derived.prepare("SELECT message_id FROM opcv1_messages").all().map(
         (row) => row.message_id,

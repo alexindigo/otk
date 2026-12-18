@@ -47,7 +47,6 @@ import {
   RequestFailure,
   route,
   type Selection,
-  serverReachable,
   type ServerResources,
   SESSION_TREE_DISCLOSURES,
   type SessionActions,
@@ -58,6 +57,7 @@ import {
   toolWaitingForPermission,
   type TranscriptOwner,
   tryStorageOperation,
+  upgradeSpent,
   WorkPanel,
 } from "@otk/client";
 import {
@@ -166,15 +166,23 @@ export function createShellState(
           page: { build: o.build },
           policy: o.policy,
           requests: { reconcileStorage: true },
-          reload: () => reload.run(),
+          reload: (spend) => reload.run(spend),
           // A build or protocol change on this page's server upgrades in
           // place once; the reload keeps drafts and held Sends (addendum 6).
-          autoUpgrade: (key) =>
-            claimUpgrade(
-              browserStorage("sessionStorage"),
-              `otk.auto-upgrade.v1:${o.api.href}`,
-              key,
-            ),
+          autoUpgrade: {
+            spent: (key) =>
+              upgradeSpent(
+                browserStorage("sessionStorage"),
+                `otk.auto-upgrade.v1:${o.api.href}`,
+                key,
+              ),
+            spend: (key) =>
+              claimUpgrade(
+                browserStorage("sessionStorage"),
+                `otk.auto-upgrade.v1:${o.api.href}`,
+                key,
+              ),
+          },
           retireRequestDisclosures: (scope) => disclosures.retire({ scope }),
         },
         sessionTitle: (sidecarId, sessionID) =>
@@ -503,7 +511,6 @@ export function createShellState(
     storage: tabStorage,
     files: drafts.reloadFiles,
     navigate: () => globalThis.location.reload(),
-    reachable: () => serverReachable(o.api),
     owners: {
       drafts,
       ...(drafts.promptReload ? { prompts: drafts.promptReload } : {}),

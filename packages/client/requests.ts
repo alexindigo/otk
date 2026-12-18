@@ -59,6 +59,8 @@ export interface RequestOptions {
   /** A guarded choice keeps its own exact admission across documents. */
   choice?: {
     admission?: ChoiceAdmission;
+    /** A replaced choice can still receive a reply, but must not resend input. */
+    isCurrent?(): boolean;
     dispatched(admission: ChoiceAdmission): void;
   };
 }
@@ -179,7 +181,9 @@ export class RequestTracker {
   }>();
   #storageChanged?: () => void;
   #listeners = new Set<() => void>();
-  #operationListeners = new Set<(state: Readonly<OperationState>) => void>();
+  #operationListeners = new Set<
+    (state: Readonly<OperationState>, result?: unknown) => void
+  >();
   #window?: RequestWindow;
   #batch = 0;
   #connected = false;
@@ -375,10 +379,10 @@ export class RequestTracker {
       }
     }
   }
-  #publish(item: Pending): void {
+  #publish(item: Pending, result?: unknown): void {
     for (const listener of this.#operationListeners) {
       try {
-        listener(item.state);
+        listener(item.state, result);
       } catch (cause) {
         this.options.diagnostic?.(cause);
       }
@@ -411,6 +415,11 @@ export class RequestTracker {
     if (frame.t === "request") {
       const item = this.#pending.get(frame.ref.key);
       if (item && item.principal !== this.#principal) return;
+      if (item?.choice?.isCurrent?.() === false) {
+        this.#pending.delete(frame.ref.key);
+        this.#retireLocally(item);
+        return;
+      }
       if (item && !item.submitted) {
         // Only this dispatch boundary supplies admission authority. Composed
         // intents may have waited through any number of replacement welcomes.
@@ -941,7 +950,12 @@ export class RequestTracker {
         });
       }
     }
-    this.#publish(item);
+    this.#publish(
+      item,
+      event.t === "request.result" && event.outcome.ok
+        ? event.outcome.result
+        : undefined,
+    );
     if (
       item.state.phase === "succeeded" ||
       item.state.phase === "failed" && item.state.presentation === "background"
@@ -1017,7 +1031,7 @@ export class RequestTracker {
     return () => this.#listeners.delete(listener);
   }
   observeOperations(
-    listener: (state: Readonly<OperationState>) => void,
+    listener: (state: Readonly<OperationState>, result?: unknown) => void,
   ): () => void {
     this.#operationListeners.add(listener);
     return () => this.#operationListeners.delete(listener);

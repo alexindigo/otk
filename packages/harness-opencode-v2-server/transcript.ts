@@ -132,6 +132,18 @@ interface Baseline {
   notices?: PublicFailure[];
 }
 
+/** A model selection replaces its variant, including the default (absent) one. */
+function mergePromptSelection(
+  current: LatestPrompt,
+  patch: Pick<LatestPrompt, "agent" | "model" | "variant">,
+): LatestPrompt {
+  return {
+    ...current,
+    ...patch,
+    ...(patch.model ? { variant: patch.variant } : {}),
+  };
+}
+
 /** A current composer sends against the actual native session, not a historical
  * switch row. A staged rewind instead keeps the selection at its cutoff. */
 function currentPrompt(
@@ -313,7 +325,7 @@ interface FixturePublication {
     emit: (id: string, op: ContentOp, clock?: ContentClock) => void,
     decoratePart: (part: NativePart, messageID: string) => NativePart,
   ): void;
-  publish(id: string, event: FixtureObservation): void;
+  publish(id: string, event: FixtureObservation, durable?: boolean): void;
   retain(id: string, event: FixtureObservation): void;
   source(
     partID: string,
@@ -385,6 +397,10 @@ interface LegacyTranscriptFixtureOptions {
     cutoff: string | undefined,
     boundary: { messageID: string; created: number },
   ): Promise<TranscriptFacts["metadata"]>;
+  requestTranscriptCoverage?(
+    sessionID: string,
+    priority: "attention" | "background",
+  ): void;
   createRecovery(
     options: ConstructorParameters<typeof MessageRecovery>[0],
   ): MessageRecovery;
@@ -511,6 +527,9 @@ export class Transcript {
     string,
     Map<string, { messageID: string; settled?: ShellMessage }>
   >();
+  /** Sessions whose held running compaction preview is already invalidated. */
+  #staleCompactions = new Set<string>();
+  #helperChildren = new Set<string>();
   /** Live lifecycle authority, never replaced by historical mapping. */
   #compactions = new Map<
     string,
@@ -676,6 +695,8 @@ export class Transcript {
               1,
               cutoff !== undefined ? nativeCursor(cutoff) : undefined,
               signal,
+              undefined,
+              "history",
             )).items.at(-1);
             head = last ? { id: last.id } : null;
           }
@@ -701,6 +722,7 @@ export class Transcript {
               sessionID: id,
               messages: rows.map((r) => r.id),
               cutoff,
+              purpose: "history",
             }, signal);
             signal.throwIfAborted();
             this.#acceptFacts(baseline, facts);
@@ -774,7 +796,7 @@ export class Transcript {
               await publish([
                 last?.id === point
                   ? last
-                  : await this.reader.get(id, point, signal),
+                  : await this.reader.get(id, point, signal, "history"),
               ]);
             }
           } catch (error) {
@@ -798,6 +820,8 @@ export class Transcript {
                 SCAN_ROWS,
                 cursor,
                 signal,
+                undefined,
+                "history",
               );
               const at = page.items.findIndex((r) => r.id === anchor);
               await publish(at < 0 ? page.items : page.items.slice(at + 1));
@@ -814,7 +838,12 @@ export class Transcript {
           } else if (scan && anchor && anchor !== head.id) {
             let cursor: string | undefined = nativeForwardCursor(anchor);
             do {
-              const page = await this.reader.forward(id, cursor, signal);
+              const page = await this.reader.forward(
+                id,
+                cursor,
+                signal,
+                "history",
+              );
               const end = page.items.findIndex((r) => r.id === head.id);
               // Seal only the head observed above. Later native appends belong to
               // the next check; staged reverts never acquire their hidden suffix.
@@ -1172,7 +1201,7 @@ export class Transcript {
       },
     };
   }
-  #publish(id: string, event: FixtureObservation): void {
+  #publish(id: string, event: FixtureObservation, durable = true): void {
     if (!this.#lifetime.signal.aborted) {
       event = this.#causalEvent(id, event);
       if (this.#reports) {
@@ -1214,7 +1243,7 @@ export class Transcript {
           ? event.messageID
           : undefined;
         if (messageID !== undefined) this.replay.observeWitness(id, messageID);
-        this.publication.retain(id, event);
+        if (durable) this.publication.retain(id, event);
       }
       this.replay.delivery.record({
         sessionID: id,
@@ -1226,7 +1255,7 @@ export class Transcript {
       });
       return;
     }
-    this.publication.publish(id, event);
+    this.publication.publish(id, event, durable);
   }
   /** Diagnostics share the transcript clock and page catchup with body events. */
   error(id: string, state: SessionFailureFact): void {
@@ -1262,6 +1291,7 @@ export class Transcript {
         signal,
         reader,
         this.#baselines.get(input.sessionID)?.raw,
+        input.purpose === "history" ? "background" : "foreground",
       );
     }
     return await new TranscriptReads(reader, () => undefined).facts(
@@ -1396,6 +1426,8 @@ export class Transcript {
   subscriptions(id: string, count: number, project = true): void {
     ids.decode(id);
     if (project) this.#legacy?.publication.subscriptions(id, count);
+    // A viewer can retain a new window; parking again makes it stale again.
+    this.#staleCompactions.delete(id);
     if (count > 0) {
       this.#subscriptions.add(id);
       const boundary = this.#boundaryUses.get(id);
@@ -1408,6 +1440,10 @@ export class Transcript {
       else if (project) this.#releaseViewBoundary(id);
       else this.#releaseBoundary(id);
     }
+  }
+
+  isHelperChild(id: string): boolean {
+    return this.#helperChildren.has(id);
   }
 
   #releaseViewBoundary(id: string): void {
@@ -1462,6 +1498,26 @@ export class Transcript {
         shell.controller.abort();
       }
     }
+  }
+
+  /**
+   * An unviewed session's held running compaction preview goes stale with its
+   * first delta: invalidate it once then, not per delta. An end or failure
+   * invalidates again; a start begins a new preview.
+   */
+  #compactionRepair(id: string, type: string): void {
+    if (type === "session.compaction.started") {
+      this.#staleCompactions.delete(id);
+      return;
+    }
+    if (this.#subscriptions.has(id)) return;
+    if (type === "session.compaction.delta") {
+      if (this.#staleCompactions.has(id)) return;
+      this.#staleCompactions.add(id);
+    } else this.#staleCompactions.delete(id);
+    if (this.#reports) {
+      this.#reports.transcript(id, { invalid: { kind: "compaction" } });
+    } else this.#legacy?.heldRepair?.(id, { kind: "compaction" });
   }
 
   #releaseBoundary(id?: string): void {
@@ -1937,6 +1993,7 @@ export class Transcript {
     before?: string,
     signal?: AbortSignal,
     publish?: (page: MessagePage) => void,
+    foreground = false,
   ): Promise<MessagePage> {
     const legacy = this.#legacy;
     if (!legacy) throw new Error("No legacy transcript fixture");
@@ -1945,7 +2002,8 @@ export class Transcript {
         this.#withBoundary(
           id,
           signal,
-          (owned) => this.#page(id, before, owned, publish),
+          (owned) =>
+            this.#page(id, before, owned, publish, false, false, foreground),
         )),
     );
   }
@@ -1953,12 +2011,22 @@ export class Transcript {
     id: string,
     before: string | undefined,
     signal: AbortSignal,
+    foreground = false,
   ): Promise<MessagesListResult> {
     return this.#own(
       this.#withBoundary(
         id,
         signal,
-        (owned) => this.#page(id, before, owned, undefined, false, "contract"),
+        (owned) =>
+          this.#page(
+            id,
+            before,
+            owned,
+            undefined,
+            false,
+            "contract",
+            foreground,
+          ),
       ),
     );
   }
@@ -2163,6 +2231,7 @@ export class Transcript {
     publish: undefined,
     snapshot: boolean,
     factsOnly: "contract",
+    foreground?: boolean,
   ): Promise<MessagesListResult>;
   #page(
     id: string,
@@ -2171,6 +2240,7 @@ export class Transcript {
     publish: undefined,
     snapshot: boolean,
     factsOnly: true,
+    foreground?: boolean,
   ): Promise<V2PageFacts>;
   #page(
     id: string,
@@ -2178,6 +2248,8 @@ export class Transcript {
     signal: AbortSignal,
     publish?: (page: MessagePage) => void,
     snapshot?: boolean,
+    factsOnly?: false,
+    foreground?: boolean,
   ): Promise<MessagePage>;
   async #page(
     id: string,
@@ -2186,6 +2258,7 @@ export class Transcript {
     publish?: (page: MessagePage) => void,
     snapshot = false,
     factsOnly: boolean | "contract" = false,
+    foreground = false,
   ): Promise<MessagePage | V2PageFacts | MessagesListResult> {
     ids.decode(id);
     signal.throwIfAborted();
@@ -2270,17 +2343,30 @@ export class Transcript {
       }
       const page = cached?.page ??
         (cutoff && !token && !compatible
-          ? await this.reader.before(id, cutoff, signal)
-          : await this.reader.page(id, MESSAGE_PAGE_SIZE, native, signal));
+          ? await this.reader.before(
+            id,
+            cutoff,
+            signal,
+            foreground ? "foreground" : undefined,
+          )
+          : await this.reader.page(
+            id,
+            MESSAGE_PAGE_SIZE,
+            native,
+            signal,
+            undefined,
+            foreground ? "foreground" : undefined,
+          ));
       signal.throwIfAborted();
-      let facts = cached?.facts;
       // Source order and real-user anchoring are scalar metadata. Native control
       // rows are not fabricated prompts, even when they consume a page slot.
-      facts ??= await this.#facts({
+      const facts = cached?.facts ?? await this.#facts({
         sessionID: id,
         messages: page.items.map((m) => m.id),
         cutoff,
+        foreground,
       }, signal);
+      signal.throwIfAborted();
       if (snapshot) {
         if (token && token.source !== facts.source) {
           throw new HarnessError(
@@ -2323,7 +2409,7 @@ export class Transcript {
       }
       let items: Message[] = [];
       for (const raw of page.items) {
-        const context = facts!.contexts[raw.id];
+        const context = facts.contexts[raw.id];
         if (!context) {
           throw new HarnessError(
             "capture-stale",
@@ -2720,16 +2806,21 @@ export class Transcript {
           }
         }
       }
+      let latestPrompt = facts.metadata.prompt;
       for (const { event } of catchup) {
         items = overlay(items, event);
         if (event.op === "message.upsert" && isRealPrompt(event.message)) {
-          facts.metadata.prompt = {
+          latestPrompt = {
             id: event.message.id,
             agent: event.message.agent,
             model: event.message.model,
             variant: event.message.variant,
           };
         }
+        if (
+          !cutoff && event.op === "session.selection" &&
+          latestPrompt
+        ) latestPrompt = mergePromptSelection(latestPrompt, event.selection);
       }
       items = items.filter((m) => covered.has(m.id)).map((m) =>
         referenced(m, m.id)
@@ -2749,7 +2840,7 @@ export class Transcript {
         session: presentation,
         items: items.map((message) => this.#fixtureResultMessage(message)),
         older,
-        prompt: currentPrompt(owner.raw, facts.metadata.prompt),
+        prompt: currentPrompt(owner.raw, latestPrompt),
         catchup,
         helpers: {},
         recovering,
@@ -2757,7 +2848,7 @@ export class Transcript {
         turns: Object.fromEntries(
           turnIDs.map(
             (turnID) => [turnID, {
-              boundary: facts!.metadata.boundaries.find((b) =>
+              boundary: facts.metadata.boundaries.find((b) =>
                 b.turnID === turnID
               ) ?? { turnID, complete: false },
             }],
@@ -2773,51 +2864,26 @@ export class Transcript {
           }
         }
       }
-      owner.prompt = result.prompt;
+      // Live selection events may update the baseline, never a published page.
+      owner.prompt = result.prompt && { ...result.prompt };
       if (questionTurns?.length) {
         (owner.questionWatch ??= new QuestionTurnWatch()).seed(
           result.prompt?.id,
           questionTurns,
         );
       }
-      publish?.(result);
-      if (!cached && this.#legacy?.coverage && page.items.length) {
-        const oldest = page.items.reduce((a, b) =>
-          (facts!.contexts[a.id]?.order ?? Infinity) <
-              (facts!.contexts[b.id]?.order ?? Infinity)
-            ? a
-            : b
-        );
-        const coverage = await this.#legacy.coverage(
-          id,
-          turnIDs,
-          signal,
-          cutoff,
-          { messageID: oldest.id, created: millis(oldest.time.created) },
-        );
-        signal.throwIfAborted();
-        if (owner !== this.#baselines.get(id)) {
-          throw new HarnessError(
-            "cursor-stale",
-            "Message baseline was replaced",
-          );
-        }
-        result.prompt = currentPrompt(
-          owner.raw,
-          coverage.prompt ?? result.prompt,
-        );
-        owner.prompt = result.prompt;
-        for (const [turnID, turn] of Object.entries(result.turns)) {
-          turn.boundary = coverage.boundaries.find((b) =>
-            b.turnID === turnID
-          ) ?? turn.boundary;
-        }
-      }
       const summaries = this.#legacy?.summaries?.(id, turnIDs) ?? {};
       for (const [turnID, turn] of Object.entries(result.turns)) {
         turn.summary = summaries[turnID];
       }
       signal.throwIfAborted();
+      publish?.(result);
+      if (page.items.length && !signal.aborted) {
+        this.#legacy?.requestTranscriptCoverage?.(
+          id,
+          foreground ? "attention" : "background",
+        );
+      }
       if (!snapshot && !token) this.#seedHistory(id, page.items.at(-1)?.id);
       this.#next(id, owner, page.next);
       return result;
@@ -3354,7 +3420,10 @@ export class Transcript {
         : { ...outcome, sourceOrder: order },
     });
   }
-  async deleted(id: string): Promise<void> {
+  async deleted(
+    id: string,
+    current: () => boolean = () => true,
+  ): Promise<void> {
     this.#archiveBoundaries.delete(id);
     this.#legacy?.publication.sessionEnded(id, "deleted");
     this.#revertCommits.delete(id);
@@ -3362,6 +3431,7 @@ export class Transcript {
     this.#watermarks.delete(id);
     await this.helperEdges.retire(id);
     await this.requests.remove(id);
+    if (!current()) return;
     this.release(id);
     this.#legacy?.publication.invalidate(id);
   }
@@ -3557,14 +3627,8 @@ export class Transcript {
           boundaryID: text(record(d.revert).messageID) ?? text(d.messageID),
         });
       }
-    } else if (
-      !this.#subscriptions.has(id) &&
-      event.type.startsWith("session.compaction.") &&
-      event.type !== "session.compaction.started"
-    ) {
-      if (this.#reports) {
-        this.#reports.transcript(id, { invalid: { kind: "compaction" } });
-      } else this.#legacy?.heldRepair?.(id, { kind: "compaction" });
+    } else if (event.type.startsWith("session.compaction.")) {
+      this.#compactionRepair(id, event.type);
     }
     // Capture execution identity before the viewer/coverage fences. A helper
     // can start or settle while no transcript body is acquired.
@@ -3868,10 +3932,11 @@ export class Transcript {
             summary: known.summary + (text(d.text) ?? ""),
           };
           this.#compactions.set(id, raw);
+          // Live display only: start and end or failure are the durable writes.
           this.#publish(id, {
             op: "message.upsert",
             message: this.#map(raw, id, contextFor(nativeID))!,
-          });
+          }, false);
         } else this.#repairHistory(id);
         return;
       }
@@ -3998,7 +4063,7 @@ export class Transcript {
         const message = this.#map(raw, id, contextFor(raw.id));
         if (message) this.#publish(id, { op: "message.upsert", message });
       }
-      this.#legacyRecovery?.terminal(id);
+      if (!this.#reports) this.#legacyRecovery?.terminal(id);
       return;
     }
     const messageID = text(d.assistantMessageID);
@@ -4296,6 +4361,14 @@ export class Transcript {
             messageID,
             event.created === undefined ? {} : { at: event.created },
           );
+          if (this.#reports) {
+            this.#reports.activity(id, {
+              state: "ended",
+              reply: messageID,
+              at: event.created,
+            });
+            return;
+          }
           this.#repairPoint(id, messageID, `${messageID}:finish`);
           this.#legacyRecovery?.terminal(id, messageID);
           return;
@@ -4358,7 +4431,7 @@ export class Transcript {
               : {}),
           },
         });
-        this.#legacyRecovery?.terminal(id, messageID);
+        if (!this.#reports) this.#legacyRecovery?.terminal(id, messageID);
         this.#live.delete(messageID);
         let finished = this.#finished.get(id);
         if (!finished) this.#finished.set(id, finished = new Map());
@@ -4815,16 +4888,19 @@ export class Transcript {
     part: NativePart,
     children?: ReadonlyMap<string, string>,
   ): NativePart {
-    if (
-      part.kind !== "tool" || part.call.tool !== "task" ||
-      part.call.childSessionID
-    ) return part;
+    if (part.kind !== "tool" || part.call.tool !== "task") return part;
+    if (part.call.childSessionID) {
+      this.#helperChildren.add(part.call.childSessionID);
+      return part;
+    }
     const childSessionID = part.call.status === "running"
       ? children?.get(part.call.callID)
       : undefined;
-    return childSessionID
-      ? { ...part, call: { ...part.call, childSessionID } }
-      : part;
+    if (childSessionID) {
+      this.#helperChildren.add(childSessionID);
+      return { ...part, call: { ...part.call, childSessionID } };
+    }
+    return part;
   }
   #helperSummary(child: string): HelperSummary {
     return this.#helperProgress.get(child) ?? this.#legacy?.helper?.(child) ?? {

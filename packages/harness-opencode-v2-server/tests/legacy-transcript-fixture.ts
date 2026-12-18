@@ -67,6 +67,7 @@ export type LegacyTranscript = Omit<Transcript, "page"> & {
     before?: string,
     signal?: AbortSignal,
     publish?: (page: MessagePage) => void,
+    foreground?: boolean,
   ): Promise<MessagePage>;
 };
 

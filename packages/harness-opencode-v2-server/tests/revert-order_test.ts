@@ -41,7 +41,9 @@ for (
         data: cursor === null
           ? [{ id: boundaryID, type: "user", text: "Staged prompt", time }]
           : [],
-        cursor: {},
+        cursor: query.get("limit") === "1"
+          ? { next: nativeCursor(boundaryID) }
+          : {},
       });
     }, {});
     const factCutoffs: (string | undefined)[] = [];
@@ -62,7 +64,7 @@ for (
     assertEquals(revert.sourceOrder, expected);
     assertEquals(Object.hasOwn(revert, "sourceOrder"), expected !== undefined);
     assertEquals(factCutoffs, [boundaryID]);
-    assertEquals(cursors, [nativeCursor(boundaryID), null]);
+    assertEquals(cursors, [null, nativeCursor(boundaryID), null]);
   });
 }
 

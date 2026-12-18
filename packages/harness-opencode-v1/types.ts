@@ -100,6 +100,7 @@ export interface RawDiff {
 export interface RawQuestion {
   id: string;
   sessionID: string;
+  tool?: RawPermission["tool"];
   questions: {
     header?: string;
     question: string;
