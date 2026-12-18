@@ -221,6 +221,34 @@ export function sameSelection(
 export type SessionOpenResult = boolean | typeof actionSuperseded;
 type SessionIdentity = Pick<Selection, "sidecarId" | "sessionID">;
 
+export function shouldSkipRedundantExplicitRevisit(input: {
+  explicit: boolean;
+  at: number;
+  revision: number;
+  wasSettings: boolean;
+  pendingRoute: boolean;
+  failedRoute: boolean;
+  pendingOpen: boolean;
+  selection: Selection;
+  pane?: Selection;
+  committedPane?: SessionIdentity;
+  currentSelection?: Selection;
+  explicitlyAdmitted?: string;
+}): boolean {
+  const { selection, currentSelection } = input;
+  return input.explicit && input.at === input.revision && !input.wasSettings &&
+    !input.pendingRoute && !input.failedRoute && !input.pendingOpen &&
+    sameSessionIdentity(input.pane, selection) &&
+    sameSessionIdentity(input.committedPane, selection) &&
+    sameSessionIdentity(currentSelection, selection) &&
+    (selection.rootID === undefined ||
+      selection.rootID === currentSelection?.rootID) &&
+    (selection.metadataOnly === undefined ||
+      selection.metadataOnly === currentSelection?.metadataOnly) &&
+    input.explicitlyAdmitted ===
+      sessionKey(selection.sidecarId, selection.sessionID);
+}
+
 export interface ShellNavigation {
   state: ShellNavigationState;
   taskNavigation: TaskNavigation;
@@ -376,6 +404,7 @@ export function createShellNavigation(o: {
   // Lookup retirement and pane commitment are independent boundaries.
   let pendingOpen: SessionOpen | undefined;
   let committedPane: SessionIdentity | undefined;
+  let explicitlyAdmitted: string | undefined;
   let routeOpen: { hash: string; capture(open: SessionOpen): void } | undefined;
   let capturedDestination: TaskDestination | undefined;
   let closingToTaskHome = false;
@@ -822,6 +851,7 @@ export function createShellNavigation(o: {
     captureOpen?: (open: SessionOpen) => void,
     resumeRetention?: RetentionIntent,
   ): Promise<boolean> {
+    if (cause !== "explicit") explicitlyAdmitted = undefined;
     const open = cause === "explicit"
       ? pendingOpen = {
         target,
@@ -1204,6 +1234,13 @@ export function createShellNavigation(o: {
     }
   }
   function observePane(selection?: SessionIdentity) {
+    if (
+      !selection ||
+      explicitlyAdmitted !==
+        sessionKey(selection.sidecarId, selection.sessionID)
+    ) {
+      explicitlyAdmitted = undefined;
+    }
     committedPane = selection && {
       sidecarId: selection.sidecarId,
       sessionID: selection.sessionID,
@@ -1329,6 +1366,9 @@ export function createShellNavigation(o: {
       makeOpenEligible(attempt.open);
       if (!current()) return;
       pendingRoute = undefined;
+      if (cause === "explicit" && !deleted) {
+        explicitlyAdmitted = sessionKey(target.sidecarId, target.sessionID);
+      }
       replayDeferredView();
       if (
         cause === "explicit" && retention && !retention.requested && !deleted &&
@@ -1355,6 +1395,7 @@ export function createShellNavigation(o: {
     const selection = actions.family(input), previous = session.state.selection;
     const hash = hashFor(selection);
     const at = revision;
+    const wasSettings = store.state.settings;
     routeCause = explicit ? "explicit" : "default";
     routeOpen = captureOpen ? { hash, capture: captureOpen } : undefined;
     let accepted: boolean;
@@ -1366,9 +1407,35 @@ export function createShellNavigation(o: {
     }
     if (!accepted) return false;
     closeSettings();
-    // The URL can already name this session after a restore or history move.
-    // Suppress the duplicate history entry, not the user's Open intent.
-    if (explicit && at === revision) {
+    if (
+      shouldSkipRedundantExplicitRevisit({
+        explicit,
+        at,
+        revision,
+        wasSettings,
+        pendingRoute: !!pendingRoute,
+        failedRoute: !!failedRoute,
+        pendingOpen: !!pendingOpen,
+        selection,
+        pane: pane().session,
+        committedPane,
+        currentSelection: currentSelection(),
+        explicitlyAdmitted,
+      })
+    ) {
+      if (captureOpen) {
+        const completion = Promise.withResolvers<SessionOpenResult>();
+        completion.resolve(true);
+        captureOpen({
+          target: selection,
+          result: true,
+          publications: [],
+          completion,
+        });
+      }
+    } else if (explicit && at === revision) {
+      // A restore or history move may already have named this session.
+      // Suppress the duplicate history entry, not its first explicit Open.
       // Join through the pane commit, even if the destination lookup ended.
       const open = pendingOpen ?? pendingRoute?.open;
       if (open && hashFor(open.target) === hash) {
@@ -3097,6 +3164,7 @@ export function createShellNavigation(o: {
       advanceIntent();
       acknowledging = undefined;
       committedPane = undefined;
+      explicitlyAdmitted = undefined;
       navigation.stop();
       releaseHistory();
       releaseLocations();
