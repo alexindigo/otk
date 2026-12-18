@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./TurnPath.css" with { type: "text" };
-import { type Element, For, Match, Show, Switch, untrack } from "solid-js";
+import {
+  type Element,
+  For,
+  Match,
+  onCleanup,
+  onSettled,
+  Show,
+  Switch,
+  untrack,
+} from "solid-js";
 import { metaList } from "@otk/client";
 import ActionButton from "./ActionButton.tsx";
 import {
@@ -49,6 +58,50 @@ function StopGlyph(props: { kind: TurnPathKind }): Element {
         </svg>
       </Match>
     </Switch>
+  );
+}
+
+export function TurnPathMark(props: {
+  kind: TurnPathKind;
+  inline?: boolean;
+}): Element {
+  return (
+    <span
+      class={["otk-turn-path-mark", `is-${props.kind}`, {
+        "is-inline": props.inline,
+      }]}
+      aria-hidden="true"
+    >
+      <StopGlyph kind={props.kind} />
+    </span>
+  );
+}
+
+export function TurnPathFoldPin(props: {
+  large?: boolean;
+  open: boolean;
+  connectAbove: boolean;
+  connectBelow: boolean;
+}): Element {
+  return (
+    <span
+      class={["otk-turn-path-pin is-fold-toggle", {
+        "is-first": !props.connectAbove,
+        "is-last": !props.connectBelow,
+        "is-open": props.open,
+        "is-large": props.large,
+      }]}
+    >
+      <svg
+        class="otk-turn-path-fold-sign"
+        viewBox="0 0 18 18"
+        aria-hidden="true"
+      >
+        <circle cx="9" cy="9" r="8" />
+        <path d="M5.5 9h7" />
+        <path class="otk-turn-path-fold-plus" d="M9 5.5v7" />
+      </svg>
+    </span>
   );
 }
 
@@ -117,12 +170,7 @@ export function TurnPathRow(props: {
                 tooltip={tooltipText()}
                 action={beadAction}
               >
-                <span
-                  class={["otk-turn-path-mark", `is-${props.kind}`]}
-                  aria-hidden="true"
-                >
-                  <StopGlyph kind={props.kind} />
-                </span>
+                <TurnPathMark kind={props.kind} />
               </ActionButton>
               <Show when={timing()}>
                 {(text) => (
@@ -149,6 +197,7 @@ export function TurnPathChipStop(props: {
   last?: boolean;
   tailGap?: "message" | "milestone";
   toggleClass?: string;
+  control?(button: HTMLButtonElement): () => void;
   onOpenChild?(id: string): void;
 }): Element {
   const identify = transcriptDisclosureIdentity();
@@ -162,6 +211,8 @@ export function TurnPathChipStop(props: {
       props.onOpenChild?.(props.stop.childSessionID);
     }
   });
+  let button: HTMLButtonElement | undefined;
+  onSettled(() => button && props.control?.(button));
   return (
     <BoundDisclosure
       kind="turnPathStop"
@@ -172,6 +223,7 @@ export function TurnPathChipStop(props: {
         " ",
       )}
       label={props.stop.label}
+      triggerRef={(element) => button = element}
       labelContent={() => (
         <span
           class={["otk-turn-path-chip-text", {
@@ -265,8 +317,18 @@ export function TurnPathInterval(props: {
   stops: readonly TurnPathStop[];
   connectAbove?: boolean;
   connectBelow?: boolean;
+  control?(focus: (stopID: string) => boolean): () => void;
   onOpenChild?(id: string): void;
 }): Element {
+  const triggers = new Map<string, HTMLButtonElement>();
+  function focus(stopID: string) {
+    const button = triggers.get(stopID);
+    if (!button?.isConnected) return false;
+    button.focus({ preventScroll: true });
+    button.scrollIntoView({ block: "nearest" });
+    return true;
+  }
+  onCleanup(props.control?.(focus) ?? (() => {}));
   return (
     <div
       class={["otk-turn-path otk-turn-path-milestone", {
@@ -283,6 +345,13 @@ export function TurnPathInterval(props: {
               ? "milestone"
               : undefined}
             toggleClass="otk-record-group-toggle"
+            control={(button) => {
+              const id = stop().id;
+              triggers.set(id, button);
+              return () => {
+                if (triggers.get(id) === button) triggers.delete(id);
+              };
+            }}
             onOpenChild={props.onOpenChild}
           />
         )}

@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assertEquals } from "@std/assert";
+import type { ActivityGroup, TranscriptReply } from "@otk/client";
+import type { Part } from "@otk/protocol";
+import { turnPathRowConnectionsByKey } from "../components/turn-path.ts";
+import type { WorkRun } from "../components/work-log.ts";
+
+function reply(id: string, parts: Part[] = []): TranscriptReply {
+  return {
+    key: id,
+    firstID: id,
+    lastID: id,
+    messageIDs: [id],
+    segments: [{ messageID: id, parts }],
+    message: {
+      id,
+      sessionID: "s",
+      role: "assistant",
+      agent: "build",
+      model: { provider: "fixture", model: "scripted" },
+      time: { created: 1, completed: 1001 },
+      tokens: {
+        input: 1,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts,
+    },
+    revision: 1,
+  };
+}
+
+const action: WorkRun = {
+  key: "read",
+  lane: "action",
+  label: "Read",
+  partIDs: ["read"],
+  live: false,
+  failed: false,
+};
+const work = { actions: 1, runs: [action], failed: [] };
+const text: Part = {
+  id: "text",
+  kind: "text",
+  synthetic: false,
+  blocks: [{ b: "paragraph", inline: [{ i: "text", text: "Visible" }] }],
+};
+
+function permission(id: string, status: "once" | "pending" | "rejected") {
+  const part: Part = {
+    kind: "external",
+    id: `${id}:decision`,
+    name: "permission",
+    activity: {
+      kindLabel: "Permission",
+      category: "record",
+      summary: {
+        kind: "permission",
+        noun: "permission",
+        plural: "permissions",
+      },
+      title: `Permission ${status}`,
+      layout: "row",
+      tone: "normal",
+      state: {
+        key: status,
+        label: status,
+        facts: {
+          active: status === "pending",
+          terminal: status !== "pending",
+        },
+      },
+    },
+  };
+  const entry = reply(id, [part]);
+  return {
+    ...entry,
+    message: {
+      id,
+      sessionID: "s",
+      role: "context" as const,
+      time: { created: 0 },
+      parts: [part],
+    },
+  };
+}
+
+const interval: ActivityGroup = {
+  key: "interval",
+  members: ["p"],
+  title: "Permission",
+  interval: true,
+  revision: 1,
+};
+
+Deno.test("silent fold keys join the existing spine on both sides", () => {
+  assertEquals(
+    turnPathRowConnectionsByKey({
+      keys: ["before", "silent-turns:a", "after"],
+      rowKey: "silent-turns:a",
+      groups: {},
+      replies: {
+        before: reply("before", [text]),
+        after: reply("after", [text]),
+      },
+    }),
+    { connectAbove: true, connectBelow: true },
+  );
+});
+
+Deno.test("silent turn eligibility protects Axiom 1 and visible transcript rows", async () => {
+  const { isCollapsibleSilentTurn } = await import(
+    "../components/turn-path-collapse.ts"
+  );
+  const settled = reply("a");
+  const input = { reply: settled, work, seen: true };
+  assertEquals(isCollapsibleSilentTurn(input), true);
+  for (
+    const excluded of [
+      { ...input, reply: permission("p", "once") },
+      { ...input, reply: reply("a", [text]) },
+      { ...input, reply: { ...settled, pending: true } },
+      { ...input, work: { ...work, live: { ...action, live: true } } },
+      { ...input, work: { ...work, actions: 0 } },
+      { ...input, work: undefined },
+      { ...input, recovery: true },
+      { ...input, progressID: "a" },
+      { ...input, confirmationID: "a" },
+      { ...input, revertKey: "a" },
+      { ...input, seen: false },
+    ]
+  ) {
+    assertEquals(
+      isCollapsibleSilentTurn(excluded),
+      false,
+      JSON.stringify(excluded),
+    );
+  }
+  for (const state of ["running", "retrying", "failed"] as const) {
+    const runStatus = {
+      turnID: "a",
+      at: 500,
+      state,
+      cause: "Retry failed",
+      attempt: 1,
+    };
+    // A pending/retrying outcome can arrive with a terminal assistant body.
+    assertEquals(
+      isCollapsibleSilentTurn({
+        ...input,
+        reply: { ...settled, runStatus },
+      }),
+      false,
+      state,
+    );
+  }
+});
+
+Deno.test("only settled allowed-permission and milestone intervals can be absorbed", async () => {
+  const { isFoldableIntervalRow } = await import(
+    "../components/turn-path-collapse.ts"
+  );
+  const p = permission("p", "once");
+  assertEquals(isFoldableIntervalRow(interval, { p }), true);
+  assertEquals(
+    isFoldableIntervalRow({ ...interval, breakouts: ["p"] }, { p }),
+    false,
+  );
+  assertEquals(
+    isFoldableIntervalRow(interval, { p: { ...p, pending: true } }),
+    false,
+  );
+  for (const status of ["pending", "rejected"] as const) {
+    assertEquals(
+      isFoldableIntervalRow(interval, { p: permission("p", status) }),
+      false,
+    );
+  }
+  assertEquals(isFoldableIntervalRow(interval, {}), false);
+});
+
+Deno.test("fold projection preserves chronology, singleton rows and the unseen tail", async () => {
+  const { projectSilentTurnFolds, silentTurnFoldRowKeys } = await import(
+    "../components/turn-path-collapse.ts"
+  );
+  const input = {
+    keys: ["allow", "a", "b", "prose", "c", "pending", "d", "e", "tail"],
+    groups: {
+      allow: interval,
+      pending: { ...interval, key: "pending", members: ["blocked"] },
+    },
+    replies: {
+      p: permission("p", "once"),
+      blocked: permission("blocked", "pending"),
+      prose: reply("prose", [text]),
+      ...Object.fromEntries(
+        ["a", "b", "c", "d", "e", "tail"].map((id) => [id, reply(id)]),
+      ),
+    },
+    work: () => work,
+    sessionUnseen: true,
+  };
+  const projection = projectSilentTurnFolds(input);
+  assertEquals(projection.keys, [
+    "silent-turns:a",
+    "prose",
+    "c",
+    "pending",
+    "silent-turns:d",
+    "tail",
+  ]);
+  const first = projection.folds.get("silent-turns:a")!;
+  assertEquals(first.turns.map((turn) => turn.rowKeys), [["allow", "a"], [
+    "b",
+  ]]);
+  assertEquals(silentTurnFoldRowKeys(first), ["allow", "a", "b"]);
+  assertEquals(projection.members.get("allow")?.turn.key, "a");
+  assertEquals(first.actions, 2);
+  assertEquals(first.badges.map(({ kind, count }) => [kind, count]), [
+    ["permission-allowed", 1],
+    ["tool", 2],
+  ]);
+  assertEquals(
+    projectSilentTurnFolds({ ...input, keys: ["allow", "a"] }).keys,
+    ["allow", "a"],
+  );
+  assertEquals(
+    projectSilentTurnFolds({
+      ...input,
+      keys: ["a", "b", "allow"],
+      sessionUnseen: false,
+    }).keys,
+    ["silent-turns:a", "allow"],
+  );
+  assertEquals(
+    projectSilentTurnFolds({ ...input, sessionUnseen: false })
+      .folds.get("silent-turns:d")?.turns.map((turn) => turn.key),
+    ["d", "e", "tail"],
+  );
+});
+
+Deno.test("stop badges count by kind in semantic order regardless of population", async () => {
+  const { aggregateTurnPathBadges } = await import(
+    "../components/turn-path-collapse.ts"
+  );
+  assertEquals(
+    aggregateTurnPathBadges([
+      { kind: "end" },
+      { kind: "finish" },
+      { kind: "error" },
+      ...Array.from({ length: 400 }, () => ({ kind: "tool" as const })),
+      { kind: "reply" },
+      { kind: "permission-pending" },
+      { kind: "permission-rejected" },
+      { kind: "permission-allowed" },
+      { kind: "skill" },
+    ]).map(({ kind, count, label }) => [kind, count, !!label]),
+    [
+      ["skill", 1, true],
+      ["permission-allowed", 1, true],
+      ["permission-rejected", 1, true],
+      ["permission-pending", 1, true],
+      ["tool", 400, true],
+      ["error", 1, true],
+      ["finish", 1, true],
+    ],
+  );
+});

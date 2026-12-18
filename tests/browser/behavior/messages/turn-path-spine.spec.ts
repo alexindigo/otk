@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ContentClock, Message } from "@otk/protocol";
+import type {
+  AssistantMessage,
+  ContentClock,
+  Message,
+  ToolCall,
+} from "@otk/protocol";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import {
@@ -10,6 +15,245 @@ import {
 } from "../../pages/transcript.ts";
 
 const prose = "The Variant C turn path rendered cleanly.";
+
+test("messages.turn-path-silent-fold-discloses-one-turn-at-a-time", {
+  tag: ["@messages"],
+}, async ({ state, page }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const socket = await wire(page);
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Silent turn fold",
+  });
+  await openSession(state, page, session.id, {
+    leftCollapsed: false,
+    rightCollapsed: true,
+  });
+  const aboveText = "The visible reply above the silent turns.";
+  await state.queue([aboveText]);
+  await prompt(page, "Start the autonomous turns.");
+  const aboveID = await settledNativeReply(state, session.id, aboveText);
+  const above = page.locator(`[data-message="${aboveID}"]`);
+  await expect(above.getByText(aboveText)).toBeVisible();
+  await expect(page.locator(".otk-response-progress")).toHaveCount(0);
+
+  const clock = socket.received.slice().reverse().find((frame) =>
+    frame.t === "content" && frame.sessionID === session.id && frame.clock
+  )?.clock as ContentClock | undefined;
+  if (!clock) throw new Error("Missing content clock for the seed reply");
+  let seq = clock.seq;
+  function upsert(message: Message) {
+    socket.fault({
+      t: "content",
+      sessionID: session.id,
+      clock: { ...clock, seq: ++seq },
+      event: { op: "message.upsert", message },
+    });
+  }
+
+  const base = Date.now() + 10_000;
+  const model = { provider: "fixture", model: "scripted" };
+  function silent(id: string, at: number, calls: ToolCall[]): AssistantMessage {
+    return {
+      id,
+      sessionID: session.id,
+      role: "assistant",
+      agent: "build",
+      model,
+      time: { created: at, completed: at + 800 },
+      tokens: {
+        input: 1,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0.05,
+      interrupted: false,
+      parts: calls.map((call) => ({ kind: "tool", id: call.callID, call })),
+    };
+  }
+  function read(
+    n: number,
+    at: number,
+    status: "error" | "completed" = "completed",
+  ): ToolCall {
+    return {
+      tool: "read",
+      callID: `fold-read-${n}-${status}`,
+      path: `${state.directory}/turn-${n}.txt`,
+      loaded: [],
+      time: { start: at, end: at + 150 },
+      status,
+      ...(status === "error" ? { error: "Read failed once" } : {}),
+    };
+  }
+  function permission(n: number, time: number): Message {
+    return {
+      id: `fold-permission-${n}`,
+      sessionID: session.id,
+      role: "context",
+      time: { created: time },
+      parts: [{
+        kind: "external",
+        id: `fold-grant-${n}`,
+        name: "fixture/permission",
+        activity: {
+          kindLabel: "Permission",
+          summary: {
+            kind: "permission",
+            noun: "permission",
+            plural: "permissions",
+          },
+          title: "Permission once",
+          detail: `Turn ${n} grant`,
+          layout: "row",
+          category: "record",
+          tone: "normal",
+          state: {
+            key: "once",
+            label: "once",
+            facts: { active: false, terminal: true },
+          },
+        },
+      }],
+    };
+  }
+  for (let n = 1; n <= 4; n++) {
+    const at = base + n * 1000;
+    const calls = [read(n, at + 350)];
+    if (n === 1) {
+      calls.unshift({
+        tool: "skill",
+        callID: "fold-skill",
+        name: "fixture-fold-skill",
+        status: "completed",
+        time: { start: at, end: at + 100 },
+        output: "Skill used by Turn 1.",
+      });
+    }
+    if (n === 2) calls.unshift(read(n, at, "error"));
+    upsert(permission(n, at - 100));
+    upsert(silent(`fold-turn-${n}`, at, calls));
+  }
+  const belowText = "The visible reply below the silent turns.";
+  const belowMessage = silent("fold-below", base + 5000, []);
+  belowMessage.parts.push({
+    kind: "text",
+    id: "fold-below-text",
+    synthetic: false,
+    blocks: [{ b: "paragraph", inline: [{ i: "text", text: belowText }] }],
+  });
+  upsert(belowMessage);
+  const below = page.locator('[data-message="fold-below"]');
+  await expect(below.getByText(belowText)).toBeVisible();
+
+  const fold = page.locator(".otk-turn-path-fold");
+  const outer = fold.getByRole("button", { name: /^4 silent turns/ });
+  const turns = fold.getByRole("button", { name: /^Turn [1-4]$/ });
+  const raw = page.locator('[data-message^="fold-turn-"]');
+  await expect(outer).toBeVisible();
+  await expect(outer).toHaveAttribute("aria-expanded", "false");
+  await expect(outer.locator(".otk-turn-path-fold-layer")).toHaveCount(2);
+  await expect(outer.locator(".otk-turn-path-fold-sign")).toHaveCSS(
+    "width",
+    "18px",
+  );
+  await expect(outer.locator(".otk-turn-path-fold-plus"))
+    .not.toHaveCSS("display", "none");
+  await expect(outer.locator(".otk-turn-path-fold-badge")).toHaveText([
+    "x 1",
+    "x 4",
+    "x 4",
+    "x 1",
+  ]);
+  await expect(outer).toContainText("1 error");
+  await expect(turns).toHaveCount(0);
+  await expect(raw).toHaveCount(0);
+  await expect(page.locator('[data-turn-path-kind="permission-allowed"]'))
+    .toHaveCount(0);
+
+  const rail = await fold.evaluate((element, id) => {
+    const above = document.querySelector(`[data-message="${id}"]`)!;
+    const below = document.querySelector('[data-message="fold-below"]')!;
+    const abovePins = above.querySelectorAll(".otk-turn-path-pin");
+    const abovePin = abovePins[abovePins.length - 1]!;
+    const foldPin = element.querySelector(".otk-turn-path-pin")!;
+    const belowPin = below.querySelector(".otk-turn-path-pin")!;
+    const before = (pin: Element) => getComputedStyle(pin, "::before");
+    const after = (pin: Element) => getComputedStyle(pin, "::after");
+    const a = abovePin.getBoundingClientRect();
+    const f = foldPin.getBoundingClientRect();
+    const b = belowPin.getBoundingClientRect();
+    return {
+      gaps: [f.top - a.bottom, b.top - f.bottom],
+      centers: [a, f, b].map((rect) => rect.left + rect.width / 2),
+      rails: [
+        after(abovePin),
+        before(foldPin),
+        after(foldPin),
+        before(belowPin),
+      ].map((style) =>
+        style.display === "none" ? "hidden" : style.borderLeftWidth
+      ),
+    };
+  }, aboveID);
+  expect(rail.gaps).toEqual([0, 0]);
+  expect(rail.rails).toEqual(["1px", "1px", "1px", "1px"]);
+  expect(rail.centers).toEqual(Array(3).fill(rail.centers[0]));
+
+  await outer.locator(".otk-turn-path-fold-sign").click();
+  await expect(outer).toHaveAttribute("aria-expanded", "true");
+  await expect(outer.locator(".otk-turn-path-fold-plus"))
+    .toHaveCSS("display", "none");
+  await expect(turns).toHaveCount(4);
+  await expect(raw).toHaveCount(0);
+  await expect(turns.nth(1).locator(".otk-turn-path-fold-sign"))
+    .toHaveCSS("width", "16px");
+  await expect(turns.nth(1).locator(".otk-turn-path-fold-badge")).toHaveText([
+    "x 1",
+    "x 1",
+    "x 1",
+  ]);
+
+  const second = fold.getByRole("button", { name: "Turn 2", exact: true });
+  await second.click();
+  await expect(raw).toHaveCount(1);
+  const reply = page.locator('[data-message="fold-turn-2"]');
+  await expect(reply).toBeVisible();
+  await expect(reply.locator('[data-turn-path-kind="error"]')).toBeVisible();
+  await expect(fold.locator('[data-turn-path-kind="permission-allowed"]'))
+    .toHaveCount(1);
+  await expect.poll(() =>
+    turns.evaluateAll((buttons) =>
+      buttons.map((button) => button.getAttribute("aria-expanded"))
+    )
+  ).toEqual(["false", "true", "false", "false"]);
+  await reply.locator(".otk-turn-path-chip").first().focus();
+  await page.keyboard.press("Escape");
+  await expect(second).toBeFocused();
+  await expect(second).toHaveAttribute("aria-expanded", "false");
+  await expect(raw).toHaveCount(0);
+  await outer.locator(".otk-turn-path-fold-sign").click();
+  await expect(outer).toHaveAttribute("aria-expanded", "false");
+  await expect(turns).toHaveCount(0);
+
+  const running = silent("unfolded-running", base + 7000, []);
+  running.time = { created: base + 7000 };
+  const failed = silent("unfolded-failed", base + 6000, [
+    read(5, base + 6100, "error"),
+  ]);
+  failed.runStatus = {
+    turnID: failed.id,
+    state: "failed",
+    cause: "No recovery",
+    at: base + 6800,
+  };
+  // Upsert in temporal order, keeping the running tail genuinely active.
+  upsert(failed);
+  upsert(running);
+  await expect(page.locator('[data-message="unfolded-failed"]')).toBeVisible();
+  await expect(page.locator('[data-message="unfolded-running"]')).toBeVisible();
+  await expect(fold).toHaveCount(1);
+});
 
 test("messages.turn-path-spine-geometry-and-interactions", {
   tag: ["@messages"],
