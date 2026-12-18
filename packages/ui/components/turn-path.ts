@@ -376,3 +376,32 @@ export function turnPathRowConnections(
     connectBelow: index + 1 < keys.length && isChainRow(keys[index + 1]),
   };
 }
+
+/** Compute whether a transcript row (identified by its row key in `keys`,
+ * distinct from `group.key` when they differ) connects to the continuous spine
+ * above and/or below. */
+export function turnPathRowConnectionsByKey(input: {
+  keys: readonly string[];
+  rowKey: string;
+  isGap?(key: string): boolean;
+  revertKey?: string;
+  boundaries?: { has(key: string): boolean };
+  groups: Readonly<Record<string, ActivityGroup>>;
+  replies: Readonly<Record<string, TranscriptReply>>;
+}): { connectAbove: boolean; connectBelow: boolean } {
+  const index = input.keys.indexOf(input.rowKey);
+  return turnPathRowConnections(
+    input.keys,
+    index,
+    (candidate) =>
+      isTurnPathChainRow({
+        key: candidate,
+        isGap: input.isGap?.(candidate),
+        isRevert: candidate === input.revertKey,
+        isBoundary: input.boundaries?.has(candidate),
+        group: input.groups[candidate],
+        reply: input.replies[candidate],
+        replies: input.replies,
+      }),
+  );
+}

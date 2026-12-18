@@ -42,8 +42,10 @@ export default function ActivityGroup(props: {
   failed?: boolean;
   /** The transcript window has already admitted this frame. */
   admitted?: true;
-  /** Optional Variant C spine view rendered inside this stable interval frame. */
-  spine?(): Element | undefined;
+  /** Whether the optional Variant C spine view replaces the disclosure tree. */
+  spineActive?: boolean;
+  /** Optional Variant C spine view rendered once while spineActive is true. */
+  spine?(): Element;
 }): Element {
   const session = useOptionalSessionPorts();
   const identify = transcriptDisclosureIdentity();
@@ -147,6 +149,7 @@ export default function ActivityGroup(props: {
   const breakouts = () => !!props.group.breakouts?.length;
   const rowHeading = { class: "otk-record-group-heading" };
   const outgoing = () => props.group.direction === "outgoing";
+  const hasSpine = () => !!props.spineActive && !!props.spine;
   return (
     <Show
       when={activityGroupRenderable(
@@ -157,7 +160,7 @@ export default function ActivityGroup(props: {
     >
       <section
         class={["otk-tool-line otk-record-group", {
-          "is-interval": props.group.interval && !props.spine?.(),
+          "is-interval": props.group.interval && !hasSpine(),
         }]}
         data-background-interval={props.group.interval
           ? props.group.key
@@ -166,7 +169,7 @@ export default function ActivityGroup(props: {
         data-record-members={JSON.stringify(props.group.members)}
       >
         <Show
-          when={props.spine?.()}
+          when={hasSpine()}
           fallback={
             <Show
               when={props.group.interval || props.group.title ||
@@ -229,7 +232,7 @@ export default function ActivityGroup(props: {
             </Show>
           }
         >
-          {(view) => view()}
+          <ContentSlot content={props.spine} />
         </Show>
       </section>
     </Show>
