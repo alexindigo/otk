@@ -11,9 +11,10 @@ import {
   Requests,
   requestsMigrations,
 } from "@otk/store";
-import type {
-  TargetManagedInstance,
-  TargetProvider,
+import {
+  TargetForkCleanupError,
+  type TargetManagedInstance,
+  type TargetProvider,
 } from "@otk/target-contract";
 import { RequestCoordinator, RpcRegistry } from "../../../core/mod.ts";
 import { TargetReaper } from "../../../core/features/target-reaper.ts";
@@ -726,6 +727,7 @@ interface StatefulPoolBackend {
   forkCalls: number;
   destroyCalls: { externalRef: string; destroyMeta: Record<string, unknown> }[];
   failNextDestroy: boolean;
+  failNextForkWithCleanup?: boolean;
   onForkStart?: () => Promise<void> | void;
   onDestroyStart?: () => Promise<void> | void;
 }
@@ -774,6 +776,13 @@ function createStatefulPoolProvider(
           destroyMeta,
           workspace,
         });
+        if (backend.failNextForkWithCleanup) {
+          backend.failNextForkWithCleanup = false;
+          throw new TargetForkCleanupError(
+            { externalRef, destroyMeta },
+            "Fork failed after partial creation",
+          );
+        }
         return {
           externalRef,
           config: { workspace, externalRef },
@@ -965,6 +974,19 @@ test("Target pools enforce reserved f- namespace, ON DELETE RESTRICT, mode lock,
       scope: scopeA,
       targetID: "dev-pool",
     });
+    backend.failNextForkWithCleanup = true;
+    await assertRejects(
+      () => feature.forkFromPool(scopeA, "dev-pool"),
+      TargetForkCleanupError,
+    );
+    const [partial] = store.listFailedForks();
+    const [receipt] = backend.live.values();
+    assertEquals(partial.externalRef, receipt.externalRef);
+    assertEquals(partial.destroyMeta, receipt.destroyMeta);
+    assertEquals((await reaper.reconcile()).failedDestroyed, 1);
+    assertEquals(store.getFork(partial.id), undefined);
+    assertEquals(backend.live.size, 0);
+
     const forkTtl = await feature.forkFromPool(scopeA, "dev-pool", {
       ttlHours: 1,
     });

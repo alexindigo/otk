@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isAbsolute, join, normalize } from "@std/path";
-import type { HostKeyPolicy } from "./args.ts";
+import { type HostKeyPolicy, isSshHostKeyAlias } from "./args.ts";
 
 const TARGET_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -41,7 +41,7 @@ async function fileSize(path: string): Promise<number> {
 /** Per-target serialized atomic `known_hosts` store under `<stateDir>/known-hosts/`. */
 export class KnownHostsStore {
   readonly #dir: string;
-  readonly #locks = new Map<string, Promise<void>>();
+  readonly #locks = new Map<string, Set<() => void>>();
 
   constructor(stateDir: string) {
     if (!stateDir || !isAbsolute(stateDir)) {
@@ -62,23 +62,52 @@ export class KnownHostsStore {
     return (await fileSize(this.pathFor(targetKey))) > 0;
   }
 
-  async #acquireLock(key: string): Promise<() => void> {
-    const previous = this.#locks.get(key) ?? Promise.resolve();
-    let releaseCurrent!: () => void;
-    const current = new Promise<void>((resolve) => {
-      releaseCurrent = resolve;
-    });
-    const tail = previous.then(() => current);
-    this.#locks.set(key, tail);
-    await previous;
+  /** Return the per-target TOFU name, null for an opaque pin, or undefined if unpinned. */
+  async pinnedHostAlias(targetKey: string): Promise<string | null | undefined> {
+    try {
+      const content = await Deno.readTextFile(this.pathFor(targetKey));
+      const line = content.split("\n").map((row) => row.trim())
+        .find((row) => row && !row.startsWith("#"));
+      const name = line?.split(/\s+/, 1)[0];
+      if (!name) return undefined;
+      return isSshHostKeyAlias(name) ? name : null;
+    } catch (error) {
+      if (error instanceof Deno.errors.NotFound) return undefined;
+      throw error;
+    }
+  }
+
+  async #acquireLock(key: string, signal?: AbortSignal): Promise<() => void> {
+    signal?.throwIfAborted();
+    const queue = this.#locks.get(key);
+    const waiters = queue ?? new Set<() => void>();
+    if (!queue) {
+      this.#locks.set(key, waiters);
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        const grant = () => {
+          signal?.removeEventListener("abort", abort);
+          resolve();
+        };
+        const abort = () => {
+          waiters.delete(grant);
+          reject(signal?.reason);
+        };
+        waiters.add(grant);
+        signal?.addEventListener("abort", abort, { once: true });
+      });
+    }
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      if (this.#locks.get(key) === tail) {
+      const next = waiters.values().next().value;
+      if (next) {
+        waiters.delete(next);
+        next();
+      } else {
         this.#locks.delete(key);
       }
-      releaseCurrent();
     };
   }
 
@@ -121,37 +150,38 @@ export class KnownHostsStore {
    *  - Already pinned: returns `StrictHostKeyChecking=yes` immediately with no lock.
    *  - Unpinned: serializes first-connect `accept-new` into a private temp file and
    *    atomically renames it into `<stateDir>/known-hosts/<targetKey>` on commit. */
-  async acquire(targetKey: string): Promise<KnownHostsLease> {
+  async acquire(
+    targetKey: string,
+    signal?: AbortSignal,
+  ): Promise<KnownHostsLease> {
+    signal?.throwIfAborted();
     const key = validateKnownHostsKey(targetKey);
     const finalPath = this.pathFor(key);
+    const strict: KnownHostsLease = {
+      knownHostsFile: finalPath,
+      hostKeyPolicy: "strict",
+      tryCommitEarly: () => Promise.resolve(false),
+      commit: () => Promise.resolve(),
+      release() {},
+    };
+    const pinned = await this.hasPinned(key);
+    signal?.throwIfAborted();
+    if (pinned) return strict;
 
-    if (await this.hasPinned(key)) {
-      return {
-        knownHostsFile: finalPath,
-        hostKeyPolicy: "strict",
-        tryCommitEarly: () => Promise.resolve(false),
-        commit: () => Promise.resolve(),
-        release() {},
-      };
-    }
-
-    const releaseLock = await this.#acquireLock(key);
-    if (await this.hasPinned(key)) {
-      releaseLock();
-      return {
-        knownHostsFile: finalPath,
-        hostKeyPolicy: "strict",
-        tryCommitEarly: () => Promise.resolve(false),
-        commit: () => Promise.resolve(),
-        release() {},
-      };
-    }
-
+    const releaseLock = await this.#acquireLock(key, signal);
     const tmpPath = join(this.#dir, `.${key}.pin.${crypto.randomUUID()}`);
     try {
+      signal?.throwIfAborted();
+      const nowPinned = await this.hasPinned(key);
+      signal?.throwIfAborted();
+      if (nowPinned) {
+        releaseLock();
+        return strict;
+      }
       await Deno.mkdir(this.#dir, { recursive: true, mode: 0o700 });
       await Deno.writeTextFile(tmpPath, "", { mode: 0o600 });
       await Deno.chmod(tmpPath, 0o600);
+      signal?.throwIfAborted();
     } catch (error) {
       await Deno.remove(tmpPath).catch(() => {});
       releaseLock();

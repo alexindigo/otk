@@ -2,22 +2,610 @@
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { decodeBase64 } from "@std/encoding/base64";
 import { join } from "@std/path";
-import { TargetError, type TargetRecord } from "@otk/target-contract";
-import { decodeRemotePosixScript } from "@otk/target-ssh-core";
+import {
+  TargetError,
+  TargetForkCleanupError,
+  type TargetRecord,
+} from "@otk/target-contract";
+import {
+  decodeRemotePosixScript,
+  type KnownHostsLease,
+  KnownHostsStore,
+} from "@otk/target-ssh-core";
 import {
   assertPathStrictlyInsideDir,
   createLibvirtLocalProvider,
+  defaultLocalCommandRunner,
   formatOtkManagedMetadata,
   isPathStrictlyInsideDir,
+  parseDomblklistOutput,
   parseOtkManagedMetadata,
+  runHypervisorCommandOverSsh,
   type SshProcess,
   validateLibvirtPoolConfig,
   validateLibvirtTargetConfig,
+  validateStorageDir,
   type VirshOutput,
 } from "../mod.ts";
+import {
+  virshDomblklist,
+  virshSetOtkMetadata,
+  virshUndefineDomain,
+} from "../virsh.ts";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+const fixtureUuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+const fixtureInstance = "f-review000001";
+const fixtureInstall = "install-review";
+const hv = {
+  hypervisorHost: "ark.home",
+  hypervisorSshUser: "hv-op",
+  hypervisorSshKeyPath: "/home/tester/hv-key",
+};
+
+const ok = { code: 0, stdout: "", stderr: "" };
+const notFound = {
+  code: 1,
+  stdout: "",
+  stderr: "error: failed to get domain",
+};
+const transportError = { code: 255, stdout: "", stderr: "connection lost" };
+
+function poolFixtureDir(tempDir = Deno.env.get("TMPDIR")): string {
+  try {
+    return validateStorageDir(tempDir ?? Deno.cwd());
+  } catch {
+    return Deno.cwd();
+  }
+}
+
+Deno.test("libvirt pool fixture falls back to a disk-backed checkout for /tmp", () => {
+  assertEquals(poolFixtureDir("/tmp"), Deno.cwd());
+  assertEquals(poolFixtureDir("/tmp/work"), Deno.cwd());
+  assertEquals(poolFixtureDir("/srv/work"), "/srv/work");
+});
+
+function targetRecord(
+  config: Readonly<Record<string, unknown>>,
+  mode: "static" | "pool" = "static",
+): TargetRecord {
+  return {
+    id: fixtureInstance,
+    label: "Review fixture",
+    provider: "libvirt-local",
+    mode,
+    config: { workspace: "/home/tester/work", ...config },
+    capabilities: {},
+    revision: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+}
+
+function fakeLease(release: () => void): KnownHostsLease {
+  return {
+    hostKeyPolicy: "accept-new",
+    tryCommitEarly: () => Promise.resolve(false),
+    commit: () => Promise.resolve(),
+    release,
+  };
+}
+
+Deno.test("hypervisor SSH releases a first-contact lease after spawn throws", async () => {
+  let released = false;
+  class Store extends KnownHostsStore {
+    override acquire(): Promise<KnownHostsLease> {
+      return Promise.resolve(fakeLease(() => released = true));
+    }
+  }
+  await assertRejects(
+    () =>
+      runHypervisorCommandOverSsh(
+        () => {
+          throw new Error("spawn failed");
+        },
+        hv,
+        "virsh",
+        [],
+        { knownHostsStore: new Store(Deno.cwd()) },
+      ),
+    Error,
+    "spawn failed",
+  );
+  assert(released);
+});
+
+Deno.test("hypervisor SSH does not spawn when cancelled during lease acquisition", async () => {
+  const cancellation = new AbortController();
+  let released = false;
+  let spawned = false;
+  class Store extends KnownHostsStore {
+    override async acquire(): Promise<KnownHostsLease> {
+      await Promise.resolve();
+      cancellation.abort();
+      return fakeLease(() => released = true);
+    }
+  }
+  await assertRejects(
+    () =>
+      runHypervisorCommandOverSsh(
+        () => {
+          spawned = true;
+          throw new Error("command spawned after cancellation");
+        },
+        hv,
+        "virsh",
+        [],
+        {
+          knownHostsStore: new Store(Deno.cwd()),
+          signal: cancellation.signal,
+        },
+      ),
+    DOMException,
+    "aborted",
+  );
+  assert(!spawned);
+  assert(released);
+});
+
+Deno.test("virsh supplies the ownership namespace prefix exactly once", async () => {
+  await virshSetOtkMetadata(
+    (args) => {
+      assert(pairPresent(args, "--key", "otk"));
+      assert(pairPresent(
+        args,
+        "--set",
+        '<managed instance="f-review000001" install="install-review"/>',
+      ));
+      return Promise.resolve(ok);
+    },
+    "qemu:///session",
+    fixtureUuid,
+    fixtureInstance,
+    fixtureInstall,
+  );
+});
+
+Deno.test("block inventory preserves whitespace in the final source field", () => {
+  assertEquals(
+    parseDomblklistOutput(
+      " Type Device Target Source\n----\n" +
+        " file   disk    vda      /srv/pool/a  b.qcow2 \n" +
+        " file   cdrom   sda      -\n",
+    ),
+    [{
+      type: "file",
+      device: "disk",
+      target: "vda",
+      source: "/srv/pool/a  b.qcow2 ",
+    }],
+  );
+});
+
+Deno.test("virsh distinguishes inventory failure from a successful empty inventory", async () => {
+  await assertRejects(
+    () =>
+      virshDomblklist(
+        () => Promise.resolve(transportError),
+        "qemu:///session",
+        fixtureUuid,
+      ),
+    Error,
+    "connection lost",
+  );
+  assertEquals(
+    await virshDomblklist(
+      () => Promise.resolve(ok),
+      "qemu:///session",
+      fixtureUuid,
+    ),
+    [],
+  );
+});
+
+Deno.test("virsh undefines while keeping NVRAM and storage", async () => {
+  await virshUndefineDomain(
+    (args) => {
+      assertEquals(args.slice(2), [
+        "undefine",
+        "--keep-nvram",
+        "--",
+        fixtureUuid,
+      ]);
+      return Promise.resolve(ok);
+    },
+    "qemu:///session",
+    fixtureUuid,
+  );
+});
+
+Deno.test("recovery records only instance-owned disks", async () => {
+  const domain = `otk-${fixtureInstance}`;
+  const overlay = `/srv/pool/${fixtureInstance}/vda.qcow2`;
+  const provider = createLibvirtLocalProvider({
+    virsh(args) {
+      const stdout = {
+        list: domain,
+        domuuid: fixtureUuid,
+        metadata: formatOtkManagedMetadata(fixtureInstance, fixtureInstall),
+        domblklist: `file disk vda ${overlay}\nfile disk vdb /srv/pool/shared`,
+      }[args[2]] ?? "";
+      return Promise.resolve({ ...ok, stdout });
+    },
+  });
+  const records = await provider.pool.listManaged!(
+    targetRecord({ storageDir: "/srv/pool", baseDomain: "base" }, "pool"),
+    fixtureInstall,
+  );
+  assertEquals(records.map((record) => record.destroyMeta.overlayPaths), [[
+    overlay,
+  ]]);
+});
+
+Deno.test("managed domain inventory failure is retryable instead of recording no overlays", async () => {
+  const provider = createLibvirtLocalProvider({
+    virsh(args) {
+      switch (args[2]) {
+        case "list":
+          return Promise.resolve({ ...ok, stdout: `otk-${fixtureInstance}` });
+        case "domuuid":
+          return Promise.resolve({ ...ok, stdout: fixtureUuid });
+        case "metadata":
+          return Promise.resolve({
+            ...ok,
+            stdout: formatOtkManagedMetadata(fixtureInstance, fixtureInstall),
+          });
+        default:
+          return Promise.resolve(transportError);
+      }
+    },
+  });
+  await assertRejects(
+    () =>
+      provider.pool.listManaged!(
+        targetRecord({ storageDir: "/srv/pool", baseDomain: "base" }, "pool"),
+        fixtureInstall,
+      ),
+    Error,
+    "connection lost",
+  );
+});
+
+Deno.test("uvm-fork leaves marked domains recoverable when disk inventory fails", async () => {
+  let marked = false;
+  let inventoryAvailable = false;
+  const overlay = `/srv/pool/${fixtureInstance}/virtio disk.qcow2`;
+  const commands: string[] = [];
+  const provider = createLibvirtLocalProvider({
+    commandRunner(program) {
+      assertEquals(program, "uvm-fork");
+      return Promise.resolve({
+        ...ok,
+        stdout: JSON.stringify({ disks: [overlay, "/srv/pool/shared.img"] }),
+      });
+    },
+    virsh(args) {
+      commands.push(args[2]);
+      switch (args[2]) {
+        case "list":
+          return Promise.resolve({ ...ok, stdout: `otk-${fixtureInstance}` });
+        case "domuuid":
+          return Promise.resolve({ ...ok, stdout: fixtureUuid });
+        case "domblklist":
+          return Promise.resolve(
+            inventoryAvailable
+              ? { ...ok, stdout: `file disk vda ${overlay}` }
+              : transportError,
+          );
+        case "metadata":
+          if (args.includes("--set")) marked = true;
+          return Promise.resolve({
+            ...ok,
+            stdout: marked
+              ? formatOtkManagedMetadata(fixtureInstance, fixtureInstall)
+              : "",
+          });
+        default:
+          throw new Error(`unexpected command: ${args[2]}`);
+      }
+    },
+  });
+  const pool = targetRecord({
+    storageDir: "/srv/pool",
+    baseDomain: "/srv/base",
+    cloneStrategy: "uvm-fork",
+  }, "pool");
+  await assertRejects(
+    () =>
+      provider.pool.fork(pool, {
+        instanceID: fixtureInstance,
+        installID: fixtureInstall,
+        ttlExpiresAt: 1,
+      }),
+    Error,
+    "connection lost",
+  );
+  assertEquals(commands, ["domuuid", "metadata", "domblklist"]);
+  inventoryAvailable = true;
+  const [managed] = await provider.pool.listManaged!(pool, fixtureInstall);
+  assertEquals(managed.destroyMeta.overlayPaths, [overlay]);
+});
+
+Deno.test("pinned runtime operations stop after missing or failed UUID lookup", async () => {
+  const target = targetRecord({
+    domain: "pinned",
+    domainUuid: fixtureUuid,
+  });
+  for (const lookup of [ok, transportError, notFound, new Error("offline")]) {
+    const calls: string[] = [];
+    const provider = createLibvirtLocalProvider({
+      virsh(args) {
+        calls.push(args[2]);
+        if (lookup instanceof Error) return Promise.reject(lookup);
+        return Promise.resolve(lookup);
+      },
+    });
+    const error = await assertRejects(() => provider.stop(target));
+    assert(error instanceof TargetError);
+    assertEquals(error.code, "uuid_lookup_failed");
+    assertEquals(calls, ["domuuid"]);
+    assertEquals(
+      (await provider.validateConfig(target.config)).domainUuid,
+      fixtureUuid,
+    );
+  }
+
+  const aborted = new DOMException("test cancelled", "AbortError");
+  const provider = createLibvirtLocalProvider({
+    virsh: () => Promise.reject(aborted),
+  });
+  assertEquals(await assertRejects(() => provider.status(target)), aborted);
+});
+
+Deno.test("fork SSH uses a new lease address with the existing host-key name", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    const store = new KnownHostsStore(root);
+    const currentAddress = "192.168.122.22";
+    const oldAddress = "192.168.122.11";
+    const oldHostKeyName = `[${oldAddress}]:2222`;
+    const calls: string[][] = [];
+    const provider = createLibvirtLocalProvider({
+      knownHostsStore: store,
+      virsh(args) {
+        const stdout = args[2] === "domuuid"
+          ? fixtureUuid
+          : `ipv4 ${currentAddress}/24`;
+        return Promise.resolve({ ...ok, stdout });
+      },
+      ssh(args) {
+        calls.push([...args]);
+        const nonce = extractNonce(decodeRemotePosixScript(args.at(-1)!)!);
+        return {
+          stdin: new WritableStream(),
+          stdout: new ReadableStream({ start: (out) => out.close() }),
+          stderr: new ReadableStream({
+            start(out) {
+              out.enqueue(enc.encode(`\nOTK-EXIT:${nonce}:0:\n`));
+              out.close();
+            },
+          }),
+          status: Promise.resolve({ code: 0 }),
+          kill() {},
+        };
+      },
+    });
+    const target = targetRecord({
+      domain: `otk-${fixtureInstance}`,
+      domainUuid: fixtureUuid,
+      port: 2222,
+    });
+    for await (const event of provider.exec(target, { argv: ["true"] })) {
+      assertEquals(event, { t: "exit", code: 0 });
+    }
+    assert(calls[0].includes(`HostKeyAlias=otk-libvirt-${fixtureUuid}`));
+    await store.pin(target.id, `${oldHostKeyName} ssh-ed25519 fixture-key\n`);
+    for (
+      const config of [target.config, { ...target.config, host: oldAddress }]
+    ) {
+      for await (
+        const event of provider.exec({ ...target, config }, { argv: ["true"] })
+      ) {
+        assertEquals(event, { t: "exit", code: 0 });
+      }
+      assert(calls.at(-1)!.includes(currentAddress));
+      assert(calls.at(-1)!.includes(`HostKeyAlias=${oldHostKeyName}`));
+      assert(calls.at(-1)!.includes("StrictHostKeyChecking=yes"));
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("destroy pins ownership and mutations to the verified UUID and keeps NVRAM", async () => {
+  const domain = `otk-${fixtureInstance}`;
+  const removed: string[] = [];
+  const overlay = `/srv/pool/${fixtureInstance}/vda.qcow2`;
+  const calls: string[] = [];
+  let defined = true;
+  const provider = createLibvirtLocalProvider({
+    virsh(args) {
+      const command = args[2];
+      calls.push(command);
+      if (command === "domuuid") {
+        return Promise.resolve({ ...ok, stdout: fixtureUuid });
+      }
+      if (command === "list") {
+        assert(args.includes("--uuid"));
+        return Promise.resolve({ ...ok, stdout: defined ? fixtureUuid : "" });
+      }
+      assert(args.includes(fixtureUuid), `${command} must use verified UUID`);
+      if (command === "metadata") {
+        return Promise.resolve({
+          ...ok,
+          stdout: formatOtkManagedMetadata(fixtureInstance, fixtureInstall),
+        });
+      }
+      if (command === "domstate") {
+        return Promise.resolve({ ...ok, stdout: "running" });
+      }
+      if (command === "undefine") {
+        assert(args.includes("--keep-nvram"));
+        assert(!args.includes("--remove-all-storage"));
+        // The verified domain disappeared in the meantime.
+        defined = false;
+        return Promise.resolve(notFound);
+      }
+      return Promise.resolve(ok);
+    },
+    removeOverlayFile(_dir, file) {
+      removed.push(file);
+      return Promise.resolve();
+    },
+  });
+  await provider.pool.destroy({
+    uri: "qemu:///session",
+    domain,
+    uuid: fixtureUuid,
+    instanceID: fixtureInstance,
+    installID: fixtureInstall,
+    storageDir: "/srv/pool",
+    overlayPaths: [overlay],
+  }, fixtureUuid);
+  assertEquals(calls, [
+    "domuuid",
+    "list",
+    "metadata",
+    "destroy",
+    "undefine",
+    "list",
+  ]);
+  assertEquals(removed, [overlay]);
+});
+
+Deno.test("virt-clone rollback cleans partial creation and retains evidence if undefine fails", async () => {
+  const pool = targetRecord({
+    storageDir: "/srv/pool",
+    baseDomain: "base",
+    cloneStrategy: "virt-clone",
+  }, "pool");
+  const overlay = `/srv/pool/${fixtureInstance}/vda.qcow2`;
+  for (const outcome of ["defined", "disk-only", "retry"] as const) {
+    let failRemoval = outcome === "retry";
+    let uuid: string | undefined;
+    let defined = false;
+    let diskCreated = false;
+    const provider = createLibvirtLocalProvider({
+      virsh(args) {
+        if (args[2] === "domblklist") {
+          return Promise.resolve({ ...ok, stdout: "file disk vda /srv/base" });
+        }
+        if (args[2] === "domuuid") {
+          return Promise.resolve(
+            defined && uuid ? { ...ok, stdout: uuid } : notFound,
+          );
+        }
+        if (args[2] === "list") {
+          return Promise.resolve({ ...ok, stdout: defined ? uuid! : "" });
+        }
+        if (args[2] === "undefine") {
+          assert(uuid && args.includes(uuid));
+          if (failRemoval) return Promise.resolve(transportError);
+          defined = false;
+        }
+        return Promise.resolve(ok);
+      },
+      commandRunner(program, args) {
+        if (program !== "virt-clone" && !args.includes("virt-clone")) {
+          return Promise.resolve(ok);
+        }
+        uuid = args[args.indexOf("--uuid") + 1];
+        defined = outcome !== "disk-only";
+        diskCreated = true;
+        return Promise.resolve(transportError);
+      },
+      removeOverlayFile(_dir, file) {
+        assert(!defined, "cannot delete the disk of a still-defined domain");
+        assertEquals(file, overlay);
+        diskCreated = false;
+        return Promise.resolve();
+      },
+    });
+    const error = await assertRejects(() =>
+      provider.pool.fork(pool, {
+        instanceID: fixtureInstance,
+        installID: fixtureInstall,
+        ttlExpiresAt: 1,
+      })
+    );
+    assertEquals(defined, failRemoval);
+    assertEquals(diskCreated, failRemoval);
+    if (failRemoval) {
+      assert(error instanceof TargetForkCleanupError);
+      assertEquals(error.cleanup.externalRef, uuid);
+      assertEquals(error.cleanup.destroyMeta.overlayPaths, [overlay]);
+      failRemoval = false;
+      await provider.pool.destroy(
+        error.cleanup.destroyMeta,
+        error.cleanup.externalRef,
+      );
+      assert(!defined);
+      assert(!diskCreated);
+    }
+  }
+});
+
+Deno.test("failed fork rollback preserves disks when the domain remains defined", async () => {
+  let defined = false;
+  let domainUuid = fixtureUuid;
+  let cleanupAttempts = 0;
+  const provider = createLibvirtLocalProvider({
+    virsh(args) {
+      switch (args[2]) {
+        case "domblklist":
+          return Promise.resolve({ ...ok, stdout: "file disk vda /srv/base" });
+        case "domuuid":
+          return Promise.resolve(
+            defined ? { ...ok, stdout: domainUuid } : notFound,
+          );
+        case "list":
+          return Promise.resolve({ ...ok, stdout: defined ? domainUuid : "" });
+        case "metadata":
+        case "undefine":
+          return Promise.resolve(transportError);
+        default:
+          return Promise.resolve(ok);
+      }
+    },
+    commandRunner(program, args) {
+      if (program === "virt-clone" || args.includes("virt-clone")) {
+        const uuidIndex = args.indexOf("--uuid");
+        if (uuidIndex >= 0) domainUuid = args[uuidIndex + 1];
+        defined = true;
+      }
+      return Promise.resolve(ok);
+    },
+    removeOverlayFile() {
+      cleanupAttempts++;
+      return Promise.resolve();
+    },
+  });
+  const error = await assertRejects(() =>
+    provider.pool.fork(
+      targetRecord({ storageDir: "/srv/pool", baseDomain: "base" }, "pool"),
+      {
+        instanceID: fixtureInstance,
+        installID: fixtureInstall,
+        ttlExpiresAt: 1,
+      },
+    )
+  );
+  assert(defined);
+  assertEquals(cleanupAttempts, 0);
+  assert(error instanceof TargetError);
+  assertEquals(error.code, "fork_cleanup_failed");
+});
 
 function pairPresent(
   args: readonly string[],
@@ -60,6 +648,10 @@ function createStatefulFakeLibvirt(initialDomains: FakeDomain[] = []) {
     return `11111111-2222-3333-4444-${hex}`;
   }
 
+  function findDomain(id: string): FakeDomain | undefined {
+    return domains.get(id) ?? [...domains.values()].find((d) => d.uuid === id);
+  }
+
   function handleVirsh(args: readonly string[]): Promise<VirshOutput> {
     virshCalls.push([...args]);
     // args starts with ["-c", uri, cmd, ...]
@@ -69,14 +661,16 @@ function createStatefulFakeLibvirt(initialDomains: FakeDomain[] = []) {
     if (cmd === "list") {
       return Promise.resolve({
         code: 0,
-        stdout: [...domains.keys()].join("\n") + "\n",
+        stdout: [...domains.values()].map((d) =>
+          rest.includes("--uuid") ? d.uuid : d.name
+        ).join("\n") + "\n",
         stderr: "",
       });
     }
 
     if (cmd === "domuuid") {
       const name = rest.at(-1)!;
-      const dom = domains.get(name);
+      const dom = findDomain(name);
       if (!dom) {
         return Promise.resolve({
           code: 1,
@@ -93,7 +687,7 @@ function createStatefulFakeLibvirt(initialDomains: FakeDomain[] = []) {
 
     if (cmd === "domstate") {
       const name = rest.at(-1)!;
-      const dom = domains.get(name);
+      const dom = findDomain(name);
       if (!dom) {
         return Promise.resolve({
           code: 1,
@@ -110,7 +704,7 @@ function createStatefulFakeLibvirt(initialDomains: FakeDomain[] = []) {
 
     if (cmd === "start") {
       const name = rest.at(-1)!;
-      const dom = domains.get(name);
+      const dom = findDomain(name);
       if (!dom) {
         return Promise.resolve({
           code: 1,
@@ -125,7 +719,7 @@ function createStatefulFakeLibvirt(initialDomains: FakeDomain[] = []) {
 
     if (cmd === "shutdown" || cmd === "destroy") {
       const name = rest.at(-1)!;
-      const dom = domains.get(name);
+      const dom = findDomain(name);
       if (!dom) {
         return Promise.resolve({
           code: 1,
@@ -143,20 +737,21 @@ function createStatefulFakeLibvirt(initialDomains: FakeDomain[] = []) {
         "MUST NEVER pass --remove-all-storage to virsh undefine",
       );
       const name = rest.at(-1)!;
-      if (!domains.has(name)) {
+      const dom = findDomain(name);
+      if (!dom) {
         return Promise.resolve({
           code: 1,
           stdout: "",
           stderr: `error: failed to get domain '${name}'\n`,
         });
       }
-      domains.delete(name);
+      domains.delete(dom.name);
       return Promise.resolve({ code: 0, stdout: "", stderr: "" });
     }
 
     if (cmd === "domifaddr") {
       const name = rest.at(-1)!;
-      const dom = domains.get(name);
+      const dom = findDomain(name);
       if (!dom || !dom.running || !dom.ip) {
         return Promise.resolve({ code: 0, stdout: "", stderr: "" });
       }
@@ -170,7 +765,7 @@ function createStatefulFakeLibvirt(initialDomains: FakeDomain[] = []) {
     if (cmd === "domblklist") {
       const idx = rest.indexOf("--domain");
       const name = idx >= 0 ? rest[idx + 1] : rest.at(-1)!;
-      const dom = domains.get(name);
+      const dom = findDomain(name);
       if (!dom) {
         return Promise.resolve({
           code: 1,
@@ -197,7 +792,7 @@ function createStatefulFakeLibvirt(initialDomains: FakeDomain[] = []) {
     if (cmd === "metadata") {
       const domIdx = rest.indexOf("--domain");
       const name = domIdx >= 0 ? rest[domIdx + 1] : "";
-      const dom = domains.get(name);
+      const dom = findDomain(name);
       if (!dom) {
         return Promise.resolve({
           code: 1,
@@ -233,13 +828,15 @@ function createStatefulFakeLibvirt(initialDomains: FakeDomain[] = []) {
     args: readonly string[],
   ): Promise<VirshOutput> {
     commandCalls.push({ program, args: [...args] });
-    if (program === "mkdir") {
-      const dir = args.at(-1)!;
-      await Deno.mkdir(dir, { recursive: true }).catch(() => {});
-      return { code: 0, stdout: "", stderr: "" };
+    if (program === "/bin/sh") {
+      return await defaultLocalCommandRunner(program, args);
     }
-    if (program === "virt-clone") {
+    if (program === "virt-clone" || args.includes("virt-clone")) {
+      if (program === "flock") {
+        await Deno.remove(join(args[2], ".otk-clone-ready"));
+      }
       const nameIdx = args.indexOf("--name");
+      const uuidIdx = args.indexOf("--uuid");
       const origIdx = args.indexOf("--original");
       const cloneName = args[nameIdx + 1];
       const baseName = args[origIdx + 1];
@@ -268,7 +865,7 @@ function createStatefulFakeLibvirt(initialDomains: FakeDomain[] = []) {
       }
       domains.set(cloneName, {
         name: cloneName,
-        uuid: nextUuid(),
+        uuid: uuidIdx >= 0 ? args[uuidIdx + 1] : nextUuid(),
         running: false,
         disks,
       });
@@ -279,7 +876,9 @@ function createStatefulFakeLibvirt(initialDomains: FakeDomain[] = []) {
       const dirIdx = args.indexOf("--storage-dir");
       const overlayDir = args[dirIdx + 1];
       await Deno.mkdir(overlayDir, { recursive: true });
-      const overlayFile = join(overlayDir, "vda.qcow2");
+      const overlayFile = join(overlayDir, "vm  disk.qcow2");
+      const sharedFile = join(overlayDir, "..", "shared-seed.img");
+      await Deno.writeTextFile(sharedFile, "shared seed");
       await Deno.writeTextFile(overlayFile, `uvm-fork-overlay-${cloneName}`);
       domains.set(cloneName, {
         name: cloneName,
@@ -287,10 +886,10 @@ function createStatefulFakeLibvirt(initialDomains: FakeDomain[] = []) {
         running: false,
         disks: [
           { target: "vda", source: overlayFile, device: "disk", type: "file" },
-          // Simulate an attached shared/read-only image OUTSIDE storageDir that must NEVER be deleted.
+          // Simulate an attached shared image inside the pool, outside the instance.
           {
             target: "vdb",
-            source: "/var/lib/libvirt/shared/readonly-seed.img",
+            source: sharedFile,
             device: "disk",
             type: "file",
           },
@@ -302,7 +901,7 @@ function createStatefulFakeLibvirt(initialDomains: FakeDomain[] = []) {
           domain: cloneName,
           overlayPaths: [
             overlayFile,
-            "/var/lib/libvirt/shared/readonly-seed.img",
+            sharedFile,
           ],
         }),
         stderr: "",
@@ -453,7 +1052,7 @@ Deno.test("Libvirt config validation enforces LAN hypervisor separation, non-num
   const xml = formatOtkManagedMetadata("f-0123456789ab", "install-abc");
   assertEquals(
     xml,
-    '<otk:managed instance="f-0123456789ab" install="install-abc"/>',
+    '<managed instance="f-0123456789ab" install="install-abc"/>',
   );
   assertEquals(parseOtkManagedMetadata(xml), {
     instance: "f-0123456789ab",
@@ -676,7 +1275,10 @@ Deno.test("Lazy UUID pinning records UUID in validateConfig/runtime and rejects 
 });
 
 Deno.test("Libvirt pool fork/destroy/listManaged tracks overlays strictly under storageDir, enforces metadata+UUID checks, and never touches base images", async () => {
-  const root = await Deno.makeTempDir({ prefix: "otk-libvirt-pool-" });
+  const root = await Deno.makeTempDir({
+    dir: poolFixtureDir(),
+    prefix: "otk-libvirt-pool-",
+  });
   try {
     const baseDir = join(root, "bases");
     const storageDir = join(root, "overlays");
@@ -757,18 +1359,33 @@ Deno.test("Libvirt pool fork/destroy/listManaged tracks overlays strictly under 
 
     assertEquals(fork1.config.domain, "otk-f-111111111111");
     assertEquals(fork1.config.domainUuid, fork1.externalRef);
-    assert(
-      typeof fork1.config.host === "string" &&
-        fork1.config.host.startsWith("192.168.122."),
+    const forkTarget = targetRecord(fork1.config);
+    const forkDomain = fake.domains.get("otk-f-111111111111")!;
+    forkDomain.ip = "192.168.122.55";
+    assertEquals((await provider.status(forkTarget)).address, forkDomain.ip);
+    assertEquals(fork1.config.host, undefined);
+    assertEquals(
+      (await provider.status({
+        ...forkTarget,
+        id: "f-111111111111",
+        config: { ...fork1.config, host: "192.168.122.54" },
+      })).address,
+      forkDomain.ip,
+    );
+    assertEquals(
+      (await provider.status(
+        targetRecord({ ...fork1.config, host: "192.168.122.56" }),
+      )).address,
+      "192.168.122.56",
     );
     const tracked1 = fork1.destroyMeta.overlayPaths as string[];
     assertEquals(tracked1, [join(storageDir, "f-111111111111", "vda.qcow2")]);
     await Deno.stat(tracked1[0]); // Overlay disk exists on disk.
 
-    // Domain XML metadata was written with exact <otk:managed .../>.
+    // libvirt applies the namespace prefix to the unqualified input.
     assertEquals(
       fake.domains.get("otk-f-111111111111")?.metadata,
-      '<otk:managed instance="f-111111111111" install="install-alpha"/>',
+      '<managed instance="f-111111111111" install="install-alpha"/>',
     );
 
     // Fork 2 via uvm-fork excludes external shared disk from tracked overlays.
@@ -786,7 +1403,9 @@ Deno.test("Libvirt pool fork/destroy/listManaged tracks overlays strictly under 
       ttlExpiresAt: Date.now() + 3_600_000,
     });
     const tracked2 = fork2.destroyMeta.overlayPaths as string[];
-    assertEquals(tracked2, [join(storageDir, "f-222222222222", "vda.qcow2")]);
+    assertEquals(tracked2, [
+      join(storageDir, "f-222222222222", "vm  disk.qcow2"),
+    ]);
 
     // listManaged returns ONLY domains owned by install-alpha (ignoring unmanaged & other-install).
     const managed = await provider.pool.listManaged!(
@@ -884,12 +1503,17 @@ Deno.test("Libvirt pool fork/destroy/listManaged tracks overlays strictly under 
     );
     assertEquals(remaining.length, 1);
     assertEquals(remaining[0].instanceID, "f-222222222222");
+    assertEquals(remaining[0].destroyMeta.overlayPaths, tracked2);
     await provider.pool.destroy(
       remaining[0].destroyMeta,
       remaining[0].externalRef,
     );
     assert(!fake.domains.has("otk-f-222222222222"));
     await assertRejects(() => Deno.stat(tracked2[0]), Deno.errors.NotFound);
+    assertEquals(
+      await Deno.readTextFile(join(storageDir, "shared-seed.img")),
+      "shared seed",
+    );
     assertEquals(
       (await provider.pool.listManaged!(poolRecord, "install-alpha")).length,
       0,
@@ -912,7 +1536,7 @@ Deno.test("LAN libvirt pool runs fork, listManaged, and safe destroy over harden
   let running = false;
   let defined = false;
   let metadata = "";
-  const uuid = "eeeeeeee-1111-2222-3333-444444444444";
+  let uuid = "eeeeeeee-1111-2222-3333-444444444444";
 
   const provider = createLibvirtLocalProvider({
     ipDiscoveryAttempts: 1,
@@ -929,6 +1553,7 @@ Deno.test("LAN libvirt pool runs fork, listManaged, and safe destroy over harden
       let code = 0;
 
       if (script.includes("'virt-clone'")) {
+        uuid = /'--uuid' '([^']+)'/.exec(script)?.[1] ?? uuid;
         defined = true;
       } else if (
         script.includes("'virsh'") && script.includes("'domblklist'")
@@ -939,7 +1564,7 @@ Deno.test("LAN libvirt pool runs fork, listManaged, and safe destroy over harden
         script.includes("'virsh'") && script.includes("'metadata'") &&
         script.includes("'--set'")
       ) {
-        const m = /'(<otk:managed[^']+)'/.exec(script);
+        const m = /'(<(?:otk:)?managed[^']+)'/.exec(script);
         metadata = m ? m[1] : "";
       } else if (script.includes("'virsh'") && script.includes("'metadata'")) {
         if (defined && metadata) {
@@ -962,7 +1587,9 @@ Deno.test("LAN libvirt pool runs fork, listManaged, and safe destroy over harden
       } else if (script.includes("'virsh'") && script.includes("'domifaddr'")) {
         out = " enp1s0 52:54:00:aa:bb:cc ipv4 10.99.0.12/24\n";
       } else if (script.includes("'virsh'") && script.includes("'list'")) {
-        out = defined ? "otk-f-lan000000001\n" : "\n";
+        out = defined
+          ? (script.includes("'--uuid'") ? `${uuid}\n` : "otk-f-lan000000001\n")
+          : "\n";
       } else if (script.includes("'virsh'") && script.includes("'destroy'")) {
         running = false;
       } else if (script.includes("'virsh'") && script.includes("'undefine'")) {
@@ -1022,7 +1649,7 @@ Deno.test("LAN libvirt pool runs fork, listManaged, and safe destroy over harden
     ttlExpiresAt: Date.now() + 3_600_000,
   });
   assertEquals(forked.externalRef, uuid);
-  assertEquals(forked.config.host, "10.99.0.12");
+  assertEquals(forked.config.host, undefined);
   assertEquals(forked.config.hypervisorHost, "ark.home");
   assertEquals(forked.config.sshKeyPath, "/home/user/.ssh/guest_ed25519");
   assertEquals(

@@ -238,6 +238,17 @@ export interface TargetPoolForkResult {
   readonly destroyMeta: Readonly<Record<string, unknown>>;
 }
 
+/** A failed fork with ownership information the caller must retain for retry. */
+export class TargetForkCleanupError extends TargetError {
+  constructor(
+    readonly cleanup: Pick<TargetPoolForkResult, "externalRef" | "destroyMeta">,
+    safeMessage: string,
+    options?: TargetErrorOptions,
+  ) {
+    super("fork_cleanup_failed", safeMessage, options);
+  }
+}
+
 export interface TargetManagedInstance {
   readonly instanceID: string;
   readonly externalRef: string;

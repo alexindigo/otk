@@ -207,12 +207,16 @@ Deno.test({
       // First connect must have atomically pinned the loopback host key.
       assertEquals(await store.hasPinned("loopback-vm"), true);
 
-      // 2. Real exit 255 -> { t: "exit", code: 255 } (NOT a transport error!).
+      // 2. A different destination name uses the same strictly pinned key,
+      // and a real exit 255 still arrives as an exit rather than a transport error.
+      const hostKeyAlias = await store.pinnedHostAlias("loopback-vm");
+      assert(hostKeyAlias);
+      assertEquals(hostKeyAlias, `[127.0.0.1]:${port}`);
       const e255 = [];
       for await (
         const ev of sshExec(
           defaultSshSpawner,
-          conn,
+          { ...conn, host: "localhost", hostKeyAlias },
           { argv: ["/bin/sh", "-c", "echo bye >&2; exit 255"] },
           { knownHostsStore: store },
         )

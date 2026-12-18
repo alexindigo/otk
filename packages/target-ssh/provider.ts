@@ -139,14 +139,6 @@ export class SshTargetProvider implements TargetProvider {
       if (signal?.aborted) {
         throw new DOMException("Status probe aborted", "AbortError");
       }
-      if (exitCode === 0) {
-        return {
-          id: target.id,
-          state: "running",
-          workspace: cfg.workspace,
-          address: cfg.host,
-        };
-      }
       if (timedOut) {
         return {
           id: target.id,
@@ -154,6 +146,14 @@ export class SshTargetProvider implements TargetProvider {
           workspace: cfg.workspace,
           address: cfg.host,
           detail: "SSH reachability probe timed out",
+        };
+      }
+      if (exitCode === 0) {
+        return {
+          id: target.id,
+          state: "running",
+          workspace: cfg.workspace,
+          address: cfg.host,
         };
       }
       if (errorDetail) {

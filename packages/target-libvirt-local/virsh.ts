@@ -148,9 +148,10 @@ async function readStreamBytes(
 
 async function resolveHypervisorLease(
   hv: LibvirtHypervisorConfig,
-  options?: {
+  options: {
     readonly knownHostsStore?: KnownHostsStore;
     readonly stateDir?: string;
+    readonly signal?: AbortSignal;
   },
 ): Promise<KnownHostsLease> {
   if (hv.hypervisorKnownHosts) {
@@ -165,7 +166,7 @@ async function resolveHypervisorLease(
   const store = options?.knownHostsStore ??
     (options?.stateDir ? sharedKnownHostsStore(options.stateDir) : undefined);
   if (store) {
-    return await store.acquire(hypervisorKnownHostsKey(hv));
+    return await store.acquire(hypervisorKnownHostsKey(hv), options.signal);
   }
   return {
     knownHostsFile: undefined,
@@ -204,29 +205,37 @@ export async function runHypervisorCommandOverSsh(
   ].join("\n");
   const remoteCommand = encodeRemotePosixScript(script, "linux");
   const lease = await resolveHypervisorLease(hv, options);
-
-  const sshArgs = buildHardenedSshArgs({
-    host: hv.hypervisorHost,
-    sshUser: hv.hypervisorSshUser,
-    port: hv.hypervisorPort,
-    sshKeyPath: hv.hypervisorSshKeyPath,
-    knownHostsFile: lease.knownHostsFile,
-    hostKeyPolicy: lease.hostKeyPolicy,
-    remoteCommand,
-  });
-  const env = buildSshEnv({ sshKeyPath: hv.hypervisorSshKeyPath });
-
-  const proc = ssh(sshArgs, { stdin: "null", env });
-  const onAbort = () => proc.kill("SIGTERM");
-  options.signal?.addEventListener("abort", onAbort, { once: true });
+  let onAbort: (() => void) | undefined;
 
   try {
+    if (options.signal?.aborted) {
+      throw new DOMException("Hypervisor command aborted", "AbortError");
+    }
+    const sshArgs = buildHardenedSshArgs({
+      host: hv.hypervisorHost,
+      sshUser: hv.hypervisorSshUser,
+      port: hv.hypervisorPort,
+      sshKeyPath: hv.hypervisorSshKeyPath,
+      knownHostsFile: lease.knownHostsFile,
+      hostKeyPolicy: lease.hostKeyPolicy,
+      remoteCommand,
+    });
+    const env = buildSshEnv({ sshKeyPath: hv.hypervisorSshKeyPath });
+    const proc = ssh(sshArgs, { stdin: "null", env });
+    const abort = () => proc.kill("SIGTERM");
+    if (options.signal?.aborted) {
+      abort();
+    } else if (options.signal) {
+      options.signal.addEventListener("abort", abort, { once: true });
+      onAbort = abort;
+    }
     const [stdoutBytes, stderrBytes, status] = await Promise.all([
       readStreamBytes(proc.stdout),
       readStreamBytes(proc.stderr),
       proc.status,
     ]);
     await lease.commit();
+    options.signal?.throwIfAborted();
 
     const filter = new StderrTrailerFilter(nonce);
     const outChunks: Uint8Array[] = [];
@@ -256,7 +265,7 @@ export async function runHypervisorCommandOverSsh(
       stderr: stderr || `Hypervisor SSH transport failed (exit ${status.code})`,
     };
   } finally {
-    options.signal?.removeEventListener("abort", onAbort);
+    if (onAbort) options.signal?.removeEventListener("abort", onAbort);
     lease.release();
   }
 }
@@ -295,7 +304,7 @@ export function createHypervisorCommandRunner(
     });
 }
 
-/** Format canonical OTK ownership metadata XML stored in a managed libvirt domain. */
+/** Format unqualified OTK ownership XML; libvirt applies the namespace key. */
 export function formatOtkManagedMetadata(
   instanceID: string,
   installID: string,
@@ -306,14 +315,14 @@ export function formatOtkManagedMetadata(
   if (!SAFE_META_ID_PATTERN.test(installID)) {
     throw new Error(`Invalid OTK metadata install ID "${installID}"`);
   }
-  return `<otk:managed instance="${instanceID}" install="${installID}"/>`;
+  return `<managed instance="${instanceID}" install="${installID}"/>`;
 }
 
 /** Parse `<otk:managed instance="..." install="..."/>` (or namespace-normalized `<managed .../>`) XML. */
 export function parseOtkManagedMetadata(
   xml: string,
 ): OtkManagedMetadata | undefined {
-  const tagMatch = /<(?:otk:)?managed\b([^>]*)\/?>/i.exec(xml);
+  const tagMatch = /<(?:otk:){0,2}managed(?=[\s/>])([^>]*)>/i.exec(xml);
   if (!tagMatch) return undefined;
   const attrs = tagMatch[1];
   const instanceMatch = /\binstance=(?:"([^"]+)"|'([^']+)')/.exec(attrs);
@@ -381,20 +390,10 @@ export function parseDomainListOutput(output: string): string[] {
 export function parseDomblklistOutput(output: string): DomainBlockDevice[] {
   const devices: DomainBlockDevice[] = [];
   for (const rawLine of output.split("\n")) {
-    const line = rawLine.trim();
-    if (
-      !line ||
-      line.startsWith("Type") ||
-      line.startsWith("Target") ||
-      line.startsWith("---")
-    ) {
-      continue;
-    }
-    const parts = line.split(/\s+/);
-    if (parts.length < 4) continue;
-    const [type, device, target, ...rest] = parts;
-    const source = rest.join(" ");
-    if (!source || source === "-") continue;
+    const row = /^\s*(\S+)\s+(\S+)\s+(\S+)[ \t]+(\S.*)$/.exec(rawLine);
+    if (!row) continue;
+    const [, type, device, target, source] = row;
+    if (type === "Type" || source === "-") continue;
     devices.push({ type, device, target, source });
   }
   return devices;
@@ -412,7 +411,13 @@ async function runVirsh(
   args: readonly string[],
   signal?: AbortSignal,
 ): Promise<VirshOutput> {
-  return await runner(["-c", uri, ...args], { env: virshEnv(uri), signal });
+  signal?.throwIfAborted();
+  const result = await runner(["-c", uri, ...args], {
+    env: virshEnv(uri),
+    signal,
+  });
+  signal?.throwIfAborted();
+  return result;
 }
 
 export async function virshDomuuid(
@@ -495,8 +500,7 @@ export async function virshDestroyDomain(
   const res = await runVirsh(runner, uri, ["destroy", "--", domain], signal);
   if (
     res.code !== 0 &&
-    !/domain is not running/i.test(res.stderr) &&
-    !isDomainNotFoundError(res.stderr)
+    !/domain is not running/i.test(res.stderr)
   ) {
     throw new Error(
       res.stderr.trim() || `virsh destroy failed with code ${res.code}`,
@@ -504,15 +508,20 @@ export async function virshDestroyDomain(
   }
 }
 
-/** Undefine a domain WITHOUT `--remove-all-storage` so backing images can never be deleted. */
+/** Undefine without removing NVRAM or any attached storage. */
 export async function virshUndefineDomain(
   runner: VirshRunner,
   uri: LibvirtUri,
   domain: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await runVirsh(runner, uri, ["undefine", "--", domain], signal);
-  if (res.code !== 0 && !isDomainNotFoundError(res.stderr)) {
+  const res = await runVirsh(
+    runner,
+    uri,
+    ["undefine", "--keep-nvram", "--", domain],
+    signal,
+  );
+  if (res.code !== 0) {
     throw new Error(
       res.stderr.trim() || `virsh undefine failed with code ${res.code}`,
     );
@@ -553,6 +562,22 @@ export async function virshListDomains(
   return parseDomainListOutput(res.stdout);
 }
 
+/** A successful full UUID inventory distinguishes absence from lookup failure. */
+export async function virshHasDomainUuid(
+  runner: VirshRunner,
+  uri: LibvirtUri,
+  uuid: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const res = await runVirsh(runner, uri, ["list", "--all", "--uuid"], signal);
+  if (res.code !== 0) {
+    throw new Error(res.stderr.trim() || `virsh list exited ${res.code}`);
+  }
+  return parseDomainListOutput(res.stdout).map(normalizeLibvirtUuid).includes(
+    uuid,
+  );
+}
+
 export async function virshDomblklist(
   runner: VirshRunner,
   uri: LibvirtUri,
@@ -566,7 +591,9 @@ export async function virshDomblklist(
     signal,
   );
   if (res.code !== 0) {
-    return [];
+    throw new Error(
+      res.stderr.trim() || `virsh domblklist failed with code ${res.code}`,
+    );
   }
   return parseDomblklistOutput(res.stdout);
 }

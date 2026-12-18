@@ -58,6 +58,7 @@ export interface SshTargetConnection {
   readonly port?: number;
   readonly sshKeyPath?: string;
   readonly knownHosts?: string;
+  readonly hostKeyAlias?: string;
   readonly platform?: SshPlatform;
   readonly stateDir?: string;
   readonly targetKey?: string;
@@ -109,7 +110,8 @@ function randomHex(byteCount: number): string {
 
 async function resolveHostKeyLease(
   conn: SshTargetConnection,
-  options?: SshRunOptions,
+  options: SshRunOptions,
+  signal?: AbortSignal,
 ): Promise<KnownHostsLease> {
   if (conn.knownHosts) {
     return {
@@ -123,7 +125,7 @@ async function resolveHostKeyLease(
   const store = options?.knownHostsStore ??
     (conn.stateDir ? sharedKnownHostsStore(conn.stateDir) : undefined);
   if (store && conn.targetKey) {
-    return await store.acquire(conn.targetKey);
+    return await store.acquire(conn.targetKey, signal);
   }
   return {
     knownHostsFile: undefined,
@@ -176,16 +178,23 @@ export async function* sshExec(
     input,
     { platform },
   );
-  const lease = await resolveHostKeyLease(conn, options);
+  const queue = new BoundedAsyncQueue<TargetExecEvent>({
+    maxItems: options.maxQueuedChunks,
+    maxBytes: options.maxQueuedBytes,
+  });
+  let lease: KnownHostsLease;
+  try {
+    lease = await resolveHostKeyLease(conn, options, input.signal);
+  } catch (error) {
+    if (!input.signal?.aborted) throw error;
+    yield { t: "error", message: "Command aborted" };
+    return;
+  }
 
   let abortTimer: ReturnType<typeof setTimeout> | undefined;
   let stdinClosed = false;
   let proc: SshProcess | undefined;
   let finishedNaturally = false;
-  const queue = new BoundedAsyncQueue<TargetExecEvent>({
-    maxItems: options.maxQueuedChunks,
-    maxBytes: options.maxQueuedBytes,
-  });
 
   const closeStdinOnce = () => {
     if (stdinClosed || !proc?.stdin) return;
@@ -214,6 +223,10 @@ export async function* sshExec(
   let pumpsDone: Promise<void> | undefined;
 
   try {
+    if (input.signal?.aborted) {
+      yield { t: "error", message: "Command aborted" };
+      return;
+    }
     const args = buildHardenedSshArgs({
       host: conn.host,
       sshUser: conn.sshUser,
@@ -221,6 +234,7 @@ export async function* sshExec(
       sshKeyPath: conn.sshKeyPath,
       knownHostsFile: lease.knownHostsFile,
       hostKeyPolicy: lease.hostKeyPolicy,
+      hostKeyAlias: conn.hostKeyAlias,
       remoteCommand,
     });
     const env = buildSshEnv({
@@ -400,11 +414,13 @@ export async function sshSync(
     platform,
   );
 
-  const lease = await resolveHostKeyLease(conn, options);
+  let lease: KnownHostsLease | undefined;
   let proc: SshProcess | undefined;
   const onAbort = () => proc?.kill("SIGTERM");
 
   try {
+    lease = await resolveHostKeyLease(conn, options, input.signal);
+    input.signal?.throwIfAborted();
     const args = buildHardenedSshArgs({
       host: conn.host,
       sshUser: conn.sshUser,
@@ -412,6 +428,7 @@ export async function sshSync(
       sshKeyPath: conn.sshKeyPath,
       knownHostsFile: lease.knownHostsFile,
       hostKeyPolicy: lease.hostKeyPolicy,
+      hostKeyAlias: conn.hostKeyAlias,
       remoteCommand,
     });
     const env = buildSshEnv({
@@ -473,8 +490,11 @@ export async function sshSync(
     return { bytes, destination };
   } finally {
     input.signal?.removeEventListener("abort", onAbort);
-    await lease.commit().catch(() => {});
-    lease.release();
+    if (!proc && input.signal?.aborted) {
+      await input.stream.cancel().catch(() => {});
+    }
+    await lease?.commit().catch(() => {});
+    lease?.release();
   }
 }
 
@@ -493,7 +513,14 @@ export async function* sshPull(
 
   const platform = conn.platform ?? "linux";
   const remoteCommand = buildRemotePullCommand(input.path, platform);
-  const lease = await resolveHostKeyLease(conn, options);
+  let lease: KnownHostsLease;
+  try {
+    lease = await resolveHostKeyLease(conn, options, input.signal);
+  } catch (error) {
+    if (!input.signal?.aborted) throw error;
+    yield { t: "error", message: "Pull aborted" };
+    return;
+  }
 
   let proc: SshProcess | undefined;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -502,6 +529,10 @@ export async function* sshPull(
   const onAbort = () => proc?.kill("SIGTERM");
 
   try {
+    if (input.signal?.aborted) {
+      yield { t: "error", message: "Pull aborted" };
+      return;
+    }
     const args = buildHardenedSshArgs({
       host: conn.host,
       sshUser: conn.sshUser,
@@ -509,6 +540,7 @@ export async function* sshPull(
       sshKeyPath: conn.sshKeyPath,
       knownHostsFile: lease.knownHostsFile,
       hostKeyPolicy: lease.hostKeyPolicy,
+      hostKeyAlias: conn.hostKeyAlias,
       remoteCommand,
     });
     const env = buildSshEnv({

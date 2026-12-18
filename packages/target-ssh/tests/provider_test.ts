@@ -3,7 +3,7 @@ import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { decodeBase64 } from "@std/encoding/base64";
 import { createHash } from "node:crypto";
 import type { TargetRecord } from "@otk/target-contract";
-import { decodeRemotePosixScript } from "@otk/target-ssh-core";
+import { decodeRemotePosixScript, KnownHostsStore } from "@otk/target-ssh-core";
 import {
   createSshTargetProvider,
   type SshProcess,
@@ -12,6 +12,64 @@ import {
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
+
+Deno.test("SSH status abort and timeout settle before a held first-contact lease is released", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    for (const abort of [true, false]) {
+      const store = new KnownHostsStore(root);
+      const target: TargetRecord = {
+        id: abort ? "aborted" : "timed-out",
+        label: "Held SSH target",
+        provider: "ssh-target",
+        config: { host: "build.home", workspace: "/srv/work" },
+        capabilities: {},
+        revision: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      };
+      const owner = await store.acquire(target.id);
+      let spawned = false;
+      const provider = createSshTargetProvider({
+        knownHostsStore: store,
+        statusTimeoutMs: abort ? 30_000 : 5,
+        ssh() {
+          spawned = true;
+          throw new Error("cancelled probe must not spawn");
+        },
+      });
+      const controller = new AbortController();
+      const pending = provider.status(target, controller.signal);
+      const outcome = pending.then(
+        (status) => status.detail,
+        (error) => error.name as string,
+      );
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
+      try {
+        if (abort) controller.abort();
+        // Guard against a deadlock; the behavioral assertion is that the
+        // outcome arrives while the first owner still has its lease.
+        const guard = new Promise<string>((resolve) => {
+          watchdog = setTimeout(() => resolve("blocked on lease"), 250);
+        });
+        assertEquals(
+          await Promise.race([outcome, guard]),
+          abort ? "AbortError" : "SSH reachability probe timed out",
+        );
+        assert(!spawned);
+      } finally {
+        clearTimeout(watchdog);
+        owner.release();
+        await outcome;
+      }
+      const next = await store.acquire(target.id);
+      assertEquals(next.hostKeyPolicy, "accept-new");
+      await next.commit();
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
 
 function extractNonce(script: string): string {
   const match = /otk_nonce='([a-f0-9]+)'/.exec(script);

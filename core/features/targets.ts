@@ -23,6 +23,8 @@ import type {
 import {
   type TargetCapabilities,
   TargetError,
+  TargetForkCleanupError,
+  type TargetManagedInstance,
   type TargetProvider,
   type TargetProviderDescriptor,
   type TargetProviderField,
@@ -1051,7 +1053,10 @@ export class TargetsFeature implements FrameSource {
         input.signal,
       );
     } catch (error) {
-      this.store.markForkFailed(instanceID);
+      this.store.markForkFailed(
+        instanceID,
+        error instanceof TargetForkCleanupError ? error.cleanup : undefined,
+      );
       this.#publish();
       throw error;
     }
@@ -1139,6 +1144,7 @@ export class TargetsFeature implements FrameSource {
         );
       }
 
+      let recovered: TargetManagedInstance | undefined;
       try {
         if (claimed.externalRef) {
           await provider.pool.destroy(
@@ -1154,20 +1160,21 @@ export class TargetsFeature implements FrameSource {
               this.store.installation(),
               options.signal,
             );
-            const match = managed.find((item) =>
-              item.instanceID === claimed.id
-            );
-            if (match) {
+            recovered = managed.find((item) => item.instanceID === claimed.id);
+            if (recovered) {
               await provider.pool.destroy(
-                match.destroyMeta,
-                match.externalRef,
+                recovered.destroyMeta,
+                recovered.externalRef,
                 options.signal,
               );
             }
           }
         }
       } catch (error) {
-        this.store.markForkFailed(forkID);
+        this.store.markForkFailed(
+          forkID,
+          error instanceof TargetForkCleanupError ? error.cleanup : recovered,
+        );
         this.#publish();
         throw error;
       }

@@ -17,6 +17,7 @@ export interface HardenedSshArgsOptions {
   readonly sshKeyPath?: string;
   readonly knownHostsFile?: string;
   readonly hostKeyPolicy?: HostKeyPolicy;
+  readonly hostKeyAlias?: string;
   readonly remoteCommand: string;
 }
 
@@ -24,6 +25,8 @@ const SSH_USER_PATTERN = /^[A-Za-z_][A-Za-z0-9._-]{0,63}$/;
 const SSH_ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const NONCE_PATTERN = /^[a-f0-9]{16,64}$/;
 const JOB_ID_PATTERN = /^[a-f0-9]{8,64}$/;
+const HOST_KEY_ALIAS_PATTERN =
+  /^(?:[A-Za-z0-9._:-]+|\[[A-Za-z0-9._:-]+\]:[0-9]+)$/;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -50,6 +53,10 @@ export function validateSshHost(host: string): string {
     throw new Error(`Invalid SSH host "${host}"`);
   }
   return host;
+}
+
+export function isSshHostKeyAlias(value: string): boolean {
+  return HOST_KEY_ALIAS_PATTERN.test(value);
 }
 
 /** Validate an SSH login username. */
@@ -223,6 +230,13 @@ export function buildHardenedSshArgs(
       throw new Error("StrictHostKeyChecking=yes requires a knownHostsFile");
     }
     args.push("-o", "StrictHostKeyChecking=accept-new");
+  }
+
+  if (options.hostKeyAlias !== undefined) {
+    if (!isSshHostKeyAlias(options.hostKeyAlias)) {
+      throw new Error("Invalid SSH host key alias");
+    }
+    args.push("-o", `HostKeyAlias=${options.hostKeyAlias}`);
   }
 
   if (options.port !== undefined && options.port !== 22) {
