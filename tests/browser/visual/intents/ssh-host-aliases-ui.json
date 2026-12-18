@@ -1,0 +1,61 @@
+{
+  "issue": "ssh-host-aliases-ui",
+  "frames": {
+    "cta-activate-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "Shorten and reposition the Settings scrollbar thumb for the new SSH host aliases card.",
+        "rects": [
+          [1224, 184, 4, 277]
+        ]
+      }
+    },
+    "cta-add-server@1280": {
+      "scrollbar-thumb": {
+        "expect": "Shorten and reposition the Settings scrollbar thumb for the new SSH host aliases card.",
+        "rects": [
+          [1224, 460, 4, 329]
+        ]
+      }
+    },
+    "cta-complete-sign-in@1280": {
+      "scrollbar-thumb": {
+        "expect": "Shorten and reposition the Settings scrollbar thumb for the new SSH host aliases card.",
+        "rects": [
+          [1224, 178, 4, 273]
+        ]
+      }
+    },
+    "cta-connect-provider@1280": {
+      "scrollbar-thumb": {
+        "expect": "Shorten and reposition the Settings scrollbar thumb for the new SSH host aliases card.",
+        "rects": [
+          [1224, 178, 4, 273]
+        ]
+      }
+    },
+    "cta-remove-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "Shorten and reposition the Settings scrollbar thumb for the new SSH host aliases card.",
+        "rects": [
+          [1224, 178, 4, 273]
+        ]
+      }
+    },
+    "cta-rename-account@1280": {
+      "scrollbar-thumb": {
+        "expect": "Shorten and reposition the Settings scrollbar thumb for the new SSH host aliases card.",
+        "rects": [
+          [1224, 178, 4, 273]
+        ]
+      }
+    },
+    "cta-start-sign-in@1280": {
+      "scrollbar-thumb": {
+        "expect": "Shorten and reposition the Settings scrollbar thumb for the new SSH host aliases card.",
+        "rects": [
+          [1224, 178, 4, 273]
+        ]
+      }
+    }
+  }
+}

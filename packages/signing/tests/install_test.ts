@@ -12,6 +12,10 @@ import {
   signingWrapperMarker,
 } from "../git-wrapper.ts";
 import {
+  renderGitSshAuthWrapper,
+  sshAuthWrapperMarker,
+} from "../ssh-auth-wrapper.ts";
+import {
   captureOwnedSocket,
   checkDirectoryOwner,
   installSigning,
@@ -126,5 +130,49 @@ Deno.test("managed wrappers upgrade atomically without replacing an already curr
     assertEquals((await Deno.lstat(path)).ino, after.ino);
   } finally {
     await Deno.remove(home, { recursive: true });
+  }
+});
+
+Deno.test("SSH auth wrappers install in the bin directory and protect existing user files", async () => {
+  for (const target of ["host", "container"] as const) {
+    const home = await Deno.makeTempDir({ dir: Deno.env.get("TMPDIR") });
+    const path = join(home, ".local/bin/git-ssh-auth");
+    try {
+      const uid = await signingProcessOwner(home);
+      const directory = await installSigning(home, target, uid);
+      assertEquals(
+        await Deno.readTextFile(join(home, ".local/bin/git-ssh-sign")),
+        renderGitSigningWrapper(target),
+      );
+      if (target === "host") {
+        assertEquals(
+          await Deno.readTextFile(join(directory.path, "git-ssh-sign")),
+          renderGitSigningWrapper("host"),
+        );
+      }
+      assertEquals(
+        await Deno.readTextFile(path),
+        renderGitSshAuthWrapper(target),
+      );
+      assertEquals((await Deno.lstat(path)).mode! & 0o777, 0o700);
+      const previous = `#!/bin/sh\n${sshAuthWrapperMarker}\nexit 0\n`;
+      await Deno.writeTextFile(path, previous);
+      using opened = await Deno.open(path, { read: true });
+      await installSigning(home, target, uid);
+      assertNotEquals((await Deno.lstat(path)).ino, (await opened.stat()).ino);
+      assertEquals((await opened.stat()).size, previous.length);
+      await Deno.writeTextFile(path, "#!/bin/sh\n# user wrapper\n");
+      await assertRejects(
+        () => installSigning(home, target, uid),
+        Error,
+        "conflicts",
+      );
+      assertEquals(
+        await Deno.readTextFile(path),
+        "#!/bin/sh\n# user wrapper\n",
+      );
+    } finally {
+      await Deno.remove(home, { recursive: true });
+    }
   }
 });

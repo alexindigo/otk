@@ -4,6 +4,10 @@ import {
   renderGitSigningWrapper,
   signingWrapperMarker,
 } from "./git-wrapper.ts";
+import {
+  renderGitSshAuthWrapper,
+  sshAuthWrapperMarker,
+} from "./ssh-auth-wrapper.ts";
 
 const markerName = ".otk-owned";
 const markerText = "OTK git signing sockets v1\n";
@@ -101,10 +105,10 @@ async function prepareSigningDirectory(
 /** Upgrade managed wrappers by rename, never truncate an executable in use. */
 async function installSigningWrapper(
   path: string,
-  target: "host" | "container",
   uid: number,
+  body: string,
+  marker: string,
 ) {
-  const body = renderGitSigningWrapper(target);
   try {
     await Deno.writeTextFile(path, body, {
       createNew: true,
@@ -122,7 +126,7 @@ async function installSigningWrapper(
       );
     }
     const previous = await Deno.readTextFile(path);
-    if (previous.split("\n")[1] !== signingWrapperMarker) {
+    if (previous.split("\n")[1] !== marker) {
       throw new Error(
         `Git signing wrapper conflicts with an existing file: ${path}`,
       );
@@ -157,10 +161,29 @@ export async function installSigning(
   uid: number,
 ): Promise<SigningDirectory> {
   const directory = await prepareSigningDirectory(home, target, uid);
-  const bin = target === "host"
-    ? directory.path
-    : await checkedPath(components(home, ".local/bin"), uid, true, false);
-  await installSigningWrapper(join(bin, "git-ssh-sign"), target, uid);
+  const bin = await checkedPath(
+    components(home, ".local/bin"),
+    uid,
+    true,
+    false,
+  );
+  const signingWrapper = renderGitSigningWrapper(target);
+  // Existing host Git config points at the signer beside the broker socket.
+  const signingDirectories = target === "host" ? [directory.path, bin] : [bin];
+  for (const location of signingDirectories) {
+    await installSigningWrapper(
+      join(location, "git-ssh-sign"),
+      uid,
+      signingWrapper,
+      signingWrapperMarker,
+    );
+  }
+  await installSigningWrapper(
+    join(bin, "git-ssh-auth"),
+    uid,
+    renderGitSshAuthWrapper(target),
+    sshAuthWrapperMarker,
+  );
   return directory;
 }
 

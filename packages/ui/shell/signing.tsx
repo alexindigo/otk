@@ -16,6 +16,27 @@ export function SigningSettingsPort(props: { owner: Signing; fail: Failure }) {
   const remove = ownedAction("Remove signing peer", owner.remove, {
     arguments: { type: "string" },
   });
+  const removeSshHost = ownedAction(
+    "Remove SSH host alias",
+    owner.removeSshHost,
+    {
+      arguments: { type: "string" },
+      availability(_context, alias) {
+        const settings = owner.settings;
+        if (!settings?.connected) {
+          return { available: false, reason: "OTK is disconnected." };
+        }
+        if (settings.sshHostForm?.editing === alias) {
+          return {
+            available: false,
+            reason: "Finish or cancel editing first.",
+          };
+        }
+        return { available: true };
+      },
+    },
+  );
+  retainForReload("signing:ssh-host-alias", owner.sshHostReload);
   retainForReload("signing:peer-address", {
     snapshot: () => owner.address,
     restore: function restore(value) {
@@ -45,6 +66,16 @@ export function SigningSettingsPort(props: { owner: Signing; fail: Failure }) {
         void owner.volunteer(id, fingerprint, value).catch(props.fail)}
       onPick={(value) =>
         void owner.set(signingDefaultScope, value)?.catch(props.fail)}
+      onEditSshHost={owner.editSshHost}
+      onEditSshHostField={owner.editSshHostField}
+      onCancelSshHostEdit={owner.cancelSshHostEdit}
+      onSaveSshHost={owner.saveSshHost}
+      removeSshHostAction={(alias) =>
+        commands.control(removeSshHost.commandId, alias, {
+          target: { label: alias },
+          unshown: "The SSH host alias was not removed.",
+          recovery: "Check the SSH host aliases and try again.",
+        })}
       retryAction={commands.control(retry.commandId, undefined, {
         target: { label: owner.settings?.label },
         unshown: "Signing keys were not checked.",

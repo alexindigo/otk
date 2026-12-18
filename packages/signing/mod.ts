@@ -6,7 +6,10 @@ export {
   signingKeyType,
   verifySshSignature,
 } from "./keys.ts";
-export { openRestrictedAgent } from "./restricted-agent.ts";
+export {
+  openRestrictedAgent,
+  type RestrictedAgentPurpose,
+} from "./restricted-agent.ts";
 export {
   captureOwnedSocket,
   installSigning,
@@ -20,8 +23,13 @@ export {
   signingWrapperVersion,
 } from "./git-wrapper.ts";
 export {
+  renderGitSshAuthWrapper,
+  sshAuthWrapperMarker,
+} from "./ssh-auth-wrapper.ts";
+export {
   checkSignFlags,
   parseSshsigPreimage,
+  parseSshUserauthPreimage,
   SshsigError,
   type SshsigPreimage,
 } from "./sshsig.ts";

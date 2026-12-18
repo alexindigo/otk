@@ -164,12 +164,13 @@ Deno.test("templateUpdate uses the frozen Git recipe and reports the legacy moun
       password: "b".repeat(64),
     };
     await Deno.mkdir(join(config.data, "otk"), { recursive: true });
+    const { "core.sshcommand": _auth, ...oldGitConfig } = config.gitConfig;
     const old = {
       ...snapshot,
       config: {
         ...config,
         gitConfig: {
-          ...config.gitConfig,
+          ...oldGitConfig,
           "gpg.ssh.program": "/previous-default",
         },
       },
@@ -184,6 +185,7 @@ Deno.test("templateUpdate uses the frozen Git recipe and reports the legacy moun
     assertEquals(difference, {
       config: { ...config, install: undefined },
       changes: [
+        "+ git core.sshcommand",
         "- git gpg.ssh.program=/previous-default",
         `+ git gpg.ssh.program=${home}/.local/bin/git-ssh-sign`,
       ],
@@ -208,6 +210,7 @@ Deno.test("templateUpdate uses the frozen Git recipe and reports the legacy moun
       config: { ...config, install: undefined },
       changes: [
         "- git commit.gpgsign",
+        "+ git core.sshcommand",
         "- git gpg.ssh.defaultkeycommand",
         "+ git gpg.ssh.defaultkeycommand",
         "- git gpg.ssh.program=/usr/local/bin/otk-git-sign",

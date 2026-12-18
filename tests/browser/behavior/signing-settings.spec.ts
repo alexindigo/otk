@@ -5,6 +5,10 @@ import type {
   SigningPeer,
   SigningSet,
 } from "@otk/protocol";
+import { execFile } from "node:child_process";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import type { Page, TestInfo } from "@playwright/test";
 import { expect } from "../fixtures/evidence.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
@@ -355,4 +359,96 @@ test("settings.signing-pool-and-policy-publications", {
   publish();
   await expect(peerRow).toHaveCount(0);
   await expect(pool.getByRole("group", { name: remote.label })).toHaveCount(0);
+});
+
+test.describe("SSH host aliases", () => {
+  test.use({ profile: "signing-settings" });
+
+  test("settings.signing-ssh-host-alias-crud", {
+    tag: ["@menus", "@projects"],
+  }, async ({ isolatedState: state, page }, info) => {
+    const { home } = await state.controller.call<{ home: string }>(
+      "writeHomeFiles",
+      { lease: state.lease.lease, files: {} },
+    );
+    const exec = promisify(execFile);
+    const agentDirectory = join(home, ".1password");
+    const socket = join(agentDirectory, "agent.sock");
+    const key = join(home, "fixture-signing-key");
+    await mkdir(agentDirectory);
+    await exec("ssh-keygen", [
+      "-qt",
+      "ed25519",
+      "-N",
+      "",
+      "-C",
+      "Alias key",
+      "-f",
+      key,
+    ]);
+    const { stdout } = await exec("ssh-agent", ["-s", "-a", socket]);
+    const pid = /SSH_AGENT_PID=(\d+);/.exec(stdout)?.[1];
+    expect(pid).toBeDefined();
+    const env = { ...process.env, SSH_AUTH_SOCK: socket, SSH_AGENT_PID: pid };
+    try {
+      await exec("ssh-add", [key], { env });
+      const session = await seed(state, "SSH host aliases");
+      await openSession(state, page, session.id);
+      await page.getByRole("button", { name: "Settings", exact: true }).click();
+      const signing = page.getByRole("region", {
+        name: "Signing",
+        exact: true,
+      });
+      const volunteer = signing.getByRole("group", { name: "Alias key" })
+        .getByRole("switch", { name: "Volunteer" });
+      await volunteer.check();
+      await expect(
+        signing.getByRole("region", { name: "Key pool" })
+          .getByText("Alias key"),
+      ).toBeVisible();
+
+      const card = signing.getByRole("region", { name: "SSH host aliases" });
+      await expect(card.getByText("No SSH host aliases configured."))
+        .toBeVisible();
+      const alias = card.getByRole("textbox", { name: "Alias" });
+      const hostname = card.getByRole("textbox", { name: "Hostname" });
+      const user = card.getByRole("textbox", { name: "User" });
+      const port = card.getByRole("spinbutton", { name: "Port" });
+      await expect(port).toHaveValue("22");
+      await alias.fill("aur-work");
+      await hostname.fill("aur.example");
+      await user.fill("aur");
+      await card.getByRole("button", { name: /^Key:/ }).click();
+      await page.getByRole("option", { name: /^Alias key/ }).click();
+      await card.getByRole("button", { name: "Add alias" }).click();
+      const row = card.getByRole("group", { name: "aur-work", exact: true });
+      await expect(row).toContainText("aur@aur.example");
+      await expect(row).toContainText("Alias key");
+      await row.getByRole("button", { name: "Edit" }).click();
+      await expect(alias).not.toBeEditable();
+      await port.fill("2222");
+      await card.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(row).not.toContainText(":2222");
+      await row.getByRole("button", { name: "Edit" }).click();
+      await port.fill("2222");
+      await card.getByRole("button", { name: "Save alias" }).click();
+      await expect(row).toContainText("aur@aur.example:2222");
+      await capture(page, info, state, "ssh-host-aliases");
+
+      await page.reload();
+      const openSettings = page.getByRole("button", {
+        name: "Settings",
+        exact: true,
+      });
+      if (!await card.isVisible()) await openSettings.click();
+      await expect(row).toContainText("aur@aur.example:2222");
+      await row.getByRole("button", { name: "Remove" }).click();
+      await expect(row).toHaveCount(0);
+      await expect(card.getByText("No SSH host aliases configured."))
+        .toBeVisible();
+      expect((await state.product("signing.state", {})).sshHosts).toEqual([]);
+    } finally {
+      await exec("ssh-agent", ["-k"], { env });
+    }
+  });
 });

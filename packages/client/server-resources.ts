@@ -551,6 +551,8 @@ export function createServerResources(o: {
       add: (input) => rpc().call("signing.peers.add", input),
       remove: (input) => rpc().call("signing.peers.remove", input),
       accept: (input) => rpc().call("signing.peers.accept", input),
+      upsertSshHost: (input) => rpc().call("signing.sshHosts.upsert", input),
+      removeSshHost: (input) => rpc().call("signing.sshHosts.remove", input),
     });
     signingReplicas.set(id, replica);
     return replica;

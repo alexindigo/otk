@@ -24,6 +24,7 @@ Deno.test("templates accept a Git config table with dotted Git keys", () => {
 Deno.test("mergeGitConfig preserves defaults and applies Git's case rules to overrides and removals", () => {
   const home = "/home/user";
   assertEquals(mergeGitConfig(home), {
+    "core.sshcommand": `${home}/.local/bin/git-ssh-auth`,
     "gpg.format": "ssh",
     "gpg.ssh.program": `${home}/.local/bin/git-ssh-sign`,
     "gpg.ssh.defaultkeycommand":
@@ -33,6 +34,7 @@ Deno.test("mergeGitConfig preserves defaults and applies Git's case rules to ove
     mergeGitConfig(
       home,
       validateGitConfig({
+        "Core.SSHCommand": "/usr/bin/ssh -4",
         "GPG.SSH.PROGRAM": "keep subsection case",
         "GPG.ssh.PROGRAM": "/custom",
         "gpg.ssh.defaultKeyCommand": "",
@@ -41,6 +43,7 @@ Deno.test("mergeGitConfig preserves defaults and applies Git's case rules to ove
       }),
     ),
     {
+      "core.sshcommand": "/usr/bin/ssh -4",
       "gpg.format": "ssh",
       "gpg.ssh.program": "/custom",
       "gpg.SSH.program": "keep subsection case",
@@ -50,6 +53,16 @@ Deno.test("mergeGitConfig preserves defaults and applies Git's case rules to ove
   assertEquals(
     mergeGitConfig("/home/with space")["gpg.ssh.defaultkeycommand"],
     "'/home/with space/.local/bin/git-ssh-sign' --default-key",
+  );
+  assertEquals(
+    mergeGitConfig("/home/with space")["core.sshcommand"],
+    "'/home/with space/.local/bin/git-ssh-auth'",
+  );
+  assertEquals(
+    mergeGitConfig(home, validateGitConfig({ "Core.SSHCommand": "" }))[
+      "core.sshcommand"
+    ],
+    undefined,
   );
 });
 

@@ -14,6 +14,9 @@ export const signingMigrations: FeatureMigrations = {
   }, {
     version: 3,
     sql: new URL("./migrations/signing/003.sql", import.meta.url),
+  }, {
+    version: 4,
+    sql: new URL("./migrations/signing/004.sql", import.meta.url),
   }],
 };
 
@@ -37,6 +40,14 @@ export interface SigningKeyRecord {
   label: string;
   sourceID: string;
   volunteered: boolean;
+}
+
+export interface SigningSshHostRecord {
+  alias: string;
+  hostname: string;
+  user: string;
+  port: number;
+  fingerprint: string;
 }
 
 type Scope = { kind: "project" | "program" | "default"; id: string };
@@ -72,6 +83,16 @@ function peerRecord(row: Record<string, unknown>): SigningPeerRecord {
     address: row.address === null ? null : String(row.address),
     label: String(row.label),
     lastSeen: row.last_seen === null ? null : Number(row.last_seen),
+  };
+}
+
+function sshHostRecord(row: Record<string, unknown>): SigningSshHostRecord {
+  return {
+    alias: String(row.alias),
+    hostname: String(row.hostname),
+    user: String(row.username),
+    port: Number(row.port),
+    fingerprint: String(row.fingerprint),
   };
 }
 
@@ -160,6 +181,48 @@ export class SigningStore extends MetadataChanges {
       const removed = this.db.connection.prepare(
         "DELETE FROM signing_peers WHERE id=?",
       ).run(key(id));
+      if (removed.changes) this.changed(undefined, write);
+    }, tx);
+  }
+
+  sshHosts(): SigningSshHostRecord[] {
+    return this.db.connection.prepare(
+      "SELECT * FROM signing_ssh_hosts ORDER BY alias",
+    ).all().map(sshHostRecord);
+  }
+
+  sshHost(alias: string): SigningSshHostRecord | undefined {
+    const row = this.db.connection.prepare(
+      "SELECT * FROM signing_ssh_hosts WHERE alias=?",
+    ).get(alias);
+    return row && sshHostRecord(row);
+  }
+
+  upsertSshHost(host: SigningSshHostRecord, tx?: StoreWrite): void {
+    this.db.write((write) => {
+      const result = this.db.connection.prepare(
+        `INSERT INTO signing_ssh_hosts(alias,hostname,username,port,fingerprint,updated) VALUES(?,?,?,?,?,?)
+         ON CONFLICT(alias) DO UPDATE SET hostname=excluded.hostname,username=excluded.username,
+           port=excluded.port,fingerprint=excluded.fingerprint,updated=excluded.updated
+         WHERE hostname IS NOT excluded.hostname OR username IS NOT excluded.username
+           OR port IS NOT excluded.port OR fingerprint IS NOT excluded.fingerprint`,
+      ).run(
+        host.alias,
+        host.hostname,
+        host.user,
+        host.port,
+        host.fingerprint,
+        this.clock(),
+      );
+      if (result.changes) this.changed(undefined, write);
+    }, tx);
+  }
+
+  removeSshHost(alias: string, tx?: StoreWrite): void {
+    this.db.write((write) => {
+      const removed = this.db.connection.prepare(
+        "DELETE FROM signing_ssh_hosts WHERE alias=?",
+      ).run(alias);
       if (removed.changes) this.changed(undefined, write);
     }, tx);
   }

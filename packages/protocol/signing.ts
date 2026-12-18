@@ -41,6 +41,16 @@ export interface SigningPeer {
   lastSeen: number | null;
   online: boolean;
 }
+export interface SigningSshHost {
+  alias: string;
+  hostname: string;
+  user: string;
+  port: number;
+  fingerprint: string;
+}
+export interface SigningSshHostRemove {
+  alias: string;
+}
 export interface DesiredSigning {
   key: SigningSelection;
   source: SigningScope;
@@ -56,6 +66,7 @@ export interface SigningFrame {
   installation: { id: string; label?: string };
   acceptPeers?: boolean;
   peers?: SigningPeer[];
+  sshHosts?: SigningSshHost[];
   sources: SigningSource[];
   keys: SigningKey[];
   pool: SigningPoolEntry[];
