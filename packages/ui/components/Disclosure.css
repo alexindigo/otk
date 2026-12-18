@@ -64,18 +64,18 @@
   justify-self: stretch;
   min-block-size: var(--disclosure-gutter);
 }
-.otk-disclosure-icon svg {
+.otk-disclosure-icon:where(:not(.is-card-lead)) svg {
   inline-size: var(--tree-box-size);
   block-size: var(--tree-box-size);
   color: var(--otk-fg-3);
   shape-rendering: crispEdges;
   stroke-width: 1px;
 }
-.otk-disclosure-icon rect {
+.otk-disclosure-icon:where(:not(.is-card-lead)) rect {
   fill: none;
   stroke: currentColor;
 }
-.otk-disclosure-icon path {
+.otk-disclosure-icon:where(:not(.is-card-lead)) path {
   stroke: currentColor;
 }
 .otk-disclosure-button.is-track-aligned {
@@ -172,4 +172,109 @@
 }
 .otk-disclosure-button.is-framed > .otk-disclosure-icon svg {
   color: inherit;
+}
+
+.otk-disclosure-button.is-card {
+  display: grid;
+  grid-template-columns: var(--disclosure-gutter) minmax(0, 1fr);
+  grid-template-rows: 1fr 1fr 0;
+  gap: 0 var(--space-2);
+  align-items: stretch;
+  justify-self: stretch;
+  inline-size: 100%;
+  padding: 0;
+  background: transparent;
+}
+.otk-disclosure-button.is-card.has-card-stack {
+  grid-template-rows: 1fr 1fr var(--space-2);
+}
+.otk-disclosure-icon.is-card-lead {
+  grid-column: 1;
+  grid-row: 1 / -1;
+  grid-template-rows: subgrid;
+  place-items: stretch;
+  min-block-size: 0;
+}
+.otk-fold-card-surface {
+  grid-column: 2;
+  grid-row: 1 / 3;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, max-content) auto;
+  align-items: center;
+  gap: 0 var(--space-2);
+  min-inline-size: 0;
+  min-block-size: calc(var(--control-size) + var(--space-2));
+  padding-inline-start: var(--space-3);
+  border-radius: var(--radius-control);
+  transition: background 120ms;
+}
+.otk-fold-card-surface.is-stacked {
+  background: var(--otk-surface);
+  outline: 1px solid var(--otk-border);
+  outline-offset: -1px;
+  border-start-start-radius: 0;
+}
+button:is(:hover, :focus-visible) > .otk-fold-card-surface,
+.otk-fold-card-surface.is-open:not(.is-stacked) {
+  background: var(--otk-surface-2);
+}
+.otk-fold-card-surface > .otk-disclosure-label {
+  min-inline-size: 0;
+}
+.otk-fold-card-detail {
+  min-inline-size: 0;
+}
+.otk-fold-card-chevron {
+  grid-column: 3;
+  display: grid;
+  place-items: center;
+  align-self: stretch;
+  padding-inline: calc(var(--space-2) + var(--space-1) / 2);
+  color: var(--otk-fg-3);
+}
+.otk-fold-card-chevron > svg {
+  transition: transform 180ms;
+}
+.otk-fold-card-surface.is-open .otk-fold-card-chevron > svg {
+  transform: rotate(180deg);
+}
+.otk-fold-card-stack {
+  grid-area: 3 / 2;
+  display: grid;
+  grid-template-rows: 1fr 1fr;
+  justify-items: center;
+  transition: opacity 160ms;
+}
+.otk-fold-card-stack > span {
+  inline-size: 96%;
+  border: 1px solid var(--otk-border);
+  border-block-start: 0;
+  border-radius: 0 0 var(--radius-control) var(--radius-control);
+  background: var(--otk-surface-2);
+}
+.otk-fold-card-stack > span + span {
+  inline-size: 91%;
+  background: var(--otk-surface);
+}
+.otk-fold-card-stack.is-open {
+  opacity: 0;
+}
+@container (inline-size < 570px) {
+  .otk-fold-card-surface {
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 0;
+  }
+  .otk-fold-card-detail {
+    grid-area: 2 / 1;
+  }
+  .otk-fold-card-chevron {
+    grid-area: 1 / 2 / 3;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .otk-fold-card-surface,
+  .otk-fold-card-chevron > svg,
+  .otk-fold-card-stack {
+    transition: none;
+  }
 }

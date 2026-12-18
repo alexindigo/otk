@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import "./TurnPathFold.css" with { type: "text" };
+import { type Element, For, Show } from "solid-js";
+import { countLabel, elapsed, UNKNOWN_TIME, usageCost } from "@otk/client";
+import { transcriptDisclosureIdentity } from "../features/transcript-context.tsx";
+import Clock from "./Clock.tsx";
+import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
+import TimeText from "./TimeText.tsx";
+import { TurnPathFoldPin, TurnPathMark } from "./TurnPath.tsx";
+import type { SilentTurnFold, TurnPathBadge } from "./turn-path-collapse.ts";
+
+function TurnPathFoldDisclosure(props: {
+  kind: "turnPathFold" | "turnPathTurn";
+  owner: string;
+  title: string;
+  startedAt?: number;
+  actions: number;
+  errors: number;
+  durationMs?: number;
+  cost?: number;
+  badges: readonly TurnPathBadge[];
+  connectAbove: boolean;
+  connectBelow: boolean;
+  children: () => Element;
+}): Element {
+  const identify = transcriptDisclosureIdentity();
+  const binding = useDisclosure(
+    props.kind,
+    () => identify({ owner: props.owner }),
+  );
+  const outer = props.kind === "turnPathFold";
+  let button: HTMLButtonElement | undefined;
+
+  function closeOnEscape(event: KeyboardEvent) {
+    if (event.key !== "Escape" || event.defaultPrevented || !binding.open()) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    button?.focus({ preventScroll: true });
+    void binding.set(false);
+  }
+  return (
+    <BoundDisclosure
+      kind={props.kind}
+      binding={binding}
+      variant="card"
+      class="otk-turn-path-fold-toggle"
+      label={props.title}
+      accessibleLabel={props.title}
+      hasContent={() => true}
+      triggerRef={(element) => button = element}
+      lead={() => (
+        <TurnPathFoldPin
+          large={outer}
+          open={binding.open()}
+          connectAbove={props.connectAbove}
+          connectBelow={props.connectBelow || binding.open()}
+        />
+      )}
+      labelContent={() => (
+        <span class="otk-turn-path-fold-facts">
+          <span class="otk-turn-path-fold-fact">{props.title}</span>
+          <Show when={props.startedAt !== undefined}>
+            <span class="otk-turn-path-fold-fact">
+              <Clock at={props.startedAt!} />
+            </span>
+          </Show>
+          <span class="otk-turn-path-fold-fact">
+            {countLabel(props.actions, "action")}
+          </span>
+          <Show when={props.errors > 0}>
+            <span class="otk-turn-path-fold-fact is-error">
+              <TurnPathMark kind="error" />
+              {countLabel(props.errors, "error")}
+            </span>
+          </Show>
+          <span class="otk-turn-path-fold-fact">
+            <Show when={props.durationMs !== undefined} fallback={UNKNOWN_TIME}>
+              <TimeText time={elapsed(props.durationMs!)} />
+            </Show>
+          </span>
+          <Show when={props.cost !== undefined}>
+            <span class="otk-turn-path-fold-fact">
+              {usageCost(props.cost!)}
+            </span>
+          </Show>
+        </span>
+      )}
+      meta={() => (
+        <span class="otk-turn-path-fold-badges">
+          <For each={props.badges} keyed={(badge) => badge.kind}>
+            {(badge) => (
+              <span
+                class="otk-turn-path-fold-badge"
+                role="img"
+                title={badge().label}
+                aria-label={badge().label}
+              >
+                <TurnPathMark kind={badge().kind} inline />
+                <span>x {badge().count}</span>
+              </span>
+            )}
+          </For>
+        </span>
+      )}
+      cardLayers={outer
+        ? () => (
+          <>
+            <span class="otk-turn-path-fold-layer" />
+            <span class="otk-turn-path-fold-layer" />
+          </>
+        )
+        : undefined}
+      layout={({ trigger, region, open, frame }) => (
+        <div
+          class={[
+            "otk-turn-path-fold-frame",
+            outer ? "otk-turn-path-fold" : "otk-turn-path-fold-turn",
+            {
+              "has-tail-gap": !props.connectBelow && !open(),
+            },
+          ]}
+          ref={frame}
+          onKeyDown={closeOnEscape}
+        >
+          {trigger()}
+          {region()}
+        </div>
+      )}
+    >
+      {() => props.children()}
+    </BoundDisclosure>
+  );
+}
+
+export default function TurnPathFold(props: {
+  fold: SilentTurnFold;
+  connectAbove: boolean;
+  connectBelow: boolean;
+  showCost: boolean;
+  renderRow(rowKey: string): Element;
+}): Element {
+  return (
+    <TurnPathFoldDisclosure
+      kind="turnPathFold"
+      owner={props.fold.key}
+      title={countLabel(props.fold.turns.length, "silent turn")}
+      actions={props.fold.actions}
+      errors={props.fold.errors}
+      durationMs={props.fold.durationMs}
+      cost={props.showCost ? props.fold.cost : undefined}
+      badges={props.fold.badges}
+      connectAbove={props.connectAbove}
+      connectBelow={props.connectBelow}
+    >
+      {() => (
+        <For each={props.fold.turns} keyed={(turn) => turn.key}>
+          {(turn, index) => (
+            <TurnPathFoldDisclosure
+              kind="turnPathTurn"
+              owner={turn().key}
+              title={`Turn ${index() + 1}`}
+              startedAt={turn().startedAt}
+              actions={turn().actions}
+              errors={turn().errors}
+              durationMs={turn().durationMs}
+              badges={turn().badges}
+              connectAbove
+              connectBelow={props.connectBelow ||
+                index() + 1 < props.fold.turns.length}
+            >
+              {() => (
+                <For each={turn().rowKeys}>
+                  {(key) => props.renderRow(key)}
+                </For>
+              )}
+            </TurnPathFoldDisclosure>
+          )}
+        </For>
+      )}
+    </TurnPathFoldDisclosure>
+  );
+}
