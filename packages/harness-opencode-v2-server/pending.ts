@@ -320,6 +320,7 @@ export class V2Pending {
             "unavailable",
             "pending-input.unavailable",
             undefined,
+            { reason: "The permission belongs to a different session." },
           );
         }
         const decision = permissionDecision(input.optionId);
@@ -355,6 +356,11 @@ export class V2Pending {
               "rejected",
               "permission.inventory-changed",
               error,
+              {
+                ...error.facts,
+                reason: error.facts?.reason ??
+                  "The native permission inventory changed.",
+              },
             );
           });
           if (identity && witness) {
@@ -533,6 +539,7 @@ export class V2Pending {
         "unavailable",
         "native.unavailable",
         undefined,
+        { reason: "The native permission locations changed during the read." },
       );
     }
     const raw = data.find((row) =>
@@ -577,6 +584,7 @@ export class V2Pending {
         "unavailable",
         "native.unavailable",
         undefined,
+        { reason: "The native connection changed during the read." },
       );
     }
   }
@@ -623,6 +631,7 @@ export class V2Pending {
         "unavailable",
         "native.unavailable",
         undefined,
+        { reason: "The native connection changed during the read." },
       );
     }
     if (
@@ -1089,6 +1098,7 @@ export class V2Pending {
         "unavailable",
         "native.unavailable",
         undefined,
+        { reason: "The native connection changed during the read." },
       );
     }
     const current = new Set<string>();
