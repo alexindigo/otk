@@ -17,12 +17,16 @@ import type {
 import type {
   ComputeTargetsStore,
   StoredComputeTarget,
+  StoredForkState,
   StoredTargetFork,
   StoreWrite,
 } from "@otk/store";
 import {
   type TargetCapabilities,
   TargetError,
+  type TargetManagedInstance,
+  type TargetPoolCapability,
+  type TargetPoolForkResult,
   type TargetProvider,
   type TargetProviderDescriptor,
   type TargetProviderField,
@@ -578,7 +582,9 @@ export interface ForkFromPoolResult {
 
 export interface DestroyForkOptions {
   readonly signal?: AbortSignal;
-  readonly allowRetryDestroying?: boolean;
+  /** Reconciliation may only claim the state it observed and must skip live operations. */
+  readonly expectedState?: StoredForkState;
+  readonly managedResource?: TargetManagedInstance;
   readonly deleteRow?: (forkID: string) => void;
 }
 
@@ -602,6 +608,7 @@ export class TargetsFeature implements FrameSource {
   readonly #providers = new Map<string, TargetProvider>();
   readonly #listeners = new Set<(frame: ServerFrame) => void>();
   readonly #hooks = new Set<TargetsFeatureHooks>();
+  readonly #creating = new Set<string>();
   readonly #destroying = new Map<string, Promise<DestroyForkResult>>();
   #knownGrants: Set<string>;
   #frame: TargetsFrame;
@@ -706,17 +713,15 @@ export class TargetsFeature implements FrameSource {
 
   async #notifyRevoke(scope: TargetScope, targetID: string): Promise<void> {
     await Promise.allSettled(
-      [...this.#hooks].map((hooks) =>
-        Promise.resolve(hooks.onRevoke?.(scope, targetID))
+      [...this.#hooks].map(async (hooks) =>
+        await hooks.onRevoke?.(scope, targetID)
       ),
     );
   }
 
   async #notifyRemove(targetID: string): Promise<void> {
     await Promise.allSettled(
-      [...this.#hooks].map((hooks) =>
-        Promise.resolve(hooks.onRemove?.(targetID))
-      ),
+      [...this.#hooks].map(async (hooks) => await hooks.onRemove?.(targetID)),
     );
   }
 
@@ -725,8 +730,8 @@ export class TargetsFeature implements FrameSource {
     changedSecurityFields: readonly string[],
   ): Promise<void> {
     await Promise.allSettled(
-      [...this.#hooks].map((hooks) =>
-        Promise.resolve(hooks.onEdit?.(targetID, changedSecurityFields))
+      [...this.#hooks].map(async (hooks) =>
+        await hooks.onEdit?.(targetID, changedSecurityFields)
       ),
     );
   }
@@ -963,7 +968,7 @@ export class TargetsFeature implements FrameSource {
       );
     }
     const { target: pool, provider } = resolved.resolved;
-    if (!provider.pool) {
+    if (!provider.pool || typeof provider.pool.listManaged !== "function") {
       throw new TargetError(
         "capability_disabled",
         "Target provider does not support pooling",
@@ -1036,10 +1041,10 @@ export class TargetsFeature implements FrameSource {
       }
       throw new TargetError("not_found", "Target not found", { status: 404 });
     }
-    this.#publish();
-
-    let created;
+    this.#creating.add(instanceID);
+    let created: TargetPoolForkResult;
     try {
+      this.#publish();
       created = await provider.pool.fork(
         pool,
         {
@@ -1054,54 +1059,37 @@ export class TargetsFeature implements FrameSource {
       this.store.markForkFailed(instanceID);
       this.#publish();
       throw error;
+    } finally {
+      this.#creating.delete(instanceID);
     }
 
-    const revokedMidFork = !this.isGrantedLive(scope, pool.id) ||
-      !this.store.get(pool.id);
-    const abortedMidFork = input.signal?.aborted === true;
-    if (revokedMidFork || abortedMidFork) {
-      // Persist destroy metadata first so any transient destroy error remains recoverable by the reaper.
-      this.store.markForkFailed(instanceID, {
-        externalRef: created.externalRef,
-        destroyMeta: created.destroyMeta,
-      });
-      this.#publish();
-      try {
-        await this.destroyFork(instanceID);
-      } catch {
-        // Leave `failed` row with full destroy metadata for reaper retry.
-      }
-      if (revokedMidFork) {
+    let ready: StoredTargetFork;
+    try {
+      if (!this.isGrantedLive(scope, pool.id) || !this.store.get(pool.id)) {
         throw new TargetError("not_found", "Target not found", { status: 404 });
       }
-      throw new TargetError("cancelled", "Target operation cancelled", {
-        status: 499,
-      });
-    }
-
-    const ready = this.store.markForkReady(
-      instanceID,
-      created.externalRef,
-      created.config,
-      created.destroyMeta,
-    );
-    if (!ready) {
-      // Concurrently transitioned out of `creating` (e.g. operator destroyed it mid-fork).
-      try {
-        await provider.pool.destroy(created.destroyMeta, created.externalRef);
-        this.store.deleteForkRecord(instanceID);
-      } catch {
-        this.store.markForkFailed(instanceID, {
-          externalRef: created.externalRef,
-          destroyMeta: created.destroyMeta,
+      if (input.signal?.aborted) {
+        throw new TargetError("cancelled", "Target operation cancelled", {
+          status: 499,
         });
       }
-      this.#publish();
-      throw new TargetError(
-        "cancelled",
-        "Target fork was destroyed during creation",
-        { status: 409 },
+      const committed = this.store.markForkReady(
+        instanceID,
+        created.externalRef,
+        created.config,
+        created.destroyMeta,
       );
+      if (!committed) {
+        throw new TargetError(
+          "cancelled",
+          "Target fork was destroyed during creation",
+          { status: 409 },
+        );
+      }
+      ready = committed;
+    } catch (error) {
+      await this.#discardCreatedFork(instanceID, provider.pool, created);
+      throw error;
     }
     this.#publish();
     return {
@@ -1110,20 +1098,88 @@ export class TargetsFeature implements FrameSource {
     };
   }
 
+  async #discardCreatedFork(
+    forkID: string,
+    pool: TargetPoolCapability,
+    created: TargetPoolForkResult,
+  ): Promise<void> {
+    let recorded: StoredTargetFork | undefined;
+    try {
+      // Save the teardown handle independently of the unusable runtime config.
+      recorded = this.store.markForkFailed(forkID, created);
+    } catch {
+      // If storage is unavailable, still attempt provider cleanup.
+    }
+    try {
+      if (recorded) await this.destroyFork(forkID);
+      else await pool.destroy(created.destroyMeta, created.externalRef);
+    } catch {
+      // The reaper can retry the saved handle or recover by pool discovery.
+    }
+  }
+
+  async #discoverFork(
+    fork: StoredTargetFork,
+    provider: TargetPoolCapability,
+    signal?: AbortSignal,
+  ): Promise<TargetManagedInstance | undefined> {
+    const pool = this.store.get(fork.poolID);
+    if (!pool || typeof provider.listManaged !== "function") {
+      throw new TargetError("unavailable", "Cannot verify resource absence", {
+        status: 503,
+      });
+    }
+    const managed = await provider.listManaged(
+      this.#record(pool),
+      this.store.installation(),
+      signal,
+    );
+    return managed.find((item) => item.instanceID === fork.id);
+  }
+
   /** Single-flight compare-and-set fork destruction; deletes DB row ONLY after verified provider destruction. */
   destroyFork(
     forkID: string,
     options: DestroyForkOptions = {},
   ): Promise<DestroyForkResult> {
     const existing = this.#destroying.get(forkID);
-    if (existing) return existing;
+    if (existing) {
+      if (options.expectedState) {
+        return Promise.resolve({ destroyed: false, alreadyGone: false });
+      }
+      return existing.then((result) =>
+        result.destroyed || result.alreadyGone
+          ? result
+          : this.destroyFork(forkID, options)
+      );
+    }
 
-    const run = (async (): Promise<DestroyForkResult> => {
+    const run = async (): Promise<DestroyForkResult> => {
+      options.signal?.throwIfAborted();
+      if (this.#creating.has(forkID)) {
+        if (options.expectedState) {
+          return { destroyed: false, alreadyGone: false };
+        }
+        // Make the ready write fail without deleting the live creator's intent.
+        this.store.markForkFailed(forkID);
+        throw new TargetError(
+          "cancelled",
+          "Fork cancellation requested; creation is still settling",
+          { status: 409 },
+        );
+      }
       const claimed = this.store.compareAndSetDestroying(forkID, {
-        allowRetryDestroying: options.allowRetryDestroying,
+        allowRetryDestroying: true,
+        expectedState: options.expectedState,
       });
       if (!claimed) {
-        return { destroyed: false, alreadyGone: true };
+        const alreadyGone = !this.store.getFork(forkID);
+        if (!alreadyGone && !options.expectedState) {
+          throw new TargetError("unavailable", "Fork destruction pending", {
+            status: 409,
+          });
+        }
+        return { destroyed: false, alreadyGone };
       }
       this.#publish();
       await this.#notifyRemove(forkID);
@@ -1139,39 +1195,33 @@ export class TargetsFeature implements FrameSource {
         );
       }
 
+      let resource = claimed.externalRef
+        ? { externalRef: claimed.externalRef, destroyMeta: claimed.destroyMeta }
+        : options.managedResource;
       try {
-        if (claimed.externalRef) {
-          await provider.pool.destroy(
-            claimed.destroyMeta,
-            claimed.externalRef,
+        if (!resource) {
+          resource = await this.#discoverFork(
+            claimed,
+            provider.pool,
             options.signal,
           );
-        } else if (provider.pool.listManaged) {
-          const poolRow = this.store.get(claimed.poolID);
-          if (poolRow) {
-            const managed = await provider.pool.listManaged(
-              this.#record(poolRow),
-              this.store.installation(),
-              options.signal,
-            );
-            const match = managed.find((item) =>
-              item.instanceID === claimed.id
-            );
-            if (match) {
-              await provider.pool.destroy(
-                match.destroyMeta,
-                match.externalRef,
-                options.signal,
-              );
-            }
-          }
+          options.signal?.throwIfAborted();
+        }
+        if (resource) {
+          await provider.pool.destroy(
+            resource.destroyMeta,
+            resource.externalRef,
+            options.signal,
+          );
         }
       } catch (error) {
-        this.store.markForkFailed(forkID);
+        this.store.markForkFailed(forkID, resource);
         this.#publish();
         throw error;
       }
 
+      // A finalization failure leaves a reclaimable `destroying` row. The
+      // provider must tolerate the next attempt finding the resource absent.
       if (options.deleteRow) {
         options.deleteRow(forkID);
       } else {
@@ -1179,14 +1229,13 @@ export class TargetsFeature implements FrameSource {
       }
       this.#publish();
       return { destroyed: true, alreadyGone: false };
-    })();
+    };
 
-    this.#destroying.set(forkID, run);
-    return run.finally(() => {
-      if (this.#destroying.get(forkID) === run) {
-        this.#destroying.delete(forkID);
-      }
+    const pending = Promise.resolve().then(run).finally(() => {
+      this.#destroying.delete(forkID);
     });
+    this.#destroying.set(forkID, pending);
+    return pending;
   }
 
   close(): void {

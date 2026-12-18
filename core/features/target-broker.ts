@@ -253,6 +253,44 @@ function errorResponse(
   );
 }
 
+function cancelledResponse(): Response {
+  return errorResponse("Target operation cancelled", 499, "cancelled");
+}
+
+/** Cancel the underlying stream as well as the local read when a tracked job ends. */
+async function readJobRequestBody(
+  request: Request,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  const reader = request.body?.getReader();
+  if (!reader) return signal.aborted ? undefined : "";
+  const cancelRead = () => {
+    // A pending read settles on cancel even if the source's cleanup takes longer.
+    void reader.cancel(signal.reason).catch(() => {});
+  };
+  const decoder = new TextDecoder();
+  let text = "";
+  signal.addEventListener("abort", cancelRead, { once: true });
+  try {
+    if (signal.aborted) {
+      cancelRead();
+      return undefined;
+    }
+    while (true) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) return undefined;
+      if (done) return text + decoder.decode();
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch (error) {
+    if (signal.aborted) return undefined;
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", cancelRead);
+    reader.releaseLock();
+  }
+}
+
 function decodeSegment(segment: string): string | undefined {
   try {
     return decodeURIComponent(segment);
@@ -814,6 +852,7 @@ export async function answerTargetBrokerRequest(
           onError,
         );
         if (!fresh.ok) return fresh.response;
+        if (job.abort.signal.aborted) return cancelledResponse();
         await feature.destroyFork(targetID, { signal: job.abort.signal });
         statusCache?.delete(targetID);
         return jsonResponse({ id: targetID, destroyed: true });
@@ -841,6 +880,17 @@ export async function answerTargetBrokerRequest(
     return errorResponse(safe.safeMessage, safe.status, safe.code);
   };
 
+  const cancelledBody = (operation: TargetBrokerOperation): Response => {
+    const fresh = resolveTargetForOperation(
+      feature,
+      scope,
+      targetID,
+      operation,
+      onError,
+    );
+    return fresh.ok ? cancelledResponse() : fresh.response;
+  };
+
   if (request.method === "POST" && action === "fork" && parts.length === 3) {
     const admitted = resolveTargetForOperation(
       feature,
@@ -861,7 +911,8 @@ export async function answerTargetBrokerRequest(
       onError,
       async (job) => {
         let body: Record<string, unknown> = {};
-        const rawText = await request.text();
+        const rawText = await readJobRequestBody(request, job.abort.signal);
+        if (rawText === undefined) return cancelledBody("fork");
         if (rawText.trim()) {
           let parsed: unknown;
           try {
@@ -912,13 +963,7 @@ export async function answerTargetBrokerRequest(
           onError,
         );
         if (!fresh.ok) return fresh.response;
-        if (job.abort.signal.aborted) {
-          return errorResponse(
-            "Target operation cancelled",
-            499,
-            "cancelled",
-          );
-        }
+        if (job.abort.signal.aborted) return cancelledResponse();
         const created = await feature.forkFromPool(scope, targetID, {
           name: body.name,
           ttlHours: body.ttlHours,
@@ -1086,7 +1131,12 @@ export async function answerTargetBrokerRequest(
     try {
       let body: Record<string, unknown>;
       try {
-        body = await request.json() as Record<string, unknown>;
+        const rawText = await readJobRequestBody(
+          request,
+          tracked.job.abort.signal,
+        );
+        if (rawText === undefined) return cancelledBody("exec");
+        body = JSON.parse(rawText) as Record<string, unknown>;
       } catch {
         return errorResponse(
           "Expected JSON body for exec",
@@ -1145,13 +1195,7 @@ export async function answerTargetBrokerRequest(
         onError,
       );
       if (!fresh.ok) return fresh.response;
-      if (tracked.job.abort.signal.aborted) {
-        return errorResponse(
-          "Target operation cancelled",
-          499,
-          "cancelled",
-        );
-      }
+      if (tracked.job.abort.signal.aborted) return cancelledResponse();
       const iterable = fresh.resolved.provider.exec(fresh.resolved.target, {
         argv: body.argv,
         cwd,
@@ -1361,10 +1405,15 @@ export async function answerTargetBrokerRequest(
         `snapshot-create:${targetID}`,
         onError,
         async (job) => {
-          const body = await request.json().catch(() => ({})) as Record<
-            string,
-            unknown
-          >;
+          let body: Record<string, unknown> = {};
+          const rawText = await readJobRequestBody(request, job.abort.signal)
+            .catch(() => "");
+          if (rawText === undefined) return cancelledBody("snapshot");
+          try {
+            body = JSON.parse(rawText) as Record<string, unknown>;
+          } catch {
+            // An unreadable or malformed body has no valid name.
+          }
           if (typeof body.name !== "string" || !body.name.trim()) {
             return errorResponse(
               "Snapshot create requires a name",
@@ -1381,13 +1430,7 @@ export async function answerTargetBrokerRequest(
             onError,
           );
           if (!fresh.ok) return fresh.response;
-          if (job.abort.signal.aborted) {
-            return errorResponse(
-              "Target operation cancelled",
-              499,
-              "cancelled",
-            );
-          }
+          if (job.abort.signal.aborted) return cancelledResponse();
           const denied = requireSnapshotCapability(
             fresh.resolved.target,
             fresh.resolved.provider,

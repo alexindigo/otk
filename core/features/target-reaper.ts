@@ -78,20 +78,18 @@ export class TargetReaper {
     let orphansDestroyed = 0;
     let errors = 0;
 
-    // 1. On startup, finish any rows left in `destroying` from a prior crash.
-    if (options.startup) {
-      for (const row of this.feature.store.listDestroyingForks()) {
-        if (signal.aborted) break;
-        try {
-          const result = await this.feature.destroyFork(row.id, {
-            allowRetryDestroying: true,
-            signal,
-          });
-          if (result.destroyed) destroyingRecovered++;
-        } catch (error) {
-          errors++;
-          this.#onError(`recover-destroying:${row.id}`, error);
-        }
+    // 1. Retry interrupted destructions, including failed finalization writes.
+    for (const row of this.feature.store.listDestroyingForks()) {
+      if (signal.aborted) break;
+      try {
+        const result = await this.feature.destroyFork(row.id, {
+          expectedState: "destroying",
+          signal,
+        });
+        if (result.destroyed) destroyingRecovered++;
+      } catch (error) {
+        errors++;
+        this.#onError(`recover-destroying:${row.id}`, error);
       }
     }
 
@@ -99,7 +97,10 @@ export class TargetReaper {
     for (const row of this.feature.store.listExpiredForks(now)) {
       if (signal.aborted) break;
       try {
-        const result = await this.feature.destroyFork(row.id, { signal });
+        const result = await this.feature.destroyFork(row.id, {
+          expectedState: row.state,
+          signal,
+        });
         if (result.destroyed) expiredDestroyed++;
       } catch (error) {
         errors++;
@@ -111,7 +112,10 @@ export class TargetReaper {
     for (const row of this.feature.store.listFailedForks()) {
       if (signal.aborted) break;
       try {
-        const result = await this.feature.destroyFork(row.id, { signal });
+        const result = await this.feature.destroyFork(row.id, {
+          expectedState: "failed",
+          signal,
+        });
         if (result.destroyed) failedDestroyed++;
       } catch (error) {
         errors++;
@@ -160,14 +164,12 @@ export class TargetReaper {
             }
             continue;
           }
-          if (stuckMap.has(dbFork.id)) {
+          if (dbFork.poolID === pool.id && stuckMap.has(dbFork.id)) {
             stuckMap.delete(dbFork.id);
-            this.feature.store.markForkFailed(dbFork.id, {
-              externalRef: item.externalRef,
-              destroyMeta: item.destroyMeta,
-            });
             try {
               const result = await this.feature.destroyFork(dbFork.id, {
+                expectedState: "creating",
+                managedResource: item,
                 signal,
               });
               if (result.destroyed) stuckDestroyed++;
@@ -189,7 +191,10 @@ export class TargetReaper {
       if (signal.aborted) break;
       if (failedListPools.has(row.poolID)) continue;
       try {
-        const result = await this.feature.destroyFork(row.id, { signal });
+        const result = await this.feature.destroyFork(row.id, {
+          expectedState: "creating",
+          signal,
+        });
         if (result.destroyed) stuckDestroyed++;
       } catch (error) {
         errors++;
@@ -214,7 +219,9 @@ export class TargetReaper {
     }
     this.#timer = setInterval(() => {
       if (!this.#stopped) {
-        void this.reconcile();
+        void this.reconcile().catch((error) =>
+          this.#onError("periodic-reconcile", error)
+        );
       }
     }, this.#intervalMs);
   }

@@ -546,20 +546,29 @@ export class ComputeTargetsStore extends MetadataChanges {
   /** Atomic single-flight claim transitioning a fork to `destroying`. */
   compareAndSetDestroying(
     id: string,
-    options?: { readonly allowRetryDestroying?: boolean },
+    options?: {
+      readonly allowRetryDestroying?: boolean;
+      readonly expectedState?: StoredForkState;
+    },
     tx?: StoreWrite,
   ): StoredTargetFork | undefined {
     return this.db.write((write) => {
       const forkID = key(id);
       const now = this.clock();
-      const sql = options?.allowRetryDestroying
-        ? `UPDATE compute_target_instances
-           SET state='destroying', updated_at=?
-           WHERE id=? AND state IN ('creating', 'ready', 'failed', 'destroying')`
-        : `UPDATE compute_target_instances
-           SET state='destroying', updated_at=?
-           WHERE id=? AND state IN ('creating', 'ready', 'failed')`;
-      const result = this.db.connection.prepare(sql).run(now, forkID);
+      const expected = options?.expectedState ?? null;
+      const result = this.db.connection.prepare(
+        `UPDATE compute_target_instances
+         SET state='destroying', updated_at=?
+         WHERE id=?
+           AND (state <> 'destroying' OR ?)
+           AND (? IS NULL OR state = ?)`,
+      ).run(
+        now,
+        forkID,
+        options?.allowRetryDestroying ? 1 : 0,
+        expected,
+        expected,
+      );
       if (!result.changes) return undefined;
       this.changed(undefined, write);
       return this.getFork(forkID);

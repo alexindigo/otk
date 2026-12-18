@@ -726,8 +726,11 @@ interface StatefulPoolBackend {
   forkCalls: number;
   destroyCalls: { externalRef: string; destroyMeta: Record<string, unknown> }[];
   failNextDestroy: boolean;
+  forkConfig?: Readonly<Record<string, unknown>>;
   onForkStart?: () => Promise<void> | void;
   onDestroyStart?: () => Promise<void> | void;
+  beforeList?: () => Promise<void>;
+  afterList?: () => Promise<void>;
 }
 
 function createStatefulPoolProvider(
@@ -776,7 +779,7 @@ function createStatefulPoolProvider(
         });
         return {
           externalRef,
-          config: { workspace, externalRef },
+          config: { workspace, externalRef, ...backend.forkConfig },
           destroyMeta,
         };
       },
@@ -792,10 +795,14 @@ function createStatefulPoolProvider(
         }
         backend.live.delete(externalRef);
       },
-      listManaged(_pool, installID): Promise<readonly TargetManagedInstance[]> {
+      async listManaged(pool, installID) {
+        await backend.beforeList?.();
         const items: TargetManagedInstance[] = [];
         for (const entry of backend.live.values()) {
-          if (entry.installID === installID) {
+          if (
+            entry.installID === installID &&
+            (entry.destroyMeta.poolID ?? pool.id) === pool.id
+          ) {
             items.push({
               instanceID: entry.instanceID,
               externalRef: entry.externalRef,
@@ -803,12 +810,264 @@ function createStatefulPoolProvider(
             });
           }
         }
-        return Promise.resolve(items);
+        await backend.afterList?.();
+        return items;
       },
     },
   };
   return { provider, backend };
 }
+
+async function poolFixture() {
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const store = new ComputeTargetsStore(db);
+  const { provider, backend } = createStatefulPoolProvider();
+  const feature = new TargetsFeature(store, [provider]);
+  const rpc = new RpcRegistry({ core: {}, capabilities: {} } as Harness, db);
+  feature.register(rpc);
+  const poolID = "dev-pool";
+  const scope = { kind: "program", id: "dev" } as const;
+  store.upsert({
+    id: poolID,
+    label: "Dev Pool",
+    provider: provider.kind,
+    mode: "pool",
+    config: { workspace: "/home/tester/base" },
+    capabilities: {},
+  });
+  store.grant(scope, poolID);
+  return {
+    store,
+    provider,
+    backend,
+    feature,
+    rpc,
+    poolID,
+    scope,
+    create: () => feature.forkFromPool(scope, poolID),
+    close() {
+      feature.close();
+      db.close();
+    },
+  };
+}
+
+for (const listed of [true, false]) {
+  test(`pool review: a stuck snapshot cannot destroy a fork that became ready (listed=${listed})`, async () => {
+    const pool = await poolFixture();
+    const canCreate = Promise.withResolvers<void>();
+    const canList = Promise.withResolvers<void>();
+    const listing = Promise.withResolvers<void>();
+    pool.backend.onForkStart = () => canCreate.promise;
+    const pauseListing = () => {
+      listing.resolve();
+      return canList.promise;
+    };
+    if (listed) pool.backend.beforeList = pauseListing;
+    else pool.backend.afterList = pauseListing;
+    const reaper = new TargetReaper(pool.feature);
+    const creating = pool.create();
+    const pass = reaper.reconcile({ startup: true });
+    try {
+      await listing.promise;
+      canCreate.resolve();
+      const { fork } = await creating;
+      canList.resolve();
+      const report = await pass;
+      assertEquals(report.errors, 0);
+      assertEquals(report.stuckDestroyed, 0);
+      assertEquals(pool.store.getFork(fork.id)?.state, "ready");
+      assertEquals(pool.backend.destroyCalls, []);
+    } finally {
+      canCreate.resolve();
+      canList.resolve();
+      await Promise.allSettled([creating, pass]);
+      await reaper.stop();
+      pool.close();
+    }
+  });
+}
+
+test("pool review: a periodic reaper failure is reported and later ticks continue", async () => {
+  const pool = await poolFixture();
+  const reported = Promise.withResolvers<[string, unknown]>();
+  const recovered = Promise.withResolvers<void>();
+  const problem = new Error("temporary installation lookup failure");
+  const installation = pool.store.installation.bind(pool.store);
+  let fail = true;
+  pool.store.installation = () => {
+    if (fail) {
+      fail = false;
+      throw problem;
+    }
+    recovered.resolve();
+    return installation();
+  };
+  const reaper = new TargetReaper(pool.feature, {
+    intervalMs: 1,
+    onError: (context, error) => reported.resolve([context, error]),
+  });
+  try {
+    await assertRejects(() => reaper.reconcile(), Error, problem.message);
+    fail = true;
+    reaper.start();
+    assertEquals(await reported.promise, ["periodic-reconcile", problem]);
+    await recovered.promise;
+  } finally {
+    await reaper.stop();
+    pool.close();
+  }
+});
+
+test("pool review: a ready write exception keeps the provider handle for retry", async () => {
+  const pool = await poolFixture();
+  const reaper = new TargetReaper(pool.feature);
+  try {
+    pool.backend.forkConfig = { unserializable: 1n };
+    pool.backend.failNextDestroy = true;
+    await assertRejects(pool.create, TypeError, "BigInt");
+    const [fork] = pool.store.listForks();
+    assertEquals(fork.state, "failed");
+    assertEquals(pool.backend.destroyCalls, [{
+      externalRef: fork.externalRef,
+      destroyMeta: fork.destroyMeta,
+    }]);
+    assert(pool.backend.live.has(fork.externalRef!));
+    assertEquals((await reaper.reconcile()).failedDestroyed, 1);
+    assertEquals(pool.store.listForks(), []);
+    assertEquals(pool.backend.live.size, 0);
+  } finally {
+    await reaper.stop();
+    pool.close();
+  }
+});
+
+test("pool review: a synchronous removal-hook failure does not strand the fork", async () => {
+  const pool = await poolFixture();
+  try {
+    const { fork } = await pool.create();
+    const removed: string[] = [];
+    pool.feature.addHooks({
+      onRemove() {
+        throw new Error("synchronous removal-hook failure");
+      },
+    });
+    pool.feature.addHooks({
+      onRemove: (id) => {
+        removed.push(id);
+      },
+    });
+    await pool.feature.destroyFork(fork.id);
+    assertEquals(removed, [fork.id]);
+    assertEquals(pool.store.getFork(fork.id), undefined);
+    assertEquals(pool.backend.live.size, 0);
+  } finally {
+    pool.close();
+  }
+});
+
+test("pool review: cancelling an in-flight create retains the intent and its late teardown handle", async () => {
+  const pool = await poolFixture();
+  const reaper = new TargetReaper(pool.feature);
+  const canCreate = Promise.withResolvers<void>();
+  pool.backend.onForkStart = () => canCreate.promise;
+  const creating = pool.create();
+  try {
+    const [intent] = pool.store.listForks();
+    await assertRejects(
+      () => pool.rpc.dispatch("targets.fork.destroy", { id: intent.id }),
+      Error,
+      "creation is still settling",
+    );
+    await reaper.reconcile({ startup: true });
+    assert(pool.store.getFork(intent.id));
+    await assertRejects(
+      () => pool.rpc.dispatch("targets.remove", { id: pool.poolID }),
+      Error,
+      "destroy active forks first",
+    );
+    pool.backend.failNextDestroy = true;
+    canCreate.resolve();
+    await assertRejects(() => creating, Error, "destroyed during creation");
+    const failed = pool.store.getFork(intent.id);
+    assertEquals(failed?.state, "failed");
+    assert(pool.backend.live.has(failed!.externalRef!));
+    assertEquals((await reaper.reconcile()).failedDestroyed, 1);
+    assertEquals(pool.backend.live.size, 0);
+    assertEquals(pool.store.getFork(intent.id), undefined);
+  } finally {
+    canCreate.resolve();
+    await Promise.allSettled([creating]);
+    await reaper.stop();
+    pool.close();
+  }
+});
+
+for (const retryByReaper of [false, true]) {
+  test(`pool review: provider deletion can be finalized after a write failure (reaper=${retryByReaper})`, async () => {
+    const pool = await poolFixture();
+    const reaper = new TargetReaper(pool.feature);
+    try {
+      const { fork } = await pool.create();
+      const problem = new Error("temporary finalization failure");
+      const deleteForkRecord = pool.store.deleteForkRecord.bind(pool.store);
+      pool.store.deleteForkRecord = () => {
+        throw problem;
+      };
+      await assertRejects(
+        () => pool.rpc.dispatch("targets.fork.destroy", { id: fork.id }),
+        Error,
+        problem.message,
+      );
+      assertEquals(pool.backend.live.size, 0);
+      assert(pool.store.getFork(fork.id));
+      pool.store.deleteForkRecord = deleteForkRecord;
+      if (retryByReaper) {
+        const report = await reaper.reconcile();
+        assertEquals(report.errors, 0);
+      } else {
+        await pool.rpc.dispatch("targets.fork.destroy", { id: fork.id });
+      }
+      assertEquals(pool.store.getFork(fork.id), undefined);
+      assertEquals(
+        pool.backend.destroyCalls.map((call) => call.externalRef),
+        [fork.externalRef, fork.externalRef],
+      );
+    } finally {
+      await reaper.stop();
+      pool.close();
+    }
+  });
+}
+
+test("pool review: a provider without discovery cannot finalize an unknown resource", async () => {
+  const pool = await poolFixture();
+  try {
+    const { fork } = await pool.create();
+    assert(Reflect.deleteProperty(pool.provider.pool!, "listManaged"));
+    await pool.feature.destroyFork(fork.id);
+    pool.store.reserveForkIntent({
+      id: fork.id,
+      poolID: pool.poolID,
+      provider: pool.provider.kind,
+      ownerScope: pool.scope,
+      label: "Interrupted create",
+      ttlExpiresAt: Date.now() + 3_600_000,
+      maxPoolInstances: 4,
+      maxScopeInstances: 4,
+    });
+    await assertRejects(
+      () => pool.feature.destroyFork(fork.id),
+      Error,
+      "verify resource absence",
+    );
+    assertEquals(pool.store.getFork(fork.id)?.state, "failed");
+  } finally {
+    pool.close();
+  }
+});
 
 test("Target pools enforce reserved f- namespace, ON DELETE RESTRICT, mode lock, caps, TTL clamping, mid-fork revoke, single-flight destroy, and orphan/TTL reaper", async () => {
   // Static IDs can NEVER collide with server-generated fork IDs.

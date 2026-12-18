@@ -297,6 +297,7 @@ async function unixHttpRequest(
   method: string,
   path: string,
   headers: Record<string, string> = {},
+  body = "",
 ): Promise<{ status: number; body: string }> {
   const conn = await Deno.connect({ transport: "unix", path: socketPath });
   try {
@@ -306,7 +307,7 @@ async function unixHttpRequest(
       "Connection: close",
       ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
       "",
-      "",
+      body,
     ].join("\r\n");
     await conn.write(new TextEncoder().encode(headerLines));
     const chunks: Uint8Array[] = [];
@@ -1632,7 +1633,7 @@ function createFakePoolProvider() {
   };
 }
 
-test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation, pool-revoke descendant job cancellation, and real Python CLI fork/list/exec/destroy round-trip", async () => {
+test("pool review: TargetBroker enforces scope isolation, descendant job cancellation, and Python CLI fork/list/exec/destroy", async () => {
   const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
     busyms: 5000,
   });
@@ -1646,6 +1647,8 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
   const store = new ComputeTargetsStore(db);
   const feature = new TargetsFeature(store, [poolMock.provider]);
   const broker = new TargetBroker(feature, { onError: () => {} });
+  const rpc = new RpcRegistry({ core: {}, capabilities: {} } as Harness, db);
+  feature.register(rpc);
 
   const scopeA = { kind: "program", id: "prog-a" } as const;
   const scopeB = { kind: "program", id: "prog-b" } as const;
@@ -1676,32 +1679,6 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
   store.grant(scopeA, "dev-pool");
   store.grant(scopeB, "dev-pool");
 
-  const activeJobs = new Map<string, ActiveTargetJob>();
-  feature.addHooks({
-    onRevoke: (scope, targetID) => {
-      for (const active of activeJobs.values()) {
-        if (
-          active.operation !== "destroy" &&
-          (active.targetID === targetID || active.poolID === targetID) &&
-          active.scope.kind === scope.kind &&
-          active.scope.id === scope.id
-        ) {
-          active.abort.abort();
-        }
-      }
-    },
-    onRemove: (targetID) => {
-      for (const active of activeJobs.values()) {
-        if (
-          active.operation !== "destroy" &&
-          (active.targetID === targetID || active.poolID === targetID)
-        ) {
-          active.abort.abort();
-        }
-      }
-    },
-  });
-
   const callerA: TargetBrokerCaller = { leaseID: "lease-a", scope: scopeA };
   const callerB: TargetBrokerCaller = { leaseID: "lease-b", scope: scopeB };
 
@@ -1711,6 +1688,7 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
     directory: installedA,
     stagingDir: control,
   });
+  let blockedExec: Promise<{ status: number; body: string }> | undefined;
 
   try {
     // Static targets reject fork (403) and destroy (403).
@@ -1721,7 +1699,7 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
       }),
       callerA,
       feature,
-      activeJobs,
+      new Map(),
     );
     assertEquals(staticFork.status, 403);
 
@@ -1729,7 +1707,7 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
       new Request("http://localhost/targets/static-box", { method: "DELETE" }),
       callerA,
       feature,
-      activeJobs,
+      new Map(),
     );
     assertEquals(staticDestroy.status, 403);
     assertEquals((await staticDestroy.json()).code, "cannot_destroy_static");
@@ -1752,7 +1730,7 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
         req,
         callerA,
         feature,
-        activeJobs,
+        new Map(),
       );
       assertEquals(resp.status, 403);
     }
@@ -1814,7 +1792,7 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
       new Request("http://localhost/targets"),
       callerB,
       feature,
-      activeJobs,
+      new Map(),
     );
     const listBJson = await listB.json() as { targets: { id: string }[] };
     assertEquals(
@@ -1838,7 +1816,7 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
         req,
         callerB,
         feature,
-        activeJobs,
+        new Map(),
       );
       assertEquals(resp.status, 404);
     }
@@ -1864,41 +1842,34 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
     poolMock.resetExecAborted();
     const waitStarted = Promise.withResolvers<void>();
     poolMock.setOnExecStarted(() => waitStarted.resolve());
-    const execResp = await answerTargetBrokerRequest(
-      new Request(`http://localhost/targets/${fork2.fork.id}/exec`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ argv: ["wait"] }),
-      }),
-      callerA,
-      feature,
-      activeJobs,
+    const body = JSON.stringify({ argv: ["wait"] });
+    blockedExec = unixHttpRequest(
+      leaseA.socketPath,
+      "POST",
+      `/targets/${fork2.fork.id}/exec`,
+      {
+        Authorization: `Bearer ${leaseA.token}`,
+        "Content-Type": "application/json",
+        "Content-Length": String(body.length),
+      },
+      body,
     );
-    assertEquals(execResp.status, 200);
-    const reader = execResp.body!.getReader();
-    // Pull initial job event + "waiting\n" stdout chunk so provider is actively waiting.
-    await reader.read();
-    await reader.read();
     await waitStarted.promise;
 
-    // Revoke grant on parent pool -> hides child fork AND aborts descendant exec job!
-    store.revoke(scopeA, "dev-pool");
-    // Flush microtask notification queue so TargetsFeature fires onRevoke.
-    await new Promise((r) => setTimeout(r, 25));
-    const tailChunks: string[] = [];
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      tailChunks.push(new TextDecoder().decode(value));
-    }
+    await rpc.dispatch("targets.revoke", {
+      scope: scopeA,
+      targetID: "dev-pool",
+    });
     assertEquals(poolMock.execAborted, true);
-    assert(tailChunks.join("").includes("cancelled"));
+    const execResp = await blockedExec;
+    assertEquals(execResp.status, 200);
+    assert(execResp.body.includes('"code":"cancelled"'));
 
-    const hiddenAfterRevoke = await answerTargetBrokerRequest(
-      new Request(`http://localhost/targets/${fork2.fork.id}/status`),
-      callerA,
-      feature,
-      activeJobs,
+    const hiddenAfterRevoke = await unixHttpRequest(
+      leaseA.socketPath,
+      "GET",
+      `/targets/${fork2.fork.id}/status`,
+      { Authorization: `Bearer ${leaseA.token}` },
     );
     assertEquals(hiddenAfterRevoke.status, 404);
 
@@ -1907,8 +1878,124 @@ test("TargetBroker enforces unified resolveForCaller, cross-scope fork isolation
     assertEquals(poolMock.live.size, 0);
   } finally {
     await leaseA.close();
+    await blockedExec?.catch(() => {});
     await broker.close();
     feature.close();
     db.close();
   }
 });
+
+test("pool review: an already cancelled DELETE leaves the fork ready", async () => {
+  const pool = createFakePoolProvider();
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const store = new ComputeTargetsStore(db);
+  const feature = new TargetsFeature(store, [pool.provider]);
+  const scope = { kind: "program", id: "dev" } as const;
+  try {
+    store.upsert({
+      id: "dev-pool",
+      label: "Dev Pool",
+      provider: pool.provider.kind,
+      mode: "pool",
+      config: { workspace: "/home/tester/base" },
+      capabilities: {},
+    });
+    store.grant(scope, "dev-pool");
+    const { fork } = await feature.forkFromPool(scope, "dev-pool");
+    const abort = new AbortController();
+    abort.abort();
+    const jobs = new Map<string, ActiveTargetJob>();
+    const result = await answerTargetBrokerRequest(
+      new Request(`http://localhost/targets/${fork.id}`, {
+        method: "DELETE",
+        signal: abort.signal,
+      }),
+      { leaseID: "lease", scope },
+      feature,
+      jobs,
+    );
+    assertEquals(result.status, 499);
+    assertEquals((await result.json()).code, "cancelled");
+    assertEquals(jobs.size, 0);
+    assertEquals(store.getFork(fork.id)?.state, "ready");
+    assertEquals(pool.live.size, 1);
+  } finally {
+    feature.close();
+    db.close();
+  }
+});
+
+for (const action of ["fork", "exec", "snapshots"]) {
+  test(`pool review: cancellation interrupts an open ${action} body and releases its lease slot`, async () => {
+    const pool = createFakePoolProvider();
+    const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+      busyms: 5000,
+    });
+    const store = new ComputeTargetsStore(db);
+    const feature = new TargetsFeature(store, [pool.provider]);
+    const scope = { kind: "program", id: "dev" } as const;
+    const caller = { leaseID: "lease", scope };
+    const jobs = new Map<string, ActiveTargetJob>();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    let cancelled = false;
+    let response: Promise<Response> | undefined;
+    try {
+      for (const id of ["dev-pool", "other-pool"]) {
+        store.upsert({
+          id,
+          label: id,
+          provider: pool.provider.kind,
+          mode: "pool",
+          config: { workspace: "/home/tester/base" },
+          capabilities: {},
+        });
+        store.grant(scope, id);
+      }
+      const { fork } = await feature.forkFromPool(scope, "dev-pool");
+      const id = action === "fork" ? "dev-pool" : fork.id;
+      const body = new ReadableStream<Uint8Array>({
+        start(stream) {
+          controller = stream;
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      response = answerTargetBrokerRequest(
+        new Request(`http://localhost/targets/${id}/${action}`, {
+          method: "POST",
+          body,
+        }),
+        caller,
+        feature,
+        jobs,
+        { maxJobsPerLease: 1 },
+      );
+      const [job] = jobs.values();
+      assertEquals(job.poolID, "dev-pool");
+      store.revoke(scope, "dev-pool");
+      job.abort.abort();
+      assertEquals(cancelled, true, "the source never closed its body");
+      assertEquals((await response).status, 404);
+      assertEquals(jobs.size, 0);
+      const next = await answerTargetBrokerRequest(
+        new Request("http://localhost/targets/other-pool/fork", {
+          method: "POST",
+          body: "{}",
+        }),
+        caller,
+        feature,
+        jobs,
+        { maxJobsPerLease: 1 },
+      );
+      assertEquals(next.status, 201);
+    } finally {
+      if (response && !cancelled) controller.close();
+      await response;
+      feature.close();
+      db.close();
+    }
+  });
+}

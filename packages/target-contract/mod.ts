@@ -251,12 +251,17 @@ export interface TargetPoolCapability {
     input: TargetPoolForkInput,
     signal?: AbortSignal,
   ): Promise<TargetPoolForkResult>;
+  /** Destroy the resource, or resolve normally if it is already absent. */
   destroy(
     destroyMeta: Readonly<Record<string, unknown>>,
     externalRef: string,
     signal?: AbortSignal,
   ): Promise<void>;
-  listManaged?(
+  /**
+   * List all resources for this pool and installation, including those from
+   * interrupted creates. Reject if discovery cannot establish a complete list.
+   */
+  listManaged(
     pool: TargetRecord,
     installID: string,
     signal?: AbortSignal,
