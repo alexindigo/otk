@@ -179,7 +179,7 @@ export default function OverflowRow<T extends { key: string }>(props: {
     };
   };
   const fitted = createMemo(fitSnapshot);
-  const snapshot = () => gesture() ?? fitted();
+  const snapshot = createMemo(() => gesture() ?? fitted());
   const presented = createMemo(() =>
     new Map(
       props.presented?.(snapshot().visible.map((item) => item.key))

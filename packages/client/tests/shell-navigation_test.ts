@@ -20,6 +20,7 @@ import {
 import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import { hashFor, route, sameSessionIdentity } from "../session.ts";
+import { shouldSkipRedundantExplicitRevisit } from "../shell-navigation.ts";
 import {
   shellEntry,
   shellFixture,
@@ -1769,6 +1770,101 @@ Deno.test("Open checks the current committed pane when it becomes eligible, even
     f.commit(f.navigation.pane().session);
     assertEquals(await f.navigation.openSessionInTask(exact), true);
   } finally {
+    f.stop();
+  }
+});
+
+Deno.test("2.332 a quiet explicit revisit requires the same committed, already admitted session", () => {
+  const selection = { sidecarId: "local", sessionID: "tstv1-selected" };
+  const input = {
+    explicit: true,
+    at: 1,
+    revision: 1,
+    wasSettings: false,
+    pendingRoute: false,
+    failedRoute: false,
+    pendingOpen: false,
+    selection,
+    pane: selection,
+    committedPane: selection,
+    currentSelection: { ...selection, taskMember: true as const },
+    explicitlyAdmitted: client.sessionKey(
+      selection.sidecarId,
+      selection.sessionID,
+    ),
+  };
+  assertEquals(shouldSkipRedundantExplicitRevisit(input), true);
+  for (
+    const change of [
+      { explicit: false },
+      { revision: 2 },
+      { wasSettings: true },
+      { pendingRoute: true },
+      { failedRoute: true },
+      { pendingOpen: true },
+      { pane: undefined },
+      { committedPane: { ...selection, sidecarId: "remote" } },
+      { currentSelection: { ...selection, sessionID: "tstv1-other" } },
+      { explicitlyAdmitted: undefined },
+      { selection: { ...selection, rootID: "tstv1-root" } },
+      { selection: { ...selection, metadataOnly: true as const } },
+    ]
+  ) {
+    assertEquals(
+      shouldSkipRedundantExplicitRevisit({ ...input, ...change }),
+      false,
+    );
+  }
+});
+
+Deno.test("2.332 clicking the current assigned-task crumb keeps the explicit admission and acknowledges the revisit", async () => {
+  const f = fixture("");
+  const row = shellEntry("tstv1-selected");
+  const target = { sidecarId: "local", sessionID: row.id };
+  const task = shellTask("crumb-task", [row.id]);
+  const lookups = () =>
+    f.calls.filter((call) => call[1] === "tasks.destination");
+  const pending: (client.Selection | undefined)[] = [];
+  const unsubscribe = f.navigation.subscribe((state) => {
+    pending.push(state.pendingSelection);
+  });
+  try {
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      generation: "crumb-current",
+      revision: 0,
+      inbox: { ...f.resources.inbox("local").state.inbox, tasks: [task] },
+    });
+    f.entries("local", [
+      { ...row, hierarchy: projectSessionHierarchy([row], [task]).get(row.id) },
+    ]);
+    assert(await f.navigation.viewSession(target));
+    f.navigation.observePane(f.navigation.pane().session);
+    assertEquals(f.session.state.selection, { ...target, taskMember: true });
+    assert(!f.calls.some((call) => call[1] === "sessions.opened"));
+
+    const previewLookups = lookups().length;
+    assertEquals(await f.navigation.openSessionInTask(target), true);
+    await settled();
+    assertEquals(lookups().length, previewLookups + 1);
+    assert(f.calls.some((call) => call[1] === "sessions.opened"));
+    pending.length = 0;
+
+    const revisit = f.navigation.state.revisit;
+    assert(f.navigation.requestOpen(target));
+    let published = false;
+    const opening = f.navigation.openSessionInTask(
+      target,
+      () => published = true,
+    );
+    assert(published);
+    assertEquals(await opening, true);
+    await settled();
+    assertEquals(lookups().length, previewLookups + 1);
+    assert(pending.every((selection) => selection === undefined));
+    assertEquals(f.navigation.state.revisit, revisit + 2);
+  } finally {
+    unsubscribe();
     f.stop();
   }
 });
