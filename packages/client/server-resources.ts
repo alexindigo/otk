@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type ContainerTerminalStatus, instanceLabel } from "@otk/protocol";
+import {
+  type ContainerTerminalStatus,
+  instanceLabel,
+  resolveHydrationSettings,
+} from "@otk/protocol";
 import {
   bindProjectSigning,
   createSigning,
@@ -40,6 +44,8 @@ import type {
   MergedMetadata,
 } from "./index.ts";
 import { createInbox, type InboxModel, projectHierarchy } from "./inbox.ts";
+import { LocalCache } from "./local-cache.ts";
+import { MetadataHydrator } from "./metadata-hydrator.ts";
 import {
   createProjectProjection,
   type ProjectProjectionRow,
@@ -189,6 +195,7 @@ export interface ServerResources {
   ): string;
   sidecars: ClientSidecars;
   inbox(id: string): InboxModel;
+  localCache?(id: string): LocalCache;
   visibleCommands?():
     | import("./catalog-resource.ts").CatalogOwner<
       import("@otk/protocol").CommandOption[]
@@ -490,6 +497,100 @@ export function createServerResources(o: {
     },
   });
   const orders = new Map<string, ReturnType<typeof createProjectOrder>>();
+  const localCaches = new Map<string, LocalCache>();
+  const hydrators = new Map<string, MetadataHydrator>();
+  const historyPendingByServer = new Map<string, Set<string>>();
+  const localCache = (id: string): LocalCache => {
+    let cache = localCaches.get(id);
+    if (!cache) {
+      cache = new LocalCache(sidecars.connection(id).base.origin);
+      localCaches.set(id, cache);
+      if (cache.principal) {
+        const expected = cache.principal;
+        void cache.loadRoster().then((roster) => {
+          if (stopped || !roster || cache!.principal !== expected) return;
+          if (roster.projectOrder) projectOrder(id).seed(roster.projectOrder);
+          if (roster.programs) programs(id).seed?.(roster.programs);
+          inbox(id).seed?.({
+            projects: roster.projects,
+            summaries: roster.summaries,
+          });
+        });
+      }
+    }
+    return cache;
+  };
+  const hydrator = (id: string): MetadataHydrator => {
+    let owner = hydrators.get(id);
+    if (!owner) {
+      const conn = sidecars.connection(id);
+      owner = new MetadataHydrator({
+        cache: localCache(id),
+        settings: conn.hydrationSettings,
+        rpc: {
+          taskSessions: (taskID, signal) =>
+            conn.rpc.call("tasks.sessionsList", { taskID }, signal),
+          projectSessions: (directory, limit, signal) =>
+            conn.rpc.call(
+              "sessions.list",
+              { directory, parentID: null, limit },
+              signal,
+            ),
+          projectTasks: (directory, cursor, limit, signal) =>
+            conn.rpc.call(
+              "tasks.list",
+              { directory, ...(cursor !== undefined ? { cursor } : {}), limit },
+              signal,
+            ),
+        },
+        onProjectTasks: (directory, tasks) =>
+          inbox(id).mergeProjectTasks?.(directory, tasks),
+      });
+      hydrators.set(id, owner);
+    }
+    return owner;
+  };
+  const updateHistoryPending = (id: string, frame: ServerFrame) => {
+    if (frame.t === "welcome") {
+      const pending = new Set(
+        frame.roster?.instances.filter((item) => item.historyPending).map((
+          item,
+        ) => item.id) ?? [],
+      );
+      historyPendingByServer.set(id, pending);
+      localCache(id).setHistoryPending(pending.size > 0);
+    } else if (frame.t === "harness" && frame.target) {
+      const pending = historyPendingByServer.get(id) ?? new Set<string>();
+      if (frame.target.historyPending) pending.add(frame.target.id);
+      else pending.delete(frame.target.id);
+      historyPendingByServer.set(id, pending);
+      localCache(id).setHistoryPending(pending.size > 0);
+    }
+  };
+  const persistRoster = (id: string) => {
+    const model = inboxes.get(id);
+    if (!model?.state.ready) return;
+    const cache = localCaches.get(id);
+    if (!cache?.principal) return;
+    void cache.saveRoster({
+      projects: model.state.inbox.projects,
+      summaries: model.state.inbox.summaries ?? {},
+      projectOrder: orders.get(id)?.snapshot(),
+      programs: programReplicas.get(id)?.snapshot?.(),
+    });
+  };
+  const syncHydrator = (id: string) => {
+    const model = inboxes.get(id);
+    const conn = sidecars.connection(id);
+    if (!model?.state.ready || !conn.principal || !attached(id)) return;
+    hydrator(id).sync({
+      summaries: model.state.inbox.summaries ?? {},
+      tasks: model.state.inbox.tasks,
+      currentDirectory: visible?.project.sidecarId === id
+        ? visible.project.directory
+        : undefined,
+    });
+  };
   const missingOrder = new Map<string, Set<string>>();
   function projectOrder(id: string) {
     let order = orders.get(id);
@@ -706,6 +807,11 @@ export function createServerResources(o: {
   const sendView = () => {
     for (const sidecar of sidecars.state.list) {
       const active = sidecar.id === visible?.project.sidecarId;
+      if (active) {
+        hydrators.get(sidecar.id)?.setCurrentDirectory(
+          visible?.project.directory,
+        );
+      }
       const demands = active && visible ? projectDemands(visible.project) : [];
       sidecars.connection(sidecar.id).view({
         directory: active ? visible?.project.directory : undefined,
@@ -1217,15 +1323,36 @@ export function createServerResources(o: {
       projectIndex(id, frame.t === "index.snapshot");
     }
     if (frame.t === "welcome") {
+      const cache = localCache(id);
+      if (cache.setPrincipal(frame.requests.principal)) {
+        inbox(id).clearSeed?.();
+        projectOrder(id).clearSeed?.();
+        programs(id).clearSeed?.();
+        hydrators.get(id)?.reset();
+      }
+      updateHistoryPending(id, frame);
+      hydrators.get(id)?.setSettings(
+        resolveHydrationSettings(frame.hydrationSettings),
+      );
       o.index.resetHierarchyVersion(id);
       projections.get(id)?.reset();
       inbox(id).entities.stale(true);
     }
+    if (frame.t === "harness") updateHistoryPending(id, frame);
     if (frame.t === "approvals" || frame.t === "harness") projection(id);
     replica.receive(frame);
     if (frame.t === "inbox.snapshot") {
       taskWriter(id).restore();
       nameWriter(id).restore();
+    }
+    if (
+      frame.t === "inbox.snapshot" || frame.t === "inbox.summaries" ||
+      frame.t === "projects.order" || frame.t === "programs"
+    ) {
+      persistRoster(id);
+      if (frame.t === "inbox.snapshot" || frame.t === "inbox.summaries") {
+        syncHydrator(id);
+      }
     }
     if (o.approvalStorage !== undefined) settingChoices(id).receive(frame);
     if (frame.t === "digest.progress") {
@@ -1627,6 +1754,7 @@ export function createServerResources(o: {
       return model.holdOrder();
     },
     moveProject: (id, move) => projectOrder(id).move(move),
+    localCache,
     programs,
     async mutateProgram<M extends ProgramMutation>(
       id: string,
@@ -1914,6 +2042,11 @@ export function createServerResources(o: {
     add: (url, label) => sidecars.add(url, label),
     remove(id) {
       sentScopes.delete(id);
+      hydrators.get(id)?.stop();
+      hydrators.delete(id);
+      localCaches.get(id)?.close();
+      localCaches.delete(id);
+      historyPendingByServer.delete(id);
       signingReplicas.get(id)?.stop();
       signingReplicas.delete(id);
       programReplicas.get(id)?.stop();
@@ -2074,6 +2207,11 @@ export function createServerResources(o: {
         : undefined;
     },
     stop() {
+      for (const owner of hydrators.values()) owner.stop();
+      hydrators.clear();
+      for (const cache of localCaches.values()) cache.close();
+      localCaches.clear();
+      historyPendingByServer.clear();
       for (const owner of settingOwners.values()) owner.stop();
       settingOwners.clear();
       for (const replica of programReplicas.values()) replica.stop();

@@ -22,7 +22,60 @@ export interface RenderableTranscriptRows {
   keys: string[];
   completions: Map<string, ActivityGroup>;
   boundaries: Map<string, BoundaryView>;
+  /** Each shown gap marker's run of gap keys, newest first. */
+  gapRuns: Map<string, readonly string[]>;
   showOlder: boolean;
+}
+
+/**
+ * One marker per consecutive run of gap keys among the shown rows. The marker
+ * is the run's newest gap (`gapOrder` is newest first) and carries the run.
+ */
+export function collapseAdjacentGaps(
+  keys: readonly string[],
+  gapOrder: Iterable<string>,
+): { keys: string[]; runs: Map<string, readonly string[]> } {
+  const rank = new Map([...gapOrder].map((key, at) => [key, at]));
+  const shown: string[] = [];
+  const runs = new Map<string, readonly string[]>();
+  let run: string[] = [];
+  const close = () => {
+    if (!run.length) return;
+    run.sort((a, b) => rank.get(a)! - rank.get(b)!);
+    shown.push(run[0]);
+    runs.set(run[0], run);
+    run = [];
+  };
+  for (const key of keys) {
+    if (rank.has(key)) run.push(key);
+    else {
+      close();
+      shown.push(key);
+    }
+  }
+  close();
+  return { keys: shown, runs };
+}
+
+/**
+ * Fill every gap in a marker's run, newest first, through the existing bridge
+ * per gap. A gap is bridged again while each pass changes the published gaps;
+ * a failed gap or a pass without progress ends the run.
+ */
+export async function bridgeGapRun(
+  run: readonly string[],
+  bridge: (key: string) => Promise<void> | undefined,
+  gaps: () => readonly { key: string; state: string }[],
+): Promise<void> {
+  for (const key of run) {
+    for (;;) {
+      const before = gaps();
+      const gap = before.find((item) => item.key === key);
+      if (!gap || gap.state === "failed") break;
+      await bridge(key);
+      if (gaps() === before) break;
+    }
+  }
 }
 
 /** Display membership only: canonical records and source acquisition stay intact. */
@@ -114,10 +167,15 @@ export function projectRenderableTranscriptRows(input: {
       )
     ) keys.push(key);
   }
+  const collapsed = collapseAdjacentGaps(keys, input.gapKeys ?? []);
   // This is an acquired source boundary, not a row or a visual count.
   const showOlder = input.olderBoundary !== undefined && !input.exhausted &&
     !input.loading && !input.paging && input.continuity !== "missing";
-  const ordered = reconcileKeyed(previous?.keys, keys, (key) => key);
+  const ordered = reconcileKeyed(
+    previous?.keys,
+    collapsed.keys,
+    (key) => key,
+  );
   const sameCompletions = previous?.completions.size === completions.size &&
     [...completions].every(([key, value]) =>
       previous.completions.get(key) === value
@@ -126,14 +184,19 @@ export function projectRenderableTranscriptRows(input: {
     [...boundaries].every(([key, value]) =>
       previous.boundaries.get(key) === value
     );
+  const sameRuns = previous?.gapRuns.size === collapsed.runs.size &&
+    [...collapsed.runs].every(([key, run]) =>
+      equalRecordContent(previous.gapRuns.get(key), run)
+    );
   if (
     previous && ordered === previous.keys && sameCompletions &&
-    sameBoundaries && showOlder === previous.showOlder
+    sameBoundaries && sameRuns && showOlder === previous.showOlder
   ) return previous;
   return {
     keys: ordered,
     completions: sameCompletions ? previous!.completions : completions,
     boundaries: sameBoundaries ? previous!.boundaries : boundaries,
+    gapRuns: sameRuns ? previous!.gapRuns : collapsed.runs,
     showOlder,
   };
 }

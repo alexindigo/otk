@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import {
+  DEFAULT_HYDRATION_SETTINGS,
+  encodeTaskCursor,
+  type HydrationSettings,
+  type ProjectSummary,
+  type SessionListPage,
+  type SessionStructure,
+  type TaskRecord,
+} from "@otk/protocol";
+import type { CachedProject, LocalCache } from "./local-cache.ts";
+
+export type HydrationStep =
+  | { kind: "task-sessions"; directory: string; taskID: string }
+  | { kind: "project-sessions"; directory: string; limit: number }
+  | {
+    kind: "project-tasks";
+    directory: string;
+    cursor?: string;
+    limit: number;
+  };
+
+export interface HydrationPlanInput {
+  currentDirectory?: string;
+  summaries: Readonly<Record<string, ProjectSummary>>;
+  tasks: readonly TaskRecord[];
+  cached: (directory: string) => CachedProject | undefined;
+  settings: HydrationSettings;
+  hydratedTaskSessions?: ReadonlySet<string>;
+  attemptedSessions?: ReadonlyMap<string, string>;
+  inFlightKey?: string;
+}
+
+export interface HydrationRpc {
+  taskSessions(
+    taskID: string,
+    signal: AbortSignal,
+  ): Promise<SessionStructure[]>;
+  projectSessions(
+    directory: string,
+    limit: number,
+    signal: AbortSignal,
+  ): Promise<SessionListPage>;
+  projectTasks(
+    directory: string,
+    cursor: string | undefined,
+    limit: number,
+    signal: AbortSignal,
+  ): Promise<TaskRecord[]>;
+}
+
+export interface MetadataHydratorOptions {
+  cache: LocalCache;
+  rpc: HydrationRpc;
+  settings?: HydrationSettings;
+  onProjectTasks?(directory: string, tasks: readonly TaskRecord[]): void;
+  onTaskSessions?(
+    directory: string,
+    taskID: string,
+    sessions: readonly SessionStructure[],
+  ): void;
+  onProjectSessions?(
+    directory: string,
+    sessions: readonly SessionStructure[],
+  ): void;
+}
+
+export function projectScopesKey(
+  summary: Pick<ProjectSummary, "directory" | "scopes">,
+): string {
+  return (summary.scopes ?? [summary.directory]).join("\0");
+}
+
+export function isProjectTasksFresh(
+  cached: CachedProject | undefined,
+  summary: Pick<ProjectSummary, "taskVersion">,
+  settings: Pick<HydrationSettings, "tasksPageSize">,
+): boolean {
+  return Boolean(
+    cached && cached.tasksComplete &&
+      cached.taskVersion === (summary.taskVersion ?? 0) &&
+      cached.tasksPageSize === settings.tasksPageSize,
+  );
+}
+
+export function isProjectSessionsFresh(
+  cached: CachedProject | undefined,
+  summary: Pick<
+    ProjectSummary,
+    "directory" | "scopes" | "lastActivity" | "sessionCount"
+  >,
+  settings: Pick<HydrationSettings, "recentSessionsPerProject">,
+): boolean {
+  return Boolean(
+    cached && summary.lastActivity !== null && summary.sessionCount !== null &&
+      cached.lastActivity === summary.lastActivity &&
+      cached.sessionCount === summary.sessionCount &&
+      cached.scopesKey === projectScopesKey(summary) &&
+      cached.recentLimit === settings.recentSessionsPerProject,
+  );
+}
+
+export function hydrationStepKey(step: HydrationStep): string {
+  return step.kind === "task-sessions"
+    ? `task-sessions:${step.taskID}`
+    : step.kind === "project-sessions"
+    ? `project-sessions:${step.directory}:${step.limit}`
+    : `project-tasks:${step.directory}:${step.cursor ?? ""}:${step.limit}`;
+}
+
+function sessionsStamp(
+  summary: ProjectSummary,
+  settings: HydrationSettings,
+): string {
+  return JSON.stringify([
+    summary.lastActivity,
+    summary.sessionCount,
+    projectScopesKey(summary),
+    settings.recentSessionsPerProject,
+  ]);
+}
+
+function projectsByActivity(
+  summaries: Readonly<Record<string, ProjectSummary>>,
+): ProjectSummary[] {
+  return Object.values(summaries).sort((a, b) => {
+    const la = a.lastActivity ?? -1;
+    const lb = b.lastActivity ?? -1;
+    if (la !== lb) return lb - la;
+    return a.directory < b.directory ? -1 : a.directory > b.directory ? 1 : 0;
+  });
+}
+
+/** D148 priority: current open tasks -> other recent sessions (lastActivity DESC) -> remaining task pages. */
+export function planNextHydrationStep(
+  input: HydrationPlanInput,
+): HydrationStep | null {
+  const { currentDirectory, summaries, tasks, cached, settings } = input;
+  const currentSummary = currentDirectory
+    ? summaries[currentDirectory]
+    : undefined;
+  const currentScopes = currentDirectory
+    ? new Set(currentSummary?.scopes ?? [currentDirectory])
+    : undefined;
+
+  // 1. Other open tasks in current project whose sessions have not been loaded.
+  if (currentDirectory && currentScopes) {
+    const projectCache = cached(currentDirectory);
+    const openTasks = tasks
+      .filter((t) =>
+        !t.closed && t.sessions.length > 0 && currentScopes.has(t.directory)
+      )
+      .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+    for (const task of openTasks) {
+      if (
+        input.hydratedTaskSessions?.has(task.id) ||
+        projectCache?.taskSessions?.[task.id] !== undefined
+      ) continue;
+      const step: HydrationStep = {
+        kind: "task-sessions",
+        directory: currentDirectory,
+        taskID: task.id,
+      };
+      if (hydrationStepKey(step) !== input.inFlightKey) return step;
+    }
+  }
+
+  const ordered = projectsByActivity(summaries);
+
+  // 2. Other projects' recent sessions by lastActivity DESC.
+  for (const summary of ordered) {
+    if (summary.directory === currentDirectory) continue;
+    const entry = cached(summary.directory);
+    if (isProjectSessionsFresh(entry, summary, settings)) continue;
+    if (
+      input.attemptedSessions?.get(summary.directory) ===
+        sessionsStamp(summary, settings)
+    ) continue;
+    const step: HydrationStep = {
+      kind: "project-sessions",
+      directory: summary.directory,
+      limit: settings.recentSessionsPerProject,
+    };
+    if (hydrationStepKey(step) !== input.inFlightKey) return step;
+  }
+
+  // 3. Remaining task pages (current project first, then other projects by lastActivity DESC).
+  const taskOrder = currentSummary
+    ? [
+      currentSummary,
+      ...ordered.filter((s) => s.directory !== currentDirectory),
+    ]
+    : ordered;
+  for (const summary of taskOrder) {
+    const entry = cached(summary.directory);
+    if (isProjectTasksFresh(entry, summary, settings)) continue;
+    const sameVersion = entry &&
+      entry.taskVersion === (summary.taskVersion ?? 0) &&
+      entry.tasksPageSize === settings.tasksPageSize;
+    const step: HydrationStep = {
+      kind: "project-tasks",
+      directory: summary.directory,
+      cursor: sameVersion ? (entry.tasksCursor ?? undefined) : undefined,
+      limit: settings.tasksPageSize,
+    };
+    if (hydrationStepKey(step) !== input.inFlightKey) return step;
+  }
+
+  return null;
+}
+
+export class MetadataHydrator {
+  readonly #cache: LocalCache;
+  readonly #rpc: HydrationRpc;
+  readonly #callbacks: Pick<
+    MetadataHydratorOptions,
+    "onProjectTasks" | "onTaskSessions" | "onProjectSessions"
+  >;
+  #settings: HydrationSettings;
+  #currentDirectory: string | undefined;
+  #summaries: Record<string, ProjectSummary> = {};
+  #tasks: TaskRecord[] = [];
+  #hydratedTaskSessions = new Set<string>();
+  #attemptedSessions = new Map<string, string>();
+  #inFlight: { key: string; promise: Promise<void> } | undefined;
+  #controller = new AbortController();
+  #stopped = false;
+  #loadedProjects = new Set<string>();
+
+  constructor(options: MetadataHydratorOptions) {
+    this.#cache = options.cache;
+    this.#rpc = options.rpc;
+    this.#settings = options.settings ?? DEFAULT_HYDRATION_SETTINGS;
+    this.#callbacks = {
+      onProjectTasks: options.onProjectTasks,
+      onTaskSessions: options.onTaskSessions,
+      onProjectSessions: options.onProjectSessions,
+    };
+  }
+
+  get inFlightKey(): string | undefined {
+    return this.#inFlight?.key;
+  }
+
+  setSettings(settings: HydrationSettings): void {
+    this.#settings = settings;
+    this.#schedule();
+  }
+
+  setCurrentDirectory(directory: string | undefined): void {
+    if (this.#currentDirectory === directory) return;
+    this.#currentDirectory = directory;
+    this.#schedule();
+  }
+
+  sync(state: {
+    summaries?: Readonly<Record<string, ProjectSummary>>;
+    tasks?: readonly TaskRecord[];
+    currentDirectory?: string;
+  }): void {
+    if (state.summaries) this.#summaries = { ...state.summaries };
+    if (state.tasks) this.#tasks = [...state.tasks];
+    if ("currentDirectory" in state) {
+      this.#currentDirectory = state.currentDirectory;
+    }
+    this.#schedule();
+  }
+
+  reset(): void {
+    this.#hydratedTaskSessions.clear();
+    this.#attemptedSessions.clear();
+    this.#loadedProjects.clear();
+  }
+
+  /** Wait until no background hydration step is in flight (useful in tests). */
+  async drain(): Promise<void> {
+    while (this.#inFlight) await this.#inFlight.promise;
+  }
+
+  stop(): void {
+    if (this.#stopped) return;
+    this.#stopped = true;
+    this.#controller.abort();
+  }
+
+  #schedule(): void {
+    if (this.#stopped || this.#inFlight) return;
+    const step = this.#nextStep();
+    if (!step) return;
+    const key = hydrationStepKey(step);
+    const promise = this.#run(step).finally(() => {
+      if (this.#inFlight?.key === key) this.#inFlight = undefined;
+      if (!this.#stopped) this.#schedule();
+    });
+    this.#inFlight = { key, promise };
+  }
+
+  #nextStep(): HydrationStep | null {
+    return planNextHydrationStep({
+      currentDirectory: this.#currentDirectory,
+      summaries: this.#summaries,
+      tasks: this.#tasks,
+      cached: (dir) => this.#cache.project(dir),
+      settings: this.#settings,
+      hydratedTaskSessions: this.#hydratedTaskSessions,
+      attemptedSessions: this.#attemptedSessions,
+      inFlightKey: this.#inFlight?.key,
+    });
+  }
+
+  async #ensureLoaded(directory: string): Promise<CachedProject | undefined> {
+    if (!this.#loadedProjects.has(directory)) {
+      this.#loadedProjects.add(directory);
+      return await this.#cache.loadProject(directory);
+    }
+    return this.#cache.project(directory);
+  }
+
+  async #run(step: HydrationStep): Promise<void> {
+    const signal = this.#controller.signal;
+    if (signal.aborted) return;
+    try {
+      const existing = await this.#ensureLoaded(step.directory);
+      const summary = this.#summaries[step.directory];
+      if (!summary || signal.aborted) return;
+
+      if (step.kind === "task-sessions") {
+        if (existing?.taskSessions?.[step.taskID] !== undefined) {
+          this.#hydratedTaskSessions.add(step.taskID);
+          return;
+        }
+        const sessions = await this.#rpc.taskSessions(step.taskID, signal);
+        if (signal.aborted) return;
+        this.#hydratedTaskSessions.add(step.taskID);
+        await this.#savePatch(step.directory, summary, existing, {
+          taskSessions: {
+            ...existing?.taskSessions,
+            [step.taskID]: sessions,
+          },
+        });
+        this.#callbacks.onTaskSessions?.(step.directory, step.taskID, sessions);
+      } else if (step.kind === "project-sessions") {
+        if (isProjectSessionsFresh(existing, summary, this.#settings)) return;
+        const stamp = sessionsStamp(summary, this.#settings);
+        this.#attemptedSessions.set(step.directory, stamp);
+        const page = await this.#rpc.projectSessions(
+          step.directory,
+          step.limit,
+          signal,
+        );
+        if (signal.aborted) return;
+        await this.#savePatch(step.directory, summary, existing, {
+          recentSessions: page.items,
+          lastActivity: summary.lastActivity,
+          sessionCount: summary.sessionCount,
+          scopesKey: projectScopesKey(summary),
+          recentLimit: step.limit,
+        });
+        this.#callbacks.onProjectSessions?.(step.directory, page.items);
+      } else {
+        if (isProjectTasksFresh(existing, summary, this.#settings)) return;
+        const page = await this.#rpc.projectTasks(
+          step.directory,
+          step.cursor,
+          step.limit,
+          signal,
+        );
+        if (signal.aborted) return;
+        const version = summary.taskVersion ?? 0;
+        const continuing = existing && existing.taskVersion === version &&
+          existing.tasksPageSize === step.limit && step.cursor !== undefined;
+        const merged = continuing ? [...existing.tasks] : [];
+        const byID = new Map(merged.map((t) => [t.id, t]));
+        for (const task of page) byID.set(task.id, task);
+        const tasks = [...byID.values()].sort((a, b) =>
+          a.order - b.order || a.id.localeCompare(b.id)
+        );
+        const complete = page.length < step.limit;
+        const nextCursor = !complete && page.length > 0
+          ? encodeTaskCursor(page[page.length - 1])
+          : null;
+        await this.#savePatch(step.directory, summary, existing, {
+          tasks,
+          taskVersion: version,
+          tasksPageSize: step.limit,
+          tasksComplete: complete,
+          tasksCursor: nextCursor,
+        });
+        this.#callbacks.onProjectTasks?.(step.directory, tasks);
+      }
+    } catch {
+      // Background metadata hydration is best-effort and never surfaces notices.
+    }
+  }
+
+  async #savePatch(
+    directory: string,
+    summary: ProjectSummary,
+    existing: CachedProject | undefined,
+    patch: Partial<CachedProject>,
+  ): Promise<void> {
+    await this.#cache.saveProject({
+      directory,
+      tasks: existing?.tasks ?? [],
+      recentSessions: existing?.recentSessions ?? [],
+      ...(existing?.taskSessions
+        ? { taskSessions: existing.taskSessions }
+        : {}),
+      taskVersion: existing?.taskVersion ?? -1,
+      tasksPageSize: existing?.tasksPageSize ?? 0,
+      tasksComplete: existing?.tasksComplete ?? false,
+      tasksCursor: existing?.tasksCursor ?? null,
+      lastActivity: existing?.lastActivity ?? null,
+      sessionCount: existing?.sessionCount ?? null,
+      scopesKey: existing?.scopesKey ?? projectScopesKey(summary),
+      recentLimit: existing?.recentLimit ?? 0,
+      ...patch,
+    });
+  }
+}

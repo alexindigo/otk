@@ -438,6 +438,30 @@ export class V2Client {
     }
   }
   /** Native wait is a read-only POST; it must outlive finite-read deadlines. */
+  async waitBoundaryIdle(
+    sessionID: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    this.#checkConnection();
+    signal?.throwIfAborted();
+    try {
+      await this.#own(this.#effects.run(
+        { dispatched: false, observation: true },
+        () => this.#api.experimental.session.wait({ sessionID }, { signal }),
+      ));
+    } catch (cause) {
+      if (this.#generationLost()) {
+        throw new OperationFailure(
+          "unavailable",
+          "native.unavailable",
+          cause,
+        );
+      }
+      throw cause;
+    }
+    this.#checkConnection();
+    signal?.throwIfAborted();
+  }
   async settled(
     sessionID: string,
     operation?: NativeEffect,

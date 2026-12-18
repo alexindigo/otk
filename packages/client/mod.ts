@@ -119,9 +119,15 @@ export * from "./prompt-view.ts";
 export * from "./send-outcome.ts";
 export { projectGroup } from "./inbox.ts";
 export {
+  applyAuthoritativeHeldPreview,
+  type CachedPreviewMergePlan,
   createTranscript,
+  newestCommittedWindow,
+  planCachedPreviewMerge,
+  shouldJoinNewestRead,
   type TranscriptOwner,
   type TranscriptState,
+  type TranscriptSyncState,
 } from "./transcript.ts";
 export * from "./transcripts.ts";
 export * from "./transcript-projection.ts";
@@ -221,6 +227,8 @@ export * from "./notification-presentation.ts";
 export * from "./notification-policy.ts";
 export * from "./notification-triggers.ts";
 export * from "./inbox.ts";
+export * from "./local-cache.ts";
+export * from "./metadata-hydrator.ts";
 export { createLiveClock, observeLiveSeconds, observeTime } from "./clock.ts";
 export { sidebarTimer, type SidebarTiming } from "./sidebar-timer.ts";
 export * from "./tabs.ts";

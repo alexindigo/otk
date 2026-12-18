@@ -1,0 +1,498 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import type {
+  Message,
+  ProgramsFrame,
+  ProjectOrderFrame,
+  ProjectRecord,
+  ProjectSummary,
+  SessionStructure,
+  TaskRecord,
+} from "@otk/protocol";
+import {
+  browserStorage,
+  hasBrowserDatabase,
+  openBrowserDatabase,
+  tryStorageOperation,
+} from "./browser-storage.ts";
+
+export const LOCAL_CACHE_DB = "otk.cache.v1";
+export const MAX_CACHED_TRANSCRIPT_ITEMS = 50;
+export const MAX_CACHED_TRANSCRIPT_SESSIONS = 32;
+export const MAX_CACHED_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
+const PRINCIPAL_PREFIX = "otk.cache.principal.v1:";
+type StoreName = "sidebar" | "transcripts";
+
+export interface CachedRoster {
+  programs?: ProgramsFrame;
+  projects: ProjectRecord[];
+  summaries: Record<string, ProjectSummary>;
+  projectOrder?: ProjectOrderFrame;
+  attentionWatermark?: number;
+  savedAt: number;
+}
+export interface CachedProject {
+  directory: string;
+  tasks: TaskRecord[];
+  recentSessions: SessionStructure[];
+  taskSessions?: Record<string, SessionStructure[]>;
+  taskVersion: number;
+  tasksPageSize: number;
+  tasksComplete: boolean;
+  tasksCursor: string | null;
+  lastActivity: number | null;
+  sessionCount: number | null;
+  scopesKey: string;
+  recentLimit: number;
+  savedAt: number;
+}
+export interface CachedTranscript {
+  sessionID: string;
+  items: Message[];
+  bytes: number;
+  viewedAt: number;
+}
+export interface TranscriptLruEntry {
+  key: string;
+  bytes: number;
+  viewedAt: number;
+}
+export interface LocalCacheStorage {
+  get<T>(store: StoreName, key: readonly string[]): Promise<T | undefined>;
+  put(store: StoreName, key: readonly string[], value: unknown): Promise<void>;
+  del(store: StoreName, key: readonly string[]): Promise<void>;
+  listTranscriptMeta(
+    serverOrigin: string,
+    principal: string,
+  ): Promise<TranscriptLruEntry[]>;
+  close?(): void;
+}
+export interface LocalCacheOptions {
+  storage?: LocalCacheStorage;
+  principalStore?: Pick<Storage, "getItem" | "setItem">;
+  now?: () => number;
+  maxTranscriptSessions?: number;
+  maxTranscriptBytes?: number;
+}
+
+export function estimateTranscriptBytes(items: readonly Message[]): number {
+  return new TextEncoder().encode(JSON.stringify(items)).byteLength;
+}
+
+/** Choose oldest-viewed transcript keys to evict to stay within both limits. */
+export function selectTranscriptEvictions(
+  entries: readonly TranscriptLruEntry[],
+  maxSessions = MAX_CACHED_TRANSCRIPT_SESSIONS,
+  maxBytes = MAX_CACHED_TRANSCRIPT_BYTES,
+): string[] {
+  const ordered = [...entries].sort((a, b) =>
+    a.viewedAt - b.viewedAt || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)
+  );
+  let totalBytes = ordered.reduce((sum, e) => sum + e.bytes, 0);
+  let count = ordered.length;
+  const evicted: string[] = [];
+  for (const entry of ordered) {
+    if (count <= maxSessions && totalBytes <= maxBytes) break;
+    evicted.push(entry.key);
+    count--;
+    totalBytes -= entry.bytes;
+  }
+  return evicted;
+}
+
+/** Merge roster without pruning while any instance has historyPending: true. */
+export function mergeUpsertOnlyRoster(
+  existing: CachedRoster | undefined,
+  incoming: CachedRoster,
+): CachedRoster {
+  if (!existing) return incoming;
+  const projects = new Map(existing.projects.map((p) => [p.directory, p]));
+  for (const p of incoming.projects) projects.set(p.directory, p);
+  return {
+    programs: incoming.programs ?? existing.programs,
+    projects: [...projects.values()],
+    summaries: { ...existing.summaries, ...incoming.summaries },
+    projectOrder: incoming.projectOrder ?? existing.projectOrder,
+    attentionWatermark: incoming.attentionWatermark ??
+      existing.attentionWatermark,
+    savedAt: incoming.savedAt,
+  };
+}
+
+/** Merge project metadata without pruning tasks/sessions while historyPending. */
+export function mergeUpsertOnlyProject(
+  existing: CachedProject | undefined,
+  incoming: CachedProject,
+): CachedProject {
+  if (!existing) return incoming;
+  const tasks = new Map(existing.tasks.map((t) => [t.id, t]));
+  for (const t of incoming.tasks) tasks.set(t.id, t);
+  const sessions = new Map(existing.recentSessions.map((s) => [s.id, s]));
+  for (const s of incoming.recentSessions) sessions.set(s.id, s);
+  const taskSessions = existing.taskSessions || incoming.taskSessions
+    ? { ...existing.taskSessions, ...incoming.taskSessions }
+    : undefined;
+  return {
+    ...incoming,
+    tasks: [...tasks.values()].sort((a, b) =>
+      a.order - b.order || a.id.localeCompare(b.id)
+    ),
+    recentSessions: [...sessions.values()],
+    ...(taskSessions ? { taskSessions } : {}),
+  };
+}
+
+const noopStorage: LocalCacheStorage = {
+  get: () => Promise.resolve(undefined),
+  put: () => Promise.resolve(),
+  del: () => Promise.resolve(),
+  listTranscriptMeta: () => Promise.resolve([]),
+};
+
+export function createMemoryCacheStorage(): LocalCacheStorage {
+  const stores: Record<StoreName, Map<string, unknown>> = {
+    sidebar: new Map(),
+    transcripts: new Map(),
+  };
+  return {
+    get: <T>(s: StoreName, k: readonly string[]) =>
+      Promise.resolve(
+        structuredClone(stores[s].get(JSON.stringify(k))) as T | undefined,
+      ),
+    put: (s, k, v) => {
+      stores[s].set(JSON.stringify(k), structuredClone(v));
+      return Promise.resolve();
+    },
+    del: (s, k) => {
+      stores[s].delete(JSON.stringify(k));
+      return Promise.resolve();
+    },
+    listTranscriptMeta: (origin, principal) => {
+      const out: TranscriptLruEntry[] = [];
+      for (const [raw, value] of stores.transcripts) {
+        const [srv, user, id] = JSON.parse(raw) as string[];
+        if (srv === origin && user === principal) {
+          const entry = value as CachedTranscript;
+          out.push({ key: id, bytes: entry.bytes, viewedAt: entry.viewedAt });
+        }
+      }
+      return Promise.resolve(out);
+    },
+  };
+}
+
+function createIndexedDbStorage(): LocalCacheStorage {
+  if (!hasBrowserDatabase()) return noopStorage;
+  let opening: Promise<IDBDatabase> | undefined;
+  const open = () =>
+    opening ??= openBrowserDatabase(LOCAL_CACHE_DB, 1, (db) => {
+      if (!db.objectStoreNames.contains("sidebar")) {
+        db.createObjectStore("sidebar");
+      }
+      if (!db.objectStoreNames.contains("transcripts")) {
+        const store = db.createObjectStore("transcripts");
+        store.createIndex("byViewed", "viewedAt", { unique: false });
+      }
+    }).then((db) => {
+      const retire = () => {
+        opening = undefined;
+        db.close();
+      };
+      db.onversionchange = db.onclose = retire;
+      return db;
+    }, (error) => {
+      opening = undefined;
+      throw error;
+    });
+  const tx = async <T>(
+    name: StoreName,
+    mode: IDBTransactionMode,
+    work: (store: IDBObjectStore, set: (v: T) => void) => void,
+    fallback: T,
+  ): Promise<T> => {
+    try {
+      const db = await open();
+      return await new Promise<T>((resolve, reject) => {
+        const t = db.transaction(name, mode);
+        let value = fallback;
+        t.oncomplete = () => resolve(value);
+        t.onabort = () => reject(t.error ?? new Error("Local cache aborted"));
+        work(t.objectStore(name), (v) => value = v);
+      });
+    } catch {
+      return fallback;
+    }
+  };
+  return {
+    get: <T>(s: StoreName, k: readonly string[]) =>
+      tx<T | undefined>(s, "readonly", (st, set) => {
+        const r = st.get([...k]);
+        r.onsuccess = () => set(r.result as T | undefined);
+      }, undefined),
+    put: (s, k, v) =>
+      tx<void>(s, "readwrite", (st) => {
+        st.put(v, [...k]);
+      }, undefined),
+    del: (s, k) =>
+      tx<void>(s, "readwrite", (st) => {
+        st.delete([...k]);
+      }, undefined),
+    listTranscriptMeta: (origin, principal) =>
+      tx<TranscriptLruEntry[]>("transcripts", "readonly", (st, set) => {
+        const out: TranscriptLruEntry[] = [];
+        const range = IDBKeyRange.bound(
+          [origin, principal, ""],
+          [origin, principal, "\uffff"],
+        );
+        const r = st.openCursor(range);
+        r.onsuccess = () => {
+          const cur = r.result;
+          if (!cur) return set(out);
+          const val = cur.value as CachedTranscript;
+          out.push({
+            key: (cur.primaryKey as string[])[2],
+            bytes: val.bytes,
+            viewedAt: val.viewedAt,
+          });
+          cur.continue();
+        };
+      }, []),
+    close: () => {
+      void opening?.then((db) => db.close()).catch(() => {});
+      opening = undefined;
+    },
+  };
+}
+
+export class LocalCache {
+  readonly #storage: LocalCacheStorage;
+  readonly #principals: Pick<Storage, "getItem" | "setItem"> | null;
+  readonly #now: () => number;
+  readonly #maxSessions: number;
+  readonly #maxBytes: number;
+  #principal: string | undefined;
+  #historyPending = false;
+  #roster: CachedRoster | undefined;
+  #projects = new Map<string, CachedProject>();
+  #transcripts = new Map<string, CachedTranscript>();
+
+  constructor(readonly serverOrigin: string, options: LocalCacheOptions = {}) {
+    this.#storage = options.storage ?? createIndexedDbStorage();
+    this.#principals = options.principalStore ?? browserStorage("localStorage");
+    this.#now = options.now ?? (() => Date.now());
+    this.#maxSessions = options.maxTranscriptSessions ??
+      MAX_CACHED_TRANSCRIPT_SESSIONS;
+    this.#maxBytes = options.maxTranscriptBytes ?? MAX_CACHED_TRANSCRIPT_BYTES;
+    const saved = this.#principals &&
+      tryStorageOperation(
+        () => this.#principals!.getItem(`${PRINCIPAL_PREFIX}${serverOrigin}`),
+        "localStorage",
+      );
+    this.#principal = saved || undefined;
+  }
+
+  get principal(): string | undefined {
+    return this.#principal;
+  }
+  get historyPending(): boolean {
+    return this.#historyPending;
+  }
+  get roster(): CachedRoster | undefined {
+    return this.#roster;
+  }
+  project(directory: string): CachedProject | undefined {
+    return this.#projects.get(directory);
+  }
+  transcript(sessionID: string): CachedTranscript | undefined {
+    const hit = this.#transcripts.get(sessionID);
+    if (hit) hit.viewedAt = this.#now();
+    return hit;
+  }
+  setHistoryPending(pending: boolean): void {
+    this.#historyPending = pending;
+  }
+
+  /** Update active principal; returns true when namespace switched and memory cleared. */
+  setPrincipal(next: string): boolean {
+    const switched = this.#principal !== undefined && this.#principal !== next;
+    if (switched) {
+      this.#roster = undefined;
+      this.#projects.clear();
+      this.#transcripts.clear();
+    }
+    this.#principal = next;
+    if (this.#principals) {
+      tryStorageOperation(
+        () =>
+          this.#principals!.setItem(
+            `${PRINCIPAL_PREFIX}${this.serverOrigin}`,
+            next,
+          ),
+        "localStorage",
+      );
+    }
+    return switched;
+  }
+
+  async loadRoster(): Promise<CachedRoster | undefined> {
+    if (!this.#principal) return undefined;
+    const value = await this.#storage.get<CachedRoster>("sidebar", [
+      this.serverOrigin,
+      this.#principal,
+      "roster",
+      "main",
+    ]);
+    if (value) this.#roster = value;
+    return value;
+  }
+
+  async saveRoster(
+    roster: Omit<CachedRoster, "savedAt"> & { savedAt?: number },
+  ): Promise<void> {
+    if (!this.#principal) return;
+    const incoming: CachedRoster = {
+      ...roster,
+      savedAt: roster.savedAt ?? this.#now(),
+    };
+    const next = this.#historyPending
+      ? mergeUpsertOnlyRoster(this.#roster, incoming)
+      : incoming;
+    this.#roster = next;
+    await this.#storage.put(
+      "sidebar",
+      [this.serverOrigin, this.#principal, "roster", "main"],
+      next,
+    );
+  }
+
+  async loadProject(directory: string): Promise<CachedProject | undefined> {
+    if (!this.#principal) return undefined;
+    const hit = this.#projects.get(directory);
+    if (hit) return hit;
+    const value = await this.#storage.get<CachedProject>("sidebar", [
+      this.serverOrigin,
+      this.#principal,
+      "project",
+      directory,
+    ]);
+    if (value) this.#projects.set(directory, value);
+    return value;
+  }
+
+  async saveProject(
+    project: Omit<CachedProject, "savedAt"> & { savedAt?: number },
+  ): Promise<void> {
+    if (!this.#principal) return;
+    const incoming: CachedProject = {
+      ...project,
+      savedAt: project.savedAt ?? this.#now(),
+    };
+    const next = this.#historyPending
+      ? mergeUpsertOnlyProject(this.#projects.get(project.directory), incoming)
+      : incoming;
+    this.#projects.set(project.directory, next);
+    await this.#storage.put(
+      "sidebar",
+      [this.serverOrigin, this.#principal, "project", project.directory],
+      next,
+    );
+  }
+
+  async deleteProject(directory: string): Promise<void> {
+    if (!this.#principal || this.#historyPending) return;
+    this.#projects.delete(directory);
+    await this.#storage.del("sidebar", [
+      this.serverOrigin,
+      this.#principal,
+      "project",
+      directory,
+    ]);
+  }
+
+  async loadTranscript(
+    sessionID: string,
+  ): Promise<CachedTranscript | undefined> {
+    if (!this.#principal) return undefined;
+    const hit = this.#transcripts.get(sessionID);
+    if (hit) return hit;
+    const value = await this.#storage.get<CachedTranscript>("transcripts", [
+      this.serverOrigin,
+      this.#principal,
+      sessionID,
+    ]);
+    if (value) this.#transcripts.set(sessionID, value);
+    return value;
+  }
+
+  async saveTranscript(
+    sessionID: string,
+    items: readonly Message[],
+  ): Promise<void> {
+    if (!this.#principal) return;
+    const bounded = items.length > MAX_CACHED_TRANSCRIPT_ITEMS
+      ? items.slice(-MAX_CACHED_TRANSCRIPT_ITEMS)
+      : [...items];
+    const entry: CachedTranscript = {
+      sessionID,
+      items: bounded,
+      bytes: estimateTranscriptBytes(bounded),
+      viewedAt: this.#now(),
+    };
+    this.#transcripts.set(sessionID, entry);
+    if (!this.#historyPending) {
+      const memMeta: TranscriptLruEntry[] = [...this.#transcripts.values()].map(
+        (item) => ({
+          key: item.sessionID,
+          bytes: item.bytes,
+          viewedAt: item.viewedAt,
+        }),
+      );
+      for (
+        const victim of selectTranscriptEvictions(
+          memMeta,
+          this.#maxSessions,
+          this.#maxBytes,
+        )
+      ) {
+        this.#transcripts.delete(victim);
+      }
+    }
+    await this.#storage.put(
+      "transcripts",
+      [this.serverOrigin, this.#principal, sessionID],
+      entry,
+    );
+    if (this.#historyPending) return;
+    const meta = await this.#storage.listTranscriptMeta(
+      this.serverOrigin,
+      this.#principal,
+    );
+    for (
+      const victim of selectTranscriptEvictions(
+        meta,
+        this.#maxSessions,
+        this.#maxBytes,
+      )
+    ) {
+      this.#transcripts.delete(victim);
+      await this.#storage.del("transcripts", [
+        this.serverOrigin,
+        this.#principal,
+        victim,
+      ]);
+    }
+  }
+
+  async deleteTranscript(sessionID: string): Promise<void> {
+    this.#transcripts.delete(sessionID);
+    if (!this.#principal || this.#historyPending) return;
+    await this.#storage.del("transcripts", [
+      this.serverOrigin,
+      this.#principal,
+      sessionID,
+    ]);
+  }
+
+  close(): void {
+    this.#storage.close?.();
+  }
+}

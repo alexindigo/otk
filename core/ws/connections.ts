@@ -23,6 +23,7 @@ import type {
   ContentOp,
   HarnessInstance,
   HarnessState,
+  HydrationSettings,
   IndexEntry,
   MessagePolicy,
   Preferences,
@@ -116,6 +117,7 @@ export interface ConnectionRequests {
   requested?: () => void;
   phase?: StartupPhase;
   attachments?: import("@otk/protocol").AttachmentPolicy;
+  hydrationSettings?: HydrationSettings;
   projectOrder?: {
     readonly revision: number;
     frame(user: string): ProjectOrderFrame;
@@ -131,7 +133,10 @@ export class Connections {
   readonly contentDelivery = new ContentDeliveryDiagnostics("fanout");
   #connections = new Set<Connection>();
   #counts = new Map<string, number>();
-  #bound = new Map<string, HarnessCore>();
+  #bound = new Map<
+    string,
+    Pick<HarnessCore, "subscriptions" | "resumeTranscript">
+  >();
   #paintWitnesses = new Set<string>();
   /** Last-subscriber transport handover; explicit unsubscribe is immediate. */
   #handovers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -756,6 +761,20 @@ export class Connections {
           }
           if (welcoming) return;
           if (raw.view !== undefined) c.view = viewLease(object(raw.view));
+          if (raw.attentionWatermark !== undefined) {
+            if (
+              !Number.isSafeInteger(raw.attentionWatermark) ||
+              Number(raw.attentionWatermark) < 0
+            ) {
+              throw new HarnessError("params", "Invalid attention watermark");
+            }
+            if (c.view.attentionWatermark === undefined) {
+              c.view = {
+                ...c.view,
+                attentionWatermark: Number(raw.attentionWatermark),
+              };
+            }
+          }
           welcoming = true;
           socketHeartbeat = controlHeartbeat && frame.socketHeartbeat === true;
           if (socketHeartbeat) clearTimeout(silenceDeadline);
@@ -779,6 +798,9 @@ export class Connections {
             ...(inbox.credited ? { inboxFlow: true } : {}),
             ...(c.transcriptResume ? { transcriptResume: true } : {}),
             messages: this.messages,
+            ...(this.requests.hydrationSettings
+              ? { hydrationSettings: this.requests.hydrationSettings }
+              : {}),
             ...(registry
               ? {
                 roster: {

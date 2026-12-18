@@ -38,7 +38,10 @@ import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { cfg, fixture } from "../../support/config.ts";
 import { ManualClock } from "../../support/manual-clock.ts";
 import { bounded, test } from "../../support/resources.ts";
-import { testPublication } from "../../support/transcript-publication.ts";
+import {
+  testPublication,
+  withTestReports,
+} from "../../support/transcript-publication.ts";
 
 const root = "tstv1-main";
 const task = taskEntityID("session", root);
@@ -412,8 +415,9 @@ for (const pin of ["1.19.3", "2.2.6"]) {
     );
     const publication = testPublication(settings.messages);
     const adapter = v1
-      ? new OpencodeV1Adapter(settings, publication, fetch, digest)
-      : new OpencodeV2ServerAdapter(
+      ? withTestReports(OpencodeV1Adapter, settings, publication, fetch, digest)
+      : withTestReports(
+        OpencodeV2ServerAdapter,
         {
           serviceFile,
           harness: settings.harness,

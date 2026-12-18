@@ -452,6 +452,96 @@ test("a producer reset reaches only its admitted transcript subscriptions", asyn
   }
 });
 
+for (const preferred of ["assigned", "closed", "unassigned", undefined]) {
+  test(`project default uses retained task ownership with ${preferred ?? "no"} memory`, async function taskOwnedProjectDefault() {
+    const config = await settings();
+    const directory = "/repo", tree = "/tree";
+    const assigned = { ...row("assigned", 1), directory: tree };
+    const closed = { ...row("closed", 3), directory };
+    const unassigned = { ...row("unassigned", 4), directory: tree };
+    const local = { ...row("local", 2), directory };
+    const rows = [assigned, closed, unassigned, local];
+    const host = backend("host", rows);
+    const instances = new InstanceRegistry(
+      { id: "host", kind: "fixture" },
+      host.harness,
+    );
+    const app = await startApplication(config, instances, config.state.path);
+    let client: WsClient | undefined;
+    try {
+      app.index.projectSeeds([directory, tree].map((leafDirectory) => ({
+        directory: leafDirectory,
+        sessionCount: 1,
+        lastActivity: 1,
+        authority: "current" as const,
+        topology: {
+          repoID: assigned.projectID,
+          canonicalRoot: directory,
+          leafDirectory,
+          ...(leafDirectory === tree ? { parentDirectory: directory } : {}),
+        },
+      })));
+      host.sink.indexReset(rows);
+      client = await socket(app.server.addr.port);
+      await client.rpc("tasks.create", {
+        directory,
+        name: "Task on the main checkout",
+        sessions: [assigned.id, closed.id],
+      });
+      for (const { id: sessionID } of [assigned, closed, unassigned]) {
+        await client.rpc("sessions.opened", { sessionID, opened: true });
+      }
+      await client.rpc("sessions.opened", {
+        sessionID: closed.id,
+        opened: false,
+      });
+      host.calls.length = 0;
+      assertEquals(
+        await client.rpc("navigation.default", {
+          directory,
+          ...(preferred ? { preferred: id(preferred) } : {}),
+        }),
+        {
+          destination: assigned.id,
+          ...(preferred && {
+            remembered: preferred === "assigned"
+              ? "selected"
+              : preferred === "closed"
+              ? "closed"
+              : "outOfProject",
+          }),
+        },
+      );
+      assertEquals(
+        host.calls,
+        preferred ? [["identities", id(preferred)]] : [],
+      );
+      assertEquals(
+        app.index.hierarchy.node(assigned.id)?.projectDirectory,
+        tree,
+      );
+      if (preferred === undefined) {
+        const destination = () =>
+          client!.rpc("navigation.default", { directory });
+        await client.rpc("sessions.opened", {
+          sessionID: local.id,
+          opened: true,
+        });
+        assertEquals(await destination(), { destination: local.id });
+        await client.rpc("tasks.create", {
+          directory: tree,
+          name: "Task on the worktree",
+          sessions: [local.id],
+        });
+        assertEquals(await destination(), { destination: local.id });
+      }
+    } finally {
+      client?.close();
+      await app.stop();
+    }
+  });
+}
+
 test("session reads partition by owner, preserve request order and never probe unknown IDs", async () => {
   const config = await settings();
   const root = row("b", 3),

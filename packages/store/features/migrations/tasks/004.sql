@@ -1,0 +1,4 @@
+CREATE TABLE task_versions (
+  directory TEXT PRIMARY KEY NOT NULL,
+  version INTEGER NOT NULL
+) WITHOUT ROWID;

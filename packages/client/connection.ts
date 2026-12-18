@@ -3,6 +3,8 @@ import { browserStorage, tryStorageOperation } from "./browser-storage.ts";
 import {
   clientRequestPolicyFrom,
   createRequestMetadata,
+  DEFAULT_HYDRATION_SETTINGS,
+  hydrationSettingsFrom,
   instanceLabel,
   messagePolicy,
   PROTOCOL_VERSION,
@@ -12,6 +14,7 @@ import type {
   ClientFrame,
   ClientRequestPolicy,
   HarnessRoster,
+  HydrationSettings,
   MessagePolicy,
   RequestControl,
   ServerFrame,
@@ -292,6 +295,7 @@ export class SidecarConnection {
     this.sink.harnesses?.(value);
   }
   #messages?: MessagePolicy;
+  #hydrationSettings: HydrationSettings = DEFAULT_HYDRATION_SETTINGS;
   transcriptReadOutcomes = false;
   #attachments?: import("@otk/protocol").AttachmentPolicy;
   #auth?: AuthStatus;
@@ -407,6 +411,9 @@ export class SidecarConnection {
   }
   get messages(): MessagePolicy | undefined {
     return this.#messages ?? this.options.messages;
+  }
+  get hydrationSettings(): HydrationSettings {
+    return this.#hydrationSettings;
   }
   constructor(
     baseUrl: string,
@@ -657,6 +664,9 @@ export class SidecarConnection {
             ) throw new TypeError();
             harnesses = acceptHarnesses(frame);
             this.#messages = messagePolicy(frame.messages);
+            this.#hydrationSettings = frame.hydrationSettings === undefined
+              ? DEFAULT_HYDRATION_SETTINGS
+              : hydrationSettingsFrom(frame.hydrationSettings);
             this.transcriptReadOutcomes = frame.transcriptReadOutcomes === true;
             this.#attachments = frame.attachments;
             this.#policy = clientRequestPolicyFrom(frame.requests.policy);

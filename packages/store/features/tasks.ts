@@ -13,8 +13,29 @@ export const tasksMigrations: FeatureMigrations = {
   }, {
     version: 3,
     sql: new URL("./migrations/tasks/003.sql", import.meta.url),
+  }, {
+    version: 4,
+    sql: new URL("./migrations/tasks/004.sql", import.meta.url),
   }],
 };
+export function bumpTaskVersion(db: OtkDb, directory: string): number {
+  const dir = key(directory);
+  const row = db.connection.prepare(
+    "INSERT INTO task_versions(directory, version) VALUES(?, 1) ON CONFLICT(directory) DO UPDATE SET version = version + 1 RETURNING version",
+  ).get(dir);
+  return Number(row?.version ?? 1);
+}
+export function readTaskVersions(db: OtkDb): Map<string, number> {
+  const versions = new Map<string, number>();
+  for (
+    const row of db.connection.prepare(
+      "SELECT directory, version FROM task_versions",
+    ).all()
+  ) {
+    versions.set(String(row.directory), Number(row.version));
+  }
+  return versions;
+}
 export interface TaskRecord {
   id: string;
   directory: string;
@@ -65,6 +86,15 @@ export class Tasks extends MetadataChanges<TaskChange> {
     return directory === undefined
       ? this.#read("", [])
       : this.#read("WHERE t.directory=?", [key(directory)]);
+  }
+  readTaskVersions(): Map<string, number> {
+    return readTaskVersions(this.db);
+  }
+  taskVersion(directory: string): number {
+    const row = this.db.connection.prepare(
+      "SELECT version FROM task_versions WHERE directory=?",
+    ).get(key(directory));
+    return row ? Number(row.version) : 0;
   }
   get(id: string): TaskRecord {
     const task = this.#read("WHERE t.id=?", [key(id)])[0];
@@ -117,6 +147,7 @@ export class Tasks extends MetadataChanges<TaskChange> {
         "INSERT INTO tasks(id,directory,name,position) SELECT ?,?,?,COALESCE(MAX(position)+1,0) FROM tasks WHERE directory=?",
       ).run(id, directory, name, directory);
       this.#members(id, sessions);
+      bumpTaskVersion(this.db, directory);
       return this.#upsert(this.get(id), scope);
     }, tx);
   }
@@ -128,6 +159,7 @@ export class Tasks extends MetadataChanges<TaskChange> {
         name,
         id,
       );
+      bumpTaskVersion(this.db, previous.directory);
       return this.#upsert({ ...previous, name }, scope);
     }, tx);
   }
@@ -148,6 +180,7 @@ export class Tasks extends MetadataChanges<TaskChange> {
         this.db.connection.prepare(
           "WITH positions AS (SELECT value AS id,CAST(key AS INTEGER) AS position FROM json_each(?)) UPDATE tasks SET position=(SELECT position FROM positions WHERE positions.id=tasks.id) WHERE id IN (SELECT id FROM positions)",
         ).run(JSON.stringify(ids));
+        bumpTaskVersion(this.db, directory);
         this.changed({ upsert: changed, remove: [] }, scope);
       }
       return result;
@@ -165,6 +198,7 @@ export class Tasks extends MetadataChanges<TaskChange> {
         id,
       );
       this.#members(id, sessions);
+      bumpTaskVersion(this.db, previous.directory);
       return this.#upsert({ ...previous, sessions: [...sessions] }, scope);
     }, tx);
   }
@@ -175,7 +209,9 @@ export class Tasks extends MetadataChanges<TaskChange> {
       const result = this.db.connection.prepare(
         "INSERT INTO task_sessions SELECT ?,?,COALESCE(MAX(position)+1,0) FROM task_sessions WHERE task=? ON CONFLICT(task,session) DO NOTHING",
       ).run(id, sessionID, id);
-      return result.changes ? this.#upsert(this.get(id), scope) : previous;
+      if (!result.changes) return previous;
+      bumpTaskVersion(this.db, previous.directory);
+      return this.#upsert(this.get(id), scope);
     }, tx);
   }
   removeSession(id: string, sessionID: string, tx?: StoreWrite): TaskRecord {
@@ -185,7 +221,9 @@ export class Tasks extends MetadataChanges<TaskChange> {
       const result = this.db.connection.prepare(
         "DELETE FROM task_sessions WHERE task=? AND session=?",
       ).run(id, sessionID);
-      return result.changes ? this.#upsert(this.get(id), scope) : previous;
+      if (!result.changes) return previous;
+      bumpTaskVersion(this.db, previous.directory);
+      return this.#upsert(this.get(id), scope);
     }, tx);
   }
   /** Intentional grouping edits only; provider deletion retains membership. */
@@ -197,7 +235,12 @@ export class Tasks extends MetadataChanges<TaskChange> {
         "DELETE FROM task_sessions WHERE session IN (SELECT value FROM json_each(?))",
       ).run(JSON.stringify(sessions));
       const upsert = this.getMany(affected);
-      if (upsert.length) this.changed({ upsert, remove: [] }, scope);
+      if (upsert.length) {
+        for (const directory of new Set(upsert.map((task) => task.directory))) {
+          bumpTaskVersion(this.db, directory);
+        }
+        this.changed({ upsert, remove: [] }, scope);
+      }
       return upsert;
     }, tx);
   }
@@ -208,6 +251,7 @@ export class Tasks extends MetadataChanges<TaskChange> {
       this.db.connection.prepare(
         "INSERT INTO task_visibility(task,close_revision,closed) VALUES(?,1,1) ON CONFLICT(task) DO UPDATE SET closed=1,close_revision=close_revision+1,reopen_session=NULL",
       ).run(id);
+      bumpTaskVersion(this.db, task.directory);
       return this.#upsert(this.get(id), scope);
     }, tx);
   }
@@ -228,7 +272,21 @@ export class Tasks extends MetadataChanges<TaskChange> {
       this.db.connection.prepare(
         "UPDATE task_visibility SET closed=0,reopen_session=? WHERE task=?",
       ).run(key(session), id);
+      bumpTaskVersion(this.db, task.directory);
       return this.#upsert(this.get(id), scope);
+    }, tx);
+  }
+  remove(id: string, tx?: StoreWrite): TaskRecord | undefined {
+    return this.db.write((scope) => {
+      const existing = this.#read("WHERE t.id=?", [key(id)])[0];
+      if (!existing) return undefined;
+      this.db.connection.prepare("DELETE FROM task_sessions WHERE task=?").run(
+        id,
+      );
+      this.db.connection.prepare("DELETE FROM tasks WHERE id=?").run(id);
+      bumpTaskVersion(this.db, existing.directory);
+      this.changed({ upsert: [], remove: [id] }, scope);
+      return existing;
     }, tx);
   }
 }

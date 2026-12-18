@@ -1737,3 +1737,61 @@ Deno.test("stream snapshot publishes removals before the checkpoint and replacem
     ["checkpoint", session],
   ]);
 });
+
+Deno.test("reported compaction deltas publish live without retaining each chunk", function testReportedCompactionDeltas() {
+  const { bridge, stream, publication, ops } = liveFixture();
+  const retained: string[] = [];
+  publication.bindRetention(function record(_id, input) {
+    retained.push(
+      JSON.stringify(
+        Object.getOwnPropertySymbols(input).map(function value(key) {
+          return (input as Record<symbol, unknown>)[key];
+        }),
+      ),
+    );
+  });
+  publication.subscriptions(session, 1);
+  const compaction = (running: boolean, body?: string) => ({
+    id: "compaction:1",
+    role: "context" as const,
+    time: { created: 1 },
+    parts: [{
+      id: "compaction:1:part",
+      kind: "external" as const,
+      name: "compaction",
+      activity: {
+        kindLabel: "Compaction",
+        layout: "boundary",
+        category: "compaction",
+        title: running ? "Compacting context" : "Context compacted",
+        tone: "normal",
+        state: {
+          key: running ? "running" : "completed",
+          label: running ? "running" : "completed",
+          facts: { active: running, terminal: !running },
+        },
+        ...(body === undefined ? {} : { body }),
+      },
+    }],
+  });
+  bridge.transcript({
+    stream,
+    session,
+    upsert: { messages: [compaction(true)] },
+  });
+  for (let n = 0; n < 10; n++) {
+    bridge.transcript({
+      stream,
+      session,
+      upsert: { messages: [compaction(true, `chunk-${n}`)] },
+    });
+  }
+  bridge.transcript({
+    stream,
+    session,
+    upsert: { messages: [compaction(false, "final summary")] },
+  });
+  assertEquals(ops.length, 12);
+  assertEquals(retained.length, 2);
+  assert(retained[1].includes("final summary"));
+});

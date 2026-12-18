@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  isHydrationLimit,
   isSessionID,
+  paginateTasks,
+  parseTaskCursor,
   type RpcParams,
+  type SessionStructure,
   type TaskDestination,
   type TaskProjectionReceipt,
   type TaskRecord,
   type ViewLease,
 } from "@otk/protocol";
-import { HarnessError, isSessionNotFound } from "@otk/harness";
+import {
+  HarnessError,
+  isSessionNotFound,
+  type SessionIdentity,
+} from "@otk/harness";
 import type { RequestRecord, Seen, StoreWrite, Tasks } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import { ExecutionFailure } from "../requests/failures.ts";
@@ -236,17 +244,102 @@ export function registerInboxTasks(
     return values;
   };
   rpc.register("tasks.list", {
-    execution: readExecution((directory: string | undefined) => ({
-      directory,
+    execution: readExecution((p: { directory?: string }) => ({
+      directory: p.directory,
     })),
-    params: (p) =>
-      p.directory === undefined
+    params(p) {
+      const directory = p.directory === undefined
         ? undefined
-        : projectPath(text(p, "directory")!),
-    handler: (ctx, directory) => {
+        : projectPath(text(p, "directory")!);
+      const cursor = text(p, "cursor", true);
+      if (cursor !== undefined && !parseTaskCursor(cursor)) {
+        throw new HarnessError("params", "Expected task list cursor");
+      }
+      let limit: number | undefined;
+      if (p.limit !== undefined) {
+        if (!isHydrationLimit(p.limit)) {
+          throw new HarnessError("params", "Expected task list limit 1..500");
+        }
+        limit = p.limit;
+      }
+      return { directory, cursor, limit };
+    },
+    handler: (ctx, { directory, cursor, limit }) => {
       const selected = ctx.request?.view?.();
       const project = directory ?? (selected && o.directory(selected));
-      return ctx.request && !project ? [] : s.tasks.list(project);
+      if (ctx.request && !project) return [];
+      const tasks = s.tasks.list(project);
+      return cursor === undefined && limit === undefined
+        ? tasks
+        : paginateTasks(tasks, cursor, limit);
+    },
+  });
+  rpc.register("tasks.sessionsList", {
+    execution: readExecution((p: { taskID: string }) => ({
+      resource: p.taskID,
+    })),
+    params: (p) => ({ taskID: text(p, "taskID")! }),
+    handler: async (ctx, { taskID }) => {
+      const task = o.tasks.get(taskID) ?? s.tasks.getMany([taskID])[0];
+      if (!task) return [];
+      const signal = ctx.execution?.signal ?? ctx.request?.signal;
+      const priority = ctx.execution?.admission === "background"
+        ? "background"
+        : "user";
+      const ids = new Set<string>(task.sessions);
+      for (const id of o.index.hierarchy.members(taskID)) ids.add(id);
+      if (!ids.size) return [];
+      const missing = [...ids].filter((id) => !o.index.getMetadata(id));
+      const fetched = new Map<string, SessionIdentity>();
+      if (missing.length) {
+        const read = (keys: readonly string[], abort?: AbortSignal) =>
+          ctx.sessionReads.identities(keys, abort, priority);
+        const rows = await read(missing, signal);
+        await o.index.hierarchy.prepare(rows, read, signal);
+        for (const row of rows) fetched.set(row.id, row);
+      }
+      signal?.throwIfAborted();
+      const result: SessionStructure[] = [];
+      for (const id of ids) {
+        const indexed = o.index.getMetadata(id);
+        if (indexed?.deleted) continue;
+        if (indexed) {
+          result.push({
+            id: indexed.id,
+            directory: indexed.directory,
+            ...(indexed.parentID ? { parentID: indexed.parentID } : {}),
+            title: indexed.title,
+            hierarchy: o.index.hierarchy.node(indexed.id),
+            timeCreated: indexed.timeCreated,
+          });
+          continue;
+        }
+        const identity = fetched.get(id);
+        if (!identity) continue;
+        let title = "";
+        let timeCreated = 0;
+        try {
+          const full = await ctx.sessionReads.getSession(id, signal);
+          title = full.title;
+          timeCreated = full.time.created;
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (
+            !isSessionNotFound(error) &&
+            !(error instanceof ExecutionFailure &&
+              error.failure.code === "session.missing")
+          ) throw error;
+        }
+        result.push({
+          id: identity.id,
+          directory: identity.directory,
+          ...(identity.parentID ? { parentID: identity.parentID } : {}),
+          title,
+          hierarchy: o.index.hierarchy.node(identity.id),
+          timeCreated,
+        });
+      }
+      return result;
     },
   });
   rpc.register("tasks.destination", {

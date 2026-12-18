@@ -5,6 +5,7 @@ import { member, modulePath, ViewSource } from "./state-lint-source.ts";
 import { property } from "./syntax.ts";
 
 const adapter = "packages/client/draft-attachment-db.ts";
+const localCache = "packages/client/local-cache.ts";
 const owner = "packages/client/drafts.ts";
 const storage = "packages/client/browser-storage.ts";
 const choice = "packages/client/project-choice-icon.ts";
@@ -45,7 +46,7 @@ const check = (files: ReadonlyMap<string, string>): string[] => {
         }
       }
       if (
-        path === adapter || path === storage ||
+        path === adapter || path === localCache || path === storage ||
         (!member(node) && node.type !== "Identifier")
       ) {
         continue;

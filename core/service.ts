@@ -16,6 +16,7 @@ import { AuthState } from "./auth/state.ts";
 import type { ServiceConfig } from "./config/schema.ts";
 import { IndexStore } from "./index/store.ts";
 import { OwnershipMap } from "./index/ownership.ts";
+import { qualifyContent } from "./index/session-history.ts";
 import { Connections } from "./ws/connections.ts";
 import type { ConnectionRequests, FrameSource } from "./ws/connections.ts";
 import type { RpcRegistry } from "./ws/registry.ts";
@@ -178,7 +179,10 @@ export function startInstance(
     for (const source of sources) source.content?.(id, event);
     connections.content(
       id,
-      requestHandles?.content(admission, event) ?? event,
+      qualifyContent(
+        instanceID,
+        requestHandles?.content(admission, event) ?? event,
+      ),
       clock,
     );
   };
@@ -450,6 +454,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         policy: clientRequestPolicy(cfg),
         helloms: cfg.connection.helloms,
         attachments: cfg.attachments,
+        hydrationSettings: cfg.hydration,
         requested: options.requested,
         phase: options.phase,
         projectOrder: options.projectOrder,

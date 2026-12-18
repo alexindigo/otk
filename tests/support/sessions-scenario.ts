@@ -443,6 +443,16 @@ export async function sessionsScenario(profile: Profile) {
   }
   if (profile === "contract-sessions-memory") {
     f.add({ ...base, id: "tstv1-remembered", title: "Last session" });
+    // This journey tests a confirmed deletion, not a cold identity gap.
+    const missing = "tstv1-missing";
+    await f.addPublished({ ...base, id: missing, title: "Deleted session" });
+    f.app.index.applyDigest({
+      id: missing,
+      revision: 1,
+      summary: { state: "ready", revision: 1 },
+      turns: { upsert: {}, remove: [] },
+      deleted: { at: 1, how: "provider" },
+    });
     // The fallback is the newest root, independently of a remembered location.
     f.update(base.id, {});
   }

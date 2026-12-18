@@ -3,6 +3,7 @@ import type { DigestPolicy } from "@otk/harness";
 import type {
   AttachmentPolicy,
   ClientRequestPolicy,
+  HydrationSettings,
   LogLevel,
   MessagePolicy,
   RequestPolicy,
@@ -90,6 +91,10 @@ export const SERVICE_SCHEMA: Schema = {
     retryms: "int",
     busyms: "int",
   },
+  hydration: {
+    recentSessionsPerProject: "int",
+    tasksPageSize: "int",
+  },
 };
 export interface ServiceConfig {
   log: { level: LogLevel };
@@ -138,6 +143,7 @@ export interface ServiceConfig {
   };
   digest: DigestPolicy;
   messages: MessagePolicy;
+  hydration: HydrationSettings;
 }
 /** Explicit safe subset; never serialize the service config into welcome/HTTP. */
 export function clientRequestPolicy(

@@ -55,6 +55,15 @@ export function browserStorageNotice(area: StorageArea): string {
     : `Browser storage is unavailable. ${retained}`;
 }
 
+/** Check whether IndexedDB is present without tripping unavailability notices. */
+export function hasBrowserDatabase(): boolean {
+  try {
+    return typeof globalThis.indexedDB !== "undefined";
+  } catch {
+    return false;
+  }
+}
+
 /** The Draft attachment adapter keeps the transaction and keyspace policy. */
 export function openBrowserDatabase(
   name: string,

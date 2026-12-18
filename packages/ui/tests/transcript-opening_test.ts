@@ -2,24 +2,95 @@
 import { assertEquals } from "@std/assert";
 import { transcriptOpeningReady } from "../components/transcript-opening.ts";
 
-Deno.test("addendum 6: a transcript holding only browser-held Sends opens before its history", () => {
-  const held = new Set(["held"]);
-  const ready = (
-    loading: boolean,
-    continuity: string,
-    messageIDs: string[],
-  ) =>
+Deno.test("transcriptOpeningReady opens whenever rows exist or syncState is live", () => {
+  // Painted rows open immediately regardless of syncState, loading, or continuity.
+  assertEquals(
     transcriptOpeningReady({
-      loading,
-      continuity,
-      messageIDs,
-      held: (id) => held.has(id),
-    });
-  assertEquals(ready(false, "ready", []), true);
-  assertEquals(ready(true, "loading", []), false);
-  assertEquals(ready(true, "loading", ["held"]), true);
-  // Any native row waits for the history it belongs to.
-  assertEquals(ready(true, "loading", ["held", "native"]), false);
-  assertEquals(ready(false, "loading", ["native"]), false);
-  assertEquals(ready(false, "missing", ["held"]), false);
+      loading: true,
+      continuity: "loading",
+      syncState: "idle",
+      messageIDs: ["held"],
+    }),
+    true,
+  );
+  assertEquals(
+    transcriptOpeningReady({
+      loading: false,
+      continuity: "ready",
+      syncState: "cached",
+      messageIDs: ["cached-1"],
+    }),
+    true,
+  );
+  assertEquals(
+    transcriptOpeningReady({
+      loading: false,
+      continuity: "missing",
+      syncState: "cached",
+      messageIDs: ["retained-1"],
+    }),
+    true,
+  );
+  // Empty transcripts open only once live (or ready without syncState).
+  assertEquals(
+    transcriptOpeningReady({
+      loading: false,
+      continuity: "ready",
+      syncState: "live",
+      messageIDs: [],
+    }),
+    true,
+  );
+  assertEquals(
+    transcriptOpeningReady({
+      loading: true,
+      continuity: "loading",
+      syncState: "idle",
+      messageIDs: [],
+    }),
+    false,
+  );
+  assertEquals(
+    transcriptOpeningReady({
+      loading: false,
+      continuity: "ready",
+      syncState: "cached",
+      messageIDs: [],
+    }),
+    false,
+  );
+  assertEquals(
+    transcriptOpeningReady({
+      loading: false,
+      continuity: "missing",
+      syncState: "idle",
+      messageIDs: [],
+    }),
+    false,
+  );
+  // Fallback mode without syncState.
+  assertEquals(
+    transcriptOpeningReady({
+      loading: false,
+      continuity: "ready",
+      messageIDs: [],
+    }),
+    true,
+  );
+  assertEquals(
+    transcriptOpeningReady({
+      loading: true,
+      continuity: "loading",
+      messageIDs: [],
+    }),
+    false,
+  );
+  assertEquals(
+    transcriptOpeningReady({
+      loading: false,
+      continuity: "missing",
+      messageIDs: [],
+    }),
+    false,
+  );
 });

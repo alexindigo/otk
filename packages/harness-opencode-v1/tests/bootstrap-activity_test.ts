@@ -488,6 +488,7 @@ for (const failed of ["/session/status", "/permission", "/question"]) {
       fetcher,
     );
     try {
+      let bootstraps = 0;
       await adapter.core.start({
         index,
         error: (value) => inventoryErrors.push(value),
@@ -501,7 +502,9 @@ for (const failed of ["/session/status", "/permission", "/question"]) {
         indexUpsert: (entry) => index.upsert(entry),
         indexRemove: (id) => index.remove(id),
         content() {},
-        bootstrapComplete() {},
+        bootstrapComplete() {
+          bootstraps++;
+        },
         invalidate() {},
       });
       await waitFor(() => started.size, (count) => count === 1);
@@ -516,6 +519,7 @@ for (const failed of ["/session/status", "/permission", "/question"]) {
       assertEquals(ready, 0, "Readiness preceded all inventories");
       for (const gate of gates) gate.resolve();
       await waitFor(() => ready, (count) => count === 1);
+      await waitFor(() => bootstraps, (count) => count === 1);
       assertEquals(started.size, 8, "Fallback silently dropped a directory");
       assertEquals(index.get("opcv1-s0")?.status, "busy");
       assertEquals(index.get("opcv1-s0")?.attention.permissions, 1);
@@ -525,7 +529,8 @@ for (const failed of ["/session/status", "/permission", "/question"]) {
           'data: {"payload":{"type":"server.instance.disposed","properties":{}}}\n\n',
         ),
       );
-      await waitFor(() => resets, (count) => count === 2);
+      await waitFor(() => bootstraps, (count) => count === 2);
+      assertEquals(resets, 2);
       assertEquals(
         index.get("opcv1-s0")?.status,
         "busy",

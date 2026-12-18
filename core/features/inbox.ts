@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type AcknowledgeScope,
+  type AttentionEntry,
   entityKey,
   entityRequiresVisibility,
   entityRetainsTranscript,
@@ -355,26 +356,21 @@ export class InboxFeature implements FrameSource {
         view.selected ? [view.selected] : [],
       )
     ) {
+      if (task.closed) continue;
       for (const id of task.sessions) ids.add(id);
-      if (task.reopenSession && !task.closed) ids.add(task.reopenSession);
+      if (task.reopenSession) ids.add(task.reopenSession);
     }
-    const scopes = this.summaries.values.get(directory)?.scopes ?? [directory];
+    const scopes = new Set(
+      this.summaries.values.get(directory)?.scopes ?? [directory],
+    );
     for (const scope of scopes) {
       for (const id of this.#terminalSource?.owners(scope) ?? []) {
         if (!this.index.getMetadata(id)?.deleted) ids.add(id);
       }
     }
-    for (
-      const entry of scopes.flatMap((scope) => this.index.catalog(scope))
-    ) {
-      if (entry.deleted) continue;
-      if (
-        entityRetainsVisibility(
-          this.states.get(entityKey("session", entry.id)),
-        )
-      ) {
-        ids.add(entry.id);
-      }
+    for (const id of this.#visibleSessions) {
+      const entry = this.index.getMetadata(id);
+      if (entry && !entry.deleted && scopes.has(entry.directory)) ids.add(id);
     }
     return [...ids];
   }
@@ -577,6 +573,14 @@ export class InboxFeature implements FrameSource {
     return !!this.#opened.get(this.user)?.has(id) &&
       (!task || !this.#tasks.get(task)?.closed);
   }
+  /** Keyed metadata from the retained open projection, not worktree history. */
+  *openTaskEntries(): Iterable<IndexMetadata> {
+    for (const id of this.#opened.get(this.user)?.keys() ?? []) {
+      if (!this.index.hierarchy.node(id)?.taskID) continue;
+      const entry = this.index.getMetadata(id);
+      if (entry) yield entry;
+    }
+  }
   /** The last committed Inbox finish still unseen by this principal. */
   transcriptFinish(id: string, after: number): number | undefined {
     const time = this.#finishes.get(id);
@@ -612,6 +616,13 @@ export class InboxFeature implements FrameSource {
       : "none";
   }
   #entityPublication = new Set<string>();
+  #visibleSessions = new Set<string>();
+  #attentionSummary?: (watermark?: number) => readonly AttentionEntry[];
+  attentionSource(
+    summary: (watermark?: number) => readonly AttentionEntry[],
+  ): void {
+    this.#attentionSummary = summary;
+  }
   /** Session rows follow the view lease. Its scalar settlement edge also
    * drives connection-wide notification channels without acquiring a row. */
   #entities(
@@ -629,6 +640,9 @@ export class InboxFeature implements FrameSource {
         this.#entityPublication.add(key);
       } else this.#entityPublication.delete(key);
       if (value.kind === "session") {
+        if (entityRetainsVisibility(value)) {
+          this.#visibleSessions.add(value.id);
+        } else this.#visibleSessions.delete(value.id);
         this.#publication.settlement(value.id, value.evidence?.settlement);
       }
       this.#publication.capture("entities", key);
@@ -643,6 +657,7 @@ export class InboxFeature implements FrameSource {
       this.#entityPublication.delete(key);
       if (key.startsWith(session)) {
         const id = key.slice(session.length);
+        this.#visibleSessions.delete(id);
         this.#publication.settlement(id);
       }
       this.#publication.capture("entities", key);
@@ -818,6 +833,7 @@ export class InboxFeature implements FrameSource {
         this.projectOrder.admit(this.user, directories, revised);
       },
     );
+    this.summaries.seedTaskVersions(stores.tasks.readTaskVersions());
     this.index.hierarchy.configure(
       this.summaries.identity,
       () => [...this.#tasks.values()],
@@ -1022,6 +1038,7 @@ export class InboxFeature implements FrameSource {
         this.#publication.taskRevision++;
         this.index.hierarchy.invalidate();
         const changedRoots = new Set<string>();
+        const changedDirs = new Set<string>();
         for (const task of change.upsert) {
           const oldTask = this.#tasks.get(task.id);
           const before = oldTask?.sessions ?? [];
@@ -1031,7 +1048,12 @@ export class InboxFeature implements FrameSource {
           for (const id of task.sessions) {
             if (!before.includes(id)) changedRoots.add(id);
           }
+          if (oldTask && oldTask.directory !== task.directory) {
+            this.#invalidateTasks(oldTask.directory);
+            changedDirs.add(oldTask.directory);
+          }
           this.#invalidateTasks(task.directory);
+          changedDirs.add(task.directory);
           this.#tasks.set(task.id, task);
           this.#publication.capture("tasks", task.id);
           this.#publication.queue(`task:${task.id}`, {
@@ -1045,13 +1067,19 @@ export class InboxFeature implements FrameSource {
         for (const id of change.remove) {
           const task = this.#tasks.get(id);
           for (const root of task?.sessions ?? []) changedRoots.add(root);
-          if (task) this.#invalidateTasks(task.directory);
+          if (task) {
+            this.#invalidateTasks(task.directory);
+            changedDirs.add(task.directory);
+          }
           this.#tasks.delete(id);
           this.#publication.capture("tasks", id);
           this.#publication.queue(`task:${id}`, { op: "task.remove", id }, {
             directory: task?.directory ?? "",
             taskID: id,
           });
+        }
+        for (const dir of changedDirs) {
+          this.summaries.taskVersion(dir, stores.tasks.taskVersion(dir));
         }
         this.states.membershipChanged(changedRoots);
       }),
@@ -1343,6 +1371,7 @@ export class InboxFeature implements FrameSource {
     }
     this.#publication.reset();
     this.#entityPublication.clear();
+    this.#visibleSessions.clear();
     this.states.reset();
   }
   #refreshPrincipal(user: string): void {
@@ -1418,6 +1447,9 @@ export class InboxFeature implements FrameSource {
             value.kind !== "task" || taskStates.has(value.id)
           ),
       ),
+      ...(this.#attentionSummary
+        ? { attention: this.#attentionSummary(view?.attentionWatermark) }
+        : {}),
     };
   }
   baseline(signal?: AbortSignal): Promise<InboxBaseline> {

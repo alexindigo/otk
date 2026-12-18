@@ -98,6 +98,7 @@ import { commands } from "./commands.ts";
 import { type Launch, shell } from "./shell.ts";
 import { type PendingPermission, permissions } from "./permissions.ts";
 import { restore, revert } from "./revert.ts";
+import { BoundaryIdle } from "./boundary-idle.ts";
 import { historyEntry } from "./history.ts";
 import { sessionActions } from "./session-actions.ts";
 import { sessionDirectory } from "./directory.ts";
@@ -1030,11 +1031,21 @@ export class OpencodeV1Adapter implements Harness {
     );
     registry.register(
       "revert",
-      revert(this.client, directory, (id) => this.core.getSession(id)),
+      revert(
+        this.client,
+        directory,
+        (id, signal) => this.core.getSession(id, signal),
+        (id) => this.#observeBoundaryIdle(id),
+      ),
     );
     registry.register(
       "restore",
-      restore(this.client, directory, (id) => this.core.getSession(id)),
+      restore(
+        this.client,
+        directory,
+        (id, signal) => this.core.getSession(id, signal),
+        (id) => this.#observeBoundaryIdle(id),
+      ),
     );
     registry.register(
       "projectEdit",
@@ -1472,6 +1483,23 @@ export class OpencodeV1Adapter implements Harness {
   }
   #terminalCandidates = new Map<string, TerminalEvidence>();
   #idle = new Map<string, number>();
+  #boundaryIdle = new Map<string, Set<BoundaryIdle>>();
+  #observeBoundaryIdle(id: string) {
+    const signal = this.#controller?.signal;
+    if (!signal) return undefined;
+    signal.throwIfAborted();
+    const idle = new BoundaryIdle(signal);
+    const observations = this.#boundaryIdle.get(id) ?? new Set<BoundaryIdle>();
+    observations.add(idle);
+    this.#boundaryIdle.set(id, observations);
+    return {
+      idle,
+      close: () => {
+        observations.delete(idle);
+        if (!observations.size) this.#boundaryIdle.delete(id);
+      },
+    };
+  }
   #questionFresh = new Map<string, number>();
   #permissionInventories = new Map<string, number>();
   async #shutdown(): Promise<void> {
@@ -3154,6 +3182,9 @@ export class OpencodeV1Adapter implements Harness {
         await this.#resumeRetry(sessionID);
       }
       if (status.type === "idle") {
+        for (const observation of this.#boundaryIdle.get(sessionID) ?? []) {
+          if (observation.signal === controller.signal) observation.observe();
+        }
         this.publication.sessionEnded(sessionID, "idle");
       }
       if (entry) {

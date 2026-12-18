@@ -3,7 +3,6 @@ import { withHarnessFailure } from "../requests/harness-failure.ts";
 import { type Harness, HarnessError } from "@otk/harness";
 import {
   type HistoryAttachmentRef,
-  type HistoryEntry,
   mergeHistory,
   OperationFailure,
 } from "@otk/protocol";
@@ -11,26 +10,11 @@ import type { RpcRegistry, SessionTarget } from "../ws/registry.ts";
 import { sessionID, text } from "../ws/params.ts";
 import { readExecution } from "../requests/policies.ts";
 import { capability, unsupported } from "./session-capability.ts";
+import {
+  historyOwnerPrefix as prefix,
+  qualifyHistory,
+} from "../index/session-history.ts";
 
-const prefix = "otk-owner:";
-// The opaque reference keeps its origin even if another instance is added
-// between recall and send. Raw legacy refs are accepted only by a singleton.
-function qualify(target: SessionTarget, entry: HistoryEntry): HistoryEntry {
-  const instance = target.sessionAdmission?.instanceID;
-  if (!instance) return entry;
-  return {
-    ...entry,
-    parts: entry.parts.map((part) =>
-      part.kind === "file" && part.source === "history"
-        ? {
-          ...part,
-          partID: prefix +
-            JSON.stringify([instance, part.partID]),
-        }
-        : part
-    ),
-  };
-}
 function attachmentRoute(targets: SessionTarget[], ref: HistoryAttachmentRef) {
   if (targets.length === 1 && !ref.partID.startsWith(prefix)) {
     return { target: targets[0], native: ref };
@@ -84,7 +68,9 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
         p.messageID,
         ctx.execution?.signal,
       );
-      return entry ? qualify(target, entry) : null;
+      return entry
+        ? qualifyHistory(target.sessionAdmission?.instanceID, entry)
+        : null;
     },
   });
   rpc.register("history.list", {
@@ -107,8 +93,9 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
         return (await capability(target, "history").listHistory(
           signal,
           directory,
-        ))
-          .map((entry) => qualify(target, entry));
+        )).map((entry) =>
+          qualifyHistory(target.sessionAdmission?.instanceID, entry)
+        );
       }
       const readers = targets.flatMap((target) => {
         const history = target.harness.capabilities.history;
@@ -119,7 +106,9 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
               (await withHarnessFailure(
                 target.sessionAdmission?.instanceID,
                 () => history.listHistory(signal, directory),
-              )).map((entry) => qualify(target, entry)),
+              )).map((entry) =>
+                qualifyHistory(target.sessionAdmission?.instanceID, entry)
+              ),
           ]
           : [];
       });

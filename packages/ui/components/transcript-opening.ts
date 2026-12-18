@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { TranscriptSyncState } from "@otk/client";
 
-/** Whether the transcript may paint its opening position. A retained preview
- * can paint while native continuity is missing. On initial load, Sends still
- * in this browser's custody may open at once if they are the only rows: their
- * place is the end, and history lands above them (addendum 6). */
+/** Whether the transcript may paint its opening position. Any painted rows
+ * (cached preview, held preview, live bodies, or browser-held Sends) open
+ * immediately, as does a live empty session. */
 export function transcriptOpeningReady(input: {
   loading?: boolean;
   continuity?: string;
   retainedPreview?: boolean;
+  syncState?: TranscriptSyncState;
   messageIDs: readonly string[];
-  held(messageID: string): boolean;
+  held?: (messageID: string) => boolean;
 }): boolean {
+  if (input.messageIDs.length > 0) return true;
+  if (input.syncState === "live") return true;
+  if (input.syncState !== undefined) return false;
   if (input.continuity === "missing") return input.retainedPreview === true;
-  if (!input.loading && input.continuity !== "loading") return true;
-  return input.messageIDs.length > 0 && input.messageIDs.every(input.held);
+  return !input.loading && input.continuity !== "loading";
 }

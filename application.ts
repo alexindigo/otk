@@ -427,6 +427,7 @@ export async function startApplication(
         entries: (directory) => index.catalog(directory),
         status: (id) => inbox.navigationStatus(id),
         open: (id) => inbox.sessionIsOpen(id),
+        openTaskEntries: () => inbox.openTaskEntries(),
         openMark: (id) => inbox.sessionOpenMark(id),
         owner(id) {
           const owner = ownership.get(id);
@@ -585,8 +586,10 @@ export async function startApplication(
         manualPermissionKeys,
         sessionForms: (id) => forms?.sessionForms(id) ?? [],
         transcriptFinish: (id, after) => inbox.transcriptFinish(id, after),
+        finishedIDs: () => inbox.retainedTerminals(),
       },
     );
+    inbox.attentionSource((watermark) => requestAttention.summary(watermark));
     sources.push(requestAttention);
     rpc.attentionKinds = (id, watermark) =>
       requestAttention.attentionOf(id, watermark);

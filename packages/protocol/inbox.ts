@@ -95,6 +95,7 @@ export const inboxRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "projects.scan": { kind: "read", pending: "Finding projects" },
   "projects.templates": { kind: "mutation", pending: "Saving paths" },
   "tasks.list": { kind: "read", pending: "Loading tasks" },
+  "tasks.sessionsList": { kind: "read", pending: "Loading task sessions" },
   "tasks.destination": { kind: "read", pending: "Finding session task" },
   "tasks.select": { kind: "read", pending: "Selecting task" },
   "tasks.open": {
@@ -297,6 +298,52 @@ export interface ProjectSummaryFacts {
   lastActivity: number | null;
   authority: "current" | "stale" | "unknown";
 }
+export type AttentionKind = "permission" | "question" | "form" | "finished";
+export interface AttentionEntry {
+  sessionID: string;
+  kinds: AttentionKind[];
+}
+export function encodeTaskCursor(
+  task: Pick<TaskRecord, "order" | "id">,
+): string {
+  return `${task.order}:${task.id}`;
+}
+export function parseTaskCursor(
+  cursor: string,
+): { order: number; id: string } | null {
+  const separator = cursor.indexOf(":");
+  if (separator <= 0 || separator === cursor.length - 1) return null;
+  const rawOrder = cursor.slice(0, separator);
+  if (!/^\d+$/.test(rawOrder)) return null;
+  const order = Number(rawOrder);
+  if (!Number.isSafeInteger(order)) return null;
+  return { order, id: cursor.slice(separator + 1) };
+}
+export function paginateTasks(
+  tasks: readonly TaskRecord[],
+  cursor?: string,
+  limit?: number,
+): TaskRecord[] {
+  let start = 0;
+  if (cursor !== undefined) {
+    const parsed = parseTaskCursor(cursor);
+    if (!parsed) throw new TypeError("Invalid task cursor");
+    start = tasks.length;
+    for (let i = 0; i < tasks.length; i++) {
+      const task = tasks[i];
+      if (
+        task.order > parsed.order ||
+        (task.order === parsed.order && task.id > parsed.id)
+      ) {
+        start = i;
+        break;
+      }
+    }
+  }
+  return limit === undefined
+    ? tasks.slice(start)
+    : tasks.slice(start, start + limit);
+}
 export interface ProjectSummary extends ProjectSummaryFacts {
   topology?: ProjectTopology;
   /** Availability is independent of durable affiliation and activity policy. */
@@ -317,6 +364,8 @@ export interface ProjectSummary extends ProjectSummaryFacts {
   scopes?: readonly string[];
   /** Canonical rows roll up the repo; direct retains only that checkout. */
   direct?: ProjectSummaryFacts;
+  /** Monotonic durable per-directory task mutation counter (0 when untouched). */
+  taskVersion?: number;
 }
 export interface InboxSnapshot {
   projects: ProjectRecord[];
@@ -334,6 +383,8 @@ export interface InboxSnapshot {
   summaries?: Record<string, ProjectSummary>;
   /** Per-user single state model, keyed by entityKey(kind, id). */
   entities?: Record<string, EntityState>;
+  /** Sessions currently requiring attention, filtered by view.attentionWatermark. */
+  attention?: readonly AttentionEntry[];
 }
 
 /** Inbox map order is a wire property, never a mutation or delivery order. */
@@ -500,7 +551,14 @@ export interface InboxRpcMethods {
   };
   "projects.scan": { params: Record<string, never>; result: string[] };
   "projects.templates": { params: { templates: string[] }; result: string[] };
-  "tasks.list": { params: { directory?: string }; result: TaskRecord[] };
+  "tasks.list": {
+    params: { directory?: string; cursor?: string; limit?: number };
+    result: TaskRecord[];
+  };
+  "tasks.sessionsList": {
+    params: { taskID: string };
+    result: import("./session-list.ts").SessionStructure[];
+  };
   "tasks.destination": {
     params: { sessionID: string };
     result: TaskDestination | null;

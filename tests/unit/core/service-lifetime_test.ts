@@ -444,6 +444,7 @@ test("single harness application RPC methods and welcome wire", async () => {
       "tasks.reorder",
       "tasks.select",
       "tasks.sessions",
+      "tasks.sessionsList",
       "terminal.close",
       "terminal.create",
       "terminal.list",
@@ -457,6 +458,7 @@ test("single harness application RPC methods and welcome wire", async () => {
       viewAcknowledgements: true,
       transcriptReadOutcomes: true,
       messages: settings.messages,
+      hydrationSettings: settings.hydration,
       attachments: { ...settings.attachments, uploadbytes: MAX_UPLOAD_BYTES },
       requests: {
         policy: clientRequestPolicy(settings),

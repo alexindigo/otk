@@ -26,7 +26,11 @@ import {
   Show,
 } from "solid-js";
 import { Portal } from "@solidjs/web";
-import { DEFAULT_PREFS, type Preferences } from "@otk/protocol";
+import {
+  DEFAULT_PREFS,
+  type Preferences,
+  resolveHydrationSettings,
+} from "@otk/protocol";
 import {
   canRenameProject,
   type CollectionState,
@@ -109,7 +113,8 @@ import {
   ProgramExecutionSettings,
 } from "../features/program-container-settings.tsx";
 import { ProviderSettings } from "../features/provider-settings.tsx";
-import SessionView, { transcriptStatus } from "../components/SessionView.tsx";
+import SessionView from "../components/SessionView.tsx";
+import { transcriptStatus } from "../components/transcript-status.ts";
 import Prompt from "../components/Prompt.tsx";
 import { WaitingExecutionNotice } from "../components/ExecutionNotice.tsx";
 import { ComposerFrame } from "../components/ComposerTakeovers.tsx";
@@ -683,6 +688,7 @@ export default function Shell(
       loading: session.state.loading,
       paging: session.state.paging,
       continuity: session.state.continuity,
+      messageIDs: session.transcript?.state.messageIDs,
       transcript: session.transcript,
     });
   const initialLoad = () => {
@@ -1926,6 +1932,22 @@ export default function Shell(
                             commands.run("prefs.set", { key, value })}
                         />
                       }
+                      hydration={{
+                        value: resolveHydrationSettings(
+                          sidecars.connection(LOCAL_SIDECAR)?.hydrationSettings,
+                          toggles.state.prefs,
+                        ),
+                        onSave: async (next) => {
+                          await commands.run("prefs.set", {
+                            key: "hydrationRecentSessionsPerProject",
+                            value: next.recentSessionsPerProject,
+                          });
+                          await commands.run("prefs.set", {
+                            key: "hydrationTasksPageSize",
+                            value: next.tasksPageSize,
+                          });
+                        },
+                      }}
                       signing={
                         <SigningSettingsPort owner={localSigning} fail={fail} />
                       }

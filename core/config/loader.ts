@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { errorMessage, MIN_MESSAGE_REPLAY_BYTES } from "@otk/protocol";
+import {
+  errorMessage,
+  isHydrationLimit,
+  MAX_HYDRATION_LIMIT,
+  MIN_HYDRATION_LIMIT,
+  MIN_MESSAGE_REPLAY_BYTES,
+} from "@otk/protocol";
 // Service-only port of globnotes-layered-config/server/config/loader.ts.
 import { parse } from "@std/toml";
 import { join } from "@std/path";
@@ -341,6 +347,19 @@ export function loadServiceConfig(
     !["warn", "info", "debug"].includes(String(tree.log.level))
   ) {
     errors.push("log.level (OTK_LOG_LEVEL): expected warn, info or debug");
+  }
+  const hydration = tree.hydration;
+  if (isObject(hydration)) {
+    for (const key of ["recentSessionsPerProject", "tasksPageSize"] as const) {
+      const value = hydration[key];
+      if (typeof value === "number" && !isHydrationLimit(value)) {
+        errors.push(
+          `hydration.${key} (${
+            envName(`hydration.${key}`)
+          }): expected integer ${MIN_HYDRATION_LIMIT}..${MAX_HYDRATION_LIMIT}`,
+        );
+      }
+    }
   }
   if (errors.length) throw new ConfigError(errors);
   return {

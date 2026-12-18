@@ -110,29 +110,17 @@ import { activityRecord } from "./activity-record.ts";
 import FeedbackStatus from "./FeedbackStatus.tsx";
 import ActionButton from "./ActionButton.tsx";
 import { messagePartPresentation } from "./message-layout.ts";
-import { projectRenderableTranscriptRows } from "./transcript-rows.ts";
+import {
+  bridgeGapRun,
+  projectRenderableTranscriptRows,
+} from "./transcript-rows.ts";
 import { transcriptOpeningReady } from "./transcript-opening.ts";
+import { transcriptAriaBusy } from "./transcript-status.ts";
 import {
   createTranscriptPaintReporter,
   observeTranscriptPaint,
   transcriptPaintFailed,
 } from "./transcript-paint.ts";
-/** Acquisition readout, never placed in the message flow. */
-export function transcriptStatus(input: {
-  loading?: boolean;
-  paging?: boolean;
-  continuity?: string;
-  transcript?: TranscriptOwner;
-}): string {
-  if (
-    input.loading || input.paging || input.continuity === "missing" ||
-    input.transcript?.state.load?.state === "loading"
-  ) {
-    return input.transcript?.progress?.().text ||
-      (input.paging ? "Loading earlier messages..." : "Loading messages...");
-  }
-  return "";
-}
 export default function SessionView(props: {
   sidecarId?: string;
   info?: ContentSession;
@@ -390,7 +378,12 @@ export default function SessionView(props: {
           {(gap) => (
             <TranscriptGap
               gap={gap}
-              onLoad={() => void props.transcript?.bridge(key)}
+              onLoad={() =>
+                void bridgeGapRun(
+                  renderableRows().gapRuns.get(key) ?? [key],
+                  (gap) => props.transcript?.bridge(gap),
+                  gapRows,
+                )}
             />
           )}
         </Show>
@@ -508,9 +501,13 @@ export default function SessionView(props: {
   // The transcript may have no rows before the owner can prove it is empty.
   const noRows = createMemo(() => !renderableRowCount());
   const destination = () => sessionPorts?.composerTarget?.();
-  const transcriptBusy = () =>
-    props.loading || props.paging ||
-    props.continuity === "loading" || props.continuity === "missing";
+  const busyReading = () =>
+    transcriptAriaBusy({
+      loading: props.loading,
+      paging: props.paging,
+      continuity: props.continuity,
+      transcript: props.transcript,
+    });
   const permissionRecovery = createMemo(() =>
     sessionPorts.permissionRecovery?.()
   );
@@ -907,7 +904,7 @@ export default function SessionView(props: {
             tabindex={-1}
             ref={(element) => focusHome = element}
             aria-label="Session"
-            aria-busy={transcriptBusy() ? "true" : "false"}
+            aria-busy={busyReading() ? "true" : "false"}
           >
             {props.displayMenu}
             <div class="otk-session-content">
@@ -939,7 +936,7 @@ export default function SessionView(props: {
                             role="region"
                             aria-label="Transcript"
                             tabindex={0}
-                            aria-busy={transcriptBusy() ? "true" : "false"}
+                            aria-busy={busyReading() ? "true" : "false"}
                             class={[
                               "otk-messages",
                               {
@@ -1059,6 +1056,8 @@ export default function SessionView(props: {
                                         continuity: props.continuity,
                                         retainedPreview: props.transcript?.state
                                           .retainedPreview,
+                                        syncState: props.transcript?.state
+                                          .syncState,
                                         messageIDs: projection().messageIDs,
                                         held: (id) => {
                                           const send = props.transcript

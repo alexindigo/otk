@@ -157,6 +157,9 @@ export interface ProgramsReplica {
   profile(key: string | undefined): ExecutionProfile | undefined;
   member(id: string): ProjectProgram | undefined;
   receive(frame: ServerFrame): void;
+  snapshot?(): ProgramsFrame | undefined;
+  seed?(cached: ProgramsFrame): void;
+  clearSeed?(): void;
   settled(revision: number): Promise<void>;
   stop(): void;
 }
@@ -540,6 +543,26 @@ export function createPrograms(
       void clock.state.revision;
       void clock.state.edits;
       return requestedMembership(latest(), id)?.program ?? members.get(id);
+    },
+    snapshot() {
+      return clock.state.revision > 0 ? frame : undefined;
+    },
+    seed(cached) {
+      if (clock.state.revision > 0 || frame) return;
+      frame = cached;
+      members = new Map(
+        Object.entries(cached.members).map(([project, { program, by }]) => [
+          project,
+          { id: program, by },
+        ]),
+      );
+      clock.update((s) => s.edits++);
+    },
+    clearSeed() {
+      if (clock.state.revision > 0) return;
+      frame = undefined;
+      members.clear();
+      clock.update((s) => s.edits++);
     },
     receive(next: ServerFrame) {
       if (next.t === "welcome") reset();
