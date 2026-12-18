@@ -84,6 +84,7 @@ import { installTargets, renderTargetsLaunchShim } from "@otk/targets";
 import { createLibvirtLocalProvider } from "@otk/target-libvirt-local";
 import { createSshTargetProvider } from "@otk/target-ssh";
 import { createProxmoxLxcProvider } from "@otk/target-proxmox-lxc";
+import { createDigitalOceanProvider } from "@otk/target-digitalocean";
 import {
   describeContainer,
   describeInstance,
@@ -747,6 +748,10 @@ export async function start(
           isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : undefined,
         ),
         createProxmoxLxcProvider({
+          ...(isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : {}),
+          resolveSecret: resolveTargetSecret,
+        }),
+        createDigitalOceanProvider({
           ...(isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : {}),
           resolveSecret: resolveTargetSecret,
         }),
