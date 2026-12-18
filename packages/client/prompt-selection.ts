@@ -40,8 +40,8 @@ export interface SelectionField<T> {
   userChosen: boolean;
 }
 export interface PromptSelectionContext {
-  /** The last loaded user message, never copied into the draft. */
-  context?: Pick<UserMessage, "agent" | "model" | "variant">;
+  /** Prior prompt or native session choices, never copied into the draft. */
+  context?: SelectionContext & { pending?: true };
   /** Primary, non-hidden agents, in the backend's configured-default order. */
   agents: readonly AgentOption[];
   catalog?: ModelCatalog;
@@ -74,9 +74,53 @@ export type PromptChoices = Pick<
   "agent" | "model" | "variant" | "selectionEdits"
 >;
 
+type SelectionContext = Pick<UserMessage, "agent" | "model" | "variant">;
+
+/** An empty transcript still has the native session's applied selection. */
+export function resolveSessionSelectionContext(
+  latestPrompt: SelectionContext | undefined,
+  sessionSelection: SelectionContext | undefined,
+  pending = false,
+): PromptSelectionContext["context"] {
+  if (!latestPrompt || !sessionSelection) {
+    return latestPrompt ?? sessionSelection ??
+      (pending ? { pending: true } : undefined);
+  }
+  return {
+    agent: latestPrompt.agent ?? sessionSelection.agent,
+    model: latestPrompt.model ?? sessionSelection.model,
+    variant: latestPrompt.variant ?? sessionSelection.variant,
+  };
+}
+
 /** What a Send carries: the captured choices and the edited fields. */
 export function submittedChoices(selection: PromptSelection): PromptChoices {
   return { ...selection.input, selectionEdits: [...selection.selectionEdits] };
+}
+
+/** Promotion may bring choices made after Send captured the draft. */
+export function mergeRehomedSelection(
+  captured: PromptChoices,
+  rehomedDraft: Readonly<Choices>,
+): PromptChoices {
+  const merged = {
+    ...captured,
+    ...(rehomedDraft.agent === undefined ? {} : { agent: rehomedDraft.agent }),
+    ...(rehomedDraft.model === undefined ? {} : { model: rehomedDraft.model }),
+    ...(Object.hasOwn(rehomedDraft, "variant")
+      ? { variant: rehomedDraft.variant }
+      : {}),
+  };
+  if (captured.selectionEdits === undefined) return merged;
+  return {
+    ...merged,
+    selectionEdits: [
+      ...new Set([
+        ...captured.selectionEdits,
+        ...selectionEdits(rehomedDraft, true, () => true),
+      ]),
+    ],
+  };
 }
 
 /** The selection fields the person changed on this draft (addendum 4). The
@@ -148,11 +192,17 @@ export function effectiveSelection(
     agents[0] && agentIdentity(agents[0]),
   );
   const option = agents.find((item) => agentIdentity(item) === agent.value);
+  // A catalog can arrive before the session's selection. A pending read is
+  // not evidence that this session uses the catalog or agent default.
+  const pending = context?.pending;
+  const catalogDefault = catalog?.defaultState === "unknown"
+    ? undefined
+    : catalog?.default;
   const model = resolve(
     draft.model,
     context?.model,
-    option?.model,
-    catalog && catalog.defaultState !== "unknown" ? catalog.default : undefined,
+    pending ? undefined : option?.model,
+    pending ? undefined : catalogDefault,
   );
   const { provider, info } = modelInfo(model.value, catalog);
   const valid = (value: string | undefined) =>
@@ -197,7 +247,9 @@ export function effectiveSelection(
     model: {
       ...model,
       name: info?.name || model.value?.model ||
-        (catalog?.defaultState === "unknown"
+        (pending
+          ? "Loading session model"
+          : catalog?.defaultState === "unknown"
           ? "Backend default (not reported)"
           : undefined),
       providerName: provider?.name ?? model.value?.provider,

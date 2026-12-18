@@ -4,7 +4,7 @@ import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
 import { ascendingID } from "../native-identity.ts";
 import { assert, assertEquals, assertMatch, assertRejects } from "@std/assert";
 import type { ActionOperation } from "../native-operation.ts";
-import { V2Client } from "../client.ts";
+import { callAction, V2Client } from "../client.ts";
 import { postAdmissionBudget, preparePrompt, V2Prompt } from "../prompt.ts";
 import { selectAction, sessionActions } from "../session-actions.ts";
 import {
@@ -211,7 +211,7 @@ for (const race of [false, true]) {
     assertEquals(order, ["dispatch", "inbox", "cancel", "inbox", "message"]);
   });
 }
-function fixture(variant = "default", staleBusy = false) {
+function fixture(variant: string | null = "default", staleBusy = false) {
   const calls: {
       path: string;
       body: Record<string, unknown> | undefined;
@@ -220,7 +220,11 @@ function fixture(variant = "default", staleBusy = false) {
     receipts: ReceiptData[] = [];
   let fence = 0,
     agent = "build",
-    model = { providerID: "fake", id: "scripted", variant },
+    model = variant === null ? undefined : {
+      providerID: "fake",
+      id: "scripted",
+      variant,
+    },
     fail = "",
     busy = false,
     queued = false,
@@ -273,6 +277,11 @@ function fixture(variant = "default", staleBusy = false) {
               id: "reviewer",
               model: { providerID: "fake", id: "scripted", variant: "high" },
             }],
+          }));
+        }
+        if (path === "/api/model/default") {
+          return Promise.resolve(Response.json({
+            data: { providerID: "fake", id: "fallback" },
           }));
         }
         return Promise.resolve(
@@ -663,6 +672,129 @@ Deno.test("V2 prompt and action selections resolve the agent's model default bef
       model: { providerID: "fake", id: "scripted", variant: "high" },
     });
   }
+});
+
+for (
+  const [label, selection, expected] of [
+    [
+      "variant only",
+      { variant: "high", selectionEdits: ["variant"] },
+      { providerID: "fake", id: "fallback", variant: "high" },
+    ],
+    [
+      "model matching the native default",
+      {
+        model: { provider: "fake", model: "fallback" },
+        variant: "high",
+        selectionEdits: ["model", "variant"],
+      },
+      { providerID: "fake", id: "fallback", variant: "high" },
+    ],
+    [
+      "variant chosen for the target agent",
+      {
+        agent: "reviewer",
+        variant: "low",
+        selectionEdits: ["agent", "variant"],
+      },
+      { providerID: "fake", id: "scripted", variant: "low" },
+    ],
+    [
+      "variant matching the target agent",
+      {
+        agent: "reviewer",
+        variant: "high",
+        selectionEdits: ["agent", "variant"],
+      },
+      undefined,
+    ],
+  ] as const
+) {
+  Deno.test(`V2 first prompt resolves ${label}`, async () => {
+    const f = fixture(null);
+    await f.prompt.prompt({
+      ...selection,
+      sessionID,
+      mode: "normal",
+      parts: [{ kind: "text", text: "First message with effort" }],
+    }, f.operation);
+    assertEquals(
+      f.calls.filter(({ fenced }) => fenced > 0).map(({ path }) =>
+        path.split("/").at(-1)
+      ),
+      [
+        ...("agent" in selection ? ["agent"] : []),
+        ...(expected ? ["model"] : []),
+        "prompt",
+      ],
+    );
+    assertEquals(
+      f.calls.find(({ fenced, path }) => fenced > 0 && path.endsWith("/model"))
+        ?.body,
+      expected && { model: expected },
+    );
+  });
+
+  Deno.test(`V2 first command or skill selection resolves ${label}`, async () => {
+    const f = fixture(null);
+    await selectAction(
+      f.client,
+      {
+        id: "ses_root",
+        agent: "build",
+        location: { directory: "/repo" },
+      } as NativeSession,
+      selection,
+      f.operation,
+    );
+    assertEquals(
+      f.calls.filter(({ fenced }) => fenced > 0).map(({ body }) => body),
+      [
+        ...("agent" in selection ? [{ agent: selection.agent }] : []),
+        ...(expected ? [{ model: expected }] : []),
+      ],
+    );
+  });
+}
+
+Deno.test("V2 first prompt without an applicable model returns a reason and diagnostic", async () => {
+  const client = {
+    read: () => Promise.resolve({ data: null }),
+  } as unknown as V2Client;
+  const signal = new AbortController().signal;
+  const failure = await assertRejects(() =>
+    callAction({ signal }, (operation) =>
+      selectionChanges(
+        client,
+        {
+          id: "ses_root",
+          location: { directory: "/repo" },
+        } as NativeSession,
+        { variant: "high" },
+        operation,
+      ))
+  );
+  assert(failure && typeof failure === "object");
+  assertEquals(Reflect.get(failure, "outcome"), "rejected");
+  assertEquals(
+    Reflect.get(failure, "text"),
+    "A model is required to choose a variant.",
+  );
+  assert("diagnosticID" in failure && typeof failure.diagnosticID === "string");
+  assertMatch(failure.diagnosticID, /^[a-f0-9-]{36}$/);
+});
+
+Deno.test("V2 first prompt without selection edits does not fetch a default model", async () => {
+  const f = fixture(null);
+  await f.prompt.prompt({
+    sessionID,
+    mode: "normal",
+    parts: [{ kind: "text", text: "Keep native defaults" }],
+  }, f.operation);
+  assertEquals(f.calls.map(({ path }) => path.split("/").at(-1)), [
+    "ses_root",
+    "prompt",
+  ]);
 });
 Deno.test("V2 fallback submits and returns ascending native-format identities", async () => {
   const f = fixture(), ids: string[] = [];
@@ -1060,7 +1192,6 @@ Deno.test("full composer payload with selectionEdits: [] never switches native s
 });
 
 Deno.test("callAction preserves operation origin so contract prompt.send records submitted origin", async () => {
-  const { callAction } = await import("../client.ts");
   let observed: string | undefined;
   await callAction(
     {

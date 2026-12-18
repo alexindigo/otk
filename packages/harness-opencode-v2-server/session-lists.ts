@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { SessionsListInput, SessionsListResult } from "@otk/contract";
-import {
-  V2NativeError as HarnessError,
-  V2OperationFailure as OperationFailure,
-} from "./native-failures.ts";
+import { V2NativeError as HarnessError } from "./native-failures.ts";
 import { settleSessionListRead } from "./generation-read.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { metadata, reportedSession } from "./metadata.ts";
-import type { V2Client } from "./client.ts";
+import { refuse, type V2Client } from "./client.ts";
 import type { V2NativeDb } from "./native-db.ts";
 import { withSessionActivity } from "./recency.ts";
 
@@ -160,11 +157,7 @@ export class V2SessionLists {
     if (
       !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT
     ) {
-      throw new OperationFailure(
-        "rejected",
-        "native.rejected",
-        new HarnessError("params", "Invalid session list size"),
-      );
+      refuse("native.rejected", "Invalid session list size");
     }
     const scope = sessionListKey({ ...input, before: undefined }),
       mode = db ? `sql:${db.identity}` : "api";
@@ -182,13 +175,9 @@ export class V2SessionLists {
           !Number.isFinite(cursor.updated) || typeof cursor.id !== "string"
         ) throw new Error();
       } catch {
-        throw new OperationFailure(
-          "rejected",
+        refuse(
           "native.rejected",
-          new HarnessError(
-            "params",
-            "Session list cursor no longer matches this source generation",
-          ),
+          "Session list cursor no longer matches this source generation",
         );
       }
     }

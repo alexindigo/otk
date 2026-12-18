@@ -7,6 +7,7 @@ import type {
   DraftSendCapture,
   PromptChoices,
   PromptSelection,
+  PromptSelectionContext,
   PromptSource,
 } from "@otk/client";
 import type { Keyboard } from "../keyboard/dispatcher.ts";
@@ -31,11 +32,7 @@ export interface PromptProps {
   /** The session owner can publish a settings-only composer until Join. */
   collapsed?: boolean;
   onJoin?(): void;
-  context?: {
-    agent?: string;
-    model?: import("@otk/protocol").ModelRef;
-    variant?: string;
-  };
+  context?: PromptSelectionContext["context"];
   onChange(value: DraftChange): Draft;
   captureSend?(draft: Draft): DraftSendCapture;
   onSubmit(

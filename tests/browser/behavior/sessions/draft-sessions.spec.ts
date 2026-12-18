@@ -4,6 +4,7 @@ import type {
   ProgramsFrame,
   ProjectOrderFrame,
 } from "@otk/protocol";
+import type { Page } from "@playwright/test";
 import composition from "../../../fixtures/adapter-composition.json" with {
   type: "json",
 };
@@ -12,12 +13,52 @@ import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { newSessionInTask } from "../../pages/crumbs.ts";
 import { seed, tool } from "../../pages/attention.ts";
+import { messages } from "../../pages/composer.ts";
+import { deliveryNoticeAction } from "../../pages/delivery-notice.ts";
 import { samplePng } from "../../pages/inline-images.ts";
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
 
 test.use({ profile: "sessions-tasks" });
 
 const TINY_PNG = samplePng(16, 16, 0);
+const modelLabelSelector = ".otk-composer-model-name:not([inert] *)";
+type SelectionProbe = typeof globalThis & { draftSelectionFellBack?: boolean };
+
+function watchModelFallback(selector: string) {
+  const probe = globalThis as SelectionProbe;
+  probe.draftSelectionFellBack = false;
+  const check = () => {
+    const fellBack = Array.from(document.querySelectorAll(selector)).some((
+      label,
+    ) =>
+      label.textContent === "Mistral 5 Flash" &&
+      label.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+    );
+    if (fellBack) {
+      probe.draftSelectionFellBack = true;
+      observer.disconnect();
+    }
+  };
+  const observer = new MutationObserver(check);
+  observer.observe(document, {
+    subtree: true,
+    childList: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ["class", "hidden", "inert", "style"],
+  });
+  check();
+}
+
+async function expectNoModelFallback(page: Page) {
+  expect(
+    await page.evaluate(() =>
+      (globalThis as SelectionProbe).draftSelectionFellBack
+    ),
+  ).toBe(
+    false,
+  );
+}
 
 test.describe("draft project permissions", () => {
   test.use({ profile: "project-settings" });
@@ -314,4 +355,129 @@ test("sessions.draft-composer-lifecycle-live-place-and-image-send", {
   await expect(provider).toHaveText(providerLabel);
   expect(await input.evaluate((now, before) => now === before, beforeSend))
     .toBe(true);
+});
+
+test.describe("selection on a rejected first prompt", () => {
+  test.use({ profile: "transport-draft-prompt-rejection" });
+  test.beforeEach(({ browserName: _ }, info) => {
+    test.skip(!info.project.name.startsWith("oc-2."), "Requires V2 admission");
+  });
+
+  test("sessions.draft-selection-survives-rejection-reload-and-edit", {
+    tag: ["@sessions", "@composer", "@isolated"],
+  }, async ({ isolatedState: state, browser, page }) => {
+    const initial = await seed(state, "Task session");
+    await state.product("tasks.create", {
+      directory: state.directory,
+      name: "Selection custody",
+      sessions: [initial.id],
+    });
+    const wireFrames = await wire(page);
+    await openSession(state, page, initial.id);
+    await newSessionInTask(page).click();
+    await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+
+    const modelLabel = (target: Page) => target.locator(modelLabelSelector);
+    const variantPicker = (target: typeof page) =>
+      target.locator(".otk-variant-picker > button");
+    async function expectAstraHigh(target = page) {
+      await expect(modelLabel(target)).toHaveText("Astra");
+      await expect(variantPicker(target)).toHaveText("High");
+    }
+    await expect(modelLabel(page)).toHaveText("Mistral 5 Flash");
+    await page.locator(".otk-model-trigger:not([inert] *)").click();
+    await page.getByRole("listbox", { name: "Choose model" })
+      .getByText("Astra", { exact: true }).click();
+    await variantPicker(page).click();
+    await page.getByRole("option", { name: "High", exact: true }).click();
+    await expectAstraHigh();
+    await page.evaluate(watchModelFallback, modelLabelSelector);
+    await page.addInitScript(watchModelFallback, modelLabelSelector);
+
+    const input = promptBox(page);
+    const text = "Keep Astra and High when I edit this rejected prompt.";
+    const control = (action: "hold" | "release") =>
+      state.controller.call("scenario", { lease: state.lease.lease, action });
+    const posts = async () =>
+      (await state.observe<{ transport: { promptPosts: string[] } }>())
+        .transport
+        .promptPosts;
+    await control("hold");
+    let sessionID: string;
+    let messageID: string;
+    try {
+      await input.fill(text);
+      await input.press("Enter");
+      await expect.poll(posts).toHaveLength(1);
+      messageID = (await posts())[0];
+      const request = wireFrames.sent.find(({ frame }) =>
+        frame.method === "session.outbox.enqueue"
+      )?.frame.params;
+      expect(request).toMatchObject({
+        messageID,
+        model: { provider: "selected", model: "astra" },
+        variant: "high",
+        selectionEdits: expect.arrayContaining(["model", "variant"]),
+      });
+      sessionID = request!.sessionID!;
+      await expect(page).toHaveURL(new RegExp(`/#/local/${sessionID}$`));
+      await expectAstraHigh();
+    } finally {
+      await control("release");
+    }
+
+    const bubble = page.locator(`[data-message="${messageID}"]`);
+    await expect(bubble.getByText(/^Not sent/)).toBeVisible();
+    await expectAstraHigh();
+    await expectNoModelFallback(page);
+    await page.reload();
+    await expect(bubble.getByText(/^Not sent/)).toBeVisible();
+    await expectAstraHigh();
+
+    // A fresh viewer has no local draft and native still has no user message.
+    expect(
+      (await messages(state, sessionID)).filter((m) => m.info.role === "user"),
+    ).toEqual([]);
+    const viewer = await (await state.newContext(browser)).newPage();
+    await viewer.addInitScript(watchModelFallback, modelLabelSelector);
+    const viewerWire = await wire(viewer);
+    viewerWire.hold((frame, request) =>
+      request?.method === "session.messages" &&
+      request.params?.sessionID === sessionID &&
+      (frame.t === "request.result" ||
+        frame.t === "load.chunk" && !!(frame.data as { page?: unknown })?.page)
+    );
+    try {
+      await viewer.goto(`${state.url}/#/local/${sessionID}`);
+      await expect.poll(() => viewerWire.held.length).toBeGreaterThan(0);
+      await expect(modelLabel(viewer)).toHaveText("Loading session model");
+    } finally {
+      viewerWire.release();
+    }
+    await expectAstraHigh(viewer);
+    await expectNoModelFallback(viewer);
+
+    await (await deliveryNoticeAction(bubble, "Edit")).click();
+    await expectPrompt(input, text);
+    await expectAstraHigh();
+    const reply = "Astra answered the edited prompt.";
+    await state.controller.call("queueScript", {
+      lease: state.lease.lease,
+      target: "selected",
+      chunks: [reply],
+    });
+    await input.press("Enter");
+    await expect(page.getByText(reply, { exact: true })).toBeVisible();
+    await expectAstraHigh();
+    await expectNoModelFallback(page);
+    const sent = (await messages(state, sessionID)).filter((m) =>
+      m.info.role === "user"
+    );
+    expect(sent).toHaveLength(1);
+    expect(sent[0].info.model).toMatchObject({
+      providerID: "selected",
+      modelID: "astra",
+      variant: "high",
+    });
+  });
 });

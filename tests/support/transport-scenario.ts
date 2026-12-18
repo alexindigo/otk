@@ -76,6 +76,9 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
   let clockAborts = 0, stripped = 0, permissionAcceptedAt: number | undefined;
   let returnedAssistantPoints = 0;
   const promptPosts: string[] = [];
+  const refuseFirstPrompt = profile === "transport-draft-prompt-rejection";
+  const observePromptPosts = refuseFirstPrompt ||
+    profile === "transport-interrupted-prompt";
   async function interruptPrompt(
     request: Request,
   ): Promise<Response | undefined> {
@@ -84,6 +87,12 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
     if (!holding || entered) return;
     entered = true;
     await held.promise;
+    if (refuseFirstPrompt) {
+      return Response.json({
+        _tag: "InvalidRequestError",
+        message: "The first prompt was rejected by the fixture.",
+      }, { status: 400 });
+    }
     // The test restarts OTK while this POST is parked. It never reaches native,
     // even if the proxy is released before the abandoned socket closes.
     return new Response(null, { status: 503 });
@@ -136,6 +145,7 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
       "transport-stall",
       "transport-parked-send",
       "transport-interrupted-prompt",
+      "transport-draft-prompt-rejection",
     ].includes(profile))
     ? serve(
       { hostname: "127.0.0.1", port: 0, onListen() {} },
@@ -143,9 +153,12 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
         const actual = new URL(request.url), url = new URL(request.url);
         url.pathname = browserScenarioPath(oc, url.pathname, request.method);
         if (
-          profile === "transport-interrupted-prompt" && sessionID &&
-          request.method === "POST" &&
-          url.pathname === `/session/${browserNativeID(sessionID)}/prompt_async`
+          observePromptPosts && request.method === "POST" &&
+          (sessionID
+            ? url.pathname ===
+              `/session/${browserNativeID(sessionID)}/prompt_async`
+            : refuseFirstPrompt &&
+              /^\/session\/[^/]+\/prompt_async$/.test(url.pathname))
         ) {
           const interrupted = await interruptPrompt(request);
           if (interrupted) return interrupted;
@@ -456,7 +469,7 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
       opened,
       stalls,
       ...v1ClockHold?.observe(),
-      ...(profile === "transport-interrupted-prompt" ? { promptPosts } : {}),
+      ...(observePromptPosts ? { promptPosts } : {}),
     }),
     checkAssistantHistory,
     async replayAssistantClock(

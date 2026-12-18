@@ -35,7 +35,11 @@ import {
 } from "./turn-path.ts";
 import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
-import { draftHasInput, recordKindDisclosure } from "@otk/client";
+import {
+  draftHasInput,
+  recordKindDisclosure,
+  resolveSessionSelectionContext,
+} from "@otk/client";
 import {
   activeProgressRecord,
   commandProgress,
@@ -137,6 +141,7 @@ export default function SessionView(props: {
   messages?: OtkMessage[];
   transcript?: TranscriptOwner;
   latestPrompt?: import("@otk/protocol").LatestPrompt;
+  sessionSelectionPending?: boolean;
   onPaintFailure?(witness: TranscriptPaintWitness): void;
   catalog?: ModelCatalog;
   usageOwner?: SessionUsageOwner;
@@ -1544,7 +1549,11 @@ export default function SessionView(props: {
                       suspended={suspended() || !!props.onStartOwner}
                       sendingUnavailable={props.sendingUnavailable}
                       canEnqueue={props.canEnqueue}
-                      context={props.latestPrompt}
+                      context={resolveSessionSelectionContext(
+                        props.latestPrompt,
+                        props.info?.selection,
+                        props.sessionSelectionPending,
+                      )}
                       activity={props.activity}
                       deliveryVerdict={props.deliveryVerdict}
                       value={props.draft}

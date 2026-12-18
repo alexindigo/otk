@@ -1,11 +1,75 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertStrictEquals } from "@std/assert";
-import { createDrafts, emptyDraft } from "../drafts.ts";
+import { assert, assertEquals, assertStrictEquals } from "@std/assert";
+import { createDrafts, emptyDraft, recalledPromptDraft } from "../drafts.ts";
 import { createState } from "../state.ts";
 import { serialize } from "../draft-content.ts";
 import { prepareAttachments } from "../attachment-batches.ts";
 import type { Draft } from "../drafts.ts";
 import type { LocalPromptRecord } from "../prompt-record.ts";
+
+Deno.test("promotion gives an existing empty live draft the source choices after Send", () => {
+  for (const variant of ["high", undefined]) {
+    const drafts = createDrafts(createState, {
+      scope: "promotion-selection",
+      unavailable() {},
+      savePrompts() {},
+    });
+    const selection = {
+      agent: "review",
+      model: { provider: "selected", model: "astra" },
+      variant,
+      slot: "chosen-slot",
+    };
+    drafts.writer("live")(emptyDraft());
+    drafts.writer("new")({
+      ...emptyDraft(),
+      ...selection,
+      input: "First prompt",
+    });
+    const source = drafts.prompts!.draft("new");
+    assert(source);
+    assertEquals(drafts.rehome!("new", "live"), true);
+    assertEquals(drafts.prompts!.draft("live")?.messageID, source.messageID);
+    assertEquals(drafts.prompts!.send(source.messageID), true);
+    assertEquals(drafts.current("live"), { ...emptyDraft(), ...selection });
+    assert(Object.hasOwn(drafts.current("live"), "variant"));
+    assertEquals(drafts.current("new"), emptyDraft());
+  }
+});
+
+Deno.test("promotion preserves an already explicit destination selection", () => {
+  const drafts = createDrafts();
+  const model = { provider: "selected", model: "astra" };
+  drafts.writer("live")({ ...emptyDraft(), model, variant: undefined });
+  drafts.writer("new")({
+    ...emptyDraft(),
+    input: "First prompt",
+    model: { provider: "default", model: "mistral" },
+    variant: "high",
+  });
+  assertEquals(drafts.rehome!("new", "live"), true);
+  assertEquals(drafts.current("live"), {
+    ...emptyDraft(),
+    input: "First prompt",
+    model,
+    variant: undefined,
+  });
+});
+
+Deno.test("Edit and Recall keep model and effort together, including explicit Default", () => {
+  const model = { provider: "selected", model: "astra" };
+  const parts = [{ kind: "text" as const, text: "Try that again" }];
+  for (const variant of ["high", undefined]) {
+    const draft = recalledPromptDraft([{ model, variant, parts }], new Set());
+    assertEquals(draft.model, model);
+    assertEquals(draft.variant, variant);
+    assert(Object.hasOwn(draft, "variant"));
+  }
+  const legacy = recalledPromptDraft([{ variant: "high", parts }], new Set());
+  assertEquals(legacy.model, undefined);
+  assert(!Object.hasOwn(legacy, "variant"));
+  assertEquals(legacy.input, "Try that again");
+});
 
 Deno.test("a command refusal can restore its input using the empty draft identity it installed", () => {
   const drafts = createDrafts(createState, {
