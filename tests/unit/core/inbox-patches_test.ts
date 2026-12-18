@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
   Finishes,
   finishesMigrations,
@@ -26,8 +26,39 @@ import {
 } from "@otk/client";
 import { entityKey, type EntityState } from "@otk/protocol";
 import type { TerminalChange } from "../../../core/terminals/tracking.ts";
+import { ExecutionFailure } from "../../../core/requests/failures.ts";
+import { RpcRegistry } from "../../../core/ws/registry.ts";
+import { bounded } from "../../support/resources.ts";
+import { stub } from "./rpc_test.ts";
 
-Deno.test("committed project projection survives failed order admission and publishes after retry", async () => {
+const rejectRank =
+  "CREATE TRIGGER reject_rank BEFORE INSERT ON project_order BEGIN SELECT RAISE(ABORT, 'test rank failure'); END";
+
+function observeProjectPublication(inbox: InboxFeature, path: string) {
+  const frames: string[] = [];
+  const published = Promise.withResolvers<void>();
+  const unlisten = inbox.listen((frame) => {
+    if (frame.t !== "inbox.patch") return;
+    for (const op of frame.ops) {
+      if (op.op !== "project.upsert" || op.project.directory !== path) continue;
+      frames.push("row");
+      published.resolve();
+    }
+  });
+  const unordered = inbox.projectOrder.listen((user) => {
+    if (inbox.projectOrder.committedDirectory(user, path)) frames.push("order");
+  });
+  return {
+    frames,
+    published: published.promise,
+    stop() {
+      unordered();
+      unlisten();
+    },
+  };
+}
+
+Deno.test("projects.add reports failed order admission and publishes the saved project after retry", async () => {
   const path = await Deno.makeTempDir();
   const db = new OtkDb(path, [
     projectsMigrations,
@@ -49,27 +80,36 @@ Deno.test("committed project projection survives failed order admission and publ
     "local",
     () => Promise.resolve([]),
   );
-  const frames: string[] = [];
-  const unlisten = inbox.listen((frame) => {
-    if (
-      frame.t === "inbox.patch" &&
-      frame.ops.some((op) => op.op === "project.upsert")
-    ) frames.push("row");
-  });
-  const unordered = inbox.projectOrder.listen(() => frames.push("order"));
+  const calls: unknown[] = [];
+  const rpc = new RpcRegistry(stub({}, calls), db);
+  inbox.register(rpc);
+  const { frames, published, stop } = observeProjectPublication(inbox, path);
   try {
-    db.connection.exec(
-      "CREATE TRIGGER reject_rank BEFORE INSERT ON project_order BEGIN SELECT RAISE(ABORT, 'test rank failure'); END",
+    db.connection.exec(rejectRank);
+    const error = await assertRejects(
+      () => rpc.dispatch("projects.add", { directory: path }),
+      ExecutionFailure,
     );
-    const added = stores.projects.add("local", "/committed");
-    assertEquals(inbox.get().projects, [added]);
+    assertEquals(error.failure.facts?.outcome, "rejected");
+    assert(
+      error.cause instanceof Error &&
+        /test rank failure/.test(error.cause.message),
+    );
+    const added = stores.projects.find("local", path);
+    assert(
+      added?.added,
+      "the project record is committed despite the failed result",
+    );
+    assertEquals(inbox.get().projects, []);
+    assertEquals(stores.tasks.list(), []);
     assertEquals(frames, []);
     db.connection.exec("DROP TRIGGER reject_rank");
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await bounded("saved project rank recovery", published);
     assertEquals(frames, ["order", "row"]);
+    assertEquals(inbox.get().projects, [added]);
+    assertEquals(calls, [["create", { directory: path }]]);
   } finally {
-    unordered();
-    unlisten();
+    stop();
     inbox.close();
     db.close();
     await Deno.remove(path, { recursive: true });
@@ -140,8 +180,17 @@ Deno.test("terminal dependency facts reach the scoped entity owner without chang
   const leased = new Set([id]);
   const projection = feature.open(() => view, "dependency-view", () => leased);
   const frames: ServerFrame[] = [];
-  projection.listen((frame) => frames.push(frame));
+  let published: (() => void) | undefined;
+  projection.listen((frame) => {
+    frames.push(frame);
+    if (
+      frame.t === "inbox.patch" &&
+      frame.ops.some((op) => op.op === "entity.upsert" && op.value.id === id)
+    ) published?.();
+  });
   const publish = async (running: number, count = running) => {
+    const receipt = Promise.withResolvers<void>();
+    published = receipt.resolve;
     const changedCheckouts =
       (source.counts.checkouts.get("/p") ?? 0) === running ? [] : ["/p"];
     source.counts = {
@@ -154,7 +203,8 @@ Deno.test("terminal dependency facts reach the scoped entity owner without chang
       changedSessions: [id],
       changedCheckouts,
     });
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await receipt.promise;
+    published = undefined;
   };
   try {
     await projection.snapshot!();

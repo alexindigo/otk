@@ -17,7 +17,12 @@ import { FreezeProxy } from "./freeze-proxy.ts";
 import { serve } from "./http.ts";
 import { waitFor } from "./opencode.ts";
 import { OtkDb, permissionMigrations, PermissionStore } from "@otk/store";
-import { browserSessionID } from "./browser-native.ts";
+import { DatabaseSync } from "node:sqlite";
+import {
+  browserNativeID,
+  browserSessionID,
+  BrowserV2Native,
+} from "./browser-native.ts";
 import type {
   ControlRequest,
   Json,
@@ -29,6 +34,7 @@ import type {
 export async function attentionScenario(profile: Profile) {
   if (
     profile === "contract-attention-native" ||
+    profile === "contract-attention-restart" ||
     profile === "contract-attention-auto" ||
     profile === "contract-attention-remote"
   ) {
@@ -224,42 +230,112 @@ export async function attentionScenario(profile: Profile) {
 /** Real native stack(s), held reply and offline policy use the same original owners. */
 async function nativeAttention(profile: Profile) {
   const f = await nativeFixture({ bash: "ask", edit: "ask", read: "ask" });
+  const restartProbe = profile === "contract-attention-restart";
   f.fake.strict();
   const frozen = new FreezeProxy(f.oc.port);
   const held = Promise.withResolvers<void>();
   let holding = false, replying = false;
+  const permissionPosts: unknown[] = [];
+  const answerPosts: unknown[] = [];
+  const replyTraffic: {
+    method: string;
+    path: string;
+    body: unknown;
+    nativeStatus?: number;
+  }[] = [];
+  let restartReply: {
+    mode: "pending" | "parked" | "committed" | "abort";
+    sessionID: string;
+    drop: PromiseWithResolvers<void>;
+    boundary?: "before-native" | "before-ack";
+  } | undefined;
   const proxy = serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
     async (request) => {
       const url = new URL(request.url);
-      if (holding && /\/permission\/[^/]+\/reply$/.test(url.pathname)) {
-        replying = true;
-        await held.promise;
+      const restart = restartReply;
+      const effect = restartProbe && (request.method === "POST" &&
+          /\/(?:permission|question|form)\/[^/]+\/(?:reply|reject)$/.test(
+            url.pathname,
+          ) ||
+        request.method === "DELETE" &&
+          /\/session\/[^/]+\/form\/[^/]+$/.test(url.pathname));
+      const observed = effect
+        ? {
+          method: request.method,
+          path: url.pathname,
+          body: await request.clone().json().catch(() => null),
+          nativeStatus: undefined as number | undefined,
+        }
+        : undefined;
+      if (observed) replyTraffic.push(observed);
+      if (observed && restart && restart.mode !== "committed") {
+        if (restart.mode === "parked") {
+          throw new Error("Reply reached the proxy before native readiness");
+        }
+        restart.boundary = "before-native";
+        await restart.drop.promise;
+        return new Response(null, { status: 503 });
+      }
+      if (
+        request.method === "POST" &&
+        /\/(?:question|form)\/[^/]+\/reply$/.test(url.pathname)
+      ) answerPosts.push(await request.clone().json());
+      if (
+        request.method === "POST" &&
+        /\/permission\/[^/]+\/reply$/.test(url.pathname)
+      ) {
+        permissionPosts.push(await request.clone().json());
+        if (holding) {
+          replying = true;
+          await held.promise;
+        }
       }
       url.port = String(frozen.port);
-      return await fetch(new Request(url, request));
+      const response = await fetch(new Request(url, request));
+      if (observed) observed.nativeStatus = response.status;
+      if (observed && restart) {
+        await response.arrayBuffer();
+        restart.boundary = "before-ack";
+        await restart.drop.promise;
+        return new Response(null, { status: 503 });
+      }
+      return response;
     },
   );
   resources().defer("release attention proxy", () => {
     held.resolve();
+    restartReply?.drop.resolve();
     frozen.thaw();
   });
   resources().defer("stop attention proxy", () => proxy.shutdown());
   resources().defer("stop attention freeze proxy", () => frozen.stop());
   const server = await f.sidecar({
     harness: { url: `http://127.0.0.1:${proxy.addr.port}`, db: f.oc.db },
-  });
+  }, { stableOrigin: restartProbe });
   const remote = profile === "contract-attention-remote"
     ? await nativeFixture()
     : undefined;
   remote?.fake.strict();
   const other = await remote?.sidecar({ server: { origins: [server.url] } });
-  const c = new WsClient(server.url);
+  let c = new WsClient(server.url);
   await c.connect();
   resources().defer("attention native control", () => c.close());
   await c.rpc("prefs.set", { key: "theme", value: "otk-dark" });
   await c.rpc("prefs.set", { key: "animationsOff", value: true });
   const baseline = await c.rpc<Record<string, Json>>("prefs.get", {});
+  function replyReceipts() {
+    const db = new DatabaseSync(join(server.statePath, "otk.db"), {
+      readOnly: true,
+    });
+    try {
+      return db.prepare(
+        "SELECT client_id,intent_key,window_id,scope_instance,scope_session,scope_resource,state,dispatched_at,receipt_kind,receipt_json FROM request_receipts WHERE method IN ('permission.reply','question.reply','question.reject') ORDER BY rowid",
+      ).all();
+    } finally {
+      db.close();
+    }
+  }
   let lease: TestLease | undefined;
   const info = {
     root: f.oc.root,
@@ -278,6 +354,7 @@ async function nativeAttention(profile: Profile) {
       f.oc.port,
       f.oc.nativePort,
       server.port,
+      ...(server.nativePort === server.port ? [] : [server.nativePort]),
       frozen.port,
       proxy.addr.port,
       ...(remote
@@ -299,6 +376,7 @@ async function nativeAttention(profile: Profile) {
         "manual-ui.txt",
         "permission-details.txt",
         "notification-result.txt",
+        ...(restartProbe ? ["reply-restart-effect.txt"] : []),
       ]
     ) {
       values[name] = await Deno.readTextFile(join(directory, name)).catch(
@@ -326,6 +404,7 @@ async function nativeAttention(profile: Profile) {
           };
           return lease;
         case "endTest":
+          restartReply?.drop.resolve();
           held.resolve();
           frozen.thaw();
           for (const owner of [f, ...(remote ? [remote] : [])]) {
@@ -370,6 +449,13 @@ async function nativeAttention(profile: Profile) {
           return {
             requests: f.fake.requests,
             frames: c.frames,
+            permissionPosts,
+            answerPosts,
+            ...(restartProbe && {
+              replyTraffic,
+              replyBoundary: restartReply?.boundary,
+              replyReceipts: replyReceipts(),
+            }),
             replying,
             files: await files(f.oc.directory),
             remoteFiles: remote ? await files(remote.oc.directory) : null,
@@ -377,12 +463,48 @@ async function nativeAttention(profile: Profile) {
             remoteDirectory: remote?.oc.directory,
           };
         case "scenario":
-          if (frame.params.action === "hold") holding = true;
+          if (
+            restartProbe && frame.params.action === "hold" &&
+            frame.params.sessionID &&
+            frame.params.target?.startsWith("reply-restart-")
+          ) {
+            const target = frame.params.target;
+            restartReply = {
+              mode: target === "reply-restart-committed"
+                ? "committed"
+                : target === "reply-restart-abort"
+                ? "abort"
+                : target === "reply-restart-parked"
+                ? "parked"
+                : "pending",
+              sessionID: browserSessionID(frame.params.sessionID),
+              drop: Promise.withResolvers<void>(),
+            };
+            if (
+              restartReply.mode === "abort" && f.oc instanceof BrowserV2Native
+            ) {
+              await f.oc.native.api.session.form.create({
+                sessionID: frame.params.sessionID,
+                title: "Source-less native question",
+                metadata: { kind: "question" },
+                fields: [{
+                  key: "q0",
+                  type: "string",
+                  title: "Keep this answer?",
+                  custom: true,
+                  options: [{ label: "Yes", value: "yes" }],
+                }],
+              });
+            }
+          } else if (frame.params.action === "hold") holding = true;
           else if (frame.params.action === "release") {
             holding = false;
             held.resolve();
           } else if (frame.params.action === "freeze") frozen.freeze();
-          else if (frame.params.action === "thaw") frozen.thaw();
+          else if (frame.params.action === "disconnect") {
+            frozen.freeze();
+            frozen.disconnect();
+          } else if (frame.params.action === "thaw") frozen.thaw();
           else if (frame.params.action === "fail" && frame.params.sessionID) {
             const session = browserSessionID(frame.params.sessionID);
             await c.rpc("permission.activity", { sessionID: session });
@@ -440,7 +562,61 @@ async function nativeAttention(profile: Profile) {
             }
           } else throw new Error("Unknown native attention action");
           return null;
+        case "restart": {
+          const cut = restartReply;
+          if (
+            frame.params.target !== "sidecar" || !cut ||
+            !cut.boundary && cut.mode !== "parked"
+          ) throw new Error("Expected a held reply at the restart boundary");
+          await c.close();
+          await server.restart(async () => {
+            restartReply = undefined;
+            cut.drop.resolve();
+            if (cut.mode === "parked" && f.oc instanceof BrowserV2Native) {
+              frozen.thaw();
+            }
+            if (cut.mode === "abort") {
+              const [receipt] = replyReceipts();
+              const { identity } = JSON.parse(
+                String(receipt.receipt_json),
+              ) as import("@otk/protocol").PendingReplyCustody;
+              if (!(f.oc instanceof BrowserV2Native)) {
+                await f.oc.request(`/session/${cut.sessionID}/abort`, {
+                  method: "POST",
+                });
+              }
+              const pending = () => f.oc.request<{ id: string }[]>("/question");
+              if (
+                (await pending()).some(({ id }) => id === identity.requestID)
+              ) {
+                await f.oc.request(`/question/${identity.requestID}/reject`, {
+                  method: "POST",
+                });
+              }
+              await waitFor(
+                pending,
+                (rows) => !rows.some(({ id }) => id === identity.requestID),
+              );
+              if (!(f.oc instanceof BrowserV2Native)) {
+                // V1's abort leaves the pending question alive; rejecting it
+                // retires it. Use native transcript deletion to make the exact
+                // result unavailable, without touching the session or OTK DB.
+                if (!identity.tool) {
+                  throw new Error("Missing native V1 tool correlation");
+                }
+                const path = `/session/${
+                  browserNativeID(cut.sessionID)
+                }/message/${identity.tool.messageID}`;
+                await f.oc.request(path, { method: "DELETE" });
+              }
+            }
+          });
+          c = new WsClient(server.url);
+          await c.connect();
+          return null;
+        }
         case "stop":
+          restartReply?.drop.resolve();
           held.resolve();
           frozen.thaw();
           await c.close();

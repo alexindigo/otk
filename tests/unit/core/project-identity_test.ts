@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertThrows } from "@std/assert";
 import type { ProjectSeed } from "@otk/harness";
 import { Checkouts, checkoutsMigrations, OtkDb } from "@otk/store";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
@@ -653,4 +653,247 @@ Deno.test("checkout v1 upgrades preserve history without inventing authority and
     db?.close();
     Deno.removeSync(directory, { recursive: true });
   }
+});
+
+function bindSingleRepo(count: number) {
+  const owner = new ProjectIdentity({
+    list: () =>
+      Array.from({ length: count }, (_, i) => ({
+        source: "native",
+        repoID: "one",
+        scope: `/old/w${i}`,
+        canonicalRoot: "/old",
+        leafDirectory: `/old/w${i}`,
+        kind: "worktree" as const,
+        availability: "unknown" as const,
+        proven: true,
+      })),
+    save: () => {
+      throw new Error("preparation must not save");
+    },
+  });
+  return { owner, seeds: [selfClaim("/new", "one")] };
+}
+
+Deno.test("seed preparation leaves the old identity readable during and after a held continuation", async () => {
+  const { owner, seeds } = bindSingleRepo(1024);
+  const before = owner.records();
+  const topologies = owner.topologies();
+  const revision = owner.revision;
+  const held = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const notifications: unknown[] = [];
+  owner.listen((changes) => notifications.push(changes));
+  const preparing = owner.prepareLearn(seeds, undefined, {
+    yieldToIO: (phase) => {
+      if (phase !== "changed-records") return Promise.resolve();
+      held.resolve();
+      return release.promise;
+    },
+  });
+  assertEquals(
+    await Promise.race([
+      held.promise.then(() => "held"),
+      preparing.then(() => "finished"),
+    ]),
+    "held",
+  );
+  assertEquals(owner.revision, revision);
+  assertEquals(owner.records(), before);
+  assertEquals(owner.topologies(), topologies);
+  assertEquals(owner.leaf("/old/w13/code", "one"), "/old/w13");
+  release.resolve();
+  const plan = await preparing;
+  assert(plan);
+  assert(owner.isPreparedLearnCurrent(plan));
+  assert(!new ProjectIdentity().isPreparedLearnCurrent(plan));
+  assertEquals(owner.revision, revision);
+  assertEquals(owner.records(), before);
+  assertEquals(owner.topologies(), topologies);
+  assertEquals(notifications, []);
+});
+
+Deno.test("interleaved Git evidence invalidates seed preparation both while suspended and after completion", async () => {
+  let saves = 0;
+  const owner = new ProjectIdentity({ list: () => [], save: () => saves++ });
+  const seed = selfClaim("/clone", "one");
+  owner.learn([seed]);
+  const plan = await owner.prepareLearn([seed]);
+  assert(plan);
+  assert(owner.isPreparedLearnCurrent(plan));
+  let evidenceRan = false;
+  const obsolete = await owner.prepareLearn(
+    Array.from({ length: 1024 }, () => seed),
+    undefined,
+    {
+      yieldToIO: () => {
+        assert(
+          !evidenceRan,
+          "stale preparation must stop at the first resumption",
+        );
+        evidenceRan = true;
+        owner.reconcileEvidence({
+          directory: "/clone",
+          repository: {
+            checkout: "/clone",
+            root: "/repo",
+            present: true,
+            evidence: "git",
+          },
+        });
+        return Promise.resolve();
+      },
+    },
+  );
+  assert(evidenceRan);
+  assertEquals(obsolete, undefined);
+  assert(!owner.isPreparedLearnCurrent(plan));
+  assertEquals(owner.topology("/clone")?.canonicalRoot, "/repo");
+  assertEquals(saves, 2);
+});
+
+Deno.test("seed preparation yields I/O inside a single repo's relocation and changed-record loops", async () => {
+  const { owner, seeds } = bindSingleRepo(2048);
+  let relocation = 0;
+  let changedRecords = 0;
+  const plan = await owner.prepareLearn(seeds, undefined, {
+    yieldToIO: (phase) => {
+      if (phase === "native-facts") relocation++;
+      if (phase === "changed-records") changedRecords++;
+      return new Promise((resolve) => setTimeout(resolve, 0));
+    },
+  });
+  assert(plan);
+  assert(relocation > 1);
+  assert(changedRecords > 1);
+
+  let finished = false;
+  const channel = new MessageChannel();
+  try {
+    const io = new Promise<boolean>((resolve) => {
+      channel.port1.onmessage = () => resolve(finished);
+    });
+    channel.port2.postMessage(null);
+    const preparing = owner.prepareLearn(seeds).then(() => {
+      finished = true;
+    });
+    assertEquals(await io, false, "default scheduler must let I/O through");
+    await preparing;
+  } finally {
+    channel.port1.close();
+    channel.port2.close();
+  }
+});
+
+Deno.test("cancelled seed preparation leaves no current plan", async () => {
+  const { owner, seeds } = bindSingleRepo(1024);
+  const abort = new AbortController();
+  let yields = 0;
+  const plan = await owner.prepareLearn(seeds, undefined, {
+    signal: abort.signal,
+    yieldToIO: () => {
+      yields++;
+      abort.abort();
+      return Promise.resolve();
+    },
+  });
+  assertEquals(yields, 1);
+  assertEquals(plan, undefined);
+  assertEquals(owner.revision, 0);
+});
+
+Deno.test("seed acceptance preserves the original source, metadata and alias topology", () => {
+  const owner = new ProjectIdentity(undefined, "legacy");
+  owner.learn([
+    remoteFact("/legacy", "legacy-id", { key: "old.example/repo" }),
+  ]);
+  const main = "/a", other = "/b", work = "/b.work";
+  owner.learn([
+    remoteFact(other, "other", shared),
+    remoteFact(main, "main", shared),
+    selfClaim(work, "other", gone("worktree-metadata", other)),
+  ], "peer");
+  assertEquals(owner.topology(work), {
+    repoID: "other",
+    group: shared.key,
+    nativeGroup: 'instance:["peer","other"]',
+    canonicalRoot: main,
+    leafDirectory: work,
+    parentDirectory: main,
+  });
+  assertEquals(owner.memberships(work)[0]?.kind, "worktree");
+  assertEquals(owner.archived(work), true);
+  const revision = owner.revision;
+  assertEquals(owner.learn([], "peer"), {
+    repos: new Set<string>(),
+    directories: new Set<string>(),
+  });
+  assertEquals(owner.revision, revision);
+  assertEquals(owner.topology("/legacy")?.repoID, "legacy-id");
+  assertEquals(owner.owner(work), "org");
+});
+
+Deno.test("a failed synchronous checkout save leaves a prepared seed change unpublished", () => {
+  const owner = new ProjectIdentity({
+    list: () => [],
+    save: () => {
+      throw new Error("commit failed");
+    },
+  });
+  assertThrows(
+    () => owner.learn([selfClaim("/candidate", "candidate")]),
+    Error,
+    "commit failed",
+  );
+  assertEquals(owner.records(), []);
+  assertEquals(owner.topologies(), []);
+  assertEquals(owner.revision, 0);
+});
+
+Deno.test("prepared project identity is published only when finishPreparedLearn runs", async function finishPreparedSeed() {
+  const owner = new ProjectIdentity();
+  const plan =
+    (await owner.prepareLearn([selfClaim("/candidate", "candidate")]))!;
+  assertEquals(owner.records(), []);
+  assertEquals(owner.revision, 0);
+  const change = owner.finishPreparedLearn(plan);
+  assertEquals(change.directories.has("/candidate"), true);
+  assertEquals(owner.topology("/candidate")?.repoID, "candidate");
+  const revision = owner.revision;
+  assertEquals(owner.finishPreparedLearn(plan), {
+    repos: new Set<string>(),
+    directories: new Set<string>(),
+  });
+  assertEquals(owner.revision, revision);
+});
+
+Deno.test("private prepared topology lets rank work see candidates without advancing project authority", async function previewProjectSeedTopology() {
+  const owner = new ProjectIdentity();
+  const plan = (await owner.prepareLearn([selfClaim("/seed-view", "repo")]))!;
+  const preview = owner.previewPreparedLearn(plan)!;
+  assertEquals(preview.current(), true);
+  assertEquals(preview.topology.topology("/seed-view")?.repoID, "repo");
+  assertEquals(owner.topology("/seed-view"), undefined);
+  owner.learn([selfClaim("/different", "other")]);
+  assertEquals(preview.current(), false);
+  assertEquals(owner.previewPreparedLearn(plan), undefined);
+  assertEquals(owner.topology("/seed-view"), undefined);
+});
+
+Deno.test("failed checkout save cannot install prepared project identity", async function noSeedOnFailure() {
+  const owner = new ProjectIdentity({
+    list: () => [],
+    save: () => {
+      throw new Error("commit failed");
+    },
+  });
+  const plan =
+    (await owner.prepareLearn([selfClaim("/candidate", "candidate")]))!;
+  assertThrows(
+    () => owner.finishPreparedLearn(plan),
+    Error,
+    "commit failed",
+  );
+  assertEquals(owner.records(), []);
+  assertEquals(owner.revision, 0);
 });

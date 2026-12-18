@@ -1,13 +1,59 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { standardPermissionOptions } from "../fixtures/permission-options.ts";
 import { assert, assertEquals } from "@std/assert";
-import { entityKey, type ServerFrame } from "@otk/protocol";
+import type { Capabilities, HarnessSink } from "@otk/harness";
+import {
+  type DigestIndexDelta,
+  entityKey,
+  type ServerFrame,
+  type SessionMetadata,
+} from "@otk/protocol";
+import { InstanceRegistry } from "../../core/instances.ts";
 import { test } from "../support/resources.ts";
 import { fixture } from "../support/config.ts";
 import { coreBackendFixture } from "../support/core-backend.ts";
 import { WsClient } from "../support/ws-client.ts";
 import { waitFor } from "../support/opencode.ts";
 import { createInbox, Rpc } from "@otk/client";
+
+async function viewLeaseFixture(capabilities?: Capabilities) {
+  let sink: HarnessSink | undefined;
+  const app = await coreBackendFixture(
+    await fixture(),
+    capabilities,
+    "tstv1-core",
+    {
+      instances(backend) {
+        const start = backend.core.start.bind(backend.core);
+        backend.core.start = (input) => {
+          sink = input;
+          return start(input);
+        };
+        return InstanceRegistry.standalone(backend);
+      },
+    },
+  );
+  const publisher = sink, index = publisher?.index;
+  if (!publisher || !index) {
+    throw new Error("View lease fixture needs the native publisher");
+  }
+  const erase = publisher.indexRemove.bind(publisher);
+  function publishCatalog(rows: SessionMetadata[]) {
+    const packetSize = 128;
+    for (let at = 0; at < rows.length; at += packetSize) {
+      index!.upsertCatalog(rows.slice(at, at + packetSize));
+    }
+    return Promise.resolve();
+  }
+  function remove(id: string) {
+    erase(id);
+    return Promise.resolve();
+  }
+  function publishDigest(delta: DigestIndexDelta) {
+    return Promise.resolve(index!.applyDigest(delta));
+  }
+  return { ...app, publishCatalog, publishDigest, remove };
+}
 
 test("@load @attention attention leases contain only pending user requests and routing metadata when unrelated population doubles", async () => {
   const permission = {
@@ -31,13 +77,14 @@ test("@load @attention attention leases contain only pending user requests and r
       custom: true,
     }],
   };
-  const app = await coreBackendFixture(await fixture(), {
+  let pending = true;
+  const app = await viewLeaseFixture({
     permissions: {
-      listPermissions: () => Promise.resolve([permission]),
+      listPermissions: () => Promise.resolve(pending ? [permission] : []),
       replyPermission: () => Promise.resolve(),
     },
     questions: {
-      listQuestions: () => Promise.resolve([question]),
+      listQuestions: () => Promise.resolve(pending ? [question] : []),
       answerQuestion: () => Promise.resolve(),
     },
   });
@@ -56,20 +103,23 @@ test("@load @attention attention leases contain only pending user requests and r
       id: permission.sessionID,
       parentID: parent.id,
       attention: { ...seed.attention, permissions: 1, questions: 1 },
+      activity: {
+        ...seed.activity,
+        permissions: { keys: [permission.id], fresh: true },
+        inputs: { keys: [question.id], fresh: true },
+      },
     };
-    app.app.index.upsertMetadata(parent);
-    app.app.index.upsertMetadata(child);
-    const grow = (count: number) => {
-      for (let n = 0; n < count; n++) {
-        app.app.index.upsertMetadata({
+    await app.publishSessions(parent, child);
+    const grow = (count: number) =>
+      app.publishCatalog(
+        Array.from({ length: count }, (_, n): SessionMetadata => ({
           ...seed,
           id: `tstv1-other-${n}`,
           directory: `/discovered/${n % 130}`,
           status: n % 2 ? "busy" : "idle",
-        });
-      }
-    };
-    grow(4000);
+        })),
+      );
+    await grow(4000);
     await client.connect();
     const first = await client.wait((f) => f.t === "index.snapshot");
     assert(first.t === "index.snapshot");
@@ -94,8 +144,8 @@ test("@load @attention attention leases contain only pending user requests and r
       question,
     ]);
     const at = client.frames.length;
-    grow(8000);
-    app.app.index.applyDigest({
+    await grow(8000);
+    await app.publishDigest({
       id: child.id,
       revision: 1,
       summary: { state: "ready", revision: 1, messageCount: 999 },
@@ -115,7 +165,12 @@ test("@load @attention attention leases contain only pending user requests and r
     const second = client.frames.filter((f) => f.t === "index.snapshot")[1];
     assert(second.t === "index.snapshot");
     assertEquals(second.entries, first.entries);
-    app.app.index.upsertMetadata({ ...child, attention: seed.attention });
+    pending = false;
+    await app.publishSessions({
+      ...child,
+      attention: seed.attention,
+      activity: seed.activity,
+    });
     await client.wait((f) =>
       f.t === "index.patch" &&
       f.ops.filter((op) => op.op === "evict").length === 2
@@ -134,7 +189,7 @@ test("@load @attention attention leases contain only pending user requests and r
 });
 
 test("project and visible-row acquisition scopes inbox marks, policies and retained task membership", async () => {
-  const app = await coreBackendFixture(await fixture(), {
+  const app = await viewLeaseFixture({
     permissions: {
       listPermissions: () => Promise.resolve([]),
       replyPermission: () => Promise.resolve(),
@@ -145,8 +200,7 @@ test("project and visible-row acquisition scopes inbox marks, policies and retai
     const seed = app.app.index.get("tstv1-core")!;
     const other = { ...seed, id: "tstv1-other", directory: "/another-project" };
     const row = { ...seed, id: "tstv1-visible-row" };
-    app.app.index.upsertMetadata(other);
-    app.app.index.upsertMetadata(row);
+    await app.publishSessions(other, row);
     app.app.backend.core.identities = (ids) =>
       Promise.resolve(ids.flatMap((id) => {
         const value = app.app.index.getMetadata(id);
@@ -251,7 +305,7 @@ test("project and visible-row acquisition scopes inbox marks, policies and retai
 });
 
 test("history-only view demand admits metadata without admitting ancestry or turn bodies", async () => {
-  const app = await coreBackendFixture(await fixture());
+  const app = await viewLeaseFixture();
   const client = new WsClient(app.url);
   try {
     const parent = app.app.index.get("tstv1-core")!;
@@ -260,7 +314,7 @@ test("history-only view demand admits metadata without admitting ancestry or tur
       id: "tstv1-history-neighbor",
       parentID: parent.id,
     };
-    app.app.index.upsertMetadata(neighbor);
+    await app.publishSessions(neighbor);
     await client.connect();
     await client.wait((frame) => frame.t === "index.snapshot");
     client.send({
@@ -300,17 +354,19 @@ test("history-only view demand admits metadata without admitting ancestry or tur
 });
 
 test("@load @transport view leases exclude unrelated sessions and fence replacements", async () => {
-  const app = await coreBackendFixture(await fixture());
+  const app = await viewLeaseFixture();
   const client = new WsClient(app.url);
   try {
     const seed = app.app.index.get("tstv1-core")!;
-    for (let n = 0; n < 4000; n++) {
-      app.app.index.upsertMetadata({
-        ...seed,
-        id: `tstv1-unrelated-${n}`,
-        directory: `/discovered/${n % 130}`,
-      });
-    }
+    const unrelated = (n: number, timeUpdated = seed.timeUpdated) => ({
+      ...seed,
+      id: `tstv1-unrelated-${n}`,
+      directory: `/discovered/${n % 130}`,
+      timeUpdated,
+    });
+    await app.publishCatalog(
+      Array.from({ length: 4000 }, (_, n) => unrelated(n)),
+    );
     await client.connect();
     await client.wait((f) => f.t === "index.snapshot");
     assertEquals(
@@ -345,15 +401,10 @@ test("@load @transport view leases exclude unrelated sessions and fence replacem
           : []
       );
     const before = client.frames.length;
-    for (let n = 0; n < 8000; n++) {
-      app.app.index.upsertMetadata({
-        ...seed,
-        id: `tstv1-unrelated-${n}`,
-        directory: `/discovered/${n % 130}`,
-        timeUpdated: 2,
-      });
-    }
-    app.app.index.upsertMetadata({ ...seed, title: "Leased change" });
+    await app.publishCatalog(
+      Array.from({ length: 8000 }, (_, n) => unrelated(n, 2)),
+    );
+    await app.publishSessions({ ...seed, title: "Leased change" });
     await client.wait((f) =>
       f.t === "index.patch" &&
       f.ops.some((op) =>
@@ -376,17 +427,10 @@ test("@load @transport view leases exclude unrelated sessions and fence replacem
     const halves: number[][] = [[], []];
     for (let second = 0; second < 60; second++) {
       const at = client.frames.length;
-      app.app.index.upsertMetadata({
-        ...seed,
-        id: `tstv1-unrelated-${second}`,
-        directory: `/discovered/${second % 130}`,
-        timeUpdated: second + 3,
-      });
-      app.app.index.upsertMetadata({
-        ...seed,
-        title: `Minute ${second}`,
-        timeUpdated: second + 3,
-      });
+      await app.publishSessions(
+        unrelated(second, second + 3),
+        { ...seed, title: `Minute ${second}`, timeUpdated: second + 3 },
+      );
       await new Promise((resolve) => setTimeout(resolve, 1000));
       const published = ids(client.frames.slice(at));
       assertEquals(published, [seed.id]);
@@ -419,7 +463,7 @@ test("@load @transport view leases exclude unrelated sessions and fence replacem
       crumbs: [],
       rows: [],
     });
-    app.app.index.upsertMetadata({ ...seed, title: "Must stay evicted" });
+    await app.publishSessions({ ...seed, title: "Must stay evicted" });
     await client.rpc("prefs.get", {});
     assert(
       !client.frames.some((f) =>
@@ -436,7 +480,7 @@ test("@load @transport view leases exclude unrelated sessions and fence replacem
 });
 
 test("a delivered failed helper is excluded from out-of-view transcript admission (D81/D82)", async () => {
-  const app = await coreBackendFixture(await fixture());
+  const app = await viewLeaseFixture();
   const client = new WsClient(app.url);
   try {
     const seed = app.app.index.getMetadata("tstv1-core")!;
@@ -447,8 +491,7 @@ test("a delivered failed helper is excluded from out-of-view transcript admissio
       parentID: parent.id,
       activity: { terminal: 70, outcome: "failed" as const },
     };
-    app.app.index.upsertMetadata(parent);
-    app.app.index.upsertMetadata({
+    await app.publishSessions(parent, {
       ...child,
       activity: {
         ...child.activity,
@@ -469,7 +512,7 @@ test("a delivered failed helper is excluded from out-of-view transcript admissio
 });
 
 test("out-of-view supervised sessions share the scoped inbox revision without leasing index or marks", async () => {
-  const app = await coreBackendFixture(await fixture());
+  const app = await viewLeaseFixture();
   const client = new WsClient(app.url);
   const rpc = new Rpc(() => {}), inbox = createInbox(rpc);
   const receive = (data: { toString(): string }) =>
@@ -484,7 +527,7 @@ test("out-of-view supervised sessions share the scoped inbox revision without le
       activity: { work: { fresh: true, keys: ["run"] } },
     };
     const key = entityKey("session", work.id);
-    app.app.index.upsertMetadata(work);
+    await app.publishSessions(work);
     app.app.backend.core.identities = (ids) =>
       Promise.resolve(ids.flatMap((id) => app.app.index.getMetadata(id) ?? []));
     await client.connect();
@@ -501,7 +544,7 @@ test("out-of-view supervised sessions share the scoped inbox revision without le
         terminalOrigin: "live" as const,
       },
     };
-    app.app.index.upsertMetadata(finished);
+    await app.publishSessions(finished);
     await waitFor(
       () => inbox.entities.get(key)?.state,
       (s) => s === "finished",
@@ -512,12 +555,12 @@ test("out-of-view supervised sessions share the scoped inbox revision without le
     await waitFor(() => inbox.entities.get(key), (s) => s === undefined);
     assertEquals(inbox.state.inbox.seen[work.id], undefined);
 
-    app.app.index.upsertMetadata({
+    await app.publishSessions({
       ...work,
       activity: { ...finished.activity, ...work.activity },
     });
     await waitFor(() => inbox.entities.get(key)?.state, (s) => s === "working");
-    app.app.index.remove(work.id);
+    await app.remove(work.id);
     await waitFor(() => inbox.entities.get(key), (s) => s === undefined);
     assert(
       !client.frames.some((frame) =>
@@ -548,7 +591,7 @@ test("out-of-view supervised sessions share the scoped inbox revision without le
 
 for (const admission of ["attention", "task"]) {
   test(`late index admission through ${admission} replays known facts without a later mutation or recovery`, async () => {
-    const app = await coreBackendFixture(await fixture());
+    const app = await viewLeaseFixture();
     const recovery: unknown[] = [];
     const client = new WsClient(app.url),
       rpc = new Rpc((frame) => recovery.push(frame)),
@@ -579,7 +622,6 @@ for (const admission of ["attention", "task"]) {
           permissions: { keys: [], fresh: true },
         },
       };
-      app.app.index.upsertMetadata(child);
       const unrelated = {
         ...child,
         id: "tstv1-unrelated-known",
@@ -590,7 +632,7 @@ for (const admission of ["attention", "task"]) {
           inputs: { keys: ["unrelated-question"], fresh: true },
         },
       };
-      app.app.index.upsertMetadata(unrelated);
+      await app.publishSessions(child, unrelated);
       app.app.backend.core.identities = (ids) =>
         Promise.resolve(
           ids.flatMap((id) => app.app.index.getMetadata(id) ?? []),
@@ -610,7 +652,7 @@ for (const admission of ["attention", "task"]) {
           },
         },
       };
-      app.app.index.upsertMetadata(active);
+      await app.publishSessions(active);
       await client.rpc("sessions.seen", { sessionID: child.id, terminal: 100 });
       await client.rpc("prefs.get", {});
       assertEquals(
@@ -658,7 +700,7 @@ for (const admission of ["attention", "task"]) {
       // D82 delivers the canonical verdict, not its out-of-scope index/marks.
       assertEquals(stateOf(unrelated.id)?.state, "blocked");
       const at = client.frames.length;
-      app.app.index.upsertMetadata({
+      await app.publishSessions({
         ...active,
         title: "Same known facts, changed title",
       });

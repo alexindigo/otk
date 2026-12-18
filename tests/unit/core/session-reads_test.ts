@@ -1,11 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import { OperationFailure } from "@otk/protocol";
+import {
+  heldTranscriptsMigrations,
+  OtkDb,
+  SessionDirectory,
+  SessionOwners,
+  sessionOwnersMigrations,
+} from "@otk/store";
 import { RequestFailure } from "@otk/client";
 import { type Harness, HarnessError, type HarnessSink } from "@otk/harness";
 import type { IndexMetadata, RpcResult, SessionListPage } from "@otk/protocol";
 import { startApplication } from "../../../application.ts";
+import { register as registerSessions } from "../../../core/features/sessions.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
 import { startInstance } from "../../../core/service.ts";
+import { InstanceDigest } from "../../../core/digest/runtime.ts";
+import { OwnershipMap } from "../../../core/index/ownership.ts";
+import { SessionHierarchy } from "../../../core/index/session-hierarchy.ts";
+import { SessionReads } from "../../../core/index/session-reads.ts";
+import { ExecutionFailure } from "../../../core/requests/failures.ts";
+import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { fixturePage } from "../../support/message-pages.ts";
 import { test } from "../../support/resources.ts";
 import { WsClient } from "../../support/ws-client.ts";
@@ -139,6 +154,218 @@ async function socket(port: number) {
   return client;
 }
 
+test("sessions.identities preserves admission through every ancestor lookup", async function identityAncestryAdmission() {
+  const root = row("root", 1);
+  const parent = row("parent", 2, root.id);
+  const child = row("child", 3, parent.id);
+  const host = backend("host", [root, parent, child]);
+  const rpc = new RpcRegistry(host.harness, undefined);
+  const hierarchy = new SessionHierarchy();
+  registerSessions(rpc, host.harness, undefined, undefined, hierarchy);
+  const calls: unknown[] = [];
+  const identities = host.harness.core.identities;
+  host.harness.core.identities = (keys, signal, priority) => {
+    calls.push({ keys, signal, priority });
+    return identities(keys, signal);
+  };
+  const signal = new AbortController().signal;
+  for (const admission of [undefined, "interactive", "background"] as const) {
+    hierarchy.reset([]);
+    calls.length = 0;
+    const prepared = rpc.prepare("sessions.identities", { ids: [child.id] });
+    const rows = await prepared.run(
+      admission && {
+        admission,
+        signal,
+        key: { clientID: "client", key: "identity", window: "window" },
+        progress() {},
+        beforeEffect: () => Promise.resolve(),
+        checkpoint: () => Promise.resolve(),
+        local() {
+          throw new Error("Unexpected local write");
+        },
+      },
+      { id: "identity", signal, defer() {} },
+    ) as RpcResult<"sessions.identities">;
+    assertEquals(rows[0]?.hierarchy?.rootID, root.id);
+    const priority = admission === "background" ? "background" : "user";
+    assertEquals(
+      calls,
+      [child, parent, root].map(({ id }) => ({ keys: [id], signal, priority })),
+    );
+  }
+});
+
+test("guarded identities forward independent priorities", async function guardedIdentityAdmission() {
+  const child = row("child", 1);
+  const host = backend("host", [child]);
+  const calls: unknown[] = [];
+  const identities = host.harness.core.identities;
+  host.harness.core.identities = (keys, signal, priority = "user") => {
+    calls.push({ keys, signal, priority });
+    return identities(keys, signal);
+  };
+  const reads = new SessionReads(() => ({ core: host.harness.core }));
+  const bound = reads.for(host);
+  const signal = new AbortController().signal;
+  const results = await Promise.all([
+    bound.identities([child.id], signal, "background"),
+    bound.identities([child.id], signal),
+  ]);
+  assertEquals(results.map((rows) => rows.map(({ id }) => id)), [
+    [child.id],
+    [child.id],
+  ]);
+  assertEquals(calls, [
+    { keys: [child.id], signal, priority: "background" },
+    { keys: [child.id], signal, priority: "user" },
+  ]);
+});
+
+test("native readiness supersedes a retained first-page preview even while history is pending", async function previewUntilNativeReady() {
+  const config = await settings();
+  const descriptor = {
+    id: "host",
+    kind: "fixture",
+    digestStatePath: config.state.path,
+  };
+  const host = backend("native", []);
+  const digest = new InstanceDigest(descriptor, {
+    provider: "opencode-v1",
+    native: {
+      harness: config.harness,
+      index: config.index,
+      attachments: config.attachments,
+    },
+    policy: config.digest,
+  }, () => {});
+  const instances = new InstanceRegistry(descriptor, host.harness, digest);
+  const owner = instances.default;
+  const db = new OtkDb(config.state.path, [sessionOwnersMigrations], {
+    busyms: 0,
+  });
+  const reads = new SessionReads(
+    () => ({ core: host.harness.core }),
+    instances,
+    new OwnershipMap(new SessionOwners(db), () => {}),
+  );
+  const cached = row("retained", 1);
+  let retainedReads = 0;
+  digest.bridge.retainedList = () => {
+    retainedReads++;
+    return Promise.resolve([cached]);
+  };
+  try {
+    await owner.start({} as HarnessSink);
+    owner.historyStarted();
+    const input = { directory, limit: 1 };
+    const signal = new AbortController().signal;
+    const preview = await reads.retainedList(input, signal);
+    assertEquals(preview?.items.map(({ id }) => id), [cached.id]);
+
+    // Native readiness is published after this cache lookup starts, but before
+    // the awaiting list handler could return the preview as its result.
+    const overtaken = reads.retainedList(input, signal);
+    owner.connectionState = "connected";
+    assertEquals(await overtaken, undefined);
+    assertEquals(await reads.retainedList(input, signal), undefined);
+    assertEquals(retainedReads, 2);
+    assert(owner.initialInventoryPending);
+  } finally {
+    await owner.stop();
+    db.close();
+  }
+});
+
+test("native absence settles with history pending; a partial lookup stays unconfirmed and resolves later", async function distinguishNativeAbsence() {
+  const db = new OtkDb(await fixture(), [heldTranscriptsMigrations], {
+    busyms: 0,
+  });
+  try {
+    const directory = new SessionDirectory(db);
+    const definitive = backend("native", []);
+    const partialRows: IndexMetadata[] = [];
+    const partial = backend("partial", partialRows);
+    const nativeKey = id("definitive"), pending = row("provisional", 1);
+    const key = (sessionID: string) => ({ instanceID: "host", sessionID });
+    let historyPending = true;
+    let generation = "first";
+    const retired = Promise.withResolvers<void>();
+    const witness = Promise.withResolvers<void>();
+    const consult = definitive.harness.core.identities.bind(
+      definitive.harness.core,
+    );
+    definitive.harness.core.identities = async (keys, signal) => {
+      if (keys.includes(id("retired"))) {
+        witness.resolve();
+        await retired.promise;
+      }
+      return await consult(keys, signal);
+    };
+    const reads = new SessionReads(
+      () => ({ core: partial.harness.core }),
+      undefined,
+      undefined,
+      directory,
+    );
+    const bind = (harness: Harness) =>
+      reads.for({
+        harness,
+        get historyPending() {
+          return historyPending;
+        },
+        get providerGeneration() {
+          return generation;
+        },
+        sessionAdmission: {
+          instanceID: "host",
+          generation: 1,
+          active: () => true,
+          owns: () => false,
+          allows: () => true,
+          claim: () => true,
+        },
+      });
+    const native = bind({
+      ...definitive.harness,
+      core: { ...definitive.harness.core, completeIdentityLookup: true },
+    });
+    const indexOnly = bind(partial.harness);
+    const terminal = await assertRejects(
+      () => native.getSession(nativeKey),
+      ExecutionFailure,
+    );
+    assertEquals(terminal.failure.code, "session.missing");
+    assertEquals(directory.verdict(key(nativeKey)).state, "missing");
+    assertEquals(definitive.calls, [["identities", nativeKey]]);
+    assertEquals(historyPending, true);
+
+    const uncertain = await assertRejects(
+      () => indexOnly.getSession(pending.id),
+      OperationFailure,
+    );
+    assertEquals(uncertain.code, "session.unconfirmed");
+    assertEquals(directory.verdict(key(pending.id)).state, "live");
+    assertEquals(partial.calls, [["identities", pending.id]]);
+    partialRows.push(pending);
+    historyPending = false;
+    assertEquals((await indexOnly.getSession(pending.id)).id, pending.id);
+
+    const oldKey = id("retired");
+    const old = assertRejects(
+      () => native.getSession(oldKey),
+      OperationFailure,
+    );
+    await witness.promise;
+    generation = "replacement";
+    retired.resolve();
+    assertEquals((await old).code, "session.unconfirmed");
+    assertEquals(directory.verdict(key(oldKey)).state, "live");
+  } finally {
+    db.close();
+  }
+});
+
 test("a native transcript race settles the read without a public failure", async () => {
   const config = await settings(), item = row("superseded", 1);
   const host = backend("host", [item]);
@@ -242,10 +469,12 @@ test("session reads partition by owner, preserve request order and never probe u
   );
   const second = instances.add({ id: "other", kind: "fixture" }, other.harness);
   const app = await startApplication(config, instances, config.state.path);
+  let client: WsClient | undefined;
   try {
     await startInstance(second, app.index, app.ownership, app.connections);
     host.sink.indexReset([row("a", 2), row("c", 1)]);
     other.sink.indexReset([helper, root]);
+    client = await socket(app.server.addr.port);
     const rpc = app.connections.rpc;
     const rows = await rpc.dispatch("sessions.identities", {
       ids: [id("c"), root.id, id("missing"), id("a"), helper.id],
@@ -272,12 +501,12 @@ test("session reads partition by owner, preserve request order and never probe u
       destination: null,
       remembered: "notOpened",
     });
-    await rpc.dispatch("sessions.opened", { sessionID: root.id, opened: true });
+    await client.rpc("sessions.opened", { sessionID: root.id, opened: true });
     assertEquals(await rpc.dispatch("navigation.default", preferred), {
       destination: root.id,
       remembered: "selected",
     });
-    await rpc.dispatch("sessions.opened", {
+    await client.rpc("sessions.opened", {
       sessionID: root.id,
       opened: false,
     });
@@ -285,7 +514,7 @@ test("session reads partition by owner, preserve request order and never probe u
       destination: null,
       remembered: "closed",
     });
-    await rpc.dispatch("sessions.opened", { sessionID: root.id, opened: true });
+    await client.rpc("sessions.opened", { sessionID: root.id, opened: true });
     assertEquals(
       (await rpc.dispatch("session.messages", { sessionID: root.id }) as {
         sessionID: string;
@@ -299,7 +528,7 @@ test("session reads partition by owner, preserve request order and never probe u
       root.id,
     );
     assertEquals(
-      (await rpc.dispatch("tasks.promote", { sessionID: helper.id }) as {
+      (await client.rpc("tasks.promote", { sessionID: helper.id }) as {
         sessions: string[];
       }).sessions,
       [root.id],
@@ -319,6 +548,7 @@ test("session reads partition by owner, preserve request order and never probe u
     );
     assertEquals(host.calls, [["identities", id("c"), id("a")]]);
   } finally {
+    await client?.close();
     await app.stop();
   }
 });

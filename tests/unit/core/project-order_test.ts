@@ -4,12 +4,18 @@ import {
   Checkouts,
   checkoutsMigrations,
   OtkDb,
+  programsMigrations,
+  ProgramStore,
   ProjectOrderStore,
   projectsMigrations,
+  signingMigrations,
+  SigningStore,
 } from "@otk/store";
 import type { ProjectSeed } from "@otk/harness";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
 import { ProjectOrder } from "../../../core/features/project-order.ts";
+import { ProjectPrograms } from "../../../core/features/programs.ts";
+import { SigningPolicy } from "../../../core/features/signing-policy.ts";
 import { tempDir, test } from "../../support/resources.ts";
 
 const oldRemote = "github.com/org/old";
@@ -35,6 +41,43 @@ const checkout = (
       remote: { key: two.remote ?? oldRemote },
     },
   }],
+});
+
+test("prepared rank evidence yields and does not require pairwise path witnesses", async function prepareRankSnapshot() {
+  const identity = new ProjectIdentity();
+  const seeds = Array.from({ length: 130 }, (_, i) => checkout(`/source-${i}`));
+  const plan = (await identity.prepareLearn(seeds))!;
+  const preview = identity.previewPreparedLearn(plan)!;
+  const work = preview.rankEvidence();
+  let steps = 0;
+  let step = work.next();
+  while (!step.done) {
+    steps++;
+    step = work.next();
+  }
+  assertEquals(step.value.length, 130);
+  assertEquals(steps > 0, true);
+  assertEquals(identity.topology("/source-0"), undefined);
+  const db = new OtkDb(await tempDir("rank-snapshot-"), [projectsMigrations], {
+    busyms: 0,
+  });
+  try {
+    identity.finishPreparedLearn(plan);
+    const store = new ProjectOrderStore(db);
+    const order = new ProjectOrder(store, identity);
+    try {
+      order.admit("local", ["/source-0", "/source-1"]);
+      assertEquals(
+        store.alias("local", "/source-0"),
+        store.alias("local", "/source-1"),
+      );
+      assertNotEquals(store.alias("local", "/source-0"), undefined);
+    } finally {
+      order.close();
+    }
+  } finally {
+    db.close();
+  }
 });
 
 test("only the current original remote anchor can inherit a departing slot", async () => {
@@ -434,5 +477,73 @@ test("project order upgrade repairs a stranded root without moving its saved slo
     ]);
   } finally {
     upgraded.close();
+  }
+});
+
+test("rank replay and both policy merges commit together in one transaction", async () => {
+  const db = new OtkDb(await tempDir("order-command-merge-"), [
+    projectsMigrations,
+    programsMigrations,
+    signingMigrations,
+  ], { busyms: 0 });
+  const signing = new SigningStore(db);
+  const programStore = new ProgramStore(db, signing);
+  const store = new ProjectOrderStore(db, (user, retired, survivor, tx) => {
+    programs.mergeExecution(user, retired, survivor, tx);
+    signingPolicy.merge(retired, survivor, tx);
+  });
+  const programs = new ProjectPrograms(programStore, store, {
+    owner: () => undefined,
+  });
+  const signingPolicy = new SigningPolicy(signing, programs);
+  const order = new ProjectOrder(store, {
+    topology: (directory) =>
+      directory === "/retired"
+        ? { canonicalRoot: "/keep", leafDirectory: directory, repoID: "repo" }
+        : undefined,
+    grouped: (directory) => directory === "/retired",
+    retired: () => false,
+  });
+  try {
+    const survivor = store.create("u", "/keep");
+    const retired = store.create("u", "/retired");
+    store.attach("u", "/alias-z", retired);
+    store.attach("u", "/alias-a", retired);
+    const keepScope = { kind: "project", id: survivor } as const;
+    const dropScope = { kind: "project", id: retired } as const;
+    const keepExec = { mode: "host" } as const;
+    const dropExec = { mode: "container", template: "old" } as const;
+    const keepKey = { holderID: "keep", fingerprint: "keep-key" };
+    const dropKey = { holderID: "drop", fingerprint: "drop-key" };
+    programStore.policies.setExecution(keepScope, keepExec);
+    programStore.policies.setExecution(dropScope, dropExec);
+    signing.setPolicy(keepScope, keepKey);
+    signing.setPolicy(dropScope, dropKey);
+    db.connection.exec(
+      "INSERT INTO project_order_legacy VALUES ('u','/legacy-z',0),('u','/legacy-a',1)",
+    );
+    const notices: unknown[] = [];
+    const changes: unknown[] = [];
+    programs.executionNotices.listen((notice) => notices.push(notice));
+    store.listen((change) => changes.push(change));
+
+    order.admit("u", []);
+    assertEquals(store.list("u").map((row) => row.directories), [
+      ["/keep", "/retired", "/alias-z", "/alias-a"],
+      ["/legacy-z"],
+      ["/legacy-a"],
+    ]);
+    assertEquals(store.alias("u", "/retired"), survivor);
+    assertEquals(store.legacy("u"), []);
+    assertEquals(programStore.policies.execution(keepScope), keepExec);
+    assertEquals(programStore.policies.execution(dropScope), undefined);
+    assertEquals(signing.policy(keepScope), keepKey);
+    assertEquals(signing.policy(dropScope), undefined);
+    assertEquals(changes, [{ user: "u", removed: [retired] }]);
+    assertEquals(notices.length, 1);
+  } finally {
+    order.close();
+    programs.close();
+    db.close();
   }
 });

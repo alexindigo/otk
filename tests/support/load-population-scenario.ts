@@ -20,6 +20,7 @@ import { resources } from "./resources.ts";
 import { SessionScale } from "./session-scale.ts";
 import { seedScaleSeen } from "./scale-seen.ts";
 import type { ControlRequest, TestLease } from "./fixture-control.ts";
+import { WsClient } from "./ws-client.ts";
 
 /** Paired stock-native populations; only the visible demand stays fixed. */
 export async function loadPopulationScenario(large: boolean) {
@@ -218,8 +219,14 @@ export async function loadPopulationScenario(large: boolean) {
     (n) => n === population + 1,
     120000,
   );
-  await rpc.dispatch("prefs.set", { key: "theme", value: "otk-dark" });
-  await rpc.dispatch("layout.patch", { rightCollapsed: true });
+  const prefs = new WsClient(`http://127.0.0.1:${app.server.addr.port}`);
+  try {
+    await prefs.connect();
+    await prefs.rpc("prefs.set", { key: "theme", value: "otk-dark" });
+    await prefs.rpc("layout.patch", { rightCollapsed: true });
+  } finally {
+    await prefs.close();
+  }
   const info = {
     root: native.root,
     url: `http://127.0.0.1:${app.server.addr.port}`,

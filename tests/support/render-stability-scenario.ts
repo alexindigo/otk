@@ -222,7 +222,7 @@ export async function renderStabilityScenario() {
       }
     });
   }
-  function endReply(target: string | undefined): void {
+  async function endReply(target: string | undefined): Promise<void> {
     if (phase !== "streaming") throw new Error("Render reply is not streaming");
     // Each control supplies just its own terminal authority. In particular an
     // idle update must not rescue a missing message/error-driven flush.
@@ -253,7 +253,7 @@ export async function renderStabilityScenario() {
         // Use the owned core tombstone port, not index eviction or a reply end.
         // The core observer emits the held tail ahead of index wire publication.
         if (
-          !sink.index?.applyDigest({
+          !await sink.index?.applyDigest({
             id,
             revision: 1,
             summary: { state: "ready", revision: 1 },
@@ -298,7 +298,7 @@ export async function renderStabilityScenario() {
           if (action === "render-start") startReply();
           else if (action === "render-step" && text !== undefined) {
             stepReply(text);
-          } else if (action === "render-end") endReply(target);
+          } else if (action === "render-end") await endReply(target);
           else throw new Error("Action outside render stability fixture");
           return null;
         }

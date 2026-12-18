@@ -5,7 +5,7 @@ import { join } from "@std/path";
 import { start } from "../../main.ts";
 import { cfg } from "../support/config.ts";
 import { waitFor } from "../support/opencode.ts";
-import { resources, tempDir, test } from "../support/resources.ts";
+import { bounded, resources, tempDir, test } from "../support/resources.ts";
 import { WsClient } from "../support/ws-client.ts";
 import { assertIdentityFields } from "../support/identity-assertions.ts";
 import { DatabaseSync } from "node:sqlite";
@@ -13,7 +13,12 @@ import type { SessionListPage } from "@otk/protocol";
 import type { DigestPressure } from "../../core/digest/protocol.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
 import { providerAreaPath } from "../../core/digest/provider-area.ts";
-import { sessionListReadCodec } from "@otk/harness";
+import { InboxFeature } from "../../core/features/inbox.ts";
+import {
+  type ProviderReadKinds,
+  type ProviderReadOptions,
+  sessionListReadCodec,
+} from "@otk/harness";
 import { coreBackendFixture } from "../support/core-backend.ts";
 import { startWithManualWorkerClock } from "../fixtures/core/manual-worker-clock.ts";
 import {
@@ -386,6 +391,32 @@ async function nativeFixture(
   };
 }
 
+/** Substitute only the digest module during this bridge's Worker construction. */
+function startWithDigestCoverageHold(
+  bridge: DigestBridge,
+  owner: string,
+  sessionID: string,
+): Promise<void> {
+  const NativeWorker = globalThis.Worker;
+  const module = new URL("../../core/digest/worker.ts", import.meta.url);
+  const bootstrap = new URL(
+    "../fixtures/core/digest-coverage-hold-worker.ts",
+    import.meta.url,
+  );
+  bootstrap.searchParams.set("owner", owner);
+  bootstrap.searchParams.set("sessionID", sessionID);
+  globalThis.Worker = class extends NativeWorker {
+    constructor(specifier: string | URL, options?: WorkerOptions) {
+      super(String(specifier) === module.href ? bootstrap : specifier, options);
+    }
+  };
+  try {
+    return bridge.start();
+  } finally {
+    globalThis.Worker = NativeWorker;
+  }
+}
+
 test("@load @sessions @messages metadata demand stops newest-first at its boundary, extends older, drains high then normal then source discovery", async () => {
   const native = await nativeFixture(5, true);
   const source = native.db!;
@@ -449,19 +480,24 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
     pressure: (value) => samples.push(value),
     diagnostic: (error) => errors.push(String(error)),
   });
+  const owner = "cursor-viewer";
+  const id = "opcv1-ses_idle0";
+  function setPageHold(pendingPage: boolean) {
+    bridge.scope(owner, { sessions: [], pendingPage });
+  }
   let derived: DatabaseSync | undefined;
   let reader: DatabaseSync | undefined;
   try {
     bridge.discoveryProject("/inactive", false);
-    bridge.scope("cursor-viewer", { sessions: [] });
+    // The fixture's HTTP hold does not fence direct SQLite reads.
+    setPageHold(true);
     bridge.requested();
-    await bridge.start();
+    await startWithDigestCoverageHold(bridge, owner, id);
     await bridge.projects(1, new AbortController().signal);
     const signal = new AbortController().signal;
-    await bridge.transcriptMetadata("opcv1-ses_idle0", [], signal, undefined, {
-      messageID: "msg_5",
-      created: 6,
-    });
+    const newest = { messageID: "msg_5", created: 6 };
+    const older = { messageID: "msg_3", created: 4 };
+    await bridge.transcriptMetadata(id, [], signal, undefined, newest);
     derived = new DatabaseSync(join(statePath, "digest.db"), {
       readOnly: true,
     });
@@ -473,7 +509,15 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
       reader!.prepare(
         "SELECT message_id FROM opcv1_messages WHERE session_id='opcv1-ses_idle0' ORDER BY time_created DESC,message_id DESC",
       ).all().map((r) => r.message_id);
-    assertEquals(messages(), ["msg_7", "msg_6", "msg_5"]);
+    const waitForRows = (expected: string[]) =>
+      waitFor(messages, (rows) =>
+        rows.length === expected.length &&
+        rows.every((row, index) => row === expected[index]));
+    assertEquals(messages(), [], "metadata settles before coverage starts");
+    bridge.requestTranscriptCoverage(id, "attention", newest);
+    setPageHold(false);
+    const firstRows = ["msg_7", "msg_6", "msg_5"];
+    assertEquals(await waitForRows(firstRows), firstRows);
     assertEquals(
       derived.prepare(
         "SELECT state FROM digest_sessions WHERE id='opcv1-ses_idle0'",
@@ -481,11 +525,12 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
       "digesting",
     );
     bridge.requested();
-    await bridge.transcriptMetadata("opcv1-ses_idle0", [], signal, undefined, {
-      messageID: "msg_3",
-      created: 4,
-    });
-    assertEquals(messages(), ["msg_7", "msg_6", "msg_5", "msg_4", "msg_3"]);
+    await bridge.transcriptMetadata(id, [], signal, undefined, older);
+    assertEquals(messages(), firstRows, "metadata does not extend coverage");
+    bridge.requestTranscriptCoverage(id, "attention", older);
+    setPageHold(false);
+    const extendedRows = [...firstRows, "msg_4", "msg_3"];
+    assertEquals(await waitForRows(extendedRows), extendedRows);
     assertEquals(
       reader.prepare(
         "SELECT complete_revision FROM opcv1_scan WHERE session_id='opcv1-ses_idle0'",
@@ -497,13 +542,14 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
       query: "Idle 1",
       limit: 1,
     }, { owner: "normal-list", priority: "user", signal });
-    await waitFor(
-      () =>
-        publications.filter((p) => p.id === "opcv1-ses_idle0").at(-1)?.count,
-      (value) => value === 5,
+    const edge = await waitFor(
+      () => publications.findIndex((p) => p.id === id && (p.count ?? 0) >= 5),
+      (index) => index >= 0,
     );
+    assertEquals(publications[edge].count, 5);
+    assertEquals(messages(), extendedRows, "the bounded prefix is still held");
     assertEquals(samples.at(-1)?.nativeReads?.["session-discovery"] ?? 0, 0);
-    const beforeIdle = publications.length;
+    setPageHold(false);
     await waitFor(
       () => publications.filter((p) => p.ready).map((p) => p.id),
       (ids) => new Set(ids).size === 4,
@@ -512,8 +558,8 @@ test("@load @sessions @messages metadata demand stops newest-first at its bounda
       ...new Set(publications.filter((p) => p.ready).map((p) => p.id)),
     ];
     assertEquals(ready.slice(0, 2), ["opcv1-ses_idle0", "opcv1-ses_idle1"]);
-    const highChunks = publications.slice(beforeIdle).filter((p) =>
-      p.id === "opcv1-ses_idle0" && p.count !== undefined
+    const highChunks = publications.slice(edge + 1).filter((p) =>
+      p.id === id && p.count !== undefined
     );
     assertEquals(highChunks.map((p) => p.count), [7, 8]);
     await waitFor(() => samples.at(-1)?.queued, (value) => value === 0);
@@ -648,20 +694,60 @@ test("@load @sessions @attention project-only cold and warm startup seeds an unt
     await app.stop();
     native.requests.clear();
     samples = [];
-    app = await start(native.settings, {
-      section() {},
-      pressure: (value) => samples.push(value),
-    });
+    // The native fixture persists what its earlier live terminal event conveyed.
+    native.db!.prepare("INSERT INTO message(id,session_id,data) VALUES(?,?,?)")
+      .run(
+        "msg_finish",
+        "ses_idle0",
+        JSON.stringify({
+          role: "assistant",
+          time: { created: 10, completed: 20 },
+        }),
+      );
+    let restart: Awaited<ReturnType<typeof start>> | undefined;
+    const history = Promise.withResolvers<void>();
+    let atReady: {
+      status?: string | null;
+      unseen?: number | null;
+      indexed: number;
+    } | undefined;
+    app = restart = await start(
+      native.settings,
+      {
+        section() {},
+        pressure: (value) => samples.push(value),
+      },
+      undefined,
+      undefined,
+      (phase) => {
+        if (phase === "native-ready") {
+          const inbox = restart?.connections.sources.find((s) =>
+            s instanceof InboxFeature
+          );
+          const summary = inbox?.get().summaries?.[idle];
+          atReady = {
+            status: summary?.status,
+            unseen: summary?.unseenCount,
+            indexed: restart ? [...restart.index.values()].length : -1,
+          };
+        } else if (phase === "history-complete") history.resolve();
+      },
+    );
     client = new WsClient(`http://127.0.0.1:${app.server.addr.port}`);
     await client.connect();
     await waitFor(
       () => app.connections.harnessState,
       (value) => value === "connected",
     );
+    assertEquals(atReady, { status: "finished", unseen: 1, indexed: 0 });
     assertEquals(
       (await snapshot()).summaries?.[idle]?.status,
       "finished",
       "never-demanded unseen work survives restart",
+    );
+    await bounded(
+      "terminal-only row joins post-ready history",
+      history.promise,
     );
     assertEquals(
       [...app.index.values()].length,
@@ -686,10 +772,22 @@ test("@load @sessions @attention project-only cold and warm startup seeds an unt
     await app.stop();
     native.requests.clear();
     samples = [];
-    app = await start(native.settings, {
-      section() {},
-      pressure: (value) => samples.push(value),
-    });
+    const warmReady = Promise.withResolvers<number>();
+    let warm: Awaited<ReturnType<typeof start>> | undefined;
+    app = warm = await start(
+      native.settings,
+      {
+        section() {},
+        pressure: (value) => samples.push(value),
+      },
+      undefined,
+      undefined,
+      (phase) => {
+        if (phase === "native-ready") {
+          warmReady.resolve(warm ? [...warm.index.values()].length : -1);
+        }
+      },
+    );
     client = new WsClient(`http://127.0.0.1:${app.server.addr.port}`);
     await client.connect();
     await waitFor(
@@ -697,7 +795,7 @@ test("@load @sessions @attention project-only cold and warm startup seeds an unt
       (value) => value === "connected",
     );
     assertEquals(
-      [...app.index.values()].length,
+      await bounded("warm native readiness sample", warmReady.promise),
       0,
       "warm startup does not replay retained catalog",
     );
@@ -715,6 +813,57 @@ test("@load @sessions @attention project-only cold and warm startup seeds an unt
   } finally {
     await client.close();
     await app.stop();
+  }
+});
+
+test("@load @sessions @transport project demand completes its native page while startup history is held", async () => {
+  const native = await nativeFixture(500, true);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const original = DigestBridge.prototype.read;
+  DigestBridge.prototype.read = async function holdTerminalHistory<
+    K extends keyof ProviderReadKinds,
+  >(
+    kind: K,
+    input: ProviderReadKinds[K]["input"],
+    options: ProviderReadOptions,
+  ): Promise<ProviderReadKinds[K]["result"]> {
+    if (
+      kind === "supervision.terminals" &&
+      this.options.statePath === native.settings.state.path
+    ) {
+      entered.resolve();
+      await release.promise;
+    }
+    return await original.call(
+      this,
+      kind,
+      input,
+      options,
+    ) as ProviderReadKinds[K]["result"];
+  };
+  let app: Awaited<ReturnType<typeof start>> | undefined;
+  let client: WsClient | undefined;
+  try {
+    app = await start(native.settings);
+    await entered.promise;
+    assert(app.instances.default.nativeReady);
+    assert(app.instances.default.historyPending);
+    client = new WsClient(`http://127.0.0.1:${app.server.addr.port}`);
+    await client.connect(idle);
+    const page = await client.rpc<SessionListPage>("sessions.list", {
+      directory: idle,
+    });
+    assertEquals(page.items.length, 20);
+    assertEquals(page.load.state, "complete");
+    assertEquals(page.load.boundary, { kind: "page", limit: 20 });
+    assert(page.older);
+    assert(app.instances.default.historyPending);
+  } finally {
+    release.resolve();
+    DigestBridge.prototype.read = original;
+    await client?.close();
+    await app?.stop();
   }
 });
 
@@ -828,6 +977,10 @@ test("@load @transport @attention real client ingress postpones idle batches, pa
   const client = new WsClient(url);
   const sessionID = "opcv1-ses_idle0";
   try {
+    await waitFor(
+      () => app.connections.harnessState,
+      (state) => state === "connected",
+    );
     // Q1 removes startup admission; demand one unfinished entry to retain this proof's single-chunk fence.
     await app.backend.core.listSessions({ directory: idle, limit: 1 });
     await waitFor(() => [...app.index.values()].length, (n) => n === 1);
@@ -937,6 +1090,10 @@ for (const background of [false, true]) {
     native.settings.digest.background = background;
     const app = await start(native.settings);
     try {
+      await waitFor(
+        () => app.connections.harnessState,
+        (state) => state === "connected",
+      );
       // Q1 removes startup admission; seed this Q2 scheduling proof through explicit list demand.
       await app.backend.core.listSessions({ directory: idle, limit: 6 });
       await waitFor(() => [...app.index.values()].length, (n) => n === 6);

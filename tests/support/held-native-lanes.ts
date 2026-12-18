@@ -87,12 +87,17 @@ export function nativeResponseHold(kind: NativeKind) {
   return { arm, forward, observe, release };
 }
 
-export function heldNativeLanes(native: BrowserNative) {
+export function heldNativeLanes(
+  native: BrowserNative,
+  observe?: (url: URL) => void,
+) {
   const gate = nativeResponseHold(native.kind);
   const proxy = serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
     (request) => {
-      const { pathname, search } = new URL(request.url);
+      const url = new URL(request.url);
+      const { pathname, search } = url;
+      observe?.(url);
       return gate.forward(
         request,
         () =>

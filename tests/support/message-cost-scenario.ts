@@ -98,7 +98,7 @@ export async function messageCostScenario() {
       },
     },
   });
-  const base = f.app.index.get("tstv1-core")!;
+  const base = f.app.index.getMetadata("tstv1-core")!;
   const entries = [{
     ...base,
     title: "Charged session with a deliberately long title to test truncation",
@@ -126,7 +126,7 @@ export async function messageCostScenario() {
     title: "Another project's session",
     directory: root + "/other-project",
   }];
-  for (const entry of entries) f.app.index.upsert(entry);
+  await f.publishSessions(...entries);
   for (const ledger of ledgers.values()) {
     publishUsage(f.app.index, ledger.snapshot());
   }
@@ -203,8 +203,8 @@ export async function messageCostScenario() {
             ledgers.get("tstv1-helper")!.upsert(
               usageHeader(step("tstv1-helper", "next", .05)),
             );
-            const helper = f.app.index.get("tstv1-helper")!;
-            f.app.index.upsert({
+            const helper = f.app.index.getMetadata("tstv1-helper")!;
+            await f.publishSessions({
               ...helper,
               timeUpdated: helper.timeUpdated + 1,
             });

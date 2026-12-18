@@ -5,6 +5,24 @@ import { literal, property, type t } from "./syntax.ts";
 
 const methodName = /^[a-z][\w]*(?:\.[a-zA-Z][\w]*)+$/;
 
+function fixtureRegistry(source: Source, call: t.Node): boolean {
+  if (
+    call.type !== "CallExpression" || call.callee.type !== "MemberExpression"
+  ) {
+    return false;
+  }
+  const object = call.callee.object;
+  if (object.type !== "Identifier") return false;
+  const annotation = source.binding(object.name, object)?.declaration
+    .typeAnnotation;
+  const type = annotation?.type === "TSTypeAnnotation"
+    ? annotation.typeAnnotation
+    : undefined;
+  return type?.type === "TSTypeReference" &&
+    type.typeName.type === "Identifier" &&
+    source.imported(type.typeName)?.name === "RpcRegistry";
+}
+
 function registered(
   sources: ReadonlyMap<string, string>,
   fixture = false,
@@ -32,7 +50,8 @@ function registered(
       if (wrapped && source.function(call) === binding?.value) continue;
       if (
         receiver !== "rpc.register" && receiver !== "registry.register" &&
-        !(receiver === "register" && wrapped)
+        !(receiver === "register" && wrapped) &&
+        !(fixture && fixtureRegistry(source, call))
       ) continue;
       const fixed = literal(source.value(arg));
       if (fixed && methodName.test(fixed)) {

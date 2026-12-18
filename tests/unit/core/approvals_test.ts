@@ -117,6 +117,38 @@ const deferred = <T>() => {
   return { promise, resolve };
 };
 
+test("approval attention distinguishes inherited auto policy waiting from a human ask", async () => {
+  const db = new OtkDb(await fixture(), [permissionMigrations], {
+    busyms: 5000,
+  });
+  const store = new PermissionStore(db), index = new IndexStore();
+  const root = "tstv1-root", helper = "tstv1-child";
+  index.upsert(entry(root));
+  index.upsert(entry(helper, root));
+  store.setAuto(root, true);
+  const approvals = new PermissionFeature(
+    store,
+    index,
+    backend({
+      listPermissions: () => Promise.resolve([]),
+      replyPermission: () => Promise.resolve(),
+    }).capabilities.permissions,
+  );
+  try {
+    approvals.connection("connecting");
+    assertEquals(approvals.attention(helper), "automatic-waiting");
+    approvals.connection("connected");
+    assertEquals(approvals.attention(helper), "automatic-eligible");
+    store.setAuto(helper, false);
+    assertEquals(approvals.attention(helper), "human");
+    approvals.connection("reconnecting");
+    assertEquals(approvals.attention(helper), "human");
+  } finally {
+    approvals.close();
+    db.close();
+  }
+});
+
 test("permissions v3 upgrades project choices to host alone without rewriting activity", async () => {
   const root = await fixture();
   const legacy = new OtkDb(root, [{

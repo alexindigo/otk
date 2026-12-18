@@ -5,6 +5,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/composer.ts";
+import { settleComposerLayout } from "../../pages/notice-geometry.ts";
 
 test.use({ profile: "composer-pickers" });
 
@@ -693,6 +694,9 @@ test("composer.model-picker-beside-unavailable-instance", {
     title: "Picker beside an unavailable instance",
   });
   await page.goto(`${state.url}/#/local/${session.id}`);
+  await expect(page.locator(".otk-session-view.is-empty:not([inert] *)"))
+    .toBeVisible();
+  await settleComposerLayout(page);
   const picker = page.locator(".otk-model-picker:not([inert] *)");
   await picker.getByRole("button", { name: /^Model:/ }).click();
   await expect(picker.getByRole("option").first()).toBeVisible();

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { test } from "../../support/resources.ts";
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertStrictEquals } from "@std/assert";
 import {
   Finishes,
   finishesMigrations,
@@ -86,7 +86,7 @@ test("one publication packet derives and publishes one final Discovered roster",
   }]);
 });
 
-function owner() {
+function owner(openedByUser?: (id: string) => number | undefined) {
   const clock = new ManualClock();
   const mature = () => clock.runNext();
   const entries = new Map<string, IndexMetadata>();
@@ -122,7 +122,7 @@ function owner() {
       published.push({ upserts: [...upserts], removals: [...removals] }),
     clock,
     undefined,
-    undefined,
+    openedByUser,
     (id) => {
       const row = entries.get(id);
       if (!row) return undefined;
@@ -146,6 +146,7 @@ function owner() {
   const get = (id: string) => states.get(entityKey("session", id));
   return {
     entries,
+    family,
     published,
     states,
     supervision,
@@ -160,6 +161,187 @@ function owner() {
     },
   };
 }
+
+test("task scalar packets reuse the immutable helper rollup without rereading members", () => {
+  const o = owner();
+  const task = "task/many-roots";
+  const quiet = Array.from({ length: 64 }, (_, i) => `quiet-${i}`);
+  const active = Array.from({ length: 16 }, (_, i) => `active-${i}`);
+  const anchor = { ...base, id: "anchor" };
+  const unrelated = { ...base, id: "unrelated" };
+  o.roots(
+    new Map([
+      ...quiet.map((id) => [id, task] as const),
+      ...active.map((id) => [id, task] as const),
+      [anchor.id, task],
+      [unrelated.id, "task/unrelated"],
+    ]),
+  );
+  o.states.publicationPacket(() => {
+    for (const id of quiet) o.put({ ...base, id });
+    for (const [i, id] of active.entries()) {
+      o.put({ ...base, id });
+      o.put({
+        ...base,
+        id: `helper-${i}`,
+        parentID: id,
+        timeCreated: i,
+        activity: { work: keys(id) },
+      });
+    }
+    o.put(anchor);
+    o.put(unrelated);
+  });
+  const get = () => o.states.get(entityKey("task", task))!;
+  const previous = get();
+  const unrelatedState = o.states.get(entityKey("task", "task/unrelated"));
+  const values = o.states.values();
+  const getState = values.get.bind(values);
+  const metadata = o.family.getMetadata;
+  let sessionReads = 0;
+  const metadataReads: string[] = [];
+  values.get = (key) => {
+    if (key.startsWith("session:")) sessionReads++;
+    return getState(key);
+  };
+  o.family.getMetadata = (id) => {
+    metadataReads.push(id);
+    return metadata(id);
+  };
+  o.published.length = 0;
+  o.states.publicationPacket(() => {
+    o.put({ ...anchor, activity: { terminal: 20 } });
+    o.put({ ...anchor, activity: { terminal: 21 } });
+  });
+  assertEquals(sessionReads <= 12, true, `session reads: ${sessionReads}`);
+  assertEquals(metadataReads.filter((id) => id !== anchor.id), []);
+  assertStrictEquals(get().helpers, previous.helpers);
+  assertEquals(get().helpers?.ids, active.map((_, i) => `helper-${i}`));
+  assertEquals(get().helpers?.lamps?.all.state, "working");
+  assertEquals(get().state, "finished");
+  assertEquals(get().counts, {
+    blocked: 0,
+    working: 16,
+    finished: 1,
+    unseen: 1,
+  });
+  assertEquals(
+    o.published.flatMap(({ upserts }) => upserts).filter(({ kind }) =>
+      kind === "task"
+    ),
+    [get()],
+  );
+  assertStrictEquals(
+    o.states.get(entityKey("task", "task/unrelated")),
+    unrelatedState,
+  );
+
+  // Updating one helper may materialize a new result, but still does not read
+  // the other roots or look up unchanged ordering metadata during the merge.
+  sessionReads = 0;
+  metadataReads.length = 0;
+  o.put({ ...o.entries.get("helper-8")!, activity: { terminal: 40 } });
+  assertEquals(sessionReads <= 12, true, `session reads: ${sessionReads}`);
+  assertEquals(metadataReads.filter((id) => id !== "helper-8"), []);
+  assertEquals(get().helpers?.ids, [
+    "helper-8",
+    ...active.flatMap((_, i) => i === 8 ? [] : [`helper-${i}`]),
+  ]);
+  assertEquals(get().helpers?.lamps?.all.state, "finished");
+});
+
+test("task helper deltas preserve priority, clocks and lamps through row and membership changes", () => {
+  const opened = new Set(["opened"]);
+  const o = owner((id) => opened.has(id) ? 20 : undefined);
+  const root = { ...base, id: "root" };
+  const task = (id = "session/root") => o.states.get(entityKey("task", id));
+  const helper = (id: string, timeCreated = 1): IndexMetadata => ({
+    ...base,
+    id,
+    parentID: root.id,
+    timeCreated,
+  });
+  const run = (id: string, timeCreated: number, startedAt: number) =>
+    o.put({
+      ...helper(id, timeCreated),
+      activity: {
+        work: {
+          ...keys(id),
+          items: [{
+            id,
+            kind: "execution",
+            label: "Run",
+            title: id,
+            startedAt,
+          }],
+        },
+      },
+    });
+  const finish = (id: string, terminal: number, seen = 0) =>
+    o.put({ ...helper(id), activity: { terminal } }, seen);
+  o.states.publicationPacket(() => {
+    run("a", 10, 50);
+    run("b", 20, 50);
+    finish("older", 30);
+    finish("newer", 40);
+    o.put(helper("opened"));
+    o.put({ ...helper("question"), activity: { inputs: keys("q") } });
+    o.put(root); // Late parent transfers the already observed helper evidence.
+  });
+  const original = task()?.helpers;
+  assertEquals(original, {
+    ids: ["question", "newer", "older", "a", "b", "opened"],
+    counts: { running: 2, needsYou: 1, finished: 2, opened: 1 },
+    lamps: {
+      all: { state: "blocked" },
+      groups: {
+        running: { state: "working" },
+        needsYou: { state: "blocked" },
+        finished: { state: "finished" },
+        opened: { state: "none" },
+      },
+    },
+  });
+  run("b", 5, 50); // Creation-only change, with no new session verdict.
+  assertEquals(task()?.helpers?.ids.slice(3, 5), ["b", "a"]);
+  run("a", 10, 45);
+  assertEquals(task()?.helpers?.ids.slice(3, 5), ["a", "b"]);
+  finish("older", 60);
+  assertEquals(task()?.helpers?.ids.slice(1, 3), ["older", "newer"]);
+  assertEquals(original?.ids, [
+    "question",
+    "newer",
+    "older",
+    "a",
+    "b",
+    "opened",
+  ]);
+
+  o.states.publicationPacket(() => {
+    o.roots(new Map([[root.id, "task/moved"]]));
+    finish("newer", 40, 40);
+    o.put({ ...helper("older"), deleted: { at: 61, how: "provider" } });
+    o.entries.delete("question");
+    o.states.remove("question");
+    opened.delete("opened");
+    o.put(helper("opened"));
+  });
+  assertEquals(task(), undefined);
+  assertEquals(task("task/moved")?.helpers, {
+    ids: ["a", "b"],
+    counts: { running: 2, needsYou: 0, finished: 0 },
+    lamps: {
+      all: { state: "working" },
+      groups: {
+        running: { state: "working" },
+        needsYou: { state: "none" },
+        finished: { state: "none" },
+      },
+    },
+  });
+  assertEquals(task("task/moved")?.state, "working");
+  assertEquals(o.states.finishedHelpers("task/moved"), []);
+});
 
 test("Discovered carries proven roots and their cross-checkout helpers once", () => {
   const o = owner();

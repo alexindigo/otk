@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { test } from "../../support/resources.ts";
-import { assertEquals, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertThrows } from "@std/assert";
 import {
   Finishes,
   finishesMigrations,
   OtkDb,
   programsMigrations,
   ProgramStore,
+  ProjectOrderStore,
   Projects,
   projectsMigrations,
   ProjectTemplates,
@@ -16,11 +17,70 @@ import {
   Tasks,
   tasksMigrations,
 } from "@otk/store";
-import type { IndexEntry } from "@otk/protocol";
+import type { Harness } from "@otk/harness";
+import type { IndexEntry, ServerFrame } from "@otk/protocol";
 import { InboxFeature } from "../../../core/features/inbox.ts";
 import { IndexStore } from "../../../core/index/store.ts";
+import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { fixture } from "../../support/config.ts";
 import { ManualClock } from "../../support/manual-clock.ts";
+
+test("An Inbox view publishes summary suffixes only after its baseline", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const feature = new InboxFeature(
+    {
+      projects: new Projects(db),
+      tasks: new Tasks(db),
+      seen: new Seen(db),
+      finishes: new Finishes(db),
+      templates: new ProjectTemplates(db),
+    },
+    new IndexStore(),
+    "alice",
+    () => Promise.resolve([]),
+  );
+  const view = feature.open(
+    () => ({ epoch: 1, crumbs: [], rows: [] }),
+    "peer",
+    () => new Set(),
+  );
+  const summaries: Extract<ServerFrame, { t: "inbox.summaries" }>[] = [];
+  view.listen((frame) => {
+    if (frame.t === "inbox.summaries") summaries.push(frame);
+  });
+  const publish = async (count: number) => {
+    const published = Promise.withResolvers<void>();
+    const stop = feature.listen((frame) => {
+      if (frame.t === "inbox.summaries") published.resolve();
+    });
+    feature.summaries.locationForms({ "/p": count });
+    try {
+      await published.promise;
+    } finally {
+      stop();
+    }
+  };
+  try {
+    await publish(1);
+    assertEquals(summaries, []);
+    const baseline = await view.snapshot?.();
+    assert(baseline?.t === "inbox.snapshot");
+    assertEquals(baseline.inbox.summaries?.["/p"]?.locationForms, 1);
+    await publish(2);
+    assertEquals(summaries.length, 1);
+    assertEquals(summaries[0].from, baseline.summaryRevision);
+  } finally {
+    view.close?.();
+    feature.close();
+    db.close();
+  }
+});
 
 test("Programs counts explicit Host roots by canonical project across inventory changes", async () => {
   const db = new OtkDb(await fixture(), [
@@ -306,6 +366,143 @@ test("metadata eviction preserves membership in every task, including out-of-win
     assertEquals(frames.length, 0);
     stop();
   } finally {
+    feature.close();
+    db.close();
+  }
+});
+
+test("project rank commits before a reset row enters the aggregate index", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const order = new ProjectOrderStore(db);
+  const stores = {
+    projects: new Projects(db),
+    order,
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const index = new IndexStore();
+  const row = {
+    id: "tstv1-rank-fence",
+    directory: "/rank-before-index",
+    projectID: "project",
+    title: "row",
+    archived: false,
+    status: "idle" as const,
+    timeCreated: 1,
+    timeUpdated: 2,
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
+  const next = {
+    ...row,
+    id: "tstv1-rank-fence-next",
+    directory: "/a-rank-before-index",
+  };
+  const feature = new InboxFeature(
+    stores,
+    index,
+    "local",
+    () => Promise.resolve([]),
+  );
+  let sawRankAtPublication: boolean | undefined;
+  const stop = index.listen((frame) => {
+    const containsRow = frame.t === "index.snapshot"
+      ? frame.entries.some(({ id }) => id === row.id)
+      : frame.t === "index.patch" &&
+        frame.ops.some((op) => op.op === "upsert" && op.entry.id === row.id);
+    if (containsRow) {
+      sawRankAtPublication = order.list("local").some(({ directories }) =>
+        directories.includes(row.directory)
+      );
+    }
+  });
+  try {
+    index.reset([row, next]);
+    assertEquals(
+      sawRankAtPublication,
+      true,
+      "the first index event carrying the row must see its rank committed",
+    );
+    assertEquals(
+      order.list("local").map(({ root }) => root).sort(),
+      [next.directory, row.directory],
+    );
+    assertEquals(index.snapshotEntry(row.id)?.directory, row.directory);
+  } finally {
+    stop();
+    feature.close();
+    db.close();
+  }
+});
+
+test("first saved project has committed rank before Inbox patch and baseline publication", async () => {
+  const path = "/first-saved-project";
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const order = new ProjectOrderStore(db);
+  const stores = {
+    projects: new Projects(db),
+    order,
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const feature = new InboxFeature(
+    stores,
+    new IndexStore(),
+    "local",
+    () => Promise.resolve([]),
+  );
+  const patchRanks: (string | undefined)[] = [];
+  const stop = feature.listen((frame) => {
+    if (
+      frame.t === "inbox.patch" &&
+      frame.ops.some((op) =>
+        op.op === "project.upsert" && op.project.directory === path
+      )
+    ) patchRanks.push(order.alias("local", path));
+  });
+  try {
+    const rpc = new RpcRegistry({} as Harness, db);
+    feature.register(rpc);
+    await rpc.dispatch("projects.inactive", {
+      directory: path,
+      inactive: true,
+    });
+    const saved = stores.projects.find("local", path);
+    const rank = order.alias("local", path);
+    assert(saved?.inactive);
+    assert(rank);
+    const { inbox } = await feature.baseline();
+    assertEquals(
+      inbox.projects.find((project) => project.directory === path),
+      saved,
+    );
+    assertEquals(
+      feature.get().projects.find((project) => project.directory === path),
+      saved,
+    );
+    assertEquals(patchRanks, [rank]);
+  } finally {
+    stop();
     feature.close();
     db.close();
   }

@@ -72,6 +72,13 @@ test("@load @transport background=false view leases park unfinished backfill wit
   let next: WsClient | undefined;
   const busy = fake.queueHeld({ chunks: ["Still working with no browser"] });
   try {
+    await waitFor(
+      () => app.connections.harnessState,
+      (state) => state === "connected",
+    );
+    // This fixture disables the SQLite roster. Model the metadata read of the
+    // row the user selects, before measuring the transcript/backfill order.
+    await app.backend.core.listSessions({ directory: oc.directory, limit: 1 });
     client.lease({
       directory: oc.directory,
       selected: session.id,

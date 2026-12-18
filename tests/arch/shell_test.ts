@@ -12,7 +12,278 @@ const root = new URL("../../", import.meta.url);
 export function errors(path: string, source: string): string[] {
   return shellPolicyErrors(path, source);
 }
-export function layoutOwnerErrors(source: string): string[] {
+type LayoutFunction =
+  | t.ArrowFunctionExpression
+  | t.FunctionExpression
+  | t.FunctionDeclaration
+  | t.ObjectMethod;
+type LayoutWorkerSources = { commands: string; entry: string };
+const layoutDispatchError =
+  "registered layout.patch must dispatch its original guarded patch to the worker";
+const layoutWorkerError =
+  "layout.patch must use its worker registry transaction and shared writer";
+
+function layoutOutput(parsed: Source, fn: LayoutFunction) {
+  const values = fn.body.type === "BlockStatement"
+    ? fn.body.body.flatMap((node) =>
+      node.type === "ReturnStatement" && node.argument && parsed.live(node)
+        ? [node.argument]
+        : []
+    )
+    : [fn.body];
+  return values.length === 1 ? parsed.value(values[0]) : undefined;
+}
+
+function layoutField(node: t.Node | undefined, key: string) {
+  if (node?.type !== "ObjectExpression" && node?.type !== "ObjectPattern") {
+    return;
+  }
+  const matches = node.properties.filter((p) =>
+    (p.type === "ObjectProperty" || p.type === "ObjectMethod") &&
+    !p.computed && property(p.key) === key
+  );
+  const field = matches.length === 1 ? matches[0] : undefined;
+  return field?.type === "ObjectProperty" ? field.value : field;
+}
+
+function layoutAccess(
+  parsed: Source,
+  node: t.Node | null | undefined,
+  origin: t.Node | null | undefined,
+  ...fields: string[]
+): boolean {
+  const actual = parsed.access(node);
+  const expected = parsed.access(origin);
+  return !!actual && !!expected && actual.binding === expected.binding &&
+    actual.fields.length === expected.fields.length + fields.length &&
+    [...expected.fields, ...fields].every((field, i) =>
+      actual.fields[i] === field
+    );
+}
+
+function layoutImport(
+  parsed: Source,
+  node: t.Node | null | undefined,
+  module: string,
+  name: string,
+): boolean {
+  const imported = parsed.imported(node);
+  return imported?.module === module && imported.name === name;
+}
+
+function layoutCall(node: t.Node | undefined, length: number) {
+  return node?.type === "CallExpression" && node.arguments.length === length
+    ? node
+    : undefined;
+}
+
+function layoutDispatch(
+  parsed: Source,
+  execution: t.Node | undefined,
+  handler: t.FunctionExpression | t.ArrowFunctionExpression,
+  branch: t.ConditionalExpression,
+): boolean {
+  const [ctx, fields] = handler.params;
+  const options = parsed.value(execution);
+  if (
+    options?.type !== "ObjectExpression" || options.properties.length !== 2 ||
+    options.properties[0].type !== "SpreadElement" ||
+    !layoutImport(
+      parsed,
+      layoutCall(parsed.value(options.properties[0].argument), 2)?.callee,
+      "../requests/policies.ts",
+      "localExecution",
+    ) ||
+    parsed.string(layoutField(options, "durable")) !== "layout.patch" ||
+    (handler.type === "FunctionExpression" && handler.generator) ||
+    (handler.body.type === "BlockStatement" &&
+      handler.body.body.length !== 1) ||
+    !layoutAccess(parsed, branch.test, ctx, "execution", "localCommand")
+  ) return false;
+  const result = layoutCall(parsed.value(branch.consequent), 2);
+  const send = layoutCall(parsed.value(result?.arguments[0]), 1);
+  if (
+    !layoutImport(
+      parsed,
+      result?.callee,
+      "../storage/preference-acks.ts",
+      "acknowledgedPreferenceValue",
+    ) || !send ||
+    !layoutAccess(parsed, send.callee, ctx, "execution", "localCommand")
+  ) return false;
+  const command = parsed.value(send.arguments[0]);
+  const input = parsed.value(layoutField(command, "input"));
+  const params = parsed.value(layoutField(input, "params"));
+  return command?.type === "ObjectExpression" &&
+    command.properties.length === 2 &&
+    parsed.string(layoutField(command, "name")) === "layout.patch" &&
+    input?.type === "ObjectExpression" && input.properties.length === 1 &&
+    params?.type === "ObjectExpression" && params.properties.length === 2 &&
+    params.properties[0].type === "SpreadElement" &&
+    layoutAccess(
+      parsed,
+      params.properties[0].argument,
+      layoutField(fields, "patch"),
+    ) &&
+    layoutAccess(
+      parsed,
+      layoutField(params, "expectedLayout"),
+      layoutField(fields, "revision"),
+    );
+}
+
+function layoutWorkerRegistry(entry: Source) {
+  // Start at the actual worker runner, not a freestanding command definition.
+  // The runner calls this registry with its own database and supplies `tx`
+  // to the selected entry from inside its `db.write` callback.
+  const run = entry.calls("runWriterWorker").filter((call) =>
+    entry.scope(call) === entry.tree.program &&
+    entry.parent.get(call)?.type === "ExpressionStatement" &&
+    layoutImport(entry, call.callee, "@otk/store", "runWriterWorker")
+  );
+  if (run.length !== 1 || run[0].arguments.length !== 1) return false;
+  const definition = entry.value(run[0].arguments[0]);
+  if (
+    definition?.type !== "ObjectExpression" ||
+    definition.properties.some((p) => p.type === "SpreadElement" || p.computed)
+  ) return false;
+  const registry = layoutField(definition, "registry");
+  if (
+    registry?.type !== "ObjectMethod" || registry.kind !== "method" ||
+    registry.async || registry.generator
+  ) return false;
+  const output = layoutOutput(entry, registry);
+  if (
+    output?.type !== "ObjectExpression" ||
+    output.properties.some((p) =>
+      p.type !== "SpreadElement" &&
+      (p.computed || property(p.key) === "layout.patch")
+    )
+  ) {
+    return false;
+  }
+  const factories = output.properties.flatMap((p) => {
+    const call = p.type === "SpreadElement"
+      ? layoutCall(entry.value(p.argument), 2)
+      : undefined;
+    return call && layoutImport(
+        entry,
+        call.callee,
+        "./layout-commands.ts",
+        "layoutCompletionRegistry",
+      )
+      ? [call]
+      : [];
+  });
+  return factories.length === 1 && ["Prefs", "Requests"].every((name, i) => {
+    const store = entry.value(factories[0].arguments[i]);
+    return store?.type === "NewExpression" &&
+      entry.function(store) === registry &&
+      layoutImport(entry, store.callee, "@otk/store", name) &&
+      layoutAccess(entry, store.arguments[0], registry.params[0]);
+  });
+}
+
+function layoutWorkerWriter(worker: LayoutWorkerSources): boolean {
+  if (!layoutWorkerRegistry(new Source(worker.entry))) return false;
+  const parsed = new Source(worker.commands);
+  const exported = parsed.tree.program.body.find((node) =>
+    node.type === "ExportNamedDeclaration" &&
+    node.declaration?.type === "FunctionDeclaration" &&
+    node.declaration.id?.name === "layoutCompletionRegistry"
+  );
+  const factory = exported?.type === "ExportNamedDeclaration" &&
+      exported.declaration?.type === "FunctionDeclaration"
+    ? exported.declaration
+    : undefined;
+  if (!factory || factory.async || factory.generator) return false;
+  const registry = layoutOutput(parsed, factory);
+  if (
+    registry?.type !== "ObjectExpression" ||
+    registry.properties.some((p) => p.type === "SpreadElement" || p.computed)
+  ) return false;
+  const command = layoutField(registry, "layout.patch");
+  if (
+    command?.type !== "FunctionExpression" || command.async || command.generator
+  ) {
+    return false;
+  }
+  const [input, tx] = command.params;
+  const invoke = layoutCall(layoutOutput(parsed, command), 4);
+  if (!invoke) return false;
+  const complete = parsed.access(invoke.callee);
+  const wrapper = complete?.fields.length === 0
+    ? complete.binding.callable
+    : undefined;
+  const effect = parsed.value(invoke.arguments[3]);
+  if (
+    wrapper?.type !== "FunctionDeclaration" || wrapper.async ||
+    wrapper.generator ||
+    parsed.scope(wrapper) !== factory.body ||
+    parsed.string(invoke.arguments[0]) !== "layout.patch" ||
+    !layoutAccess(parsed, invoke.arguments[1], input) ||
+    !layoutAccess(parsed, invoke.arguments[2], tx) ||
+    effect?.type !== "ArrowFunctionExpression" || effect.async
+  ) return false;
+
+  // Follow the worker's completion adapter: the same transaction reaches both
+  // completeLocalTransaction and the callback which applies the field intent.
+  const result = layoutOutput(parsed, wrapper);
+  const spread = result?.type === "ObjectExpression" && result.properties[0];
+  const atomic = spread && spread.type === "SpreadElement"
+    ? layoutCall(parsed.value(spread.argument), 5)
+    : undefined;
+  const apply = parsed.value(atomic?.arguments[1]);
+  const applyCall = apply?.type === "ArrowFunctionExpression" && !apply.async
+    ? layoutCall(layoutOutput(parsed, apply), 2)
+    : undefined;
+  if (
+    !atomic || !layoutImport(
+      parsed,
+      atomic.callee,
+      "../requests/local-completion.ts",
+      "completeLocalTransaction",
+    ) || !layoutAccess(parsed, atomic.arguments[0], wrapper.params[2]) ||
+    !applyCall || !apply || apply.type !== "ArrowFunctionExpression" ||
+    !layoutAccess(parsed, applyCall.callee, wrapper.params[3]) ||
+    !layoutAccess(parsed, applyCall.arguments[0], apply.params[0])
+  ) return false;
+
+  const write = layoutCall(layoutOutput(parsed, effect), 6);
+  if (
+    !write ||
+    !layoutImport(
+      parsed,
+      write.callee,
+      "../features/layout.ts",
+      "writeLayoutPatch",
+    ) ||
+    !layoutAccess(parsed, write.arguments[0], factory.params[0]) ||
+    !layoutAccess(parsed, write.arguments[1], effect.params[0]) ||
+    !layoutAccess(parsed, write.arguments[5], effect.params[1])
+  ) return false;
+  return ["patch", "revision", "fields"].every((field, i) => {
+    const access = parsed.access(write.arguments[i + 2]);
+    const decode = layoutCall(access?.binding.value, 1);
+    const params = layoutCall(parsed.value(decode?.arguments[0]), 1);
+    return access?.fields.length === 1 && access.fields[0] === field &&
+      !!decode && parsed.function(decode) === effect &&
+      layoutImport(
+        parsed,
+        decode.callee,
+        "../features/layout.ts",
+        "parseLayoutPatch",
+      ) &&
+      !!params &&
+      layoutImport(parsed, params.callee, "../ws/params.ts", "object") &&
+      layoutAccess(parsed, params.arguments[0], input, "params");
+  });
+}
+
+export function layoutOwnerErrors(
+  source: string,
+  worker?: LayoutWorkerSources,
+): string[] {
   const parsed = new Source(source);
   const registrations = parsed.calls("register").filter((call) =>
     parsed.string(call.arguments[0]) === "layout.patch"
@@ -39,16 +310,6 @@ export function layoutOwnerErrors(source: string): string[] {
     [...nodes(handler.body)].some((node) => node.type === "AwaitExpression")
   ) return error;
   const patch = handler.params[1];
-  const output = (fn: t.ArrowFunctionExpression | t.FunctionExpression) => {
-    const values = fn.body.type === "BlockStatement"
-      ? fn.body.body.flatMap((node) =>
-        node.type === "ReturnStatement" && node.argument && parsed.live(node)
-          ? [node.argument]
-          : []
-      )
-      : [fn.body];
-    return values.length === 1 ? parsed.value(values[0]) : undefined;
-  };
   // Guarded RPCs can only persist the proven rest patch from the decoder.
   // Neither the envelope nor the guard from the wire is that patch.
   const decoderField = options?.type === "ObjectExpression"
@@ -67,7 +328,7 @@ export function layoutOwnerErrors(source: string): string[] {
       return ["guarded layout requires explicit parameter decoding"];
     }
     const wire = decoder.params[0];
-    const decoded = output(decoder);
+    const decoded = layoutOutput(parsed, decoder);
     if (
       wire?.type !== "ObjectPattern" || wire.properties.length !== 2 ||
       decoded?.type !== "ObjectExpression"
@@ -112,8 +373,54 @@ export function layoutOwnerErrors(source: string): string[] {
     }
     intentBinding = inputPatch.value;
   }
-  let writer = handler;
-  let call = output(handler);
+  let writer:
+    | t.ArrowFunctionExpression
+    | t.FunctionExpression
+    | t.FunctionDeclaration = handler;
+  let call = layoutOutput(parsed, handler);
+  const execution = layoutField(options, "execution");
+  if (worker || layoutField(parsed.value(execution), "durable")) {
+    const decoder = parsed.value(layoutField(options, "params"));
+    const declarator = decoder && parsed.parent.get(decoder);
+    const declaration = declarator && parsed.parent.get(declarator);
+    if (
+      !worker || !guarded || call?.type !== "ConditionalExpression" ||
+      options?.type !== "ObjectExpression" || options.properties.some((p) =>
+        p.type !== "ObjectProperty" || p.computed
+      ) || field?.type !== "ObjectProperty" ||
+      layoutField(options, "handler") !== field.value ||
+      !layoutDispatch(parsed, execution, handler, call) ||
+      declarator?.type !== "VariableDeclarator" ||
+      declarator.id.type !== "Identifier" ||
+      declarator.id.name !== "parseLayoutPatch" ||
+      !declaration ||
+      parsed.parent.get(declaration)?.type !== "ExportNamedDeclaration"
+    ) {
+      return [layoutDispatchError];
+    }
+    if (!layoutWorkerWriter(worker)) {
+      return [layoutWorkerError];
+    }
+    call = parsed.value(call.alternate);
+  }
+  let writerPrefs: ReturnType<Source["access"]>;
+  let patchPath = guarded ? "patch" : "";
+  const registration = parsed.access(registrations[0].callee);
+  const owner = parsed.function(registrations[0]);
+  const parameters = owner && "params" in owner
+    ? owner.params.map((param) => parsed.access(param))
+    : [];
+  const injected = (access: ReturnType<Source["access"]>) =>
+    access &&
+    parameters.some((param) =>
+      param && !param.fields.length && param.binding === access.binding
+    );
+  const same = (
+    a: ReturnType<Source["access"]>,
+    b: ReturnType<Source["access"]>,
+  ) =>
+    !!a && !!b && a.binding === b.binding &&
+    a.fields.join(".") === b.fields.join(".");
   if (call?.type === "CallExpression") {
     const helper = parsed.imported(call.callee);
     if (
@@ -135,36 +442,52 @@ export function layoutOwnerErrors(source: string): string[] {
       ) return error;
       writer = run;
       const scope = parsed.access(run.params[0]);
-      call = output(run);
+      call = layoutOutput(parsed, run);
       if (
         !scope || scope.fields.length || call?.type !== "CallExpression"
       ) return error;
-      const joined = parsed.access(call.arguments[2]);
-      if (
-        !joined || joined.fields.length || joined.binding !== scope.binding
-      ) return error;
+      const binding = parsed.access(call.callee);
+      const delegate = binding?.fields.length === 0 && binding.binding.callable;
+      if (delegate && delegate.type === "FunctionDeclaration") {
+        // Follow the shared writer, but require the injected owner, exact
+        // transaction scope, and original decoded patch at the call boundary.
+        const prefs = parsed.access(call.arguments[0]);
+        if (
+          delegate.async || delegate.generator || !prefs ||
+          prefs.fields.length ||
+          !injected(prefs) || prefs.binding === registration?.binding ||
+          !same(parsed.access(call.arguments[1]), scope) ||
+          !same(parsed.access(call.arguments[2]), parsed.access(intentBinding))
+        ) return error;
+        writer = delegate;
+        writerPrefs = parsed.access(delegate.params[0]);
+        intentBinding = delegate.params[2];
+        patchPath = "";
+        call = layoutOutput(parsed, delegate);
+        if (
+          call?.type !== "CallExpression" ||
+          !same(
+            parsed.access(call.arguments[2]),
+            parsed.access(delegate.params[1]),
+          )
+        ) return error;
+      } else if (!same(parsed.access(call.arguments[2]), scope)) return error;
     }
   }
   if (
+    (worker && (writer.type !== "FunctionDeclaration" ||
+      writer.id?.name !== "writeLayoutPatch" ||
+      parsed.parent.get(writer)?.type !== "ExportNamedDeclaration")) ||
     (guarded && writer === handler) ||
     call?.type !== "CallExpression" ||
     parsed.string(call.arguments[0]) !== "shellLayout"
   ) return error;
   const saved = parsed.access(call.callee);
-  const registration = parsed.access(registrations[0].callee);
-  const owner = parsed.function(registrations[0]);
-  const parameters = owner && "params" in owner
-    ? owner.params.map((param) => parsed.access(param))
-    : [];
-  const injected = (access: ReturnType<Source["access"]>) =>
-    access &&
-    parameters.some((param) =>
-      param && !param.fields.length && param.binding === access.binding
-    );
   if (
     !saved || saved.fields.length !== 1 || saved.fields[0] !== "set" ||
     !registration || registration.fields.length !== 1 ||
-    registration.fields[0] !== "register" || !injected(saved) ||
+    registration.fields[0] !== "register" ||
+    (writerPrefs ? writerPrefs.binding !== saved.binding : !injected(saved)) ||
     !injected(registration) || saved.binding === registration.binding
   ) return error;
   const value = parsed.value(call.arguments[1]);
@@ -192,11 +515,11 @@ export function layoutOwnerErrors(source: string): string[] {
   const getter = parsed.access(read.callee);
   const fields = parsed.access(intent.argument);
   const input = parsed.access(intentBinding);
-  const path = guarded ? "patch" : "";
   return getter?.binding === saved.binding && getter.fields.length === 1 &&
       getter.fields[0] === "get" && fields && input &&
       fields.fields.length === input.fields.length &&
-      input.fields.join(".") === path && fields.fields.join(".") === path &&
+      input.fields.join(".") === patchPath &&
+      fields.fields.join(".") === patchPath &&
       fields.binding === input.binding
     ? []
     : ["layout merge must use the original field patch and owner read"];
@@ -358,8 +681,70 @@ Deno.test("layout controls send field intents to the authoritative persistence o
   const owner = await Deno.readTextFile(
     new URL("core/features/layout.ts", root),
   );
-  assertEquals(layoutOwnerErrors(owner), []);
+  assertEquals(layoutOwnerErrors(owner, await layoutWorkerSources()), []);
   assert(!/\basync\b|\bawait\b/.test(owner.replace(/\/\/[^\n]*/g, "")));
+});
+
+async function layoutWorkerSources() {
+  const entry = await Deno.readTextFile(
+    new URL("core/storage/durable-worker.ts", root),
+  ).catch((error: unknown) => {
+    if (!(error instanceof Deno.errors.NotFound)) throw error;
+    return undefined;
+  });
+  if (entry === undefined) return undefined;
+  const commands = await Deno.readTextFile(
+    new URL("core/storage/layout-commands.ts", root),
+  );
+  return { commands, entry };
+}
+
+Deno.test("layout ownership rejects replacing the named worker command with a serving transaction", async () => {
+  const worker = await layoutWorkerSources();
+  if (!worker) return; // The pre-worker standalone owner has no named branch.
+  const owner = await Deno.readTextFile(
+    new URL("core/features/layout.ts", root),
+  );
+  const parsed = new Source(owner);
+  const dispatch = parsed.calls("localCommand").find((call) =>
+    parsed.string(layoutField(parsed.value(call.arguments[0]), "name")) ===
+      "layout.patch"
+  );
+  assert(dispatch?.start != null && dispatch.end != null);
+  // Change only the selected RPC's dispatch. Its real worker registration and
+  // audited standalone fallback are both still present and cannot vouch for it.
+  const mutant = owner.slice(0, dispatch.start) +
+    "ctx.directStore().write(tx => writeLayoutPatch(prefs, tx, patch, revision, fields))" +
+    owner.slice(dispatch.end);
+  assertEquals(layoutOwnerErrors(owner, worker), []);
+  assertEquals(layoutOwnerErrors(mutant, worker), [layoutDispatchError]);
+});
+
+Deno.test("layout ownership requires the wired worker command, its original patch and transaction", async () => {
+  const worker = await layoutWorkerSources();
+  if (!worker) return; // The pre-worker standalone owner has no named branch.
+  const owner = await Deno.readTextFile(
+    new URL("core/features/layout.ts", root),
+  );
+  const wrongPatch = owner.replace(
+    "...patch, expectedLayout: revision",
+    "...ctx, expectedLayout: revision",
+  );
+  assertEquals(layoutOwnerErrors(wrongPatch, worker), [layoutDispatchError]);
+  const unwired = worker.entry.replace(
+    "...layoutCompletionRegistry(prefs, requests),",
+    "",
+  );
+  assertEquals(layoutOwnerErrors(owner, { ...worker, entry: unwired }), [
+    layoutWorkerError,
+  ]);
+  const wrongScope = worker.commands.replace(
+    "writeLayoutPatch(prefs, scope, patch, revision, fields, intent)",
+    "writeLayoutPatch(prefs, undefined, patch, revision, fields, intent)",
+  );
+  assertEquals(layoutOwnerErrors(owner, { ...worker, commands: wrongScope }), [
+    layoutWorkerError,
+  ]);
 });
 
 Deno.test("shell feature ports observe advertised state rather than transport-private capability checks", async () => {
@@ -588,6 +973,29 @@ Deno.test("layout revision guard cannot escape the transaction or become stored 
     layoutOwnerErrors(source("wire => ({ patch: wire })", save)).length > 0,
     "a patch containing the unsplit guard was accepted",
   );
+});
+
+Deno.test("shared layout writer still requires the caller's prefs, scope, and decoded patch", () => {
+  const source = (args: string, saved = "tx") => `
+    import { localWrite } from "../requests/policies.ts";
+    const decode = ({expectedLayout, ...patch}) => ({patch, revision: expectedLayout});
+    function save(prefs, tx, patch) {
+      return prefs.set("shellLayout", { ...prefs.get().shellLayout, ...patch }, ${saved});
+    }
+    export function register(rpc, prefs) {
+      rpc.register("layout.patch", {
+        params: decode,
+        handler: (ctx, {patch}) => localWrite(ctx, tx => save(${args}), receipt),
+      });
+    }
+  `;
+  assertEquals(layoutOwnerErrors(source("prefs, tx, patch")), []);
+  for (
+    const args of ["other, tx, patch", "prefs, fake, patch", "prefs, tx, other"]
+  ) {
+    assert(layoutOwnerErrors(source(args)).length > 0, args);
+  }
+  assert(layoutOwnerErrors(source("prefs, tx, patch", "fake")).length > 0);
 });
 
 for (

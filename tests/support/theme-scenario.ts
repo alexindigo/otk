@@ -254,7 +254,11 @@ export async function themeScenario() {
           : [],
       }
       : listMessages(id, opts);
-  f.add({ ...base, id: corpus.sessionID, title: "Public content contract" });
+  await f.addPublished({
+    ...base,
+    id: corpus.sessionID,
+    title: "Public content contract",
+  });
   let attentionRegistered = false;
   function contentCapabilities() {
     if (attentionRegistered) return;
@@ -742,7 +746,7 @@ export async function themeScenario() {
                 usageSeeded = true;
                 for (const name of ["helper", "unopened"]) {
                   const id = `tstv1-usage-${name}`;
-                  f.add({
+                  await f.addPublished({
                     ...base,
                     id,
                     title: "Charged " + name +
@@ -787,7 +791,12 @@ export async function themeScenario() {
             for (let n = 0; n < 300; n++) {
               const id = `tstv1-task-${n}`;
               overflow.ids.push(id);
-              f.add({ ...base, id, directory, title: `Session ${n}` });
+              await f.addPublished({
+                ...base,
+                id,
+                directory,
+                title: `Session ${n}`,
+              });
               overflow.tasks.push(
                 (await c.rpc<{ id: string }>("tasks.create", {
                   directory,

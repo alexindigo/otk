@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { InboxBaseline, ServerFrame, TaskRecord } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -16,11 +17,27 @@ test("sessions.task-create-receipt-before-publication", {
   await openSession(state, page, session.id);
   await page.locator(".otk-task-new").click();
   await page.locator("input[name=taskName]").fill("Publication-safe task");
+  // Match the exact creation intent in this isolated project, even if the
+  // publication arrives before its receipt supplies a task ID.
+  const isCreatedTask = (task: TaskRecord) =>
+    task.directory === state.directory && task.name === "Publication-safe task";
   // Recovery can deliver the same task baseline as a reply, not a push.
-  transport.hold((frame, request) =>
-    frame.t === "inbox.patch" || frame.t === "inbox.snapshot" ||
-    (frame.t === "request.result" && request?.method === "inbox.get")
-  );
+  transport.hold((observed, request) => {
+    const frame = observed as unknown as ServerFrame;
+    if (frame.t === "inbox.patch") {
+      return frame.ops.some((op) =>
+        op.op === "task.upsert" && isCreatedTask(op.task)
+      );
+    }
+    if (frame.t === "inbox.snapshot") {
+      return frame.inbox.tasks.some(isCreatedTask);
+    }
+    if (frame.t === "request.result" && request?.method === "inbox.get") {
+      return frame.outcome.ok &&
+        (frame.outcome.result as InboxBaseline).inbox.tasks.some(isCreatedTask);
+    }
+    return false;
+  });
   try {
     await page.locator('dialog button[type="submit"]').click();
     await expect.poll(() => {

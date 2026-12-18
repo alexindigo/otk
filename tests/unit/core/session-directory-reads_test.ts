@@ -11,6 +11,36 @@ import { SessionReads } from "../../../core/index/session-reads.ts";
 import type { SessionAdmission } from "../../../core/index/ownership.ts";
 import { ExecutionFailure } from "../../../core/requests/failures.ts";
 
+Deno.test("provisional absence writes nothing and settled absence records missing in the directory", async function joinDirectoryVerdict() {
+  const f = setup([]);
+  try {
+    let pending = true;
+    const reads = new SessionReads(
+      () => ({
+        core: f.core,
+        admission: f.scope,
+        get historyPending() {
+          return pending;
+        },
+      }),
+      undefined,
+      undefined,
+      f.directory,
+    );
+    const key = { instanceID: f.scope.instanceID, sessionID: "absent" };
+    await assertRejects(() => reads.getSession("absent"));
+    assertEquals(f.directory.verdict(key).state, "live");
+    pending = false;
+    await assertRejects(
+      () => reads.getSession("absent"),
+      ExecutionFailure,
+    );
+    assertEquals(f.directory.verdict(key).state, "missing");
+  } finally {
+    f.close();
+  }
+});
+
 function admission(): SessionAdmission & { owned: Set<string> } {
   const owned = new Set<string>();
   return {

@@ -1,11 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { DigestScheduler } from "@otk/harness";
+import { OtkDb, Prefs, prefsMigrations } from "@otk/store";
 import { digestProgressSource } from "../../core/features/digest-progress.ts";
+import { prefsOptions } from "../../core/mod.ts";
 import { cfg, fixture } from "./config.ts";
 import { coreBackendFixture } from "./core-backend.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
 import { resources } from "./resources.ts";
 import type { ControlRequest, TestLease } from "./fixture-control.ts";
+
+function seedTheme(settings: ReturnType<typeof cfg>): void {
+  const store = new OtkDb(
+    settings.state.path,
+    [prefsMigrations],
+    settings.storage,
+  );
+  try {
+    new Prefs(store, prefsOptions).set("theme", "otk-dark");
+  } finally {
+    store.close();
+  }
+}
 
 /** Real view-lease/scheduler and shipped browser, with a held page producer. */
 export async function loadPriorityScenario() {
@@ -45,6 +60,7 @@ export async function loadPriorityScenario() {
     "background",
   );
   const f = await coreBackendFixture(root, {}, "tstv1-core", {
+    beforeStart: seedTheme,
     sources: [digestProgressSource({
       scope: scheduler.setScope.bind(scheduler),
       release: scheduler.release.bind(scheduler),
@@ -59,7 +75,6 @@ export async function loadPriorityScenario() {
     return await read(...args);
   };
   const rpc = f.app.requests.options.registry;
-  await rpc.dispatch("prefs.set", { key: "theme", value: "otk-dark" });
   const info = {
     root,
     url: f.url,

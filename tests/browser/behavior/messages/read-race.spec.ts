@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { LoadChunk } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
@@ -32,12 +33,18 @@ test("messages.superseded-read-resolves-without-notice", {
   socket.hold((frame, request) =>
     request?.method === "session.messages" &&
     request.params?.sessionID === session.id &&
+    request.params.before === undefined &&
     (frame.t === "load.chunk" || frame.t === "request.result")
   );
   await page.goto(`${state.url}/#/local/${session.id}`);
-  await expect.poll(() =>
-    socket.held.some(({ frame }) => frame.t === "request.result")
-  ).toBe(true);
+  await expect.poll(() => {
+    const first = socket.held.find(({ frame }) => frame.t === "request.result");
+    return !!first && socket.held.some(function holdsBody({ frame, request }) {
+      if (frame.t !== "load.chunk" || request !== first.request) return false;
+      const data = frame.data as LoadChunk["data"];
+      return data.kind === "message-page" && data.page !== null;
+    });
+  }).toBe(true);
   const first = socket.held.find(({ frame }) => frame.t === "request.result")!;
   const real = (first.frame.outcome as {
     result: {
@@ -50,6 +57,7 @@ test("messages.superseded-read-resolves-without-notice", {
     name: "Transcript",
     exact: true,
   });
+  await expect(transcript.getByText(text, { exact: true })).toHaveCount(0);
   socket.fault({
     t: "transcript.invalidated",
     sessionID: "tstv1-some-other-session",

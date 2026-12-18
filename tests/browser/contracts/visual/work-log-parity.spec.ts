@@ -9,6 +9,7 @@ import type {
   ProjectSummary,
   ServerFrame,
 } from "@otk/protocol";
+import { transformFixtureInbox } from "../../../support/inbox-bulk.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
@@ -79,6 +80,19 @@ async function replay(
 ) {
   await page.routeWebSocket("**/ws", (socket) => {
     const server = socket.connectToServer();
+    const nameInboxProject = transformFixtureInbox((frame) => {
+      const summaries = frame.t === "inbox.snapshot"
+        ? Object.values(frame.inbox.summaries ?? {})
+        : frame.t === "inbox.summaries"
+        ? frame.summaries
+        : [];
+      const project: ProjectSummary | undefined = summaries.find((summary) =>
+        summary.directory === projectDirectory
+      );
+      if (!project) return frame;
+      project.presentation = { id: "project", name: "Work review project" };
+      return { ...frame };
+    });
     const pageItems = (page: MessagePage) => {
       page.items = page.items.map(frameMessage);
       if (page.session.revert?.prompt && revertAt !== undefined) {
@@ -86,20 +100,8 @@ async function replay(
       }
     };
     server.onMessage((data) => {
-      const frame = JSON.parse(data.toString()) as ServerFrame;
-      const nameProject = (value: ProjectSummary) => {
-        if (value.directory === projectDirectory) {
-          value.presentation = { id: "project", name: "Work review project" };
-        }
-      };
-      if (projectDirectory) {
-        const summaries = frame.t === "inbox.snapshot"
-          ? Object.values(frame.inbox.summaries ?? {})
-          : frame.t === "inbox.summaries"
-          ? frame.summaries
-          : [];
-        summaries.forEach(nameProject);
-      }
+      const packet = JSON.parse(data.toString()) as ServerFrame;
+      const frame = projectDirectory ? nameInboxProject(packet) : packet;
       if (frame.t === "content" && frame.event.op === "message.upsert") {
         frame.event.message = frameMessage(frame.event.message);
       } else if (

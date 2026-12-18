@@ -2,7 +2,13 @@
 import { fromFileUrl, join } from "@std/path";
 import type { Capabilities, Harness, HarnessSink } from "@otk/harness";
 import type { ContentSession, IndexEntry, Message } from "@otk/protocol";
-import type { OtkDb } from "@otk/store";
+import {
+  OtkDb,
+  permissionMigrations,
+  programsMigrations,
+  projectsMigrations,
+  tasksMigrations,
+} from "@otk/store";
 import { startApplication } from "../../application.ts";
 import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg } from "./config.ts";
@@ -11,6 +17,30 @@ import { fixturePage } from "./message-pages.ts";
 import { copyTree } from "./snapshots.ts";
 
 type FixtureBackend = (owns?: (entry: IndexEntry) => boolean) => Harness;
+type FixtureInitialize = (store: OtkDb, entries: IndexEntry[]) => void;
+// Direct-writer compositions publish synchronously and have no join port.
+type FixtureSink = HarnessSink & {
+  joinPublication?(current: () => boolean): Promise<void>;
+};
+
+/** Seed the disposable fixture DB, never the application's writer. */
+export async function seedInboxBrowserFixture(
+  settings: ReturnType<typeof cfg>,
+  initialize: FixtureInitialize,
+  entries: IndexEntry[],
+): Promise<void> {
+  const store = new OtkDb(settings.state.path, [
+    projectsMigrations,
+    programsMigrations,
+    tasksMigrations,
+    permissionMigrations,
+  ], settings.storage);
+  try {
+    await initialize(store, entries);
+  } finally {
+    store.close();
+  }
+}
 
 /** Deterministic external backend through the real shipped core and inbox stores. */
 export async function inboxBrowserFixture(
@@ -18,7 +48,7 @@ export async function inboxBrowserFixture(
   origins: string[] = [],
   messages: Record<string, Message[]> = {},
   assets?: string,
-  initialize?: (store: OtkDb, entries: IndexEntry[]) => void,
+  initialize?: FixtureInitialize,
   setup?: {
     capabilities: Capabilities;
     seed?(entries: IndexEntry[]): void;
@@ -66,7 +96,7 @@ export async function inboxBrowserFixture(
   setup?.seed?.(entries);
   const projectSeeds = await setup?.projectSeeds?.(entries);
   const newSessionTemplate = entries[0];
-  const publishers: { owns(entry: IndexEntry): boolean; sink: HarnessSink }[] =
+  const publishers: { owns(entry: IndexEntry): boolean; sink: FixtureSink }[] =
     [];
   const publisher = (entry: IndexEntry | undefined) =>
     (publishers.length === 1
@@ -141,11 +171,11 @@ export async function inboxBrowserFixture(
     core: {
       kind: "external",
       version: "1",
-      start(value) {
+      async start(value) {
         publishers.push({ owns, sink: value });
         value.connection("connected");
         value.indexReset(entries.filter(owns));
-        if (projectSeeds) value.projectSeeds?.(projectSeeds);
+        if (projectSeeds) await value.projectSeeds?.(projectSeeds);
         return Promise.resolve();
       },
       stop: () => Promise.resolve(),
@@ -260,7 +290,8 @@ export async function inboxBrowserFixture(
     );
   };
   const instances = setup?.instances?.(backend) ?? standalone();
-  const { id, kind } = instances.default.descriptor;
+  // The instances factory can prepare fixture state used by initialize.
+  if (initialize) await seedInboxBrowserFixture(settings, initialize, entries);
   const app = await startApplication(
     settings,
     instances,
@@ -268,15 +299,18 @@ export async function inboxBrowserFixture(
     {
       environment: setup?.environment,
       programContainers: setup?.programContainers,
-      upgrades: [{
-        owner: id,
-        kind,
-        run: (store) => initialize?.(store, entries),
-      }],
     },
   );
   const stop = app.stop.bind(app);
   app.stop = scope.defer("inbox application", stop);
+  function enqueueAdd(entry: IndexEntry): FixtureSink {
+    // A new native session has no earlier facts; copied activity is not its own.
+    entry = { ...entry, activity: evidence(entry) };
+    entries.push(entry);
+    const sink = publisher(entry);
+    sink.indexUpsert(entry);
+    return sink;
+  }
   return {
     app,
     entries,
@@ -291,10 +325,13 @@ export async function inboxBrowserFixture(
       );
     },
     add(entry: IndexEntry) {
-      // A new native session has no earlier facts; copied activity is not its own.
-      entry = { ...entry, activity: evidence(entry) };
-      entries.push(entry);
-      publisher(entry).indexUpsert(entry);
+      enqueueAdd(entry);
+    },
+    /** Add rows and join their owner's publication before consuming them. */
+    async addPublished(...rows: IndexEntry[]): Promise<void> {
+      for (const sink of new Set(rows.map(enqueueAdd))) {
+        await sink.joinPublication?.(() => true);
+      }
     },
     url: `http://127.0.0.1:${app.server.addr.port}`,
   };
