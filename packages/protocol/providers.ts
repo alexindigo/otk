@@ -29,7 +29,11 @@ export interface ExternalToolRow {
 
 export interface ExternalToolsCapability {
   list(): ExternalToolRow[];
-  refresh(id: string): void;
+  refresh(id: string): void | Promise<void>;
+  verify?(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<"signed-in" | "signed-out" | "unavailable">;
   launch(id: string): SignInTerminalLaunch | undefined;
   signOut?(id: string, signal?: AbortSignal): Promise<void>;
 }
@@ -134,6 +138,10 @@ export interface ProvidersCapability {
   signIn?(input: Extract<ProviderStart, { kind: "external" }>):
     | SignInTerminalLaunch
     | undefined;
+  signInToolID?(input: Extract<ProviderStart, { kind: "external" }>):
+    | string
+    | undefined
+    | Promise<string | undefined>;
   list(
     target: ProviderLocation,
     signal?: AbortSignal,

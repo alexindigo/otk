@@ -143,6 +143,34 @@ Deno.test("Claude external connection only switches OpenCode credentials after c
   ]);
 });
 
+Deno.test("Claude external sign-in resolves the registered CLI tool", () => {
+  const providers = new V2Providers(
+    () => {
+      throw new Error("Tool resolution must not read OpenCode");
+    },
+    undefined,
+    undefined,
+    {
+      snapshot: (id) =>
+        id === "claude"
+          ? { description: "Claude", state: "signed-out", signIn: true }
+          : undefined,
+      refresh: () => undefined,
+      retire() {},
+    },
+  );
+  const input = {
+    kind: "external",
+    integrationID: "claude-agent",
+    methodID: "claude-login",
+  } as const;
+  assertEquals(providers.signInToolID(input), "claude");
+  assertEquals(
+    providers.signInToolID({ ...input, methodID: "other" }),
+    undefined,
+  );
+});
+
 Deno.test("OAuth labels record a method without displaying the marker or treating an external label as recorded", async () => {
   const controller = new AbortController();
   const integration = {

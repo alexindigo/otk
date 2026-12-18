@@ -18,6 +18,10 @@ import {
 } from "./claude-external.ts";
 import type { ExternalToolSignIns } from "@otk/harness";
 
+type ClaudeSignInEvidence =
+  & Pick<ExternalToolSignIns, "snapshot" | "refresh" | "retire">
+  & Partial<Pick<ExternalToolSignIns, "launch" | "verify">>;
+
 type NativeIntegration = Awaited<
   ReturnType<OpenCodeClient["integration"]["get"]>
 >["data"];
@@ -92,7 +96,7 @@ function summary(
   value: NativeIntegration,
   mcp: boolean,
   mcpNeedsAuth: boolean,
-  tools?: ExternalToolSignIns,
+  tools?: ClaudeSignInEvidence,
 ): ProviderIntegration {
   const methods = value.methods.flatMap((row) => {
     const mapped = method(row);
@@ -131,7 +135,7 @@ function summary(
 function externalMethod(
   integrationID: string,
   value: ProviderMethod,
-  tools?: ExternalToolSignIns,
+  tools?: ClaudeSignInEvidence,
 ): ProviderMethod {
   if (value.kind !== "external") return value;
   const known = isClaudeExternal(integrationID, value.id)
@@ -165,11 +169,16 @@ export class V2Providers implements ProvidersCapability {
     readonly client: () => V2Client,
     readonly claude: ClaudeExternalRuntime = { status: noClaudeStatus },
     readonly readAgentModels?: ProvidersCapability["readAgentModels"],
-    readonly tools?: ExternalToolSignIns,
+    readonly tools?: ClaudeSignInEvidence,
   ) {}
   signIn: NonNullable<ProvidersCapability["signIn"]> = (input) =>
     isClaudeExternal(input.integrationID, input.methodID)
-      ? this.tools ? this.tools.launch("claude") : this.claude.signIn?.()
+      ? this.tools ? this.tools.launch?.("claude") : this.claude.signIn?.()
+      : undefined;
+  signInToolID: NonNullable<ProvidersCapability["signInToolID"]> = (input) =>
+    isClaudeExternal(input.integrationID, input.methodID) &&
+      this.tools?.snapshot("claude")?.signIn
+      ? "claude"
       : undefined;
   observe(listener: () => void): () => void {
     this.#listeners.add(listener);
@@ -340,12 +349,24 @@ export class V2Providers implements ProvidersCapability {
     if (isClaudeExternal(input.integrationID, input.methodID)) {
       // Opening the login terminal must not tell OpenCode to check the login.
       if (input.signIn) return;
-      const refresh = this.tools?.refresh("claude");
-      if (refresh) await (operation?.wait?.(refresh) ?? refresh);
-      const source = this.tools?.snapshot("claude") ??
-        await claudeExternalSource(this.claude, operation?.signal);
-      if (source.state !== "signed-in") {
-        throw new OperationFailure("rejected", "providers.external", undefined);
+      let state: string | undefined;
+      if (this.tools?.verify) {
+        const verified = this.tools.verify("claude", operation?.signal);
+        state = await (operation?.wait?.(verified) ?? verified);
+      } else {
+        const refresh = this.tools?.refresh("claude");
+        if (refresh) await (operation?.wait?.(refresh) ?? refresh);
+        const source = this.tools?.snapshot("claude") ??
+          await claudeExternalSource(this.claude, operation?.signal);
+        state = source.state;
+      }
+      if (state !== "signed-in") {
+        throw new OperationFailure(
+          "rejected",
+          "providers.external",
+          undefined,
+          { reason: "Claude CLI sign-in has not been confirmed." },
+        );
       }
     }
     // V2 re-probes on Credential.Switched. Activating an already-active

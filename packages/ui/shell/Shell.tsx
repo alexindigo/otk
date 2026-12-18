@@ -1864,14 +1864,14 @@ export default function Shell(
                                       mountTerminal={(
                                         terminal,
                                         element,
-                                        unavailable,
+                                        onState,
                                       ) =>
                                         mountSignInTerminal(
                                           sidecars.connection(server().id),
                                           props.theme,
                                           terminal,
                                           element,
-                                          unavailable,
+                                          onState,
                                         )}
                                       directory={project()?.sidecarId ===
                                           server().id

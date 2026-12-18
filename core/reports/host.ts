@@ -105,6 +105,7 @@ type HostedContextPorts = Pick<Context, "storage" | "catalogSnapshots">;
 
 export interface ContractHostOptions {
   adapterStorage?(): Storage;
+  externalTools?: Harness["capabilities"]["externalTools"];
   adapter(report: ReportPort, ports: HostedContextPorts): Adapter;
   registration:
     & Pick<Registration, "kind" | "check" | "reader">
@@ -1416,6 +1417,7 @@ export function hostContractAdapter(
       : undefined;
     const providers = providerPorts &&
       hostedProviders(providerPorts, declared, {
+        tools: options.externalTools,
         call,
         signal: function signal() {
           return life.signal;
@@ -1453,6 +1455,7 @@ export function hostContractAdapter(
           release: options.digest.release.bind(options.digest),
         },
       }),
+      ...(options.externalTools && { externalTools: options.externalTools }),
       ...(providers && { providers }),
       ...(catalogs && { catalogs }),
       ...(forms?.list && forms.reply && forms.cancel &&

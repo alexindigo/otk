@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
-  createEffect,
   createMemo,
   createSignal,
   createUniqueId,
@@ -47,6 +46,7 @@ import Select from "../components/Select.tsx";
 import FeedbackStatus from "../components/FeedbackStatus.tsx";
 import TerminalMount from "../components/TerminalMount.tsx";
 import LinkActions from "../components/LinkActions.tsx";
+import type { SignInTerminalState } from "../terminal/connections.ts";
 import "./provider-settings.css" with { type: "text" };
 
 interface ServerInput {
@@ -67,7 +67,7 @@ interface ToolInput extends ServerInput {
 type MountTerminal = (
   terminal: SignInTerminal,
   element: HTMLElement,
-  unavailable: () => void,
+  onState: (state: SignInTerminalState) => void,
 ) => () => void;
 interface AccountInput extends ConnectInput {
   connection: Extract<
@@ -229,8 +229,11 @@ function ProviderListSettings(props: {
   const target = { directory: props.directory };
   const list = props.controls.list(target);
   const tools = props.controls.tools();
-  const changed = async () => {
+  const initial = async () => {
     await Promise.all([list.refresh(), tools.refresh()]);
+  };
+  const changed = async () => {
+    await Promise.all([list.refresh(true), tools.refresh()]);
   };
   const refresh = ownedAction("providers.refresh", () => list.refresh());
   const refreshControl = commands.control(refresh.commandId, undefined, {
@@ -242,7 +245,7 @@ function ProviderListSettings(props: {
   if (list.state.tag !== "unsupported") onCleanup(props.observe(changed));
   onCleanup(list.dispose);
   onCleanup(tools.dispose);
-  void changed();
+  void initial();
   const capture = (integration: ProviderIntegration): ConnectInput => ({
     controls: props.controls,
     target,
@@ -540,6 +543,7 @@ function SignOutTool(props: DialogProps<ToolSignOutInput>) {
 
 function SignInTool(props: DialogProps<ToolInput>) {
   const { input } = props;
+  const { commands } = useCommandPorts();
   const signIn = input.controls.signIn(
     input.target,
     input.changed,
@@ -548,12 +552,13 @@ function SignInTool(props: DialogProps<ToolInput>) {
   const latest = () =>
     input.tools.state.rows.find((row) => row.id === input.tool.id)?.source ??
       input.tool.source;
-  const complete = () => latest().state === "signed-in";
+  const complete = () =>
+    signIn.state.phase === "complete" || latest().state === "signed-in";
   const close = ownedAction(
     "providers.close-tool",
     () => complete() ? props.close() : props.requestDismiss(),
   );
-  const command = useCommandPorts().commands.control(
+  const command = commands.control(
     close.commandId,
     undefined,
     {
@@ -563,21 +568,21 @@ function SignInTool(props: DialogProps<ToolInput>) {
       recovery: "Try closing the sign-in dialog again.",
     },
   );
-  createEffect(() => !!signIn.state.terminal, (launched) => {
-    if (!launched) return;
-    let stopped = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function check() {
-      if (stopped || complete()) return;
-      await input.controls.refreshTool(input.tool.id);
-      if (!stopped) timer = setTimeout(check, 2_500);
-    }
-    timer = setTimeout(check, 1_000);
-    onCleanup(() => {
-      stopped = true;
-      clearTimeout(timer);
-    });
-  });
+  const retry = ownedAction(
+    "providers.retry-tool",
+    () => signIn.connect({ kind: "tool", toolID: input.tool.id }),
+    { enabled: () => !signIn.state.pending },
+  );
+  const retryCommand = commands.control(
+    retry.commandId,
+    undefined,
+    {
+      target: { label: input.tool.name },
+      shown: () => true,
+      unshown: "The sign-in action did not run.",
+      recovery: "Try signing in again.",
+    },
+  );
   onCleanup(signIn.dispose);
   void signIn.connect({ kind: "tool", toolID: input.tool.id });
   return (
@@ -596,9 +601,16 @@ function SignInTool(props: DialogProps<ToolInput>) {
       <FeedbackStatus
         feedback={{ kind: "info", text: externalStatusLabel(latest()) }}
       />
-      <ActionButton class="otk-pill" action={command}>
-        {complete() ? "Done" : "Cancel"}
-      </ActionButton>
+      <div class="otk-provider-actions">
+        <Show when={signIn.state.phase === "failed"}>
+          <ActionButton class="otk-pill" action={retryCommand}>
+            Try again
+          </ActionButton>
+        </Show>
+        <ActionButton class="otk-pill" action={command}>
+          {complete() ? "Done" : "Cancel"}
+        </ActionButton>
+      </div>
     </>
   );
 }
@@ -606,22 +618,40 @@ function SignInTool(props: DialogProps<ToolInput>) {
 function ProviderTerminal(
   props: { terminal: SignInTerminal; mount: MountTerminal },
 ) {
-  const [unavailable, setUnavailable] = createSignal(false);
+  const [state, setState] = createSignal<SignInTerminalState>({
+    kind: "connecting",
+  });
+  const status = () => {
+    switch (state().kind) {
+      case "connecting":
+        return {
+          kind: "pending" as const,
+          text: "Connecting sign-in terminal...",
+        };
+      case "disconnected":
+        return {
+          kind: "pending" as const,
+          text: "Terminal disconnected -- reconnecting...",
+        };
+      case "unavailable":
+        return {
+          kind: "info" as const,
+          text: "The sign-in terminal is unavailable.",
+        };
+      default:
+        return undefined;
+    }
+  };
   return (
     <div class="otk-provider-terminal">
       <TerminalMount
         id={props.terminal.id}
         label="Sign-in terminal"
-        mount={(element) =>
-          props.mount(props.terminal, element, () => setUnavailable(true))}
+        inert={state().kind === "disconnected" || state().kind === "exited"}
+        mount={(element) => props.mount(props.terminal, element, setState)}
       />
-      <Show when={unavailable()}>
-        <FeedbackStatus
-          feedback={{
-            kind: "info",
-            text: "The sign-in terminal is unavailable.",
-          }}
-        />
+      <Show when={status()}>
+        {(feedback) => <FeedbackStatus feedback={feedback()} />}
       </Show>
     </div>
   );
@@ -783,9 +813,6 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
         })
       ),
   );
-  createEffect(() => {
-    return method?.kind === "external" ? method.id : undefined;
-  }, signIn.external);
   const complete = () =>
     signIn.state.phase === "complete" || external()?.complete;
   const close = ownedAction(
@@ -853,49 +880,49 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
   };
   return (
     <>
-      <Show
-        when={signIn.state.phase === "idle" ||
-          signIn.state.phase === "failed" || signIn.state.phase === "expired"}
-      >
-        <Show when={external()}>
-          {(status) => (
-            <>
-              <p>{status().description}</p>
-              <FeedbackStatus
-                feedback={{ kind: "info", text: status().label }}
-              />
-              <Show when={status().reason}>
-                {(reason) => <p>{reason()}</p>}
+      <Show when={external()}>
+        {(status) => (
+          <>
+            <p>{status().description}</p>
+            <FeedbackStatus
+              feedback={{ kind: "info", text: status().label }}
+            />
+            <Show when={status().reason}>
+              {(reason) => <p>{reason()}</p>}
+            </Show>
+          </>
+        )}
+      </Show>
+      <Show when={signIn.state.phase !== "waiting" && tool()}>
+        {(account) => (
+          <div class="otk-provider-actions">
+            {accountActions.map((item) => (
+              <Show when={item.offered()}>
+                <ActionButton
+                  class="otk-pill"
+                  action={commands.control(item.id, undefined, {
+                    target: { label: account().name },
+                    shown: () => true,
+                    unshown: "The sign-out dialog did not open.",
+                    recovery: "Try opening the sign-out dialog again.",
+                  })}
+                >
+                  {item.title}
+                </ActionButton>
               </Show>
-            </>
-          )}
-        </Show>
-        <Show when={tool()}>
-          {(account) => (
-            <div class="otk-provider-actions">
-              {accountActions.map((item) => (
-                <Show when={item.offered()}>
-                  <ActionButton
-                    class="otk-pill"
-                    action={commands.control(item.id, undefined, {
-                      target: { label: account().name },
-                      shown: () => true,
-                      unshown: "The sign-out dialog did not open.",
-                      recovery: "Try opening the sign-out dialog again.",
-                    })}
-                  >
-                    {item.title}
-                  </ActionButton>
-                </Show>
-              ))}
-            </div>
-          )}
-        </Show>
-        <Show when={signIn.state.terminal} keyed>
-          {(terminal) => (
-            <ProviderTerminal terminal={terminal} mount={input.mountTerminal} />
-          )}
-        </Show>
+            ))}
+          </div>
+        )}
+      </Show>
+      <Show when={signIn.state.terminal} keyed>
+        {(terminal) => (
+          <ProviderTerminal terminal={terminal} mount={input.mountTerminal} />
+        )}
+      </Show>
+      <Show
+        when={signIn.state.phase !== "waiting" &&
+          signIn.state.phase !== "complete"}
+      >
         <Show when={method} keyed>
           {(current) => (
             <Show when={current.kind !== "external" || external()?.action}>
@@ -960,12 +987,12 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
           </>
         )}
       </Show>
-      <Show when={signIn.state.phase === "waiting"}>
+      <Show when={signIn.state.phase === "waiting" && !signIn.state.terminal}>
         <FeedbackStatus
           feedback={{ kind: "pending", text: "Waiting for sign-in..." }}
         />
       </Show>
-      <Show when={signIn.state.phase === "complete"}>
+      <Show when={signIn.state.phase === "complete" && !external()}>
         <FeedbackStatus feedback={{ kind: "info", text: "Connected" }} />
       </Show>
       <ActionButton class="otk-pill" action={closeControl}>

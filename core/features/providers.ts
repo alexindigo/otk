@@ -2,7 +2,9 @@
 import { type Harness, HarnessError } from "@otk/harness";
 import type { ProviderSignIns } from "@otk/store";
 import {
+  type ExternalToolsCapability,
   formAnswer,
+  type OperationContext,
   OperationFailure,
   type ProviderAccountAction,
   type ProviderAttemptHandle,
@@ -13,6 +15,7 @@ import {
   type ProviderStart,
   randomID,
   requestFingerprint,
+  type SignInTerminal,
   type SignInTerminalLaunch,
   type ToolSignIn,
 } from "@otk/protocol";
@@ -25,6 +28,7 @@ import { projectPath } from "./project-scan.ts";
 import { capability } from "./session-capability.ts";
 import { pinTarget } from "./placed-target.ts";
 import {
+  type SignInExitOutcome,
   TerminalHost,
   TerminalRejected,
   TerminalUnavailable,
@@ -136,12 +140,122 @@ function unavailable(): never {
   });
 }
 
+export interface TerminalSignInAttemptOptions {
+  terminal: SignInTerminal;
+  lifetime: AbortController;
+  current: () => boolean;
+  waitExit: (signal: AbortSignal) => Promise<SignInExitOutcome>;
+  closeTerminal: () => Promise<void>;
+  verifyTool: (
+    signal: AbortSignal,
+  ) => Promise<"signed-in" | "signed-out" | "unavailable">;
+  bindProvider?: (signal: AbortSignal) => Promise<void>;
+}
+
+export function createTerminalSignInAttempt(
+  options: TerminalSignInAttemptOptions,
+): ProviderAttemptHandle {
+  const {
+    terminal,
+    lifetime,
+    current,
+    waitExit,
+    closeTerminal,
+    verifyTool,
+    bindProvider,
+  } = options;
+  let phase: "pending" | "complete" | "failed" = "pending";
+  let failureReason: string | undefined;
+  let closing: Promise<void> | undefined;
+  const closeOnce = () => closing ??= Promise.resolve().then(closeTerminal);
+
+  void (async () => {
+    const exit = await waitExit(lifetime.signal).catch(
+      (): SignInExitOutcome => ({ reason: "disconnected", exitCode: null }),
+    );
+    if (lifetime.signal.aborted || !current()) return;
+    await closeOnce().catch(() => {});
+    if (lifetime.signal.aborted || !current()) return;
+    let evidence: "signed-in" | "signed-out" | "unavailable" = "unavailable";
+    try {
+      evidence = await verifyTool(lifetime.signal);
+    } catch {
+      evidence = "unavailable";
+    }
+    if (lifetime.signal.aborted || !current()) return;
+    if (evidence !== "signed-in") {
+      phase = "failed";
+      failureReason = exit.reason === "disconnected"
+        ? "The sign-in terminal disconnected before sign-in finished. Start sign-in again."
+        : "Sign-in did not complete in the terminal. Review the terminal output and try again.";
+      return;
+    }
+    if (bindProvider) {
+      try {
+        await bindProvider(lifetime.signal);
+      } catch {
+        if (lifetime.signal.aborted || !current()) return;
+        phase = "failed";
+        failureReason =
+          "Signed in to the CLI, but connecting the provider failed. Click Connect to retry.";
+        return;
+      }
+    }
+    if (!lifetime.signal.aborted && current()) {
+      phase = "complete";
+    }
+  })();
+
+  return {
+    signal: lifetime.signal,
+    info: { kind: "terminal", terminal },
+    status() {
+      if (phase === "failed") {
+        return Promise.reject(
+          new OperationFailure("rejected", "providers.attempt", undefined, {
+            reason: failureReason!,
+          }),
+        );
+      }
+      return Promise.resolve(phase);
+    },
+    complete: () => Promise.reject(new Error("Sign in in the terminal")),
+    cancel() {
+      lifetime.abort();
+      return closeOnce();
+    },
+  };
+}
+
+async function verifyExternalToolEvidence(
+  tools: ExternalToolsCapability | undefined,
+  toolID: string | undefined,
+  signal: AbortSignal,
+  fallback?: (
+    signal: AbortSignal,
+  ) => Promise<"signed-in" | "signed-out" | "unavailable">,
+): Promise<"signed-in" | "signed-out" | "unavailable"> {
+  if (tools && toolID) {
+    if (tools.verify) return await tools.verify(toolID, signal);
+    const pending = tools.refresh(toolID);
+    if (pending) await pending;
+    const state = tools.list().find((row) => row.id === toolID)?.source.state;
+    if (state === "signed-in" || state === "signed-out") return state;
+    if (!fallback) return "unavailable";
+  }
+  return fallback ? await fallback(signal) : "unavailable";
+}
+
 async function prepareSignInTerminal(
   host: TerminalHost | undefined,
   ctx: RpcContext,
   target: SessionTarget,
   launch: SignInTerminalLaunch | undefined,
   current: () => boolean,
+  verifyTool: (
+    signal: AbortSignal,
+  ) => Promise<"signed-in" | "signed-out" | "unavailable">,
+  bindProvider?: (signal: AbortSignal) => Promise<void>,
 ) {
   const request = ctx.request;
   const instance = target.sessionAdmission?.instanceID;
@@ -157,21 +271,21 @@ async function prepareSignInTerminal(
     try {
       const terminal = await spawn();
       const lifetime = new AbortController();
-      const close = function close() {
-        lifetime.abort();
-        return host!.closeSignIn(terminal);
-      };
+      const closeTerminal = () => host.closeSignIn(terminal);
       if (!live()) {
-        await close();
+        lifetime.abort();
+        await closeTerminal();
         unavailable();
       }
-      return {
-        signal: lifetime.signal,
-        info: { kind: "terminal", terminal },
-        status: () => Promise.resolve("pending"),
-        complete: () => Promise.reject(new Error("Sign in in the terminal")),
-        cancel: close,
-      };
+      return createTerminalSignInAttempt({
+        terminal,
+        lifetime,
+        current: live,
+        waitExit: (signal) => host.waitSignInExit(terminal, signal),
+        closeTerminal,
+        verifyTool,
+        bindProvider,
+      });
     } catch (cause) {
       if (
         !(cause instanceof TerminalRejected ||
@@ -303,10 +417,12 @@ export function registerProviders(
     legacyCapability: "externalTools",
     params: (p) => ({ ...instanceSelector(p), toolID: text(p, "toolID")! }),
     execution: read(),
-    handler(ctx, { instance, toolID }) {
-      capability(providerTarget(ctx, instance), "externalTools").refresh(
-        toolID,
-      );
+    async handler(ctx, { instance, toolID }) {
+      const pending = capability(
+        providerTarget(ctx, instance),
+        "externalTools",
+      ).refresh(toolID);
+      if (pending) await (ctx.execution?.wait?.(pending) ?? pending);
       return null;
     },
   });
@@ -438,18 +554,71 @@ export function registerProviders(
         }
       };
       const port = capability(target, "providers");
-      const terminal =
-        input.kind === "tool" || input.kind === "external" && input.signIn
-          ? await prepareSignInTerminal(
-            terminals,
-            ctx,
-            target,
-            input.kind === "tool"
-              ? capability(target, "externalTools").launch(input.toolID)
-              : port.signIn?.(input),
-            current,
-          )
+      let terminal: (() => Promise<ProviderAttemptHandle>) | undefined;
+      if (input.kind === "tool") {
+        const tools = capability(target, "externalTools");
+        terminal = await prepareSignInTerminal(
+          terminals,
+          ctx,
+          target,
+          tools.launch(input.toolID),
+          current,
+          (signal) => verifyExternalToolEvidence(tools, input.toolID, signal),
+        );
+      } else if (input.kind === "external" && input.signIn) {
+        const tools = target.harness.capabilities.externalTools;
+        const resolved = port.signInToolID?.(input);
+        const toolID = resolved !== undefined
+          ? await (ctx.execution?.wait?.(Promise.resolve(resolved)) ?? resolved)
           : undefined;
+        const launch = (toolID ? tools?.launch(toolID) : undefined) ??
+          port.signIn?.(input);
+        const externalInput = input;
+        terminal = await prepareSignInTerminal(
+          terminals,
+          ctx,
+          target,
+          launch,
+          current,
+          (signal) =>
+            verifyExternalToolEvidence(tools, toolID, signal, async (sig) => {
+              const rows = await port.list(
+                externalInput.directory
+                  ? { directory: externalInput.directory }
+                  : {},
+                sig,
+              );
+              const method = rows.find((row) =>
+                row.id === externalInput.integrationID
+              )?.methods.find((item) =>
+                item.kind === "external" && item.id === externalInput.methodID
+              );
+              const state = method?.kind === "external"
+                ? method.source?.state
+                : undefined;
+              return state === "signed-in" || state === "signed-out"
+                ? state
+                : "unavailable";
+            }),
+          async (signal) => {
+            const bindOperation: OperationContext = {
+              signal,
+              key: {
+                clientID: "providers.sign-in",
+                key: randomID(),
+                window: "providers.sign-in",
+              },
+              progress() {},
+              beforeEffect: () => Promise.resolve(),
+              checkpoint: () => Promise.resolve(),
+            };
+            await port.start(
+              { ...externalInput, signIn: undefined },
+              bindOperation,
+            );
+          },
+        );
+      }
       await ctx.execution?.beforeEffect();
       check();
       const pending = input.kind === "tool"
@@ -520,7 +689,18 @@ export function registerProviders(
     execution: read(),
     async handler(ctx, p) {
       const entry = owned(ctx, p.id);
-      const status = await entry.handle.status(ctx.execution?.signal);
+      let status;
+      try {
+        status = await entry.handle.status(ctx.execution?.signal);
+      } catch (cause) {
+        if (
+          cause instanceof OperationFailure &&
+          cause.code === "providers.attempt"
+        ) {
+          entry.retire();
+        }
+        throw cause;
+      }
       if (!entry.current()) unavailable();
       if (status === "complete") entry.record();
       if (status !== "pending") entry.retire();
@@ -568,8 +748,8 @@ export function registerProviders(
       if (entry.target.sessionAdmission) {
         ctx.execution?.pinInstance?.(entry.target.sessionAdmission.instanceID);
       }
-      entry.retire();
       await ctx.execution?.beforeEffect();
+      entry.retire();
       const cancel = entry.handle.cancel(ctx.execution);
       await (ctx.execution?.wait ? ctx.execution.wait(cancel) : cancel);
       return null;

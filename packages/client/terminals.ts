@@ -244,7 +244,7 @@ export class TerminalSocket {
       this.#channels.has(wire.channel) && wire.channel.wire === wire &&
       this.#wire.get(wire.number) === wire;
   }
-  #unbind(channel: Channel): void {
+  #unbind(channel: Channel, notify = true): void {
     const wire = channel.wire;
     channel.wire = undefined;
     channel.ready = false;
@@ -254,11 +254,11 @@ export class TerminalSocket {
         this.#send({ t: "detach", ch: wire.number });
       }
     }
-    this.#connected(channel, false);
+    if (notify) this.#connected(channel, false);
   }
-  #drop(channel: Channel): void {
+  #drop(channel: Channel, notify = true): void {
     if (!this.#channels.delete(channel)) return;
-    this.#unbind(channel);
+    this.#unbind(channel, notify);
     this.#idleIfEmpty();
   }
   #idleIfEmpty(): void {
@@ -428,12 +428,14 @@ export class TerminalSocket {
         this.#refreshChannel(channel);
         break;
       case "error":
-        this.#drop(channel);
+        this.#connected(channel, false);
+        this.#drop(channel, false);
         this.#refreshChannel(channel);
         break;
       case "detached": {
         if (message.reason === "terminated") {
-          this.#drop(channel);
+          this.#connected(channel, false);
+          this.#drop(channel, false);
           this.#refreshChannel(channel);
           break;
         }

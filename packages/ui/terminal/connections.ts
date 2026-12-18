@@ -17,7 +17,7 @@ import {
   createTerminalRenderer,
   type TerminalRenderer,
 } from "./adapter.ts";
-import type { TerminalAttachment } from "@otk/client";
+import type { TerminalAttachment, TerminalMeta } from "@otk/client";
 
 export function sessionTerminalTarget(
   session: Pick<SessionPorts, "sessionID">,
@@ -75,24 +75,65 @@ export function terminalSocketFor(
   return socket;
 }
 
+export type SignInTerminalState =
+  | { kind: "connecting" }
+  | { kind: "ready" }
+  | { kind: "disconnected" }
+  | { kind: "exited"; exitCode: number | null }
+  | { kind: "unavailable" };
+
+export function nextSignInTerminalState(
+  current: SignInTerminalState,
+  change: TerminalMeta,
+): SignInTerminalState {
+  if (current.kind === "exited" || current.kind === "unavailable") {
+    return current;
+  }
+  if (change.status === "exited" || change.exited !== undefined) {
+    return { kind: "exited", exitCode: change.exited ?? null };
+  }
+  if (change.connected === true) return { kind: "ready" };
+  if (change.connected === false && current.kind === "ready") {
+    return { kind: "disconnected" };
+  }
+  return current;
+}
+
 export function mountSignInTerminal(
   connection: SidecarConnection,
   theme: ThemeEngine,
   terminal: SignInTerminal,
   element: HTMLElement,
-  unavailable: () => void,
+  onState: (state: SignInTerminalState) => void,
   makeRenderer = createTerminalRenderer,
 ): () => void {
   let alive = true;
   let renderer: TerminalRenderer | undefined;
   let attached: TerminalAttachment | undefined;
   let size: [number, number] | undefined;
+  let state: SignInTerminalState = { kind: "connecting" };
+  let focused = false;
+  function publish(next: SignInTerminalState) {
+    if (
+      !alive ||
+      (next.kind === state.kind &&
+        (next.kind !== "exited" ||
+          (state.kind === "exited" && next.exitCode === state.exitCode)))
+    ) return;
+    state = next;
+    onState(next);
+  }
   function resize(cols: number, rows: number) {
     size = [cols, rows];
     attached?.resize(cols, rows);
   }
-  function meta(change: import("@otk/client").TerminalMeta) {
-    if (change.connected) renderer?.focus();
+  function meta(change: TerminalMeta) {
+    const next = nextSignInTerminalState(state, change);
+    publish(next);
+    if (next.kind === "ready" && !focused) {
+      focused = true;
+      renderer?.focus();
+    }
   }
   function updateTheme() {
     renderer?.theme(theme.snapshot().colors);
@@ -121,7 +162,7 @@ export function mountSignInTerminal(
     if (size) attached.resize(...size);
     value.visible(true);
   }).catch(function fail() {
-    if (alive) unavailable();
+    publish({ kind: "unavailable" });
   });
   return function unmount() {
     alive = false;
