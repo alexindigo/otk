@@ -471,7 +471,7 @@ export function bindComposerFooter(
         onToggle: () => {
           if (!terminalEnabled()) return;
           void toggleTerminal.run().then((outcome) => {
-            if (outcome.kind !== "shown") report(outcome.feedback);
+            if ("feedback" in outcome) report(outcome.feedback);
           }, report);
         },
       }

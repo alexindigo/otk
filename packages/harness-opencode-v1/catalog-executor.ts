@@ -20,6 +20,7 @@ import { opencodeV1IsolatedReads } from "./provider-reads.ts";
 
 /** Standalone integrations inject the same scheduler policy; no derived DB is needed. */
 export class CatalogExecutor implements ProviderReadPort {
+  readonly reportsAdmission = true;
   #scheduler?: DigestScheduler;
   #owners = new Map<string, Set<AbortController>>();
   #pump?: Promise<void>;
@@ -105,14 +106,21 @@ export class CatalogExecutor implements ProviderReadPort {
     try {
       return await scheduler.execute(
         async (signal, execution) => {
-          const acquire = (signal: AbortSignal, lane: NativeReadLane) =>
-            admission.acquire(
+          const acquire = async (signal: AbortSignal, lane: NativeReadLane) => {
+            const interactive = execution.priority === "interactive";
+            const release = await admission.acquire(
               signal,
-              execution.priority === "interactive",
+              interactive,
               () => scheduler.interruptIO(signal),
-              lane,
+              options.catalog && lane !== "isolated"
+                ? interactive ? "catalog" : "background"
+                : lane,
               options.warm,
+              options.catalog && lane !== "isolated" ? "catalog" : lane,
             );
+            if (!signal.aborted) options.onAdmitted?.();
+            return release;
+          };
           const client = new Client(
             this.cfg.harness,
             this.fetcher,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ActionControl, ActionOutcome, HistoryTarget } from "@otk/client";
+import type { ActionControl, ActionFeedback, HistoryTarget } from "@otk/client";
 import type { Element } from "solid-js";
 import { ArrowLeftIcon, ArrowRightIcon } from "./ChromeIcons.tsx";
 import ActionButton from "./ActionButton.tsx";
@@ -10,7 +10,7 @@ export default function HistoryButtons(props: {
   forward: HistoryTarget;
   backAction: ActionControl;
   forwardAction: ActionControl;
-  onFeedback(outcome: Exclude<ActionOutcome, { kind: "shown" }>): void;
+  onFeedback(outcome: ActionFeedback): void;
 }): Element {
   return (
     <nav class="otk-history" aria-label="Session history">

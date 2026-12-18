@@ -17,6 +17,7 @@ export function sessions(
   >,
   transcript: Transcript,
   lists: HarnessCore["listSessions"],
+  destination: (id: string, signal?: AbortSignal) => Promise<ContentSession>,
 ): HarnessCore {
   return {
     get kind() {
@@ -32,7 +33,9 @@ export function sessions(
       lifecycle.subscriptions(id, count, resumed);
     },
     resumeTranscript: lifecycle.resumeTranscript,
-    identities: (ids, signal) => directory.validate(ids, signal),
+    completeIdentityLookup: true,
+    identities: (ids, signal, priority, purpose) =>
+      directory.validate(ids, signal, priority, purpose),
     async findTaskCreateMarker(directory, marker, signal) {
       // A receipt witness is not a UI page: do not borrow its cache, cursor
       // generation, or index publication. Only this exact root may match.
@@ -47,10 +50,13 @@ export function sessions(
       );
       return matches.length === 1 ? ids.encode(matches[0].id) : undefined;
     },
-    getSession: (id, signal) => transcript.session(id, signal),
+    getSession: (id, signal, purpose) =>
+      purpose === "destination"
+        ? destination(id, signal)
+        : transcript.session(id, signal),
     listSessions: lists,
     listMessages: (id, opts, signal) =>
-      transcript.page(id, opts.before, signal, opts.publish),
+      transcript.page(id, opts.before, signal, opts.publish, opts.foreground),
     retainArchiveWitness: (id, messageIDs) =>
       transcript.retainArchiveWitness(id, messageIDs),
     snapshotMessages: (id, opts, signal) =>

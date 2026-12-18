@@ -3,7 +3,9 @@ export type NativeReadLane =
   | "interactive"
   | "bulk"
   | "control"
+  | "activity"
   | "isolated"
+  | "catalog"
   | "background";
 
 export type NativeReadAdmission = (

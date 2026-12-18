@@ -9,6 +9,7 @@ import {
 import type {
   ProjectLocation,
   TaskDestination,
+  TaskOpenWitness,
   TaskRecord,
 } from "@otk/protocol";
 import {
@@ -22,6 +23,7 @@ import {
   randomID,
 } from "@otk/protocol";
 import type { InputGuard } from "./input-guard.ts";
+import { actionSuperseded } from "./commands.ts";
 import { RequestFailure } from "./failures.ts";
 import { draftHasInput, type Drafts } from "./drafts.ts";
 import type { LocalPromptRecord } from "./prompt-record.ts";
@@ -48,6 +50,7 @@ import {
   type ClientSession,
   hashFor,
   route,
+  sameSessionIdentity,
   type Selection,
 } from "./session.ts";
 import { createState, type StateFactory } from "./state.ts";
@@ -159,6 +162,10 @@ export interface ForkReplyBoundary {
   lastID: string;
 }
 
+/** True for a committed pane, false for a refusal, or quiet supersession. */
+export type SessionOpenResult = boolean | typeof actionSuperseded;
+type SessionIdentity = Pick<Selection, "sidecarId" | "sessionID">;
+
 export interface ShellNavigation {
   state: ShellNavigationState;
   taskNavigation: TaskNavigation;
@@ -177,6 +184,8 @@ export interface ShellNavigation {
     project?: ProjectSelection;
     welcome?: true;
   };
+  /** The shell's committed session pane, absent for non-session views. */
+  observePane(selection?: SessionIdentity): void;
   retryDestination(published?: () => void): void;
   subscribe(listener: (state: ShellNavigationState) => void): () => void;
   navigate(selection: Selection): boolean;
@@ -187,15 +196,14 @@ export interface ShellNavigation {
   traverse(direction: "back" | "forward"): Promise<boolean>;
   openProject(project: ProjectSelection): void;
   openAttention(project: ProjectSelection): void;
-  /** False when the guarded navigation refused the transition. */
-  openChild(id: string, published?: () => void): Promise<boolean>;
+  openChild(id: string, published?: () => void): Promise<SessionOpenResult>;
   projectHome(): boolean;
   selectTask(project: ProjectSelection, id: TaskRecord["id"]): Promise<void>;
   selectDiscovered(project: ProjectSelection, page?: boolean): Promise<boolean>;
   openSessionInTask(
     target: Selection,
     published?: () => void,
-  ): Promise<boolean>;
+  ): Promise<SessionOpenResult>;
   followMembership(target: Selection): Promise<boolean>;
   close(target?: Selection): Promise<boolean>;
   closeNested(target: Selection): Promise<boolean>;
@@ -242,6 +250,8 @@ export function createShellNavigation(o: {
   forkReplyTime(at: number): string;
   environment?: NavigationEnvironment;
   factory?: StateFactory;
+  /** Only for synchronous consumers, whose pane reads are already committed. */
+  synchronousOpenPane?: boolean;
   reportOperation?: import("./failure-features.ts").OperationReportPort;
 }): ShellNavigation {
   const { resources, actions, guard, session } = o;
@@ -274,21 +284,39 @@ export function createShellNavigation(o: {
   let recoveryController: AbortController | undefined;
   // History can reopen a task without recording a new explicit D76 open.
   type RouteCause = "default" | "explicit" | "history" | "restore";
+  type RetentionIntent = {
+    // null is proven unassigned; undefined still needs destination proof.
+    proof?: TaskOpenWitness | null;
+    requested?: true;
+  };
   let routeCause: RouteCause = "default";
-  let routePublication: { hash: string; published(): void } | undefined;
+  type SessionOpen = {
+    target: Selection;
+    eligible?: true;
+    result?: SessionOpenResult;
+    publications: (() => void)[];
+    completion: PromiseWithResolvers<SessionOpenResult>;
+  };
+  // Lookup retirement and pane commitment are independent boundaries.
+  let pendingOpen: SessionOpen | undefined;
+  let committedPane: SessionIdentity | undefined;
+  let routeOpen: { hash: string; capture(open: SessionOpen): void } | undefined;
   let capturedDestination: TaskDestination | undefined;
   let closingToTaskHome = false;
   let attentionIntent: boolean | undefined;
-  let behindSettings: { entry: NavigationEntry; cause: RouteCause } | undefined;
-  let failedRoute: { target: Selection; cause: RouteCause } | undefined;
+  let behindSettings:
+    | { entry: NavigationEntry; cause: RouteCause; retention?: RetentionIntent }
+    | undefined;
+  let failedRoute:
+    | { target: Selection; cause: RouteCause; retention?: RetentionIntent }
+    | undefined;
   let pendingRoute: {
     target: Selection;
     cause: RouteCause;
     at: number;
     connection?: number;
-    openPublished?: true;
-    presented?: true;
-    publications?: (() => void)[];
+    retention?: RetentionIntent;
+    open?: SessionOpen;
     destination?: TaskDestination;
     completion: PromiseWithResolvers<boolean>;
   } | undefined;
@@ -301,6 +329,7 @@ export function createShellNavigation(o: {
   } | undefined;
   const advanceIntent = (keepWaiting = false): number => {
     const at = ++revision;
+    settleOpen(pendingOpen, actionSuperseded);
     viewedRevisit = store.state.revisit;
     if (!keepWaiting) taskNavigation.selectWaiting();
     behindSettings = undefined;
@@ -591,17 +620,27 @@ export function createShellNavigation(o: {
     target: Selection,
     cause: RouteCause,
     destination?: TaskDestination,
-    published?: () => void,
+    captureOpen?: (open: SessionOpen) => void,
+    resumeRetention?: RetentionIntent,
   ): Promise<boolean> {
+    const open = cause === "explicit"
+      ? pendingOpen = {
+        target,
+        publications: [],
+        completion: Promise.withResolvers<SessionOpenResult>(),
+      }
+      : undefined;
     const attempt: NonNullable<typeof pendingRoute> = {
       target,
       cause,
       at: revision,
       destination,
-      publications: published && [published],
+      open,
+      retention: cause === "explicit" ? resumeRetention ?? {} : undefined,
       completion: Promise.withResolvers<boolean>(),
     };
     pendingRoute = attempt;
+    if (open) captureOpen?.(open);
     const entry = resources.metadataEntry(target.sidecarId, target.sessionID);
     const taskID = entry?.hierarchy?.taskID;
     const task = taskID
@@ -612,19 +651,25 @@ export function createShellNavigation(o: {
     const alreadyShown = previous?.sidecarId === target.sidecarId &&
       previous.sessionID === target.sessionID;
     const membership = entry?.hierarchy?.membership;
+    const retention = attempt.retention;
+    if (retention && retention.proof === undefined) {
+      retention.proof = openWitness(membership, task);
+    }
     const openLocally = cause === "explicit" && !entry?.deleted &&
       entry?.hierarchy?.ancestry === "complete" &&
-      (membership?.kind === "unassigned" ||
-        membership?.kind === "assigned" && !!task && !task.closed);
+      retention && !retention.requested &&
+      (retention.proof === null && membership?.kind === "unassigned" ||
+        !!retention.proof && !!task && !task.closed &&
+          task.id === retention.proof.id);
     if (
       destination || cause !== "restore" &&
         entry?.hierarchy?.ancestry === "complete" && !task?.closed
     ) {
       publishSession(target, destination, false);
-      notifySessionPresentation(attempt);
+      makeOpenEligible(open);
       if (openLocally) {
-        attempt.openPublished = true;
-        void setOpened(target, true).catch(fail);
+        retention.requested = true;
+        void setOpened(target, true, retention.proof ?? undefined).catch(fail);
       }
     } else if (!alreadyShown) {
       if (previous) session.open();
@@ -637,11 +682,12 @@ export function createShellNavigation(o: {
     hash: string,
     entry: NavigationEntry,
     source: "command" | "history" | "start",
+    retention?: RetentionIntent,
   ) {
-    const publication = source === "command" && routePublication?.hash === hash
-      ? routePublication
+    const opening = source === "command" && routeOpen?.hash === hash
+      ? routeOpen
       : undefined;
-    if (publication) routePublication = undefined;
+    if (opening) routeOpen = undefined;
     const discovered = isDiscoveredPage(hash);
     store.update((draft) => {
       draft.discoveredPage = discovered ? true : undefined;
@@ -693,7 +739,8 @@ export function createShellNavigation(o: {
             ? "history" as const
             : routeCause,
           capturedDestination,
-          publication?.published,
+          opening?.capture,
+          retention,
         );
       } else {
         pendingRoute = undefined;
@@ -751,11 +798,16 @@ export function createShellNavigation(o: {
       draft.history = history;
     });
   });
-  const setOpened = (target: Selection, opened: boolean) =>
+  const setOpened = (
+    target: Selection,
+    opened: boolean,
+    task?: TaskOpenWitness,
+  ) =>
     resources.inbox(target.sidecarId).setOpened(
       target.sessionID,
       opened,
       resources.metadataEntry(target.sidecarId, target.sessionID)?.title,
+      task,
     );
   const composer: ShellNavigation["composer"] = (target) => {
     const { sidecarId, sessionID } = target;
@@ -822,10 +874,20 @@ export function createShellNavigation(o: {
       destination?.directory ?? indexed?.directory;
     return {
       task,
+      membership: member,
       root,
       directory,
       deleted: destination?.deleted ?? indexed?.deleted,
     };
+  }
+  function openWitness(
+    membership: TaskDestination["hierarchy"]["membership"],
+    task?: TaskRecord,
+  ): TaskOpenWitness | null | undefined {
+    if (membership?.kind === "unassigned") return null;
+    if (membership?.kind === "assigned" && task?.id === membership.taskID) {
+      return { id: task.id, closeRevision: task.closeRevision ?? 0 };
+    }
   }
   function publishSession(
     target: Selection,
@@ -864,21 +926,37 @@ export function createShellNavigation(o: {
     ) session.open(selection);
     if (verified && location) remember(location, sessionID);
   }
-  /** The exact pane can be published before the destination read settles. */
-  function notifySessionPresentation(
-    attempt: NonNullable<typeof pendingRoute>,
-  ): void {
-    if (
-      attempt.presented || pendingRoute !== attempt ||
-      attempt.at !== revision ||
-      store.state.settings
-    ) return;
-    const shown = pane().session;
-    if (!shown || hashFor(shown) !== hashFor(attempt.target)) return;
-    attempt.presented = true;
-    const publications = attempt.publications;
-    delete attempt.publications;
-    for (const published of publications ?? []) published();
+  function settleOpen(
+    open: SessionOpen | undefined,
+    result: SessionOpenResult,
+  ) {
+    if (!open || pendingOpen !== open) return;
+    pendingOpen = undefined;
+    open.result = result;
+    const publications = open.publications.splice(0);
+    open.completion.resolve(result);
+    if (result === true) { for (const published of publications) published(); }
+  }
+  function matchOpenPane() {
+    const open = pendingOpen;
+    if (open?.eligible && sameSessionIdentity(committedPane, open.target)) {
+      settleOpen(open, true);
+    }
+  }
+  function observePane(selection?: SessionIdentity) {
+    committedPane = selection && {
+      sidecarId: selection.sidecarId,
+      sessionID: selection.sessionID,
+    };
+    matchOpenPane();
+  }
+  /** Local route proof or the accepted destination can make this Open eligible. */
+  function makeOpenEligible(open?: SessionOpen) {
+    if (!open || pendingOpen !== open) return;
+    open.eligible = true;
+    if (o.synchronousOpenPane) {
+      observePane(store.state.settings ? undefined : pane().session);
+    } else matchOpenPane();
   }
   function rememberedPending(): Selection | undefined {
     return resolution?.at === revision && resolution.outcome !== "complete"
@@ -906,7 +984,7 @@ export function createShellNavigation(o: {
   function resolveSessionRoute(
     attempt: NonNullable<typeof pendingRoute>,
   ): void {
-    const { target, cause } = attempt, id = target.sidecarId;
+    const { target, cause, retention } = attempt, id = target.sidecarId;
     if (!resources.connected(id) || attempt.at !== revision) return;
     const connection = resources.server(id)?.connectionVersion ?? 0;
     if (attempt.connection === connection) return;
@@ -918,9 +996,10 @@ export function createShellNavigation(o: {
       (resources.server(id)?.connectionVersion ?? 0) === connection;
     const retire = () => {
       pendingRoute = undefined;
-      failedRoute = { target, cause };
+      failedRoute = { target, cause, retention };
       finishDestination(true);
       attempt.completion.resolve(false);
+      settleOpen(attempt.open, false);
     };
     void (async () => {
       const destination = attempt.destination ??
@@ -936,8 +1015,19 @@ export function createShellNavigation(o: {
         retire();
         return;
       }
-      const { task, deleted } = sessionDestination(target, destination);
-      if (task?.closed && cause === "default") {
+      const { task, deleted, membership } = sessionDestination(
+        target,
+        destination,
+      );
+      if (retention && retention.proof === undefined && destination) {
+        retention.proof = openWitness(membership, task);
+      }
+      const witness = retention?.proof;
+      if (
+        task?.closed && (cause === "default" ||
+          cause === "explicit" && (witness?.id !== task.id ||
+              witness.closeRevision !== (task.closeRevision ?? 0)))
+      ) {
         projectPage({ sidecarId: id, directory: task.directory }, "replace");
         return;
       }
@@ -956,15 +1046,17 @@ export function createShellNavigation(o: {
       if (!current()) return;
       finishDestination();
       if (!current()) return;
-      notifySessionPresentation(attempt);
+      makeOpenEligible(attempt.open);
       if (!current()) return;
       pendingRoute = undefined;
       if (
-        cause === "explicit" && !attempt.openPublished && !deleted &&
+        cause === "explicit" && retention && !retention.requested && !deleted &&
         !task?.closed &&
-        destination?.hierarchy.membership?.kind !== "pending"
+        (witness === null && membership?.kind === "unassigned" ||
+          !!witness && task?.id === witness.id)
       ) {
-        void setOpened(target, true).catch(fail);
+        retention.requested = true;
+        void setOpened(target, true, witness ?? undefined).catch(fail);
       }
       attempt.completion.resolve(true);
     })().catch((error) => {
@@ -977,34 +1069,29 @@ export function createShellNavigation(o: {
     input: Selection,
     mode?: "push" | "replace",
     explicit = false,
-    published?: () => void,
+    captureOpen?: (open: SessionOpen) => void,
   ): boolean => {
     const selection = actions.family(input), previous = session.state.selection;
     const hash = hashFor(selection);
     const at = revision;
     routeCause = explicit ? "explicit" : "default";
-    routePublication = published ? { hash, published } : undefined;
+    routeOpen = captureOpen ? { hash, capture: captureOpen } : undefined;
     let accepted: boolean;
     try {
       accepted = navigation.open(hash, mode);
     } finally {
       routeCause = "default";
-      routePublication = undefined;
+      routeOpen = undefined;
     }
     if (!accepted) return false;
     closeSettings();
     // The URL can already name this session after a restore or history move.
     // Suppress the duplicate history entry, not the user's Open intent.
-    // Join a pending explicit open of this same URL instead of restarting it.
-    const active = pendingRoute;
-    const joined = active?.cause === "explicit" && active.at === revision &&
-      hashFor(active.target) === hash;
     if (explicit && at === revision) {
-      if (joined) {
-        if (published) {
-          if (active.presented) published();
-          else (active.publications ??= []).push(published);
-        }
+      // Join through the pane commit, even if the destination lookup ended.
+      const open = pendingOpen ?? pendingRoute?.open;
+      if (open && hashFor(open.target) === hash) {
+        captureOpen?.(open);
       } else {
         advanceIntent();
         clearError();
@@ -1015,7 +1102,7 @@ export function createShellNavigation(o: {
           selection,
           "explicit",
           capturedDestination,
-          published,
+          captureOpen,
         );
       }
     }
@@ -1030,24 +1117,32 @@ export function createShellNavigation(o: {
       store.update((draft) => draft.revisit++);
     }
   }
-  // Completion is available to remote-dependent callers; publication is local.
-  const selectSession = async (
-    target: Selection,
-    explicit = false,
-    published?: () => void,
-  ): Promise<boolean> => {
-    if (!navigate(target, undefined, explicit, published)) return false;
+  // Previews still expose the destination lookup, not the explicit Open receipt.
+  const selectSession = async (target: Selection): Promise<boolean> => {
+    if (!navigate(target)) return false;
     const attempt = pendingRoute;
     if (
       attempt?.at === revision &&
-      hashFor(attempt.target) === hashFor(actions.family(target))
+      sameSessionIdentity(attempt.target, target)
     ) {
       return await attempt.completion.promise;
     }
-    const selected = session.state.selection;
-    return selected?.sidecarId === target.sidecarId &&
-      selected.sessionID === target.sessionID;
+    return !store.state.settings && sameSessionIdentity(pane().session, target);
   };
+  async function openSession(
+    target: Selection,
+    published?: () => void,
+  ): Promise<SessionOpenResult> {
+    let opening: SessionOpen | undefined;
+    function capture(open: SessionOpen) {
+      opening = open;
+      if (!published) return;
+      if (open.result === true) published();
+      else if (open.result === undefined) open.publications.push(published);
+    }
+    if (!navigate(target, undefined, true, capture) || !opening) return false;
+    return await opening.completion.promise;
+  }
   function resolveTask(
     attempt: NonNullable<typeof pendingTask>,
     published?: () => void,
@@ -1845,6 +1940,7 @@ export function createShellNavigation(o: {
     },
     destinationLoad,
     pane,
+    observePane,
     state: store.state,
     subscribe: store.subscribe,
     retryDestination(published) {
@@ -1852,11 +1948,11 @@ export function createShellNavigation(o: {
         delete pendingTask.connection;
         resolveTask(pendingTask, published);
       } else if (failedRoute) {
-        const { target, cause } = failedRoute;
+        const { target, cause, retention } = failedRoute;
         failedRoute = undefined;
         clearError();
         resumeDestination(published);
-        void admitSessionRoute(target, cause);
+        void admitSessionRoute(target, cause, undefined, undefined, retention);
       } else if (resolution?.outcome === "failed") {
         resolution = undefined;
         resolveProject(undefined, undefined, published);
@@ -1865,8 +1961,7 @@ export function createShellNavigation(o: {
     navigate: (target) => navigate(target),
     requestOpen: (target) => navigate(target, undefined, true),
     viewSession: (target) => selectSession(target),
-    openSessionInTask: (target, published) =>
-      selectSession(target, true, published),
+    openSessionInTask: openSession,
     async followMembership(target) {
       const current = session.state.selection;
       if (
@@ -1936,15 +2031,19 @@ export function createShellNavigation(o: {
       behindSettings = undefined;
       routeCause = resume.cause;
       try {
-        applyRoute(resume.entry.hash, resume.entry, "command");
+        applyRoute(
+          resume.entry.hash,
+          resume.entry,
+          "command",
+          resume.retention,
+        );
       } finally {
         routeCause = "default";
       }
     },
     openAttention: (target) => openProject(target, true),
     openProject,
-    openChild: (id, published) =>
-      selectSession(actions.child(id), true, published),
+    openChild: (id, published) => openSession(actions.child(id), published),
     projectHome: () =>
       !!store.state.project &&
       projectPage(store.state.project),
@@ -2003,7 +2102,12 @@ export function createShellNavigation(o: {
     showSettings() {
       const entry = navigation.current(),
         cause = pendingRoute?.cause ?? failedRoute?.cause ?? "default";
-      const resume = store.state.destinationLoad && entry && { entry, cause };
+      const retention = pendingRoute?.retention ?? failedRoute?.retention;
+      const resume = store.state.destinationLoad && entry && {
+        entry,
+        cause,
+        retention,
+      };
       advanceIntent(true);
       behindSettings = resume;
       store.update((draft) => {
@@ -2142,6 +2246,7 @@ export function createShellNavigation(o: {
     stop() {
       recoveryController?.abort();
       advanceIntent();
+      committedPane = undefined;
       navigation.stop();
       releaseHistory();
       releaseLocations();

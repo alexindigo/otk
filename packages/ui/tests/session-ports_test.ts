@@ -12,11 +12,13 @@ import {
   type SidecarsState,
 } from "@otk/client";
 import { DEFAULT_PREFS, projectSessionHierarchy } from "@otk/protocol";
+import { createRoot, flush, onCleanup } from "solid-js";
 import { sessionPorts } from "../shell/session-ports.ts";
+import { solidState } from "../state/binding.ts";
 
-Deno.test("session ports capture target once while capability and resource getters stay live", async () => {
+async function verifySessionPorts() {
   const calls: unknown[] = [];
-  const state: SidecarsState = {
+  const sidecarsState = solidState<SidecarsState>({
     list: ["local", "remote"].map((id) => ({
       id,
       baseUrl: "",
@@ -26,7 +28,8 @@ Deno.test("session ports capture target once while capability and resource gette
       capabilities: id === "local" ? ["models"] : ["history"],
       connectionVersion: 1,
     })),
-  };
+  });
+  const { state } = sidecarsState;
   const connections = new Map(state.list.map((s) => {
     const connection = new SidecarConnection("http://127.0.0.1:1502", {
       status() {},
@@ -67,11 +70,14 @@ Deno.test("session ports capture target once while capability and resource gette
       subscribe: () => () => {},
       connection: (id) => connections.get(id)!,
       start() {},
-      stop() {},
+      stop() {
+        for (const connection of connections.values()) connection.stop();
+      },
       add: () => Promise.resolve("added"),
       remove() {},
     }),
   });
+  onCleanup(() => resources.stop());
   const target = { sidecarId: "local", sessionID: "original" };
   const session = {
     state: {
@@ -160,16 +166,22 @@ Deno.test("session ports capture target once while capability and resource gette
     true,
     true,
   ]);
-  state.list[0].status = "reconnecting";
-  state.list[1].status = "reconnecting";
-  state.list[0].connectionVersion = 2;
+  sidecarsState.update(({ list }) => {
+    list[0].status = "reconnecting";
+    list[1].status = "reconnecting";
+    list[0].connectionVersion = 2;
+  });
+  flush();
   assertEquals([
     ports.supports("history"),
     ports.supports("models"),
     ports.connected!(),
     ports.connectionKey!(),
   ], [false, true, false, 2]);
-  state.list[0].capabilities = [];
+  sidecarsState.update(({ list }) => {
+    list[0].capabilities = [];
+  });
+  flush();
   assertEquals(ports.supports("models"), false);
   ports.dirty("permissions", true);
   assertEquals(dirty, [["permissions", true]]);
@@ -200,6 +212,18 @@ Deno.test("session ports capture target once while capability and resource gette
     op: "question.upsert",
     request: session.state.content.questions[0],
   });
+  flush();
+  assertEquals(ports.questions(), []);
+  sidecarsState.update(({ list }) => {
+    list[0].status = "connected";
+    list[0].harness = "connecting";
+  });
+  flush();
+  assertEquals(ports.questions(), []);
+  sidecarsState.update(({ list }) => {
+    list[0].harness = "connected";
+  });
+  flush();
   assertEquals(ports.questions().map((request) => request.id), [
     "question-form",
   ]);
@@ -211,10 +235,10 @@ Deno.test("session ports capture target once while capability and resource gette
     requestID: "question-form",
     sessionID: "original",
   });
+  flush();
   assertEquals(ports.questions(), []);
   assertEquals(ports.forms!().map((request) => request.id), ["typed-form"]);
   const inbox = resources.inbox("local");
-  state.list[0].status = "connected";
   const facts = () =>
     ports.entityFacts!({
       sessionID: "unleased",
@@ -266,5 +290,26 @@ Deno.test("session ports capture target once while capability and resource gette
     assertEquals(facts().reply?.working.value, 2000);
     assertEquals(facts().reply?.completed.value, 2200);
   }
-  resources.stop();
-});
+}
+
+if (import.meta.main) {
+  await createRoot(async (dispose) => {
+    try {
+      await verifySessionPorts();
+    } finally {
+      dispose();
+    }
+  });
+} else {
+  Deno.test("session ports capture target once while capability and resource getters stay live", async () => {
+    const result = await new Deno.Command(Deno.execPath(), {
+      args: [
+        "run",
+        "--allow-env=COMPANION_CENSUS",
+        "--conditions=browser",
+        import.meta.filename!,
+      ],
+    }).output();
+    assertEquals(result.code, 0, new TextDecoder().decode(result.stderr));
+  });
+}

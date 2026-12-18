@@ -51,16 +51,80 @@ export function reportedProject(update: ProjectMetadata): NativeProjectFact {
   };
 }
 
+export function affectedProjectDirectories(
+  raw: Record<string, unknown>,
+  known: readonly string[] = [],
+): string[] {
+  const dirs = new Set<string>();
+  for (const dir of known) {
+    if (typeof dir === "string" && dir) dirs.add(dir);
+  }
+  const canonical = raw.canonical;
+  if (typeof canonical === "string" && canonical) dirs.add(canonical);
+  if (Array.isArray(raw.sandboxes)) {
+    for (const sandbox of raw.sandboxes) {
+      if (typeof sandbox === "string" && sandbox) dirs.add(sandbox);
+    }
+  }
+  return [...dirs];
+}
+
+export function observedProjectFacts(
+  seeds: readonly ProjectSeed[],
+): NativeProjectFact[] {
+  const observed = new Map<string, NativeProjectFact>();
+  for (const seed of seeds) {
+    for (const entry of seed.observedProjects ?? []) {
+      const earlier = observed.get(entry.id);
+      observed.set(entry.id, {
+        id: entry.id,
+        topology: entry.topology,
+        directories: [...earlier?.directories ?? [], seed.directory],
+      });
+    }
+  }
+  return [...observed.values()];
+}
+
 /** Only inventory publications can establish the placement witness for events. */
 export class V2ProjectInventory {
   readonly #fingerprints = new Map<string, string>();
+  readonly #singleOwner = new Set<string>();
+  readonly #directories = new Map<string, Set<string>>();
 
-  observe(projects: readonly NativeProjectFact[], directory?: string): void {
+  observe(
+    projects: readonly NativeProjectFact[],
+    directory?: string,
+    observed: readonly NativeProjectFact[] = [],
+  ): void {
     if (directory === undefined) this.clear();
-    for (const { id, topology } of projects) {
+    const recordDirectories = (
+      id: string,
+      dirs: readonly string[] | undefined,
+    ) => {
+      if (!dirs?.length) return;
+      let set = this.#directories.get(id);
+      if (!set) this.#directories.set(id, set = new Set());
+      for (const dir of dirs) set.add(dir);
+    };
+    for (const { id, topology, directories } of projects) {
+      this.#singleOwner.add(id);
       if (topology === undefined) this.#fingerprints.delete(id);
       else this.#fingerprints.set(id, topology);
+      recordDirectories(id, directories);
     }
+    for (const { id, topology, directories } of observed) {
+      if (topology !== undefined) this.#fingerprints.set(id, topology);
+      recordDirectories(id, directories);
+    }
+  }
+
+  hasSingleOwner(id: string): boolean {
+    return this.#singleOwner.has(id);
+  }
+
+  directoriesFor(id: string): readonly string[] {
+    return [...(this.#directories.get(id) ?? [])];
   }
 
   needsRefresh(update: ProjectMetadata | undefined): boolean {
@@ -70,6 +134,8 @@ export class V2ProjectInventory {
 
   clear(): void {
     this.#fingerprints.clear();
+    this.#singleOwner.clear();
+    this.#directories.clear();
   }
 }
 

@@ -256,7 +256,12 @@ type SurfaceDisclosureProps =
     ref?(element: HTMLButtonElement): void;
   }
   & (
-    | { mode: "pane"; face: "left" | "right" | "back"; port: SurfacePort }
+    | {
+      mode: "pane";
+      face: "left" | "right" | "back";
+      port: SurfacePort;
+      disabled?: boolean;
+    }
     | { mode: "terminal"; face: "hide" | "size"; port: SurfacePort }
     | {
       mode: "terminal";
@@ -279,6 +284,12 @@ type SurfaceDisclosureProps =
 
 /** Surface presets share the trigger, but leave region lifetime and focus to their owner. */
 export function SurfaceDisclosure(props: SurfaceDisclosureProps): Element {
+  const disabled = () => {
+    if (props.mode === "pane") return props.disabled;
+    if (props.mode === "terminal" && props.face === "visibility") {
+      return props.port.disabled;
+    }
+  };
   const glyph = () => {
     if (props.mode === "popup") return props.children;
     if (props.mode === "pane") {
@@ -315,9 +326,7 @@ export function SurfaceDisclosure(props: SurfaceDisclosureProps): Element {
       hint={props.hint ?? props.label}
       expanded={props.port.expanded}
       controls={props.port.target}
-      disabled={props.mode === "terminal" && props.face === "visibility"
-        ? props.port.disabled
-        : undefined}
+      disabled={disabled()}
       pending={props.mode === "terminal" && props.face === "visibility"
         ? props.port.pending
         : undefined}
@@ -341,11 +350,11 @@ export function SurfaceDisclosure(props: SurfaceDisclosureProps): Element {
       }}
       onArrow={(event) => {
         if (
-          props.mode === "popup" ||
+          disabled() || props.mode === "popup" ||
           props.mode === "terminal" &&
             (props.face === "hide" ||
               props.face === "visibility" &&
-                (props.menu || props.port.disabled || props.port.pending))
+                (props.menu || props.port.pending))
         ) return;
         const next = arrowIntent(event, event.currentTarget ?? undefined);
         if (next !== undefined && next !== props.port.expanded) {

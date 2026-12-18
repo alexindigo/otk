@@ -1,23 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ContentSession } from "@otk/protocol";
-import type { SessionIdentity } from "@otk/harness";
+import {
+  type HarnessCore,
+  isSessionNotFound,
+  type SessionIdentity,
+  type SessionIdentityPriority,
+} from "@otk/harness";
 import { opencodeV1SessionID as ids } from "./ids.ts";
-import { HttpFailure, NativeRequestFailure } from "./client.ts";
 
 /** One directory resolution contract for every native capability. */
 export interface Directory {
   cached(id: string): string | undefined;
   resolve(id: string, signal?: AbortSignal): Promise<string>;
-  validate(
-    ids: readonly string[],
-    signal?: AbortSignal,
-  ): Promise<SessionIdentity[]>;
+  validate: HarnessCore["identities"];
 }
 export function sessionDirectory(
   cached: Directory["cached"],
   getSession: (
     id: string,
     signal?: AbortSignal,
+    priority?: SessionIdentityPriority,
   ) => Promise<
     Pick<ContentSession, "directory"> & {
       id?: string;
@@ -27,17 +29,17 @@ export function sessionDirectory(
   validate?: Directory["validate"],
 ): Directory {
   return {
-    async validate(wanted, signal) {
+    async validate(wanted, signal, priority, purpose) {
       signal?.throwIfAborted();
       const unique = [...new Set(wanted)];
       unique.forEach(ids.decode);
       if (!unique.length) return [];
-      if (validate) return await validate(unique, signal);
+      if (validate) return await validate(unique, signal, priority, purpose);
       const result: SessionIdentity[] = [];
       // Stock has no batch GET. Serial admission never trusts a cached route.
       for (const id of unique) {
         try {
-          const raw = await getSession(id, signal);
+          const raw = await getSession(id, signal, priority);
           signal?.throwIfAborted();
           if (raw.id !== undefined && ids.encode(raw.id) !== id) {
             throw new Error("Native identity mismatch");
@@ -49,11 +51,7 @@ export function sessionDirectory(
           });
         } catch (error) {
           signal?.throwIfAborted();
-          if (
-            !(error instanceof NativeRequestFailure &&
-              error.original instanceof HttpFailure &&
-              error.original.status === 404)
-          ) throw error;
+          if (!isSessionNotFound(error)) throw error;
         }
       }
       return result;

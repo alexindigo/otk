@@ -37,6 +37,7 @@ import type {
   DigestPolicy,
   DigestPublication,
   DigestSink,
+  NativeReadLane,
 } from "@otk/harness";
 import {
   digestRowFloor,
@@ -60,7 +61,7 @@ import { isPrompt } from "./records.ts";
 import { reportedNumber } from "./usage-values.ts";
 import { NativeReadiness } from "./readiness.ts";
 import { SessionLists } from "./session-lists.ts";
-import { DeliveryIndex } from "@otk/harness";
+import { DeliveryIndex, persistedProjectIdentities } from "@otk/harness";
 import { scanDeliveries } from "./delivery.ts";
 
 export interface DigestSnapshot {
@@ -111,7 +112,7 @@ export interface OpencodeV1DigestStorage {
 }
 export interface OpencodeV1DigestReadiness {
   records?: import("@otk/contract").Storage;
-  requestTranscript?(id: string): void;
+  requestTranscript?(id: string, priority?: "attention" | "background"): void;
   wait?<T>(readiness: Promise<T>, join?: boolean): Promise<T>;
   ioWait?: import("@otk/harness").WaitForNativeRead;
   retryable?(error: unknown): boolean;
@@ -125,7 +126,6 @@ export interface OpencodeV1DigestReadiness {
     input: import("@otk/protocol").SessionListInput,
     read: (signal: AbortSignal) => Promise<void>,
   ): void;
-  demanded?(metadata: SessionMetadata): void;
 }
 const categories = [
   "cost",
@@ -273,7 +273,6 @@ export class OpencodeV1DigestSink implements DigestSink {
     >;
   };
   #lists: SessionLists;
-  #demanded?: (metadata: SessionMetadata) => void;
   #activeDirectories = new Set<string>();
   #excludedDirectories = new Set<string>();
   #discoveryRevision = 0;
@@ -310,7 +309,6 @@ export class OpencodeV1DigestSink implements DigestSink {
   ) {
     this.wait = readiness.wait ?? ((value) => value);
     this.retryable = readiness.retryable ?? (() => false);
-    this.#demanded = readiness.demanded;
     this.#images = new DigestImages(storage.sql, "opcv1_transcript_image");
     this.#client = new Client(
       cfg.harness,
@@ -410,15 +408,10 @@ export class OpencodeV1DigestSink implements DigestSink {
           ),
         );
       },
-      "supervision.terminals": ({ after }, signal) => {
-        signal.throwIfAborted();
-        const native = this.#native;
-        if (
-          !native || !(this.#nativeVerified || this.#projectVerified) ||
-          native.fileIdentity() !== native.identity
-        ) return Promise.resolve([]);
-        return Promise.resolve(native.terminals(after, policy.publishrows));
-      },
+      "supervision.terminals": ({ after }, signal) =>
+        this.#readTerminals(after, signal),
+      "supervision.terminalsByID": ({ ids }, signal) =>
+        this.#readTerminals(ids, signal),
       "opcv1.message.prefetch": async (input, signal) => {
         const page = await this.#messages.page(
           input.sessionID,
@@ -436,14 +429,11 @@ export class OpencodeV1DigestSink implements DigestSink {
             ),
           ),
         ];
-        const oldest = page.items[0];
         const metadata = await this.transcriptMetadata(
           input.sessionID,
           turns,
           signal,
           input.cutoff,
-          oldest &&
-            { messageID: oldest.info.id, created: oldest.info.time.created },
         );
         return { page, metadata };
       },
@@ -518,7 +508,15 @@ export class OpencodeV1DigestSink implements DigestSink {
             .parts,
         );
       },
-      "identity.batch": (input, signal) => this.identities(input.ids, signal),
+      "identity.batch": ({ ids, persistedFirst, destination }, signal) =>
+        persistedFirst
+          ? persistedProjectIdentities(
+            this.storage.sql,
+            ids,
+            this.policy.batch,
+            (missing) => this.identities(missing, signal),
+          )
+          : this.identities(ids, signal, destination),
       "history.list": (input, signal) =>
         this.#historyRead(
           signal,
@@ -553,6 +551,25 @@ export class OpencodeV1DigestSink implements DigestSink {
       this.#native = this.openNative(harnessDb(this.cfg));
     } catch (error) {
       this.storage.diagnostic(undefined, error);
+    }
+  }
+  #readTerminals(after: string | string[], signal: AbortSignal) {
+    signal.throwIfAborted();
+    const native = this.#native;
+    try {
+      if (
+        !native || !(this.#nativeVerified || this.#projectVerified) ||
+        native.fileIdentity() !== native.identity
+      ) throw new Error("V1 terminal inventory source identity is unavailable");
+      return Promise.resolve(
+        typeof after === "string"
+          ? native.terminals(after, this.policy.publishrows)
+          : native.terminalsByID(after),
+      );
+    } catch (error) {
+      return Promise.reject(
+        new NativeRequestFailure("unavailable", error, "native.unavailable"),
+      );
     }
   }
   delivered(
@@ -591,48 +608,33 @@ export class OpencodeV1DigestSink implements DigestSink {
     turns: readonly string[],
     signal: AbortSignal,
     cutoff?: string,
-    boundary?: import("@otk/harness").DigestBoundary,
+    _boundary?: import("@otk/harness").DigestBoundary,
+    foreground = false,
   ): Promise<import("@otk/harness").TranscriptMetadata> {
     signal.throwIfAborted();
-    const native = await this.#metadataSource(signal);
-    if (boundary) {
-      if (!this.storage.read(sessionID)) {
-        await this.hydrate([sessionID], signal);
-      }
-      const saved = this.storage.read(sessionID);
-      if (saved && !saved.deleted) {
-        this.#invalidateMissingScan(sessionID, saved.summary.revision);
-        this.storage.sql.prepare(
-          "UPDATE opcv1_scan SET requested_created=?,requested_message=? WHERE session_id=? AND (requested_created IS NULL OR (requested_created,requested_message)>(?,?))",
-        ).run(
-          boundary.created,
-          boundary.messageID,
-          sessionID,
-          boundary.created,
-          boundary.messageID,
-        );
-        while (!this.covered(sessionID, boundary)) {
-          await this.step({
-            provider: this.identity,
-            sessionID,
-            updated: saved.metadata.timeUpdated,
-            revision: saved.summary.revision,
-            boundary,
-          }, {
-            rows: this.policy.batch,
-            until: performance.now() + this.policy.slicems,
-          }, signal);
-          if (this.storage.read(sessionID)?.summary.state === "unavailable") {
-            throw new Error("Session metadata is unavailable");
-          }
-          await this.wait(new Promise((resolve) => setTimeout(resolve, 0)));
-        }
-        this.#demanded?.(saved.metadata);
-      }
-    }
-    if (native && native === this.#native) {
-      return native.transcriptMetadata(sessionID, turns, cutoff);
-    }
+    const native = await this.#metadataSource(
+      signal,
+      foreground ? "control" : "background",
+    );
+    const result = native && native === this.#native
+      ? native.transcriptMetadata(sessionID, turns, cutoff)
+      : await this.#apiTranscriptMetadata(
+        sessionID,
+        turns,
+        signal,
+        cutoff,
+        foreground,
+      );
+    signal.throwIfAborted();
+    return result;
+  }
+  async #apiTranscriptMetadata(
+    sessionID: string,
+    turns: readonly string[],
+    signal: AbortSignal,
+    cutoff: string | undefined,
+    foreground: boolean,
+  ): Promise<import("@otk/harness").TranscriptMetadata> {
     const boundaries = new Map<string, import("@otk/protocol").ReplyBoundary>();
     const steps = new Map<string, QuestionStep[]>();
     const wanted = new Set(turns);
@@ -651,6 +653,7 @@ export class OpencodeV1DigestSink implements DigestSink {
         before,
         undefined,
         signal,
+        foreground,
       );
       const records = page.items.sort((a, b) =>
         newest(a.info.time.created, a.info.id, b.info.time.created, b.info.id)
@@ -764,6 +767,53 @@ export class OpencodeV1DigestSink implements DigestSink {
             scan.covered_created === boundary.created &&
               (scan.covered_message ?? "") <= boundary.messageID));
   }
+  /** Only the detached digest owner records requested coverage positions. */
+  noteTranscriptCoverage(
+    id: string,
+    boundary: import("@otk/harness").DigestBoundary,
+  ): void {
+    const saved = this.storage.read(id);
+    if (!saved || saved.deleted || this.covered(id, boundary)) return;
+    this.#invalidateMissingScan(id, saved.summary.revision);
+    this.storage.sql.prepare(
+      "UPDATE opcv1_scan SET requested_created=?,requested_message=? WHERE session_id=? AND (requested_created IS NULL OR (requested_created,requested_message)>(?,?))",
+    ).run(
+      boundary.created,
+      boundary.messageID,
+      id,
+      boundary.created,
+      boundary.messageID,
+    );
+  }
+  async coverTranscript(
+    id: string,
+    boundary: import("@otk/harness").DigestBoundary,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!this.storage.read(id)) await this.hydrate([id], signal);
+    const saved = this.storage.read(id);
+    if (!saved || saved.deleted) return;
+    this.noteTranscriptCoverage(id, boundary);
+    while (!this.covered(id, boundary)) {
+      signal.throwIfAborted();
+      await this.step({
+        provider: this.identity,
+        sessionID: id,
+        updated: saved.metadata.timeUpdated,
+        revision: saved.summary.revision,
+        boundary,
+      }, {
+        rows: this.policy.batch,
+        until: performance.now() + this.policy.slicems,
+      }, signal);
+      const current = this.storage.read(id);
+      if (!current || current.deleted) return;
+      if (current.summary.state === "unavailable") {
+        throw new Error("Session metadata is unavailable");
+      }
+      await this.wait(new Promise((resolve) => setTimeout(resolve, 0)));
+    }
+  }
   pending(id: string): boolean {
     const saved = this.storage.read(id);
     if (!saved || saved.deleted) return false;
@@ -813,15 +863,21 @@ export class OpencodeV1DigestSink implements DigestSink {
   async identities(
     wanted: readonly string[],
     signal: AbortSignal,
-  ): Promise<import("@otk/harness").SessionIdentity[]> {
+    destination = false,
+  ): Promise<
+    (import("@otk/harness").SessionIdentity & { metadata?: SessionMetadata })[]
+  > {
     signal.throwIfAborted();
     const unique = [...new Set(wanted)];
     unique.forEach(ids.decode);
     if (!unique.length) return [];
     const connection = this.#connection;
+    // Exact identity is control I/O, not a transcript page. The worker
+    // still maps background turns to their own native lane.
+    const lane = "control";
     const health = await this.#client.json<{ healthy: boolean }>(
       "/global/health",
-      { lane: "background", signal },
+      { lane, signal },
     );
     if (!health.healthy) {
       throw new NativeRequestFailure(
@@ -832,7 +888,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     }
     let native: DigestNativeDb | undefined;
     try {
-      native = await this.#metadataSource(signal);
+      native = await this.#metadataSource(signal, lane);
       if (native && native.fileIdentity() !== native.identity) {
         native = undefined;
       }
@@ -847,7 +903,9 @@ export class OpencodeV1DigestSink implements DigestSink {
       throw new Error("Native identity generation changed");
     }
     if (native) {
-      const result: import("@otk/harness").SessionIdentity[] = [];
+      const result: (import("@otk/harness").SessionIdentity & {
+        metadata?: SessionMetadata;
+      })[] = [];
       for (
         let offset = 0;
         offset < unique.length;
@@ -858,10 +916,14 @@ export class OpencodeV1DigestSink implements DigestSink {
           this.#closed || connection !== this.#connection ||
           native.fileIdentity() !== native.identity
         ) throw new Error("Native identity authority changed");
+        const batch = unique.slice(offset, offset + this.policy.batch);
         result.push(
-          ...native.identities(
-            unique.slice(offset, offset + this.policy.batch),
-          ),
+          ...(destination
+            ? native.lookup(batch).map(function destinationIdentity(metadata) {
+              const { id, directory, parentID } = metadata;
+              return { id, directory, ...(parentID && { parentID }), metadata };
+            })
+            : native.identities(batch)),
         );
         if (offset + this.policy.batch < unique.length) {
           await this.wait(
@@ -871,19 +933,25 @@ export class OpencodeV1DigestSink implements DigestSink {
       }
       return result;
     }
+    const metadata = new Map<string, SessionMetadata>();
     const result = await sessionDirectory(
       (id) => this.storage.read(id)?.metadata.directory,
-      (id, signal) =>
-        this.#client.json<Session>(
+      async (id, signal) => {
+        const raw = await this.#client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
-          { lane: "background", signal },
-        ),
+          { lane, signal },
+        );
+        if (destination) metadata.set(id, mapIndex(raw));
+        return raw;
+      },
     ).validate(unique, signal);
     signal.throwIfAborted();
     if (this.#closed || connection !== this.#connection) {
       throw new Error("Native identity generation changed");
     }
-    return result;
+    return destination
+      ? result.map((row) => ({ ...row, metadata: metadata.get(row.id) }))
+      : result;
   }
   async hydrate(
     wanted: readonly string[],
@@ -1183,13 +1251,14 @@ export class OpencodeV1DigestSink implements DigestSink {
    * neither waits for inventory exhaustion nor changes the scan cursor domain. */
   async #metadataSource(
     signal: AbortSignal,
+    lane: NativeReadLane = "background",
   ): Promise<DigestNativeDb | undefined> {
     const native = this.#native;
     if (!native) return;
     if (this.#nativeVerified) return native;
     const connection = this.#connection;
     const response = await this.#client.request("/experimental/session", {
-      lane: "background",
+      lane,
       query: { limit: 1 },
       signal,
     });

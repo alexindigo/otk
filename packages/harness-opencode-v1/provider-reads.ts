@@ -26,6 +26,7 @@ export const opencodeV1ReadCodecs: ProviderReadCodecs = {
   "catalog.project": arrayReadCodec(),
   "catalog.repository": arrayReadCodec(),
   "supervision.terminals": arrayReadCodec(),
+  "supervision.terminalsByID": arrayReadCodec(),
   "opcv1.message.prefetch": messagePrefetchCodec,
   "identity.batch": identityReadCodec,
   "sessions.list": sessionListReadCodec,

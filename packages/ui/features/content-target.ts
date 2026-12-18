@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
   ActionControl,
-  ActionOutcome,
+  ActionFeedback,
   CodeBlockSource,
   DisclosureIdentity,
 } from "@otk/client";
@@ -73,11 +73,11 @@ export function replyCopyTarget<T extends ContentIdentity>(
 
 export function reportAction(
   control: ActionControl,
-  report: (outcome: Exclude<ActionOutcome, { kind: "shown" }>) => void,
+  report: (outcome: ActionFeedback) => void,
 ): () => void {
   return () => {
     void control.run().then((outcome) => {
-      if (outcome.kind !== "shown") report(outcome);
+      if ("feedback" in outcome) report(outcome);
     });
   };
 }

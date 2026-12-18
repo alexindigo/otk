@@ -53,6 +53,7 @@ import StatusLight from "./StatusLight.tsx";
 import { MAX_SESSION_TITLE } from "@otk/protocol";
 import EdgeTriangle from "./EdgeTriangle.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
+import ProgressStatus from "./ProgressStatus.tsx";
 import UsageCost from "./UsageCost.tsx";
 import UsageTokenCount from "./UsageTokenCount.tsx";
 import { tokenCount } from "@otk/client";
@@ -554,82 +555,91 @@ export default function ProjectTabs(props: {
             name={folderName(props.project.directory)}
           />
         )}
-        <ScrollRegion
-          axis="x"
-          scrollbar="hidden"
-          class="otk-task-list"
-          paging={{
-            item: ".otk-tab",
-            reveal: {
-              selector: '[role="tab"][aria-selected="true"]',
-              get key() {
-                return activeTabKey();
-              },
-            },
-            previous: (visible, page) => (
-              <EdgeTriangle
-                direction="previous"
-                visible={visible()}
-                onClick={page}
-              />
-            ),
-            next: (visible, page) => (
-              <EdgeTriangle
-                direction="next"
-                visible={visible()}
-                onClick={page}
-              />
-            ),
-          }}
+        <Show
+          when={!props.model.membershipPending()}
+          fallback={<ProgressStatus text="Loading tasks..." />}
         >
-          <For each={tabs()} keyed={(tab) => tab.id}>
-            {(tab) => {
-              const editing = () => nameEditor.state.editing?.id === tab().id;
-              const selected = () => tabSelected(tab());
-              const menu = contextTarget<TaskContextTarget>(() => ({
-                kind: "task",
-                data: {
-                  ...props.project,
-                  directory: tasks().find((task) => task.id === tab().id)
-                    ?.directory ?? props.project.directory,
-                  taskID: tab().id,
+          <ScrollRegion
+            axis="x"
+            scrollbar="hidden"
+            class="otk-task-list"
+            paging={{
+              item: ".otk-tab",
+              reveal: {
+                selector: '[role="tab"][aria-selected="true"]',
+                get key() {
+                  return activeTabKey();
                 },
-              }));
-              return (
-                <Tab
-                  item={tab}
-                  selected={selected()}
-                  description={tab().kind === "task"
-                    ? `Task ${tab().title} - switch to this task and open its session.`
-                    : "Discovered - sessions OTK found that aren't in a task."}
-                  openSession={tab().kind === "task" && !separateTitle() &&
-                      selected()
-                    ? props.model.state.sessionID
-                    : undefined}
-                  editor={editing()
-                    ? (
-                      <div class="otk-tab-open is-editing">
-                        <TitleEditor
-                          owner={nameEditor}
-                          label="Rename task"
-                          maxLength={MAX_SESSION_TITLE}
-                        />
-                      </div>
-                    )
-                    : undefined}
-                  menu={tab().kind === "task" ? menu : undefined}
-                  onFocus={(home) => selectionFocus("tab", selected, home)}
-                  onSelect={() => {
-                    const item = tab();
-                    if (item.kind === "discovered") {
-                      run(select(item), "Opening Discovered sessions");
-                    } else run(select(item), "Changing session tabs", item.id);
-                  }}
+              },
+              previous: (visible, page) => (
+                <EdgeTriangle
+                  direction="previous"
+                  visible={visible()}
+                  onClick={page}
                 />
-              );
+              ),
+              next: (visible, page) => (
+                <EdgeTriangle
+                  direction="next"
+                  visible={visible()}
+                  onClick={page}
+                />
+              ),
             }}
-          </For>
-        </ScrollRegion>
+          >
+            <For each={tabs()} keyed={(tab) => tab.id}>
+              {(tab) => {
+                const editing = () => nameEditor.state.editing?.id === tab().id;
+                const selected = () => tabSelected(tab());
+                const menu = contextTarget<TaskContextTarget>(() => ({
+                  kind: "task",
+                  data: {
+                    ...props.project,
+                    directory: tasks().find((task) => task.id === tab().id)
+                      ?.directory ?? props.project.directory,
+                    taskID: tab().id,
+                  },
+                }));
+                return (
+                  <Tab
+                    item={tab}
+                    selected={selected()}
+                    description={tab().kind === "task"
+                      ? `Task ${tab().title} - switch to this task and open its session.`
+                      : "Discovered - sessions OTK found that aren't in a task."}
+                    openSession={tab().kind === "task" && !separateTitle() &&
+                        selected()
+                      ? props.model.state.sessionID
+                      : undefined}
+                    editor={editing()
+                      ? (
+                        <div class="otk-tab-open is-editing">
+                          <TitleEditor
+                            owner={nameEditor}
+                            label="Rename task"
+                            maxLength={MAX_SESSION_TITLE}
+                          />
+                        </div>
+                      )
+                      : undefined}
+                    menu={tab().kind === "task" ? menu : undefined}
+                    onFocus={(home) => selectionFocus("tab", selected, home)}
+                    onSelect={() => {
+                      const item = tab();
+                      if (item.kind === "discovered") {
+                        run(select(item), "Opening Discovered sessions");
+                      } else {run(
+                          select(item),
+                          "Changing session tabs",
+                          item.id,
+                        );}
+                    }}
+                  />
+                );
+              }}
+            </For>
+          </ScrollRegion>
+        </Show>
         <Show when={props.ready}>
           <Show when={separateTitle()}>
             {(title) => (

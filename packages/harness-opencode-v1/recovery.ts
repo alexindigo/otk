@@ -278,4 +278,12 @@ export class MessageRecovery {
     this.release();
     await Promise.all(this.#pending);
   }
+
+  /** Bootstrap joins the same bounded reads already queued by rebind/replay. */
+  async join(current: () => boolean): Promise<void> {
+    while (current() && (this.#queue.size || this.#pending.size)) {
+      this.#drain();
+      await Promise.all(this.#pending);
+    }
+  }
 }

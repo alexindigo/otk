@@ -2,6 +2,8 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import type { SidecarConnection } from "../connection.ts";
 import { createProjectNameWrites } from "../project-name-writes.ts";
+import { projectHierarchy } from "../inbox.ts";
+import { createProjectProjection } from "../project-projection.ts";
 
 Deno.test("project rename and reset paint before native readback, with exact refusal rollback", async () => {
   const directory = "/projects/checkout";
@@ -32,4 +34,51 @@ Deno.test("project rename and reset paint before native readback, with exact ref
   assertEquals(owner.name(directory, "Original"), "Preferred");
   assertEquals(owner.unsettled(directory), false);
   assertEquals(owner.name(directory, "Newer native name"), undefined);
+});
+
+Deno.test("the sidebar hierarchy displays the owner's rename through acknowledgement and summary", async () => {
+  const directory = "/projects/checkout";
+  const receipt = Promise.withResolvers<null>();
+  const connection = {
+    rpc: { intent: () => ({ key: "rename" }), call: () => receipt.promise },
+  } as unknown as SidecarConnection;
+  const writes = createProjectNameWrites({ connection: () => connection });
+  const project = createProjectProjection({
+    entry: () => undefined,
+    requestedName: (directory, published) => writes.name(directory, published),
+  });
+  const publish = (name?: string) =>
+    project.inbox({
+      projects: [],
+      tasks: [],
+      seen: {},
+      finishes: {},
+      pathTemplates: [],
+      summaries: {
+        [directory]: {
+          directory,
+          presentation: { id: "repo", name },
+          status: "none",
+          sessionCount: 1,
+          unseenCount: 0,
+          lastActivity: 0,
+          authority: "current",
+        },
+      },
+    });
+  const shown = () =>
+    projectHierarchy([project.row(directory, 0)!])[0]
+      .displayName;
+  publish();
+  assertEquals(shown(), "checkout");
+  const rename = writes.change({ directory, projectID: "repo", name: "New" });
+  assertEquals(shown(), "New");
+  receipt.resolve(null);
+  await rename;
+  assertEquals(writes.unsettled(directory), false);
+  assertEquals(shown(), "New");
+  publish("New");
+  assertEquals(shown(), "New");
+  publish("Another native name");
+  assertEquals(shown(), "Another native name");
 });

@@ -169,28 +169,41 @@ export function sessionActions(ports: {
   const ordered = <T>(
     id: string,
     operation: ActionOperation | undefined,
-    run: () => Promise<T>,
-  ) => ports.client().sequence(ids.decode(id), run, operation);
-  const get = (id: string, operation?: ActionOperation) =>
-    readSessionActivity(
-      ports.client(),
-      ids.decode(id),
-      operation?.signal,
-      "interactive",
+    run: (client: V2Client) => Promise<T>,
+  ) => {
+    const client = ports.client();
+    return client.sequence(ids.decode(id), () => run(client), operation);
+  };
+  const get = (client: V2Client, id: string, operation?: ActionOperation) =>
+    waitForRead(
+      operation,
+      readSessionActivity(
+        client,
+        ids.decode(id),
+        operation?.signal,
+        "interactive",
+      ),
     );
-  const result = async (id: string, operation?: ActionOperation) => {
-    const raw = await get(id, operation);
+  const result = async (
+    client: V2Client,
+    id: string,
+    operation?: ActionOperation,
+  ) => {
+    const raw = await get(client, id, operation);
     ports.observed(raw);
-    return await revertSession(ports.client(), raw, operation?.signal);
+    return await waitForRead(
+      operation,
+      revertSession(client, raw, operation?.signal),
+    );
   };
   const settleRestore = async (
+    client: V2Client,
     id: string,
     after: number,
     operation?: ActionOperation,
   ) => {
-    const client = ports.client();
     await client.settled(ids.decode(id), operation);
-    const settled = await get(id, operation);
+    const settled = await get(client, id, operation);
     if (
       settled.revert || millis(settled.time.idle) < millis(settled.time.busy) ||
       millis(settled.time.idle) < after
@@ -207,15 +220,14 @@ export function sessionActions(ports: {
   };
   const stage = (files: boolean) => ({
     async revert(id: string, messageID: string, operation?: ActionOperation) {
-      return await ordered(id, operation, async () => {
-        const client = ports.client();
+      return await ordered(id, operation, async (client) => {
         await client.effect((api) =>
           api.session.revert.stage({
             sessionID: ids.decode(id),
             messageID,
             files,
           }), operation);
-        return await result(id, operation);
+        return await result(client, id, operation);
       });
     },
   });
@@ -224,11 +236,18 @@ export function sessionActions(ports: {
     revertCode: stage(true),
     restore: {
       settle: (id: string, after: number, operation?: ActionOperation) =>
-        ordered(id, operation, () => settleRestore(id, after, operation)),
+        ordered(
+          id,
+          operation,
+          (client) => settleRestore(client, id, after, operation),
+        ),
       async restore(id: string, operation?: ActionOperation) {
-        return await ordered(id, operation, async () => {
-          const client = ports.client(), raw = await get(id, operation);
-          if (!raw.revert) return mapSession(raw);
+        return await ordered(id, operation, async (client) => {
+          const raw = await get(client, id, operation);
+          if (!raw.revert) {
+            ports.observed(raw);
+            return mapSession(raw);
+          }
           // Capture the clear-owned execution watermark BEFORE dispatch. Native clear
           // wakes even an empty execution; only wait + fresh terminal clocks settle it.
           const watermark = Math.max(
@@ -248,7 +267,7 @@ export function sessionActions(ports: {
             (api) => api.session.revert.clear({ sessionID: raw.id }),
             operation,
           );
-          return await settleRestore(id, watermark, operation);
+          return await settleRestore(client, id, watermark, operation);
         });
       },
     },
@@ -257,9 +276,8 @@ export function sessionActions(ports: {
         input: { sessionID: string; messageID?: string; command: string },
         operation?: ActionOperation,
       ) {
-        return await ordered(input.sessionID, operation, async () => {
-          const client = ports.client(),
-            sessionID = ids.decode(input.sessionID),
+        return await ordered(input.sessionID, operation, async (client) => {
+          const sessionID = ids.decode(input.sessionID),
             messageID = input.messageID ?? ascendingID("msg");
           await client.effect(
             (api) =>
@@ -282,24 +300,24 @@ export function sessionActions(ports: {
         archived: boolean,
         operation?: ActionOperation,
       ) {
-        return await ordered(id, operation, async () => {
-          await ports.client().effect(
+        return await ordered(id, operation, async (client) => {
+          await client.effect(
             (api) =>
               api.session.update({ sessionID: ids.decode(id), archived }),
             operation,
           );
-          return await result(id, operation);
+          return await result(client, id, operation);
         });
       },
     },
     sessionActions: {
       async rename(id: string, title: string, operation?: ActionOperation) {
-        return await ordered(id, operation, async () => {
-          await ports.client().effect(
+        return await ordered(id, operation, async (client) => {
+          await client.effect(
             (api) => api.session.update({ sessionID: ids.decode(id), title }),
             operation,
           );
-          return await result(id, operation);
+          return await result(client, id, operation);
         });
       },
       remove: (id: string, operation?: ActionOperation) =>
@@ -309,10 +327,10 @@ export function sessionActions(ports: {
         _model: NonNullable<SelectionFact["model"]>,
         operation?: ActionOperation,
       ) {
-        return await ordered(id, operation, async () => {
+        return await ordered(id, operation, async (client) => {
           // Native compaction keeps the applied model and variant. A model
           // argument would be a selection change the user never made (2.62).
-          const client = ports.client(), raw = await get(id, operation);
+          const raw = await get(client, id, operation);
           await client.effect(
             (api) => api.session.compact({ sessionID: raw.id }),
             operation,
@@ -321,9 +339,8 @@ export function sessionActions(ports: {
         });
       },
       async fork(id: string, through?: string, operation?: ActionOperation) {
-        return await ordered(id, operation, async () => {
-          const client = ports.client(),
-            raw = await get(id, operation),
+        return await ordered(id, operation, async (client) => {
+          const raw = await get(client, id, operation),
             reader = new Messages(() => client);
           let cursor: string | undefined,
             newer: string | undefined,
@@ -334,11 +351,9 @@ export function sessionActions(ports: {
             found = through === undefined,
             older = false;
           do {
-            const page = await reader.page(
-              id,
-              SCAN_ROWS,
-              cursor,
-              operation?.signal,
+            const page = await waitForRead(
+              operation,
+              reader.page(id, SCAN_ROWS, cursor, operation?.signal),
             );
             for (const message of [...page.items].reverse()) {
               if (message.id === through) {
@@ -393,4 +408,11 @@ export function sessionActions(ports: {
       },
     },
   };
+}
+
+function waitForRead<T>(
+  operation: ActionOperation | undefined,
+  result: Promise<T>,
+): Promise<T> {
+  return operation?.wait ? operation.wait(result) : result;
 }

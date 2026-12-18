@@ -13,14 +13,20 @@ import {
   V2NativeError as HarnessError,
   V2OperationFailure as OperationFailure,
 } from "./native-failures.ts";
+import { EventRefresh } from "./event-refresh.ts";
 import { projectEditor } from "./project-edit.ts";
-import { readLocalProjects } from "./local-projects.ts";
+import {
+  type LocalProjectsResult,
+  readLocalProjects,
+} from "./local-projects.ts";
 import { V2ProjectSeeds } from "./project-seeds.ts";
 import { V2Providers } from "./providers.ts";
 import type { ClaudeExternalRuntime } from "./claude-external.ts";
 import {
+  affectedProjectDirectories,
   nativeProjectMetadata,
   reportedProject,
+  reportedProjects,
   V2ProjectInventory,
 } from "./project-presentation.ts";
 import type {
@@ -67,6 +73,7 @@ import {
   V2MissingSession,
 } from "./client.ts";
 import {
+  deliveryCoversTerminal,
   metadata,
   millis,
   reportedSession,
@@ -93,7 +100,6 @@ import { pendingReport, type PendingRoute, V2Pending } from "./pending.ts";
 import { V2Prompt } from "./prompt.ts";
 import { parkedShellResult, V2Shells } from "./shells.ts";
 import { requestFailureRecord } from "./request-failure.ts";
-import { EventRefresh } from "./event-refresh.ts";
 import { V2SessionCache } from "./session-cache.ts";
 import { sessionCreation } from "./session-create.ts";
 import { contractActions } from "./contract-actions.ts";
@@ -118,6 +124,7 @@ export interface OpencodeV2ServerConfig {
   attachments?: AttachmentPolicy;
   claude?: ClaudeExternalRuntime;
   toolSignIns?: V2Providers["tools"];
+  activityReviewMs?: number;
   report: ReportPort;
   admission?: Admission;
   storage?: Storage;
@@ -126,6 +133,7 @@ export interface OpencodeV2ServerConfig {
 type MetadataRefresh = {
   event: V2Event;
   execution?: V2Event;
+  executionStarted?: boolean;
   failure?: PublicFailure;
   retry?: V2Event;
   shellEnd?: number;
@@ -279,6 +287,8 @@ export class OpencodeV2ServerAdapter implements Adapter {
   #metadataRefresh = new Map<string, MetadataRefresh>();
   #inventoryChanges?: Map<string, PendingRoute | undefined>;
   #requestCoverage = new Set<string>();
+  /** Sessions whose request coverage verdict has been reported this epoch. */
+  #coverageReported = new Set<string>();
   #executionRevision = 0;
   #activeRead?: { revision: number; value: Promise<Record<string, unknown>> };
   #errors = new SessionErrors(
@@ -325,8 +335,8 @@ export class OpencodeV2ServerAdapter implements Adapter {
         },
         resync: (client, signal, generation) =>
           this.#resync(client, signal, generation),
-        event: (event, client, signal, generation) =>
-          this.#event(event, client, signal, generation),
+        event: (event, client, signal, generation, replay) =>
+          this.#event(event, client, signal, generation, replay),
         connected: (client, generation) => {
           this.phase?.("v2-generation-ready");
           this.#activityCurrent = true;
@@ -349,12 +359,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
           }
           this.#activityReview = reviewActivity(client.signal, () => {
             if (this.#running.size || this.#shells.sessions().length) {
-              const refresh = this.#refresh;
-              refresh?.request(
-                "activity-review",
-                (current) =>
-                  this.#reviewActivity(client, refresh.signal, current),
-              );
+              this.#refresh?.request();
             }
           });
         },
@@ -364,6 +369,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
           this.#activeRead = undefined;
           this.#activityCurrent = false;
           this.#requestCoverage.clear();
+          this.#coverageReported.clear();
           this.#completion.clear();
           this.#completionReads.clear();
           this.#completionCandidates.clear();
@@ -647,17 +653,18 @@ export class OpencodeV2ServerAdapter implements Adapter {
       if (count) this.#reportPendingCoverage(id);
       if (!count) this.#errors.release(id);
     };
-    function liveDemand(
+    const liveDemand = (
       sessionIDs: readonly SessionID[],
       signal: AbortSignal,
       held: boolean,
-    ) {
+    ) => {
       signal.throwIfAborted();
       for (const id of sessionIDs) {
-        if (ids.is(id)) subscriptions(id, held ? 1 : 0);
+        if (!ids.is(id)) continue;
+        subscriptions(id, held ? 1 : 0);
       }
       return Promise.resolve({});
-    }
+    };
     this.capabilities = Object.freeze(
       {
         ...contractActions(
@@ -798,25 +805,32 @@ export class OpencodeV2ServerAdapter implements Adapter {
 
   #projectSeeds = new V2ProjectSeeds();
   async readProjects(signal: AbortSignal): Promise<NativeProjectListResult> {
-    return await this.#readProjectScope(signal);
+    const { projects, directories, observed } = await this.#readProjectScope(
+      signal,
+    );
+    this.#projectInventory.observe(projects, undefined, observed);
+    return { projects, directories };
   }
 
   async #readProjectScope(
     signal: AbortSignal,
     directory?: string,
-  ): Promise<NativeProjectListResult> {
+  ): Promise<LocalProjectsResult> {
     const path = this.config.nativeDbPath;
-    const native = path ? this.#nativeTranscript(signal) : undefined;
-    return await readLocalProjects(
-      this.#projectSeeds,
-      this.stream.readClient,
-      path ?? this.config.serviceFile,
-      native?.source,
-      signal,
-      this.config.digest?.batch ?? 64,
-      this.diagnostic,
-      directory,
-    );
+    if (path) {
+      const native = this.#nativeTranscript(signal);
+      return await readLocalProjects(
+        this.#projectSeeds,
+        this.stream.readClient,
+        path,
+        native?.source,
+        signal,
+        this.config.digest?.batch ?? 64,
+        this.diagnostic,
+        directory,
+      );
+    }
+    return { ...reportedProjects([]), observed: [] };
   }
 
   async readReportedSession(
@@ -973,6 +987,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     const stream = this.#reportStream;
     const directory = this.#cache.directory(id);
     if (!stream || !directory) return;
+    this.#coverageReported.add(id);
     const views = this.pending.viewIDs(id);
     for (const kind of ["permission", "form", "question"] as const) {
       const inventory = kind === "question" ? "form" : kind;
@@ -992,12 +1007,12 @@ export class OpencodeV2ServerAdapter implements Adapter {
   }
 
   #reportProjects(
-    { projects, directories }: NativeProjectListResult,
+    { projects, directories, observed }: LocalProjectsResult,
     directory?: string,
   ): void {
     const stream = this.#reportStream;
     if (!stream) return;
-    this.#projectInventory.observe(projects, directory);
+    this.#projectInventory.observe(projects, directory, observed);
     this.config.report.projects({
       stream,
       upsert: projects,
@@ -1061,8 +1076,18 @@ export class OpencodeV2ServerAdapter implements Adapter {
       },
     };
     this.#publishMetadata(entry);
+    // A session admitted after bootstrap joins its location's known request
+    // coverage; bootstrap batches report theirs once the inventory commits.
+    if (!this.#sessionBatch && !this.#coverageReported.has(entry.id)) {
+      this.#reportPendingCoverage(entry.id);
+    }
     if (
       entry.parentID && terminal.terminal &&
+      !deliveryCoversTerminal(
+        entry.parentID,
+        terminal,
+        entry.activity?.delivered,
+      ) &&
       (previous?.parentID !== entry.parentID ||
         previous?.activity?.terminal !== terminal.terminal ||
         previous?.activity?.runID !== terminal.runID)
@@ -1220,25 +1245,31 @@ export class OpencodeV2ServerAdapter implements Adapter {
         activity: {
           ...current.activity,
           ...latestTerminal(current.activity, row.activity),
+          ...(row.activity?.delivered
+            ? { delivered: row.activity.delivered }
+            : {}),
         },
       };
     }
     const native = ids.decode(row.id);
-    this.#upsert({
-      ...row,
-      status: this.#running.has(native) || this.#shells.busy(native)
-        ? "busy"
-        : this.#activityCurrent
-        ? "idle"
-        : current?.status ?? row.status,
-      retry: current?.retry,
-      attention: {
-        ...(current?.attention ?? row.attention),
+    this.#upsert(
+      {
+        ...row,
+        status: this.#running.has(native) || this.#shells.busy(native)
+          ? "busy"
+          : this.#activityCurrent
+          ? "idle"
+          : current?.status ?? row.status,
+        retry: current?.retry,
+        attention: {
+          ...(current?.attention ?? row.attention),
+        },
+        activityAuthority: this.#activityCurrent
+          ? "current"
+          : current?.activityAuthority ?? "unknown",
       },
-      activityAuthority: this.#activityCurrent
-        ? "current"
-        : current?.activityAuthority ?? "unknown",
-    });
+      undefined,
+    );
   }
   #execution(
     entry: NativeMetadata,
@@ -1255,7 +1286,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         ),
       );
     }
-    this.#upsert(entry);
+    this.#upsert(entry, undefined);
   }
   /** Check fresh native activity as well as admitted prompts and running tools. */
   async activeSessions(signal: AbortSignal): Promise<number> {
@@ -1282,16 +1313,29 @@ export class OpencodeV2ServerAdapter implements Adapter {
   #completionCandidates = new Map<string, number>();
   #admissions = new Map<string, Set<string>>();
 
+  #hasNativeAdmission(id: string): boolean {
+    return this.#completion.get(id)?.continuation?.includes(
+      "native-admission",
+    ) ===
+      true;
+  }
+
   #completionInput(
     id: string,
     pending: readonly string[] = [],
-    continuation: readonly string[] = [],
+    nativeAdmission = this.#hasNativeAdmission(id),
+    publish = true,
   ): void {
     this.#completionReads.delete(id);
-    const keys = [...this.#admissions.get(id) ?? [], ...pending];
+    const continuation = nativeAdmission ? ["native-admission"] : [];
+    const keys = [
+      ...this.#admissions.get(id) ?? [],
+      ...pending,
+      ...continuation,
+    ];
     if (keys.length) this.#completion.set(id, { pending: keys, continuation });
     else this.#completion.delete(id);
-    const entry = this.#cache.row(id);
+    const entry = publish && this.#cache.row(id);
     if (entry) this.#upsert(entry);
   }
 
@@ -1327,6 +1371,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       !terminal || this.#completionCandidates.get(id) !== terminal ||
       entry?.activity?.outcome !== "succeeded" ||
       this.#admissions.get(id)?.size ||
+      this.#hasNativeAdmission(id) ||
       this.#running.has(sid) || this.#shells.busy(sid) ||
       this.#completion.get(id)?.confirmed === terminal ||
       this.#completionReads.get(id)?.terminal === terminal
@@ -1516,7 +1561,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     signal: AbortSignal,
     generation: number,
     reconnect = true,
-  ): Promise<() => Promise<void>> {
+  ): Promise<(current?: () => boolean) => Promise<void>> {
     this.phase?.("v2-resync-start");
     if (reconnect) {
       await this.#activityReview;
@@ -1538,28 +1583,29 @@ export class OpencodeV2ServerAdapter implements Adapter {
           row!.id
         ),
       );
-    const active = await client.read(
-      (api) => api.session.active({ signal }),
-      signal,
-      "background",
-    );
-    const locations = await client.read(
-      (api) => api.debug.location.list({ signal }),
-      signal,
-      "background",
-    );
+    const [active, locations] = await Promise.all([
+      client.read(
+        (api) => api.session.active({ signal }),
+        signal,
+        "activity",
+      ),
+      client.read(
+        (api) => api.debug.location.list({ signal }),
+        signal,
+        "activity",
+      ),
+    ]);
     const previousShells = new Set(this.#shells.sessions());
-    const shells = await this.#shells.snapshot(client, locations, signal);
+    const shells = await this.#shells.snapshot(
+      client,
+      locations,
+      signal,
+      "activity",
+    );
     const directories = new Set(
       locations.map((location) => location.directory),
     );
-    let projects: NativeProjectListResult | undefined;
-    try {
-      projects = await this.#readProjectScope(signal);
-    } catch (error) {
-      signal.throwIfAborted();
-      this.diagnostic(error);
-    }
+    const projects = await this.#readProjectScope(signal);
     this.phase?.("v2-projects-and-shells-read");
     const inventories: (() => void)[] = [];
     const coverage = new Set<string>();
@@ -1579,71 +1625,73 @@ export class OpencodeV2ServerAdapter implements Adapter {
     ]);
     for (const location of locations) {
       const readers = [
-        [
-          "permission",
-          () =>
-            client.read(
-              (api) => api.permission.request.list({ location }, { signal }),
-              signal,
-              "background",
-            ),
-        ],
-        [
-          "form",
-          () =>
-            client.read(
-              (api) => api.form.list({ location }, { signal }),
-              signal,
-              "background",
-            ),
-        ],
-      ] as const;
-      for (const [kind, read] of readers) {
-        try {
-          const { data: rows } = await read();
-          signal.throwIfAborted();
-          coverage.add(JSON.stringify([kind, location.directory]));
-          if (kind === "permission") {
-            const permissions = rows as Parameters<
-              V2Pending["replacePermissions"]
-            >[1];
-            inventories.push(() =>
-              this.pending.replacePermissions(
-                location,
-                permissions.filter((row) =>
-                  this.#acceptsPending(row.sessionID)
-                ),
-                protectedRequests("permission"),
-              )
-            );
-          } else {
-            const forms = rows as Parameters<V2Pending["replaceForms"]>[1];
-            inventories.push(() =>
-              this.pending.replaceForms(
-                location,
-                forms.filter((row) => this.#acceptsPending(row.sessionID)),
-                protectedRequests("form"),
-              )
-            );
-          }
-          for (const row of rows) {
-            if (
-              this.pending.settled(kind, row.id) ||
-              !this.#acceptsPending(row.sessionID)
-            ) continue;
-            if (row.sessionID !== "global") owners.add(row.sessionID);
-          }
-        } catch (error) {
-          signal.throwIfAborted();
-          this.diagnostic(error);
-          errors.set(kind, {
-            code: `inventory.${kind}`,
-            message: kind === "permission"
-              ? "Could not refresh pending permissions."
-              : "Could not refresh pending forms.",
-          });
-        }
-      }
+          [
+            "permission",
+            () =>
+              client.read(
+                (api) => api.permission.request.list({ location }, { signal }),
+                signal,
+                "activity",
+              ),
+          ],
+          [
+            "form",
+            () =>
+              client.read(
+                (api) => api.form.list({ location }, { signal }),
+                signal,
+                "activity",
+              ),
+          ],
+        ] as const;
+        await Promise.all(
+          readers.map(async ([kind, read]) => {
+            try {
+              const { data: rows } = await read();
+              signal.throwIfAborted();
+              coverage.add(JSON.stringify([kind, location.directory]));
+              if (kind === "permission") {
+                const permissions = rows as Parameters<
+                  V2Pending["replacePermissions"]
+                >[1];
+                inventories.push(() =>
+                  this.pending.replacePermissions(
+                    location,
+                    permissions.filter((row) =>
+                      this.#acceptsPending(row.sessionID)
+                    ),
+                    protectedRequests("permission"),
+                  )
+                );
+              } else {
+                const forms = rows as Parameters<V2Pending["replaceForms"]>[1];
+                inventories.push(() =>
+                  this.pending.replaceForms(
+                    location,
+                    forms.filter((row) => this.#acceptsPending(row.sessionID)),
+                    protectedRequests("form"),
+                  )
+                );
+              }
+              for (const row of rows) {
+                if (
+                  this.pending.settled(kind, row.id) ||
+                  !this.#acceptsPending(row.sessionID)
+                ) continue;
+                if (row.sessionID !== "global") owners.add(row.sessionID);
+              }
+            } catch (error) {
+              signal.throwIfAborted();
+              this.diagnostic(error);
+              errors.set(kind, {
+                code: `inventory.${kind}`,
+                message: kind === "permission"
+                  ? "Could not refresh pending permissions."
+                  : "Could not refresh pending forms.",
+              });
+            }
+          }),
+        );
     }
     // A live request can arrive while its directory's inventory is in flight.
     // Resolve those native owners before allowing the captured inventory to
@@ -1664,7 +1712,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       }
       try {
         const raw = cached ??
-          await readSessionActivity(client, id, signal, "background");
+          await readSessionActivity(client, id, signal, "activity");
         sessions.push(raw);
         if (raw.parentID) owners.add(raw.parentID);
       } catch (error) {
@@ -1677,8 +1725,9 @@ export class OpencodeV2ServerAdapter implements Adapter {
       ? await this.transcript.resync(client, signal)
       : undefined;
     this.phase?.("v2-owner-and-transcript-resync-read");
-    return async () => {
+    return async (current = () => true) => {
       signal.throwIfAborted();
+      if (!current()) return;
       this.#generation = generation;
       this.#reportStream ??= this.config.report.open({}).stream;
       this.#activityCurrent = true;
@@ -1703,15 +1752,16 @@ export class OpencodeV2ServerAdapter implements Adapter {
           ),
       );
       this.pending.retainLocations(directories);
-      this.pending.uncertain(protectedRequests("form"));
+      this.pending.uncertain(
+        protectedRequests("form"),
+        protectedRequests("permission"),
+      );
       for (const apply of inventories) apply();
       this.phase?.("v2-pending-locations-committed");
       this.#requestCoverage = coverage;
-      if (reconnect) {
-        await transcriptCommit?.();
-      }
+      if (reconnect) await transcriptCommit?.();
       this.phase?.("v2-transcript-resync-committed");
-      if (projects) this.#reportProjects(projects);
+      this.#reportProjects(projects);
       this.phase?.("v2-project-seeds-published");
       await applyStartupChunks(
         sessions,
@@ -1738,9 +1788,13 @@ export class OpencodeV2ServerAdapter implements Adapter {
             }
           }),
       );
+      if (signal.aborted || generation !== this.#generation || !current()) {
+        return;
+      }
+      const hydratedIDs = new Set(sessions.map((session) => session.id));
       for (const sid of new Set([...this.#running.keys(), ...previousShells])) {
         if (!active[sid]) this.#running.delete(sid);
-        if (sessions.some((raw) => raw.id === sid)) continue;
+        if (hydratedIDs.has(sid)) continue;
         const previous = this.#cache.row(ids.encode(sid));
         if (previous) {
           this.#upsert({
@@ -1765,14 +1819,23 @@ export class OpencodeV2ServerAdapter implements Adapter {
           },
         });
       }
-      this.phase?.("v2-inventory-idle");
+      if (!reconnect) this.phase?.("v2-inventory-idle");
     };
   }
+  #startupBudget() {
+    return {
+      maxRows: this.config.digest?.publishrows ?? 64,
+      budgetMs: this.config.digest?.slicems ?? 8,
+      cpu: this.config.digest?.cpu ?? 0.25,
+    };
+  }
+
   async #event(
     event: V2Event,
     client: V2Client,
     signal: AbortSignal,
     generation: number,
+    _replay = false,
   ): Promise<void> {
     this.catalogs?.event(event);
     if (
@@ -1796,21 +1859,39 @@ export class OpencodeV2ServerAdapter implements Adapter {
       if (generation !== this.#generation) return;
       const update = nativeProjectMetadata(event.data);
       const stream = this.#reportStream;
-      if (update && stream) {
+      if (!stream || !update) {
+        this.#queueInventory(client, signal, generation);
+        return;
+      }
+      if (this.#projectInventory.needsRefresh(update)) {
+        const affected = affectedProjectDirectories(
+          event.data,
+          this.#projectInventory.directoriesFor(update.presentation.id),
+        );
+        if (affected.length && this.config.nativeDbPath) {
+          this.#queueProjects(affected, signal, generation);
+        } else {
+          this.#queueInventory(client, signal, generation);
+        }
+        return;
+      }
+      if (this.#projectInventory.hasSingleOwner(update.presentation.id)) {
         this.config.report.projects({
           stream,
           upsert: [reportedProject(update)],
           origin: "event",
         });
       }
-      if (!stream || this.#projectInventory.needsRefresh(update)) {
-        this.#queueInventory(client, signal, generation);
-      }
       return;
     }
     const changedID = typeof event.data.sessionID === "string"
       ? ids.encode(event.data.sessionID)
       : undefined;
+    const pendingForm = event.data.form;
+    const pendingSession = event.data.sessionID ??
+      (pendingForm && typeof pendingForm === "object"
+        ? Reflect.get(pendingForm, "sessionID")
+        : undefined);
     const parked = event.type === "session.inbox.enqueued" &&
       parkedShellResult(event.data.item);
     if (
@@ -1827,11 +1908,20 @@ export class OpencodeV2ServerAdapter implements Adapter {
         // interruption leaves the previous durable idle clock in place.
         this.#completionCandidates.delete(changedID);
       }
-      this.#completionInput(
-        changedID,
-        event.type === "session.inbox.enqueued" ? ["native-admission"] : [],
-        event.type === "session.inbox.enqueued" ? ["native-admission"] : [],
-      );
+      // Delivery consumes the queued input, not its work. The start edge has
+      // not yet joined native metadata and must not publish an idle gap.
+      if (
+        event.type !== "session.execution.started" &&
+        (event.type !== "session.inbox.delivered" ||
+          this.#running.has(ids.decode(changedID)) ||
+          !this.#hasNativeAdmission(changedID))
+      ) {
+        this.#completionInput(
+          changedID,
+          [],
+          event.type === "session.inbox.enqueued",
+        );
+      }
     }
     if (
       this.#inventoryChanges &&
@@ -1885,7 +1975,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       );
       // Population refresh belongs to the event stream, not the confirmed
       // mutation's receipt. A held read cannot delay deletion confirmation.
-      if (previous) {
+      if (previous && generation === this.#generation) {
         this.#queueProjects([previous.directory], signal, generation);
       }
       return;
@@ -1895,11 +1985,6 @@ export class OpencodeV2ServerAdapter implements Adapter {
       typeof event.data.sessionID === "string" &&
       !this.#errors.accepts(ids.encode(event.data.sessionID))
     ) return;
-    const pendingForm = event.data.form;
-    const pendingSession = event.data.sessionID ??
-      (pendingForm && typeof pendingForm === "object"
-        ? Reflect.get(pendingForm, "sessionID")
-        : undefined);
     if (/^(permission\.|form\.)/.test(event.type)) {
       this.#pendingEvent(event, pendingSession, pendingForm);
     }
@@ -1978,14 +2063,8 @@ export class OpencodeV2ServerAdapter implements Adapter {
   ): void {
     for (const directory of new Set(directories)) {
       this.#refresh?.request(`project:${directory}`, async (current) => {
-        let result: NativeProjectListResult;
-        try {
-          result = await this.#readProjectScope(signal, directory);
-        } catch (error) {
-          signal.throwIfAborted();
-          this.diagnostic(error);
-          return;
-        }
+        if (!this.config.nativeDbPath) return;
+        const result = await this.#readProjectScope(signal, directory);
         if (current() && generation === this.#generation) {
           this.#reportProjects(result, directory);
         }
@@ -1999,7 +2078,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
   ): void {
     this.#refresh?.request("inventory", async (current) => {
       const commit = await this.#resync(client, signal, generation, false);
-      if (current() && generation === this.#generation) await commit();
+      if (current() && generation === this.#generation) await commit(current);
     });
   }
   #queueMetadata(
@@ -2017,6 +2096,8 @@ export class OpencodeV2ServerAdapter implements Adapter {
     const value: MetadataRefresh = {
       ...previous,
       event,
+      executionStarted: event.type === "session.execution.started" ||
+        previous?.executionStarted,
       ...(execution ? { execution: event, failure } : {}),
       ...(/^session\.(execution\.|step\.started|retry\.scheduled)/.test(
           event.type,
@@ -2050,7 +2131,9 @@ export class OpencodeV2ServerAdapter implements Adapter {
         value: client.read(
           (api) => api.session.active({ signal }),
           signal,
-          "background",
+          // The roster must not hold the control permit used by cold reads
+          // or Send, and optional history must not hold the event path.
+          "activity",
         ),
       };
     }
@@ -2068,11 +2151,16 @@ export class OpencodeV2ServerAdapter implements Adapter {
         ? await client.read(
           (api) => api.session.active({ signal }),
           signal,
-          "background",
+          "activity",
         )
         : {};
       if (!current() || revision !== this.#executionRevision) return;
-      const shellOwners = await this.#shells.reconcile(client, signal, current);
+      const shellOwners = await this.#shells.reconcile(
+        client,
+        signal,
+        current,
+        "activity",
+      );
       if (!current()) return;
       for (const [sid, run] of running) {
         // A later stream edge can own a successor even if the captured roster
@@ -2087,7 +2175,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
           raw = await client.read(
             (api) => api.session.get({ sessionID: sid }, { signal }),
             signal,
-            "background",
+            "activity",
           );
         } catch (error) {
           if (!(error instanceof V2MissingSession)) this.diagnostic(error);
@@ -2099,12 +2187,13 @@ export class OpencodeV2ServerAdapter implements Adapter {
           (raw && millis(raw.time.busy) > run &&
             millis(raw.time.busy) > millis(raw.time.idle))
         ) continue;
+        const entry = raw && this.#metadata(raw, false);
         this.#running.delete(sid);
         const completion = this.#completion.get(id);
         if (completion?.continuation?.length) {
           this.#completion.set(id, { ...completion, continuation: [] });
         }
-        if (raw) this.#execution(this.#metadata(raw, false));
+        if (entry) this.#execution(entry);
         else shellOwners.add(sid);
       }
       for (const sid of shellOwners) {
@@ -2127,32 +2216,38 @@ export class OpencodeV2ServerAdapter implements Adapter {
     signal: AbortSignal,
     generation: number,
     current: () => boolean,
+    proven?: SessionFacts,
   ): Promise<void> {
     const event = value.execution ?? value.event;
     const sid = event.data.sessionID as string;
     const previousRun = this.#running.get(sid);
     const executionFailure = value.failure;
     const previous = this.#cache.row(ids.encode(sid));
-    const raw = await client.read(
+    const raw = proven ?? await client.read(
       (api) => api.session.get({ sessionID: sid }, { signal }),
       signal,
-      "background",
+      "control",
     );
     signal.throwIfAborted();
-    if (!current() || generation !== this.#generation) return;
-    this.#errors.register(ids.encode(sid));
+    const live = () =>
+      !signal.aborted &&
+      generation === this.#generation && current();
+    if (!live()) return;
     // Buffered events and metadata clocks are not process ownership. Read the
-    // same native owner used at bootstrap, so a delayed edge cannot revive a
-    // dead run or retire a newer run. Keep its resync identity until I/O settles.
-    if (/^session\.execution\./.test(event.type)) {
-      const active = await this.#readActive(client, signal);
-      signal.throwIfAborted();
-      if (!current() || generation !== this.#generation) return;
+    // same native owner used at bootstrap, then admit the metadata before the
+    // synchronous activity and ancestry mutations below.
+    const running = /^session\.execution\./.test(event.type)
+      ? await this.#readActive(client, signal)
+      : undefined;
+    signal.throwIfAborted();
+    if (!live()) return;
+    this.#errors.register(ids.encode(sid));
+    if (running) {
       const terminalEvent =
         /^session\.execution\.(succeeded|failed|interrupted)$/.test(event.type);
       const newer = millis(raw.time.busy) >
         Math.max(event.created ?? 0, millis(raw.time.idle));
-      if (active[sid] && (!terminalEvent || newer)) {
+      if (running[sid] && (!terminalEvent || newer)) {
         this.#running.set(
           sid,
           millis(raw.time.busy) || previousRun || event.created || Date.now(),
@@ -2259,12 +2354,17 @@ export class OpencodeV2ServerAdapter implements Adapter {
         kind: "MessageAbortedError",
       }, event.id);
     }
+    if (event.type === "session.execution.started" || value.executionStarted) {
+      // Hand off to the generation-fenced execution projection in one upsert.
+      this.#completionInput(entry.id, [], false, false);
+    }
     this.#execution(
       entry,
       ended ?? (entry.parentID ? undefined : value.shellEnd),
       previousRun !== undefined && event.type !== "session.execution.started" &&
         this.#cache.row(entry.id)?.status === "idle",
     );
+    if (!live()) return;
     this.#confirmCompletion(entry.id, client, signal);
     if (value.projects) {
       this.#queueProjects(

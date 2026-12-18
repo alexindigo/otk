@@ -15,6 +15,7 @@ import {
   sessionWorkStatus,
 } from "../entity-state.ts";
 import { createInbox } from "../inbox.ts";
+import { createState } from "../state.ts";
 
 const counts = { blocked: 0, working: 0, finished: 0, unseen: 0 };
 const session = (
@@ -40,6 +41,31 @@ const session = (
   ...extra,
 });
 const S = entityKey("session", "s");
+
+Deno.test("work observers see accepted freshness during a reactive batch", () => {
+  const value = session("working");
+  value.evidence!.nativeRun = true;
+  const batch: (() => void)[] = [];
+  const store = createEntityStateStore({
+    read: () => ({ [S]: value }),
+    factory(initial) {
+      const binding = createState(initial);
+      return {
+        ...binding,
+        update: (change) => batch.push(() => binding.update(change)),
+      };
+    },
+  });
+  store.stale(true);
+  for (const update of batch.splice(0)) update();
+  const seen: boolean[] = [];
+  store.observeChanges(() => seen.push(sessionRunning(store, S)), S);
+  store.stale(false);
+  assertEquals(seen, [true]);
+  for (const update of batch.splice(0)) update();
+  assertEquals(sessionRunning(store, S), true);
+  store.stop();
+});
 
 Deno.test("session execution excludes shell-only activity and stale evidence", async () => {
   const { sessionRunning } = await import("../entity-state.ts") as Record<

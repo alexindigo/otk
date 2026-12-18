@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { NativeProjectListResult } from "@otk/contract";
+import type { NativeProjectFact, NativeProjectListResult } from "@otk/contract";
 import type { V2Client } from "./client.ts";
 import { V2NativeDb } from "./native-db.ts";
 import {
@@ -7,7 +7,14 @@ import {
   withNativeFile,
 } from "./native-transcript-position.ts";
 import type { ProjectSeedSource, V2ProjectSeeds } from "./project-seeds.ts";
-import { reportedProjects } from "./project-presentation.ts";
+import {
+  observedProjectFacts,
+  reportedProjects,
+} from "./project-presentation.ts";
+
+export type LocalProjectsResult = NativeProjectListResult & {
+  observed: NativeProjectFact[];
+};
 
 /** Project scopes are native adapter facts, including zero versus unknown
  * population. No project or worktree inventory is read without demand. */
@@ -20,7 +27,7 @@ export async function readLocalProjects(
   batch: number,
   diagnostic: (error: unknown) => void,
   directory?: string,
-): Promise<NativeProjectListResult> {
+): Promise<LocalProjectsResult> {
   const signal = AbortSignal.any([client.signal, lifetime]);
   const reported = await client.read(
     (api) => api.project.list({ archived: true }, { signal }),
@@ -72,24 +79,26 @@ export async function readLocalProjects(
       return result.value;
     }
     : undefined;
-  return reportedProjects(
-    await owner.read(
-      {
-        client,
-        reported,
-        read: readProven,
-        identity: `opencode-v2:${path}`,
-        batch,
-        check() {
-          signal.throwIfAborted();
-        },
-        yieldTurn() {
-          return new Promise((resolve) => setTimeout(resolve, 0));
-        },
-        diagnostic,
+  const seeds = await owner.read(
+    {
+      client,
+      reported,
+      read: readProven,
+      identity: `opencode-v2:${path}`,
+      batch,
+      check() {
+        signal.throwIfAborted();
       },
-      signal,
-      directory,
-    ),
+      yieldTurn() {
+        return new Promise((resolve) => setTimeout(resolve, 0));
+      },
+      diagnostic,
+    },
+    signal,
+    directory,
   );
+  return {
+    ...reportedProjects(seeds),
+    observed: observedProjectFacts(seeds),
+  };
 }

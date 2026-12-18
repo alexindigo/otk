@@ -27,6 +27,7 @@ import {
 
 /** Admit native catalog reads in the adapter that owns the watch lifetime. */
 export class CatalogExecutor implements CatalogReadPort {
+  readonly reportsAdmission = true;
   readonly scheduler: DigestScheduler;
   readonly admission: ReadAdmission;
   #owners = new Map<string, Set<AbortController>>();
@@ -91,12 +92,18 @@ export class CatalogExecutor implements CatalogReadPort {
               signal,
               options.priority === "user",
               () => this.scheduler.interruptIO(signal),
-              kind === "catalog.models" ? modelCatalogLane : "interactive",
+              kind === "catalog.models"
+                ? modelCatalogLane
+                : options.catalog
+                ? "catalog"
+                : "interactive",
             ),
             "io",
           );
           let work: Promise<NativeCatalogReads[K]["result"]> | undefined;
           try {
+            signal.throwIfAborted();
+            options.onAdmitted?.();
             const reader =
               catalogReaders(this.client, undefined, this.files?.())[kind];
             work = reader(input, signal);
@@ -188,29 +195,37 @@ export class V2Catalogs {
       watchFiles: true,
       diagnostic,
       contributions: {
-        project: (directory, signal, owner, intent) =>
+        project: (directory, signal, owner, intent, _, onAdmitted) =>
           source.read("catalog.project", { directory }, {
             owner,
             signal,
             priority: intent === "warm" ? "background" : "user",
+            catalog: true,
+            onAdmitted,
           }),
-        repository: (directory, signal, owner, intent) =>
+        repository: (directory, signal, owner, intent, _, onAdmitted) =>
           source.read("catalog.repository", { directory }, {
             owner,
             signal,
             priority: intent === "warm" ? "background" : "user",
+            catalog: true,
+            onAdmitted,
           }),
-        config: (directory, signal, owner, intent) =>
+        config: (directory, signal, owner, intent, _, onAdmitted) =>
           source.read("catalog.config", { directory }, {
             owner,
             signal,
             priority: intent === "warm" ? "background" : "user",
+            catalog: true,
+            onAdmitted,
           }),
-        resourceTemplates: (directory, signal, owner, intent) =>
+        resourceTemplates: (directory, signal, owner, intent, _, onAdmitted) =>
           source.read("catalog.resourceTemplates", { directory }, {
             owner,
             signal,
             priority: intent === "warm" ? "background" : "user",
+            catalog: true,
+            onAdmitted,
           }),
       },
     });

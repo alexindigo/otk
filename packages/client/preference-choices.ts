@@ -12,7 +12,12 @@ import type { ClientIntent, RequestOptions } from "./requests.ts";
 import { createState, type StateFactory } from "./state.ts";
 
 export interface PreferenceChoices {
-  readonly state: { prefs: Preferences; ready: boolean };
+  readonly state: {
+    prefs: Preferences;
+    ready: boolean;
+    /** Controls may remain visible while the same principal awaits write admission. */
+    controlsReady: boolean;
+  };
   receive(frame: ServerFrame): void;
   pending(key: PreferenceKey): boolean;
   set(key: PreferenceKey, value: unknown): void;
@@ -48,11 +53,14 @@ export function createPreferenceChoices(o: {
   const clock = (o.factory ?? createState)({
     prefs: initial,
     ready: false,
+    controlsReady: false,
     revision: 0,
   });
   const standaloneID = o.intent ? undefined : randomID();
   let settled = initial;
   let seen = 0, ready = false;
+  let controlsReady = false;
+  let principal: string | undefined;
   const knownKeys = Object.keys(DEFAULT_PREFS) as PreferenceKey[];
   function publish() {
     const prefs = { ...settled };
@@ -63,6 +71,7 @@ export function createPreferenceChoices(o: {
     clock.update((state) => {
       state.prefs = prefs;
       state.ready = ready;
+      state.controlsReady = controlsReady;
       state.revision++;
     });
   }
@@ -113,13 +122,17 @@ export function createPreferenceChoices(o: {
     state: clock.state,
     receive(frame) {
       if (frame.t === "welcome" && o.intent) {
+        const nextPrincipal = frame.requests.principal;
+        if (nextPrincipal !== principal) controlsReady = false;
+        principal = nextPrincipal;
         ready = false;
-        choices.attach(o.intent().clientID, frame.requests.principal);
+        choices.attach(o.intent().clientID, principal);
         publish();
       } else if (frame.t === "prefs") {
         settled = frame.prefs;
         seen++;
         ready = true;
+        controlsReady = true;
         publish();
         choices.pump();
       }

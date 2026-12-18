@@ -148,7 +148,10 @@ export function createEntityStateStore(o: {
       yield* Object.values(o.read() ?? {});
     },
     get isStale() {
-      return store.state.stale || o.connected?.() === false;
+      // Imperative observers can run inside an outer reactive transaction.
+      // Track the binding for views, but read the accepted freshness there too.
+      void store.state.stale;
+      return stale || o.connected?.() === false;
     },
     get revision() {
       return store.state.revision;

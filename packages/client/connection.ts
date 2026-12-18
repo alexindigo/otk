@@ -20,6 +20,7 @@ import type {
 } from "@otk/protocol";
 import { apiBase, type AuthStatus, bootstrapRequestMetadata } from "./auth.ts";
 import { Rpc } from "./rpc.ts";
+import { InboxReceiver } from "./inbox-delivery.ts";
 import { RequestTracker, type RequestTrackerOptions } from "./requests.ts";
 import { HttpReadFailure, HttpRequests } from "./http-requests.ts";
 import {
@@ -51,6 +52,18 @@ import {
   type UpdateReason,
   welcomed,
 } from "./server-continuity.ts";
+
+interface SocketAttachment {
+  sentEpoch: number;
+  baseline: boolean;
+  acknowledgedEpoch?: number;
+  confirmsViews?: true;
+  resuming?: Set<string>;
+  recovered: boolean;
+  welcome?: {
+    identity: ServerIdentity & { instance: string };
+  };
+}
 
 export type ConnectionInput = Pick<
   SidecarState,
@@ -144,11 +157,17 @@ export interface ConnectionSink {
 }
 export interface ConnectionOptions {
   retireRequestDisclosures?(scope: string): void;
-  /** Application-owned lossless reload; the transport never reloads the page. */
-  reload?(): void | Promise<void>;
-  /** Whether to upgrade in place now for this key (addendum 6): the reload
-   * keeps drafts and held Sends, and the pump resumes them. */
-  autoUpgrade?(key: string): boolean;
+  /** Application-owned lossless reload; the transport never reloads the page.
+   * `spend`, when given, runs just before navigating; returning false keeps
+   * the page in place. */
+  reload?(spend?: () => boolean): void | Promise<void>;
+  /** The one automatic upgrade per target (addendum 6): the reload keeps
+   * drafts and held Sends, and the pump resumes them. `spend` is called only
+   * as the page navigates, so an attempt that did not reload is not spent. */
+  autoUpgrade?: {
+    spent(key: string): boolean;
+    spend(key: string): boolean;
+  };
   page?: { build?: string };
   graceMs?: number;
   /** Application-supplied policy before this server returns its own authority. */
@@ -230,6 +249,8 @@ export class SidecarConnection {
   #stopCheckEvents?: () => void;
   #continuity: ServerContinuity = { kind: "away", since: Date.now() };
   #memory: ContinuityMemory;
+  /** The automatic upgrade target this page already attempted. */
+  #upgradeAttempt?: string;
   #attempt = 0;
   #invalidFailure?: string;
   #policy?: ClientRequestPolicy;
@@ -277,17 +298,7 @@ export class SidecarConnection {
   #view: ViewLease = { epoch: 0, crumbs: [], rows: [] };
   #selectionGeneration = 0;
   #page: "waiting" | "accepted" | "settled" = "waiting";
-  #attachment?: {
-    sentEpoch: number;
-    baseline: boolean;
-    acknowledgedEpoch?: number;
-    confirmsViews?: true;
-    resuming?: Set<string>;
-    recovered: boolean;
-    welcome?: {
-      identity: ServerIdentity & { instance: string };
-    };
-  };
+  #attachment?: SocketAttachment;
   #recoveredListeners = new Set<(connection: RecoveredConnection) => void>();
   onRecovered(listener: (connection: RecoveredConnection) => void): () => void {
     this.#recoveredListeners.add(listener);
@@ -428,6 +439,9 @@ export class SidecarConnection {
       send: (control) => this.#route(control),
     });
     this.rpc = new Rpc((frame) => this.send(frame), this.requests);
+    this.requests.observeOperations((state, result) =>
+      this.attention.receiveReplyResult(state, result)
+    );
     this.http = new HttpRequests({
       base: this.base,
       tracker: this.requests,
@@ -575,22 +589,42 @@ export class SidecarConnection {
               view: this.#view,
               transcriptResume: true,
               socketHeartbeat: true,
+              inboxFlow: true,
             }),
           );
         }
       };
+      const inboxDelivery = new InboxReceiver();
       socket.onmessage = ({ data }) => {
         const attachment = this.#attachment;
         if (!current() || socket !== this.#socket || !attachment) return;
-        let frame: ServerFrame;
+        let delivery: ReturnType<InboxReceiver["receive"]>;
         try {
-          frame = JSON.parse(data);
+          const frame: ServerFrame = JSON.parse(data);
           if (!frame || typeof frame.t !== "string") throw new TypeError();
+          delivery = inboxDelivery.receive(frame);
         } catch {
           this.#retire();
           this.#schedule();
           return;
         }
+        try {
+          if (delivery.frame) receive(delivery.frame, attachment);
+          else watchSilence();
+        } catch (cause) {
+          if (delivery.credit === undefined) throw cause;
+          this.#retire();
+          this.#schedule();
+          return;
+        }
+        if (
+          delivery.credit !== undefined && current() &&
+          socket === this.#socket && this.#welcomed
+        ) {
+          this.send({ t: "inbox.applied", credit: delivery.credit });
+        }
+      };
+      const receive = (frame: ServerFrame, attachment: SocketAttachment) => {
         // List invalidations belong to their directory, not the selection
         // that observed the change. Inbox patches and settlement edges have
         // their own revision fences across view changes.
@@ -781,7 +815,13 @@ export class SidecarConnection {
     this.#continuity = next;
     this.sink.continuity?.(next);
     const upgrade = autoUpgradeKey(next, this.#memory);
-    if (upgrade && this.options.autoUpgrade?.(upgrade)) void this.reload();
+    const auto = this.options.autoUpgrade;
+    if (upgrade && auto && upgrade !== this.#upgradeAttempt) {
+      // One attempt per target in this page, whatever its outcome, so a
+      // refusal's own publication cannot start another attempt.
+      this.#upgradeAttempt = upgrade;
+      if (!auto.spent(upgrade)) void this.reload(() => auto.spend(upgrade));
+    }
   }
   #startGrace(): void {
     if (this.#continuity.kind !== "away" || this.#grace !== undefined) return;
@@ -917,7 +957,9 @@ export class SidecarConnection {
     this.#publishReached(outdated(this.#continuity, reason, facts));
     this.sink.status("client outdated");
   }
-  async reload(): Promise<void> {
+  /** Reload reads this owner's reachability only: while a check is still
+   * unanswered it checks now; otherwise it reloads, without probing again. */
+  async reload(spend?: () => boolean): Promise<void> {
     const { outage } = this.#continuity;
     if (outage && outage.check.kind !== "back") {
       await this.#checkNow();
@@ -926,7 +968,7 @@ export class SidecarConnection {
     if (!this.options.reload) return;
     this.#publish(refused(this.#continuity));
     try {
-      await this.options.reload();
+      await this.options.reload(spend);
     } catch (cause) {
       console.error("Reload checkpoint diagnostic", cause);
       this.#publish(refused(

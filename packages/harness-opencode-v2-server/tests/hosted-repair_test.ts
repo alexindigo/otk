@@ -37,6 +37,7 @@ test("hosted V2 preserves a failed native point repair across page reads and acq
   };
   const keys: string[] = [];
   const unavailable = Promise.withResolvers<void>();
+  const checkpointed = Promise.withResolvers<ContentOp>();
   const ready = Promise.withResolvers<ContentOp | undefined>();
   const connected = Promise.withResolvers<void>();
   let stream!: ReadableStreamDefaultController<Uint8Array>;
@@ -125,7 +126,16 @@ test("hosted V2 preserves a failed native point repair across page reads and acq
     invalidate() {},
     content(sessionID, op) {
       if (sessionID !== id) return;
-      if (op.op === "message.upsert") repaired = op;
+      if (op.op === "message.upsert") {
+        repaired = op;
+        if (
+          op.message.parts.some(({ id }) =>
+            id === partID(messageID, "tool", "missing-tool")
+          )
+        ) {
+          checkpointed.resolve(op);
+        }
+      }
       if (op.op !== "stream.recovery") return;
       if (op.state === "unavailable") unavailable.resolve();
       if (op.state === "ready") ready.resolve(repaired);
@@ -165,8 +175,39 @@ test("hosted V2 preserves a failed native point repair across page reads and acq
     assertEquals(keys.length, 1);
   }
   await core.listMessages(id, { retryRecovery: true });
+  const retryUpsert = await bounded(
+    "non-terminal retry applied point repair",
+    checkpointed.promise,
+  );
+  assert(retryUpsert.op === "message.upsert");
+  assert(JSON.stringify(retryUpsert).includes("repaired point"));
+  const recoveringPage = await core.listMessages(id, {});
+  assertEquals(
+    recoveringPage.recovering.map(({ messageID, partID, state }) => ({
+      messageID,
+      partID,
+      state,
+    })),
+    [
+      {
+        messageID,
+        partID: partID(messageID, "tool", "missing-tool"),
+        state: "recovering",
+      },
+    ],
+  );
+  assertEquals(keys, Array(2).fill(`${sessionPath}/message/${messageID}`));
+  frame({
+    type: "session.step.ended",
+    created: 5,
+    data: {
+      sessionID: raw.id,
+      assistantMessageID: messageID,
+      finish: "stop",
+    },
+  });
   const replacement = await bounded(
-    "point repair was published before ready",
+    "point repair settled ready after terminal edge",
     ready.promise,
   );
   assert(replacement?.op === "message.upsert");
@@ -176,5 +217,5 @@ test("hosted V2 preserves a failed native point repair across page reads and acq
     ),
   );
   assert(JSON.stringify(replacement).includes("repaired point"));
-  assertEquals(keys, Array(2).fill(`${sessionPath}/message/${messageID}`));
+  assertEquals(keys, Array(3).fill(`${sessionPath}/message/${messageID}`));
 });

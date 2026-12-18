@@ -6,10 +6,71 @@ import {
   assertStrictEquals,
 } from "@std/assert";
 import { createPreferenceChoices } from "@otk/client";
-import type { ModelRef } from "@otk/protocol";
+import {
+  DEFAULT_PREFS,
+  type ModelRef,
+  PROTOCOL_VERSION,
+  type ServerFrame,
+} from "@otk/protocol";
+import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
+import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 // The Solid browser build delegates object-form createStore to these signals.
 // Deno's solid-js export instead selects the nonreactive server implementation.
 import { createStore } from "@solidjs/signals";
+
+function welcome(principal: string): ServerFrame {
+  const requests = { ...fixtureRequests(), principal };
+  return {
+    t: "welcome",
+    protocol: PROTOCOL_VERSION,
+    messages: fixtureMessagePolicy,
+    requests,
+    sidecar: {
+      version: "test",
+      build: "test",
+      instance: requests.window.id,
+      harness: { kind: "test", version: "1", url: "http://127.0.0.1" },
+    },
+  };
+}
+
+for (const samePrincipal of [true, false]) {
+  Deno.test(`D138 preference controls preserve only authorized presentation on welcome (same principal: ${samePrincipal})`, async () => {
+    const writes: unknown[] = [];
+    let key = 0;
+    const owner = createPreferenceChoices({
+      intent: () => ({ clientID: "tab", key: String(++key) }),
+      scope: (principal) => `prefs:${principal}`,
+      storage: null,
+      persist: (key, value) => {
+        writes.push({ key, value });
+        return Promise.resolve();
+      },
+    });
+    function readiness() {
+      return [owner.state.ready, owner.state.controlsReady];
+    }
+    assertEquals(readiness(), [false, false]);
+    owner.receive(welcome("original"));
+    owner.receive(welcome("original"));
+    assertEquals(readiness(), [false, false]);
+    owner.receive({ t: "prefs", prefs: DEFAULT_PREFS });
+    assertEquals(readiness(), [true, true]);
+
+    const principal = samePrincipal ? "original" : "other";
+    owner.receive(welcome(principal));
+    owner.receive(welcome(principal));
+    assertEquals(readiness(), [false, samePrincipal]);
+    const save = owner.save("theme", "otk-light");
+    await Promise.resolve();
+    assertEquals(writes, []);
+
+    owner.receive({ t: "prefs", prefs: DEFAULT_PREFS });
+    assertEquals(readiness(), [true, true]);
+    await save;
+    assertEquals(writes, [{ key: "theme", value: "otk-light" }]);
+  });
+}
 
 for (const method of ["set", "save"] as const) {
   Deno.test(`preference choices ${method} retains a detached Solid store value`, async () => {

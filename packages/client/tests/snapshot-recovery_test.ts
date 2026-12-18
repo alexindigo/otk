@@ -14,13 +14,14 @@ import {
   operationFailureNote,
   type OperationReport,
 } from "../failure-features.ts";
-import type {
-  ClientFrame,
-  ContentOp,
-  ContentSession,
-  Message,
-  PublicFailure,
-  ServerFrame,
+import {
+  type ClientFrame,
+  type ContentOp,
+  type ContentSession,
+  type Message,
+  MESSAGE_PAGE_SIZE,
+  type PublicFailure,
+  type ServerFrame,
 } from "@otk/protocol";
 import { createSession, SidecarConnection } from "../mod.ts";
 
@@ -50,6 +51,8 @@ function fixture() {
     if (frame.t === "request") frames.push(frame);
   };
   connectRequests(connection.rpc);
+  // The scheduler admits reads only on a live sidecar, independently of RPC.
+  Object.defineProperty(connection, "connected", { get: () => true });
   connection.supports = (capability) =>
     capability === "permissions" || capability === "questions";
   connection.subscribe = () => {};
@@ -111,6 +114,7 @@ function fixture() {
     });
   owner.open({ sidecarId: "server", sessionID: "s" });
   return {
+    connection,
     owner,
     reports,
     frames,
@@ -374,6 +378,108 @@ Deno.test("a superseded initial read requests the new epoch once without a failu
     assertEquals(f.owner.state.error, undefined);
   } finally {
     f.owner.stop();
+  }
+});
+
+Deno.test("an invalidated painted transcript wakes on an equal-version clock advance", async () => {
+  const f = fixture();
+  const retired = { epoch: "retired", seq: 9 };
+  const replacement = { epoch: "replacement", seq: 14 };
+  const later = { ...replacement, seq: 15 };
+  const session = { ...info, owner: "native" };
+  const key = { sessionID: "s", instanceID: "native" };
+  const version = { generation: 3, revision: 0 };
+  const next = { ...version, revision: 1 };
+  const flush = async () => {
+    for (let i = 0; i < 30; i++) await Promise.resolve();
+  };
+  const reads = () =>
+    f.frames.filter(({ method }) => method === "session.messages");
+  const invalidate = (at: typeof version) =>
+    f.owner.receive("server", {
+      t: "transcript.invalidated",
+      ...key,
+      version: at,
+    });
+  const superseded = {
+    kind: "superseded",
+    owner: key,
+    version,
+    clock: replacement,
+  };
+  try {
+    f.reply("session.messages", {
+      ...fixturePage("s", [message], undefined, session, retired),
+      version: { generation: 2, revision: 0 },
+    });
+    await flush();
+    assertEquals(f.owner.state.clock, retired);
+    invalidate(version);
+    assertEquals(reads().length, 1);
+    const { ref } = reads()[0];
+    f.owner.receive("server", {
+      t: "load.chunk",
+      request: ref,
+      epoch: f.connection.viewEpoch,
+      load: {
+        id: ref.key,
+        scope: { kind: "session-messages", sessionID: "s" },
+        boundary: { kind: "page", limit: MESSAGE_PAGE_SIZE },
+        generation: "pending",
+        revision: 0,
+        state: "loading",
+      },
+      data: {
+        kind: "message-page",
+        page: null,
+        held: { generation: 3, items: [{ ...message, id: "held" }] },
+      },
+    });
+    assertEquals(f.owner.transcript?.state.retainedPreview, true);
+    invalidate(version);
+    assertEquals(reads().length, 1);
+    f.reply("session.messages", superseded);
+    await flush();
+    assertEquals(
+      reads().length,
+      1,
+      "The newer clock must wake one newest read",
+    );
+    assertEquals(reads()[0].params, { sessionID: "s" });
+    assertEquals(f.owner.transcript?.state.messageIDs, [message.id]);
+
+    f.reply("session.messages", superseded);
+    await flush();
+    assertEquals(reads().length, 0, "An already consumed clock must not loop");
+    assertEquals(f.owner.transcript?.state.messageIDs, [message.id]);
+
+    invalidate(next);
+    assertEquals(reads().length, 1);
+    f.reply("session.messages", { ...superseded, version: next, clock: later });
+    await flush();
+    assertEquals(
+      reads().length,
+      1,
+      "The version-only edge must retain the last clock",
+    );
+    f.reply("session.messages", {
+      ...fixturePage(
+        "s",
+        [{ ...message, id: "current" }],
+        undefined,
+        session,
+        later,
+      ),
+      version: next,
+    });
+    await flush();
+    assertEquals(f.owner.state.clock, later);
+    assertEquals(f.owner.transcript?.state.messageIDs, ["current"]);
+    assertEquals(f.owner.state.continuity, "ready");
+    assertEquals(reads().length, 0);
+    assertEquals(f.reports, []);
+  } finally {
+    f.stop();
   }
 });
 

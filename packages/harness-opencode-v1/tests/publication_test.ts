@@ -64,3 +64,32 @@ Deno.test("connection publication ports permanently drop every publication after
   publish(old);
   assertEquals(calls.length, 20);
 });
+
+Deno.test("V1 joins seed publication and fences a page after connection retirement", async function joinsProjectSeeds() {
+  const controller = new AbortController();
+  const held = Promise.withResolvers<void>();
+  const witnessed: boolean[] = [];
+  const target: HarnessSink = {
+    connection() {},
+    indexReset() {},
+    indexUpsert() {},
+    indexRemove() {},
+    content() {},
+    invalidate() {},
+    bootstrapComplete() {},
+    async projectSeeds(_rows, current) {
+      witnessed.push(current!());
+      await held.promise;
+      witnessed.push(current!());
+    },
+  };
+  const sink = connectionPublication(target, controller.signal);
+  const joined = sink.projectSeeds?.([]);
+  assertEquals(joined instanceof Promise, true);
+  assertEquals(witnessed, [true]);
+  controller.abort();
+  held.resolve();
+  await joined;
+  assertEquals(sink.projectSeeds?.([]), undefined);
+  assertEquals(witnessed, [true, false]);
+});

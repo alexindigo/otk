@@ -4,10 +4,11 @@ import {
   createEntityStateStore,
   type EntityStateStore,
 } from "./entity-state.ts";
-import { entityKey, FailureCause } from "@otk/protocol";
+import { entityKey, FailureCause, inboxSnapshotRecord } from "@otk/protocol";
 import type {
   AcknowledgedSessions,
   AcknowledgeScope,
+  EntityState,
   InboxBaseline,
   InboxOp,
   InboxSnapshot,
@@ -20,6 +21,7 @@ import type {
   RpcParams,
   RpcResult,
   ServerFrame,
+  TaskOpenWitness,
   TaskRecord,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
@@ -45,6 +47,42 @@ function inboxRecords<T>(
     Object.entries(incoming),
     ([key]) => key,
   ));
+}
+
+/** Keep keyed updates cheap; take the canonical order only when serializing. */
+function serializableInbox(snapshot: InboxSnapshot): InboxSnapshot {
+  return Object.defineProperty(snapshot, "toJSON", {
+    value: () => {
+      const ordered = { ...snapshot };
+      const record = <T>(values: Record<string, T>) =>
+        inboxSnapshotRecord(Object.entries(values));
+      ordered.seen = record(snapshot.seen);
+      ordered.finishes = record(snapshot.finishes);
+      if (snapshot.entities) ordered.entities = record(snapshot.entities);
+      if (snapshot.summaries) ordered.summaries = record(snapshot.summaries);
+      if (snapshot.supervision) {
+        ordered.supervision = record(snapshot.supervision);
+      }
+      return ordered;
+    },
+  });
+}
+
+/** The interactive receipt advances the selected turn, not the work list
+ * whose helper rows and termination actions publish together on Inbox credit. */
+function withCreditedWorkList(
+  selected: EntityState | null,
+  credited: EntityState | null | undefined,
+): EntityState | null {
+  const liveWork = credited?.evidence?.liveWork;
+  if (!selected?.evidence || selected.evidence.liveWork === liveWork) {
+    return selected;
+  }
+  const { liveWork: _selectedList, ...evidence } = selected.evidence;
+  return {
+    ...selected,
+    evidence: { ...evidence, ...(liveWork && { liveWork }) },
+  };
 }
 
 /** Wait for the consumer's authoritative replica, not merely the write receipt. */
@@ -181,7 +219,9 @@ export function projectHierarchy<
     const row = node.project;
     const main = row.topology?.canonicalRoot;
     const worktree = !!main && main !== row.directory;
-    const displayName = checkoutLabel(row.directory, {
+    // Use the name already resolved by the project projection, including an
+    // acknowledged rename whose authoritative summary is still in flight.
+    const displayName = row.displayName ?? checkoutLabel(row.directory, {
       presentation: row.summary?.presentation,
       topology: row.topology,
     });
@@ -401,6 +441,7 @@ export interface InboxModel {
     sessionID: string,
     opened: boolean,
     title?: string,
+    task?: TaskOpenWitness,
   ): Promise<boolean>;
   promote(session: TabSession, options?: RequestOptions): Promise<TaskRecord>;
   openProject(directory: string): Promise<void>;
@@ -440,13 +481,13 @@ export function createInbox(
   // publishes a dependency clock; deferred binding cannot govern reduced facts.
   const current: InboxState = {
     ready: false,
-    inbox: {
+    inbox: serializableInbox({
       projects: [],
       tasks: [],
       seen: {},
       finishes: {},
       pathTemplates: [],
-    },
+    }),
   };
   const clock = factory({ revision: 0 });
   const taskAnswers = new Map<string, TaskRecord[]>();
@@ -515,15 +556,20 @@ export function createInbox(
     }
     return marks;
   };
-  const settle = (id: string, tag: Pick<ClientIntent, "clientID" | "key">) => {
+  const settle = (
+    id: string,
+    tag: Pick<ClientIntent, "clientID" | "key">,
+    applied = true,
+  ) => {
     const changes = choices.get(id);
     if (!changes) return false;
     const at = changes.findIndex(({ intent }) =>
       intent.clientID === tag.clientID && intent.key === tag.key
     );
     if (at < 0) return false;
-    // Serialized writes make any earlier overlay obsolete when this one ends.
-    changes.splice(0, at + 1);
+    // An applied write supersedes earlier choices. A no-op only retires itself.
+    if (applied) changes.splice(0, at + 1);
+    else changes.splice(at, 1);
     if (!changes.length) choices.delete(id);
     return true;
   };
@@ -564,11 +610,13 @@ export function createInbox(
     string,
     {
       revision: number;
-      value: NonNullable<InboxSnapshot["entities"]>[string] | null;
+      value: EntityState | null;
+      selected?: true;
     }
   >();
   const entityVersions = new Map<string, number>();
   let baselineEntityVersion = -1;
+  let selectedGeneration: string | undefined;
   function paintEntity(
     key: string,
     value: NonNullable<InboxSnapshot["entities"]>[string] | null,
@@ -581,6 +629,7 @@ export function createInbox(
     return true;
   }
   let summaryRevision = 0;
+  let settlementGeneration: string | undefined;
   let settlementRevision = 0;
   let observedSummary: { generation: string; revision: number } | undefined;
   let recoveryController: AbortController | undefined;
@@ -590,6 +639,13 @@ export function createInbox(
   const publish = (changes: InboxChanges) => {
     for (const listener of listeners) listener(changes);
   };
+  function setDiscoveryFailure(
+    inbox: InboxSnapshot,
+    failure: InboxSnapshot["discoveryFailure"],
+  ): void {
+    if (failure === undefined) delete inbox.discoveryFailure;
+    else inbox.discoveryFailure = failure;
+  }
   const baseline = (value: InboxBaseline) => {
     if ((value.epoch ?? 0) < (currentEpoch?.() ?? 0)) return;
     if (generation !== undefined && value.generation !== generation) return;
@@ -598,14 +654,19 @@ export function createInbox(
         (value.summaryRevision ?? 0) < summaryRevision)
     ) return;
     const previous = current.inbox, ready = current.ready, scope = taskScope;
-    if (generation !== value.generation) settlementRevision = 0;
+    if (selectedGeneration && selectedGeneration !== value.generation) {
+      entityReceipts.clear();
+    }
+    selectedGeneration = value.generation;
+    if (settlementGeneration !== value.generation) settlementRevision = 0;
+    settlementGeneration = value.generation;
     generation = value.generation;
     revision = value.revision;
     taskRevision = value.taskRevision ?? -1;
     baselineEntityVersion = value.entityRevision ?? -1;
     entityVersions.clear();
     summaryRevision = value.summaryRevision ?? 0;
-    current.inbox = {
+    const next: InboxSnapshot = {
       ...value.inbox,
       projects: reconcileKeyed(current.inbox.projects, [
         ...value.inbox.projects,
@@ -632,13 +693,22 @@ export function createInbox(
         ? { entities: inboxRecords(previous.entities, value.inbox.entities) }
         : {}),
     };
+    setDiscoveryFailure(next, next.discoveryFailure);
+    current.inbox = serializableInbox(next);
     for (const [id, receipt] of taskReceipts) {
       if (receipt.revision <= taskRevision) taskReceipts.delete(id);
       else paintTask(receipt.task);
     }
     for (const [key, receipt] of entityReceipts) {
       if (receipt.revision <= baselineEntityVersion) entityReceipts.delete(key);
-      else paintEntity(key, receipt.value);
+      else {
+        paintEntity(
+          key,
+          receipt.selected
+            ? withCreditedWorkList(receipt.value, next.entities?.[key])
+            : receipt.value,
+        );
+      }
     }
     const equal = equalRecordContent(previous, current.inbox);
     if (equal) current.inbox = previous;
@@ -774,7 +844,7 @@ export function createInbox(
           equalRecordContent(draft.discoveryFailure, op.failure)
         ) return false;
         draft.discovered = op.directories;
-        draft.discoveryFailure = op.failure;
+        setDiscoveryFailure(draft, op.failure);
         break;
     }
     return true;
@@ -796,23 +866,65 @@ export function createInbox(
     apply(current.inbox, { op: "task.upsert", task });
     return true;
   };
+  const paintEntityReceipt = (
+    key: string,
+    value: EntityState | null,
+    revision: number,
+    selected?: true,
+  ): boolean => {
+    if (
+      revision <= Math.max(
+        baselineEntityVersion,
+        entityVersions.get(key) ?? -1,
+        entityReceipts.get(key)?.revision ?? -1,
+      )
+    ) return false;
+    entityReceipts.set(key, { revision, value, selected });
+    return paintEntity(
+      key,
+      selected
+        ? withCreditedWorkList(value, current.inbox.entities?.[key])
+        : value,
+    );
+  };
+  const selectedEntity = (
+    frame: Extract<ServerFrame, { t: "inbox.selectedEntity" }>,
+  ): void => {
+    if (
+      frame.epoch !== currentEpoch?.() ||
+      (generation ?? selectedGeneration ?? frame.generation) !==
+        frame.generation
+    ) return;
+    selectedGeneration = frame.generation;
+    const key = entityKey("session", frame.sessionID);
+    const changed = paintEntityReceipt(
+      key,
+      frame.value,
+      frame.entityRevision,
+      true,
+    );
+    if (changed) {
+      advance();
+      entityStates.observe([key], "historical");
+      publish({
+        baseline: false,
+        entities: [key],
+        projects: [],
+        sessions: [],
+        tasks: false,
+        discovery: false,
+      });
+    }
+  };
   return {
     taskProjection(facts) {
       if (facts.generation !== generation) return false;
       let changed = false;
       const entities: string[] = [];
       for (const { key, value } of facts.entities) {
-        if (
-          facts.entityRevision <=
-            Math.max(
-              baselineEntityVersion,
-              entityVersions.get(key) ?? -1,
-              entityReceipts.get(key)?.revision ?? -1,
-            )
-        ) continue;
-        const updated = paintEntity(key, value);
-        entityReceipts.set(key, { revision: facts.entityRevision, value });
-        if (updated) entities.push(key);
+        if (paintEntityReceipt(key, value, facts.entityRevision)) {
+          entities.push(key);
+        }
       }
       for (const task of facts.tasks) {
         if (
@@ -856,9 +968,9 @@ export function createInbox(
     state,
     entities: entityStates,
     openedMarks,
-    setOpened(sessionID, opened, title) {
+    setOpened(sessionID, opened, title, task) {
       const intent = rpc.intent?.();
-      const params = { sessionID, opened };
+      const params = { sessionID, opened, ...(opened && task && { task }) };
       if (!intent) return rpc.call("sessions.opened", params);
       const choice: Choice = {
         intent,
@@ -875,8 +987,10 @@ export function createInbox(
               target: { sessionID, ...(title ? { label: title } : {}) },
             },
           });
-          // Recovered receipts take the same path as live results.
-          choice.saved = true;
+          // A stale positive intent has no publication to wait for. Recovered
+          // receipts take the same path as live results.
+          if (opened && result === false) settle(sessionID, intent, false);
+          else choice.saved = true;
           advance();
           return result;
         } catch (error) {
@@ -920,11 +1034,15 @@ export function createInbox(
         entityReceipts.clear();
         entityVersions.clear();
         baselineEntityVersion = -1;
+        selectedGeneration = undefined;
         summaryRevision = 0;
+        settlementGeneration = undefined;
         settlementRevision = 0;
         recovering = undefined;
         observed = undefined;
         observedSummary = undefined;
+      } else if (frame.t === "inbox.selectedEntity") {
+        selectedEntity(frame);
       } else if (frame.t === "inbox.snapshot") {
         baseline(frame);
         if (
@@ -935,7 +1053,7 @@ export function createInbox(
           recoveryController?.abort();
         }
       } else if (frame.t === "inbox.opened") {
-        if (frame.generation !== generation) return;
+        if (generation !== undefined && frame.generation !== generation) return;
         let changed = false;
         for (const { sessionID, request } of frame.echoes) {
           changed = settle(sessionID, request) || changed;
@@ -951,9 +1069,11 @@ export function createInbox(
         });
       } else if (frame.t === "inbox.settlement") {
         if (
-          frame.generation !== generation ||
+          settlementGeneration !== undefined &&
+            frame.generation !== settlementGeneration ||
           frame.revision <= settlementRevision
         ) return;
+        settlementGeneration = frame.generation;
         settlementRevision = frame.revision;
         publish({
           baseline: false,
@@ -1029,7 +1149,19 @@ export function createInbox(
               ? entityKey(op.value.kind, op.value.id)
               : op.key;
             const stamp = frame.entityRevision ?? -1;
-            if ((entityReceipts.get(key)?.revision ?? -1) > stamp) continue;
+            const receipt = entityReceipts.get(key);
+            if (receipt && receipt.revision > stamp) {
+              if (
+                receipt.selected && paintEntity(
+                  key,
+                  withCreditedWorkList(
+                    receipt.value,
+                    op.op === "entity.upsert" ? op.value : null,
+                  ),
+                )
+              ) content.push(op);
+              continue;
+            }
             entityReceipts.delete(key);
             entityVersions.set(key, stamp);
             refreshEntityLink = entityStates.isStale;

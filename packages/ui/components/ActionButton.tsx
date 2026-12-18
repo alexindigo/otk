@@ -7,7 +7,7 @@ import {
   Show,
 } from "solid-js";
 import { dynamic } from "@solidjs/web";
-import type { ActionControl, ActionOutcome } from "@otk/client";
+import type { ActionControl, ActionFeedback } from "@otk/client";
 import { useOperationReporter } from "../keyboard/context.tsx";
 import ChromeMeta from "./ChromeMeta.tsx";
 import { nativeAttributes } from "./native-attributes.ts";
@@ -66,7 +66,7 @@ export default function ActionButton(
     children: Element;
     onShown?(): void;
     /** Compact surfaces can place feedback in their existing feedback region. */
-    onFeedback?(outcome: Exclude<ActionOutcome, { kind: "shown" }>): void;
+    onFeedback?(outcome: ActionFeedback): void;
   },
 ): Element {
   const hints = commandHints(useCommandPorts());
@@ -142,8 +142,10 @@ export default function ActionButton(
     const result = action ? action.run() : props.action.run();
     void result.then((result) => {
       if (result.kind === "shown") props.onShown?.();
-      else if (props.onFeedback) props.onFeedback(result);
-      else report(result.feedback);
+      else if ("feedback" in result) {
+        if (props.onFeedback) props.onFeedback(result);
+        else report(result.feedback);
+      }
     }, report).finally(() => {
       if (trackPending) setPending(false);
     });

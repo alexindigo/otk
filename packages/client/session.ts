@@ -66,6 +66,16 @@ export function hashFor(selection: Selection): string {
     selection.rootID ? encodeURIComponent(selection.rootID) + "/" : ""
   }${encodeURIComponent(selection.sessionID)}`;
 }
+
+/** Ancestry can change the route; only the server and session name the pane. */
+export function sameSessionIdentity(
+  shown: Selection | undefined,
+  requested: Selection,
+): boolean {
+  return shown?.sidecarId === requested.sidecarId &&
+    shown.sessionID === requested.sessionID;
+}
+
 export type SessionState =
   & Pick<
     TranscriptState,

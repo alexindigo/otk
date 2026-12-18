@@ -14,6 +14,7 @@ import {
   type SessionActions,
   sessionFactMetadata,
   sessionShells,
+  surfaceRequest,
   terminalBoxFor,
 } from "@otk/client";
 import {
@@ -23,6 +24,7 @@ import {
   instanceLabel,
   type PermissionRequest,
   type Preferences,
+  type QuestionRequest,
 } from "@otk/protocol";
 import { createMemo } from "solid-js";
 import type { SessionPorts } from "../registries/session.tsx";
@@ -52,23 +54,25 @@ export function sessionPorts(o: {
     void session.state.content;
     return connection.attention.permissions(target.sessionID, entry, true);
   }, (listener) => connection.attention.subscribe(listener));
+  const transport = () => resources.connected(target.sidecarId);
+  const ready = ({ sessionID }: { sessionID: string }) =>
+    resources.linked(target.sidecarId, sessionID);
   const visiblePermission = (request: PermissionRequest) =>
-    permissionVisible(
-      entities(),
-      request.sessionID,
-      request.id,
-      !resources.linked(target.sidecarId, request.sessionID) &&
-        connection.attention.draft("permission", request.id)
-        ? "cached-draft"
-        : "fresh",
-    );
+    permissionVisible(entities(), request.sessionID, request.id);
   const emptyDock = {};
   const permissionDock = createMemo((previous?: {
     request?: PermissionRequest;
     held?: PermissionRequest;
   }): { request?: PermissionRequest; held?: PermissionRequest } => {
     const request = oldestPermission(
-      permissions().filter(visiblePermission),
+      surfaceRequest(
+        permissions(),
+        previous?.request,
+        transport(),
+        ready,
+        visiblePermission,
+        ({ id }) => connection.attention.draft("permission", id) !== undefined,
+      ),
       target.sessionID,
       entry,
     );
@@ -92,6 +96,23 @@ export function sessionPorts(o: {
     }
     return emptyDock;
   });
+  const pendingQuestions = bindRequestResponse(() => {
+    void session.state.content;
+    return connection.attention.questions(target.sessionID, entry, true);
+  }, (listener) => connection.attention.subscribe(listener));
+  const questions = createMemo((previous: QuestionRequest[] = []) =>
+    surfaceRequest(
+      pendingQuestions(),
+      previous[0],
+      transport(),
+      ready,
+      (request) =>
+        connection.attention.get("question", request.id)?.form?.fresh === false
+          ? undefined
+          : true,
+      ({ id }) => connection.attention.draft("question", id) !== undefined,
+    )
+  );
   const liveWork = createLiveWork({
     items: () => [
       ...(entityLiveWork(entities(), sessionKey) ?? []).flatMap((item) =>
@@ -139,6 +160,7 @@ export function sessionPorts(o: {
     rpc,
     connectionKey: () => resources.connectionKey(target.sidecarId),
     connected: () => resources.linked(target.sidecarId, target.sessionID),
+    requestConnected: transport,
     onToolCompleted: (listener) => session.onToolCompleted(target, listener),
     modelCatalog: session.models,
     directoryCatalog: session.directoryCatalog,
@@ -220,14 +242,7 @@ export function sessionPorts(o: {
     },
     permissionVisible: visiblePermission,
     permissionDock,
-    questions: () => {
-      void session.state.content;
-      return connection.attention.questions(
-        target.sessionID,
-        (id) => resources.entry(target.sidecarId, id),
-        true,
-      );
-    },
+    questions,
     forms: () =>
       resources.forms(target.sidecarId).filter((f) =>
         !connection.attention.get("form", f.id)?.dismissed &&

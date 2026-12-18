@@ -5,7 +5,7 @@ import {
   type EntityStateStore,
   type Feedback,
 } from "@otk/client";
-import { Show } from "solid-js";
+import { For, Show } from "solid-js";
 import { NativeQuestionDismiss } from "./RequestDismiss.tsx";
 import Takeover from "./surface/Takeover.tsx";
 import ActionButton from "./ActionButton.tsx";
@@ -16,7 +16,8 @@ export default function CollapsedTakeover(props: {
   entities?: EntityStateStore;
   feedback?: Feedback;
   dismissDisabled?: boolean;
-  onShow(): void;
+  resolvedAbsent?: { input: string[] };
+  onShow?(): void;
   onDismiss?(): void;
 }) {
   function heading() {
@@ -42,14 +43,28 @@ export default function CollapsedTakeover(props: {
     <Takeover
       request={props.request}
       heading={heading}
-      responseFeedback={props.feedback}
+      responseFeedback={props.resolvedAbsent
+        ? {
+          kind: "info",
+          text: "This request ended before your answer reached opencode.",
+        }
+        : props.feedback}
+      description={props.resolvedAbsent?.input.length
+        ? () => (
+          <For each={props.resolvedAbsent?.input}>
+            {(text) => <div>{text}</div>}
+          </For>
+        )
+        : undefined}
       collapsed={{
-        label: `Pending ${attentionRequestKind(props.request)}`,
-        controls: (
+        label: props.resolvedAbsent
+          ? "Resolved request"
+          : `Pending ${attentionRequestKind(props.request)}`,
+        controls: props.resolvedAbsent ? undefined : (
           <>
             <ActionButton
               class="otk-pill"
-              action={requestControl(() => props.onShow())}
+              action={requestControl(() => props.onShow?.())}
               tooltip="Pending request - show its response controls."
             >
               Show

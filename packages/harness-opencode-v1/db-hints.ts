@@ -84,9 +84,16 @@ export function sessionProjection(db: DatabaseSync): string {
 /** Bounded positive terminal inventory, never bodies or unfinished candidates. */
 export function terminalSessions(
   db: DatabaseSync,
-  after: string,
+  after: string | readonly string[],
   limit: number,
 ): SessionMetadata[] {
+  const scan = typeof after === "string";
+  const source = scan
+    ? "session s WHERE s.id>?"
+    : "json_each(?) wanted CROSS JOIN session s ON s.id=wanted.value WHERE 1";
+  const parameter = scan
+    ? after ? ids.decode(after) : ""
+    : JSON.stringify([...new Set(after.map(ids.decode))]);
   return db.prepare(
     `SELECT selected.*, (SELECT count(*) FROM (SELECT 1 ${
       terminalRows("selected")
@@ -94,10 +101,10 @@ export function terminalSessions(
        AND (${terminalClock})=selected.terminal LIMIT 2)) AS terminal_matches
      FROM (SELECT ${sessionProjection(db)},${outcomeProjection("s")},${
       latest("s", "m.id")
-    } AS run_id FROM session s WHERE s.id>? AND ${
+    } AS run_id FROM ${source} AND ${
       latest("s", terminalClock)
     }>0 ORDER BY s.id LIMIT ?) selected`,
-  ).all(after ? ids.decode(after) : "", limit).map((row) => ({
+  ).all(parameter, limit).map((row) => ({
     ...nativeMetadata(row),
     activity: {
       terminal: Number(row.terminal),

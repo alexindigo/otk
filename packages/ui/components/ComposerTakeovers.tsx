@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  absentReplyText,
   attentionRequestKind,
   META_SEPARATOR,
   requestRefusal,
@@ -70,6 +71,11 @@ export default function ComposerTakeovers(
       row,
     ) => ({ ...row })) ?? [];
   }, (listener) => session.requests?.subscribe(listener) ?? (() => {}));
+  const absent = bindRequestResponse(
+    () =>
+      session.requests?.absentReplies(session.sessionID(), session.entry) ?? [],
+    (listener) => session.requests?.subscribe(listener) ?? (() => {}),
+  );
   function showRequest(kind: import("@otk/client").RequestKind, id: string) {
     session.requests?.show(kind, id);
   }
@@ -210,6 +216,19 @@ export default function ComposerTakeovers(
           <ContentSlot content={!active() ? props.notice : undefined} />
         </ScrollRegion>
         <div class="otk-composer-reopen">
+          <For each={absent()} keyed={(row) => row.id}>
+            {(row) => (
+              <Show when={row().permission ?? row().question}>
+                {(request) => (
+                  <CollapsedTakeover
+                    request={request()}
+                    entities={entities()}
+                    resolvedAbsent={{ input: absentReplyText(row()) }}
+                  />
+                )}
+              </Show>
+            )}
+          </For>
           <For each={hidden()} keyed={(row) => row.id}>
             {(row) => (
               <Show when={collapsedRequest(row())}>

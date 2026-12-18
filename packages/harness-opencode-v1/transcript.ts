@@ -163,7 +163,11 @@ export class Transcript {
         input: PrefetchInput,
         signal: AbortSignal,
       ): Promise<PrefetchPage>;
-      raw(id: string, signal?: AbortSignal): Promise<Session>;
+      raw(
+        id: string,
+        signal?: AbortSignal,
+        foreground?: boolean,
+      ): Promise<Session>;
       info(raw: Session, signal?: AbortSignal): Promise<ContentSession>;
       /** Current observations are not cached with the native/revert baseline. */
       errorState?(id: string): SessionErrorState;
@@ -172,8 +176,13 @@ export class Transcript {
         turns: readonly string[],
         signal: AbortSignal,
         cutoff?: string,
-        boundary?: import("@otk/harness").DigestBoundary,
+        foreground?: boolean,
       ): Promise<TranscriptMetadata>;
+      requestCoverage?(
+        id: string,
+        priority: "attention" | "background",
+        boundary: import("@otk/harness").DigestBoundary,
+      ): void;
       decorate(
         message: Message,
         raw: NativeMessage,
@@ -339,7 +348,11 @@ export class Transcript {
     if (id === undefined) this.#baselines.clear();
     else this.#baselines.delete(id);
   }
-  async #read(id: string, signal: AbortSignal): Promise<Baseline> {
+  async #read(
+    id: string,
+    signal: AbortSignal,
+    foreground = false,
+  ): Promise<Baseline> {
     signal.throwIfAborted();
     const existing = this.#baselines.get(id);
     if (existing) return existing;
@@ -356,7 +369,7 @@ export class Transcript {
       };
       this.#opening.set(id, owner);
       owner.promise = Promise.resolve().then(() =>
-        this.options.raw(id, controller.signal)
+        this.options.raw(id, controller.signal, foreground)
       ).then((raw) => {
         controller.signal.throwIfAborted();
         if (ids.encode(raw.id) !== id) {
@@ -449,12 +462,13 @@ export class Transcript {
     before?: string,
     signal = new AbortController().signal,
     publish?: (page: MessagePage) => void,
+    foreground = false,
   ): Promise<MessagePage> {
     return readTranscriptPage(
       this.options.publication.replay,
       id,
       signal,
-      () => this.#page(id, before, signal, publish),
+      () => this.#page(id, before, signal, publish, false, foreground),
     );
   }
   snapshot(
@@ -557,6 +571,7 @@ export class Transcript {
     signal = new AbortController().signal,
     publish?: (page: MessagePage) => void,
     snapshot = false,
+    foreground = false,
   ): Promise<MessagePage> {
     ids.decode(id);
     signal.throwIfAborted();
@@ -583,7 +598,7 @@ export class Transcript {
     }
     const capture = replay.capture(id);
     try {
-      baseline ??= await this.#read(id, signal);
+      baseline ??= await this.#read(id, signal, foreground);
       const owner = baseline;
       signal = AbortSignal.any([signal, owner.controller.signal]);
       const boundary = owner.raw.revert?.messageID;
@@ -592,7 +607,13 @@ export class Transcript {
       let upper = token?.retained;
       let metadata: TranscriptMetadata | undefined;
       if (!token && cutoff) {
-        metadata = await this.options.metadata?.(id, [], signal, cutoff);
+        metadata = await this.options.metadata?.(
+          id,
+          [],
+          signal,
+          cutoff,
+          foreground,
+        );
         const created = metadata?.cutoffCreated ??
           (await reader.get(id, cutoff, signal, owner.raw.directory)).info.time
             .created;
@@ -618,6 +639,7 @@ export class Transcript {
         native,
         owner.raw.directory,
         signal,
+        foreground,
       );
       signal.throwIfAborted();
       let items = await Promise.all(
@@ -711,24 +733,12 @@ export class Transcript {
       const acquireMetadata = async (invalidated = false) => {
         if (cached?.metadata && !invalidated) return;
         if (this.options.metadata) {
-          const oldest = page.items.reduce<NativeMessage | undefined>(
-            (oldest, row) =>
-              !oldest || row.info.time.created < oldest.info.time.created ||
-                row.info.time.created === oldest.info.time.created &&
-                  row.info.id < oldest.info.id
-                ? row
-                : oldest,
-            undefined,
-          );
           metadata = await this.options.metadata(
             id,
             turns,
             signal,
             cutoff,
-            oldest && {
-              messageID: oldest.info.id,
-              created: oldest.info.time.created,
-            },
+            foreground,
           );
         } else if (snapshot) {
           metadata = { boundaries: [] };
@@ -747,6 +757,7 @@ export class Transcript {
               continuation,
               owner.raw.directory,
               signal,
+              foreground,
             );
             const row = scan.items.findLast(({ info, parts }) =>
               isPrompt(info, parts) && (!cutoff || info.id < cutoff)
@@ -759,9 +770,7 @@ export class Transcript {
           }
         }
       };
-      // A complete clocked body page can paint while scalar coverage advances.
-      // Standalone callers retain their single fully coordinated response.
-      if (!publish) await acquireMetadata();
+      await acquireMetadata();
       const session = snapshot
         ? mapSession(owner.raw)
         : await this.#info(owner);
@@ -863,7 +872,7 @@ export class Transcript {
           event.op === "message.upsert" && event.message.role === "user" &&
           this.options.metadata
         ) {
-          // A content header is not the worker's latest selection authority:
+          // A content header is not the latest native selection authority:
           // native handoffs can carry that selection under another identity.
           selectionChanged = true;
         }
@@ -888,7 +897,7 @@ export class Transcript {
           );
         }
       }
-      if (!publish && selectionChanged) {
+      if (selectionChanged) {
         await acquireMetadata(true);
         signal.throwIfAborted();
         if (
@@ -947,30 +956,6 @@ export class Transcript {
           }]),
         ),
       };
-      if (publish) {
-        signal.throwIfAborted();
-        publish(result);
-        await acquireMetadata(selectionChanged);
-        signal.throwIfAborted();
-        if (
-          owner !== this.#baselines.get(id) ||
-          owner.epoch !== replay.clock(id).epoch
-        ) {
-          throw new HarnessError(
-            "cursor-stale",
-            "Message baseline was replaced",
-          );
-        }
-        result.prompt = metadata?.prompt;
-        if (metadata?.questionTurns?.length) {
-          result.questionTurns = metadata.questionTurns;
-        }
-        for (const [turnID, turn] of Object.entries(result.turns)) {
-          turn.boundary = metadata?.boundaries.find((b) =>
-            b.turnID === turnID
-          ) ?? turn.boundary;
-        }
-      }
       owner.prompt = result.prompt;
       if (result.questionTurns?.length) {
         (owner.questionWatch ??= new QuestionTurnWatch()).seed(
@@ -979,6 +964,22 @@ export class Transcript {
         );
       }
       owner.promptReady = true;
+      publish?.(result);
+      if (
+        this.options.requestCoverage && page.items.length && !signal.aborted
+      ) {
+        const oldest = page.items.reduce((a, b) =>
+          a.info.time.created < b.info.time.created ||
+            a.info.time.created === b.info.time.created && a.info.id < b.info.id
+            ? a
+            : b
+        ).info;
+        this.options.requestCoverage(
+          id,
+          foreground ? "attention" : "background",
+          { messageID: oldest.id, created: oldest.time.created },
+        );
+      }
       this.#next(id, owner, page.next);
       return result;
     } finally {

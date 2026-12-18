@@ -9,6 +9,7 @@ import {
   reached,
   refused,
   type ServerContinuity,
+  upgradeSpent,
   welcomed,
 } from "../server-continuity.ts";
 
@@ -136,4 +137,38 @@ Deno.test("only the page's own server upgrades in place, once per target", () =>
   };
   assertEquals(claimUpgrade(broken, "n", "j", claims), true);
   assertEquals(claimUpgrade(broken, "n", "j", claims), false);
+});
+
+Deno.test("reading whether an upgrade was spent never spends it", () => {
+  const items = new Map<string, string>();
+  const storage = {
+    getItem: (key: string) => items.get(key) ?? null,
+    setItem: (key: string, value: string) => void items.set(key, value),
+  };
+  const claims = new Set<string>();
+  assertEquals(upgradeSpent(storage, "n", "assets:b2", claims), false);
+  assertEquals(upgradeSpent(storage, "n", "assets:b2", claims), false);
+  assertEquals(claimUpgrade(storage, "n", "assets:b2", claims), true);
+  assertEquals(upgradeSpent(storage, "n", "assets:b2", claims), true);
+  assertEquals(upgradeSpent(storage, "n", "assets:b3", claims), false);
+  // Storage that refuses writes keeps the claim for this page.
+  const readOnly = {
+    getItem: () => null,
+    setItem() {
+      throw new Error("denied");
+    },
+  };
+  assertEquals(claimUpgrade(readOnly, "m", "k", claims), true);
+  assertEquals(upgradeSpent(readOnly, "m", "k", claims), true);
+  const broken = {
+    getItem: () => {
+      throw new Error("denied");
+    },
+  };
+  assertEquals(upgradeSpent(broken, "o", "j", claims), false);
+  assertEquals(
+    claimUpgrade({ ...broken, setItem() {} }, "o", "j", claims),
+    true,
+  );
+  assertEquals(upgradeSpent(broken, "o", "j", claims), true);
 });

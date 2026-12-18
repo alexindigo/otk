@@ -65,13 +65,14 @@ test("native bootstrap completion is distinct from versioned connection invalida
     invalidate: (value: unknown) => events.push({ kind: "invalidated", value }),
   };
   await adapter.core.start(sink);
-  await waitFor(() => events.some((e) => e.kind === "connected"), Boolean);
+  await waitFor(() => events.some((e) => e.kind === "bootstrap"), Boolean);
   assertEquals(events.filter((e) => e.kind === "bootstrap").length, 1);
+  const complete = events.findIndex((e) => e.kind === "bootstrap");
+  const connected = events.findIndex((e) => e.kind === "connected");
+  assert(connected >= 0 && connected < complete);
   const before = events.filter((e) => e.kind === "invalidated");
   assertEquals(before.length, 1);
-  assert(
-    events.indexOf(before[0]) < events.findIndex((e) => e.kind === "bootstrap"),
-  );
+  assert(events.indexOf(before[0]) < complete);
   send("server.instance.disposed");
   await waitFor(
     () => events.filter((e) => e.kind === "bootstrap").length,

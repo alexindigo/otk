@@ -105,6 +105,8 @@ export * from "./auth.ts";
 export * from "./discovery.ts";
 export * from "./public-defaults.ts";
 export * from "./connection.ts";
+/** Test entry for peers that need to consume the browser's Inbox protocol. */
+export { InboxReceiver } from "./inbox-delivery.ts";
 export * from "./rpc.ts";
 export * from "./task-images.ts";
 export * from "./state.ts";

@@ -107,6 +107,9 @@ export class Attention {
     const affected = new Set(this.descendants(id));
     const before = new Map([...affected].map((id) => [id, this.#path(id)]));
     mutate();
+    this.#moved(affected, before);
+  }
+  #moved(affected: Set<string>, before: Map<string, string[]>): void {
     const changes = new Map<string, Partial<IndexEntry["attention"]>>();
     for (const current of affected) {
       const counts = this.#direct.get(current);
@@ -158,9 +161,7 @@ export class Attention {
     });
   }
   remove(id: string): void {
-    this.#move(id, () => {
-      this.erase(id);
-    });
+    this.#move(id, () => this.erase(id));
   }
   /** Explicit deletion, unlike index-window eviction, ends direct ownership. */
   dispose(id: string, retain = false): void {

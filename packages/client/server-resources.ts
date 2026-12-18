@@ -416,6 +416,7 @@ export function createServerResources(o: {
   const shellLayout = createShellLayout({
     factory,
     storage: o.layoutStorage,
+    principal: () => sidecars.connection(LOCAL_SIDECAR).principal,
     checkStorage: () => sidecars.connection(LOCAL_SIDECAR).requests,
     failed: o.reportOperation && ((cause, retry, field) => {
       const tree = field.startsWith("tree:") || field.startsWith("project:") ||
@@ -733,16 +734,21 @@ export function createServerResources(o: {
       if (!stopped) sendView();
     });
   };
+  const sentScopes = new Map<string, { payload: string }>();
   const sendScope = (
     id: string,
     value: { directory?: string; sessions: string[] },
   ) => {
-    const connection = sidecars.connection(id);
-    if (attached(id) && declares(id, "digests")) {
-      void connection.rpc.call("digests.scope", value).catch(
-        o.error ?? console.warn,
-      );
-    }
+    if (!attached(id) || !declares(id, "digests")) return;
+    const sent = { payload: JSON.stringify(value) };
+    if (sentScopes.get(id)?.payload === sent.payload) return;
+    sentScopes.set(id, sent);
+    void sidecars.connection(id).rpc.call("digests.scope", value).catch(
+      (error) => {
+        if (sentScopes.get(id) === sent) sentScopes.delete(id);
+        (o.error ?? console.warn)(error);
+      },
+    );
   };
   const live = () => {
     if (stopped) throw new Error("Server resources are stopped");
@@ -1065,6 +1071,9 @@ export function createServerResources(o: {
       directory: base.directory,
       directories: base.directories,
       context: [...context.values()],
+      get membershipPending() {
+        return inbox(p.sidecarId).projectTasks(base.directory) === undefined;
+      },
       get entries() {
         return base.entries;
       },
@@ -1170,6 +1179,7 @@ export function createServerResources(o: {
   );
   const receive = (id: string, frame: ServerFrame): boolean => {
     if (stopped) return false;
+    if (frame.t === "welcome") sentScopes.delete(id);
     if (frame.t === "signing" || frame.t === "welcome") {
       signing(id).receive(frame);
     }
@@ -1279,6 +1289,9 @@ export function createServerResources(o: {
     (id, target) => programs(id).profile(target),
   );
   const stopLinks = sidecars.subscribe(() => {
+    for (const id of sentScopes.keys()) {
+      if (!attached(id)) sentScopes.delete(id);
+    }
     // Reconnection alone cannot revive old evidence. Accepted entity changes
     // or a baseline make the replica fresh again in observeChanges above.
     for (const [id, model] of inboxes) {
@@ -1900,6 +1913,7 @@ export function createServerResources(o: {
     },
     add: (url, label) => sidecars.add(url, label),
     remove(id) {
+      sentScopes.delete(id);
       signingReplicas.get(id)?.stop();
       signingReplicas.delete(id);
       programReplicas.get(id)?.stop();

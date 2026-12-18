@@ -120,6 +120,10 @@ export class DigestNativeDb {
     this.observe?.("supervision-terminals");
     return terminalSessions(this.db, after, limit);
   }
+  terminalsByID(keys: readonly string[]): SessionMetadata[] {
+    this.observe?.("supervision-terminals-keyed");
+    return terminalSessions(this.db, keys, keys.length);
+  }
   catalog(after: string, limit: number): SessionMetadata[] {
     this.observe?.("catalog");
     return this.db.prepare(
