@@ -212,7 +212,6 @@
   background: var(--otk-surface);
   outline: 1px solid var(--otk-border);
   outline-offset: -1px;
-  border-start-start-radius: 0;
 }
 button:is(:hover, :focus-visible) > .otk-fold-card-surface,
 .otk-fold-card-surface.is-open:not(.is-stacked) {

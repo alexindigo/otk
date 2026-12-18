@@ -46,14 +46,11 @@
 .otk-turn-path-fold-badges {
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: var(--space-1);
+  gap: var(--space-2);
 }
 .otk-turn-path-fold-badge {
   flex: none;
   gap: var(--space-1);
-  padding-inline: var(--space-1);
-  border-radius: var(--radius-control);
-  background: var(--otk-hover);
   white-space: nowrap;
 }
 @container (inline-size < 570px) {

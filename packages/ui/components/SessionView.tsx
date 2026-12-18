@@ -38,7 +38,9 @@ import {
 } from "./turn-path.ts";
 import {
   projectSilentTurnFolds,
+  resolveTranscriptAnchor,
   silentTurnFoldRowKeys,
+  silentTurnOwnUsage,
 } from "./turn-path-collapse.ts";
 import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
@@ -93,7 +95,6 @@ import {
   type TranscriptReply,
   unseenSessionFinish,
 } from "@otk/client";
-import { derivedValue } from "@otk/protocol";
 import {
   followViewport,
   sourceViewport,
@@ -407,14 +408,7 @@ export default function SessionView(props: {
       groups: recordGroups().groups,
       replies: projection().repliesByID,
       work: replyWork,
-      usage: (reply) => {
-        const usage = derivedValue(sessionResult(props.entry, reply.message));
-        const timing = usage?.timing;
-        return {
-          cost: usage?.cost ?? undefined,
-          durationMs: timing?.state === "known" ? timing.workingMs : undefined,
-        };
-      },
+      usage: silentTurnOwnUsage,
       recovery: (reply) => !!recovery(reply),
       confirmationID: props.rollback
         ? props.presentation.confirmationMessageID()
@@ -1025,7 +1019,12 @@ export default function SessionView(props: {
       setGeometry(undefined);
     });
     onSettled(() => {
-      const anchor = props.transcript?.interaction.anchor();
+      const storedAnchor = props.transcript?.interaction.anchor();
+      const anchor = storedAnchor && {
+        ...storedAnchor,
+        key: silentTurns().members.get(storedAnchor.key)?.fold.key ??
+          storedAnchor.key,
+      };
       const retained = anchor && !gapKey(anchor.key) &&
         displayKeys().includes(anchor.key) &&
         (!anchor.messageID || hasRecord(anchor.messageID));
@@ -1307,15 +1306,13 @@ export default function SessionView(props: {
                                         }
                                         if (position.anchor) {
                                           props.transcript?.interaction.anchor(
-                                            {
-                                              ...position.anchor,
-                                              messageID: rowMessageIDs(
-                                                silentTurns().folds.get(
-                                                  position.anchor.key,
-                                                )?.turns[0].rowKeys[0] ??
-                                                  position.anchor.key,
-                                              )[0],
-                                            },
+                                            resolveTranscriptAnchor(
+                                              position.anchor,
+                                              silentTurns().folds.get(
+                                                position.anchor.key,
+                                              ),
+                                              rowMessageIDs,
+                                            ),
                                           );
                                         }
                                       }}

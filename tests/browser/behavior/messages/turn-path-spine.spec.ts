@@ -2,8 +2,11 @@
 import type {
   AssistantMessage,
   ContentClock,
+  IndexEntry,
+  IndexOp,
   Message,
   ToolCall,
+  UsageSummary,
 } from "@otk/protocol";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -253,6 +256,218 @@ test("messages.turn-path-silent-fold-discloses-one-turn-at-a-time", {
   await expect(page.locator('[data-message="unfolded-failed"]')).toBeVisible();
   await expect(page.locator('[data-message="unfolded-running"]')).toBeVisible();
   await expect(fold).toHaveCount(1);
+});
+
+test("messages.turn-path-silent-fold-own-usage-and-bare-badges", {
+  tag: ["@messages"],
+}, async ({ state, page }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const socket = await wire(page);
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Split silent reply usage",
+  });
+  await state.product("prefs.set", { key: "showCost", value: true });
+  await openSession(state, page, session.id, {
+    leftCollapsed: false,
+    rightCollapsed: true,
+  });
+  const seed = "The visible start of the shared turn.";
+  await state.queue([seed]);
+  await prompt(page, "Start the shared turn.");
+  await settledNativeReply(state, session.id, seed);
+  await expect(page.getByText(seed, { exact: true })).toBeVisible();
+  await expect(page.locator(".otk-response-progress")).toHaveCount(0);
+  const replyTo = await page.locator('[data-role="user"]').last()
+    .getAttribute("data-message");
+  const clock = socket.received.slice().reverse().find((frame) =>
+    frame.t === "content" && frame.sessionID === session.id && frame.clock
+  )?.clock as ContentClock | undefined;
+  if (!replyTo || !clock) throw new Error("Missing seed turn or content clock");
+  let seq = clock.seq;
+  function upsert(message: Message) {
+    socket.fault({
+      t: "content",
+      sessionID: session.id,
+      clock: { ...clock, seq: ++seq },
+      event: { op: "message.upsert", message },
+    });
+  }
+  const base = Date.now() + 10_000;
+  const tokens = {
+    input: 1,
+    output: 1,
+    reasoning: 0,
+    cache: { read: 0, write: 0 },
+  };
+  for (let index = 1; index <= 5; index++) {
+    const id = `split-fold-${index}`;
+    const created = base + index * 1000;
+    upsert({
+      id: `${id}:permission`,
+      sessionID: session.id,
+      role: "context",
+      time: { created: created - 100 },
+      parts: [{
+        kind: "external",
+        id: `${id}:grant`,
+        name: "fixture/permission",
+        activity: {
+          kindLabel: "Permission",
+          summary: {
+            kind: "permission",
+            noun: "permission",
+            plural: "permissions",
+          },
+          title: "Permission once",
+          layout: "row",
+          category: "record",
+          tone: "normal",
+          state: {
+            key: "once",
+            label: "once",
+            facts: { active: false, terminal: true },
+          },
+        },
+      }],
+    });
+    upsert({
+      id,
+      sessionID: session.id,
+      role: "assistant",
+      replyTo,
+      agent: "build",
+      model: { provider: "fixture", model: "scripted" },
+      time: { created, completed: created + index * 200 },
+      tokens,
+      cost: index * 0.05,
+      interrupted: false,
+      parts: [{
+        kind: "tool",
+        id: `${id}:part`,
+        call: {
+          tool: "read",
+          callID: `${id}:read`,
+          status: "completed",
+          path: `${state.directory}/${id}.txt`,
+          loaded: [],
+          time: { start: created, end: created + 100 },
+        },
+      }],
+    });
+  }
+  upsert({
+    id: "split-fold-tail",
+    sessionID: session.id,
+    role: "assistant",
+    agent: "build",
+    model: { provider: "fixture", model: "scripted" },
+    time: { created: base + 8000, completed: base + 8100 },
+    tokens,
+    cost: 0,
+    interrupted: false,
+    parts: [{
+      kind: "text",
+      id: "split-fold-tail:text",
+      synthetic: false,
+      blocks: [{
+        b: "paragraph",
+        inline: [{ i: "text", text: "After the fold." }],
+      }],
+    }],
+  });
+  await expect(page.getByText("After the fold.", { exact: true }))
+    .toBeVisible();
+  const outer = page.locator(".otk-turn-path-fold").getByRole("button", {
+    name: /^5 silent turns/,
+  });
+  await expect(outer).toBeVisible();
+
+  // The six replies in this fixture share one cumulative digest. The five
+  // rows in the fold have $0.75 / 3s of their own work altogether.
+  socket.hold((frame) =>
+    frame.t === "index.snapshot" || frame.t === "index.patch"
+  );
+  const indexFrames = socket.received.filter((frame) =>
+    frame.t === "index.snapshot" || frame.t === "index.patch"
+  );
+  const lastIndex = indexFrames.at(-1);
+  if (!lastIndex) throw new Error("Missing session index");
+  const digestRevision = Math.max(
+    0,
+    ...indexFrames.flatMap((frame) =>
+      frame.t === "index.snapshot"
+        ? (frame.entries as IndexEntry[]).flatMap((entry) =>
+          entry.id === session.id ? [entry.digest.revision] : []
+        )
+        : (frame.ops as IndexOp[]).flatMap((op) =>
+          op.op === "digest" && op.id === session.id
+            ? [op.revision]
+            : op.op === "upsert" && op.entry.id === session.id
+            ? [op.entry.digest.revision]
+            : []
+        )
+    ),
+  ) + 1;
+  const total: UsageSummary = {
+    calls: 6,
+    cost: 1.25,
+    tokens,
+    timing: {
+      state: "known",
+      start: base,
+      end: base + 7500,
+      workingMs: 7500,
+    },
+    contextPeak: 1,
+  };
+  socket.fault({
+    t: "index.patch",
+    rev: Number(lastIndex.rev) + 1,
+    ops: [{
+      op: "digest",
+      id: session.id,
+      revision: digestRevision,
+      summary: { state: "ready", revision: digestRevision },
+      turns: {
+        upsert: {
+          [replyTo]: {
+            state: "known",
+            final: true,
+            witness: { source: "fixture", revision: 1 },
+            value: total,
+          },
+        },
+        remove: [],
+      },
+      deleted: null,
+    }] satisfies IndexOp[],
+  });
+
+  await expect.soft(outer).toContainText("$0.75");
+  await expect.soft(outer.locator("time")).toHaveAttribute("datetime", "PT3S");
+  const badge = outer.getByRole("img", { name: "5 tool stops" });
+  await expect(badge).toHaveText("x 5");
+  const badgePaint = await badge.evaluate((element) => {
+    const style = getComputedStyle(element);
+    return [
+      style.backgroundColor,
+      style.paddingInlineStart,
+      style.borderRadius,
+    ];
+  });
+  expect.soft(badgePaint).toEqual(["rgba(0, 0, 0, 0)", "0px", "0px"]);
+  const corners = await outer.locator(".otk-fold-card-surface.is-stacked")
+    .evaluate((element) => {
+      const style = getComputedStyle(element);
+      return [
+        style.borderTopLeftRadius,
+        style.borderTopRightRadius,
+        style.borderBottomLeftRadius,
+        style.borderBottomRightRadius,
+      ];
+    });
+  expect(corners[1]).not.toBe("0px");
+  expect.soft(corners).toEqual(Array(4).fill(corners[1]));
 });
 
 test("messages.turn-path-spine-geometry-and-interactions", {

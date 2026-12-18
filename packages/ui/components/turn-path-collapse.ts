@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ActivityGroup, TranscriptReply } from "@otk/client";
-import { countLabel } from "@otk/client";
+import type {
+  ActivityGroup,
+  TranscriptAnchor,
+  TranscriptReply,
+  WindowAnchor,
+} from "@otk/client";
+import { countLabel, segmentDuration } from "@otk/client";
 import { isAssistantTerminal } from "@otk/protocol";
 import {
   projectIntervalStops,
@@ -84,6 +89,30 @@ interface UsageFacts {
   cost?: number;
 }
 
+export function silentTurnOwnUsage(reply: TranscriptReply): UsageFacts {
+  let durationMs: number | undefined;
+  for (const { time } of reply.segments) {
+    const duration = segmentDuration({
+      start: time?.created,
+      end: time?.completed,
+    });
+    if (duration !== undefined) durationMs = (durationMs ?? 0) + duration;
+  }
+  const { message } = reply;
+  if (message.role !== "assistant") return { durationMs };
+  // Segments carry time but no cost. The reply header is local to this split
+  // run; the digest keyed by replyTo belongs to the whole user turn.
+  return {
+    durationMs: durationMs ?? segmentDuration({
+      start: message.time.created,
+      end: message.time.completed,
+    }),
+    cost: message.cost !== null && Number.isFinite(message.cost)
+      ? message.cost
+      : undefined,
+  };
+}
+
 export interface SilentTurn extends UsageFacts {
   key: string;
   rowKeys: readonly string[];
@@ -103,6 +132,22 @@ export interface SilentTurnFold extends UsageFacts {
 
 export function silentTurnFoldRowKeys(fold: SilentTurnFold): string[] {
   return fold.turns.flatMap(({ rowKeys }) => rowKeys);
+}
+
+export function resolveTranscriptAnchor(
+  anchor: WindowAnchor,
+  fold: SilentTurnFold | undefined,
+  rowMessageIDs: (key: string) => readonly string[],
+): TranscriptAnchor | null {
+  if (fold) {
+    for (const key of silentTurnFoldRowKeys(fold)) {
+      const [messageID] = rowMessageIDs(key);
+      if (messageID) return { ...anchor, key, messageID };
+    }
+    return null;
+  }
+  if (anchor.key.startsWith("silent-turns:")) return null;
+  return { ...anchor, messageID: rowMessageIDs(anchor.key)[0] };
 }
 
 interface FoldMember {
