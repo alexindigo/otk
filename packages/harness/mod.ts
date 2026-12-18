@@ -50,3 +50,4 @@ export * from "./turn-timing.ts";
 export * from "./question-turns.ts";
 export * from "./external-tool-signins.ts";
 export * from "./external-tool-commands.ts";
+export * from "./sign-in-recognizer.ts";

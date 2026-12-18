@@ -34,6 +34,7 @@ const interactiveReads: ReadonlySet<string> = new Set<RpcMethod>([
   "signing.state",
   "providers.list",
   "providers.status",
+  "providers.guided",
   "providers.tools",
   "providers.tool.refresh",
   "agents.list",

@@ -400,3 +400,29 @@ Deno.test("launch reserves signingIn per tool, blocks concurrent launch and sign
   assertEquals(closed, 1);
   assertEquals(owner.launch("test")?.argv, ["fixture"]);
 });
+
+Deno.test("recognizer exposes optional tool prompt recognizer and undefined for unknown tools", () => {
+  const recognizer = () => ({ kind: "starting" as const });
+  const owner = new ExternalToolSignIns(
+    [
+      {
+        id: "guided-tool",
+        name: "Guided",
+        description: "Guided tool",
+        probe: () => Promise.resolve("signed-out"),
+        recognize: recognizer,
+      },
+      {
+        id: "plain-tool",
+        name: "Plain",
+        description: "Plain tool",
+        probe: () => Promise.resolve("signed-out"),
+      },
+    ],
+    () => 1,
+    () => {},
+  );
+  assertEquals(owner.recognizer("guided-tool"), recognizer);
+  assertEquals(owner.recognizer("plain-tool"), undefined);
+  assertEquals(owner.recognizer("missing"), undefined);
+});

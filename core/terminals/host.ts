@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isAbsolute, join } from "@std/path";
+import { decodeBase64, encodeBase64 } from "@std/encoding/base64";
 import type { SignInTerminal, SignInTerminalLaunch } from "@otk/protocol";
 import { embeddedPtyBinary, resolvePtyBinary } from "./binary.ts";
 import {
@@ -39,9 +40,10 @@ export class TerminalRejected extends Error {
 async function sendRequest(
   daemon: PtyDaemon,
   request: Request,
+  signal?: AbortSignal,
 ): Promise<Response> {
   try {
-    return await daemon.request(request);
+    return await daemon.request(request, signal);
   } catch (cause) {
     if (cause instanceof DaemonNotSentError) {
       throw new TerminalRejected("terminal-unavailable", cause);
@@ -294,6 +296,7 @@ export class TerminalHost {
   async waitSignInExit(
     terminal: SignInTerminal,
     signal: AbortSignal,
+    onOutput?: (bytes: Uint8Array) => void,
   ): Promise<SignInExitOutcome> {
     const lease = this.#signIns.get(terminal.token);
     if (!lease || lease.terminal !== terminal || !lease.daemon.alive) {
@@ -325,18 +328,22 @@ export class TerminalHost {
           ? { reason: "closed", exitCode: null }
           : { reason: "disconnected", exitCode: null };
       }
-      if (first.kind === "json") {
+      if (first.kind === "output") {
+        onOutput?.(first.bytes);
+      } else if (first.kind === "json") {
         if (first.value.type === "error") {
           return { reason: "disconnected", exitCode: null };
         }
-        if (
-          first.value.type === "attached" &&
-          first.value.process.lifecycle.status === "exited"
-        ) {
-          return {
-            reason: "exited",
-            exitCode: first.value.process.lifecycle.exit_code,
-          };
+        if (first.value.type === "attached") {
+          if (onOutput && first.value.replay_base64) {
+            onOutput(decodeBase64(first.value.replay_base64));
+          }
+          if (first.value.process.lifecycle.status === "exited") {
+            return {
+              reason: "exited",
+              exitCode: first.value.process.lifecycle.exit_code,
+            };
+          }
         }
         if (first.value.type === "exited") {
           return { reason: "exited", exitCode: first.value.exit_code };
@@ -348,6 +355,10 @@ export class TerminalHost {
           return signal.aborted
             ? { reason: "closed", exitCode: null }
             : { reason: "disconnected", exitCode: null };
+        }
+        if (frame.kind === "output") {
+          onOutput?.(frame.bytes);
+          continue;
         }
         if (frame.kind === "json" && frame.value.type === "exited") {
           return { reason: "exited", exitCode: frame.value.exit_code };
@@ -365,6 +376,31 @@ export class TerminalHost {
       signal.removeEventListener("abort", release);
       lease.daemon.release(conn);
     }
+  }
+  async writeSignInInput(
+    terminal: SignInTerminal,
+    text: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const lease = this.#signIns.get(terminal.token);
+    if (
+      !lease || lease.terminal !== terminal || !lease.daemon.alive ||
+      !lease.current()
+    ) {
+      throw new TerminalRejected("terminal-unavailable");
+    }
+    await sendRequest(
+      lease.daemon,
+      {
+        op: "input",
+        id: Number(terminal.id),
+        attachment_id: `signin-input-${terminal.token}`,
+        cols: 80,
+        rows: 24,
+        data_base64: encodeBase64(new TextEncoder().encode(text)),
+      },
+      signal,
+    );
   }
   async closeSignIn(terminal: SignInTerminal): Promise<void> {
     const lease = this.#signIns.get(terminal.token);
