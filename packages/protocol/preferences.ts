@@ -54,6 +54,7 @@ export {
   type ShellLayout,
   type ShellLayoutCommit,
   type ShellLayoutCommits,
+  type ShellLayoutContinuity,
   type ShellLayoutField,
   treeLayoutKey,
 } from "./preferences/layout.ts";

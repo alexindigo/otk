@@ -1,6 +1,42 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { latestTerminal, type TerminalEvidence } from "../supervision.ts";
+import {
+  enrichHistoricalTerminal,
+  historicalTerminalDelta,
+  latestTerminal,
+  type TerminalEvidence,
+} from "../supervision.ts";
+
+Deno.test("history fills missing evidence without reversing a keyed verdict", function preserveKeyedTerminalVerdict() {
+  const history = {
+    terminal: 10,
+    runID: "run",
+    legacyAcknowledgement: { terminal: 10, runID: "run" },
+  };
+  const ambiguity = { ...history, legacyAcknowledgement: null };
+  assertEquals(
+    enrichHistoricalTerminal(ambiguity, history).legacyAcknowledgement,
+    null,
+  );
+  assertEquals(historicalTerminalDelta(ambiguity, history), undefined);
+  assertEquals(
+    historicalTerminalDelta(undefined, history)?.legacyAcknowledgement,
+    history.legacyAcknowledgement,
+  );
+  assertEquals(
+    enrichHistoricalTerminal(undefined, history).legacyAcknowledgement,
+    history.legacyAcknowledgement,
+  );
+  assertEquals(
+    enrichHistoricalTerminal(ambiguity, { ...history, runID: "other" }).runID,
+    "run",
+  );
+  assertEquals(
+    enrichHistoricalTerminal(ambiguity, { terminal: 11, runID: "successor" })
+      .terminal,
+    11,
+  );
+});
 
 Deno.test("terminal evidence keeps a live witness across repeated history enrichment", () => {
   const live: TerminalEvidence = { terminal: 10, terminalOrigin: "live" };

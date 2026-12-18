@@ -7,6 +7,7 @@ import {
   sessionAncestors,
   type SessionMetadata,
 } from "@otk/protocol";
+import { assertServingTurn } from "./serving-turn.ts";
 
 type CatalogMerge = (
   entry: SessionMetadata,
@@ -31,6 +32,11 @@ export type SessionIndexView = Omit<SessionIndex, "turnLoader" | "retainTurns">;
 export class SessionIndex {
   publicationPacket(apply: () => void): void {
     apply();
+  }
+  /** A bounded startup packet may share one durable admission in core. */
+  startupPacket(apply: () => void): void {
+    assertServingTurn();
+    this.publicationPacket(apply);
   }
   #topologyListeners = new Set<(id: string, parentID?: string) => void>();
   observeTopology(

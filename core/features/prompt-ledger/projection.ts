@@ -28,7 +28,7 @@ export interface ProjectionFacts {
  * native pending item where the adapter can cancel it. */
 export function ledgerRecallable(
   state: LedgerState,
-  facts: Pick<ProjectionFacts, "idle" | "delivery">,
+  facts: { idle: boolean; delivery: Pick<PromptDeliveryCapability, "recall"> },
 ): boolean {
   return ledgerLocal(state) ||
     state.phase === "settled" && state.result === "failed" ||

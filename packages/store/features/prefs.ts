@@ -3,6 +3,9 @@ import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 import { Changes } from "../changes.ts";
 
+// Not in the registry or public snapshots. Updated only with a layout commit.
+const layoutContinuityKey = "@otk/shell-layout-continuity";
+
 /** Read one retired value for an upgrade, without registering or rewriting it. */
 export function readRetiredPreference(
   connection: OtkDb["connection"],
@@ -56,14 +59,26 @@ export class Prefs<P extends object> extends Changes<P> {
     }
     return prefs;
   }
+  readLayoutContinuity(): unknown {
+    const row = this.db.connection.prepare(
+      "SELECT value FROM prefs WHERE key = ?",
+    ).get(layoutContinuityKey);
+    return typeof row?.value === "string" ? JSON.parse(row.value) : undefined;
+  }
+  writeLayoutContinuity(value: object, tx: StoreWrite): void {
+    this.db.write(() => this.#upsert(layoutContinuityKey, value), tx);
+  }
+  #upsert(key: string, value: unknown): void {
+    this.db.connection.prepare(
+      "INSERT INTO prefs(key,value,updated) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated=excluded.updated",
+    ).run(key, JSON.stringify(value), Date.now());
+  }
   set(key: unknown, value: unknown, tx?: StoreWrite): P {
     return this.db.write((scope) => {
       if (!this.options.validate(key, value)) {
         throw this.options.invalid();
       }
-      this.db.connection.prepare(
-        "INSERT INTO prefs(key,value,updated) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated=excluded.updated",
-      ).run(key, JSON.stringify(value), Date.now());
+      this.#upsert(key, value);
       const prefs = this.get();
       this.changed(prefs, scope);
       return prefs;

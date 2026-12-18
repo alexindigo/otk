@@ -2,10 +2,13 @@
 import type { QuestionRequest } from "../content.ts";
 import type { OperationContext } from "../requests.ts";
 export interface QuestionsCapability {
+  pendingReply?: import("../pending-reply.ts").PendingReplyPort;
   listQuestions(
     sessionID: string,
     signal?: AbortSignal,
   ): Promise<QuestionRequest[]>;
+  /** Live inventory evidence for the exact question about to be answered. */
+  currentQuestion?(requestID: string, signal?: AbortSignal): Promise<boolean>;
   answerQuestion(
     requestID: string,
     answers?: string[][],

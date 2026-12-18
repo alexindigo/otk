@@ -10,7 +10,7 @@ import {
   type EntityState,
   HELPER_LAMP_ORDER,
   HELPER_LAMP_STATE,
-  type HelperDisposition,
+  type HierarchySession,
   type IndexMetadata,
   projectPlacement,
   type ProjectStatus,
@@ -23,6 +23,18 @@ import {
   type TaskHelpers,
 } from "@otk/protocol";
 import type { SessionInputs, SessionSupervision } from "./supervision.ts";
+import {
+  AncestorActivity,
+  emptyLiveWork,
+  equalCounts,
+  type LiveWork,
+} from "./ancestor-activity.ts";
+import {
+  type TaskHelperEvidence,
+  taskHelperEvidence,
+  type TaskHelperGroups,
+  TaskHelperRoster,
+} from "./task-helpers.ts";
 import type { TerminalTracking } from "../terminals/tracking.ts";
 
 export const PERMISSION_GRACE_MS = 2000;
@@ -73,6 +85,8 @@ const systemClock: EntityClock = {
 
 /** Session family facts the owner borrows; it never scans the catalog. */
 export interface EntityFamily {
+  /** The ancestry owner may know scalar identities before index publication. */
+  hierarchy?: { identity(id: string): HierarchySession | undefined };
   requestID?(
     session: string,
     kind: "permission" | "question",
@@ -92,6 +106,47 @@ function own(state: ProjectStatus, unseen: boolean): EntityCounts {
     unseen: unseen ? 1 : 0,
   };
 }
+
+/** The roster orders keyed evidence; the entity owner alone assigns lamps. */
+function helperResult(groups: TaskHelperGroups): TaskHelpers {
+  const { running, needsYou, finished, opened } = groups;
+  const lamps: NonNullable<TaskHelpers["lamps"]>["groups"] = {
+    running: { state: running.length ? HELPER_LAMP_STATE.running : "none" },
+    needsYou: {
+      state: needsYou.length ? HELPER_LAMP_STATE.needsYou : "none",
+    },
+    finished: {
+      state: finished.length ? HELPER_LAMP_STATE.finished : "none",
+    },
+    ...(opened.length ? { opened: { state: HELPER_LAMP_STATE.opened } } : {}),
+  };
+  return {
+    counts: {
+      running: running.length,
+      needsYou: needsYou.length,
+      finished: finished.length,
+      ...(opened.length ? { opened: opened.length } : {}),
+    },
+    lamps: {
+      all: {
+        state: rollupStatus(
+          lamps.running.state,
+          lamps.needsYou.state,
+          lamps.finished.state,
+        ),
+      },
+      groups: lamps,
+    },
+    ids: HELPER_LAMP_ORDER.flatMap((kind) => groups[kind].map(({ id }) => id)),
+  };
+}
+
+const emptyTaskHelpers = helperResult({
+  running: [],
+  needsYou: [],
+  finished: [],
+  opened: [],
+});
 
 /** Members of an aggregate by state; graced counts members blocked only by a
  * permission, and requests holds those permissions' identities, so an
@@ -115,6 +170,10 @@ interface TaskAssignment {
   key: string;
   ownerDirectory?: string;
 }
+type AssignmentIdentity = Pick<
+  HierarchySession,
+  "directory" | "parentID" | "taskCreateMarker"
+>;
 function tally(): Tally {
   return {
     counts: own("none", false),
@@ -168,8 +227,16 @@ export class EntityStates {
   #states = new Map<string, EntityState>();
   /** Own counts of each live session, for its ancestors' descendant evidence. */
   #own = new Map<string, EntityCounts>();
-  /** Last published parent, so a moved or removed session updates its old family. */
-  #parents = new Map<string, string>();
+  #restoredFinishes = new Map<string, string>();
+  #ancestorActivity = new AncestorActivity(
+    (id) => this.family.ancestors(id),
+    (id) => this.#own.get(id),
+    own("none", false),
+  );
+  #sessionWork = new Map<
+    string,
+    { own: LiveWork; helpers: LiveWork; all: LiveWork }
+  >();
   /** Sessions whose only blocker is a permission, with those requests. */
   #graced = new Map<string, readonly string[]>();
   /** Placement from ProjectSummaries, independent of task ancestry (D84). */
@@ -193,12 +260,20 @@ export class EntityStates {
   #archiveLeaves = new Map<string, Set<string>>();
   /** D69/D70: one partition over native ancestry, independent of all views. */
   #assignments = new Map<string, TaskAssignment>();
+  /** Last observed ancestry inputs, including ancestors without an EntityState. */
+  #assignmentIdentities = new Map<string, AssignmentIdentity>();
+  /** A row blocked on ancestry waits only on the first missing edge endpoint. */
+  #assignmentBlocker = new Map<string, string>();
+  #assignmentWaiters = new Map<string, Set<string>>();
   /** Only currently running helpers, indexed by their explicit task owner. */
   #runningHelpers = new Map<string, Set<string>>();
   #discoveredOf = new Map<string, string>();
   #discoveredRoots = new Map<string, Map<string, DiscoveredRoot>>();
-  #members = new Map<string, Set<string>>();
+  #members = new Map<string, Map<string, number>>();
+  #taskJoinOrder = 0;
   #taskTallies = new Map<string, Tally>();
+  #helperEvidence = new Map<string, TaskHelperEvidence>();
+  #taskRosters = new Map<string, TaskHelperRoster>();
   #global = tally();
   /** S22: received OTK operations by target session. */
   #operations = new Map<string, "blocked">();
@@ -223,6 +298,11 @@ export class EntityStates {
   ) {}
   get(key: string): EntityState | undefined {
     return this.#states.get(key);
+  }
+  /** The same public request identities the session lamp and dock consume. */
+  releasedPermissions(id: string): readonly { id: string }[] {
+    return this.get(entityKey("session", id))?.evidence?.requests
+      ?.permissions ?? [];
   }
   /** Selected composer scope: borrow the own work and the assigned task roster.
    * No sibling enumeration or fanout to every session when a helper changes. */
@@ -259,7 +339,9 @@ export class EntityStates {
     }
     this.#states.clear();
     this.#own.clear();
-    this.#parents.clear();
+    this.#restoredFinishes.clear();
+    this.#ancestorActivity.clear();
+    this.#sessionWork.clear();
     this.#graced.clear();
     // ProjectSummaries retains structural placements across user generations.
     this.#listed.clear();
@@ -275,11 +357,17 @@ export class EntityStates {
     this.#archiveOf.clear();
     this.#archiveLeaves.clear();
     this.#assignments.clear();
+    this.#assignmentIdentities.clear();
+    this.#assignmentBlocker.clear();
+    this.#assignmentWaiters.clear();
     this.#runningHelpers.clear();
     this.#discoveredOf.clear();
     this.#discoveredRoots.clear();
     this.#members.clear();
+    this.#taskJoinOrder = 0;
     this.#taskTallies.clear();
+    this.#helperEvidence.clear();
+    this.#taskRosters.clear();
     this.#global = tally();
     this.#operations.clear();
     this.#checkoutOperations.clear();
@@ -311,11 +399,13 @@ export class EntityStates {
       return [];
     }
     const now = this.clock.now();
+    const eligible = new Set(input?.fresh ? selected : []);
     const due = input?.fresh
       ? new Map(
-        input.keys.map((
+        [...eligible].map((id) => [
           id,
-        ) => [id, previous?.due.get(id) ?? now + PERMISSION_GRACE_MS]),
+          previous?.due.get(id) ?? now + PERMISSION_GRACE_MS,
+        ]),
       )
       : previous?.due ?? new Map<string, number>();
     const active: string[] = [];
@@ -323,7 +413,7 @@ export class EntityStates {
     let next = Infinity;
     // V1 can retire its fresh inventory between requests. That retires all
     // interactive evidence, but not the separate display reservation.
-    for (const id of new Set(input?.fresh ? selected : [])) {
+    for (const id of eligible) {
       const at = due.get(id);
       if (at === undefined) continue;
       if (at <= through) active.push(id);
@@ -388,7 +478,9 @@ export class EntityStates {
     const dirty = new Set<string>(), projects = new Set<string>();
     for (const root of roots) {
       for (const id of this.family.descendants(root)) {
-        this.#assign(id, this.#contribution(id), dirty, projects);
+        if (this.#own.has(id)) {
+          this.#reassign(id, this.#contribution(id), dirty, projects);
+        }
       }
     }
     this.#refreshTasks(dirty, upserts, removals);
@@ -528,6 +620,10 @@ export class EntityStates {
     entry: IndexMetadata,
     acknowledged: number,
     retainedTerminal = 0,
+    observation?: {
+      acknowledged: number;
+      receive(verdict: ReturnType<SessionSupervision["session"]>): void;
+    },
   ): ReturnType<SessionSupervision["session"]> {
     const native = this.supervision.inputs(
       entry,
@@ -540,6 +636,15 @@ export class EntityStates {
     const inputs = { ...native, permissions };
     const operation = this.#operations.get(entry.id);
     const opened = this.openedByUser(entry.id);
+    if (observation) {
+      observation.receive(this.supervision.observeNative(
+        entry,
+        observation.acknowledged,
+        inputs,
+        operation,
+        opened !== undefined,
+      ));
+    }
     const verdict = this.supervision.session(
       entry,
       acknowledged,
@@ -550,25 +655,34 @@ export class EntityStates {
     );
     const upserts: EntityState[] = [], removals: string[] = [];
     const contribution = this.#contribution(entry.id);
-    const parent = this.#parents.get(entry.id);
-    const moved = parent !== entry.parentID;
     const admitted = !this.#own.has(entry.id);
-    const relocated =
-      this.taskOf(entry.id) === taskEntityID("session", entry.id) &&
-      this.#discoveredOf.get(entry.id) !== this.#discoveredScope(entry.id);
-    const previous = this.#states.get(entityKey("session", entry.id));
     const tasks = new Set<string>(), projects = new Set<string>();
-    if (moved) {
-      if (parent) this.#chain(parent, upserts);
-      if (entry.parentID) this.#parents.set(entry.id, entry.parentID);
-      else this.#parents.delete(entry.id);
-    }
-    if (entry.deleted) {
+    let helperChanged = false;
+    const counts = entry.deleted
+      ? undefined
+      : own(verdict.status, verdict.unseen === true);
+    const start = inputs.items.find((item) => item.kind === "execution")
+      ?.startedAt;
+    const ancestors = this.#ancestorActivity.update(
+      entry.id,
+      entry.parentID,
+      contribution.counts,
+      counts,
+      counts && inputs.work
+        ? {
+          id: entry.id,
+          kind: "helper",
+          label: "Helper",
+          title: entry.title ?? entry.id,
+          ...(start === undefined ? {} : { startedAt: start }),
+          state: verdict.status,
+        }
+        : undefined,
+    );
+    if (!counts) {
       this.#retire(entry.id, removals);
-      this.#ancestors(entry.id, upserts);
     } else {
       const state = verdict.status;
-      const counts = own(state, verdict.unseen === true);
       this.#own.set(entry.id, counts);
       const value = this.#session(
         entry,
@@ -585,39 +699,24 @@ export class EntityStates {
             .sort(),
         );
       } else this.#graced.delete(entry.id);
-      if (this.#set(value)) upserts.push(value);
-      // Helper title, live-work and retry evidence may change without a count
-      // change. Refresh only this family's ancestors, not the catalog.
-      this.#ancestors(entry.id, upserts);
+      if (this.#setSession(value)) upserts.push(value);
+      helperChanged = this.#recordTaskHelper(value, entry.timeCreated);
     }
-    if (admitted || moved || relocated || entry.deleted) {
-      for (
-        const id of new Set([entry.id, ...this.family.descendants(entry.id)])
-      ) {
-        this.#assign(
-          id,
-          id === entry.id ? contribution : this.#contribution(id),
-          tasks,
-          projects,
-        );
-      }
-    }
+    for (const id of ancestors) if (id !== entry.id) this.#refresh(id, upserts);
+    this.#sessionAssignment(entry, admitted, contribution, tasks, projects);
     const discovered = this.#discoveredOf.get(entry.id);
     if (discovered && this.#discoveredRoots.get(discovered)?.has(entry.id)) {
       this.#updateDiscoveredRoot(discovered, entry.id, tasks);
     }
-    const current = this.#states.get(entityKey("session", entry.id));
     const task = this.taskOf(entry.id);
-    if (
-      task && (
-        previous?.evidence?.helper !== current?.evidence?.helper ||
-        current?.evidence?.helper && (
-            previous?.evidence?.run?.startedAt !==
-              current.evidence.run?.startedAt ||
-            previous?.terminal !== current.terminal
-          )
-      )
-    ) tasks.add(task);
+    if (helperChanged && task) {
+      this.#updateTaskHelper(
+        task,
+        entry.id,
+        this.#members.get(task)?.get(entry.id),
+        tasks,
+      );
+    }
     this.#contribute(entry.id, contribution, tasks, projects, upserts);
     this.#refreshTasks(tasks, upserts, removals);
     this.#refreshHelperProjects(projects, upserts);
@@ -628,18 +727,18 @@ export class EntityStates {
   remove(id: string): void {
     const upserts: EntityState[] = [], removals: string[] = [];
     const contribution = this.#contribution(id);
-    const parent = this.#parents.get(id);
+    const ancestors = this.#ancestorActivity.update(
+      id,
+      undefined,
+      contribution.counts,
+      undefined,
+    );
     this.#retire(id, removals);
-    if (parent) this.#chain(parent, upserts);
+    for (const ancestor of ancestors) this.#refresh(ancestor, upserts);
     const tasks = new Set<string>(), projects = new Set<string>();
-    for (const member of new Set([id, ...this.family.descendants(id)])) {
-      this.#assign(
-        member,
-        member === id ? contribution : this.#contribution(member),
-        tasks,
-        projects,
-      );
-    }
+    const proved = this.#assignmentIdentities.delete(id);
+    this.#reassign(id, contribution, tasks, projects);
+    if (proved) this.#reassignDescendants(id, tasks, projects);
     this.#contribute(id, contribution, tasks, projects, upserts);
     this.#checkoutOf.delete(id);
     this.#refreshTasks(tasks, upserts, removals);
@@ -660,6 +759,123 @@ export class EntityStates {
   #discoveredScope(root: string): string | undefined {
     const directory = this.rootDirectory(root);
     return directory ? taskEntityID("discovered", directory) : undefined;
+  }
+  #assignmentIdentity(id: string): AssignmentIdentity | undefined {
+    return this.family.hierarchy
+      ? this.family.hierarchy.identity(id)
+      : this.family.getMetadata(id);
+  }
+
+  #sessionAssignment(
+    entry: IndexMetadata,
+    admitted: boolean,
+    contribution: Contribution,
+    tasks: Set<string>,
+    projects: Set<string>,
+  ): void {
+    const { id } = entry;
+    const previous = this.#assignmentIdentities.get(id);
+    const current = this.family.hierarchy?.identity(id) ?? entry;
+    const reparented = previous && previous.parentID !== current.parentID;
+    const task = this.taskOf(id);
+    const scoped = previous && !current.parentID &&
+      !task?.startsWith("task/") &&
+      (previous.directory !== current.directory ||
+        previous.taskCreateMarker !== current.taskCreateMarker ||
+        task === taskEntityID("session", id) &&
+          this.#discoveredOf.get(id) !== this.#discoveredScope(id));
+    const blocker = this.#assignmentBlocker.get(id);
+    // A keyed identity read can supply proof before its own index publication.
+    const resolved = blocker && this.#assignmentIdentity(blocker)
+      ? blocker
+      : undefined;
+    this.#rememberAssignmentIdentity(id, current);
+    if (entry.deleted ? !!task : admitted || reparented || scoped || resolved) {
+      this.#reassign(id, contribution, tasks, projects);
+    }
+    if (reparented || scoped) {
+      this.#reassignDescendants(id, tasks, projects);
+    }
+    // Catalog activity can arrive after hierarchy proof. Only members that
+    // actually recorded this missing identity need reconsidering on arrival.
+    this.#resolveAssignmentWaiters(id, tasks, projects);
+    if (resolved) this.#resolveAssignmentWaiters(resolved, tasks, projects);
+  }
+
+  #resolveAssignmentWaiters(
+    id: string,
+    tasks: Set<string>,
+    projects: Set<string>,
+  ): void {
+    const waiters = this.#assignmentWaiters.get(id);
+    if (!waiters) return;
+    for (const member of waiters) {
+      this.#reassign(member, this.#contribution(member), tasks, projects);
+    }
+  }
+
+  #reassignDescendants(
+    id: string,
+    tasks: Set<string>,
+    projects: Set<string>,
+  ): void {
+    for (const member of this.family.descendants(id)) {
+      if (member !== id && this.#own.has(member)) {
+        this.#reassign(member, this.#contribution(member), tasks, projects);
+      }
+    }
+  }
+
+  #reassign(
+    id: string,
+    contribution: Contribution,
+    tasks: Set<string>,
+    projects: Set<string>,
+  ): void {
+    this.#assign(id, contribution, tasks, projects);
+    const missing = this.#own.has(id) ? this.#missingAncestor(id) : undefined;
+    const before = this.#assignmentBlocker.get(id);
+    const blocker = this.taskOf(id) === `pending/${id}` ? missing : undefined;
+    if (before !== blocker) {
+      if (before) {
+        const waiters = this.#assignmentWaiters.get(before)!;
+        waiters.delete(id);
+        if (!waiters.size) this.#assignmentWaiters.delete(before);
+      }
+      if (blocker) {
+        const waiters = this.#assignmentWaiters.get(blocker) ??
+          new Set<string>();
+        waiters.add(id);
+        this.#assignmentWaiters.set(blocker, waiters);
+        this.#assignmentBlocker.set(id, blocker);
+      } else this.#assignmentBlocker.delete(id);
+    }
+  }
+
+  #missingAncestor(id: string): string | undefined {
+    const visited = new Set([id]);
+    const identity = this.family.hierarchy?.identity(id) ??
+      this.#assignmentIdentities.get(id);
+    let ancestor = identity?.parentID;
+    while (ancestor && !visited.has(ancestor)) {
+      const parent = this.#assignmentIdentity(ancestor);
+      if (!parent) return ancestor;
+      if (!this.#assignmentIdentities.has(ancestor)) {
+        this.#rememberAssignmentIdentity(ancestor, parent);
+      }
+      visited.add(ancestor);
+      ancestor = parent.parentID;
+    }
+    return undefined;
+  }
+
+  #rememberAssignmentIdentity(id: string, identity: AssignmentIdentity): void {
+    const { directory, parentID, taskCreateMarker } = identity;
+    this.#assignmentIdentities.set(id, {
+      directory,
+      parentID,
+      taskCreateMarker,
+    });
   }
   /** Move the existing contribution before applying any change in its value. */
   #assign(
@@ -739,11 +955,43 @@ export class EntityStates {
     sign: 1 | -1,
     dirty: Set<string>,
   ): void {
-    const members = this.#members.get(group) ?? new Set<string>();
-    if (sign > 0) members.add(id);
+    const members = this.#members.get(group) ?? new Map<string, number>();
+    const joined = sign > 0
+      ? members.get(id) ?? ++this.#taskJoinOrder
+      : undefined;
+    if (joined !== undefined) members.set(id, joined);
     else members.delete(id);
     this.#members.set(group, members);
+    if (!group.startsWith("discovered/")) {
+      this.#updateTaskHelper(group, id, joined, dirty);
+    }
     this.#delta(group, value, sign, dirty);
+  }
+
+  #recordTaskHelper(value: EntityState, timeCreated: number): boolean {
+    const before = this.#helperEvidence.get(value.id);
+    const after = taskHelperEvidence(before, value, timeCreated);
+    if (before === after) return false;
+    if (after) this.#helperEvidence.set(value.id, after);
+    else this.#helperEvidence.delete(value.id);
+    return true;
+  }
+
+  #updateTaskHelper(
+    task: string,
+    id: string,
+    joined: number | undefined,
+    dirty: Set<string>,
+  ): void {
+    const evidence = joined === undefined
+      ? undefined
+      : this.#helperEvidence.get(id);
+    let roster = this.#taskRosters.get(task);
+    if (!roster && evidence) {
+      roster = new TaskHelperRoster(emptyTaskHelpers, helperResult);
+      this.#taskRosters.set(task, roster);
+    }
+    if (roster?.update(id, evidence, joined)) dirty.add(task);
   }
 
   #removeDiscoveredRoot(group: string, id: string): void {
@@ -821,6 +1069,7 @@ export class EntityStates {
           if (discovered) this.#listingRevision++;
         }
         this.#taskTallies.delete(id);
+        this.#taskRosters.delete(id);
       } else {
         const value = this.#aggregate(
           "task",
@@ -836,7 +1085,11 @@ export class EntityStates {
             roster,
           };
           if (!this.#states.has(key)) this.#listingRevision++;
-        } else value.helpers = this.#taskHelpers(this.#members.get(id)!);
+        } else {
+          value.helpers = this.#taskRosters.get(id)?.result() ??
+            emptyTaskHelpers;
+          if (value.helpers === emptyTaskHelpers) this.#taskRosters.delete(id);
+        }
         if (this.#set(value)) upserts.push(value);
       }
     }
@@ -878,6 +1131,24 @@ export class EntityStates {
     const value = this.#aggregate("global", "global", this.#global, 0);
     if (this.#set(value)) upserts.push(value);
   }
+  /** Place durable unseen activity without constructing or admitting a row. */
+  restoredFinish(id: string, checkout?: string): readonly string[] {
+    const previous = this.#restoredFinishes.get(id);
+    if (previous === checkout) return [];
+    const contribution: Contribution = {
+      counts: own("finished", true),
+      dependencies: 0,
+      graced: 0,
+      requests: [],
+    };
+    if (previous !== undefined) this.#addCheckout(previous, contribution, -1);
+    if (checkout !== undefined) {
+      this.#restoredFinishes.set(id, checkout);
+      this.#addCheckout(checkout, contribution, 1);
+    } else this.#restoredFinishes.delete(id);
+    return [previous, checkout].filter((leaf) => leaf !== undefined);
+  }
+
   #addCheckout(checkout: string, value: Contribution, sign: 1 | -1): void {
     const total = this.#checkoutTallies.get(checkout) ?? tally();
     add(total, value, sign);
@@ -1108,74 +1379,11 @@ export class EntityStates {
     this.clock.clear(this.#permissions.get(id)?.wake?.timer);
     this.#permissions.delete(id);
     this.#own.delete(id);
-    this.#parents.delete(id);
+    this.#sessionWork.delete(id);
     this.#graced.delete(id);
+    this.#helperEvidence.delete(id);
     const key = entityKey("session", id);
     if (this.#states.delete(key)) removals.push(key);
-  }
-  #ancestors(id: string, upserts: EntityState[]): void {
-    for (const parent of this.family.ancestors(id)) {
-      this.#refresh(parent, upserts);
-    }
-  }
-
-  #taskHelpers(members: ReadonlySet<string>): TaskHelpers {
-    const groups: Record<HelperDisposition, EntityState[]> = {
-      running: [],
-      needsYou: [],
-      finished: [],
-      opened: [],
-    };
-    for (const id of members) {
-      const state = this.#states.get(entityKey("session", id));
-      const helper = state?.evidence?.helper;
-      if (helper) groups[helper].push(state);
-    }
-    const active = (a: EntityState, b: EntityState) =>
-      (a.evidence?.run?.startedAt ?? Infinity) -
-        (b.evidence?.run?.startedAt ?? Infinity) ||
-      (this.family.getMetadata(a.id)?.timeCreated ?? Infinity) -
-        (this.family.getMetadata(b.id)?.timeCreated ?? Infinity) ||
-      a.id.localeCompare(b.id);
-    const { running, needsYou, finished, opened } = groups;
-    const lamps: NonNullable<TaskHelpers["lamps"]>["groups"] = {
-      running: { state: running.length ? HELPER_LAMP_STATE.running : "none" },
-      needsYou: {
-        state: needsYou.length ? HELPER_LAMP_STATE.needsYou : "none",
-      },
-      finished: {
-        state: finished.length ? HELPER_LAMP_STATE.finished : "none",
-      },
-      ...(opened.length ? { opened: { state: HELPER_LAMP_STATE.opened } } : {}),
-    };
-    return {
-      counts: {
-        running: running.length,
-        needsYou: needsYou.length,
-        finished: finished.length,
-        ...(opened.length ? { opened: opened.length } : {}),
-      },
-      lamps: {
-        all: {
-          state: rollupStatus(
-            lamps.running.state,
-            lamps.needsYou.state,
-            lamps.finished.state,
-          ),
-        },
-        groups: lamps,
-      },
-      ids: HELPER_LAMP_ORDER.flatMap((kind) =>
-        groups[kind].sort(
-          kind === "finished"
-            ? (a, b) =>
-              (b.terminal ?? 0) - (a.terminal ?? 0) || a.id.localeCompare(b.id)
-            : kind === "opened"
-            ? (a, b) => a.id.localeCompare(b.id)
-            : active,
-        ).map(({ id }) => id)
-      ),
-    };
   }
   /** Undefined means the task is unknown; an empty roster is a valid no-op. */
   finishedHelpers(task: string): string[] | undefined {
@@ -1193,25 +1401,14 @@ export class EntityStates {
       !this.family.getMetadata(id)?.deleted
     );
   }
-  #chain(id: string, upserts: EntityState[]): void {
-    this.#refresh(id, upserts);
-    this.#ancestors(id, upserts);
-  }
   #refresh(id: string, upserts: EntityState[]): void {
     const current = this.#states.get(entityKey("session", id));
     if (!current?.evidence) return;
-    const descendants = this.#descendants(id);
-    const liveWork = [
-      ...(current.evidence.liveWork ?? []).filter((item) =>
-        item.kind !== "helper"
-      ),
-      ...this.#helpers(id),
-    ];
+    const descendants = this.#ancestorActivity.counts(id);
+    const liveWork = this.#work(id);
     if (
-      JSON.stringify(descendants) ===
-        JSON.stringify(current.evidence.descendants) &&
-      JSON.stringify(liveWork) ===
-        JSON.stringify(current.evidence.liveWork ?? [])
+      equalCounts(descendants, current.evidence.descendants) &&
+      liveWork === (current.evidence.liveWork ?? emptyLiveWork)
     ) return;
     const { liveWork: _previousWork, ...evidence } = current.evidence;
     const value = {
@@ -1225,39 +1422,28 @@ export class EntityStates {
     this.#states.set(entityKey("session", id), value);
     upserts.push(value);
   }
-  #descendants(id: string): EntityCounts {
-    const sum = own("none", false);
-    for (const child of this.family.descendants(id)) {
-      if (child === id) continue;
-      const counts = this.#own.get(child);
-      if (!counts) continue;
-      sum.blocked += counts.blocked;
-      sum.working += counts.working;
-      sum.finished += counts.finished;
-      sum.unseen += counts.unseen;
+  /** Own executions precede helpers. Only compare own work on an own row update. */
+  #work(id: string, next?: LiveWork): LiveWork {
+    const before = this.#sessionWork.get(id);
+    const previous = before?.own ?? emptyLiveWork;
+    const own = next?.length
+      ? JSON.stringify(next) === JSON.stringify(previous) ? previous : next
+      : next
+      ? emptyLiveWork
+      : previous;
+    const helpers = this.#ancestorActivity.helpers(id);
+    if (before?.own === own && before.helpers === helpers) return before.all;
+    if (!own.length && !helpers.length) {
+      this.#sessionWork.delete(id);
+      return emptyLiveWork;
     }
-    return sum;
-  }
-  #helpers(id: string): NonNullable<SessionEvidence["liveWork"]> {
-    return [...this.family.descendants(id)].flatMap((child) => {
-      if (child === id) return [];
-      const value = this.#states.get(entityKey("session", child));
-      if (!value?.evidence?.work) return [];
-      const metadata = this.family.getMetadata(child);
-      const startedAt = value.evidence.liveWork?.find((item) =>
-        item.kind === "execution"
-      )?.startedAt;
-      return [{
-        id: child,
-        kind: "helper" as const,
-        label: "Helper",
-        title: metadata?.title ?? child,
-        ...(startedAt === undefined ? {} : { startedAt }),
-        state: value.state,
-      }];
-    }).sort((a, b) =>
-      (a.startedAt ?? 0) - (b.startedAt ?? 0) || a.id.localeCompare(b.id)
-    );
+    const all = !own.length
+      ? helpers
+      : !helpers.length
+      ? own
+      : [...own, ...helpers];
+    this.#sessionWork.set(id, { own, helpers, all });
+    return all;
   }
   #session(
     entry: IndexMetadata,
@@ -1285,7 +1471,12 @@ export class EntityStates {
     const startedAt = inputs.work
       ? starts.length ? Math.min(...starts) : undefined
       : previousRun?.startedAt;
-    const helpers = this.#helpers(entry.id);
+    const liveWork = this.#work(
+      entry.id,
+      items.flatMap((item) =>
+        item.kind === "execution" ? [{ ...item, kind: item.kind, state }] : []
+      ),
+    );
     const evidence: SessionEvidence = {
       ...(verdict.settlement ? { settlement: verdict.settlement } : {}),
       ...(inputs.continuation ? { continuation: true as const } : {}),
@@ -1308,7 +1499,7 @@ export class EntityStates {
         : {}),
       permissions: inputs.permissions.length,
       questions: inputs.questions,
-      descendants: this.#descendants(entry.id),
+      descendants: this.#ancestorActivity.counts(entry.id),
       ...(this.#permissions.get(entry.id)?.slot?.kind === "holding"
         ? { permissionSlotHeld: true as const }
         : {}),
@@ -1322,18 +1513,7 @@ export class EntityStates {
           }))
           : [],
       },
-      ...(items.length > shells.length || helpers.length
-        ? {
-          liveWork: [
-            ...items.flatMap((item) =>
-              item.kind === "execution"
-                ? [{ ...item, kind: item.kind, state }]
-                : []
-            ),
-            ...helpers,
-          ],
-        }
-        : {}),
+      ...(items.length > shells.length || liveWork.length ? { liveWork } : {}),
       ...(inputs.work && entry.status === "retry" && entry.retry
         ? { retry: { ...entry.retry } }
         : {}),
@@ -1362,9 +1542,7 @@ export class EntityStates {
       terminals: sessionTerminals(this.#terminalInventory, entry.id),
       ...(inputs.start === undefined ? {} : { runStartedAt: inputs.start }),
       ...(verdict.terminal ? { terminal: verdict.terminal } : {}),
-      ...(activity?.runID && verdict.terminal === activity.terminal
-        ? { runID: activity.runID }
-        : {}),
+      ...(verdict.runID ? { runID: verdict.runID } : {}),
       ...(verdict.outcome ? { outcome: verdict.outcome } : {}),
       ...(verdict.terminalOrigin
         ? { terminalOrigin: verdict.terminalOrigin }
@@ -1372,6 +1550,21 @@ export class EntityStates {
       evidence,
       shells: shellTransition(shells),
     };
+  }
+  #setSession(value: EntityState): boolean {
+    const key = entityKey("session", value.id);
+    const before = this.#states.get(key);
+    if (before?.evidence && value.evidence) {
+      const { liveWork: oldWork, ...oldEvidence } = before.evidence;
+      const { liveWork, ...evidence } = value.evidence;
+      if (
+        oldWork === liveWork &&
+        JSON.stringify({ ...before, evidence: oldEvidence }) ===
+          JSON.stringify({ ...value, evidence })
+      ) return false;
+    }
+    this.#states.set(key, value);
+    return true;
   }
   #set(value: EntityState): boolean {
     const key = entityKey(value.kind, value.id);

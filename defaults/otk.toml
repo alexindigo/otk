@@ -102,8 +102,8 @@ retryms = 1000 # OTK_MESSAGES_RETRYMS — minimum failed-baseline retry backoff 
 [requests]
 windowms = 86400000 # OTK_REQUESTS_WINDOWMS — admission window for new intents
 retentionms = 86400000 # OTK_REQUESTS_RETENTIONMS — terminal receipt retention after window expiry
-maxpending = 512 # OTK_REQUESTS_MAXPENDING — active intent keys per principal
-inputbytes = 67108864 # OTK_REQUESTS_INPUTBYTES — retained pending UTF-8 input bytes per principal
+maxpending = 512 # OTK_REQUESTS_MAXPENDING — active background intent keys per principal
+inputbytes = 67108864 # OTK_REQUESTS_INPUTBYTES — retained background UTF-8 input bytes per principal
 resultbytes = 16777216 # OTK_REQUESTS_RESULTBYTES — aggregate volatile replay-result bytes
 resumebatch = 64 # OTK_REQUESTS_RESUMEBATCH — refs per control/recovery batch
 sweepbatch = 64 # OTK_REQUESTS_SWEEPBATCH — terminal rows/windows per cleanup turn

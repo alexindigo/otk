@@ -19,6 +19,7 @@ type Acquire<K extends keyof DirectoryCatalogKinds> = (
   owner: string,
   intent: CatalogDemandIntent,
   promotion?: AbortSignal,
+  onAdmitted?: () => void,
 ) => Promise<DirectoryCatalogKinds[K]>;
 export type SnapshotCatalogKind = "agents" | "models";
 type SnapshotValues = Pick<DirectoryCatalogKinds, SnapshotCatalogKind>;
@@ -83,7 +84,7 @@ export interface CatalogLease {
 }
 export interface DirectoryCatalogOptions {
   pending: number;
-  /** Absolute acquisition budget, including admission and invalidated attempts. */
+  /** Acquisition budget after native admission. */
   requestms?: number;
   contributions?: CatalogContributions;
   /** Only project file discovery is filesystem-driven. Native config is event-driven. */
@@ -108,6 +109,30 @@ function cancellable<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
 }
 function detached<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
   return cancellable(work, signal).then((value) => structuredClone(value));
+}
+
+/** Merely queuing a catalog read does not start its deadline. */
+export function catalogDeadlineFrom(
+  ms: number,
+  reason: string,
+  schedule: typeof setTimeout = setTimeout,
+  unschedule: typeof clearTimeout = clearTimeout,
+): { signal: AbortSignal; admit(): void; close(): void } {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let settled = false;
+  function admit() {
+    if (settled || timer !== undefined) return;
+    timer = schedule(
+      () => controller.abort(new FailureCause(reason, { reason })),
+      ms,
+    );
+  }
+  function close() {
+    settled = true;
+    unschedule(timer);
+  }
+  return { signal: controller.signal, admit, close };
 }
 /** A catalog notice spans retries, but the thrown failure still identifies its attempt. */
 function catalogFailureForPublication(
@@ -153,41 +178,52 @@ export class DirectoryCatalogs {
     readonly options: DirectoryCatalogOptions,
   ) {
     this.#contributions = {
-      agents: (directory, signal, owner, intent) =>
+      agents: (directory, signal, owner, intent, _, onAdmitted) =>
         reads.read("catalog.agents", { directory }, {
           owner,
           priority: intent === "warm" ? "background" : "user",
+          catalog: true,
+          onAdmitted,
           signal,
         }),
-      commands: (directory, signal, owner, intent) =>
+      commands: (directory, signal, owner, intent, _, onAdmitted) =>
         reads.read("catalog.commands", { directory }, {
           owner,
           priority: intent === "warm" ? "background" : "user",
+          catalog: true,
+          onAdmitted,
           signal,
         }),
-      skills: (directory, signal, owner, intent) =>
+      skills: (directory, signal, owner, intent, _, onAdmitted) =>
         reads.read("catalog.skills", { directory }, {
           owner,
           priority: intent === "warm" ? "background" : "user",
+          catalog: true,
+          onAdmitted,
           signal,
         }),
-      models: (directory, signal, owner, intent) =>
+      models: (directory, signal, owner, intent, _, onAdmitted) =>
         reads.read("catalog.models", { directory }, {
           owner,
           priority: intent === "warm" ? "background" : "user",
+          catalog: true,
+          onAdmitted,
           signal,
         }),
-      resources: (directory, signal, owner, intent) =>
+      resources: (directory, signal, owner, intent, _, onAdmitted) =>
         reads.read("catalog.resources", { directory }, {
           owner,
           priority: intent === "warm" ? "background" : "user",
+          catalog: true,
+          onAdmitted,
           signal,
         }),
-      files: (directory, signal, _owner, intent) =>
+      files: (directory, signal, _owner, intent, _, onAdmitted) =>
         this.#resources.get(directory)!.files!.read(
           signal,
           intent === "warm" ? "background" : "user",
           this.#resources.get(directory)!.observation,
+          onAdmitted,
         ),
       ...options.contributions,
     };
@@ -503,12 +539,10 @@ export class DirectoryCatalogs {
       const signal = kind === "files"
         ? AbortSignal.any([controller.signal, resource.fileController.signal])
         : controller.signal;
-      const deadline = new AbortController();
-      const timer = setTimeout(() => {
-        const reason =
-          `The native catalog did not settle while reading ${kind}.`;
-        deadline.abort(new FailureCause(reason, { reason }));
-      }, this.options.requestms ?? 60_000);
+      const deadline = catalogDeadlineFrom(
+        this.options.requestms ?? 60_000,
+        `The native catalog did not settle while reading ${kind}.`,
+      );
       const work = Promise.resolve().then(async () => {
         do {
           signal.throwIfAborted();
@@ -535,6 +569,7 @@ export class DirectoryCatalogs {
           ]);
           try {
             attempt.throwIfAborted();
+            if (!this.reads.reportsAdmission) deadline.admit();
             const value = await cancellable(
               acquire(
                 resource.directory,
@@ -542,6 +577,7 @@ export class DirectoryCatalogs {
                 owner,
                 current.intent,
                 promotion?.signal,
+                deadline.admit,
               ),
               deadline.signal,
             );
@@ -588,7 +624,7 @@ export class DirectoryCatalogs {
         } while (current.dirty);
         return current.state.value;
       }).finally(() => {
-        clearTimeout(timer);
+        deadline.close();
         if (current.work === work) current.work = undefined;
       });
       current.work = work;

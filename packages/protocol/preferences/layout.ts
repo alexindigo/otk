@@ -83,12 +83,23 @@ export interface ShellLayoutCommit {
   readonly order: number;
   readonly request: Readonly<Pick<IntentIdentity, "clientID" | "key">> | null;
 }
+export type ShellLayoutContinuity = Readonly<
+  Record<
+    ShellChromeField,
+    {
+      readonly token: string;
+      readonly request: ShellLayoutCommit["request"];
+    } | null
+  >
+>;
 /** Latest commit per field within one serving preference owner's lifetime. */
 export interface ShellLayoutCommits {
   readonly epoch: string;
   readonly fields: Readonly<
     Partial<Record<ShellLayoutField, ShellLayoutCommit>>
   >;
+  /** Durable chrome-only witnesses. Missing means an older peer. */
+  readonly continuity?: ShellLayoutContinuity;
 }
 export type SessionTreeKind = "task" | "ungrouped" | "session";
 export function isSessionTreeKind(value: unknown): value is SessionTreeKind {

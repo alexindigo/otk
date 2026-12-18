@@ -1,10 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  DEFAULT_PREFS,
-  isPreference,
-  type Preferences,
-  SHELL_CHROME_FIELDS,
-} from "@otk/protocol";
+import { DEFAULT_PREFS, isPreference, type Preferences } from "@otk/protocol";
 import { HarnessError } from "@otk/harness";
 import type { Prefs, PrefsOptions } from "@otk/store";
 import type { Harness } from "@otk/harness";
@@ -17,7 +12,7 @@ import {
   readExecution,
 } from "../requests/policies.ts";
 import { object } from "../ws/params.ts";
-import { changedDisclosures, markLayoutCommit } from "./layout-commits.ts";
+import { markWholeLayoutCommit } from "./layout-commits.ts";
 
 export const preferencesReceipt = (
   options: PrefsOptions<Preferences>,
@@ -52,10 +47,7 @@ export function register(
     handler: () => prefs.get(),
   });
   rpc.register("prefs.set", {
-    execution: localExecution(
-      () => ({ resource: "preferences" }),
-      receipt,
-    ),
+    execution: localExecution(() => ({ resource: "preferences" }), receipt),
     params: (p) => {
       if (!prefs.options.validate(p.key, p.value)) {
         throw prefs.options.invalid();
@@ -67,16 +59,10 @@ export function register(
         ctx,
         (tx) => {
           if (p.key === "shellLayout") {
-            markLayoutCommit(
+            markWholeLayoutCommit(
               prefs,
               tx,
-              [
-                ...SHELL_CHROME_FIELDS,
-                ...changedDisclosures(
-                  prefs.get().shellLayout,
-                  p.value as Preferences["shellLayout"],
-                ),
-              ],
+              p.value as Preferences["shellLayout"],
               ctx.execution?.key,
             );
           }

@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import { join } from "@std/path";
+import { join, resolve } from "@std/path";
 import { transaction } from "./transaction.ts";
+import {
+  type CheckpointConfig,
+  type CheckpointDrainResult,
+  type CheckpointWorkerError,
+  DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
+  shouldSpawnCheckpointWorker,
+  WalCheckpointController,
+} from "./wal-checkpoint.ts";
 import {
   processStorage,
   type StorageAvailability,
@@ -22,6 +30,92 @@ export interface SqliteOptions {
   /** The application owns diagnostic level and transport; stdout is a protocol. */
   diagnostic?: (message: string) => void;
   availability?: StorageAvailability;
+  /** Off-thread WAL checkpoint worker (disables inline wal_autocheckpoint). */
+  backgroundCheckpoint?: boolean;
+  /** Optional threshold overrides for the background WAL checkpoint worker. */
+  checkpoint?: Partial<CheckpointConfig>;
+}
+
+export const FALLBACK_WAL_AUTOCHECKPOINT = 1000;
+
+/** Restores inline SQLite WAL autocheckpointing when the worker fails. */
+export function restoreWalAutocheckpoint(
+  db: DatabaseSync,
+  pages = FALLBACK_WAL_AUTOCHECKPOINT,
+): boolean {
+  try {
+    db.exec(`PRAGMA wal_autocheckpoint=${pages}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Routes checkpoint worker errors to availability, observerError and inline fallback. */
+export function handleCheckpointWorkerFailure(
+  failure: CheckpointWorkerError,
+  target: {
+    readonly path: string;
+    readonly db: DatabaseSync;
+    readonly closed: () => boolean;
+    readonly storage: () => StorageConnection | undefined;
+    readonly availability: StorageAvailability;
+    readonly observerError: (error: unknown) => void;
+  },
+): void {
+  if (!target.closed()) {
+    restoreWalAutocheckpoint(target.db);
+  }
+  const problem = failure.problem ?? storageProblem(failure.error);
+  const reported = problem
+    ? new StorageFailure(
+      problem,
+      target.path,
+      "checkpoint-worker",
+      failure.error,
+    )
+    : failure.error;
+  if (reported instanceof StorageFailure) {
+    const connection = target.storage();
+    if (connection) connection.failed(reported);
+    else target.availability.failed(reported);
+  }
+  target.observerError(reported);
+}
+
+/** Dedicated writable connection for the off-thread WAL checkpoint worker. */
+export function openCheckpointConnection(
+  dbPath: string,
+  busyms = 5000,
+  journalSizeLimitBytes = DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
+): DatabaseSync {
+  if (!Number.isSafeInteger(busyms) || busyms < 0) {
+    throw new TypeError("Invalid busyms");
+  }
+  if (
+    !Number.isSafeInteger(journalSizeLimitBytes) || journalSizeLimitBytes < 0
+  ) {
+    throw new TypeError("Invalid journalSizeLimitBytes");
+  }
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec(
+      `PRAGMA busy_timeout=${busyms}; PRAGMA mmap_size=0; PRAGMA journal_size_limit=${journalSizeLimitBytes};`,
+    );
+    const modeRow = db.prepare("PRAGMA journal_mode").get() as
+      | Record<string, unknown>
+      | undefined;
+    const mode = String(modeRow?.journal_mode ?? "").toLowerCase();
+    if (mode !== "wal") {
+      throw new Error(
+        `Checkpoint worker expected journal_mode=wal, got ${mode}`,
+      );
+    }
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 /** Bounded LRU of fixed SQL shapes. Unfinalized statements hold native memory
  * the JS heap does not account for, so each shape is prepared once per owner. */
@@ -65,6 +159,8 @@ export class SqliteDb {
   readonly availability: StorageAvailability;
   readonly #probeWrite: () => void;
   readonly #storage: StorageConnection;
+  readonly #checkpointer?: WalCheckpointController;
+  #closed = false;
   constructor(
     statePath: string,
     filename: string,
@@ -165,7 +261,35 @@ export class SqliteDb {
       db.exec(
         `PRAGMA busy_timeout=${options.busyms}; PRAGMA journal_mode=WAL; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON`,
       );
+      if (filename === "otk.db") db.exec("PRAGMA synchronous=NORMAL");
       migrate(db, migrations);
+      const modeRow = db.prepare("PRAGMA journal_mode").get() as
+        | Record<string, unknown>
+        | undefined;
+      const journalMode = String(modeRow?.journal_mode ?? "");
+      if (
+        shouldSpawnCheckpointWorker(
+          path,
+          journalMode,
+          options.backgroundCheckpoint,
+        )
+      ) {
+        db.exec("PRAGMA wal_autocheckpoint=0");
+        this.#checkpointer = new WalCheckpointController(
+          resolve(path),
+          options.checkpoint,
+          options.diagnostic,
+          (failure) =>
+            handleCheckpointWorkerFailure(failure, {
+              path,
+              db: raw,
+              closed: () => this.#closed,
+              storage: () => this.#storage,
+              availability: this.availability,
+              observerError: this.observerError,
+            }),
+        );
+      }
       // A real committed page, not SELECT/free-space estimates, proves recovery.
       this.#probeWrite = () =>
         transaction(db, () => {
@@ -179,6 +303,7 @@ export class SqliteDb {
       logSettings(db, options.diagnostic);
       this.#storage = owner.register(path, this.#probeWrite);
     } catch (error) {
+      this.#checkpointer?.terminate();
       try {
         db.close();
       } catch (cleanup) {
@@ -191,17 +316,36 @@ export class SqliteDb {
       throw error;
     }
   }
+  get checkpointer(): WalCheckpointController | undefined {
+    return this.#checkpointer;
+  }
   transaction<T>(run: () => T): T {
     const failure = this.#storage.failure();
     if (failure) throw failure;
-    return transaction(this.connection, run);
+    const result = transaction(this.connection, run);
+    this.#checkpointer?.notifyCommit();
+    return result;
   }
   /** An explicit replacement owner must prove a commit, not merely reopen. */
   probe(): void {
     this.#probeWrite();
     this.#storage.recovered();
   }
+  /** Flush pending WAL checkpoints and shut down the background worker cleanly. */
+  drainCheckpoints(): Promise<CheckpointDrainResult | undefined> {
+    return this.#checkpointer?.drain() ?? Promise.resolve(undefined);
+  }
+  /** Drain background checkpoints before closing the SQLite writer connection. */
+  async closeAsync(): Promise<void> {
+    try {
+      await this.drainCheckpoints();
+    } finally {
+      this.close();
+    }
+  }
   close(): void {
+    this.#closed = true;
+    this.#checkpointer?.terminate();
     try {
       this.connection.close();
     } finally {

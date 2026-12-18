@@ -640,6 +640,7 @@ export function isPermissionOp(op: ContentOp): op is PermissionOp {
   return op.op === "permission.upsert" || op.op === "permission.remove";
 }
 export interface QuestionRequest {
+  toolSource?: import("./pending-reply.ts").ReplyToolSource;
   id: string;
   sessionID: string;
   questions: {

@@ -99,6 +99,39 @@ export function latestTerminal(
   }
   return result;
 }
+
+/** A historical packet can fill absent evidence but cannot replace an
+ * authoritative receipt verdict for the same terminal. */
+export function enrichHistoricalTerminal(
+  current: TerminalEvidence | undefined,
+  history: TerminalEvidence | undefined,
+): TerminalEvidence {
+  if (current?.terminal && history?.terminal === current.terminal) {
+    if (current.runID && history.runID && current.runID !== history.runID) {
+      return latestTerminal(current);
+    }
+    if (current.legacyAcknowledgement !== undefined) {
+      return latestTerminal(current, {
+        ...history,
+        legacyAcknowledgement: current.legacyAcknowledgement,
+      });
+    }
+  }
+  return latestTerminal(current, history);
+}
+
+/** Only publish an enrichment when it introduces a terminal fact. Both values
+ * use the same fixed terminal projection, not full session serialization. */
+export function historicalTerminalDelta(
+  current: TerminalEvidence | undefined,
+  history: TerminalEvidence | undefined,
+): TerminalEvidence | undefined {
+  const merged = enrichHistoricalTerminal(current, history);
+  if (JSON.stringify(merged) === JSON.stringify(latestTerminal(current))) {
+    return;
+  }
+  return merged;
+}
 export interface SupervisionEvidence extends TerminalEvidence {
   /** Native completion inputs: positive pending work or an idle/empty read
    * fenced to this exact live terminal. Historical enrichment cannot confirm

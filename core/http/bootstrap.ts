@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Harness } from "@otk/harness";
-import type { OtkDb } from "@otk/store";
+import type { OtkDb, StorageAvailability } from "@otk/store";
 import {
   type ClientRequestPolicy,
   PROTOCOL_VERSION,
@@ -59,7 +59,8 @@ export interface BootstrapOptions {
   cfg: ServiceConfig;
   auth: AuthState;
   backend: Harness;
-  store: OtkDb;
+  store?: OtkDb;
+  availability?: StorageAvailability;
   window(): RequestWindow;
   diagnostic?(id: string, cause: unknown, operation?: string): void;
 }
@@ -84,7 +85,13 @@ export class BootstrapRequests {
   #cookies = new Map<string, { headers: Headers; expires: number }>();
   constructor(readonly options: BootstrapOptions) {
     const { cfg, auth, backend, store } = options;
-    const registry = this.registry = new RpcRegistry(backend, store);
+    const registry = this.registry = new RpcRegistry(
+      backend,
+      store,
+      undefined,
+      undefined,
+      options.availability,
+    );
     const input = (p: Record<string, unknown>): BootstrapInput => {
       if (p.cookie !== null && typeof p.cookie !== "string") {
         reject("request.params");
@@ -236,6 +243,7 @@ export class BootstrapRequests {
     ref: RequestRef,
     input: unknown,
     secret: string,
+    signal = request.signal,
   ): Promise<Response> {
     if (request.method !== "GET" && !allowedOrigin(request, this.options.cfg)) {
       return Promise.resolve(new Response(null, { status: 403 }));
@@ -250,6 +258,7 @@ export class BootstrapRequests {
       { origin, cookie: request.headers.get("cookie"), input: input ?? null },
       secret,
       origin,
+      signal,
     );
   }
   events(
@@ -266,6 +275,7 @@ export class BootstrapRequests {
       after,
       secret,
       request.headers.get("origin")!,
+      request.signal,
     );
   }
 }

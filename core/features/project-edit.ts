@@ -164,7 +164,7 @@ export function registerProjectEdit(
           ),
         }),
       );
-      ctx.execution?.requireNativeReady?.(owner);
+      await ctx.execution?.requireNativeReady?.(owner);
       const ready = port.prepare(
         p,
         p.patch,

@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Harness } from "@otk/harness";
 import {
+  isCancellation,
   OperationFailure,
   type ShellInput,
   type ShellStopResult,
 } from "@otk/protocol";
 import type { RequestRecord } from "@otk/store";
-import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
+import type { RpcContext, RpcRegistry, SessionTarget } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import { mappedReceipt, nativeExecution } from "../requests/policies.ts";
 import { ExecutionFailure } from "../requests/failures.ts";
-import { RoutedHarnessFailure } from "../requests/harness-failure.ts";
 import type { RequestExecution, RequestRecovery } from "../requests/types.ts";
 import { submissionReceipt } from "./session-receipts.ts";
 import {
@@ -53,6 +53,26 @@ function legacyShellStop(record: Readonly<RequestRecord>): boolean {
   return !record.scope_resource;
 }
 
+async function nativeShellAbsent(
+  target: SessionTarget,
+  sessionID: string,
+  shellID: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (target.sessionAdmission?.owns(sessionID) === false) return false;
+  try {
+    const owner = await target.harness.capabilities["shell.terminate"]
+      ?.lookupOwner?.(sessionID, shellID, signal);
+    signal.throwIfAborted();
+    return owner === "absent" &&
+      target.sessionAdmission?.owns(sessionID) !== false;
+  } catch (cause) {
+    signal.throwIfAborted();
+    if (isCancellation(cause)) throw cause;
+    return false;
+  }
+}
+
 async function recoverShellStop(
   ctx: RpcContext,
   record: Readonly<RequestRecord>,
@@ -71,22 +91,15 @@ async function recoverShellStop(
   if (record.scope_instance && record.scope_instance !== instance) {
     unknownShellStop();
   }
-  const ended = () =>
-    target.sessionAdmission?.owns(sessionID) !== false &&
-    shellEnded(ctx.sessionMetadata?.(sessionID), shellID, false);
-  if (ended()) return { state: "complete", result: alreadyEnded };
   if (
-    instance &&
-    ctx.sessionReads.instances?.get(instance)?.connectionState !== "connected"
+    target.sessionAdmission?.owns(sessionID) !== false &&
+    shellEnded(ctx.sessionMetadata?.(sessionID), shellID, false)
   ) {
-    throw new RoutedHarnessFailure(
-      instance,
-      new OperationFailure("unavailable", "native.unavailable", undefined),
-    );
+    return { state: "complete", result: alreadyEnded };
   }
-  // A cold session need not have a browser row. Hydrate only this owner.
-  await target.harness.core.hydrate?.([sessionID], execution.signal);
-  if (ended()) return { state: "complete", result: alreadyEnded };
+  if (await nativeShellAbsent(target, sessionID, shellID, execution.signal)) {
+    return { state: "complete", result: alreadyEnded };
+  }
   unknownShellStop();
 }
 

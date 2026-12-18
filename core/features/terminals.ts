@@ -208,7 +208,7 @@ export function registerTerminals(
         );
       }
       if (launch && scope.instance) {
-        ctx.execution?.pinInstance?.(scope.instance);
+        await ctx.execution?.pinInstance?.(scope.instance);
       }
       const ready = available(() =>
         host.prepareCreate(

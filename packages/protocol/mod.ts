@@ -22,6 +22,7 @@ export * from "./policies/titles.ts";
 export * from "./paths.ts";
 export * from "./index.ts";
 export * from "./inbox.ts";
+export * from "./inbox-flow.ts";
 export * from "./entity-state.ts";
 export * from "./project-placement.ts";
 export * from "./supervision.ts";
@@ -42,6 +43,14 @@ export * from "./session-tree.ts";
 export * from "./session-hierarchy.ts";
 export * from "./tab-groups.ts";
 export * from "./session-list.ts";
+export {
+  FETCH_SLOTS,
+  type FetchContext,
+  type FetchDemand,
+  type FetchIdentity,
+  type FetchTier,
+  fetchTier,
+} from "./fetch-tier.ts";
 export * from "./view.ts";
 export * from "./session-id.ts";
 export * from "./version.ts";
@@ -125,3 +134,4 @@ export type {
 export { containerPathFields } from "./programs.ts";
 export * from "./saved-branches.ts";
 export * from "./branch-archive-codec.ts";
+export * from "./pending-reply.ts";

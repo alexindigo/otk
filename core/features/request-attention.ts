@@ -3,6 +3,7 @@ import type { IndexEntry, ServerFrame, ViewLease } from "@otk/protocol";
 import type { SessionIndexView } from "@otk/harness";
 import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
+import type { SessionFormFact } from "./forms.ts";
 
 interface DirectRequests {
   permissions: readonly string[];
@@ -139,7 +140,16 @@ class ReportedRequestAttention {
   }
 }
 
-/** Pending user requests alone acquire cross-project routing metadata. */
+export type AttentionKind = "permission" | "question" | "form" | "finished";
+
+interface AttentionFacts {
+  manualPermissionKeys?(id: string, keys: readonly string[]): readonly string[];
+  approvalEnabled?(id: string): boolean;
+  sessionForms?(id?: string): Iterable<SessionFormFact>;
+  transcriptFinish?(id: string, after: number): number | undefined;
+}
+
+/** Session attention kinds and the separate legacy cross-project route projection. */
 export class RequestAttention implements FrameSource {
   static Reported = ReportedRequestAttention;
   #pending = new Set<string>();
@@ -155,7 +165,10 @@ export class RequestAttention implements FrameSource {
   #stops: (() => void)[];
   constructor(
     readonly index: IndexStore,
-    readonly automatic: (id: string) => boolean,
+    // Ordinary asks keep native routing. Fallbacks borrow the public request
+    // identities released by the shared grace.
+    readonly permissionRoute: (id: string) => false | readonly { id: string }[],
+    readonly facts: AttentionFacts = {},
   ) {
     const observe = (entry: IndexEntry) => {
       if (
@@ -173,6 +186,59 @@ export class RequestAttention implements FrameSource {
         this.#pending.delete(id);
       }),
     ];
+  }
+  pendingIDs(): Iterable<string> {
+    return this.#pending.values();
+  }
+  sessionForms(id?: string): Iterable<SessionFormFact> {
+    return this.facts.sessionForms?.(id) ?? [];
+  }
+  /** Group published rows once when summarizing multiple sessions. */
+  attentionOf(
+    id: string,
+    watermark?: number,
+    forms = this.sessionForms(id),
+  ): AttentionKind[] {
+    const entry = this.index.snapshotEntry(id);
+    if (entry?.deleted) return [];
+
+    // Aggregate authority can be unknown while particular requests are fresh
+    // (e.g. a current live ask beside stale inventory from another location).
+    const activity = entry?.activityAuthority === "stale"
+      ? undefined
+      : entry?.activity;
+    const kinds: AttentionKind[] = [];
+    if (activity?.permissions?.fresh === true) {
+      const keys = activity.permissions.keys;
+      const manual = this.facts.manualPermissionKeys?.(id, keys) ??
+        (this.facts.approvalEnabled?.(id) ? [] : keys);
+      if (manual.length) kinds.push("permission");
+    }
+
+    let question = false;
+    const formIDs = new Set<string>();
+    for (const row of forms) {
+      if (row.sessionID !== id) continue;
+      if (row.presentation === "question") question = true;
+      else formIDs.add(row.id);
+    }
+    const inputs = activity?.inputs;
+    if (inputs?.fresh === true && inputs.keys.length) {
+      // A typed row's published ID is in the form namespace, even for a
+      // compatibility question. Only a matching form replaces a generic key.
+      const requestID = this.index.requestID;
+      question ||= !formIDs.size ||
+        inputs.keys.some((key) =>
+          !formIDs.has(requestID?.(id, "form", key) ?? key)
+        );
+    }
+    if (question) kinds.push("question");
+    if (formIDs.size) kinds.push("form");
+    if (
+      watermark !== undefined &&
+      this.facts.transcriptFinish?.(id, watermark) !== undefined
+    ) kinds.push("finished");
+    return kinds;
   }
   keys(): string[] {
     this.#routes.clear();
@@ -194,7 +260,10 @@ export class RequestAttention implements FrameSource {
     for (const id of this.#pending) {
       const entry = this.index.getMetadata(id);
       if (!entry || entry.deleted) continue;
-      const permissions = this.automatic(id) ? 0 : entry.attention.permissions;
+      const automatic = this.permissionRoute(id);
+      const permissions = automatic === false
+        ? entry.attention.permissions
+        : automatic.length;
       const questions = entry.attention.questions;
       if (!permissions && !questions) continue;
       Object.assign(ensure(id), { permissions, questions });
@@ -249,6 +318,7 @@ export class RequestAttention implements FrameSource {
       entry.id === view.selected || view.crumbs.includes(entry.id) ||
       view.rows.includes(entry.id) || runningDescendant
     ) return entry;
+    const automatic = this.permissionRoute(entry.id);
     return {
       id: entry.id,
       parentID: entry.parentID,
@@ -264,7 +334,9 @@ export class RequestAttention implements FrameSource {
       // Pending identities are routing facts, not work/activity history. Every
       // presentation borrows their one request-owned arrival/settlement grace.
       activity: {
-        permissions: entry.activity?.permissions,
+        permissions: automatic === false
+          ? entry.activity?.permissions
+          : { keys: automatic.map(({ id }) => id), fresh: true },
         inputs: entry.activity?.inputs,
       },
       digest: { state: "digesting", revision: 0, turns: {} },

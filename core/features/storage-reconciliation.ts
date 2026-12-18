@@ -98,10 +98,17 @@ export function reconcileIntentReceipt(
 interface EvidenceSources {
   receipt(clientID: string, key: string): RequestRecord | undefined;
   hasLiveWindow?(id: string): boolean;
-  session(id: string): Promise<"exists" | "orphan" | "unavailable" | "deleted">;
+  session(id: string): Promise<SessionEvidence>;
   outbox(id: OutboxID): OutboxStatus | null;
   prompt(id: OutboxID): Promise<PromptEvidence>;
 }
+
+type SessionEvidence =
+  | "exists"
+  | "orphan"
+  | "unavailable"
+  | "deleted"
+  | "unconfirmed";
 
 export async function reconcileStorageBatch(
   probes: readonly StorageProbe[],
@@ -182,8 +189,8 @@ export function registerStorageReconciliation(
   outbox: Pick<EvidenceSources, "outbox"> & {
     prompt(id: OutboxID, signal?: AbortSignal): Promise<PromptEvidence>;
   },
+  receipts: Pick<Requests, "get"> = new Requests(rpc.context.directStore()),
 ) {
-  const receipts = new Requests(rpc.context.store);
   rpc.register("storage.reconcile", {
     params: storageProbes,
     execution: readExecution(() => ({})),
@@ -211,12 +218,17 @@ async function lookupSession(
   ctx: RpcContext,
   id: string,
   signal?: AbortSignal,
-): Promise<"exists" | "orphan" | "unavailable" | "deleted"> {
+): Promise<SessionEvidence> {
   if (ctx.sessionMetadata?.(id)?.deleted) return "deleted";
   try {
-    if (ctx.sessionTarget(id).available === false) return "unavailable";
+    const target = ctx.sessionTarget(id);
+    if (target.available === false) return "unavailable";
     const rows = await ctx.sessionReads.identities([id], signal);
     if (ctx.sessionMetadata?.(id)?.deleted) return "deleted";
+    if (
+      target.historyPending &&
+      (!ctx.sessionMetadata?.(id) || !rows.some((row) => row.id === id))
+    ) return "unconfirmed";
     return rows.some((row) => row.id === id) ? "exists" : "orphan";
   } catch {
     signal?.throwIfAborted();

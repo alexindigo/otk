@@ -402,7 +402,7 @@ export class PromptLedger implements FrameSource {
     readonly diagnostic: (cause: unknown) => void = console.error,
     readonly preserveBranch?: PreservePromptBranch,
   ) {
-    this.#store = new PromptLedgerStore<LedgerState>(rpc.context.store);
+    this.#store = new PromptLedgerStore<LedgerState>(rpc.context.directStore());
     this.#store.recoverInterrupted();
     for (const id of this.#store.sessions()) this.#sessions.add(id);
     // Level-triggered: every session fact re-runs the decision.

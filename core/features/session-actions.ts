@@ -32,7 +32,10 @@ export function register(
   standalone?: Harness,
   created?: (directory: string, tx?: StoreWrite) => void,
   prepareFork?: ReturnType<typeof taskCreate>["prepareFork"],
-  ownedDelete?: (target: SessionTarget, sessionID: string) => void,
+  ownedDelete?: (
+    target: SessionTarget,
+    sessionID: string,
+  ) => void | Promise<void>,
 ): void {
   if (!standalone || standalone.capabilities.sessionArchive) {
     rpc.register("session.archive", {
@@ -66,20 +69,21 @@ export function register(
   if (standalone && !standalone.capabilities.sessionActions) return;
   const compacted = completionReceipt("session-compacted"),
     deleted = completionReceipt("session-deleted");
-  const finish = (
+  function finish(
     ctx: RpcContext,
     value: ContentSession,
-    place?: (session: ContentSession, tx: StoreWrite) => ContentSession,
-  ): ContentSession =>
-    ctx.execution
+    prepare?: Awaited<ReturnType<NonNullable<typeof prepareFork>>>,
+  ): ContentSession {
+    return ctx.execution
       ? ctx.execution.local((tx) => {
-        if (place) return place(value, tx);
+        if (prepare) return prepare(value, tx);
         created?.(value.directory, tx);
         return value;
       }, createdReceipt.encode)
-      : place
-      ? ctx.store.write((tx) => place(value, tx))
+      : prepare
+      ? ctx.directStore().write((tx) => prepare(value, tx))
       : (created?.(value.directory), value);
+  }
   rpc.register("session.compact", {
     legacyCapability: "sessionActions",
     execution: {
@@ -131,7 +135,7 @@ export function register(
         const resumed = { ...ctx, execution };
         return Promise.resolve({
           state: "complete",
-          result: record.state === "succeeded" ? value : finish(
+          result: record.state === "succeeded" ? value : await finish(
             resumed,
             value,
             await prepareFork?.(resumed, record.scope_session!),
@@ -168,18 +172,23 @@ export function register(
         deleted,
       ),
       recover: (ctx, record) => {
-        const target = record.receipt_kind === deleted.kind
-          ? undefined
-          : recoveryTarget(ctx, record);
+        // Completed receipts are historical results, not permission to delete
+        // an identity again if it was later restored.
+        if (
+          record.state === "succeeded" && record.receipt_kind === deleted.kind
+        ) {
+          return Promise.resolve({ state: "complete", result: null });
+        }
+        const target = recoveryTarget(ctx, record);
+        const id = record.scope_session!;
+        const confirmed = record.receipt_kind === deleted.kind ||
+          (target.sessionAdmission?.owns(id) ?? true) &&
+            !!ctx.sessionMetadata?.(id)?.deleted;
         return Promise.resolve(
-          !target ||
-            (target.sessionAdmission?.owns(record.scope_session!) ?? true) &&
-              ctx.sessionMetadata?.(record.scope_session!)?.deleted
-            ? { state: "complete", result: null }
-            : {
-              state: "pending",
-              progress: { phase: "reconciling", code: "checking-outcome" },
-            },
+          confirmed ? { state: "complete", result: null } : {
+            state: "pending",
+            progress: { phase: "reconciling", code: "checking-outcome" },
+          },
         );
       },
     },
@@ -189,7 +198,7 @@ export function register(
       const actions = capability(target, "sessionActions");
       return sessionEffect(ctx, target, id, async (operation) => {
         await actions.remove(id, operation);
-        ownedDelete?.(target, id);
+        await ownedDelete?.(target, id);
         return null;
       }, deleted);
     },

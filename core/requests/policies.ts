@@ -11,7 +11,9 @@ export function assertUncontestedRecovery(
   ctx: RpcContext,
   record: RequestRecord,
 ): void {
-  if (new Requests(ctx.store).superseded(record)) {
+  const superseded = ctx.receiptSuperseded?.(record) ??
+    new Requests(ctx.directStore()).superseded(record);
+  if (superseded) {
     throw new ExecutionFailure({
       code: "request.superseded",
       retry: "none",
@@ -27,9 +29,13 @@ export function assertUncontestedRecovery(
 type Scope<P> = RpcExecutionPolicy<P, never>["scope"];
 
 /** Read results are always reacquired from their owner, never persisted. */
-export function readExecution<P, R>(scope: Scope<P>): RpcExecutionPolicy<P, R> {
+export function readExecution<P, R>(
+  scope: Scope<P>,
+  foreground?: true,
+): RpcExecutionPolicy<P, R> {
   return {
     kind: "read",
+    ...(foreground ? { foreground } : {}),
     scope,
     receipt: () => undefined,
     recover: () => Promise.resolve({ state: "reload" }),
@@ -180,5 +186,5 @@ export function localWrite<R>(
 ): R {
   return ctx.execution
     ? ctx.execution.local(run, receipt.encode)
-    : ctx.store.write(run);
+    : ctx.directStore().write(run);
 }

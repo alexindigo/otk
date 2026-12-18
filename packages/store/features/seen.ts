@@ -172,6 +172,14 @@ export class Seen extends MetadataChanges<SeenChange> {
       "SELECT 1 FROM session_seen WHERE user=? AND session=? AND opened=0 AND open_generation>0",
     ).get(key(user), key(session));
   }
+  openedAmong(user: string, sessions: readonly string[]): string[] {
+    if (!sessions.length) return [];
+    return this.db.connection.prepare(
+      "SELECT session FROM session_seen WHERE user=? AND opened=1 AND session IN (SELECT value FROM json_each(?))",
+    ).all(key(user), JSON.stringify(sessions.map(key))).map((r) =>
+      String(r.session)
+    );
+  }
   acknowledgeMany(
     user: string,
     entries: readonly { session: string; terminal: number; runID?: string }[],

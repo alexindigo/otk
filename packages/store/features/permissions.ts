@@ -101,6 +101,17 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
       "SELECT session FROM permission_auto ORDER BY session",
     ).all().map((r) => String(r.session));
   }
+  sessionPolicy(session: string): boolean | undefined {
+    const row = this.db.connection.prepare(
+      "SELECT 1 AS enabled FROM permission_auto WHERE session=? UNION ALL SELECT 0 AS enabled FROM permission_ask WHERE session=? LIMIT 1",
+    ).get(key(session), session);
+    return row === undefined ? undefined : !!row.enabled;
+  }
+  projectPolicy(instance: string, project: string): boolean {
+    return !!this.db.connection.prepare(
+      "SELECT enabled FROM permission_project WHERE instance=? AND project=?",
+    ).get(key(instance), key(project))?.enabled;
+  }
   policies(): {
     session: Map<string, boolean>;
     project: Map<string, Map<string, boolean>>;
@@ -178,6 +189,22 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
       "SELECT 1 FROM permission_activity WHERE session=? AND request_id=? AND outcome='started' LIMIT 1",
     ).get(key(session), key(requestID));
   }
+  /** An interrupted manual dispatch can only rejoin its own journal row. */
+  manualStart(
+    session: string,
+    requestID: string,
+    owner: string,
+    reply: PermissionRecord["reply"],
+  ): number | undefined {
+    const rows = this.db.connection.prepare(
+      "SELECT id,owner,source,reply FROM permission_activity WHERE session=? AND request_id=? AND outcome='started' ORDER BY id LIMIT 2",
+    ).all(key(session), key(requestID));
+    const [row] = rows;
+    return rows.length === 1 && row.owner === key(owner) &&
+        row.source === "manual" && row.reply === reply
+      ? Number(row.id)
+      : undefined;
+  }
   /** One scalar set read for newly encountered requests; no request bodies. */
   states(
     requests: readonly { session: string; requestID: string }[],
@@ -237,7 +264,7 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
   }
   finish(
     id: number,
-    result: { outcome: "confirmed" } | {
+    result: { outcome: "confirmed"; message?: string } | {
       outcome: "failed";
       error: string;
       failure?: string;
@@ -246,11 +273,12 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
   ): void {
     this.db.write((scope) => {
       const update = this.db.connection.prepare(
-        "UPDATE permission_activity SET outcome=?,error=?,failure=? WHERE id=? AND outcome='started'",
+        "UPDATE permission_activity SET outcome=?,error=?,failure=?,message=COALESCE(?,message) WHERE id=? AND outcome='started'",
       ).run(
         result.outcome,
         result.outcome === "failed" ? result.error : null,
         result.outcome === "failed" ? result.failure ?? null : null,
+        result.outcome === "confirmed" ? result.message ?? null : null,
         id,
       );
       if (update.changes) {

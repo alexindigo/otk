@@ -9,7 +9,7 @@ export function register(rpc: RpcRegistry, standalone?: Harness): void {
   if (standalone && !standalone.capabilities.models) return;
   rpc.register("models.list", {
     legacyCapability: "models",
-    execution: readExecution((id: string) => ({ sessionID: id })),
+    execution: readExecution((id: string) => ({ sessionID: id }), true),
     params: (p) => sessionID(p)!,
     handler: (ctx, id) =>
       sessionCapability(ctx, id, "models").listModels(

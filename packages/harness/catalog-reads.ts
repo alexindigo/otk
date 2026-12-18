@@ -10,6 +10,7 @@ import type {
   ModelCatalog,
   PermissionRequest,
   QuestionRequest,
+  ReplyToolSource,
   ResourceOption,
   ResourceTemplateOption,
   SessionMetadata,
@@ -82,8 +83,8 @@ export interface QuestionReadKinds {
   };
   "activity.permissions": {
     input: { directory: string };
-    result: PermissionRequest[];
-    chunk: PermissionRequest[];
+    result: (PermissionRequest & { tool?: ReplyToolSource })[];
+    chunk: (PermissionRequest & { tool?: ReplyToolSource })[];
   };
   "catalog.questions": {
     input: { directory: string };

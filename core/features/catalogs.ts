@@ -73,6 +73,7 @@ export function registerCatalogs(
     legacyCapability: "catalogs",
     execution: {
       kind: "lease",
+      foreground: true,
       lifetime: "request",
       scope: (p: { directory: string }) => ({ directory: p.directory }),
       receipt: () => undefined,
@@ -186,7 +187,7 @@ export function registerCatalogs(
     legacyCapability: "catalogs",
     execution: readExecution((p: { directory: string }) => ({
       directory: p.directory,
-    })),
+    }), true),
     params: (p): CatalogDemand & ReturnType<typeof location> => {
       const intent = text(p, "intent");
       if (intent !== "warm" && intent !== "consumer") {
@@ -212,7 +213,7 @@ export function registerCatalogs(
     legacyCapability: "catalogs",
     execution: readExecution((p: { directory: string }) => ({
       directory: p.directory,
-    })),
+    }), true),
     params: (p) => ({
       ...location(p),
       kinds: p.kinds === undefined ? undefined : kinds(p.kinds),

@@ -1,6 +1,42 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { HarnessError } from "@otk/harness";
-import { isSessionID } from "@otk/protocol";
+import { isSessionID, type ViewLease } from "@otk/protocol";
+
+function viewIdentities(value: unknown): string[] {
+  if (!Array.isArray(value) || value.some((id) => !isSessionID(id))) {
+    throw new HarnessError("params", "Expected qualified view identities");
+  }
+  return [...new Set(value)] as string[];
+}
+
+export function viewLease(raw: Record<string, unknown>): ViewLease {
+  if (
+    !Number.isSafeInteger(raw.epoch) || Number(raw.epoch) < 0 ||
+    raw.directory !== undefined && typeof raw.directory !== "string" ||
+    raw.selected !== undefined && !isSessionID(raw.selected) ||
+    raw.historyNeighbors !== undefined &&
+      (!Array.isArray(raw.historyNeighbors) ||
+        raw.historyNeighbors.length > 2) ||
+    raw.query !== undefined && typeof raw.query !== "string"
+  ) {
+    throw new HarnessError("params", "Invalid view lease");
+  }
+  return {
+    epoch: Number(raw.epoch),
+    directory: raw.directory as string | undefined,
+    selected: raw.selected as string | undefined,
+    crumbs: viewIdentities(raw.crumbs),
+    rows: viewIdentities(raw.rows),
+    references: raw.references === undefined
+      ? undefined
+      : viewIdentities(raw.references),
+    historyNeighbors: raw.historyNeighbors === undefined
+      ? undefined
+      : viewIdentities(raw.historyNeighbors),
+    query: raw.query as string | undefined,
+  };
+}
+
 export function sessionID(
   params: Record<string, unknown>,
   key = "sessionID",

@@ -116,6 +116,7 @@ class ReaderGenerationEnded extends StoppedError {}
 
 /** Serving-isolate transport only. All native and derived SQLite stays in the worker. */
 export class DigestBridge implements DigestPort {
+  readonly reportsAdmission = true;
   #adapterArea?: ReturnType<typeof openInstanceStorage>;
   get adapterStorage(): Storage {
     if (this.#stop) throw new StoppedError("Digest bridge is stopped");
@@ -441,7 +442,11 @@ export class DigestBridge implements DigestPort {
         const workms = performance.now() - start;
         this.#task(() => {
           if (worker === this.#worker) {
-            this.#post({ t: "credit", publications: 1, workms });
+            this.#post(
+              data.t === "read.result" && data.replyCredit
+                ? { t: "read.credit", workms }
+                : { t: "credit", publications: 1, workms },
+            );
           }
         });
       }
@@ -702,7 +707,9 @@ export class DigestBridge implements DigestPort {
   async projects(
     connection: number,
     signal: AbortSignal,
-    publish?: (projects: readonly import("@otk/harness").ProjectSeed[]) => void,
+    publish?: (
+      projects: readonly import("@otk/harness").ProjectSeed[],
+    ) => void | Promise<void>,
     directory?: string,
   ): Promise<
     { projects: import("@otk/harness").ProjectSeed[]; hints?: string[] }
@@ -712,10 +719,11 @@ export class DigestBridge implements DigestPort {
     return await this.#lease(
       `projects:${connection}:${directory ?? ""}`,
       signal,
-      (owned) => {
+      async (owned) => {
         const projects: import("@otk/harness").ProjectSeed[] = [];
         let part = 0;
-        return this.#request(
+        let delivered: Promise<void> | undefined;
+        const result = this.#request(
           { t: "projects", connection, directory },
           owned,
           (message) => {
@@ -726,12 +734,33 @@ export class DigestBridge implements DigestPort {
               );
             }
             projects.push(...message.projects);
-            publish?.(message.projects);
+            if (publish) {
+              const publishPage = () => {
+                owned.throwIfAborted();
+                return publish(message.projects);
+              };
+              const next = delivered
+                ? delivered.then(publishPage)
+                : publishPage();
+              if (next) {
+                delivered = next;
+                // The IPC request may still have more pages to drain.
+                void next.catch(() => {});
+              }
+            }
             return message.last
               ? { value: { projects, hints: message.hints } }
               : undefined;
           },
         );
+        try {
+          const value = await result;
+          await delivered;
+          return value;
+        } catch (error) {
+          await delivered?.catch(() => {});
+          throw error;
+        }
       },
     );
   }
@@ -992,10 +1021,16 @@ export class DigestBridge implements DigestPort {
           input,
           priority: options.warm?.aborted ? "user" : options.priority,
           optional: options.warm?.aborted ? undefined : options.optional,
+          ...(options.catalog ? { catalog: true } : {}),
+          ...(options.onAdmitted ? { reportAdmission: true } : {}),
           ...(promotion ? { promotable: true } : {}),
         } as ProviderReadCommand,
         signal,
         (message) => {
+          if (message.t === "read.admitted") {
+            options.onAdmitted?.();
+            return;
+          }
           if (message.t === "read.failure") {
             throw new OperationFailure(
               message.outcome,
@@ -1032,15 +1067,22 @@ export class DigestBridge implements DigestPort {
     turns: readonly string[],
     signal: AbortSignal,
     cutoff?: string,
-    boundary?: import("@otk/harness").DigestBoundary,
+    _boundary?: import("@otk/harness").DigestBoundary,
+    foreground?: boolean,
   ): Promise<import("@otk/harness").TranscriptMetadata> {
     await this.start();
     return await this.#lease(
-      `transcript:${JSON.stringify([sessionID, turns, cutoff, boundary])}`,
+      `transcript:${JSON.stringify([sessionID, turns, cutoff, foreground])}`,
       signal,
       (owned) =>
         this.#request(
-          { t: "transcript", sessionID, turns: [...turns], cutoff, boundary },
+          {
+            t: "transcript",
+            sessionID,
+            turns: [...turns],
+            cutoff,
+            foreground,
+          },
           owned,
           (message) => {
             if (message.t !== "transcript") return;
@@ -1267,6 +1309,20 @@ export class DigestBridge implements DigestPort {
       });
     }
     this.observe(this.#connection, changes);
+  }
+  requestTranscriptCoverage(
+    sessionID: string,
+    priority: "attention" | "background",
+    boundary?: import("@otk/harness").DigestBoundary,
+  ): void {
+    if (!this.#worker || this.#stop) return;
+    this.#post({
+      t: "transcript.coverage",
+      connection: this.#connection,
+      sessionID,
+      priority,
+      boundary,
+    });
   }
   attention(sessionID: string): void {
     this.observe(this.#connection, [{

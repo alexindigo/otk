@@ -3,8 +3,10 @@ import {
   capabilityNames,
   checkClientFrameSize,
   ContentDeliveryDiagnostics,
+  INBOX_PACKET_BYTES,
   instanceLabel,
   isAttentionOp,
+  isInboxBulk,
   isSessionID,
   MAX_UPLOAD_BYTES,
   PROTOCOL_VERSION,
@@ -27,7 +29,6 @@ import type {
   ProgramsFrame,
   ProjectOrderFrame,
   RequestControl,
-  RequestEvent,
   RequestRef,
   ServerFrame,
   TranscriptInvalidation,
@@ -37,19 +38,27 @@ import { type Harness, type HarnessCore, HarnessError } from "@otk/harness";
 import type { Prefs } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import { IndexView } from "../index/view.ts";
-import { object, sessionID } from "./params.ts";
+import { object, sessionID, viewLease } from "./params.ts";
 import type { RpcRegistry } from "./registry.ts";
 import type { SectionObserver } from "../diagnostics.ts";
-import type { RequestCoordinator } from "../requests/coordinator.ts";
+import type {
+  RequestCoordinator,
+  RequestRecipient,
+} from "../requests/coordinator.ts";
 import { startupFramePhase, type StartupPhase } from "../startup-phases.ts";
 import { ExecutionFailure, publicFailure } from "../requests/failures.ts";
 import type { InstanceRuntime } from "../instances.ts";
 import type { SessionAdmission } from "../index/ownership.ts";
 import { layoutCommits } from "../features/layout-commits.ts";
 import type { HelperStartLabels } from "../features/helper-start-labels.ts";
+import { ConnectionOutbox } from "./outbox.ts";
+import { InboxDelivery, type InboxWire } from "./inbox-delivery.ts";
 
 interface Connection {
-  ws: WebSocket;
+  open(): boolean;
+  disconnect(code: number, reason: string): void;
+  outbox: ConnectionOutbox;
+  inbox: InboxDelivery;
   welcomed: boolean;
   principal: string;
   transcriptResume?: true;
@@ -66,10 +75,17 @@ export interface FrameSource {
   connection?(state: HarnessState): void;
   /** Native lifecycle of one instance, for owner-scoped source leases. */
   instanceConnection?(instance: string, state: HarnessState): void;
+  /** Keyed native startup demand. A durable finish alone is not demand. */
   retained?(): readonly string[];
   /** Native content of a session this instance streams, as facts. */
   content?(sessionID: string, event: ContentOp): void;
-  retainedTerminals?(): readonly string[];
+  /** Select durable unseen finishes from already-bounded history candidates. */
+  retainedTerminals?(candidates?: readonly string[]): readonly string[];
+  restoreUnseenProjects?(
+    instance: string,
+    rows: readonly import("@otk/harness").SessionIdentity[],
+    current: () => boolean,
+  ): Promise<void>;
   /** Refresh connection-owned demand before admitting work for a changed view. */
   viewChanged?(): void;
   /** Lease membership changed: `rows` names the admitted or retired
@@ -84,6 +100,10 @@ export interface FrameSource {
   keys?(view: ViewLease): readonly string[];
   project?(entry: IndexEntry, view: ViewLease): IndexEntry;
   snapshot?(signal?: AbortSignal): ServerFrame | Promise<ServerFrame>;
+  inboxSnapshot?(
+    signal: AbortSignal,
+    publish: (wire: InboxWire) => void,
+  ): Promise<void>;
   listen(listener: (frame: ServerFrame) => void): () => void;
   close?(): void;
 }
@@ -151,6 +171,7 @@ export class Connections {
         }));
       }
       this.#stops.push(index.listen((frame) => {
+        this.requests.coordinator.transcriptFactsChanged();
         for (const c of this.#connections) {
           if (c.welcomed) c.index.refresh(frame);
         }
@@ -180,8 +201,16 @@ export class Connections {
       for (const source of sources) {
         source.connection?.(this.harnessState);
         if (source.open) continue;
-        this.#stops.push(source.listen((frame) => this.broadcast(frame)));
+        this.#stops.push(source.listen((frame) => {
+          if (frame.t === "forms.pending" || frame.t === "approvals") {
+            this.requests.coordinator.transcriptFactsChanged();
+          }
+          this.broadcast(frame);
+        }));
       }
+      this.#stops.push(rpc.observeTranscriptMarks(() => {
+        this.requests.coordinator.transcriptFactsChanged();
+      }));
     } catch (error) {
       const failures: unknown[] = [error];
       for (const stop of this.#stops.splice(0).reverse()) {
@@ -200,7 +229,7 @@ export class Connections {
     }
   }
   #flushProjectFrames(connection: Connection): void {
-    if (!connection.welcomed || connection.ws.readyState !== WebSocket.OPEN) {
+    if (!connection.welcomed || !connection.open()) {
       return;
     }
     const prepare = <T extends ProjectOrderFrame | ProgramsFrame>(
@@ -214,14 +243,14 @@ export class Connections {
           cause,
           (id, error) => this.requests.diagnostic?.(operation, id, error),
         );
-        // No send means no revision advance; the next flush can repair it.
+        // A failed read leaves the last sent revision intact for the next flush.
       }
     };
     const order = prepare("projects.order", () => {
       const owner = this.requests.projectOrder;
-      return owner && connection.orderRevision !== owner.revision
-        ? owner.frame(connection.principal)
-        : undefined;
+      if (owner && connection.orderRevision !== owner.revision) {
+        return owner.frame(connection.principal);
+      }
     });
     if (order) this.#send(connection, order);
     const programs = prepare(
@@ -243,12 +272,16 @@ export class Connections {
   #send(connection: Connection, frame: ServerFrame): void {
     if (
       this.#connections.has(connection) &&
-      connection.ws.readyState === WebSocket.OPEN
+      connection.open()
     ) {
       this.#beforeFrame(connection, frame);
       const start = performance.now(), serialized = JSON.stringify(frame);
       this.diagnostics?.(`serialize:${frame.t}`, performance.now() - start);
-      connection.ws.send(serialized);
+      if (isInboxBulk(frame)) {
+        connection.inbox.offer([serialized], frame.t === "inbox.snapshot");
+        return;
+      }
+      connection.outbox.immediate(serialized);
       if (this.requests.phase) {
         const phase = startupFramePhase(frame);
         if (phase) this.requests.phase(phase);
@@ -290,7 +323,7 @@ export class Connections {
     let serialized: string | undefined;
     let recipients = 0;
     for (const connection of this.#connections) {
-      if (!accepts(connection) || connection.ws.readyState !== WebSocket.OPEN) {
+      if (!accepts(connection) || !connection.open()) {
         continue;
       }
       this.#beforeFrame(connection, frame);
@@ -299,7 +332,9 @@ export class Connections {
         serialized = JSON.stringify(frame);
         this.diagnostics?.(`serialize:${frame.t}`, performance.now() - start);
       }
-      connection.ws.send(serialized);
+      if (isInboxBulk(frame)) {
+        connection.inbox.offer([serialized], frame.t === "inbox.snapshot");
+      } else connection.outbox.immediate(serialized);
       recipients++;
     }
     return recipients;
@@ -351,6 +386,7 @@ export class Connections {
         ? { problem: instance.connectionProblem }
         : {}),
       ...(instance.container ? { container: instance.container } : {}),
+      ...(instance.historyPending ? { historyPending: true as const } : {}),
       ...(harness.capabilities.providers
         ? { providerGeneration: instance.providerGeneration }
         : {}),
@@ -470,8 +506,41 @@ export class Connections {
       ws.close(1001, "server stopping");
       return;
     }
+    const open = () => ws.readyState === WebSocket.OPEN;
+    const policy = this.requests.policy;
+    const retire = (reason: string) => {
+      try {
+        ws.close(4001, reason);
+      } finally {
+        dispose();
+      }
+    };
+    const inbox = new InboxDelivery({
+      wake: () => c.outbox.bulkAvailable(),
+      rebaseline: () => void snapshots(true),
+      watchCredit: () => {
+        const timer = setTimeout(
+          () => retire("Inbox credit unavailable"),
+          policy.silencems,
+        );
+        return () => clearTimeout(timer);
+      },
+    });
     const c: Connection = {
-      ws,
+      open,
+      inbox,
+      disconnect: (code, reason) => ws.close(code, reason),
+      outbox: new ConnectionOutbox({
+        open,
+        bufferedAmount: () => ws.bufferedAmount,
+        bufferedBulkLimit: INBOX_PACKET_BYTES,
+        send: (packet) => ws.send(packet),
+        nextBulk: () => inbox.pull(),
+        defer: (run, blocked) => {
+          const timer = setTimeout(run, blocked ? 10 : 0);
+          return () => clearTimeout(timer);
+        },
+      }),
       welcomed: false,
       principal: "",
       sessions: new Set(),
@@ -498,8 +567,10 @@ export class Connections {
     );
     releases.add(() => c.index.close());
     const socketID = crypto.randomUUID();
+    const leaseView = () => c.view;
+    const entries = () => c.index.ids();
     c.sources = this.sources.map((source) =>
-      source.open?.(() => c.view, socketID, () => c.index.ids()) ?? source
+      source.open?.(leaseView, socketID, entries) ?? source
     );
     for (let n = 0; n < c.sources.length; n++) {
       if (!this.sources[n].open) continue;
@@ -511,54 +582,49 @@ export class Connections {
       }));
       if (source.close) releases.add(() => source.close!());
     }
-    const view = (raw: Record<string, unknown>): ViewLease => {
-      const list = (value: unknown): string[] => {
-        if (!Array.isArray(value) || value.some((id) => !isSessionID(id))) {
-          throw new HarnessError(
-            "params",
-            "Expected qualified view identities",
-          );
-        }
-        return [...new Set(value)] as string[];
-      };
-      if (
-        !Number.isSafeInteger(raw.epoch) || Number(raw.epoch) < 0 ||
-        raw.directory !== undefined && typeof raw.directory !== "string" ||
-        raw.selected !== undefined && !isSessionID(raw.selected) ||
-        raw.historyNeighbors !== undefined &&
-          (!Array.isArray(raw.historyNeighbors) ||
-            raw.historyNeighbors.length > 2) ||
-        raw.query !== undefined && typeof raw.query !== "string"
-      ) {
-        throw new HarnessError("params", "Invalid view lease");
-      }
-      return {
-        epoch: Number(raw.epoch),
-        directory: raw.directory as string | undefined,
-        selected: raw.selected as string | undefined,
-        crumbs: list(raw.crumbs),
-        rows: list(raw.rows),
-        references: raw.references === undefined
-          ? undefined
-          : list(raw.references),
-        historyNeighbors: raw.historyNeighbors === undefined
-          ? undefined
-          : list(raw.historyNeighbors),
-        query: raw.query as string | undefined,
-      };
-    };
-    const snapshots = async () => {
+    const snapshots = async (onlyInbox = false) => {
       const epoch = c.view.epoch;
       const current = () =>
         !controller.signal.aborted && c.view.epoch === epoch;
+      let stagedLegacy = false, legacySent = false, othersInstalled = false;
+      const ready = () => {
+        if (
+          current() && !onlyInbox && othersInstalled &&
+          (!stagedLegacy || legacySent)
+        ) this.#send(c, { t: "view.ready", epoch });
+      };
+      const offer = (wire: InboxWire) => {
+        this.#flushProjectFrames(c);
+        if (!inbox.credited && !onlyInbox) stagedLegacy = true;
+        inbox.offer(
+          wire,
+          true,
+          stagedLegacy
+            ? () => {
+              legacySent = true;
+              ready();
+            }
+            : undefined,
+        );
+      };
       try {
         for (const source of c.sources) {
-          if (!source.snapshot) continue;
+          if (source.inboxSnapshot) {
+            await source.inboxSnapshot(controller.signal, (wire) => {
+              if (current()) offer(wire);
+            });
+            if (!current()) return;
+            continue;
+          }
+          if (!source.snapshot || onlyInbox) continue;
           const frame = await source.snapshot(controller.signal);
           if (!current()) return;
-          this.#send(c, { ...frame, epoch });
+          if (frame.t === "inbox.snapshot") {
+            offer([JSON.stringify({ ...frame, epoch })]);
+          } else this.#send(c, { ...frame, epoch });
         }
-        this.#send(c, { t: "view.ready", epoch });
+        othersInstalled = true;
+        ready();
       } catch (cause) {
         if (!current()) return;
         publicFailure(
@@ -567,11 +633,7 @@ export class Connections {
         );
         // The baseline is incomplete. Retire its leases and let the client
         // reconnect through its ordinary recovery path, never acknowledge it.
-        try {
-          ws.close(4001, "View snapshot unavailable");
-        } finally {
-          dispose();
-        }
+        retire("View snapshot unavailable");
       }
     };
     let selectionGeneration = 0;
@@ -581,12 +643,13 @@ export class Connections {
     const settle = () => {
       if (controller.signal.aborted || c.view.pageSettled) return;
       c.view = { ...c.view, pageSettled: true };
+      this.requests.coordinator.cancelTranscriptResume(recipient);
       changed();
     };
     const lease = {
       id: socketID,
-      view: () => c.view,
-      entries: () => c.index.ids(),
+      view: leaseView,
+      entries,
       signal: controller.signal,
       firstPage(sessionID: string) {
         const generation = selectionGeneration;
@@ -605,12 +668,11 @@ export class Connections {
       },
       publish: (frame: ServerFrame) => this.#send(c, frame),
     };
-    const recipient = {
-      send: (event: RequestEvent) => this.#send(c, event),
+    const recipient: RequestRecipient = {
+      send: (event) => this.#send(c, event),
       lease,
     };
     let principal = "", welcoming = false;
-    const policy = this.requests.policy;
     const helloDeadline = setTimeout(() => {
       if (!c.welcomed) ws.close(1008, "hello required");
     }, this.requests.helloms);
@@ -629,6 +691,8 @@ export class Connections {
     };
     const dispose = () => {
       if (!this.#connections.delete(c)) return;
+      inbox.close();
+      c.outbox.close();
       clearTimeout(helloDeadline);
       clearTimeout(silenceDeadline);
       clearInterval(ping);
@@ -669,8 +733,9 @@ export class Connections {
           checkClientFrameSize(event.data);
         } catch (cause) {
           const failure = new ExecutionFailure({
-            code: "request.capacity",
+            code: "request.payload-too-large",
             retry: "new-intent",
+            facts: { reason: "This request's input exceeds the size limit." },
           });
           failure.cause = cause;
           throw failure;
@@ -690,14 +755,15 @@ export class Connections {
             return;
           }
           if (welcoming) return;
+          if (raw.view !== undefined) c.view = viewLease(object(raw.view));
           welcoming = true;
           socketHeartbeat = controlHeartbeat && frame.socketHeartbeat === true;
           if (socketHeartbeat) clearTimeout(silenceDeadline);
           if (frame.transcriptResume === true) c.transcriptResume = true;
+          inbox.credited = frame.inboxFlow === true;
           principal = c.principal = this.requests.identity();
           const identity = await requestFingerprint(`principal:${principal}`);
           if (!this.#connections.has(c)) return;
-          if (raw.view) c.view = view(object(raw.view));
           this.requests.requested?.();
           selectionGeneration++;
           changed();
@@ -710,6 +776,7 @@ export class Connections {
             protocol: PROTOCOL_VERSION,
             viewAcknowledgements: true,
             transcriptReadOutcomes: true,
+            ...(inbox.credited ? { inboxFlow: true } : {}),
             ...(c.transcriptResume ? { transcriptResume: true } : {}),
             messages: this.messages,
             ...(registry
@@ -761,6 +828,12 @@ export class Connections {
           return;
         }
         if (frame.t === "pong") return;
+        if (frame.t === "inbox.applied") {
+          if (Number.isSafeInteger(frame.credit) && frame.credit > 0) {
+            inbox.applied(frame.credit);
+          }
+          return;
+        }
         if (frame.t === "transcript.paint-failed") {
           const witness = transcriptPaintWitness(raw.witness);
           if (
@@ -798,22 +871,29 @@ export class Connections {
           return;
         }
         if (frame.t === "view") {
-          const next = view(raw);
+          const next = viewLease(raw);
           this.requests.requested?.();
           if (next.epoch <= c.view.epoch) return;
           this.index.flush();
-          if (next.selected !== c.view.selected) selectionGeneration++;
+          if (next.selected !== c.view.selected) {
+            selectionGeneration++;
+            this.requests.coordinator.cancelTranscriptResume(recipient);
+          }
           c.view = {
             ...next,
             pageSettled: next.selected === c.view.selected &&
               c.view.pageSettled,
           };
+          this.requests.coordinator.transcriptFactsChanged(recipient);
           changed();
           c.index.refresh();
           await snapshots();
         } else if (frame.t === "subscribe" || frame.t === "unsubscribe") {
           const id = sessionID(raw)!;
           this.requests.requested?.();
+          if (frame.t === "unsubscribe") {
+            this.requests.coordinator.cancelTranscriptResume(recipient, id);
+          }
           let resumed = false;
           if (
             frame.t === "subscribe" && raw.from !== undefined &&
@@ -823,6 +903,15 @@ export class Connections {
             const delta = from &&
               this.#bound.get(id)?.resumeTranscript?.(id, from);
             resumed = delta !== undefined;
+            if (resumed) {
+              this.requests.coordinator.cancelTranscriptResume(recipient, id);
+            } else if (from && id === c.view.selected && !c.view.pageSettled) {
+              this.requests.coordinator.expectTranscriptResume(
+                principal,
+                recipient,
+                id,
+              );
+            }
             // Use one synchronous cut: no newer publication can overtake this
             // acknowledgement on the newly attached socket.
             this.#send(c, {
@@ -914,7 +1003,7 @@ export class Connections {
     this.#handovers.clear();
     for (const c of this.#connections) {
       attempt(() => c.close());
-      attempt(() => c.ws.close(1001, "server stopping"));
+      attempt(() => c.disconnect(1001, "server stopping"));
     }
     if (errors.length) {
       throw new AggregateError(errors, "Connection cleanup failed");

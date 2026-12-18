@@ -91,3 +91,19 @@ test("prefs use injected schema for reads, writes and notifications without muta
     db.close();
   }
 });
+
+test("readLayoutContinuity round-trips persisted layout continuity via writeLayoutContinuity", async () => {
+  const root = await fixture(),
+    db = new OtkDb(root, migrations, { busyms: 5000 });
+  const prefs = new Prefs(db, prefsOptions);
+  try {
+    assertEquals(prefs.readLayoutContinuity(), undefined);
+    const continuity = {
+      workspaces: { w1: { open: ["ses_1"], active: "ses_1" } },
+    };
+    db.write((tx) => prefs.writeLayoutContinuity(continuity, tx));
+    assertEquals(prefs.readLayoutContinuity(), continuity);
+  } finally {
+    db.close();
+  }
+});

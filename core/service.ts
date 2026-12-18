@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Harness } from "@otk/harness";
+import type { Harness, HarnessSink } from "@otk/harness";
 import {
   type OtkDb,
   type Prefs,
@@ -44,12 +44,12 @@ export interface CoreOptions {
   cfg: ServiceConfig;
   instances: InstanceRegistry;
   store: OtkDb;
+  ownership?: OwnershipMap;
   prefs: Prefs<Preferences>;
   rpc: RpcRegistry;
   staticRoot: string;
   pageSeed?: PageSeed;
   index?: IndexStore;
-  ownership?: OwnershipMap;
   sources?: readonly FrameSource[];
   requestHandles?: RequestHandles;
   heldTranscripts?: HeldTranscriptWindow;
@@ -64,6 +64,7 @@ export interface CoreOptions {
   signal?: AbortSignal;
   requested?: () => void;
   phase?: StartupPhase;
+  prepareInstance?(instance: InstanceRuntime): Promise<void>;
   terminals?: TerminalSockets;
   inlineImages?: InlineImages;
   peerTransport?: WebSocketPeerTransport;
@@ -104,6 +105,7 @@ export function startInstance(
   requestHandles?: RequestHandles,
   requests?: Pick<RequestCoordinator, "wake">,
   held?: HeldTranscriptWindow,
+  phase?: StartupPhase,
 ): Promise<void> {
   const admission = ownership.scope(instance.publication());
   const view = index.scoped(admission);
@@ -141,20 +143,61 @@ export function startInstance(
         admission.owns(id) ||
         allowUnownedRetained && ownership.get(id) === undefined,
     );
+  let unseenRestored = false;
+  async function restoreUnseen(current: () => boolean): Promise<void> {
+    const digest = instance.digest?.bridge;
+    if (unseenRestored || !digest) return;
+    const owners = sources.filter((source) => source.restoreUnseenProjects);
+    if (!owners.length) return;
+    const ids = retained(
+      owners.flatMap((source) => source.retainedTerminals?.() ?? []),
+    ).filter((id) => !index.getMetadata(id));
+    if (!ids.length) return;
+    const signal = instance.publicationSignal;
+    const rows = await digest.read("identity.batch", {
+      ids,
+      persistedFirst: true,
+    }, {
+      owner: `unseen-projects:${instanceID}`,
+      priority: "user",
+      signal,
+    });
+    for (const source of owners) {
+      if (!current() || signal.aborted) return;
+      await source.restoreUnseenProjects!(instanceID, rows, current);
+    }
+    unseenRestored = current();
+  }
   let authoritySupplied = false;
   const wakeWhenReady = () => {
     if (instance.nativeReady) {
       requests?.wake(instanceID, instance.providerGeneration);
     }
   };
-  return instance.start({
-    index: view,
-    get retainedSessions() {
-      return retained(sources.flatMap((source) => source.retained?.() ?? []));
+  const emitContent: HarnessSink["content"] = (id, event, clock) => {
+    for (const source of sources) source.content?.(id, event);
+    connections.content(
+      id,
+      requestHandles?.content(admission, event) ?? event,
+      clock,
+    );
+  };
+  function retainStandalone(
+    id: string,
+    event: Parameters<HarnessSink["content"]>[1],
+  ) {
+    if (!held || instance.transcript || event.op === "part.blocks") return;
+    const input = rawHeldContent(event);
+    if (input) held.content({ instanceID, sessionID: id }, input);
+  }
+  const sink: Omit<HarnessSink, "index" | "retainedSessions"> = {
+    retainedTerminalSessions(candidates) {
+      return retained(
+        sources.flatMap((source) =>
+          source.retainedTerminals?.(candidates) ?? []
+        ),
+      );
     },
-    retainedTerminalSessions: retained(
-      sources.flatMap((source) => source.retainedTerminals?.() ?? []),
-    ),
     error: (value) => {
       if (active()) connections.broadcast({ t: "error", ...value });
     },
@@ -164,10 +207,17 @@ export function startInstance(
     connection: function connection(state, problem) {
       if (!active()) return;
       instance.connectionProblem = problem;
+      if (state !== "connected") unseenRestored = false;
       instance.connectionState = state;
       connections.instanceConnection?.(instanceID, state);
       if (state !== "connected") index.projectAuthority("stale", instanceID);
       if (index.defaultInstance === instanceID) connections.connection(state);
+      if (state === "connected") {
+        if (index.defaultInstance === instanceID) phase?.("native-ready");
+        void restoreUnseen(() =>
+          active() && instance.connectionState === "connected"
+        ).catch(() => {});
+      }
       wakeWhenReady();
     },
     projectAuthority: (value) => {
@@ -183,29 +233,25 @@ export function startInstance(
         index.projectDirectoryAuthority(directory, authority, instanceID);
       }
     },
-    projectSeeds: (values) => {
-      if (active()) index.projectSeeds(values, instanceID);
+    projectSeeds: (values, current = () => true) => {
+      return index.projectSeeds(
+        values,
+        instanceID,
+        () => active() && current(),
+      );
     },
     projectMetadata: (project, source) =>
       active() && index.projectMetadata(project, source, instanceID),
-    indexReset: view.resetMetadata,
-    indexUpsert: view.upsertMetadata,
-    indexRemove: view.remove,
+    indexReset: (rows) => view.resetMetadata(rows),
+    indexUpsert: (row) => view.upsertMetadata(row),
+    indexRemove: (id) => view.remove(id),
     content: (id, event, clock) => {
       if (!active()) return;
       if (allowRelated(event) && claim(id)) {
         // Standalone producers can supply full native records directly. Even
         // there, neither a numbered suffix nor its projected part is a body.
-        if (held && !instance.transcript && event.op !== "part.blocks") {
-          const input = rawHeldContent(event);
-          if (input) held.content({ instanceID, sessionID: id }, input);
-        }
-        for (const source of sources) source.content?.(id, event);
-        connections.content(
-          id,
-          requestHandles?.content(admission, event) ?? event,
-          clock,
-        );
+        retainStandalone(id, event);
+        emitContent(id, event, clock);
       }
     },
     heldContent: (id, event) => {
@@ -223,15 +269,30 @@ export function startInstance(
         held?.invalidate({ instanceID, sessionID: id }, target);
       }
     },
+    historyStarted: () => {
+      if (active()) instance.historyStarted();
+    },
     bootstrapComplete: () => {
       if (!active()) return;
+      const wasPending = instance.historyPending;
       instance.inventoryComplete();
       if (!authoritySupplied) index.projectAuthority("current", instanceID);
+      if (wasPending) {
+        connections.publishHarness(instanceID);
+        if (index.defaultInstance === instanceID) phase?.("history-complete");
+      }
       connections.broadcast({ t: "bootstrap.complete" });
     },
     invalidate: (value) => {
       if (active()) connections.transcriptInvalidated(admission, value);
     },
+  };
+  return instance.start({
+    index: view,
+    get retainedSessions() {
+      return retained(sources.flatMap((source) => source.retained?.() ?? []));
+    },
+    ...sink,
   }).then(wakeWhenReady);
 }
 /** Takes ownership of the instance resources, sources and store on entry, even if startup fails. */
@@ -273,7 +334,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       // Retire the adapters first so a bootstrap waiting on native I/O can return.
       await Promise.allSettled(starts.values());
       if (server) await attempt(() => server!.shutdown());
-      await attempt(() => store.close());
+      await attempt(() => store.closeAsync());
       if (errors.length) {
         throw new AggregateError(errors, "Service cleanup failed");
       }
@@ -295,9 +356,6 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     const ownership = options.ownership ??
       new OwnershipMap(new SessionOwners(store), diagnostic);
     index.bindProjectOwners(ownership, instance.descriptor.id);
-    // The index's accepted lifetime change opens or closes a held generation:
-    // a deletion fences old reads and writes, an authoritative resurrection
-    // opens a new generation instead of reusing the old one.
     const stopTranscriptObservation = index.observe(
       function observeTranscriptTerminal(entry, previous) {
         const held = options.heldTranscripts;
@@ -344,6 +402,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       registry: rpc,
       receipts: new StorageRequests(new Requests(store)),
       policy: cfg.requests,
+      log: diagnostic,
       diagnostic: (id, cause, method) =>
         operationDiagnostic(diagnostic, method ?? "request", id, cause),
     });
@@ -413,7 +472,9 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         return Promise.reject(new StoppedError("Instance admission stopped"));
       }
       const id = owner.descriptor.id;
-      const starting = Promise.resolve().then(() => {
+      const starting = Promise.resolve().then(async () => {
+        if (stopping) throw new StoppedError("Instance admission stopped");
+        await options.prepareInstance?.(owner);
         if (stopping) throw new StoppedError("Instance admission stopped");
         transport.instanceConnection(id, "connecting");
         return startInstance(
@@ -426,6 +487,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           options.requestHandles,
           readiness,
           options.heldTranscripts,
+          options.phase,
         );
       }).catch(async (cause) => {
         if (stopping) return;
@@ -473,6 +535,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       auth,
       backend,
       store,
+      availability: store.availability,
       window: () => coordinator.window(),
       diagnostic: (id, cause, method) =>
         operationDiagnostic(diagnostic, method ?? "bootstrap", id, cause),
@@ -480,16 +543,13 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     await bootstrap.start();
     options.phase?.("auth-bootstrap-complete");
     check();
-    maintenance = setInterval(
-      () => {
-        try {
-          coordinator.maintenance();
-        } catch (error) {
-          diagnostic("warn", "request maintenance", error);
-        }
-      },
-      cfg.requests.livenessms,
-    );
+    maintenance = setInterval(() => {
+      try {
+        coordinator.maintenance();
+      } catch (error) {
+        diagnostic("warn", "request maintenance", error);
+      }
+    }, cfg.requests.livenessms);
     await listener.handle({
       cfg,
       auth,
@@ -528,6 +588,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       options.requestHandles,
       readiness,
       options.heldTranscripts,
+      options.phase,
     );
     check();
     options.phase?.("default-adapter-started");

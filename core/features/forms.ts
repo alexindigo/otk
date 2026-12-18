@@ -30,6 +30,9 @@ type Partition = {
   version: number;
   stop(): void;
 };
+export type SessionFormFact = Pick<FormRequest, "id" | "presentation"> & {
+  sessionID: string;
+};
 /** Pending forms are volatile user-attention state, not a transcript or durable receipt. */
 export class FormsFeature implements FrameSource {
   #owners = new Map<string, Partition>();
@@ -126,6 +129,24 @@ export class FormsFeature implements FrameSource {
       }
     }
     return result;
+  }
+  /** Borrow only published session input facts; never refresh for a reader. */
+  *sessionForms(sessionID?: string): IterableIterator<SessionFormFact> {
+    for (const { requests } of this.#owners.values()) {
+      for (const request of requests) {
+        if (
+          request.owner.kind !== "session" || request.fresh === false ||
+          sessionID !== undefined && request.owner.sessionID !== sessionID
+        ) {
+          continue;
+        }
+        yield {
+          sessionID: request.owner.sessionID,
+          id: request.id,
+          presentation: request.presentation,
+        };
+      }
+    }
   }
   async snapshot(): Promise<ServerFrame> {
     await Promise.all(

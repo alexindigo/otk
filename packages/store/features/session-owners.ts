@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { OtkDb } from "../db.ts";
+import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 type StoredPlacement = {
   kind:
@@ -52,7 +52,12 @@ export class SessionOwners {
   }
 
   /** Check a complete witness (e.g. child and parent) before inserting any of it. */
-  claim(instanceID: string, ids: readonly string[], firstSeen: number):
+  claim(
+    instanceID: string,
+    ids: readonly string[],
+    firstSeen: number,
+    tx?: StoreWrite,
+  ):
     | { id: string; owner: string }
     | undefined {
     return this.db.write(() => {
@@ -68,6 +73,6 @@ export class SessionOwners {
         );
         for (const id of unclaimed) insert.run(id, instanceID, firstSeen);
       }
-    });
+    }, tx);
   }
 }

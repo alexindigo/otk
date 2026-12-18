@@ -19,6 +19,7 @@ deno compile --frozen --node-modules-dir=none --exclude-unused-npm \
   --allow-net --allow-read --allow-write --allow-env --allow-run --allow-sys=systemMemoryInfo \
   --include "build/opencode-pty/$target/opencode-pty" \
   --include core/digest/worker.ts \
+  --include packages/store/checkpoint-worker.ts \
   --include packages/harness-opencode-v1/digest-migrations \
   --include packages/harness-opencode-v2-server/digest-migrations \
   --include core/http/routes \

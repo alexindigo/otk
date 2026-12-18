@@ -3,5 +3,5 @@ import type { Handler } from "@pathfinder/pathfinder";
 import "../../../app.ts";
 import { bootstrapAdmission } from "../../../bootstrap-route.ts";
 const handler: Handler = (request, { app }) =>
-  bootstrapAdmission(app.bootstrap, "bootstrap.login", request._raw);
+  bootstrapAdmission(app.bootstrap, "bootstrap.login", request);
 export default handler;
