@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { execFile } from "node:child_process";
+import { stat } from "node:fs/promises";
 import { promisify } from "node:util";
-import type { ProgramsFrame } from "@otk/protocol";
+import type { ProgramsFrame, ProjectOrderFrame } from "@otk/protocol";
 import { expect } from "../fixtures/evidence.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { wire } from "../fixtures/wire.ts";
@@ -145,4 +146,66 @@ test("sessions.settings-auto-programs", { tag: ["@sessions"] }, async (
       return range.getClientRects().length;
     }),
   ).toBe(1);
+});
+
+test("sessions.program-header-add-project-creates-and-assigns-folder", {
+  tag: ["@sessions", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const parent = state.directory + "/program-projects";
+  const directory = parent + "/release-tools";
+  await state.product("projects.templates", {
+    templates: [`${parent}/{project}`],
+  });
+  const program = await state.product("programs.create", { name: "Release" });
+  await state.product("layout.patch", { leftCollapsed: false });
+
+  const stream = await wire(page);
+  await page.goto(state.url);
+  const header = page.locator(`[data-program=${JSON.stringify(program.id)}]`);
+  const plus = header.getByRole("button", { name: "Add project to Release" });
+  const more = header.getByRole("button", { name: "Program menu for Release" });
+  await header.hover();
+  await expect(plus).toBeVisible();
+  await expect(more).toBeVisible();
+  const [labelBox, plusBox, moreBox] = await Promise.all([
+    header.boundingBox(),
+    plus.boundingBox(),
+    more.boundingBox(),
+  ]);
+  expect(plusBox!.x + plusBox!.width).toBeLessThanOrEqual(moreBox!.x + 0.5);
+  expect(Math.abs(moreBox!.x + moreBox!.width - labelBox!.x - labelBox!.width))
+    .toBeLessThanOrEqual(0.5);
+  expect(
+    Math.abs(
+      plusBox!.y + plusBox!.height / 2 - moreBox!.y - moreBox!.height / 2,
+    ),
+  )
+    .toBeLessThanOrEqual(0.5);
+
+  await plus.click();
+  const dialog = page.getByRole("dialog", {
+    name: "Add project to Release",
+    exact: true,
+  });
+  await dialog.getByRole("textbox", { name: "Project name" }).fill(
+    "release-tools",
+  );
+  await expect(dialog.getByText(directory, { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "Add project", exact: true })
+    .click();
+  await expect(dialog).toHaveCount(0);
+  expect((await stat(directory)).isDirectory()).toBe(true);
+  const group = page.locator(".otk-program-group").filter({ has: header });
+  await expect(group.locator(`[data-project=${JSON.stringify(directory)}]`))
+    .toBeVisible();
+  await expect.poll(() => {
+    const frame = stream.received.filter((item) => item.t === "programs")
+      .at(-1) as ProgramsFrame | undefined;
+    const order = stream.received.filter((item) => item.t === "projects.order")
+      .at(-1) as ProjectOrderFrame | undefined;
+    const saved = order?.projects.find(({ directories }) =>
+      directories.includes(directory)
+    );
+    return saved && frame?.members[saved.id];
+  }).toEqual({ program: program.id, by: "user" });
 });

@@ -2,6 +2,9 @@
 import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
 import * as client from "@otk/client";
 import type { StateFactory, StateStore } from "@otk/client";
+import type { RpcParams } from "@otk/protocol";
+
+type Added = { directory: string; otkProjectID?: string };
 
 function setup(factory?: StateFactory) {
   let connection = { sidecarId: "first", key: 1, connected: true };
@@ -12,9 +15,15 @@ function setup(factory?: StateFactory) {
   }[] = [];
   const additions: {
     id: string;
-    directory: string;
-    result: ReturnType<typeof Promise.withResolvers<{ directory: string }>>;
+    params: RpcParams<"projects.add">;
+    result: ReturnType<typeof Promise.withResolvers<Added>>;
   }[] = [];
+  const assignments: {
+    id: string;
+    params: RpcParams<"programs.assign">;
+    result: ReturnType<typeof Promise.withResolvers<void>>;
+  }[] = [];
+  const assignmentStarted = Promise.withResolvers<void>();
   const opened: { sidecarId: string; directory: string }[] = [];
   let closed = 0;
   const owner = client.createProjectPicker({
@@ -24,9 +33,15 @@ function setup(factory?: StateFactory) {
       requests.push({ id, signal, result });
       return result.promise;
     },
-    add: (id, directory) => {
-      const result = Promise.withResolvers<{ directory: string }>();
-      additions.push({ id, directory, result });
+    add: (id, params) => {
+      const result = Promise.withResolvers<Added>();
+      additions.push({ id, params, result });
+      return result.promise;
+    },
+    assign: (id, params) => {
+      const result = Promise.withResolvers<void>();
+      assignments.push({ id, params, result });
+      assignmentStarted.resolve();
       return result.promise;
     },
     open: (project) => {
@@ -41,6 +56,8 @@ function setup(factory?: StateFactory) {
     owner,
     requests,
     additions,
+    assignments,
+    assignmentStarted: assignmentStarted.promise,
     opened,
     closed: () => closed,
     connection: (value: typeof connection) => {
@@ -202,10 +219,16 @@ Deno.test("project addition captures its server and normalized path and shares d
     assertStrictEquals(work, duplicate);
     await Promise.resolve();
     f.connection({ sidecarId: "second", key: 1, connected: true });
-    assertEquals(f.additions.map(({ id, directory }) => ({ id, directory })), [{
-      id: "first",
-      directory: "/chosen",
-    }]);
+    assertEquals(
+      f.additions.map(({ id, params }) => ({
+        id,
+        directory: params.directory,
+      })),
+      [{
+        id: "first",
+        directory: "/chosen",
+      }],
+    );
     assertEquals(f.opened, []);
     assertEquals(f.closed(), 0);
     f.additions[0].result.resolve({ directory: "/canonical/chosen" });
@@ -238,4 +261,61 @@ Deno.test("project addition propagates failure, permits retry and cannot navigat
   await retry;
   assertEquals(f.opened, []);
   assertEquals(f.closed(), 0);
+});
+
+Deno.test("project directory preview uses the first configured template and trims the input name", () => {
+  assertEquals(client.projectBaseTemplate(["/fixed"]), undefined);
+  const template = client.projectBaseTemplate([
+    "/fixed",
+    "~/Projects/{project}/",
+    "/other/{project}",
+  ]);
+  assertEquals(template, "~/Projects/{project}/");
+  assertEquals(
+    client.previewProjectDirectory(template!, "  release-$&  "),
+    "~/Projects/release-$&",
+  );
+});
+
+Deno.test("named project addition assigns the saved project ID on the captured server before opening", async () => {
+  const f = setup();
+  try {
+    const intent = {
+      sidecarId: "first",
+      name: "  release  ",
+      create: true,
+      programID: "chosen",
+    };
+    const work = f.owner.add(intent);
+    const rejection = assertRejects(
+      () => f.owner.add({ ...intent, programID: "other" }),
+      Error,
+      "already in progress",
+    );
+    await Promise.resolve();
+    f.connection({ sidecarId: "second", key: 2, connected: true });
+    assertEquals(f.additions[0]?.id, "first");
+    assertEquals(f.additions[0]?.params, { name: "  release  ", create: true });
+    f.additions[0].result.resolve({
+      directory: "/canonical/release",
+      otkProjectID: "otk-release",
+    });
+    await f.assignmentStarted;
+    assertEquals(f.assignments[0]?.id, "first");
+    assertEquals(f.assignments[0]?.params, {
+      project: "otk-release",
+      program: "chosen",
+    });
+    assertEquals(f.opened, []);
+    assertEquals(f.closed(), 0);
+    f.assignments[0].result.resolve();
+    await Promise.all([work, rejection]);
+    assertEquals(f.opened, [{
+      sidecarId: "first",
+      directory: "/canonical/release",
+    }]);
+    assertEquals(f.closed(), 1);
+  } finally {
+    f.owner.dispose();
+  }
 });

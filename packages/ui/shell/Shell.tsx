@@ -1139,6 +1139,7 @@ export default function Shell(
             openProject,
             openProjectDraft: (target) =>
               navigation.openDraft({ kind: "project", ...target }),
+            mutateProgram: resources.mutateProgram,
             draftImages,
             showDraft: leaveSheet,
             addToPrompt: (text) => {

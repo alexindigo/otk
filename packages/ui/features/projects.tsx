@@ -2,8 +2,20 @@
 import { tooltip } from "../components/tooltip.ts";
 import ScrollRegion from "../components/ScrollRegion.tsx";
 import "./projects.css" with { type: "text" };
-import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
-import { createProjectPicker, type ServerResources } from "@otk/client";
+import {
+  createEffect,
+  createSignal,
+  createUniqueId,
+  For,
+  onCleanup,
+  Show,
+} from "solid-js";
+import {
+  createProjectPicker,
+  previewProjectDirectory,
+  projectBaseTemplate,
+  type ServerResources,
+} from "@otk/client";
 import type { DialogProps, DialogRegistry } from "../registries/shell.ts";
 import { useShellPorts } from "../shell/context.tsx";
 import Form, {
@@ -19,31 +31,83 @@ import PreferenceControls, {
 import { registerProjectSettings } from "./project-settings.tsx";
 import { retainForReload } from "../state/reload.tsx";
 import { choicePaint, unsettled } from "../components/Unsettled.tsx";
+import {
+  BoundDisclosure,
+  useDisclosure,
+  useDisclosures,
+} from "../components/Disclosure.tsx";
+
+interface AddProjectDialogInput {
+  sidecarId?: string;
+  programID?: string;
+  programName?: string;
+}
 
 export function registerProjectDialogs(dialogs: DialogRegistry): void {
   registerProjectSettings(dialogs);
-  dialogs.register({
+  dialogs.register<AddProjectDialogInput | undefined>({
     id: "add-project",
     size: "form",
-    title: "Add project",
+    title: (input) =>
+      input?.programName
+        ? `Add project to ${input.programName}`
+        : "Add project",
     commandId: "project.add",
     component: AddProject,
   });
 }
-function AddProject(props: DialogProps) {
+function AddProject(props: DialogProps<AddProjectDialogInput | undefined>) {
   const shell = useShellPorts();
   const { commands, reportOperation } = useCommandPorts();
+  const target = props.input;
   const [server, setServer] = createSignal(
-    shell.servers().find((s) => s.status === "connected")?.id ?? "local",
+    target?.sidecarId ??
+      shell.servers().find((s) => s.status === "connected")?.id ?? "local",
   );
+  const [name, setName] = createSignal("");
   const [path, setPath] = createSignal("");
-  props.guard({ dirty: () => !!path() });
-  retainForReload("add-project", {
-    snapshot: () => ({ server: server(), path: path() }),
+  const [create, setCreate] = createSignal(false);
+  const template = () =>
+    projectBaseTemplate(shell.inbox(server()).state.inbox.pathTemplates);
+  const disclosures = useDisclosures();
+  const advancedKind = "addProjectAdvanced";
+  const advancedIdentity = { scope: "add-project", id: createUniqueId() };
+  const advanced = useDisclosure(advancedKind, advancedIdentity, {
+    required: () => !template(),
+  });
+  onCleanup(() =>
+    disclosures?.retire({
+      kind: advancedKind,
+      identity: advancedIdentity,
+    })
+  );
+  props.guard({ dirty: () => !!(name() || path() || create()) });
+  const reloadKey = target?.programID
+    ? JSON.stringify(["add-project", target.sidecarId, target.programID])
+    : "add-project";
+  retainForReload(reloadKey, {
+    snapshot: () => ({
+      server: server(),
+      name: name(),
+      path: path(),
+      create: create(),
+      advanced: advanced.chosen() ? advanced.open() : undefined,
+    }),
     restore(value) {
-      const saved = value as { server: string; path: string };
+      const saved = value as {
+        server: string;
+        name?: string;
+        path: string;
+        create?: boolean;
+        advanced?: boolean;
+      };
       setServer(saved.server);
+      setName(saved.name ?? "");
       setPath(saved.path);
+      setCreate(saved.create ?? false);
+      if (saved.advanced !== undefined || saved.path) {
+        void advanced.set(saved.advanced ?? true);
+      }
     },
   });
   const connection = () => {
@@ -59,8 +123,11 @@ function AddProject(props: DialogProps) {
     reportOperation,
     scan: (id, signal) =>
       shell.connection(id).rpc.call("projects.scan", {}, signal),
-    add: (id, directory) =>
-      shell.connection(id).rpc.call("projects.add", { directory }),
+    add: (id, params) => shell.connection(id).rpc.call("projects.add", params),
+    assign: async (id, params) => {
+      if (!shell.mutateProgram) throw new Error("Programs are unavailable.");
+      await shell.mutateProgram(id, "programs.assign", params);
+    },
     open: shell.openProjectDraft ?? shell.openProject,
     openSession: (target) => {
       void commands.run("session.open", target);
@@ -70,44 +137,20 @@ function AddProject(props: DialogProps) {
   });
   onCleanup(() => picker.dispose());
   createEffect(connection, (value) => picker.connect(value));
-  return (
-    <>
-      <Form
-        title="Project directory"
-        submitLabel="Add project"
-        tooltip="Project directory - add the directory to your tracked projects."
-        pendingLabel="Adding project..."
-        onSubmit={(data) =>
-          picker.add({
-            sidecarId: String(data.get("server")),
-            directory: String(data.get("directory")),
-          })}
-      >
-        <p class="otk-muted">
-          Add a directory to start tracking this project.
-        </p>
-        <label>
-          Server<FormSelect
-            tooltip="Server - choose where to look for the directory."
-            name="server"
-            label="Server"
-            value={server()}
-            onValue={setServer}
-            options={shell.servers().filter((s) => s.status === "connected")
-              .map((s) => ({ value: s.id, label: s.label }))}
-          />
-        </label>
-        <label>
-          Path<FormInput
-            name="directory"
-            class="otk-path"
-            required
-            value={path()}
-            placeholder="/home/me/Projects/my-project"
-            onInput={(e) => setPath(e.currentTarget.value)}
-          />
-        </label>
-      </Form>
+  function submit(data: FormData) {
+    return picker.add({
+      sidecarId: String(data.get("server")),
+      programID: target?.programID,
+      ...(data.has("directory")
+        ? {
+          directory: String(data.get("directory")),
+          create: data.has("create"),
+        }
+        : { name: String(data.get("name")), create: true }),
+    });
+  }
+  function ScannedProjects() {
+    return (
       <ScrollRegion
         as="section"
         frameClass="otk-template-paths-frame"
@@ -145,7 +188,88 @@ function AddProject(props: DialogProps) {
           </p>
         </Show>
       </ScrollRegion>
-    </>
+    );
+  }
+  return (
+    <BoundDisclosure
+      kind={advancedKind}
+      binding={advanced}
+      variant="label"
+      label="Advanced"
+      hasContent={() => true}
+      layout={(slots) => (
+        <>
+          <Form
+            title="Project directory"
+            submitLabel="Add project"
+            tooltip="Project directory - add the directory to your tracked projects."
+            pendingLabel="Adding project..."
+            submitDisabled={!template() && !slots.open()}
+            onSubmit={submit}
+          >
+            <label>
+              Server<FormSelect
+                tooltip="Server - choose where to look for the directory."
+                name="server"
+                label="Server"
+                value={server()}
+                onValue={setServer}
+                readonly={!!target?.programID}
+                options={shell.servers().filter((s) => s.status === "connected")
+                  .map((s) => ({ value: s.id, label: s.label }))}
+              />
+            </label>
+            <Show when={!slots.open() && template()}>
+              {(base) => (
+                <>
+                  <label>
+                    Project name<FormInput
+                      name="name"
+                      required
+                      value={name()}
+                      placeholder="my-project"
+                      onInput={(e) => setName(e.currentTarget.value)}
+                    />
+                  </label>
+                  <Show when={name().trim()}>
+                    <output class="otk-path otk-project-directory-preview">
+                      {previewProjectDirectory(base(), name())}
+                    </output>
+                  </Show>
+                </>
+              )}
+            </Show>
+            {slots.trigger()}
+            {slots.region()}
+          </Form>
+          <Show when={slots.open()}>
+            <ScannedProjects />
+          </Show>
+        </>
+      )}
+    >
+      {() => (
+        <div class="otk-add-project-manual">
+          <label>
+            Directory path<FormInput
+              name="directory"
+              class="otk-path"
+              required
+              value={path()}
+              placeholder="/home/me/Projects/my-project"
+              onInput={(e) => setPath(e.currentTarget.value)}
+            />
+          </label>
+          <SettingsToggle
+            label="Create directory if needed"
+            name="create"
+            tooltip="Create directory if needed - create the folder when it does not exist."
+            checked={create()}
+            onChange={setCreate}
+          />
+        </div>
+      )}
+    </BoundDisclosure>
   );
 }
 

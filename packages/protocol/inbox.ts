@@ -184,6 +184,10 @@ export interface ProjectRecord {
   lastVisit: number;
   inactiveAt?: number;
 }
+export interface AddedProject extends ProjectRecord {
+  /** The saved project-order identity, absent from older add receipts. */
+  otkProjectID?: string;
+}
 export interface TaskRecord {
   id: string;
   directory: string;
@@ -458,13 +462,28 @@ export type InboxOp =
   }
   | { op: "templates"; values: string[] }
   | { op: "discovery"; directories: string[]; failure?: PublicFailure };
+/** The first configured directory template that accepts a project name. */
+export function projectBaseTemplate(
+  templates: readonly string[],
+): string | undefined {
+  return templates.find((template) => template.includes("{project}"));
+}
+
+/** Substitute literally; a name can contain replacement tokens such as $&. */
+export function previewProjectDirectory(
+  template: string,
+  name: string,
+): string {
+  return template.replace("{project}", () => name.trim()).replace(/\/+$/, "");
+}
+
 /** Feature-owned contracts, composed by the open RPC interface. */
 export interface InboxRpcMethods {
   "inbox.get": { params: Record<string, never>; result: InboxBaseline };
   "projects.list": { params: Record<string, never>; result: ProjectRecord[] };
   "projects.add": {
-    params: { directory: string };
-    result: ProjectRecord & { sessionID?: string };
+    params: { directory?: string; name?: string; create?: boolean };
+    result: AddedProject & { sessionID?: string };
   };
   "projects.inactive": {
     params: { directory: string; inactive: boolean };
@@ -700,7 +719,7 @@ export interface InboxRequestReceipts {
   tasks: TaskRecord[];
   "task-closed": { taskID: string; closed: true };
   "task-move": TaskRecord | null;
-  project: ProjectRecord;
+  project: AddedProject;
   "project-visit": ProjectRecord | null;
   "project-order-move": true;
   "program-created": string;

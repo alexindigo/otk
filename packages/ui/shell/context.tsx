@@ -74,6 +74,7 @@ export interface ShellPorts {
   reportFailure?(cause: unknown): void;
   openProject(project: ProjectSelection): void;
   openProjectDraft?(project: ProjectSelection): void;
+  mutateProgram?: import("@otk/client").ServerResources["mutateProgram"];
   addToPrompt(text: string): Promise<void> | void;
   draftImages?: import("@otk/client").DraftImages;
   showDraft?(): Promise<void>;

@@ -495,12 +495,28 @@ test("projects.add uses local execution and recovers pre-upgrade createdReceipt 
     const added = res.outcome.result as {
       directory: string;
       added: boolean;
+      otkProjectID?: string;
       sessionID?: string;
     };
     assertEquals(added.directory, root);
     assertEquals(added.added, true);
     assertEquals(added.sessionID, undefined);
     assertEquals(createCalls, 0);
+    const saved = inbox.projectOrder.frame("local").projects.find((row) =>
+      row.directories.includes(root)
+    );
+    assert(saved);
+    assertEquals(added.otkProjectID, saved.id);
+    const receipt = receipts.get({
+      principal: "local",
+      client_id: ref.clientID,
+      intent_key: ref.key,
+    });
+    assert(receipt);
+    assertEquals(
+      await policy.recover!(registry.context, receipt, undefined as never),
+      { state: "complete", result: added },
+    );
 
     // 2. Pre-upgrade projectSessionReceipt row recovers cleanly.
     const preSession = {
