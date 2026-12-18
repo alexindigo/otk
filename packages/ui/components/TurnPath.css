@@ -19,6 +19,7 @@
   column-gap: var(--space-2);
 }
 .otk-turn-path-row.is-tool,
+.otk-turn-path-row.is-skill,
 .otk-turn-path-row.is-permission-allowed,
 .otk-turn-path-row.is-permission-rejected,
 .otk-turn-path-row.is-permission-pending,
@@ -123,6 +124,7 @@
   border: 1.5px solid var(--otk-fg-3);
   background: var(--otk-bg);
 }
+.otk-turn-path-mark.is-skill,
 .otk-turn-path-mark.is-permission-allowed,
 .otk-turn-path-mark.is-permission-rejected,
 .otk-turn-path-mark.is-permission-pending {
@@ -130,6 +132,9 @@
   block-size: var(--space-4);
   border-radius: 0;
   background: var(--otk-bg);
+}
+.otk-turn-path-mark.is-skill {
+  color: var(--otk-lamp-finished);
 }
 .otk-turn-path-mark.is-permission-allowed {
   color: var(--otk-lamp-working);
@@ -159,7 +164,8 @@
 }
 .otk-turn-path-bead:hover .otk-turn-path-mark,
 .otk-turn-path-row.is-open .otk-turn-path-mark,
-.otk-turn-path-row:has(.otk-turn-path-chip:hover) .otk-turn-path-mark {
+.otk-turn-path-row:has(.otk-turn-path-chip:hover) .otk-turn-path-mark,
+.otk-turn-path-row:has(.otk-turn-path-skill-link:hover) .otk-turn-path-mark {
   outline: 2px solid var(--otk-accent-text);
   outline-offset: 2px;
 }
@@ -229,4 +235,36 @@
   flex: none;
   color: var(--otk-accent-text);
   font: 500 var(--text-meta)/var(--line-meta) var(--font-ui);
+}
+.otk-turn-path-skill-row {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: top;
+  min-block-size: var(--control-size);
+  max-inline-size: 100%;
+  gap: var(--space-1);
+  margin-block-end: var(--space-1);
+  font: 400 var(--text-ui)/var(--line-ui) var(--font-ui);
+}
+.otk-turn-path-skill-prefix {
+  flex: none;
+  white-space: nowrap;
+  color: var(--otk-fg-3);
+}
+.otk-turn-path-skill-link {
+  min-inline-size: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-inline-code);
+  background: transparent;
+  color: var(--otk-accent-text);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: calc(2 * var(--otk-unit));
+  text-decoration-color: color-mix(in srgb, currentColor 45%, transparent);
+}
+.otk-turn-path-skill-link:is(:hover, :focus-visible) {
+  background: transparent;
+  color: var(--otk-accent-text);
+  text-decoration-color: currentColor;
 }
