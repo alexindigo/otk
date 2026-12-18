@@ -142,9 +142,19 @@ async function readBoundedFile(
   return out;
 }
 
+function requirePrivateFileMode(mode: number | null): void {
+  if (mode === null || (mode & 0o777) !== 0o600) {
+    throw new TargetError(
+      "secret_insecure_permissions",
+      "Referenced secret file must have verifiable 0600 permissions",
+      { status: 500 },
+    );
+  }
+}
+
 /**
  * Resolve a DigitalOcean API token secret reference (`env:<VAR>` or `file:<name>`).
- * Enforces non-symlink `0600` regular files strictly under `~/.config/otk/secrets/`.
+ * Requires non-symlink `0600` regular files with POSIX mode reporting.
  */
 export async function defaultResolveDigitalOceanSecret(
   ref: string,
@@ -234,13 +244,7 @@ export async function defaultResolveDigitalOceanSecret(
       { status: 500 },
     );
   }
-  if (fileLstat.mode !== null && (fileLstat.mode & 0o777) !== 0o600) {
-    throw new TargetError(
-      "secret_insecure_permissions",
-      "Referenced secret file must have 0600 permissions",
-      { status: 500 },
-    );
-  }
+  requirePrivateFileMode(fileLstat.mode);
   if (fileLstat.size > maxBytes) {
     throw new TargetError(
       "secret_too_large",
@@ -293,13 +297,7 @@ export async function defaultResolveDigitalOceanSecret(
         { status: 500 },
       );
     }
-    if (fdStat.mode !== null && (fdStat.mode & 0o777) !== 0o600) {
-      throw new TargetError(
-        "secret_insecure_permissions",
-        "Referenced secret file must have 0600 permissions",
-        { status: 500 },
-      );
-    }
+    requirePrivateFileMode(fdStat.mode);
     if (fdStat.size > maxBytes) {
       throw new TargetError(
         "secret_too_large",

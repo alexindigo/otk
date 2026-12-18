@@ -2,5 +2,8 @@
   "name": "@otk/target-digitalocean",
   "version": "0.1.0",
   "license": "LGPL-3.0-only",
-  "exports": "./mod.ts"
+  "exports": "./mod.ts",
+  "imports": {
+    "yaml": "jsr:@eemeli/yaml@2.8.3"
+  }
 }

@@ -251,38 +251,85 @@ export class DigitalOceanProvider implements TargetProvider {
     return ip;
   }
 
+  async #withLifecycleDeadline<T>(
+    timeoutMs: number,
+    caller: AbortSignal | undefined,
+    timeoutError: () => TargetError,
+    operation: (
+      signal: AbortSignal,
+      remainingMs: () => number,
+    ) => Promise<T>,
+  ): Promise<T> {
+    const deadline = this.#clock() + timeoutMs;
+    const controller = new AbortController();
+    const signal = caller
+      ? AbortSignal.any([caller, controller.signal])
+      : controller.signal;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    const remainingMs = () => {
+      const remaining = deadline - this.#clock();
+      if (remaining <= 0) controller.abort();
+      signal.throwIfAborted();
+      return remaining;
+    };
+
+    try {
+      remainingMs();
+      const result = await operation(signal, remainingMs);
+      remainingMs();
+      return result;
+    } catch (error) {
+      if (
+        controller.signal.aborted && signal.reason === controller.signal.reason
+      ) {
+        throw timeoutError();
+      }
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async #destroyAndVerify404(
     token: string,
     dropletId: number,
     signal?: AbortSignal,
   ): Promise<void> {
-    const deleted = await this.#api.deleteDroplet(token, dropletId, signal);
-    if (deleted.alreadyGone) {
-      return;
-    }
-
-    const deadline = this.#clock() + this.#destroyTimeoutMs;
-    let delayMs = this.#destroyPollIntervalMs;
-
-    while (true) {
-      const lookup = await this.#api.getDroplet(token, dropletId, signal);
-      if (lookup.notFound) {
-        return;
-      }
-      if (this.#clock() >= deadline) {
-        throw new TargetError(
+    await this.#withLifecycleDeadline(
+      this.#destroyTimeoutMs,
+      signal,
+      () =>
+        new TargetError(
           "destroy_verification_timeout",
           `DigitalOcean droplet ${dropletId} destruction not confirmed (expected HTTP 404)`,
           { status: 504 },
+        ),
+      async (operationSignal, remainingMs) => {
+        const deleted = await this.#api.deleteDroplet(
+          token,
+          dropletId,
+          operationSignal,
         );
-      }
-      const remaining = Math.max(0, deadline - this.#clock());
-      await this.#sleep(Math.min(delayMs, remaining), signal);
-      delayMs = Math.min(
-        this.#destroyPollMaxIntervalMs,
-        Math.max(1, delayMs * 2),
-      );
-    }
+        if (deleted.alreadyGone) return;
+
+        let delayMs = this.#destroyPollIntervalMs;
+        while (true) {
+          remainingMs();
+          const lookup = await this.#api.getDroplet(
+            token,
+            dropletId,
+            operationSignal,
+          );
+          if (lookup.notFound) return;
+          await this.#sleep(Math.min(delayMs, remainingMs()), operationSignal);
+          delayMs = Math.min(
+            this.#destroyPollMaxIntervalMs,
+            Math.max(1, delayMs * 2),
+          );
+        }
+      },
+    );
   }
 
   async #cleanupFailedFork(
@@ -331,7 +378,8 @@ export class DigitalOceanProvider implements TargetProvider {
             ],
             signal,
           },
-          { knownHostsStore: this.#knownHostsStore },
+          // A read-only readiness check does not need remote command grace.
+          { knownHostsStore: this.#knownHostsStore, abortGraceMs: 0 },
         )
       ) {
         if (ev.t === "exit") {
@@ -574,123 +622,129 @@ export class DigitalOceanProvider implements TargetProvider {
       );
 
       const dropletId = validateDropletId(created.id, "created droplet ID");
-      const deadline = this.#clock() + this.#readyTimeoutMs;
+      let waitingForAddress = true;
 
       try {
-        // 1. Poll until droplet is `active` AND has an IPv4 matching `networkType`.
-        let droplet = created;
-        let ip = droplet.status === "active"
-          ? selectDropletIpv4(droplet, poolCfg.networkType)
-          : undefined;
+        return await this.#withLifecycleDeadline(
+          this.#readyTimeoutMs,
+          signal,
+          () =>
+            waitingForAddress
+              ? new TargetError(
+                "droplet_ready_timeout",
+                `DigitalOcean droplet ${dropletId} did not become active with a ${poolCfg.networkType} IPv4 address in time`,
+                { status: 504 },
+              )
+              : new TargetError(
+                "droplet_ssh_ready_timeout",
+                `DigitalOcean droplet ${dropletId} SSH/cloud-init workspace did not become ready in time`,
+                { status: 504 },
+              ),
+          async (operationSignal, remainingMs) => {
+            // 1. Poll until droplet is `active` AND has an IPv4 matching `networkType`.
+            let droplet = created;
+            let ip = droplet.status === "active"
+              ? selectDropletIpv4(droplet, poolCfg.networkType)
+              : undefined;
 
-        while (droplet.status !== "active" || !ip) {
-          if (signal?.aborted) {
-            throw new DOMException("Droplet fork aborted", "AbortError");
-          }
-          if (this.#clock() >= deadline) {
-            throw new TargetError(
-              "droplet_ready_timeout",
-              `DigitalOcean droplet ${dropletId} did not become active with a ${poolCfg.networkType} IPv4 address in time`,
-              { status: 504 },
+            while (droplet.status !== "active" || !ip) {
+              await this.#sleep(
+                Math.min(this.#readyPollIntervalMs, remainingMs()),
+                operationSignal,
+              );
+              remainingMs();
+              const lookup = await this.#api.getDroplet(
+                token,
+                dropletId,
+                operationSignal,
+              );
+              if (lookup.notFound) {
+                throw new TargetError(
+                  "droplet_disappeared",
+                  `DigitalOcean droplet ${dropletId} disappeared before becoming active`,
+                  { status: 502 },
+                );
+              }
+              droplet = lookup.droplet;
+              ip = droplet.status === "active"
+                ? selectDropletIpv4(droplet, poolCfg.networkType)
+                : undefined;
+            }
+
+            // 2. Pre-pin the generated Ed25519 public host key BEFORE the first SSH packet (zero internet TOFU!).
+            remainingMs();
+            waitingForAddress = false;
+            const knownHostsLine = formatKnownHostsLine(
+              ip,
+              hostKey.publicKey,
+              poolCfg.port,
             );
-          }
-          const remaining = Math.max(0, deadline - this.#clock());
-          await this.#sleep(
-            Math.min(this.#readyPollIntervalMs, remaining),
-            signal,
-          );
-          const lookup = await this.#api.getDroplet(token, dropletId, signal);
-          if (lookup.notFound) {
-            throw new TargetError(
-              "droplet_disappeared",
-              `DigitalOcean droplet ${dropletId} disappeared before becoming active`,
-              { status: 502 },
+            const knownHostsPath = await store.pin(
+              input.instanceID,
+              knownHostsLine,
             );
-          }
-          droplet = lookup.droplet;
-          ip = droplet.status === "active"
-            ? selectDropletIpv4(droplet, poolCfg.networkType)
-            : undefined;
-        }
 
-        // 2. Pre-pin the generated Ed25519 public host key BEFORE the first SSH packet (zero internet TOFU!).
-        const knownHostsLine = formatKnownHostsLine(
-          ip,
-          hostKey.publicKey,
-          poolCfg.port,
-        );
-        const knownHostsPath = await store.pin(
-          input.instanceID,
-          knownHostsLine,
-        );
+            // 3. Wait for SSH + cloud-init completion + writable disk-backed workspace & tmp.
+            const probeConn = this.#sshConnection(
+              input.instanceID,
+              {
+                sshUser: poolCfg.sshUser,
+                workspace: poolCfg.workspace,
+                port: poolCfg.port,
+                sshKeyPath: poolCfg.sshKeyPath,
+                knownHosts: knownHostsPath,
+              },
+              ip,
+            );
 
-        // 3. Wait for SSH + cloud-init completion + writable disk-backed workspace & tmp.
-        const probeConn = this.#sshConnection(
-          input.instanceID,
-          {
-            sshUser: poolCfg.sshUser,
-            workspace: poolCfg.workspace,
-            port: poolCfg.port,
-            sshKeyPath: poolCfg.sshKeyPath,
-            knownHosts: knownHostsPath,
+            while (true) {
+              remainingMs();
+              const probe = await this.#probeDropletReadiness(
+                probeConn,
+                poolCfg.workspace,
+                operationSignal,
+              );
+              if (probe.state === "ready") {
+                break;
+              }
+              if (probe.state === "fatal") {
+                throw new TargetError(probe.code, probe.message, {
+                  status: 502,
+                });
+              }
+              await this.#sleep(
+                Math.min(this.#readyPollIntervalMs, remainingMs()),
+                operationSignal,
+              );
+            }
+
+            const forkConfig: DigitalOceanStaticConfig = {
+              dropletId,
+              apiTokenRef: poolCfg.apiTokenRef,
+              networkType: poolCfg.networkType,
+              sshUser: poolCfg.sshUser,
+              workspace: poolCfg.workspace,
+              ...(poolCfg.port !== undefined ? { port: poolCfg.port } : {}),
+              sshKeyPath: poolCfg.sshKeyPath,
+              knownHosts: knownHostsPath,
+            };
+
+            const destroyMeta: Record<string, unknown> = {
+              provider: this.kind,
+              dropletId,
+              instanceID: input.instanceID,
+              installID: input.installID,
+              apiTokenRef: poolCfg.apiTokenRef,
+              region: poolCfg.region,
+            };
+
+            return {
+              externalRef: String(dropletId),
+              config: forkConfig,
+              destroyMeta,
+            };
           },
-          ip,
         );
-
-        while (true) {
-          if (signal?.aborted) {
-            throw new DOMException("Droplet fork aborted", "AbortError");
-          }
-          const probe = await this.#probeDropletReadiness(
-            probeConn,
-            poolCfg.workspace,
-            signal,
-          );
-          if (probe.state === "ready") {
-            break;
-          }
-          if (probe.state === "fatal") {
-            throw new TargetError(probe.code, probe.message, { status: 502 });
-          }
-          if (this.#clock() >= deadline) {
-            throw new TargetError(
-              "droplet_ssh_ready_timeout",
-              `DigitalOcean droplet ${dropletId} SSH/cloud-init workspace did not become ready in time`,
-              { status: 504 },
-            );
-          }
-          const remaining = Math.max(0, deadline - this.#clock());
-          await this.#sleep(
-            Math.min(this.#readyPollIntervalMs, remaining),
-            signal,
-          );
-        }
-
-        const forkConfig: DigitalOceanStaticConfig = {
-          dropletId,
-          apiTokenRef: poolCfg.apiTokenRef,
-          networkType: poolCfg.networkType,
-          sshUser: poolCfg.sshUser,
-          workspace: poolCfg.workspace,
-          ...(poolCfg.port !== undefined ? { port: poolCfg.port } : {}),
-          sshKeyPath: poolCfg.sshKeyPath,
-          knownHosts: knownHostsPath,
-        };
-
-        const destroyMeta: Record<string, unknown> = {
-          provider: this.kind,
-          dropletId,
-          instanceID: input.instanceID,
-          installID: input.installID,
-          apiTokenRef: poolCfg.apiTokenRef,
-          region: poolCfg.region,
-        };
-
-        return {
-          externalRef: String(dropletId),
-          config: forkConfig,
-          destroyMeta,
-        };
       } catch (error) {
         await this.#cleanupFailedFork(
           token,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { TargetError, type TargetRecord } from "@otk/target-contract";
+import { parse } from "yaml";
 import {
   decodeRemotePosixScript,
   KnownHostsStore,
@@ -380,14 +381,18 @@ Deno.test("digitalocean pool fork: cloud-init host-key injection, pre-pinned kno
       "otk-install-install-alpha",
     ]);
     assert(rec.userData.startsWith("#cloud-config\n"));
-    assert(rec.userData.includes("ssh_keys:\n  ed25519_private: |"));
-    assert(rec.userData.includes('ed25519_public: "ssh-ed25519 '));
+    const cloudConfig = parse(rec.userData);
+    assert(
+      cloudConfig.ssh_keys.ed25519_private.startsWith(
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+      ),
+    );
     assert(rec.userData.includes("/home/tester/otk/tmp"));
 
     // Extract injected public key from cloud-init and verify FIRST SSH call ALREADY pre-pinned it!
-    const pubMatch = /ed25519_public:\s*"([^"]+)"/.exec(rec.userData);
-    assert(pubMatch, "cloud-init must contain ed25519_public");
-    const [keyType, keyBlob] = pubMatch[1].split(/\s+/);
+    const [keyType, keyBlob] = (cloudConfig.ssh_keys.ed25519_public as string)
+      .split(/\s+/);
+    assertEquals(keyType, "ssh-ed25519");
 
     assertEquals(sshCalls.length, 3);
     for (const call of sshCalls) {
@@ -826,3 +831,165 @@ Deno.test("digitalocean pool fork with networkType=private pins and connects str
     await Deno.remove(stateDir, { recursive: true });
   }
 });
+
+const activeDroplet = {
+  id: 812_345,
+  name: "deadline-probe",
+  status: "active",
+  networks: { v4: [{ ip_address: "198.51.100.25", type: "public" }] },
+};
+
+function responseAfterAbortWindow(
+  signal: AbortSignal | null | undefined,
+  response: Response,
+): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(fallback);
+      reject(signal?.reason);
+    };
+    // Give the old unbounded implementation a way to settle and fail the test.
+    const fallback = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(response);
+    }, 400);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+for (const stall of ["DELETE", "GET"] as const) {
+  Deno.test(`digitalocean destroy deadline cancels a pending ${stall}`, async () => {
+    const observed: string[] = [];
+    const provider = createDigitalOceanProvider({
+      resolveSecret: () => Promise.resolve("destroy-test-token"),
+      destroyTimeoutMs: 35,
+      fetchFn: (_url, options) => {
+        const method = options!.method!;
+        observed.push(method);
+        const response = new Response(null, {
+          status: method === "DELETE" ? 204 : 404,
+        });
+        return method === stall
+          ? responseAfterAbortWindow(options?.signal, response)
+          : Promise.resolve(response);
+      },
+    });
+    const error = await assertRejects(
+      () =>
+        provider.pool.destroy({
+          dropletId: activeDroplet.id,
+          apiTokenRef: "env:DIGITALOCEAN_ACCESS_TOKEN",
+        }, String(activeDroplet.id)),
+      TargetError,
+    );
+    assertEquals(error.code, "destroy_verification_timeout");
+    assertEquals(observed, stall === "DELETE" ? ["DELETE"] : ["DELETE", "GET"]);
+  });
+}
+
+for (const stall of ["GET body", "SSH"] as const) {
+  Deno.test(`digitalocean fork deadline cancels a pending ${stall} and independently verifies cleanup`, async () => {
+    const stateDir = await Deno.makeTempDir();
+    const knownHostsStore = new KnownHostsStore(stateDir);
+    const observed: string[] = [];
+    let deleting = false;
+    const ssh: SshSpawner = (args) => {
+      observed.push("SSH");
+      const status = Promise.withResolvers<{ code: number }>();
+      let finish: () => void;
+      const stderr = new ReadableStream<Uint8Array>({
+        start(stream) {
+          finish = () => {
+            stream.enqueue(enc.encode(`\nOTK-EXIT:${extractNonce(args)}:0:\n`));
+            stream.close();
+            status.resolve({ code: 0 });
+          };
+        },
+      });
+      const fallback = setTimeout(() => finish(), 900);
+      return {
+        stdin: new WritableStream(),
+        stdout: streamFromText(""),
+        stderr,
+        status: status.promise,
+        kill() {
+          observed.push("SSH stopped");
+          clearTimeout(fallback);
+          finish();
+        },
+      };
+    };
+    const provider = createDigitalOceanProvider({
+      resolveSecret: () => Promise.resolve("fork-test-token"),
+      readyTimeoutMs: 70,
+      readyPollIntervalMs: 1,
+      destroyTimeoutMs: 2_000,
+      knownHostsStore,
+      ssh,
+      fetchFn: (_url, options) => {
+        const method = options!.method!;
+        observed.push(method);
+        if (method === "POST") {
+          return Promise.resolve(Response.json({
+            droplet: stall === "GET body"
+              ? { ...activeDroplet, status: "new" }
+              : activeDroplet,
+          }));
+        }
+        if (method === "DELETE") {
+          assertEquals(options?.signal?.aborted ?? false, false);
+          deleting = true;
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+        if (deleting) {
+          return Promise.resolve(new Response(null, { status: 404 }));
+        }
+        return Promise.resolve(
+          new Response(
+            new ReadableStream({
+              async start(stream) {
+                try {
+                  const response = await responseAfterAbortWindow(
+                    options?.signal,
+                    Response.json({ droplet: activeDroplet }),
+                  );
+                  stream.enqueue(new Uint8Array(await response.arrayBuffer()));
+                  stream.close();
+                } catch (error) {
+                  stream.error(error);
+                }
+              },
+            }),
+          ),
+        );
+      },
+    });
+
+    try {
+      const error = await assertRejects(
+        () =>
+          provider.pool.fork(makePoolRecord(), {
+            instanceID: "f-stall001",
+            installID: "install-a",
+            ttlExpiresAt: Date.now() + 60_000,
+          }),
+        TargetError,
+      );
+      assertEquals(
+        error.code,
+        stall === "GET body"
+          ? "droplet_ready_timeout"
+          : "droplet_ssh_ready_timeout",
+      );
+      assertEquals(
+        observed,
+        stall === "GET body"
+          ? ["POST", "GET", "DELETE", "GET"]
+          : ["POST", "SSH", "SSH stopped", "DELETE", "GET"],
+      );
+      assertEquals(await knownHostsStore.hasPinned("f-stall001"), false);
+    } finally {
+      await Deno.remove(stateDir, { recursive: true });
+    }
+  });
+}

@@ -186,23 +186,89 @@ function safeApiErrorMessage(
   if (body && typeof body === "object" && "message" in body) {
     const raw = (body as { message?: unknown }).message;
     if (typeof raw === "string" && raw.trim()) {
-      return scrubSecret(raw.trim().slice(0, 240), token);
+      return scrubSecret(raw.trim(), token).slice(0, 240);
     }
   }
   return fallback;
 }
 
-async function readJsonSafe(response: Response): Promise<unknown> {
-  const text = await response.text().catch(() => "");
-  if (!text.trim()) return undefined;
+function isAbortError(error: unknown): boolean {
+  return (error instanceof DOMException || error instanceof Error) &&
+    error.name === "AbortError";
+}
+
+async function readJsonSafe(
+  response: Response,
+  signal?: AbortSignal,
+): Promise<unknown> {
   try {
-    return JSON.parse(text);
-  } catch {
+    const data: unknown = await response.json();
+    signal?.throwIfAborted();
+    return data;
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (isAbortError(error)) throw error;
     return undefined;
   }
 }
 
-/** Hardened DigitalOcean v2 REST API client with bounded 429/5xx retries and zero token leakage. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isInventoryDroplet(value: unknown): value is DigitalOceanDroplet {
+  return isRecord(value) &&
+    typeof value.id === "number" && Number.isSafeInteger(value.id) &&
+    value.id > 0 && typeof value.name === "string" &&
+    typeof value.status === "string" &&
+    Array.isArray(value.tags) &&
+    value.tags.every((tag: unknown) => typeof tag === "string") &&
+    (value.created_at === undefined || typeof value.created_at === "string") &&
+    (value.region === undefined ||
+      (isRecord(value.region) &&
+        (value.region.slug === undefined ||
+          typeof value.region.slug === "string")));
+}
+
+function parseInventoryPage(data: unknown, endpoint: URL): {
+  readonly droplets: readonly DigitalOceanDroplet[];
+  readonly nextUrl?: string;
+} {
+  if (
+    !isRecord(data) || !Array.isArray(data.droplets) ||
+    !data.droplets.every(isInventoryDroplet)
+  ) {
+    throw new TargetError(
+      "do_api_error",
+      "DigitalOcean API returned a malformed droplet inventory page",
+      { status: 502 },
+    );
+  }
+
+  const links = data.links;
+  const pages = isRecord(links) ? links.pages : undefined;
+  const next = isRecord(pages) ? pages.next : undefined;
+  const url = typeof next === "string" && next.trim()
+    ? URL.parse(next, endpoint)
+    : null;
+  if (
+    (links !== undefined && !isRecord(links)) ||
+    (pages !== undefined && !isRecord(pages)) ||
+    (next !== undefined &&
+      (!url || url.origin !== endpoint.origin ||
+        url.pathname !== endpoint.pathname || url.username || url.password ||
+        url.hash))
+  ) {
+    throw new TargetError(
+      "do_api_error",
+      "DigitalOcean API returned an invalid droplet inventory pagination link",
+      { status: 502 },
+    );
+  }
+  return { droplets: data.droplets, nextUrl: url?.href };
+}
+
+/** DigitalOcean v2 REST client with bounded retries for idempotent requests and redacted errors. */
 export class DigitalOceanApiClient {
   readonly #baseUrl: string;
   readonly #fetchFn: DigitalOceanFetch;
@@ -251,7 +317,9 @@ export class DigitalOceanApiClient {
         pathOrUrl.startsWith("/") ? pathOrUrl : `/${pathOrUrl}`
       }`;
 
-    for (let attempt = 0; attempt <= this.#maxRetries; attempt++) {
+    // Neither create nor lifecycle POST has a verified idempotency mechanism.
+    const maxRetries = method === "POST" ? 0 : this.#maxRetries;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (options.signal?.aborted) {
         throw new DOMException(
           "DigitalOcean API request aborted",
@@ -282,17 +350,8 @@ export class DigitalOceanApiClient {
             "AbortError",
           );
         }
-        if (
-          (error instanceof DOMException || error instanceof Error) &&
-          error.name === "AbortError"
-        ) {
-          throw error;
-        }
-        // Retry transient network errors on idempotent requests only.
-        if (
-          (method === "GET" || method === "DELETE") &&
-          attempt < this.#maxRetries
-        ) {
+        if (isAbortError(error)) throw error;
+        if (attempt < maxRetries) {
           const delay = Math.min(
             this.#retryMaxDelayMs,
             this.#retryBaseDelayMs * (2 ** attempt),
@@ -309,10 +368,11 @@ export class DigitalOceanApiClient {
 
       if (response.status === 404 && options.allowNotFound) {
         await response.body?.cancel().catch(() => {});
+        options.signal?.throwIfAborted();
         return { status: 404, data: undefined };
       }
 
-      if (isRetryableStatus(response.status) && attempt < this.#maxRetries) {
+      if (isRetryableStatus(response.status) && attempt < maxRetries) {
         const delay = parseRetryDelayMs(
           response.headers,
           attempt,
@@ -325,7 +385,7 @@ export class DigitalOceanApiClient {
         continue;
       }
 
-      const data = await readJsonSafe(response);
+      const data = await readJsonSafe(response, options.signal);
 
       if (response.ok) {
         return { status: response.status, data };
@@ -457,42 +517,23 @@ export class DigitalOceanApiClient {
     signal?: AbortSignal,
   ): Promise<readonly DigitalOceanDroplet[]> {
     const droplets: DigitalOceanDroplet[] = [];
-    let nextPath: string | undefined = `/droplets?tag_name=${
-      encodeURIComponent(tagName)
-    }&per_page=200`;
+    const endpoint = new URL(`${this.#baseUrl}/droplets`);
+    endpoint.searchParams.set("tag_name", tagName);
+    endpoint.searchParams.set("per_page", "200");
+    let nextUrl: string | undefined = endpoint.href;
 
-    for (let page = 0; page < MAX_LIST_PAGES && nextPath; page++) {
-      const res = await this.#request("GET", nextPath, token, { signal });
-      const payload = res.data as
-        | {
-          readonly droplets?: readonly DigitalOceanDroplet[];
-          readonly links?: { readonly pages?: { readonly next?: string } };
-        }
-        | undefined;
-      if (Array.isArray(payload?.droplets)) {
-        for (const item of payload.droplets) {
-          if (item && typeof item.id === "number") {
-            droplets.push(item);
-          }
-        }
-      }
-      const nextUrl = payload?.links?.pages?.next;
-      if (typeof nextUrl === "string" && nextUrl.trim()) {
-        // Rewrite next link onto configured base URL origin/path safely.
-        try {
-          const parsedNext = new URL(nextUrl);
-          const parsedBase = new URL(this.#baseUrl);
-          if (parsedNext.origin === parsedBase.origin) {
-            nextPath = nextUrl;
-          } else {
-            nextPath = undefined;
-          }
-        } catch {
-          nextPath = undefined;
-        }
-      } else {
-        nextPath = undefined;
-      }
+    for (let page = 0; page < MAX_LIST_PAGES && nextUrl; page++) {
+      const res = await this.#request("GET", nextUrl, token, { signal });
+      const result = parseInventoryPage(res.data, endpoint);
+      droplets.push(...result.droplets);
+      nextUrl = result.nextUrl;
+    }
+    if (nextUrl) {
+      throw new TargetError(
+        "do_api_error",
+        `DigitalOcean droplet inventory exceeds ${MAX_LIST_PAGES} pages`,
+        { status: 502 },
+      );
     }
 
     return droplets;

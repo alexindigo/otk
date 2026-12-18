@@ -7,7 +7,8 @@ import {
   validateSshUser,
   validateWorkspacePath,
 } from "@otk/target-ssh-core";
-import { validateCloudInitExtra } from "./config.ts";
+import { stringify } from "yaml";
+import { parseCloudInitExtra } from "./config.ts";
 
 export interface EphemeralHostKeyPair {
   readonly privateKeyPem: string;
@@ -203,57 +204,48 @@ export function formatKnownHostsLine(
   return `${hostToken} ${parts[0]} ${parts[1]}\n`;
 }
 
+const METADATA_IP = "169.254.169.254";
+const METADATA_RULE = `-d ${METADATA_IP} -m owner ! --uid-owner 0 -j REJECT`;
+
 /**
- * Split optional extra cloud-init YAML into any top-level `runcmd:` entries
- * (so we merge rather than emit duplicate YAML keys) and remaining YAML blocks.
+ * Prepare the configured login from the API-selected public keys. Write
+ * inside the user's home as that user, including on preconfigured images.
  */
-function splitCloudInitExtra(extra: string): {
-  readonly extraRunCmdLines: readonly string[];
-  readonly remainingLines: readonly string[];
-} {
-  const rawLines = extra.replace(/\r\n/g, "\n").split("\n");
-  // Strip optional leading `#cloud-config` header line.
-  const lines = rawLines[0]?.trim() === "#cloud-config"
-    ? rawLines.slice(1)
-    : rawLines;
-
-  const extraRunCmdLines: string[] = [];
-  const remainingLines: string[] = [];
-  let inRunCmd = false;
-
-  for (const line of lines) {
-    if (!inRunCmd) {
-      if (/^runcmd\s*:\s*$/.test(line)) {
-        inRunCmd = true;
-        continue;
-      }
-      remainingLines.push(line);
-      continue;
-    }
-    // Exit top-level `runcmd:` when another unindented non-blank, non-comment key begins.
-    if (line.length > 0 && !/^\s/.test(line) && !line.startsWith("#")) {
-      inRunCmd = false;
-      remainingLines.push(line);
-      continue;
-    }
-    if (line.trim().length > 0) {
-      extraRunCmdLines.push(line.startsWith("  ") ? line : `  ${line.trim()}`);
-    }
+function cloudInitWorkspaceSetup(sshUser: string, workspace: string): string {
+  const account = shellQuote(sshUser);
+  const keysFile = '"$HOME/.ssh/authorized_keys"';
+  const installKeys = [
+    "umask 077",
+    'mkdir -p -- "$HOME/.ssh"',
+    'chmod 700 -- "$HOME/.ssh"',
+    `cat >> ${keysFile}`,
+    `chmod 600 -- ${keysFile}`,
+  ].join(" && ");
+  const commands = [`iptables -w 5 -C OUTPUT ${METADATA_RULE}`];
+  if (sshUser !== "root") {
+    commands.push(
+      `if ! id -u -- ${account} >/dev/null 2>&1; then useradd --create-home --shell /bin/sh -- ${account}; fi`,
+      `login_keys="$(curl --noproxy '*' --fail --silent --show-error --connect-timeout 3 --max-time 10 http://${METADATA_IP}/metadata/v1/public-keys)"`,
+      'test -n "$login_keys"',
+      `printf '\\n%s\\n' "$login_keys" | runuser -u ${account} -- sh -c ${
+        shellQuote(installKeys)
+      }`,
+    );
   }
-
-  return { extraRunCmdLines, remainingLines };
+  commands.push(
+    `mkdir -p -- ${shellQuote(workspace)} ${shellQuote(`${workspace}/tmp`)}`,
+    `chown -R "$(id -u -- ${account}):$(id -g -- ${account})" -- ${
+      shellQuote(workspace)
+    }`,
+  );
+  return `${commands.join(" &&\n")} || exit $?`;
 }
 
-/**
- * Build `#cloud-config` user_data injecting the OTK-generated Ed25519 host keypair
- * (`ssh_keys`) and creating the disk-backed `workspace` and `workspace/tmp` owned by
- * `sshUser` (`runcmd`).
- */
+/** Build cloud-config for strict SSH pinning and the disk-backed guest workspace. */
 export function buildCloudInitUserData(input: CloudInitInput): string {
   const sshUser = validateSshUser(input.sshUser);
   const workspace = validateWorkspacePath(input.workspace);
-  const extra = validateCloudInitExtra(input.cloudInitExtra);
-
+  const extra = parseCloudInitExtra(input.cloudInitExtra)?.config ?? {};
   const privateLines = input.hostKey.privateKeyPem
     .replace(/\r\n/g, "\n")
     .trimEnd()
@@ -269,32 +261,21 @@ export function buildCloudInitUserData(input: CloudInitInput): string {
     );
   }
 
-  const workspaceTmp = `${workspace}/tmp`;
-  const setupCmd = [
-    `mkdir -p -- ${shellQuote(workspace)} ${shellQuote(workspaceTmp)}`,
-    `chown -R "$(id -u -- ${shellQuote(sshUser)}):$(id -g -- ${
-      shellQuote(sshUser)
-    })" -- ${shellQuote(workspace)}`,
-  ].join(" && ");
-
-  const yaml: string[] = [
-    "#cloud-config",
-    "ssh_keys:",
-    "  ed25519_private: |",
-    ...privateLines.map((line) => `    ${line}`),
-    `  ed25519_public: ${JSON.stringify(input.hostKey.publicKey.trim())}`,
-    "runcmd:",
-    `  - ${JSON.stringify(setupCmd)}`,
-  ];
-
-  if (extra) {
-    const { extraRunCmdLines, remainingLines } = splitCloudInitExtra(extra);
-    yaml.push(...extraRunCmdLines);
-    const trimmedRemaining = remainingLines.join("\n").trim();
-    if (trimmedRemaining) {
-      yaml.push(trimmedRemaining);
-    }
-  }
-
-  return yaml.join("\n") + "\n";
+  // bootcmd runs on every boot. Root still needs metadata for cloud-init and
+  // login keys; ordinary workload accounts must not be able to read user-data.
+  const { bootcmd = [], runcmd = [], ...config } = extra;
+  return "#cloud-config\n" + stringify({
+    ...config,
+    ssh_keys: {
+      ed25519_private: privateLines.join("\n") + "\n",
+      ed25519_public: input.hostKey.publicKey.trim(),
+    },
+    bootcmd: [`iptables -w 5 -I OUTPUT 1 ${METADATA_RULE}`, ...bootcmd],
+    runcmd: [cloudInitWorkspaceSetup(sshUser, workspace), ...runcmd],
+  }, {
+    version: "1.1",
+    directives: false,
+    lineWidth: 0,
+    blockQuote: "literal",
+  });
 }

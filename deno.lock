@@ -1,6 +1,7 @@
 {
   "version": "5",
   "specifiers": {
+    "jsr:@eemeli/yaml@2.8.3": "2.8.3",
     "jsr:@pathfinder/pathfinder@0.2.4": "0.2.4",
     "jsr:@std/assert@1.0.19": "1.0.19",
     "jsr:@std/collections@^1.1.3": "1.4.0",
@@ -35,6 +36,9 @@
     "npm:ws@8.21.0": "8.21.0"
   },
   "jsr": {
+    "@eemeli/yaml@2.8.3": {
+      "integrity": "838335bac4d404cd10fbebf15367849a1315eb1e247a662f27e0fd59831f8b36"
+    },
     "@pathfinder/pathfinder@0.2.4": {
       "integrity": "59ceba4a97b9703235a30199930115cf240ab4186919e7d37f3ab0b1c1b94d8a",
       "dependencies": [
@@ -1217,6 +1221,11 @@
       "packages/store": {
         "dependencies": [
           "jsr:@std/path@1.1.5"
+        ]
+      },
+      "packages/target-digitalocean": {
+        "dependencies": [
+          "jsr:@eemeli/yaml@2.8.3"
         ]
       },
       "packages/ui": {

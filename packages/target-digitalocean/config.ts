@@ -5,6 +5,7 @@ import {
   type TargetProviderDescriptor,
 } from "@otk/target-contract";
 import { validateSshUser, validateWorkspacePath } from "@otk/target-ssh-core";
+import { parseDocument } from "yaml";
 import { parseDigitalOceanSecretRef } from "./secret.ts";
 
 export type DigitalOceanNetworkType = "public" | "private";
@@ -226,7 +227,6 @@ const REGION_SLUG_PATTERN = /^[a-z]{2,6}[0-9]{1,2}$/;
 const SSH_KEY_ID_PATTERN = /^[1-9][0-9]{0,15}$/;
 const SSH_MD5_FINGERPRINT_PATTERN = /^[0-9a-f]{2}(?::[0-9a-f]{2}){15}$/i;
 const TAG_SEGMENT_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
-const CLOUD_INIT_SSH_KEYS_LINE = /^\s*ssh_keys\s*:/m;
 const textEncoder = new TextEncoder();
 
 function hasControlChars(value: string): boolean {
@@ -527,8 +527,18 @@ export function parseDoSshKeyIds(
   };
 }
 
-/** Validate optional extra cloud-init YAML (bounded size, no NUL bytes, cannot override `ssh_keys`). */
 export function validateCloudInitExtra(value: unknown): string | undefined {
+  return parseCloudInitExtra(value)?.yaml;
+}
+
+/** Parse optional cloud-config before composing it with provider-owned bootstrap commands. */
+export function parseCloudInitExtra(value: unknown): {
+  readonly yaml: string;
+  readonly config: Record<string, unknown> & {
+    readonly bootcmd?: readonly unknown[];
+    readonly runcmd?: readonly unknown[];
+  };
+} | undefined {
   if (value === undefined || value === null || value === "") return undefined;
   if (typeof value !== "string") {
     throw new TargetError("invalid_config", "cloudInitExtra must be a string", {
@@ -551,14 +561,47 @@ export function validateCloudInitExtra(value: unknown): string | undefined {
       { status: 400 },
     );
   }
-  if (CLOUD_INIT_SSH_KEYS_LINE.test(trimmed)) {
+  let config: unknown;
+  try {
+    const doc = parseDocument(trimmed, { version: "1.1", stringKeys: true });
+    if (doc.errors.length || doc.warnings.length) {
+      throw doc.errors[0] ??
+        doc.warnings[0];
+    }
+    config = doc.toJS() ?? {};
+  } catch {
+    throw new TargetError(
+      "invalid_config",
+      "cloudInitExtra must be valid cloud-config YAML",
+      { status: 400 },
+    );
+  }
+  if (typeof config !== "object" || config === null || Array.isArray(config)) {
+    throw new TargetError(
+      "invalid_config",
+      "cloudInitExtra must be a YAML mapping",
+      { status: 400 },
+    );
+  }
+  if (Object.hasOwn(config, "ssh_keys")) {
     throw new TargetError(
       "invalid_config",
       "cloudInitExtra must not override ssh_keys (OTK injects ephemeral Ed25519 host keys)",
       { status: 400 },
     );
   }
-  return trimmed;
+  const { bootcmd, runcmd, ...extra } = config as Record<string, unknown>;
+  if (
+    (bootcmd !== undefined && !Array.isArray(bootcmd)) ||
+    (runcmd !== undefined && !Array.isArray(runcmd))
+  ) {
+    throw new TargetError(
+      "invalid_config",
+      "cloudInitExtra bootcmd and runcmd must be YAML lists",
+      { status: 400 },
+    );
+  }
+  return { yaml: trimmed, config: { ...extra, bootcmd, runcmd } };
 }
 
 /** Format canonical DigitalOcean instance tag (`otk-inst-<instanceID>`). */
