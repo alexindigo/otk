@@ -305,8 +305,8 @@ for (const complete of [true, false]) {
         client_id: ref.clientID,
         intent_key: ref.key,
       })!;
-      assertEquals(calls, complete ? 0 : 1);
-      assertEquals(record.dispatched_at === null, complete);
+      assertEquals(calls, 1);
+      assert(record.dispatched_at != null);
       assertEquals(record.state, "succeeded");
       const result = events.at(-1);
       assert(result?.t === "request.result" && result.outcome.ok);
@@ -318,17 +318,44 @@ for (const complete of [true, false]) {
   });
 }
 
-for (const recovery of ["absent", "endpoint", "partial", "legacy"] as const) {
+for (
+  const recovery of [
+    "absent",
+    "present",
+    "unavailable",
+    "endpoint",
+    "partial",
+    "legacy",
+  ] as const
+) {
   test(`shell stop recovers without another native effect (${recovery})`, async () => {
     const directory = await fixture();
     const db = new OtkDb(directory, [requestsMigrations], { busyms: 5000 });
     const receipts = new Requests(db);
-    let calls = 0;
+    let calls = 0, lookups = 0;
     const backend = stub({
       "shell.terminate": {
         terminate() {
           calls++;
           return Promise.reject(new Error("shell stop was replayed"));
+        },
+        lookupOwner(id, key, signal) {
+          lookups++;
+          assertEquals([id, key], [sessionID, shellID]);
+          assert(signal && !signal.aborted);
+          if (recovery === "unavailable") {
+            return Promise.reject(
+              new OperationFailure(
+                "unavailable",
+                "native.unavailable",
+                undefined,
+              ),
+            );
+          }
+          if (recovery === "absent" || recovery === "present") {
+            return Promise.resolve(recovery);
+          }
+          return Promise.resolve("ambiguous");
         },
       },
     });
@@ -433,6 +460,10 @@ for (const recovery of ["absent", "endpoint", "partial", "legacy"] as const) {
       });
       await coordinator.idle();
       assertEquals(calls, 0);
+      assertEquals(
+        lookups,
+        recovery === "legacy" || recovery === "endpoint" ? 0 : 1,
+      );
       const result = events.at(-1);
       assert(result?.t === "request.result", JSON.stringify(events));
       if (recovery === "absent" || recovery === "endpoint") {
@@ -440,6 +471,7 @@ for (const recovery of ["absent", "endpoint", "partial", "legacy"] as const) {
         assertEquals(result.outcome.result, { state: "already-ended" });
       } else {
         assert(!result.outcome.ok);
+        assertEquals(result.outcome.error.code, "native.unknown");
         assertEquals(result.outcome.error.facts?.outcome, "unknown");
       }
     } finally {

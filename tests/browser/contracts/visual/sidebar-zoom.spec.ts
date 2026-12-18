@@ -320,10 +320,12 @@ for (const zoom of [1, 1.25, 1.5, 1.75, 2]) {
         const parent = project("all-required");
         await expect(parent).toBeVisible();
         const child = project("all-required-child-0");
-        if (!await child.isVisible()) {
-          await parent.locator(
-            "xpath=ancestor::div[contains(@class,'otk-tree-heading')][1]",
-          ).locator(".otk-tree-toggle").click();
+        const worktrees = parent.locator(
+          "xpath=ancestor::div[contains(@class,'otk-tree-heading')][1]",
+        ).locator(".otk-tree-toggle[aria-expanded]");
+        await worktrees.waitFor({ state: "visible" });
+        if (await worktrees.getAttribute("aria-expanded") === "false") {
+          await worktrees.click();
         }
         await expect(child).toBeVisible();
         await page.mouse.move(0, 0);

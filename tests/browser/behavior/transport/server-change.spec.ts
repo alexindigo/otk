@@ -210,6 +210,121 @@ test("transport.server-change-healthy-without-welcome", { tag }, async ({
   expect(state.documents).toBe(documents + 1);
 });
 
+/** A server that answered once and is then too slow to answer again (2.293).
+ * Returns the probes that arrived after its answer and a release. */
+async function slowAfterAnswer(page: Page, rewrite?: () => boolean) {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => release = resolve);
+  const slow = { answered: false, after: 0, release: () => release() };
+  await page.route(/\/api\/health(?:\?|$)/, async (route) => {
+    if (slow.answered) {
+      slow.after++;
+      await held;
+      return route.abort("timedout").catch(() => {});
+    }
+    if (!rewrite) return route.fallback();
+    let response;
+    try {
+      response = await route.fetch();
+    } catch {
+      return route.abort("connectionrefused");
+    }
+    if (!response.ok()) return route.fulfill({ response });
+    slow.answered = rewrite();
+    return route.fulfill({
+      response,
+      json: { ...await response.json(), build: nextBuild },
+    });
+  });
+  return slow;
+}
+
+test(
+  "transport.server-change-slow-health upgrades once on the server's answer",
+  {
+    tag,
+  },
+  async ({ isolatedState, page }) => {
+    const { state } = await scenario(page);
+    const { id } = await isolatedState.native<{ id: string }>(
+      "/session",
+      "POST",
+      { title: "Upgrade while the server is slow" },
+    );
+    await openSession(isolatedState, page, id);
+    const prompt = promptBox(page);
+    await prompt.fill("Keep this draft through a slow restart");
+    const documents = state.documents;
+    await bootstrapNextDocument(page);
+    // The new build answers one health check, then stays too slow to answer.
+    const slow = await slowAfterAnswer(page, () => true);
+    state.next = true;
+    state.holdWelcome = true;
+    const restart = isolatedState.controller.call("restart", {
+      lease: isolatedState.lease.lease,
+      target: "sidecar",
+    });
+    const upgrading = page.waitForRequest(
+      (request) =>
+        request.resourceType() === "document" &&
+        request.frame() === page.mainFrame(),
+      { timeout: 30_000 },
+    );
+    try {
+      await Promise.all([restart, upgrading]);
+      expect(slow.answered).toBe(true);
+      expect(slow.after, "the upgrade follows the answer, no second probe")
+        .toBe(0);
+    } finally {
+      slow.release();
+    }
+    state.holdWelcome = false;
+    await page.waitForLoadState("load");
+    await expectPrompt(prompt, "Keep this draft through a slow restart");
+    await expect(
+      page.locator(footer).locator('[data-connection-state="connected"]'),
+    ).toBeVisible();
+    expect(state.documents, "one automatic upgrade").toBe(documents + 1);
+  },
+);
+
+test("transport.server-change-back Reload navigates without probing again", {
+  tag,
+}, async ({ isolatedState, page }) => {
+  const { state, disconnect } = await scenario(page);
+  const session = await isolatedState.native<{ id: string }>(
+    "/session",
+    "POST",
+    { title: "Reload once the server is back" },
+  );
+  await openSession(isolatedState, page, session.id);
+  const prompt = promptBox(page);
+  await prompt.fill("Draft kept by the first Reload");
+  const documents = state.documents;
+  state.down = true;
+  await disconnect();
+  const toast = page.locator(serverToast);
+  await expect(toast).toContainText(/Can't reach OTK/, { timeout: 15_000 });
+  state.healthUp = true;
+  await expect(toast).toContainText("OTK is back", { timeout: 12_000 });
+  await expect(toast).toContainText(/Answered check \d+/);
+  // The server answered; from now on it is too slow to answer again.
+  const slow = await slowAfterAnswer(page);
+  slow.answered = true;
+  state.down = false;
+  try {
+    await Promise.all([
+      page.waitForEvent("load"),
+      toast.getByRole("button", { name: "Reload", exact: true }).click(),
+    ]);
+    expect(slow.after, "Reload reads the answer it shows").toBe(0);
+  } finally {
+    slow.release();
+  }
+  await expectPrompt(prompt, "Draft kept by the first Reload");
+  expect(state.documents).toBe(documents + 1);
+});
+
 async function bootstrapNextDocument(page: Page) {
   // Keep the real document response and its loopback address space. Fulfilling
   // a synthetic navigation can make Chromium block the next loopback socket.

@@ -46,7 +46,7 @@ test("oversized total receives an immediate correlated pre-admission rejection a
       5000,
     );
     assert(frame.t === "request.rejected");
-    assertEquals(frame.error.code, "request.capacity");
+    assertEquals(frame.error.code, "request.payload-too-large");
     assertEquals("message" in frame.error, false);
     assertEquals(fake.requests.length, 0);
     await client.rpc("prefs.get", {});

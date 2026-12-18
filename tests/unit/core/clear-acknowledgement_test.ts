@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import type { Harness } from "@otk/harness";
-import { DigestNativeDb } from "@otk/harness-opencode-v1";
-import { V2NativeDb } from "@otk/harness-opencode-v2-server";
+import type { DigestPort, Harness } from "@otk/harness";
+import { DigestNativeDb, OpencodeV1Adapter } from "@otk/harness-opencode-v1";
+import {
+  OpencodeV2ServerAdapter,
+  V2NativeDb,
+} from "@otk/harness-opencode-v2-server";
 import {
   entityKey,
   type IndexMetadata,
@@ -29,10 +32,13 @@ import {
 import { InboxFeature } from "../../../core/features/inbox.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
+import { InstanceRegistry } from "../../../core/instances.ts";
+import { startInstance } from "../../../core/service.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
-import { fixture } from "../../support/config.ts";
+import { cfg, fixture } from "../../support/config.ts";
 import { ManualClock } from "../../support/manual-clock.ts";
-import { test } from "../../support/resources.ts";
+import { bounded, test } from "../../support/resources.ts";
+import { testPublication } from "../../support/transcript-publication.ts";
 
 const root = "tstv1-main";
 const task = taskEntityID("session", root);
@@ -242,6 +248,258 @@ test("restart retains an idle explicitly opened helper for keyed hydration", asy
     restarted.close();
   }
 });
+
+test("persisted finish remains visible without demanding startup hydration", async function separatesFinishFromStartupDemand() {
+  const path = await fixture();
+  const first = open(path, [
+    row(root),
+    row(success, { parentID: root, activity: run(20) }),
+    row(nested, { parentID: root, activity: run(21) }),
+  ]);
+  try {
+    first.seen.setOpened("alice", nested, true);
+  } finally {
+    first.close();
+  }
+  const restarted = open(path, []);
+  try {
+    assertEquals(restarted.feature.retained(), [nested]);
+    assertEquals([...restarted.feature.retainedTerminals()].sort(), [
+      nested,
+      success,
+    ]);
+    assertEquals(restarted.feature.get().finishes, {
+      [success]: 20,
+      [nested]: 21,
+    });
+    assertEquals(restarted.index.getMetadata(success), undefined);
+    restarted.index.upsertMetadata(row(root));
+    restarted.index.upsertMetadata(
+      row(success, { parentID: root, activity: run(20) }),
+    );
+    assertEquals(restarted.state(success)?.counts.unseen, 1);
+  } finally {
+    restarted.close();
+  }
+});
+
+for (const pin of ["1.19.3", "2.2.6"]) {
+  test(`terminal-only history follows native readiness on OpenCode ${pin}`, async function publishesRetainedFinishAfterReadiness() {
+    const v1 = pin === "1.19.3";
+    const prefix = v1 ? "opcv1-" : "opcv2-";
+    const opened = row(prefix + "ses_opened", { activity: run(21) });
+    const history = row(prefix + "ses_history", {
+      parentID: opened.id,
+      activity: run(20),
+    });
+    const prompt = row(prefix + "ses_prompt", { activity: run(22) });
+    const path = await fixture();
+    const first = open(path, [opened, history, prompt]);
+    try {
+      first.seen.setOpened("alice", opened.id, true);
+    } finally {
+      first.close();
+    }
+
+    const f = open(path, []);
+    const phases: string[] = [];
+    const queried: string[] = [];
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const complete = Promise.withResolvers<void>();
+    const delivery = Promise.withResolvers<string>();
+    const rows = [history, opened, prompt];
+    const digest: DigestPort = {
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      projects: () => Promise.resolve({ projects: [], hints: [] }),
+      catalog: () => Promise.reject(new Error("Unexpected population read")),
+      hydrate(ids) {
+        queried.push(...ids);
+        const admission = ownership.scope(instance.publication());
+        for (const entry of rows) {
+          if (ids.includes(entry.id) && admission.claim(entry.id)) {
+            f.index.upsertMetadata(entry);
+          }
+        }
+        return Promise.resolve();
+      },
+      read: (async function read(kind: string, input: unknown) {
+        if (kind === "supervision.terminals") {
+          if ((input as { after: string }).after) return [];
+          entered.resolve();
+          await release.promise;
+          return [{
+            ...history,
+            activity: { ...run(20), terminalOrigin: "historical" },
+          }];
+        }
+        if (kind === "opcv2.sessions") {
+          const { ids } = input as { ids: readonly string[] };
+          queried.push(...ids);
+          return rows.filter(({ id }) => ids.includes(id)).map((entry) => ({
+            id: entry.id.slice(prefix.length),
+            projectID: entry.projectID,
+            location: { directory: entry.directory },
+            title: entry.title,
+            outcome: "succeeded",
+            time: { created: 1, updated: 21, idle: entry.activity?.terminal },
+          }));
+        }
+        if (kind === "supervision.deliveries") {
+          delivery.resolve((input as { parentID: string }).parentID);
+          return { updates: [] };
+        }
+        if (
+          kind === "activity.status" || kind === "activity.permissions" ||
+          kind === "catalog.questions" || kind === "supervision.delivered"
+        ) return [];
+        throw new Error(`Unexpected read ${kind}`);
+      }) as DigestPort["read"],
+      detail: () => Promise.reject(new Error("Unexpected usage read")),
+      transcriptMetadata: () =>
+        Promise.reject(new Error("Unexpected body read")),
+      observe() {},
+      scope() {},
+      release() {},
+      deleted: () => Promise.resolve(),
+      deleteIntent: () => Promise.resolve(),
+    };
+    function servePin(request: Request): Response {
+      const route = new URL(request.url).pathname;
+      if (route === "/global/health" || route === "/api/info") {
+        return Response.json({ healthy: true, version: pin, pid: 42 });
+      }
+      if (route === "/api/session/active") return Response.json({ data: {} });
+      if (route === "/api/debug/location") return Response.json([]);
+      if (route === "/global/event" || route === "/api/event") {
+        const body = v1
+          ? { payload: { type: "server.connected", properties: {} } }
+          : { type: "server.connected", data: {} };
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(
+                `data: ${JSON.stringify(body)}\n\n`,
+              ));
+              request.signal.addEventListener("abort", () => {
+                try {
+                  controller.close();
+                } catch { /* already retired */ }
+              }, { once: true });
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    }
+    const server = Deno.serve(
+      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      servePin,
+    );
+    const settings = cfg();
+    const serviceFile = path + "/service.json";
+    settings.harness.url = `http://127.0.0.1:${server.addr.port}`;
+    settings.harness.db = path + "/native.db";
+    await Deno.writeTextFile(
+      serviceFile,
+      JSON.stringify({
+        url: settings.harness.url,
+        version: pin,
+        pid: 42,
+      }),
+    );
+    const publication = testPublication(settings.messages);
+    const adapter = v1
+      ? new OpencodeV1Adapter(settings, publication, fetch, digest)
+      : new OpencodeV2ServerAdapter(
+        {
+          serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+        },
+        publication,
+        undefined,
+        () => {},
+        fetch,
+        digest,
+      );
+    const instance = InstanceRegistry.standalone(adapter).default;
+    const ownership = new OwnershipMap(f.owners, () => {});
+    f.index.bindProjectOwners(ownership, instance.descriptor.id);
+    const transport = {
+      broadcast(frame: ServerFrame) {
+        if (frame.t === "bootstrap.complete") complete.resolve();
+      },
+      transcriptInvalidated() {},
+      content() {},
+      publishHarness() {},
+      connection() {},
+    };
+    const promptDemand = {
+      listen: () => () => {},
+      retained: () => [prompt.id],
+    };
+    const view = () => ({ epoch: 1, directory: "/p", crumbs: [], rows: [] });
+    const consumer = f.feature.open(
+      view,
+      "observer",
+      () => new Set([history.id]),
+    );
+    try {
+      await bounded(
+        "adapter start",
+        startInstance(
+          instance,
+          f.index,
+          ownership,
+          transport,
+          [f.feature, promptDemand],
+          true,
+          undefined,
+          undefined,
+          undefined,
+          function recordPhase(phase) {
+            phases.push(phase);
+          },
+        ),
+      );
+      await bounded("held terminal inventory", entered.promise);
+      assertEquals(phases, ["native-ready"]);
+      assertEquals(queried, [opened.id, prompt.id]);
+      assertEquals(f.index.getMetadata(history.id), undefined);
+      const before = await consumer.snapshot?.();
+      if (before?.t !== "inbox.snapshot") {
+        throw new Error("Expected Inbox snapshot");
+      }
+      assertEquals(before.inbox.finishes[history.id], 20);
+      release.resolve();
+      await bounded("terminal history publication", complete.promise);
+      assertEquals(phases, ["native-ready", "history-complete"]);
+      assertEquals(f.index.getMetadata(history.id)?.activity?.terminal, 20);
+      assertEquals(f.feature.keys(view()).includes(history.id), true);
+      const after = await consumer.snapshot?.();
+      if (after?.t !== "inbox.snapshot") {
+        throw new Error("Expected Inbox snapshot");
+      }
+      assertEquals(
+        after.inbox.entities?.[entityKey("session", history.id)]?.counts.unseen,
+        1,
+      );
+      assertEquals(
+        await bounded("helper delivery backfill", delivery.promise),
+        opened.id,
+      );
+    } finally {
+      release.resolve();
+      consumer.close?.();
+      await instance.stop();
+      await server.shutdown();
+      f.close();
+    }
+  });
+}
 
 test("Clear learns ownership of a legacy indexed helper from native identity", async () => {
   const f = open(await fixture(), [

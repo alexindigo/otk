@@ -4,6 +4,105 @@ import { ProjectSummaries } from "../../../core/index/project-summaries.ts";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
 import type { IndexMetadata, ProjectSummary } from "@otk/protocol";
 
+Deno.test("restored finishes count once without adding sessions or touching unrelated projects", function placeRestoredFinish() {
+  const published: string[] = [];
+  const summaries = new ProjectSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    (row) => published.push(row.directory),
+  );
+  summaries.seed(["/old", "/new", "/other"].map((directory) => ({
+    directory,
+    sessionCount: 5,
+    lastActivity: 20,
+    authority: "current" as const,
+  })));
+  const read = (directory: string) => {
+    const row = summaries.values.get(directory);
+    return {
+      status: row?.status,
+      unseen: row?.unseenCount,
+      count: row?.sessionCount,
+    };
+  };
+  published.length = 0;
+  summaries.restoreFinishes([["old-session", "/old"], ["old-session", "/old"]]);
+  assertEquals(read("/old"), { status: "finished", unseen: 1, count: 5 });
+  assertEquals([...new Set(published)], ["/old"]);
+  summaries.restoredFinish("old-session", "/new");
+  assertEquals(read("/old"), { status: "none", unseen: 0, count: 5 });
+  assertEquals(read("/new"), { status: "finished", unseen: 1, count: 5 });
+  summaries.restoredFinish("old-session");
+  assertEquals(read("/new"), { status: "none", unseen: 0, count: 5 });
+});
+
+Deno.test("native seed preparation does not install a retired inventory", async function retiresNativeSeedCandidate() {
+  const output: string[] = [];
+  const summaries = new ProjectSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    (summary) => output.push(summary.directory),
+  );
+  const seeds = Array.from({ length: 512 }, (_, i) => ({
+    directory: `/seed/${i}`,
+    hasSessions: true,
+    sessionCount: 1,
+    lastActivity: 10,
+    authority: "current" as const,
+  }));
+  let current = true;
+  const retired = summaries.seedNative(
+    seeds,
+    "",
+    () => current,
+    () => output.push("hierarchy"),
+  );
+  current = false;
+  await retired;
+  assertEquals(output, []);
+  assertEquals(summaries.values.size, 0);
+  await summaries.seedNative(
+    seeds,
+    "",
+    () => true,
+    () => output.push("hierarchy"),
+  );
+  assertEquals(summaries.values.size, seeds.length);
+  assertEquals(output.at(-1), "hierarchy");
+});
+
+Deno.test("a seed update in the same topology does not revisit retained roots", async function keepSeedRefreshProjectLocal() {
+  const ensured: string[] = [];
+  class ObservedSummaries extends ProjectSummaries {
+    override ensure(directory: string): void {
+      ensured.push(directory);
+      super.ensure(directory);
+    }
+  }
+  const summaries = new ObservedSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    () => {},
+  );
+  summaries.retain(["/other"]);
+  const seed = {
+    directory: "/seed",
+    sessionCount: 1,
+    hasSessions: true,
+    lastActivity: 10,
+    authority: "current" as const,
+  };
+  const publish = () => {};
+  await summaries.seedNative([seed], "", () => true, publish);
+  ensured.length = 0;
+  await summaries.seedNative(
+    [{ ...seed, lastActivity: 11 }],
+    "",
+    () => true,
+    publish,
+  );
+  assertEquals(ensured, []);
+  assertEquals(summaries.values.get("/other")?.directory, "/other");
+  assertEquals(summaries.values.get("/seed")?.lastActivity, 11);
+});
+
 Deno.test("project metadata publishes just the changed repo aliases and ignores stale duplicate replies", () => {
   const published: string[] = [];
   const owner = new ProjectSummaries(

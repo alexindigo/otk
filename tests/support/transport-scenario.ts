@@ -8,6 +8,10 @@ import {
   browserScenarioPath,
 } from "./browser-native.ts";
 import type { Profile } from "./fixture-control.ts";
+import {
+  V1AssistantClockHold,
+  type V1AssistantClockStream,
+} from "./v1-assistant-clock-hold.ts";
 
 const heartbeat = new TextEncoder().encode(": fixture heartbeat\n\n");
 
@@ -62,6 +66,9 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
   // stream healthy under its shortened watchdog until the proxy freezes.
   const paceFrozenStream = profile === "transport-freeze" &&
     oc.kind === "opencode-v1";
+  const v1Enrichment = profile === "transport-enrichment" &&
+    oc.kind === "opencode-v1";
+  let v1ClockHold: V1AssistantClockHold | undefined;
   let sessionID: string | undefined;
   let held = Promise.withResolvers<void>();
   let holding = false, entered = false, reads = 0, effects = 0;
@@ -87,8 +94,33 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
   let stalled: Promise<void> | undefined, resume = () => {};
   let opened = 0, stalls = 0;
   const assistantMessages = new Set<string>();
+  let enrichmentStream: TransformStreamDefaultController<string> | undefined;
+  let historyCheck: { messageID: string; nextSessionID: string } | undefined;
+  const historyOrder: string[] = [];
+  function recordHistoryEdge(edge: string): void {
+    if (!historyOrder.includes(edge)) historyOrder.push(edge);
+  }
+  function checkAssistantHistory(nextSessionID?: string): void {
+    const [messageID] = assistantMessages;
+    if (
+      !holding || !sessionID || !nextSessionID || !enrichmentStream ||
+      !messageID || assistantMessages.size !== 1 || historyCheck
+    ) throw new Error("Expected one acquired assistant and a live V2 stream");
+    historyCheck = { messageID, nextSessionID };
+    // This native event is replay-only on 2.2.6. Inject the notification,
+    // not a replacement body: the real check must acquire the persisted row.
+    const event = {
+      type: "session.message.content.updated",
+      id: `evt_${crypto.randomUUID()}`,
+      created: Date.now(),
+      data: { sessionID, messageID, content: [] },
+    };
+    enrichmentStream.enqueue(`data: ${JSON.stringify(event)}\n\n`);
+  }
   const release = () => {
+    if (holding && historyCheck) recordHistoryEdge("a-point-release");
     holding = false;
+    v1ClockHold?.release();
     held.resolve();
     freeze?.thaw();
     resume();
@@ -169,9 +201,20 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
           entered = true;
           await held.promise;
         }
-        let response = await fetch(
-          new Request(oc.url + actual.pathname + actual.search, request),
-        );
+        if (
+          historyCheck && request.method === "POST" &&
+          url.pathname === `/session/${historyCheck.nextSessionID}/prompt_async`
+        ) recordHistoryEdge("b-prompt-ingress");
+        const forward = () =>
+          fetch(
+            new Request(oc.url + actual.pathname + actual.search, request),
+          );
+        let response = await (v1ClockHold?.parkPoint(
+          request.method,
+          url.pathname,
+          request.signal,
+          forward,
+        ) ?? forward());
         if (
           paceFrozenStream && heartbeatTimeout !== undefined &&
           url.pathname === "/global/event" &&
@@ -269,27 +312,57 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
           if (
             request.method === "GET" &&
             url.pathname.startsWith(`/session/${sessionID}/message/`) &&
-            (oc.kind === "opencode-v1" ||
-              assistantMessages.has(url.pathname.split("/").at(-1)!))
+            oc.kind === "opencode-v2-server" &&
+            historyCheck?.messageID === url.pathname.split("/").at(-1)
           ) {
+            if (holding && historyCheck) recordHistoryEdge("a-point-ingress");
             reads++;
             entered = true;
             request.signal.addEventListener("abort", () => {
               if (holding) clockAborts++;
             }, { once: true });
             if (holding) await held.promise;
-            if (oc.kind !== "opencode-v1" && !request.signal.aborted) {
-              returnedAssistantPoints++;
+            if (historyCheck && response.ok && response.body) {
+              response = new Response(
+                response.body.pipeThrough(
+                  new TransformStream<Uint8Array, Uint8Array>({
+                    flush() {
+                      if (request.signal.aborted) return;
+                      returnedAssistantPoints++;
+                      recordHistoryEdge("a-point-complete");
+                    },
+                  }),
+                ),
+                response,
+              );
             }
           }
           if (url.pathname === "/global/event" && response.body) {
             let pending = "";
+            const streamDone = v1Enrichment ? new AbortController() : undefined;
+            let v1Stream: V1AssistantClockStream | undefined;
             const headers = new Headers(response.headers);
             headers.delete("content-encoding");
             headers.delete("content-length");
             return new Response(
               response.body.pipeThrough(new TextDecoderStream()).pipeThrough(
                 new TransformStream<string, string>({
+                  start(controller) {
+                    if (oc.kind === "opencode-v2-server") {
+                      enrichmentStream = controller;
+                    } else if (streamDone) {
+                      v1Stream = {
+                        signal: AbortSignal.any([
+                          request.signal,
+                          streamDone.signal,
+                        ]),
+                        enqueue: (wire) => controller.enqueue(wire),
+                      };
+                    }
+                  },
+                  flush() {
+                    streamDone?.abort();
+                  },
                   transform(chunk, controller) {
                     pending += chunk;
                     let end: number;
@@ -306,6 +379,13 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
                       const envelope = JSON.parse(data),
                         event = envelope.payload ?? envelope,
                         part = event.properties?.part;
+                      if (
+                        v1Stream && v1ClockHold?.withholdFrame(
+                          event,
+                          frame + "\n\n",
+                          v1Stream,
+                        )
+                      ) continue;
                       // V2's keyed user-input hydration is essential source I/O,
                       // not optional assistant-clock enrichment.
                       if (
@@ -313,6 +393,11 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
                         event.data?.sessionID === sessionID &&
                         typeof event.data.assistantMessageID === "string"
                       ) assistantMessages.add(event.data.assistantMessageID);
+                      if (
+                        historyCheck &&
+                        event.type === "session.execution.started" &&
+                        event.data?.sessionID === historyCheck.nextSessionID
+                      ) recordHistoryEdge("b-execution-started");
                       if (event.type === "permission.asked") {
                         permissionAcceptedAt = performance.now();
                       }
@@ -366,11 +451,23 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
       stripped,
       assistantMessages: [...assistantMessages],
       returnedAssistantPoints,
+      historyOrder,
       permissionAcceptedAt,
       opened,
       stalls,
+      ...v1ClockHold?.observe(),
       ...(profile === "transport-interrupted-prompt" ? { promptPosts } : {}),
     }),
+    checkAssistantHistory,
+    async replayAssistantClock(
+      id: string | undefined,
+      signal: AbortSignal,
+    ): Promise<void> {
+      if (!v1Enrichment || !holding || !v1ClockHold || !id) {
+        throw new Error("Assistant clock replay requires a V1 enrichment hold");
+      }
+      await v1ClockHold.replay(id, signal);
+    },
     control(action: "hold" | "release" | "freeze" | "thaw", id?: string) {
       if (action === "hold") {
         if (!proxy || holding) {
@@ -380,6 +477,9 @@ export function transportScenario(oc: BrowserNative, profile: Profile) {
         held = Promise.withResolvers<void>();
         holding = true;
         entered = false;
+        v1ClockHold = v1Enrichment && id
+          ? new V1AssistantClockHold(id)
+          : undefined;
       } else if (action === "release") release();
       else if (profile === "transport-stall") {
         // Stall every event stream open now; reconnections are unaffected.

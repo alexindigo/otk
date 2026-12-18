@@ -1,11 +1,22 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals, assertObjectMatch } from "@std/assert";
+import { fromFileUrl } from "@std/path";
+import type { App } from "@pathfinder/pathfinder";
 import { HttpRequests } from "@otk/client";
 import type { Harness } from "@otk/harness";
+import type { RequestEvent, RequestRef } from "@otk/protocol";
 import { OtkDb } from "@otk/store";
-import { HttpRequestAdapter, RpcRegistry } from "../../core/mod.ts";
+import {
+  AuthState,
+  BootstrapRequests,
+  HttpRequestAdapter,
+  loadServiceConfig,
+  readExecution,
+  RpcRegistry,
+  serve as serveCore,
+} from "../../core/mod.ts";
 import { serve } from "../support/http.ts";
-import { tempDir, test } from "../support/resources.ts";
+import { bounded, resources, tempDir, test } from "../support/resources.ts";
 
 declare module "@otk/protocol" {
   interface RpcMethods {
@@ -115,5 +126,220 @@ test("independent HTTP composition holds cookie headers until result and consume
     await adapter.stop();
     await server.shutdown();
     db.close();
+  }
+});
+
+test("legacy HTTP bootstrap reads settle while their own background admission is full", async () => {
+  const statePath = await tempDir("http-bootstrap-saturation-");
+  const { config: cfg } = loadServiceConfig({
+    defaultsPath: fromFileUrl(
+      new URL("../../defaults/otk.toml", import.meta.url),
+    ),
+    env: {},
+  });
+  cfg.server.port = 0;
+  cfg.auth.type = "none";
+  cfg.requests.maxpending = 1;
+  const db = new OtkDb(statePath, [], cfg.storage);
+  resources().defer("bootstrap store", () => db.close());
+  const backend = { core: { kind: "external", version: "1" } } as Harness;
+  const auth = new AuthState(cfg);
+  const window = { id: crypto.randomUUID(), expiresAt: Date.now() + 60_000 };
+  const bootstrap = new BootstrapRequests({
+    cfg,
+    auth,
+    backend,
+    store: db,
+    window: () => window,
+  });
+  resources().defer("bootstrap requests", () => bootstrap.stop());
+  const entered = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  // Fill this server's HTTP adapter, not the separate WebSocket coordinator.
+  bootstrap.registry.register("http.proof", {
+    params: (input) => ({ username: String(input.username) }),
+    execution: readExecution(() => ({})),
+    handler: async () => {
+      entered.resolve();
+      await held.promise;
+      return { ok: true as const };
+    },
+  });
+  await bootstrap.start();
+  const server = await serveCore({ cfg, auth, backend, bootstrap } as App);
+  resources().defer("reflected HTTP routes", () => server.shutdown());
+  const origin = `http://127.0.0.1:${server.addr.port}`;
+  const clientID = crypto.randomUUID();
+  const ref = (): RequestRef => ({
+    clientID,
+    id: crypto.randomUUID(),
+    key: crypto.randomUUID(),
+    window: "bootstrap",
+  });
+  const secret = "a".repeat(64);
+  const background = (key: RequestRef, username: string) =>
+    bootstrap.adapter.admit(
+      "http.proof",
+      key,
+      { username },
+      secret,
+      origin,
+    );
+  try {
+    const occupying = await background(ref(), "occupying");
+    assertEquals(occupying.status, 202);
+    assertEquals((await occupying.json()).t, "request.accepted");
+    await bounded("background HTTP read enters", entered.promise);
+
+    let queuedAccepted = false;
+    const queued = background(ref(), "queued").then((response) => {
+      queuedAccepted = true;
+      return response;
+    });
+    void queued.catch(() => {});
+
+    for (
+      const [route, expected] of [
+        ["session", {
+          authenticated: true,
+          setupRequired: false,
+          authType: "none",
+        }],
+        ["health", { ok: true, harness: { kind: "external", version: "1" } }],
+      ] as const
+    ) {
+      const key = ref();
+      const admitted = await fetch(`${origin}/api/${route}`, {
+        headers: {
+          "X-OTK-Request": JSON.stringify(key),
+          "X-OTK-Receipt": secret,
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      const accepted = await admitted.json();
+      assertEquals(
+        admitted.status,
+        202,
+        `${route}: ${JSON.stringify(accepted)}`,
+      );
+      assertObjectMatch(accepted, { t: "request.accepted", ref: key });
+
+      const delivery = await fetch(`${origin}/api/request-events`, {
+        method: "POST",
+        headers: {
+          Origin: origin,
+          "Content-Type": "application/json",
+          "X-OTK-Receipt": secret,
+        },
+        body: JSON.stringify({ ref: key, after: accepted.seq }),
+        signal: AbortSignal.timeout(5000),
+      });
+      const body = await delivery.text();
+      assertEquals(delivery.status, 200, `${route}: ${body}`);
+      const terminal: RequestEvent = JSON.parse(
+        body.trim().split("\n").at(-1)!,
+      );
+      assert(
+        terminal.t === "request.result" && terminal.outcome.ok,
+        `${route}: ${body}`,
+      );
+      assertEquals(terminal.ref, key);
+      assertObjectMatch(terminal.outcome.result as Record<string, unknown>, {
+        ...expected,
+        requests: { window },
+      });
+    }
+    assertEquals(queuedAccepted, false);
+    held.resolve();
+    const admitted = await bounded("queued HTTP read admits", queued);
+    assertEquals(admitted.status, 202);
+    assertEquals((await admitted.json()).t, "request.accepted");
+  } finally {
+    held.resolve();
+  }
+});
+
+test("a real bootstrap 202 keeps the read alive without a body reader or event subscriber", async () => {
+  const { config: cfg } = loadServiceConfig({
+    defaultsPath: fromFileUrl(
+      new URL("../../defaults/otk.toml", import.meta.url),
+    ),
+    env: {},
+  });
+  cfg.server.port = 0;
+  cfg.auth.type = "none";
+  const db = new OtkDb(await tempDir("http-bootstrap-202-"), [], cfg.storage);
+  resources().defer("bootstrap store", () => db.close());
+  const backend = { core: { kind: "external", version: "1" } } as Harness;
+  const auth = new AuthState(cfg);
+  const authenticated = auth.authenticated.bind(auth);
+  let reads = 0;
+  auth.authenticated = (request) => {
+    reads++;
+    return authenticated(request);
+  };
+  const window = { id: crypto.randomUUID(), expiresAt: Date.now() + 60_000 };
+  const bootstrap = new BootstrapRequests({
+    cfg,
+    auth,
+    backend,
+    store: db,
+    window: () => window,
+  });
+  resources().defer("bootstrap requests", () => bootstrap.stop());
+  await bootstrap.start();
+  const server = await serveCore({ cfg, auth, backend, bootstrap } as App);
+  resources().defer("reflected HTTP routes", () => server.shutdown());
+  const origin = `http://127.0.0.1:${server.addr.port}`;
+  const ref: RequestRef = {
+    id: crypto.randomUUID(),
+    clientID: crypto.randomUUID(),
+    key: crypto.randomUUID(),
+    window: "bootstrap",
+  };
+  const secret = "a".repeat(64);
+  const admitted = await fetch(`${origin}/api/session`, {
+    headers: {
+      "X-OTK-Request": JSON.stringify(ref),
+      "X-OTK-Receipt": secret,
+    },
+    signal: AbortSignal.timeout(5000),
+  });
+  try {
+    assertEquals(admitted.status, 202);
+    await bounded(
+      "bootstrap read settles",
+      bootstrap.adapter.coordinator.idle(),
+    );
+    assertEquals(reads, 1);
+    assertEquals(admitted.bodyUsed, false);
+    const accepted = await admitted.json();
+    assertObjectMatch(accepted, { t: "request.accepted", ref });
+    const delivery = await fetch(`${origin}/api/request-events`, {
+      method: "POST",
+      headers: {
+        Origin: origin,
+        "Content-Type": "application/json",
+        "X-OTK-Receipt": secret,
+      },
+      body: JSON.stringify({ ref, after: accepted.seq }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const body = await delivery.text();
+    assertEquals(delivery.status, 200, body);
+    const terminal: RequestEvent = JSON.parse(
+      body.trim().split("\n").at(-1)!,
+    );
+    assert(terminal.t === "request.result" && terminal.outcome.ok, body);
+    assertEquals(terminal.ref, ref);
+    assertObjectMatch(terminal.outcome.result as Record<string, unknown>, {
+      authenticated: true,
+      setupRequired: false,
+      authType: "none",
+      requests: { window },
+    });
+    assertEquals(reads, 1, "event delivery must not start another read");
+  } finally {
+    if (!admitted.bodyUsed) await admitted.body?.cancel();
   }
 });

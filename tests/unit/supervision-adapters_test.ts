@@ -7,9 +7,10 @@ import { registration } from "@otk/harness-opencode-v2-server";
 import type { SessionID } from "@otk/contract";
 import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
 import { DatabaseSync } from "node:sqlite";
+import type { SessionMetadata } from "@otk/protocol";
 import { SessionSupervision } from "../../core/index/supervision.ts";
 import { cfg } from "../support/config.ts";
-import { tempDir, test } from "../support/resources.ts";
+import { bounded, tempDir, test } from "../support/resources.ts";
 import { waitFor } from "../support/opencode.ts";
 import { v2TerminalReader } from "../support/v2-terminal-reader.ts";
 test("V2 stale work stops counting, metadata cannot revive clocks, and shutdown is not a finish", async () => {
@@ -364,9 +365,115 @@ test("V1 native status owns work; disconnect and candidate absence cannot refres
   }
 });
 
+test("V1 terminal history publishes eligible ancestors before the child across scan pages", async () => {
+  const root = await tempDir("terminal-order-v1-");
+  const settings = cfg(), index = new SessionIndex();
+  settings.harness.db = root + "/unused.db";
+  settings.harness.url = "http://127.0.0.1:1";
+  const parent: SessionMetadata = {
+    id: "opcv1-ses_z",
+    directory: "/fixture",
+    projectID: "p",
+    title: "Parent",
+    timeCreated: 1,
+    timeUpdated: 2,
+    archived: false,
+    status: "idle",
+    activity: { terminal: 2, terminalOrigin: "historical" },
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
+  const child = { ...parent, id: "opcv1-ses_a", parentID: parent.id };
+  const cursor: string[] = [], published: string[] = [];
+  const complete = Promise.withResolvers<void>();
+  const fetcher: typeof fetch = (input, init) => {
+    const request = new Request(input, init);
+    const path = new URL(request.url).pathname;
+    if (path === "/global/health") {
+      return Promise.resolve(
+        Response.json({ healthy: true, version: "1.19.3" }),
+      );
+    }
+    if (path === "/global/event") {
+      return Promise.resolve(
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(
+                'data: {"payload":{"type":"server.connected","properties":{}}}\n\n',
+              ));
+              request.signal.addEventListener("abort", () => {
+                try {
+                  controller.close();
+                } catch { /* Stream consumer already retired. */ }
+              }, { once: true });
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        ),
+      );
+    }
+    return Promise.resolve(new Response(null, { status: 404 }));
+  };
+  const digest = {
+    start: () => Promise.resolve(),
+    stop: () => Promise.resolve(),
+    projects: () => Promise.resolve({ projects: [], hints: [] }),
+    release() {},
+    read(kind: string, input: { after?: string; ids?: string[] }) {
+      if (kind === "supervision.terminals") {
+        cursor.push(input.after!);
+        return Promise.resolve(
+          !input.after ? [child] : input.after === child.id ? [parent] : [],
+        );
+      }
+      if (kind === "supervision.terminalsByID") {
+        assertEquals(input.ids, [parent.id]);
+        return Promise.resolve([parent]);
+      }
+      if (kind === "supervision.deliveries") {
+        return Promise.resolve({ updates: [] });
+      }
+      if (kind === "supervision.delivered") return Promise.resolve([]);
+      throw new Error(`Unexpected digest read: ${kind}`);
+    },
+  } as unknown as DigestPort;
+  const adapter = new OpencodeV1Adapter(
+    settings,
+    testPublication(settings.messages),
+    fetcher,
+    digest,
+  );
+  try {
+    await adapter.core.start({
+      index,
+      connection() {},
+      indexReset: (rows) => index.resetMetadata(rows),
+      indexUpsert(row) {
+        index.upsertMetadata(row);
+        published.push(row.id);
+      },
+      indexRemove() {},
+      content() {},
+      invalidate() {},
+      bootstrapComplete: complete.resolve,
+    });
+    await bounded("historical catch-up", complete.promise);
+    assertEquals(published, [parent.id, child.id]);
+    assertEquals(cursor, ["", child.id, parent.id]);
+  } finally {
+    await adapter.core.stop();
+  }
+});
+
 test("V2 a shell ending before its owner snapshot is still imported as terminal history", async () => {
   const root = await tempDir("supervision-snapshot-");
   const index = new SessionIndex();
+  const complete = Promise.withResolvers<void>();
   let shellSnapshot = false;
   const id = "opcv2-ses_finished";
   const serviceFile = root + "/service.json", settings = cfg();
@@ -463,9 +570,10 @@ test("V2 a shell ending before its owner snapshot is still imported as terminal 
       indexRemove() {},
       content() {},
       invalidate() {},
-      bootstrapComplete() {},
+      bootstrapComplete: complete.resolve,
       indexUpsert: (entry) => index.upsertMetadata(entry),
     });
+    await bounded("historical shell publication", complete.promise);
     assertEquals(shellSnapshot, true);
     await waitFor(() => index.getMetadata(id)?.activity?.terminal, Boolean);
     assertEquals(index.getMetadata(id)?.activity?.terminal, 200);

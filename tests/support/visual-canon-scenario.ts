@@ -739,14 +739,14 @@ export async function visualCanonScenario(
             for (const directory of worktrees) await Deno.mkdir(directory);
             f.app.index.projectSeeds(seeds);
             f.app.index.projectAuthority("current");
-            for (const [i, directory] of worktrees.entries()) {
-              f.add({
+            await f.addPublished(
+              ...worktrees.map((directory, i) => ({
                 ...entry,
                 id: `tstv1-visual-worktree-${i}`,
                 directory,
                 title: `Worktree ${i + 1}`,
-              });
-            }
+              })),
+            );
             for (const { directory } of seeds) {
               await client.rpc("projects.visit", { directory, active: true });
             }
@@ -795,12 +795,11 @@ export async function visualCanonScenario(
                 demands.clear();
                 if (desktop) break;
                 desktop = true;
-                f.add({
+                await f.addPublished({
                   ...entry,
                   id: VISUAL_REVIEW,
                   title: "Review release evidence",
-                });
-                f.add({
+                }, {
                   ...entry,
                   id: VISUAL_DISCOVERED,
                   title: "Check the nightly build",
@@ -876,7 +875,7 @@ export async function visualCanonScenario(
               case "seed-visual-discovered":
                 // A second native Discovered session, not the task created
                 // by the Add project workflow or a side effect of settings.
-                f.add({
+                await f.addPublished({
                   ...entry,
                   id: "tstv1-canonical-discovered-second",
                   title: "New session",

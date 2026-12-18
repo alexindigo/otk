@@ -13,6 +13,7 @@ import {
   Prefs,
   prefsMigrations,
   requestsMigrations,
+  seenMigrations,
   sessionOwnersMigrations,
 } from "@otk/store";
 import {
@@ -101,7 +102,9 @@ test("current plugin schema reopens in the legacy scope and isolates new same-ki
         storage.scan({ prefix: "", limit: 10 }),
         expected === undefined ? [] : [{ key: "same/key", value: expected }],
       );
-      if (write !== undefined) storage.set("same/key", write);
+      if (write !== undefined) {
+        storage.transaction(() => storage.set("same/key", write));
+      }
     };
     const app = await startApplication(
       settings,
@@ -130,7 +133,9 @@ test("application awaits upgrades in order only for the registered transition ow
       return Promise.resolve();
     },
   });
-  backend.storage = () => events.push("storage");
+  backend.storage = () => {
+    events.push("storage");
+  };
   const instances = new InstanceRegistry({
     id: "host",
     kind,
@@ -213,7 +218,7 @@ for (
       stop() {
         return workerStop ??= Promise.resolve().then(() => {
           assert(
-            db?.connection.isOpen,
+            db?.connection.prepare("SELECT 1 AS open").get()?.open === 1,
             "shared store closed before worker join",
           );
           events.push("worker:stopped");
@@ -259,6 +264,14 @@ for (
       : undefined;
     if (occupied) settings.server.port = (occupied.addr as Deno.NetAddr).port;
     try {
+      const previous = new OtkDb(root, [seenMigrations], settings.storage);
+      try {
+        previous.connection.exec(
+          "INSERT INTO session_seen(user, session, time) VALUES('local','opcv1-ses_one',1)",
+        );
+      } finally {
+        previous.close();
+      }
       const starting = startApplication(settings, instances, root, {
         signal: lifetime.signal,
         upgrades: [
@@ -267,9 +280,6 @@ for (
             kind: "opencode-v2-server",
             run(store) {
               db = store;
-              db.connection.exec(
-                "INSERT INTO session_seen(user, session, time) VALUES('local','opcv1-ses_one',1)",
-              );
             },
           },
           createOpencodeV2Upgrade({
@@ -309,7 +319,7 @@ for (
     } finally {
       occupied?.close();
     }
-    assert(!db?.connection.isOpen);
+    assertThrows(() => db!.connection.prepare("SELECT 1").get());
     const backendAttempted = phase === "backend" || phase === "stop";
     assertEquals(runtime.generation, backendAttempted ? 1 : 0);
     assertEquals(runtime.status, "stopped");

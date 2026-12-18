@@ -3,7 +3,8 @@
 // Directory. A supervised session native does not have is read at most once
 // per page, refused as missing, and never retried by a recovery timer.
 import type { Page } from "@playwright/test";
-import type { ServerFrame } from "@otk/protocol";
+import type { InboxBulk, RequestRef, ServerFrame } from "@otk/protocol";
+import { transformFixtureInbox } from "../../../support/inbox-bulk.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { type Frame, openSession } from "../../fixtures/wire.ts";
@@ -11,17 +12,39 @@ import { seed } from "../../pages/attention.ts";
 
 test.use({ profile: "transport-page" });
 
+function acknowledgementRef({ clientID, window, key, id, origin }: RequestRef) {
+  return JSON.stringify([clientID, window, key, id, origin]);
+}
+
 /** Count `session.messages` per session and record each reply's code, while
  * the inbox snapshot keeps supervising `stale` IDs native never had. */
 async function superviseStale(page: Page, stale: string[]) {
   const reads = new Map<string, number>();
   const codes = new Map<string, Array<string | undefined>>();
   const refs = new Map<string, string>();
+  const acknowledged = new Map<string, RequestRef>();
   let retryms = 0;
   await page.routeWebSocket("**/ws", (browser) => {
     const server = browser.connectToServer();
+    const acknowledgements = new Map<string, string>();
+    const transform = transformFixtureInbox(
+      function injectStale(frame): InboxBulk {
+        if (frame.t !== "inbox.snapshot") return frame;
+        const entities = { ...frame.inbox.entities };
+        for (const id of stale) {
+          entities[`session:${id}`] = {
+            kind: "session",
+            id,
+            state: "finished",
+            previous: "working",
+            counts: { working: 0, finished: 1, unseen: 1, blocked: 0 },
+          };
+        }
+        return { ...frame, inbox: { ...frame.inbox, entities } };
+      },
+    );
     browser.onMessage((data) => {
-      const frame = JSON.parse(data.toString()) as Frame;
+      const frame = JSON.parse(data.toString()) as Frame & { ref?: RequestRef };
       const sessionID = frame.method === "session.messages"
         ? frame.params?.sessionID as string | undefined
         : undefined;
@@ -29,11 +52,26 @@ async function superviseStale(page: Page, stale: string[]) {
         reads.set(sessionID, (reads.get(sessionID) ?? 0) + 1);
         refs.set(frame.ref.key, sessionID);
       }
+      if (
+        frame.t === "request" && frame.method === "sessions.acknowledgeMissing"
+      ) {
+        const id = frame.params?.sessionID;
+        if (id && stale.includes(id) && frame.ref) {
+          acknowledgements.set(acknowledgementRef(frame.ref), id);
+        }
+      }
       server.send(data);
     });
     server.onMessage((data) => {
       const frame = JSON.parse(data.toString()) as ServerFrame;
       if (frame.t === "welcome") retryms = frame.messages.retryms;
+      if (
+        frame.t === "request.result" && frame.outcome.ok &&
+        frame.outcome.result === true
+      ) {
+        const id = acknowledgements.get(acknowledgementRef(frame.ref));
+        if (id) acknowledged.set(id, frame.ref);
+      }
       if (frame.t === "request.result" || frame.t === "request.rejected") {
         const sessionID = refs.get(frame.ref.key);
         if (sessionID) {
@@ -47,18 +85,8 @@ async function superviseStale(page: Page, stale: string[]) {
           ]);
         }
       }
-      if (frame.t !== "inbox.snapshot") return browser.send(data);
-      frame.inbox.entities ??= {};
-      for (const id of stale) {
-        frame.inbox.entities[`session:${id}`] = {
-          kind: "session",
-          id,
-          state: "finished",
-          previous: "working",
-          counts: { working: 0, finished: 1, unseen: 1, blocked: 0 },
-        };
-      }
-      browser.send(JSON.stringify(frame));
+      const next = transform(frame);
+      browser.send(next === frame ? data : JSON.stringify(next));
     });
     browser.onClose(() => server.close());
     server.onClose(() => browser.close());
@@ -66,6 +94,7 @@ async function superviseStale(page: Page, stale: string[]) {
   return {
     reads,
     codes,
+    acknowledged,
     retryms: () => retryms,
     clear() {
       reads.clear();
@@ -136,6 +165,10 @@ test("messages.stale-supervised-sessions-are-read-once-and-never-recovered", {
           await page.keyboard.press("Escape");
           await failures.getByRole("button", { name: /dismiss/i }).click();
           await expect(failures).toHaveCount(0);
+          // Reload tests the stored dismissal, not interruption of its writes.
+          await expect.poll(() =>
+            stale.filter((id) => !capture.acknowledged.has(id))
+          ).toEqual([]);
         } else {
           // The dismissal is stored on the cause: the same refusals after a
           // reload do not announce again.
@@ -150,6 +183,7 @@ test("messages.stale-supervised-sessions-are-read-once-and-never-recovered", {
         {
           reads: [...capture.reads],
           codes: [...capture.codes],
+          acknowledged: [...capture.acknowledged],
         },
         null,
         2,

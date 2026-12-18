@@ -16,11 +16,17 @@ import {
 import { defaultsPath, fixture } from "./support.ts";
 import { test } from "../../support/resources.ts";
 
-const kind = "storage-control";
-const descriptor = { id: kind, kind, upgradeOwner: kind };
+const kind = "opencode-v1";
+const descriptor = { id: "host", kind, upgradeOwner: "host" };
 const startup = (
-  run: (db: OtkDb) => void | Promise<void>,
-) => [{ owner: kind, kind, run }];
+  inspect: (store: OtkDb) => void | Promise<void>,
+) => [{
+  owner: descriptor.id,
+  kind,
+  run(store: OtkDb) {
+    return inspect(store);
+  },
+}];
 
 test("startup upgrades the existing sidecar with empty held transcript tables", async () => {
   const { config } = loadServiceConfig({
@@ -45,18 +51,18 @@ test("startup upgrades the existing sidecar with empty held transcript tables", 
         new InstanceRegistry(descriptor, {} as Harness),
         "unused",
         {
-          upgrades: startup((db) => {
-            assertEquals(new SessionOwners(db).get("existing"), "host");
+          upgrades: startup((store) => {
+            assertEquals(new SessionOwners(store).get("existing"), "host");
             assertEquals(
-              db.connection.prepare("SELECT * FROM held_transcript_messages")
-                .all(),
+              store.connection.prepare(
+                "SELECT * FROM held_transcript_messages",
+              ).all(),
               [],
             );
             assertEquals(
-              db.connection.prepare(
+              store.connection.prepare(
                 "SELECT * FROM session_directory_generations",
-              )
-                .all(),
+              ).all(),
               [],
             );
             throw inspected;
@@ -84,9 +90,11 @@ test("storage busy policy layers leaf overrides and reaches the user-data connec
         new InstanceRegistry(descriptor, {} as Harness),
         "unused",
         {
-          upgrades: startup((db) => {
+          upgrades: startup((store) => {
             assertEquals(
-              db.connection.prepare("PRAGMA busy_timeout").get()!.timeout,
+              store.connection.prepare(
+                "SELECT timeout FROM pragma_busy_timeout",
+              ).get()!.timeout,
               7,
             );
             throw inspected;
@@ -158,7 +166,7 @@ for (const phase of ["before upgrade", "during upgrade"] as const) {
       "cancellation fences every post-upgrade storage acquisition",
     );
     if (phase === "during upgrade") {
-      assertThrows(() => database!.connection.prepare("SELECT 1"));
+      assertThrows(() => database!.connection.prepare("SELECT 1").get());
     } else {
       assertEquals(
         database,
@@ -204,7 +212,7 @@ test("a completed live upgrade admits storage, while failed upgrade never does",
       fails ? upgradeFailure : inspected,
     );
     assertEquals(acquired, fails ? 0 : 1);
-    assertThrows(() => database!.connection.prepare("SELECT 1"));
+    assertThrows(() => database!.connection.prepare("SELECT 1").get());
   }
 });
 
@@ -239,5 +247,5 @@ test("storage callback cancellation still fences feature composition", async () 
     canceled,
   );
   assertEquals(acquired, 1);
-  assertThrows(() => database!.connection.prepare("SELECT 1"));
+  assertThrows(() => database!.connection.prepare("SELECT 1").get());
 });

@@ -224,7 +224,10 @@ Deno.test({
         },
       );
       resources().defer("V2 topology adapter", () => adapter.core.stop());
-      await adapter.core.start({
+      const reachedSeeds = Promise.withResolvers<void>();
+      const allowSeeds = Promise.withResolvers<void>();
+      const projectOrder: string[] = [];
+      const starting = adapter.core.start({
         connection: () => {},
         indexReset: () => {},
         indexUpsert: () => {},
@@ -232,8 +235,27 @@ Deno.test({
         content: () => {},
         invalidate: () => {},
         bootstrapComplete: () => {},
-        projectSeeds: (rows) => seeds.push(...rows),
+        async projectSeeds(rows) {
+          reachedSeeds.resolve();
+          await allowSeeds.promise;
+          seeds.push(...rows);
+          projectOrder.push("seeded");
+        },
+        projectAuthority: () => projectOrder.push("authority"),
       });
+      try {
+        await Promise.race([
+          reachedSeeds.promise,
+          starting.then(() => {
+            throw new Error("V2 started before submitting project seeds");
+          }),
+        ]);
+        assertEquals(projectOrder, []);
+      } finally {
+        allowSeeds.resolve();
+      }
+      await starting;
+      assertEquals(projectOrder.slice(0, 2), ["seeded", "authority"]);
       assertObjectMatch(seeds.find((row) => row.directory === nested)!, {
         directory: nested,
         hasSessions: true,
@@ -419,7 +441,9 @@ Deno.test({
         content: () => {},
         invalidate: () => {},
         bootstrapComplete: () => {},
-        projectSeeds: (rows) => seeds.push(...rows),
+        projectSeeds: (rows) => {
+          seeds.push(...rows);
+        },
       };
       await adapter.core.start(sink);
       assertEquals(

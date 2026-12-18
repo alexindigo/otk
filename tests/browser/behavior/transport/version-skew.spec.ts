@@ -68,40 +68,17 @@ test(
     });
     await expect(toast).toBeEnabled();
     await expect(badge).toBeEnabled();
-    const before = (await card.boundingBox())!;
-    let entered!: () => void;
-    let release!: () => void;
-    const checking = new Promise<void>((resolve) => entered = resolve);
-    const held = new Promise<void>((resolve) => release = resolve);
-    let checks = 0;
-    await page.route("**/api/health", async (route) => {
-      checks++;
-      entered();
-      await held;
-      await route.fulfill({ status: 503 });
-    });
-    try {
-      await toast.click();
-      await checking;
-      for (const control of [toast, badge]) {
-        await expect(control).toBeDisabled();
-        await expect(control).toHaveAttribute("aria-busy", "true");
-      }
-      await badge.dispatchEvent("click");
-      await expect(card.locator(".otk-server-check-screen")).toHaveCount(0);
-      expect((await card.boundingBox())!.width).toBe(before.width);
-    } finally {
-      release();
-    }
-    await expect(card).toContainText("Still unreachable. Page not reloaded.");
-    await expect(toast).toBeEnabled();
-    await expect(badge).toBeEnabled();
-    expect(checks).toBe(1);
-    const after = (await card.boundingBox())!;
-    expect(after.width).toBe(before.width);
-    expect(after.x).toBe(before.x);
-    await expectPrompt(prompt, "Retained while Reload is pending");
     noReloadLoop();
+    // Plan notice-surface rule 1 (D136-approved): Reload follows the
+    // connection's answer; it never probes the server again.
+    let checks = 0;
+    await page.route("**/api/health", (route) => {
+      checks++;
+      return route.continue();
+    });
+    await Promise.all([page.waitForEvent("load"), toast.click()]);
+    expect(checks, "Reload reads the connection's answer").toBe(0);
+    await expectPrompt(prompt, "Retained while Reload is pending");
   },
 );
 

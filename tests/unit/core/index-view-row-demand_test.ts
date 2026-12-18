@@ -9,6 +9,7 @@ import {
 } from "@otk/protocol";
 import { IndexStore } from "../../../core/index/store.ts";
 import { IndexView } from "../../../core/index/view.ts";
+import { RequestAttention } from "../../../core/features/request-attention.ts";
 
 function entry(id: string, directory: string, parentID?: string): IndexEntry {
   return {
@@ -50,6 +51,56 @@ function entry(id: string, directory: string, parentID?: string): IndexEntry {
     },
   };
 }
+
+Deno.test("released automatic permissions update an existing foreign question route", () => {
+  const index = new IndexStore(), client = createIndex();
+  const row = entry("tstv1-routed", "/foreign");
+  index.upsert({
+    ...row,
+    attention: { ...row.attention, permissions: 1, questions: 1 },
+    activity: {
+      permissions: { keys: ["automatic"], fresh: true },
+      inputs: { keys: ["question"], fresh: true },
+    },
+  });
+  index.flush();
+  let released: { id: string }[] = [];
+  const routes = new RequestAttention(index, () => released);
+  const scope = { epoch: 0, directory: "/other", crumbs: [], rows: [] };
+  let revision = 0;
+  const view = new IndexView(
+    index,
+    () => scope,
+    () => routes.keys(),
+    (frame) => {
+      if (frame.t === "index.snapshot" || frame.t === "index.patch") {
+        assertEquals(client.receive("s", frame), true);
+        revision = frame.rev;
+      }
+    },
+    (row, scope) => routes.project(row, scope),
+  );
+  const observed = () => client.get("s", row.id);
+  try {
+    view.snapshot();
+    assertEquals(observed()?.activity?.inputs?.keys, ["question"]);
+    assertEquals(observed()?.activity?.permissions?.keys, []);
+    assertEquals(observed()?.attention.permissions, 0);
+    view.applied(0, revision);
+    released = [{ id: "automatic" }];
+    view.refresh();
+    assertEquals(observed()?.activity?.permissions?.keys, ["automatic"]);
+    assertEquals(observed()?.attention.permissions, 1);
+    view.applied(0, revision);
+    released = [];
+    view.refresh();
+    assertEquals(observed()?.activity?.permissions?.keys, []);
+    assertEquals(observed()?.activity?.inputs?.keys, ["question"]);
+  } finally {
+    view.close();
+    routes.close();
+  }
+});
 
 Deno.test("transcript references admit only known sessions, independently of sidebar rows", () => {
   const index = new IndexStore(), client = createIndex();

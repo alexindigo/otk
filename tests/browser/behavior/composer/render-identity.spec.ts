@@ -6,6 +6,7 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { attachRenderProbe } from "../../fixtures/render-probe.ts";
 import { receivedPrompt } from "../../fixtures/provider.ts";
+import type { TestState } from "../../fixtures/test-state.ts";
 import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
 import { prompt, settledNativeReply } from "../../pages/transcript.ts";
 import { cleanup, tabs, viewport } from "../../pages/terminal.ts";
@@ -289,6 +290,7 @@ test("composer.ledger-events-preserve-other-rendered-records", {
   ).toEqual(
     expect.arrayContaining(ids),
   );
+  const fragment = await inboxFragment(page, state, frames, resolveExecutions);
   await page.evaluate(
     (target) => globalThis.renderWitness.start(target!),
     ids[1],
@@ -368,6 +370,7 @@ test("composer.ledger-events-preserve-other-rendered-records", {
       helper,
       replyID,
       resolveExecutions,
+      fragment,
     );
     // Terminal creation is an actual action, not a replacement fixture for the
     // browser's terminal owner. Keep its socket separate from the app replica.
@@ -504,6 +507,77 @@ test.describe("shared clock", () => {
 
 const burstSize = 4;
 
+/** Replay the server's original completing packet, not reconstructed JSON. */
+async function inboxFragment(
+  page: Page,
+  state: TestState,
+  frames: Awaited<ReturnType<typeof wire>>,
+  resolveExecutions: Awaited<ReturnType<typeof attachRenderProbe>>,
+) {
+  const kind = "inbox.fragment";
+  const name = "Task from credited Inbox";
+  const tab = page.getByRole("tab", { name, exact: true });
+  const tree = ".otk-project-session-tree";
+  let task: { id: string } | undefined;
+  // Admit the natural prefix. Once this publication is held, freeze the rest
+  // of the live feed so the renderer can attribute changes to this one frame.
+  frames.hold((frame) =>
+    frames.held.length > 0 || frame.t === "inbox.patch" &&
+      (frame.ops as Extract<ServerFrame, { t: "inbox.patch" }>["ops"])
+        .some((op) => op.op === "task.upsert" && op.task.name === name)
+  );
+  try {
+    task = await state.product("tasks.create", {
+      directory: state.directory,
+      name,
+    });
+    await expect.poll(() => frames.held.length).toBeGreaterThan(0);
+    await expect(tab).toHaveCount(0);
+    await paint(page);
+    await page.evaluate(
+      (tree) => globalThis.renderWitness.start([".otk-task-strip", tree]),
+      tree,
+    );
+    const sent = frames.sent.length;
+    const previous = frames.sent.filter(({ frame }) =>
+      frame.t === "inbox.applied"
+    ).at(-1)?.frame.credit as number | undefined;
+    // Keep all later logical frames held, even if this was the only one queued.
+    frames.hold(() => true);
+    const [publication] = frames.held.splice(0, 1);
+    publication.deliver();
+    await expect(tab).toBeVisible();
+    await expect(
+      page.locator(tree).getByRole("heading", { name, exact: true, level: 3 }),
+    ).toBeVisible();
+    await paint(page);
+    const result = await page.evaluate(() => globalThis.renderWitness.finish());
+    expect(result.frames.map(({ type }) => type)).toEqual([kind]);
+    const [frame] = result.frames;
+    expect(frame.credit).toBe((previous ?? 0) + 1);
+    await expect.poll(() =>
+      frames.sent.slice(sent).some(({ frame: reply }) =>
+        reply.t === "inbox.applied" && reply.credit === frame.credit
+      )
+    ).toBe(true);
+    return {
+      kind,
+      identity: result.identity,
+      owned: frame.changes.filter(({ outside }) => !outside),
+      outside: frame.changes.filter(({ outside }) => outside),
+      writes: [frame.writes],
+      executions: [await resolveExecutions(frame.execution)],
+    };
+  } finally {
+    frames.release();
+    if (task) {
+      await state.product("tasks.close", { id: task.id });
+      await expect(tab).toHaveCount(0);
+      await paint(page);
+    }
+  }
+}
+
 /** Replay JSON against the actual socket. A fresh object is not a new record. */
 async function eventMatrix(
   page: Page,
@@ -513,6 +587,7 @@ async function eventMatrix(
   helper: string,
   messageID: string,
   resolveExecutions: Awaited<ReturnType<typeof attachRenderProbe>>,
+  fragment: Awaited<ReturnType<typeof inboxFragment>>,
 ) {
   const now = await page.evaluate(() => Date.now());
   function captured<K extends ServerFrame["t"]>(kind: K) {
@@ -665,6 +740,7 @@ async function eventMatrix(
     const kind of [
       "welcome",
       "view.ready",
+      "inbox.selectedEntity",
       "load.chunk",
       "prefs",
       "request.accepted",
@@ -1058,7 +1134,9 @@ async function eventMatrix(
     "session.outbox": true,
     "index.patch": true,
     "index.snapshot": true,
+    "inbox.fragment": true,
     "inbox.patch": true,
+    "inbox.selectedEntity": true,
     "inbox.snapshot": true,
     "inbox.summaries": true,
     "inbox.opened": true,
@@ -1098,12 +1176,13 @@ async function eventMatrix(
     [
       ...new Set([
         "session.outbox",
+        fragment.kind,
         ...suites.map(({ kind }) => kind.split(":")[0]),
       ]),
     ].sort(),
   ).toEqual(Object.keys(expected).sort());
 
-  const results = [];
+  const results = [fragment];
   for (const suite of suites) {
     // Keep the notification burst within a page. A legitimate pagination
     // change is not a render-identity regression in an unrelated record.
@@ -1303,6 +1382,7 @@ function mutationWitness() {
   };
   type Wire = {
     type: string;
+    credit?: number;
     changes: Change[];
     execution: Record<string, number>;
     writes: { outside: boolean; kind: string; name: string | null }[];
@@ -1401,19 +1481,22 @@ function mutationWitness() {
       this.addEventListener("message", ({ data }) => {
         const terminal = this.url.endsWith("/terminal");
         if (!observer || !terminal && !this.url.endsWith("/ws")) return;
+        const { t, event, last, inboxCredit } = typeof data === "string"
+          ? JSON.parse(data)
+          : { t: "binary" };
+        // Reduction belongs to the completing fragment, never its prefix.
+        if (!terminal && t === "inbox.fragment" && !last) return;
         record(observer.takeRecords());
         if (current) {
           current.execution = globalThis.otkRenderProbe?.drain() ?? {};
         } else globalThis.otkRenderProbe?.start();
-        const { t, event } = typeof data === "string"
-          ? JSON.parse(data)
-          : { t: "binary" };
         current = {
           type: terminal
             ? `terminal:${t}`
             : t === "content"
             ? `content:${event.op}`
             : t,
+          ...(!terminal && t === "inbox.fragment" && { credit: inboxCredit }),
           changes: [],
           execution: {},
           writes: [],

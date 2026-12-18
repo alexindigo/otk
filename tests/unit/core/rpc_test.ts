@@ -211,7 +211,7 @@ test("registry accepts external handlers with shared context, rejects duplicates
       params: () => "tstv1-session",
       handler(ctx, id) {
         assertEquals(ctx.harness, harness);
-        assertEquals(ctx.store, db);
+        assertEquals(ctx.directStore(), db);
         return ctx.sessionDirectory(id);
       },
     });

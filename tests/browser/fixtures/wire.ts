@@ -3,7 +3,11 @@ import { promptBox } from "../support/prompt.ts";
 import { expect, type Page, type WebSocketRoute } from "@playwright/test";
 import type { TestState } from "./test-state.ts";
 import { observeTranscript } from "./transcript-publication.ts";
-import type { ShellLayout } from "@otk/protocol";
+import type { LoadChunk, ShellLayout } from "@otk/protocol";
+import {
+  type InboxFragment,
+  reassembleInbox,
+} from "../../support/inbox-bulk.ts";
 
 export interface Frame {
   t: string;
@@ -13,6 +17,7 @@ export interface Frame {
   sessionID?: string;
   [key: string]: unknown;
 }
+
 /** Observe and delay real frames; release preserves their original bytes/order. */
 export async function wire(
   page: Page,
@@ -29,6 +34,7 @@ export async function wire(
     sockets.push(socket);
     opened++;
     const server = socket.connectToServer();
+    const reassemble = reassembleInbox();
     socket.onMessage((message) => {
       const frame = JSON.parse(message.toString()) as Frame;
       sent.push({ frame, time: performance.now() });
@@ -36,9 +42,23 @@ export async function wire(
       server.send(JSON.stringify(outgoing(frame)));
     });
     server.onMessage((message) => {
-      const frame = JSON.parse(message.toString()) as Frame;
+      const packet = JSON.parse(message.toString()) as Frame;
+      let frame: Frame | undefined = packet;
+      if (packet.t === "inbox.fragment") {
+        const logical = reassemble(packet as InboxFragment);
+        frame = logical && { ...logical };
+      }
+      // Only the completing original fragment can stand in for a held frame.
+      // Earlier packets must reach the browser so it can return their credits.
+      if (!frame) {
+        socket.send(message);
+        return;
+      }
       received.push(frame);
-      const request = requests.get(frame.ref?.key ?? "");
+      const key = frame.t === "load.chunk"
+        ? (frame.request as LoadChunk["request"]).key
+        : frame.ref?.key;
+      const request = key === undefined ? undefined : requests.get(key);
       if (predicate(frame, request)) {
         held.push({
           frame,

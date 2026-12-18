@@ -173,10 +173,13 @@ async function application(
     fromFileUrl(new URL("../../web/dist/", import.meta.url)),
     { environment },
   );
-  if (second) assert(app.ownership.scope(second.publication()).claim(B));
+  if (second) {
+    const placement = app.ownership.scope(second.publication());
+    assert(placement.claim(B));
+  }
   const remove = (id: string) => {
     removed.add(id);
-    app.index.applyDigest({
+    return app.index.applyDigest({
       id,
       revision: 1,
       summary: { state: "ready", revision: 1, messageCount: 0 },
@@ -184,7 +187,7 @@ async function application(
       deleted: { at: 2, how: "provider" },
     });
   };
-  for (const id of removed) remove(id);
+  for (const id of removed) await remove(id);
   const stop = resources().defer(
     "terminal application and handed-off daemon",
     async () => {
@@ -781,11 +784,17 @@ test("checkout dependency publication observes owner counts, orphan-only project
     conn: SidecarConnection,
     directory: string,
     count: number,
+    owners: readonly string[] = [],
   ) {
     const end = Date.now() + 8000;
     for (;;) {
       const inbox = (await conn.rpc.call("inbox.get", {})).inbox;
-      if ((inbox.summaries?.[directory]?.dependencies ?? 0) === count) {
+      if (
+        (inbox.summaries?.[directory]?.dependencies ?? 0) === count &&
+        owners.every((id) =>
+          inbox.entities?.[entityKey("session", id)]?.dependencies === 1
+        )
+      ) {
         return inbox;
       }
       assert(
@@ -798,7 +807,7 @@ test("checkout dependency publication observes owner counts, orphan-only project
     }
   }
   await socket.stop();
-  const active = await summary(client.conn, app.root, 2);
+  const active = await summary(client.conn, app.root, 2, [A, B]);
   assertEquals(active.summaries?.[app.root]?.status, "dependencies");
   // D62/D65: terminal dependencies and native activity come from the same
   // session entity; the former does not make an idle native session working.
@@ -816,8 +825,8 @@ test("checkout dependency publication observes owner counts, orphan-only project
   control.input(1, "sleep 60\r");
   await summary(client.conn, app.root, 2);
   await control.stop();
-  app.remove(A);
-  app.remove(B);
+  await app.remove(A);
+  await app.remove(B);
   const orphaned = await summary(client.conn, app.root, 2);
   assertEquals(orphaned.summaries?.[app.root]?.sessionCount, 0);
   assertEquals(orphaned.summaries?.[app.root]?.status, "dependencies");

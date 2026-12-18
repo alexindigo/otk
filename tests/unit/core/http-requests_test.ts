@@ -3,6 +3,7 @@ import { assertEquals } from "@std/assert";
 import { OtkDb } from "@otk/store";
 import type { Harness } from "@otk/harness";
 import { HttpRequestAdapter, RpcRegistry } from "../../../core/mod.ts";
+import { admissionSignal } from "../../../core/http/bootstrap-route.ts";
 import { test } from "../../support/resources.ts";
 import { fixture } from "./support.ts";
 
@@ -11,6 +12,26 @@ declare module "@otk/protocol" {
     "bootstrap.example": { params: { input: string }; result: { ok: boolean } };
   }
 }
+
+test("bootstrap admission ignores a successful legacy close but still aborts on a disconnect", async () => {
+  const raw = new AbortController();
+  const completed = Promise.withResolvers<void>();
+  const signal = admissionSignal(raw.signal, completed.promise);
+  completed.resolve();
+  raw.abort();
+  await Promise.resolve();
+  assertEquals(signal.aborted, false);
+
+  const lost = new AbortController();
+  const unsettled = Promise.withResolvers<void>();
+  const disconnected = admissionSignal(lost.signal, unsettled.promise);
+  const reason = new Error("client disconnected before response");
+  lost.abort(reason);
+  await Promise.resolve();
+  assertEquals(disconnected.reason, reason);
+  unsettled.reject(reason);
+});
+
 test("HTTP service uses shared coordinator, receipt-scoped event delivery and no durable credential rows", async () => {
   const db = new OtkDb(await fixture(), [], { busyms: 5000 });
   const registry = new RpcRegistry({} as Harness, db);

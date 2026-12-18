@@ -6,12 +6,20 @@ import {
   assertRejects,
   assertThrows,
 } from "@std/assert";
+import { join } from "@std/path";
+import {
+  createDockerProfile,
+  createMaterializedDockerProfile,
+  recordedDockerProfiles,
+  SHIPPED_TEMPLATE,
+} from "@otk/harness-opencode-docker";
 import {
   entityKey,
   type ExecutionState,
   type ProgramsFrame,
 } from "@otk/protocol";
 import {
+  type ContainerPathOverride,
   OtkDb,
   programsMigrations,
   ProgramStore,
@@ -20,6 +28,8 @@ import {
   SessionOwners,
   sessionOwnersMigrations,
 } from "@otk/store";
+import { readStartupPathMaterializations } from "../../../application.ts";
+import { applicationMigrations } from "../../../core/storage/migrations.ts";
 import {
   deriveProgram,
   effectiveProgram,
@@ -33,7 +43,7 @@ import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { stub } from "./rpc_test.ts";
 import { EntityStates } from "../../../core/index/entity-states.ts";
 import { SessionSupervision } from "../../../core/index/supervision.ts";
-import { fixture } from "../../support/config.ts";
+import { cfg, fixture } from "../../support/config.ts";
 import { test } from "../../support/resources.ts";
 
 async function setup(runtime?: ProgramContainerRuntime) {
@@ -447,7 +457,10 @@ test("path edits publish one programs revision and recompute just the affected c
       instance: "A",
       field: "mounts",
       add: ["/one"],
-    }, (target, rows) => programs.store.paths.replace(target, rows));
+    }, (target, rows) => {
+      programs.store.paths.replace(target, rows);
+      return Promise.resolve();
+    });
     const after = programs.frame("u");
     assertEquals(after.revision, before + 1);
     assertEquals(updates, ["A"]);
@@ -665,6 +678,39 @@ test("project retirement keeps the survivor's execution and reports the discarde
       kept: { mode: "host" },
       discarded: { mode: "container", template: "work" },
     }]);
+    const paths = programs.store.paths;
+    const target = {
+      scope: { kind: "project", id: order.create("u", "/paths") },
+    } as const;
+    const kept = { scope: { kind: "project", id: a } } as const;
+    const defaults = [{ field: "shared", path: "/shared", op: "add" }] as const;
+    paths.replace(target, defaults);
+    assertThrows(
+      () =>
+        db.write((tx) => {
+          order.attach("u", "/paths", a, tx);
+          assertEquals(paths.list(target), []);
+          throw new Error("rollback path retirement");
+        }),
+      Error,
+      "rollback path retirement",
+    );
+    assertEquals(notices.length, 1);
+    assertEquals(paths.list(target), [...defaults]);
+    order.attach("u", "/paths", a);
+    assertEquals(paths.list(target), []);
+    assertEquals(paths.list(kept), []);
+    assertEquals(notices[1], {
+      t: "execution.conflict",
+      survivor: a,
+      retired: target.scope.id,
+      survivorName: "a",
+      retiredName: "paths",
+      directory: "/a",
+      kept: { mode: "host" },
+      discarded: { mode: "inherit" },
+      pathsConflict: true,
+    });
     stop();
   } finally {
     close();
@@ -976,4 +1022,98 @@ test("deriveProgram uses only a project's field, owner evidence and settings", (
     undefined,
   );
   assertEquals(deriveProgram({}, () => undefined, settings), undefined);
+});
+
+test("readStartupPathMaterializations recovers a committed Docker profile staged on direct OtkDb", async () => {
+  const home = await fixture();
+  const statePath = join(home, "state");
+  const workspace = join(home, "workspace");
+  await Deno.mkdir(workspace, { recursive: true });
+  await Deno.mkdir(statePath, { recursive: true });
+  const env = { HOME: home };
+  const template = { ...SHIPPED_TEMPLATE, mounts: [workspace], shared: [] };
+  const scope = { kind: "project", id: "project" } as const;
+  const unoccupied = () => Promise.resolve({ code: 1, stdout: "", stderr: "" });
+  const invalid = (_key: string, error: unknown): never => {
+    throw error;
+  };
+  const serviceCfg = {
+    ...cfg(),
+    state: { path: statePath },
+  };
+
+  const legacy = await createDockerProfile(
+    template,
+    scope,
+    1,
+    statePath,
+    env,
+    unoccupied,
+  );
+  const db = new OtkDb(statePath, applicationMigrations, {
+    busyms: 5000,
+    backgroundCheckpoint: false,
+  });
+  let committedKey = "";
+  const abortAfterCommit = new AbortController();
+  const defaults: ContainerPathOverride[] = [
+    { field: "readonly", path: workspace, op: "add" },
+  ];
+  try {
+    const paths = new ProgramStore(db).paths;
+    await assertRejects(
+      () =>
+        createMaterializedDockerProfile(template, scope, 2, statePath, env, {
+          signal: abortAfterCommit.signal,
+          runner: unoccupied,
+          materialize(instance) {
+            committedKey = instance;
+            paths.materialize(scope, instance, []);
+            abortAfterCommit.abort(new Error("crash after commit"));
+          },
+        }),
+      Error,
+      "crash after commit",
+    );
+    // Subsequent scope defaults written after crash stay intact when the empty handover recovers.
+    paths.replace({ scope }, defaults);
+  } finally {
+    db.close();
+  }
+
+  // Without witness proof, only the finalized legacy record is returned.
+  const before = await recordedDockerProfiles(statePath, env, invalid);
+  assertEquals(before.map(({ key }) => key), [legacy.key]);
+
+  // Startup proof via direct OtkDb recovers and finalizes the committed pending profile.
+  const recovered = await recordedDockerProfiles(
+    statePath,
+    env,
+    invalid,
+    (keys) => readStartupPathMaterializations(serviceCfg, keys),
+  );
+  assertEquals(
+    recovered.map(({ key }) => key).sort(),
+    [legacy.key, committedKey].sort(),
+  );
+
+  // Finalization makes startup proof unnecessary on the next restart.
+  const after = await recordedDockerProfiles(statePath, env, invalid);
+  assertEquals(
+    after.map(({ key }) => key).sort(),
+    [legacy.key, committedKey].sort(),
+  );
+
+  const verify = new OtkDb(statePath, applicationMigrations, {
+    busyms: 5000,
+    backgroundCheckpoint: false,
+  });
+  try {
+    const paths = new ProgramStore(verify).paths;
+    assertEquals(paths.isMaterialized(committedKey), true);
+    assertEquals(paths.list({ instance: committedKey }), []);
+    assertEquals(paths.list({ scope }), defaults);
+  } finally {
+    verify.close();
+  }
 });
