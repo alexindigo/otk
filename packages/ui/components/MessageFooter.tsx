@@ -8,7 +8,7 @@ import {
   type ContentTarget,
   transcriptDisclosureIdentity,
 } from "../features/transcript-context.tsx";
-import Disclosure from "./Disclosure.tsx";
+import Disclosure, { useDisclosures } from "./Disclosure.tsx";
 
 export interface FooterCompletion {
   key: string;
@@ -20,6 +20,7 @@ export default function MessageFooter(props: {
   at?: number;
   duration?: Element;
   leading?: Element;
+  work?: Element;
   whole?: boolean;
   intrinsic?: boolean;
   children?: Element;
@@ -46,6 +47,7 @@ export default function MessageFooter(props: {
           <Clock at={props.at!} />
         </Show>
         {props.duration}
+        {props.work}
         {completion}
         {props.children}
       </MetaRow>
@@ -54,27 +56,31 @@ export default function MessageFooter(props: {
       </Show>
     </footer>
   );
+  const disclosures = useDisclosures();
+  // Keep one persistent footer shell so arriving completion records never
+  // unmount or drop focus from WorkStrip or other footer controls.
+  if (!disclosures) return footer();
   return (
-    <Show when={props.completion?.key} keyed fallback={footer()}>
-      {(key) => (
-        <Disclosure
-          tooltip="Completion details - show or hide how this reply finished."
-          kind="silent"
-          identity={identify({ owner: key })}
-          input={{ category: "record" }}
-          variant="compact"
-          label="Completion details"
-          hasContent={() => !!props.completion}
-          layout={({ trigger, region }) => (
-            <>
-              {footer(<MetaItem rank={0} required>{trigger()}</MetaItem>)}
-              {region()}
-            </>
+    <Disclosure
+      tooltip="Completion details - show or hide how this reply finished."
+      kind="silent"
+      identity={identify({ owner: props.completion?.key ?? "" })}
+      input={{ category: "record" }}
+      variant="compact"
+      label="Completion details"
+      hasContent={() => !!props.completion}
+      layout={({ trigger, region }) => (
+        <>
+          {footer(
+            <Show when={props.completion?.key}>
+              <MetaItem rank={0} required>{trigger()}</MetaItem>
+            </Show>,
           )}
-        >
-          {() => props.completion?.body()}
-        </Disclosure>
+          <Show when={props.completion?.key}>{region()}</Show>
+        </>
       )}
-    </Show>
+    >
+      {() => props.completion?.body()}
+    </Disclosure>
   );
 }

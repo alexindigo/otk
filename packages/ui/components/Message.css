@@ -4,6 +4,9 @@
   line-height: var(--line-prose);
   overflow-wrap: anywhere;
 }
+.otk-message.has-turn-path-below {
+  margin-bottom: 0;
+}
 .otk-user-message {
   container: otk-failure / inline-size;
   --user-column: 80%;

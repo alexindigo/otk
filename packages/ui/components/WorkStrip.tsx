@@ -13,6 +13,7 @@ import "./WorkStrip.css" with { type: "text" };
 export default function WorkStrip(props: {
   runs: WorkRuns;
   shown: boolean;
+  inline?: boolean;
   action(run?: string): ActionControl;
   onFeedback?: Parameters<typeof ActionButton>[0]["onFeedback"];
 }): import("solid-js").Element {
@@ -25,7 +26,7 @@ export default function WorkStrip(props: {
       location={location({
         current: props.shown,
         value: "true",
-        class: "otk-work-strip",
+        class: props.inline ? "otk-work-strip is-inline" : "otk-work-strip",
       })}
       label={props.runs.summary}
       action={props.action()}

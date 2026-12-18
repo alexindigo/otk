@@ -1,0 +1,151 @@
+{
+  "issue": "2.326",
+  "frames": {
+    "composer-agent@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "composer-draft@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "composer-model@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "composer-variant@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "discovered-working@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "discovered-working@600": {
+      "header-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "form-dock@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      },
+      "transcript": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "image-dialog@1280": {
+      "image-dialog": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "panel-activity@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "panel-images-agent@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "panel-images-yours@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "panel-sessions@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "panel-timeline@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "panel-work-collapsed@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "panel-work-expanded@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "permission-dock@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "permission-hidden@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "permission-hidden@600": {
+      "header-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "question-answered-native@1280": {
+      "transcript": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "question-answered-native@600": {
+      "transcript": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "question-answered@1280": {
+      "transcript": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "question-answered@600": {
+      "transcript": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "recovered-retry@1280": {
+      "reply-footer": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "recovered-retry@600": {
+      "reply-footer": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "terminal-dock@1280": {
+      "reply-token-count": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "transcript-error@1280": {
+      "reply-footer": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      },
+      "transcript": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "transcript-reply@1280": {
+      "transcript": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    },
+    "transcript-running@1280": {
+      "transcript": {
+        "expect": "Refine turn-path spine to quiet 1px light-grey rail, gray hollow tool beads, and inline Work log folded onto the square turn-summary row."
+      }
+    }
+  }
+}

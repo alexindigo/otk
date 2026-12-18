@@ -4,8 +4,14 @@ import type { ActivityGroup, TranscriptReply } from "@otk/client";
 import type { Message, Part } from "@otk/protocol";
 import type { WorkRun } from "../components/work-log.ts";
 import {
+  formatTurnPathTiming,
+  isTurnPathChainRow,
+  permissionStopKind,
+  projectIntervalStops,
   projectMilestoneStop,
   projectReplyTurnPath,
+  turnPathErrorStop,
+  turnPathRowConnections,
   turnPathRunStop,
 } from "../components/turn-path.ts";
 
@@ -162,6 +168,7 @@ Deno.test("projectMilestoneStop selects pure single subagent/shell completions a
     preview: "General finished - Execute 2.323 R14 fixes",
     detail: "Execute 2.323 R14 fixes",
     childSessionID: "tstv1-child",
+    startedAt: 10,
   });
 
   // Mixed multi-member group stays on standard ActivityGroup.
@@ -180,4 +187,329 @@ Deno.test("projectMilestoneStop selects pure single subagent/shell completions a
     ),
     undefined,
   );
+});
+
+Deno.test("formatTurnPathTiming combines clock start time and elapsed duration via metaList", () => {
+  const fmt = (at: number) => `T${at}`;
+  assertEquals(formatTurnPathTiming(100, 1800, fmt), "T100 · 1.8s");
+  assertEquals(formatTurnPathTiming(100, undefined, fmt), "T100");
+  assertEquals(formatTurnPathTiming(undefined, 24_000, fmt), "24s");
+  assertEquals(formatTurnPathTiming(undefined, undefined, fmt), undefined);
+  assertEquals(formatTurnPathTiming(100, 1800), "1.8s");
+});
+
+Deno.test("turnPathRunStop and turnPathErrorStop carry real timing and skip failed runs from tool chips", () => {
+  const timed = turnPathRunStop(
+    "reply:u1",
+    run({ key: "r-time", start: 1000, end: 2800 }),
+  );
+  assertEquals(timed.startedAt, 1000);
+  assertEquals(timed.durationMs, 1800);
+
+  const failedRun = run({
+    key: "r-fail",
+    label: "Run checks",
+    partIDs: ["p-fail"],
+    start: 3000,
+    end: 3800,
+    failed: true,
+    failureReason: "Exited with code 7",
+  });
+  const errStop = turnPathErrorStop("reply:u1", failedRun);
+  assertEquals(errStop, {
+    id: "reply:u1:error:r-fail",
+    kind: "error",
+    label: "Run checks",
+    preview: "Run checks - Exited with code 7",
+    detail: "Run checks - Exited with code 7",
+    runKey: "r-fail",
+    childSessionID: undefined,
+    startedAt: 3000,
+    durationMs: 800,
+  });
+
+  const path = projectReplyTurnPath({
+    ownerID: "reply:u1",
+    segments: [{
+      messageID: "a1",
+      parts: [{ kind: "meta", id: "p-ok" }, { kind: "meta", id: "p-fail" }],
+    }],
+    runs: [
+      run({
+        key: "r-ok",
+        label: "Read file",
+        partIDs: ["p-ok"],
+        start: 1000,
+        end: 1500,
+      }),
+      failedRun,
+    ],
+    showWorkStrip: true,
+    replyStartedAt: 1000,
+    replyDurationMs: 2800,
+  });
+  assertEquals(path.before.map((s) => s.runKey), ["r-ok"]);
+  assertEquals(path.after, []);
+  assertEquals(path.reply.startedAt, 1000);
+  assertEquals(path.reply.durationMs, 2800);
+  assertEquals(path.end?.startedAt, 1000);
+  assertEquals(path.end?.durationMs, 2800);
+});
+
+Deno.test("permissionStopKind and projectIntervalStops classify allowed, rejected, pending, and multi-permission intervals", () => {
+  const permReply = (
+    id: string,
+    overrides: Partial<
+      NonNullable<Extract<Part, { kind: "external" }>["activity"]>
+    > = {},
+    created = 200,
+  ): TranscriptReply => {
+    const message: Message = {
+      id,
+      sessionID: "tstv1-s",
+      role: "context",
+      time: { created },
+      parts: [{
+        kind: "external",
+        id: `${id}:record`,
+        name: "fixture/permission",
+        activity: {
+          kindLabel: "Permission",
+          summary: {
+            kind: "permission",
+            noun: "permission",
+            plural: "permissions",
+          },
+          title: "Permission once",
+          detail: "Write signing-broker.md",
+          layout: "row",
+          category: "record",
+          tone: "normal",
+          state: {
+            key: "once",
+            label: "once",
+            facts: { active: false, terminal: true },
+          },
+          ...overrides,
+        },
+      }],
+    };
+    return {
+      key: id,
+      firstID: id,
+      lastID: id,
+      messageIDs: [id],
+      segments: [{ messageID: id, parts: message.parts }],
+      message,
+      revision: 1,
+    };
+  };
+
+  const allowed = permReply("p1", {}, 100);
+  const rejected = permReply("p2", {
+    title: "Permission reject",
+    state: {
+      key: "reject",
+      label: "reject",
+      facts: { active: false, terminal: true },
+    },
+  }, 200);
+  const pending = permReply("p3", {
+    title: "Permission pending",
+    state: {
+      key: "queued",
+      label: "Queued",
+      facts: { active: false, terminal: false },
+    },
+  }, 300);
+
+  assertEquals(
+    permissionStopKind(
+      (allowed.message.parts[0] as Extract<Part, { kind: "external" }>)
+        .activity!,
+    ),
+    "permission-allowed",
+  );
+  assertEquals(
+    permissionStopKind(
+      (rejected.message.parts[0] as Extract<Part, { kind: "external" }>)
+        .activity!,
+    ),
+    "permission-rejected",
+  );
+  assertEquals(
+    permissionStopKind(
+      (pending.message.parts[0] as Extract<Part, { kind: "external" }>)
+        .activity!,
+    ),
+    "permission-pending",
+  );
+
+  const multiGroup: ActivityGroup = {
+    key: "activity:p1",
+    members: ["p1", "p2"],
+    title: "2 permissions",
+    interval: true,
+    silent: false,
+    breakouts: [],
+    revision: 1,
+  };
+  const stops = projectIntervalStops(multiGroup, {
+    p1: allowed,
+    p2: rejected,
+  });
+  assertEquals(stops.map((s) => s.kind), [
+    "permission-allowed",
+    "permission-rejected",
+  ]);
+  assertEquals(stops.map((s) => s.startedAt), [100, 200]);
+  assertEquals(stops[0].label, "Permission once · Write signing-broker.md");
+
+  // Pending breakout stays on ActivityGroup so the pending record remains visible.
+  assertEquals(
+    projectIntervalStops(
+      { ...multiGroup, members: ["p3"], breakouts: ["p3"] },
+      { p3: pending },
+    ),
+    [],
+  );
+
+  // V1 single rejected permission with terminal tone="error" breakout still maps to red shield stop.
+  const v1Rejected = permReply("p4", {
+    title: "Permission rejected",
+    tone: "error",
+    state: {
+      key: "rejected",
+      label: "Permission rejected",
+      facts: { active: false, terminal: true },
+    },
+  }, 400);
+  const v1Stops = projectIntervalStops(
+    { ...multiGroup, key: "activity:p4", members: ["p4"], breakouts: ["p4"] },
+    { p4: v1Rejected },
+  );
+  assertEquals(v1Stops.map((s) => s.kind), ["permission-rejected"]);
+});
+
+Deno.test("isTurnPathChainRow and turnPathRowConnections link autonomous rows and break at user prompts", () => {
+  const userReply: TranscriptReply = {
+    key: "u1",
+    firstID: "u1",
+    lastID: "u1",
+    messageIDs: ["u1"],
+    segments: [],
+    message: {
+      id: "u1",
+      sessionID: "s",
+      role: "user",
+      time: { created: 1 },
+      parts: [],
+    },
+    revision: 1,
+  };
+  const assistantReply = (id: string): TranscriptReply => ({
+    key: id,
+    firstID: id,
+    lastID: id,
+    messageIDs: [id],
+    segments: [],
+    message: {
+      id,
+      sessionID: "s",
+      role: "assistant",
+      time: { created: 2, completed: 3 },
+      agent: "build",
+      model: { provider: "test", model: "test" },
+      tokens: {
+        input: 0,
+        output: 0,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts: [],
+    },
+    revision: 1,
+  });
+  const permReply: TranscriptReply = {
+    key: "perm1",
+    firstID: "perm1",
+    lastID: "perm1",
+    messageIDs: ["perm1"],
+    segments: [],
+    message: {
+      id: "perm1",
+      sessionID: "s",
+      role: "context",
+      time: { created: 4 },
+      parts: [{
+        kind: "external",
+        id: "perm1:record",
+        name: "fixture/permission",
+        activity: {
+          kindLabel: "Permission",
+          summary: {
+            kind: "permission",
+            noun: "permission",
+            plural: "permissions",
+          },
+          title: "Permission once",
+          layout: "row",
+          category: "record",
+          tone: "normal",
+        },
+      }],
+    },
+    revision: 1,
+  };
+  const permGroup: ActivityGroup = {
+    key: "activity:perm1",
+    members: ["perm1"],
+    title: "1 permission",
+    interval: true,
+    silent: false,
+    breakouts: [],
+    revision: 1,
+  };
+  const replies = {
+    u1: userReply,
+    a1: assistantReply("a1"),
+    perm1: permReply,
+    a2: assistantReply("a2"),
+    u2: { ...userReply, key: "u2" },
+    a3: assistantReply("a3"),
+  };
+  const keys = ["u1", "a1", "activity:perm1", "a2", "u2", "a3"];
+  const isChain = (key: string) =>
+    isTurnPathChainRow({
+      key,
+      group: key === "activity:perm1" ? permGroup : undefined,
+      reply: replies[key as keyof typeof replies],
+      replies,
+    });
+  assertEquals(turnPathRowConnections(keys, 0, isChain), {
+    connectAbove: false,
+    connectBelow: false,
+  });
+  assertEquals(turnPathRowConnections(keys, 1, isChain), {
+    connectAbove: false,
+    connectBelow: true,
+  });
+  assertEquals(turnPathRowConnections(keys, 2, isChain), {
+    connectAbove: true,
+    connectBelow: true,
+  });
+  assertEquals(turnPathRowConnections(keys, 3, isChain), {
+    connectAbove: true,
+    connectBelow: false,
+  });
+  assertEquals(turnPathRowConnections(keys, 4, isChain), {
+    connectAbove: false,
+    connectBelow: false,
+  });
+  assertEquals(turnPathRowConnections(keys, 5, isChain), {
+    connectAbove: false,
+    connectBelow: false,
+  });
 });
