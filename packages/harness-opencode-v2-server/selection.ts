@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
 import {
   type AppliedSelection,
   planSelection,
   type SelectionField,
+  selectionFieldEdited,
   type SelectionPlan,
   type SelectionRequest,
 } from "./selection-plan.ts";
-import type { ActionOperation, V2Client } from "./client.ts";
+import { type ActionOperation, refuse, type V2Client } from "./client.ts";
 import type { NativeSession } from "./messages.ts";
 
 /** Neutral agent/model/variant choice for one native submission. */
@@ -85,22 +85,19 @@ export async function selectionModel(
   client: V2Client,
   session: NativeSession,
   plan: SelectionPlan,
-  operation?: ActionOperation,
+  operation: ActionOperation | undefined,
+  applied: AppliedSelection,
 ): Promise<NativeSession["model"] | undefined> {
   if (plan.variant.kind === "keep" && !plan.model) return undefined;
-  const identity = plan.model
-    ? { providerID: plan.model.provider, id: plan.model.model }
-    : session.model
-    ? { providerID: session.model.providerID, id: session.model.id }
-    : undefined;
-  if (!identity) {
+  const model = plan.model ??
+    (session.model
+      ? { provider: session.model.providerID, model: session.model.id }
+      : applied.model);
+  if (!model) {
     if (plan.variant.kind === "default") return undefined;
-    throw new OperationFailure(
-      "rejected",
-      "native.rejected",
-      new Error("A model is required to choose a variant"),
-    );
+    refuse("native.rejected", "A model is required to choose a variant.");
   }
+  const identity = { providerID: model.provider, id: model.model };
   if (plan.variant.kind === "set") {
     return { ...identity, variant: plan.variant.value };
   }
@@ -129,13 +126,31 @@ export async function selectionChanges(
   input: SelectionRequest,
   operation: ActionOperation | undefined,
 ): Promise<{ agent?: string; model?: NativeSession["model"] }> {
-  // Without a model of its own the session runs native's choice; compare
-  // against that, so naming the same model is no switch.
-  const applied = !raw.model && input.model
-    ? await nativeApplied(client, raw, operation)
-    : appliedSelection(raw);
+  const modelEdited = selectionFieldEdited(input, "model");
+  // An omitted edit mask allows legacy choices, but only an explicit variant
+  // value or a masked reset is a variant edit.
+  const variantEdited = selectionFieldEdited(input, "variant") &&
+    (input.variant !== undefined || input.selectionEdits !== undefined);
+  const agentEdited = selectionFieldEdited(input, "agent");
+  const targetAgent = agentEdited && input.agent !== undefined
+    ? input.agent
+    : raw.agent;
+  // Compare to the target agent's native defaults while still planning any
+  // switch from the actual current agent.
+  const applied =
+    (!raw.model && (modelEdited && input.model || variantEdited)) ||
+      (variantEdited && targetAgent !== raw.agent)
+      ? {
+        ...await nativeApplied(
+          client,
+          targetAgent === raw.agent ? raw : { ...raw, agent: targetAgent },
+          operation,
+        ),
+        agent: raw.agent,
+      }
+      : appliedSelection(raw);
   const plan = planSelection(applied, input);
-  const model = await selectionModel(client, raw, plan, operation);
+  const model = await selectionModel(client, raw, plan, operation, applied);
   if (!raw.model && model && applied.model) {
     const same = model.providerID === applied.model.provider &&
       model.id === applied.model.model &&

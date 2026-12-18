@@ -112,7 +112,8 @@ export class V2Stream {
       throw new OperationFailure(
         "unavailable",
         "native.unavailable",
-        new Error("Opencode V2 is not connected"),
+        undefined,
+        { reason: "OpenCode V2 is not connected." },
       );
     }
     return this.#client;

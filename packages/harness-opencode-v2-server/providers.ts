@@ -492,7 +492,10 @@ export class V2Providers {
       const source = this.tools?.snapshot("claude") ??
         await claudeExternalSource(this.claude, operation?.signal);
       if (source.state !== "signed-in") {
-        throw new OperationFailure("rejected", "providers.external", undefined);
+        refuse(
+          "providers.external",
+          "Claude CLI sign-in has not been confirmed.",
+        );
       }
     }
     // V2 re-probes on Credential.Switched. Activating an already-active

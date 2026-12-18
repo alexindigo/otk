@@ -145,7 +145,10 @@ export function projectEditor(
         throw new OperationFailure(
           "unavailable",
           "native.unavailable",
-          new Error("Native connection changed"),
+          undefined,
+          {
+            reason: "The native connection changed before saving the project.",
+          },
         );
       }
       const project = await c.effect((api) =>

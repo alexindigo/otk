@@ -19,12 +19,22 @@ export function hostedFailure(error: unknown): unknown {
       error.facts !== null
     ? error.facts
     : undefined;
+  const record = facts && "record" in facts ? facts.record : undefined;
   const publicFacts = {
     reason: text,
     ...(facts && "recovery" in facts && typeof facts.recovery === "string" &&
       { recovery: facts.recovery }),
     ...(facts && "status" in facts && typeof facts.status === "number" &&
       { status: facts.status }),
+    ...(typeof record === "object" && record !== null &&
+      "messageID" in record &&
+      typeof record.messageID === "string" && {
+      record: {
+        messageID: record.messageID,
+        ...("label" in record && typeof record.label === "string" &&
+          { label: record.label }),
+      },
+    }),
   };
   if (
     outcome === "rejected" && code === "session" && facts &&
@@ -37,7 +47,9 @@ export function hostedFailure(error: unknown): unknown {
     code,
     undefined,
     publicFacts,
-    undefined,
+    "diagnosticID" in error && typeof error.diagnosticID === "string"
+      ? error.diagnosticID
+      : undefined,
     outcome === "rejected" && facts &&
       "providerLoginRequired" in facts && facts.providerLoginRequired === true
       ? true

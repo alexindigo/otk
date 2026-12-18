@@ -156,6 +156,34 @@ export function scalarMessage(
   }
   return result;
 }
+export interface TurnSelection {
+  agent?: string;
+  model?: MessageContext["model"];
+}
+
+/** Prefer the actual assistant turn's selection over an older switch row; fall
+ * back to the prior switch row only when no assistant turn has run yet. */
+export function resolveTurnSelection(
+  switched: TurnSelection,
+  following?: TurnSelection,
+): TurnSelection {
+  return {
+    agent: following?.agent ?? switched.agent,
+    model: following?.model ?? switched.model,
+  };
+}
+
+function parseModelRecord(raw: unknown): MessageContext["model"] {
+  const model = record(raw);
+  return typeof model.id === "string" && typeof model.providerID === "string"
+    ? {
+      id: model.id,
+      providerID: model.providerID,
+      variant: text(model.variant),
+    }
+    : undefined;
+}
+
 export function factsFrom(
   rows: readonly ScalarMessage[],
   wanted: readonly string[],
@@ -175,16 +203,9 @@ export function factsFrom(
     if (cutoffOrder !== undefined && row.seq >= cutoffOrder) continue;
     if (row.type === "agent-switched") {
       agent = row.agent;
-      if (prompt) prompt.agent = row.agent;
     }
     if (row.type === "model-switched") {
       model = row.model;
-      if (prompt) {
-        prompt.model = model
-          ? { provider: model.providerID, model: model.id }
-          : undefined;
-        prompt.variant = model?.variant;
-      }
     }
     if (row.type === "user") {
       replyTo = row.id;
@@ -231,33 +252,56 @@ export function factsFrom(
     }
   }
   if (prompt && latestContext) contexts[prompt.id] ??= latestContext;
-  // A session's initial selection is not necessarily a switch message. The
-  // first assistant after that user proves its dispatch selection instead.
+  // Prefer the actual assistant turn's selection over an older switch row; fall
+  // back to the prior switch row only when no assistant turn has run yet.
   for (let i = 0; i < rows.length; i++) {
     const row = rows[i];
     if (
       row.type !== "user" ||
       (cutoffOrder !== undefined && row.seq >= cutoffOrder)
     ) continue;
-    let following: ScalarMessage | undefined;
+    let firstFollowing: ScalarMessage | undefined;
+    let lastFollowing: ScalarMessage | undefined;
     for (let j = i + 1; j < rows.length; j++) {
+      if (cutoffOrder !== undefined && rows[j].seq >= cutoffOrder) break;
       if (rows[j].type === "user") break;
       if (rows[j].type === "assistant") {
-        following = rows[j];
-        break;
+        firstFollowing ??= rows[j];
+        lastFollowing = rows[j];
       }
     }
     const ctx = contexts[row.id];
-    if (ctx && following) {
-      ctx.agent ??= following.agent;
-      ctx.model ??= following.model;
+    if (ctx && firstFollowing) {
+      const resolved = resolveTurnSelection(
+        { agent: ctx.agent, model: ctx.model },
+        { agent: firstFollowing.agent, model: firstFollowing.model },
+      );
+      ctx.agent = resolved.agent;
+      ctx.model = resolved.model;
     }
-    if (prompt?.id === row.id && following) {
-      prompt.agent ??= following.agent;
-      prompt.model ??= following.model
-        ? { provider: following.model.providerID, model: following.model.id }
+    if (prompt?.id === row.id) {
+      const afterSeq = lastFollowing?.seq ?? row.seq;
+      let postAgent: string | undefined;
+      let postModel: MessageContext["model"] | undefined;
+      for (let j = i + 1; j < rows.length; j++) {
+        if (cutoffOrder !== undefined && rows[j].seq >= cutoffOrder) break;
+        if (rows[j].seq <= afterSeq) continue;
+        if (rows[j].type === "agent-switched") postAgent = rows[j].agent;
+        if (rows[j].type === "model-switched") postModel = rows[j].model;
+      }
+      const turn = ctx ??
+        resolveTurnSelection(
+          { agent: prompt.agent },
+          firstFollowing
+            ? { agent: firstFollowing.agent, model: firstFollowing.model }
+            : undefined,
+        );
+      const activeModel = postModel ?? turn.model;
+      prompt.agent = postAgent ?? turn.agent;
+      prompt.model = activeModel
+        ? { provider: activeModel.providerID, model: activeModel.id }
         : undefined;
-      prompt.variant ??= following.model?.variant;
+      prompt.variant = activeModel?.variant;
     }
   }
   const selectedTurns = new Set(
@@ -685,9 +729,9 @@ export class TranscriptReads {
       (SELECT u.id FROM session_message u WHERE u.session_id=m.session_id AND u.type='user' AND u.seq<=m.seq ORDER BY u.seq DESC LIMIT 1) AS user_id,
       (SELECT json_extract(CASE WHEN json_valid(a.data) THEN a.data ELSE '{}' END,'$.agent') FROM session_message a WHERE a.session_id=m.session_id AND a.type='agent-switched' AND a.seq<=m.seq ORDER BY a.seq DESC LIMIT 1) AS agent,
       (SELECT json_extract(CASE WHEN json_valid(a.data) THEN a.data ELSE '{}' END,'$.model') FROM session_message a WHERE a.session_id=m.session_id AND a.type='model-switched' AND a.seq<=m.seq ORDER BY a.seq DESC LIMIT 1) AS model,
-      (SELECT json_object('agent',json_extract(a.data,'$.agent'),'model',json_extract(a.data,'$.model')) FROM session_message a WHERE a.session_id=m.session_id AND a.type='assistant' AND a.seq>m.seq AND a.seq<COALESCE((SELECT MIN(u.seq) FROM session_message u WHERE u.session_id=m.session_id AND u.type='user' AND u.seq>m.seq),9223372036854775807) AND json_valid(a.data) ORDER BY a.seq LIMIT 1) AS following
+      (SELECT json_object('agent',json_extract(a.data,'$.agent'),'model',json_extract(a.data,'$.model')) FROM session_message a WHERE a.session_id=m.session_id AND a.type='assistant' AND a.seq>m.seq AND a.seq<? AND a.seq<COALESCE((SELECT MIN(u.seq) FROM session_message u WHERE u.session_id=m.session_id AND u.type='user' AND u.seq>m.seq),9223372036854775807) AND json_valid(a.data) ORDER BY a.seq LIMIT 1) AS following
       FROM session_message m WHERE session_id=? AND id IN (SELECT value FROM json_each(?)) AND seq<? ORDER BY seq`)
-      .all(sid, JSON.stringify(wanted), end);
+      .all(end, sid, JSON.stringify(wanted), end);
     if (
       input.messages.some((id) =>
         !rows.some((r) => r.id === id) && id !== input.cutoff
@@ -695,12 +739,22 @@ export class TranscriptReads {
     ) return;
     const contexts: TranscriptFacts["contexts"] = {};
     for (const row of rows) {
-      const following = row.following
-          ? record(JSON.parse(String(row.following)))
-          : {},
-        model = row.model
-          ? record(JSON.parse(String(row.model)))
-          : record(following.model);
+      const followingRaw = row.type === "user" && row.following
+        ? record(JSON.parse(String(row.following)))
+        : undefined;
+      const switched: TurnSelection = {
+        agent: text(row.agent),
+        model: row.model
+          ? parseModelRecord(JSON.parse(String(row.model)))
+          : undefined,
+      };
+      const following: TurnSelection | undefined = followingRaw
+        ? {
+          agent: text(followingRaw.agent),
+          model: parseModelRecord(followingRaw.model),
+        }
+        : undefined;
+      const resolved = resolveTurnSelection(switched, following);
       contexts[String(row.id)] = {
         ...(row.type === "assistant" && row.completed == null && row.migrated
           ? { terminal: true }
@@ -711,15 +765,8 @@ export class TranscriptReads {
             ? this.#pendingInput(sql, sid, Number(row.seq))
             : undefined) ?? text(row.user_id)
           : undefined,
-        agent: text(row.agent) ?? text(following.agent),
-        model:
-          typeof model.id === "string" && typeof model.providerID === "string"
-            ? {
-              id: model.id,
-              providerID: model.providerID,
-              variant: text(model.variant),
-            }
-            : undefined,
+        agent: resolved.agent,
+        model: resolved.model,
       };
     }
     const boundaries: ReplyRangeFact[] = [];
@@ -759,15 +806,30 @@ export class TranscriptReads {
       });
     }
     const ctx = latest ? contexts[String(latest.id)] : undefined;
-    const selectedAgent = sql.prepare(
-      "SELECT json_extract(data,'$.agent') AS agent FROM session_message WHERE session_id=? AND type='agent-switched' AND seq<? AND json_valid(data) ORDER BY seq DESC LIMIT 1",
-    ).get(sid, end);
-    const selectedModel = sql.prepare(
-      "SELECT json_extract(data,'$.model') AS model FROM session_message WHERE session_id=? AND type='model-switched' AND seq<? AND json_valid(data) ORDER BY seq DESC LIMIT 1",
-    ).get(sid, end);
-    const selection = selectedModel?.model
-      ? record(JSON.parse(String(selectedModel.model)))
+    const lastAssistant = latest
+      ? sql.prepare(
+        "SELECT MAX(seq) AS seq FROM session_message WHERE session_id=? AND type='assistant' AND seq>? AND seq<?",
+      ).get(sid, Number(latest.seq), end)
       : undefined;
+    const afterSeq = latest
+      ? (lastAssistant?.seq != null
+        ? Number(lastAssistant.seq)
+        : Number(latest.seq))
+      : 0;
+    const selectedAgent = latest
+      ? sql.prepare(
+        "SELECT json_extract(data,'$.agent') AS agent FROM session_message WHERE session_id=? AND type='agent-switched' AND seq>? AND seq<? AND json_valid(data) ORDER BY seq DESC LIMIT 1",
+      ).get(sid, afterSeq, end)
+      : undefined;
+    const selectedModel = latest
+      ? sql.prepare(
+        "SELECT json_extract(data,'$.model') AS model FROM session_message WHERE session_id=? AND type='model-switched' AND seq>? AND seq<? AND json_valid(data) ORDER BY seq DESC LIMIT 1",
+      ).get(sid, afterSeq, end)
+      : undefined;
+    const postModel = selectedModel?.model
+      ? parseModelRecord(JSON.parse(String(selectedModel.model)))
+      : undefined;
+    const activeModel = postModel ?? ctx?.model;
     return {
       source: this.source?.() ?? "sql",
       contexts,
@@ -777,13 +839,10 @@ export class TranscriptReads {
           ? {
             id: String(latest.id),
             agent: text(selectedAgent?.agent) ?? ctx?.agent,
-            model: selection && typeof selection.providerID === "string" &&
-                typeof selection.id === "string"
-              ? { provider: selection.providerID, model: selection.id }
-              : ctx?.model
-              ? { provider: ctx.model.providerID, model: ctx.model.id }
+            model: activeModel
+              ? { provider: activeModel.providerID, model: activeModel.id }
               : undefined,
-            variant: selection ? text(selection.variant) : ctx?.model?.variant,
+            variant: activeModel?.variant,
           }
           : undefined,
         boundaries,

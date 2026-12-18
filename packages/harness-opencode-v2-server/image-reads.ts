@@ -38,7 +38,9 @@ export const imageMime = (mime: unknown): mime is string =>
   typeof mime === "string" && mime.startsWith("image/");
 
 export function imageTooLarge(): never {
-  throw new OperationFailure("rejected", "image-too-large", undefined);
+  throw new OperationFailure("rejected", "image-too-large", undefined, {
+    reason: "The image exceeds the attachment byte limit.",
+  });
 }
 
 export const imageEncodedLimit = (maxBytes: number): number =>
