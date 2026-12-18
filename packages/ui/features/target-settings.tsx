@@ -2,28 +2,29 @@
 import { For, Show } from "solid-js";
 import type {
   ActionControl,
+  TargetCapabilityKey,
   TargetFormDraft,
   TargetSettingsView,
 } from "@otk/client";
-import type { TargetScope } from "@otk/protocol";
+import type { FormValue, TargetScope } from "@otk/protocol";
 import ActionButton from "../components/ActionButton.tsx";
+import FeedbackStatus from "../components/FeedbackStatus.tsx";
 import Form, { FormInput, FormSelect } from "../components/Form.tsx";
+import FormField from "../components/FormField.tsx";
 import { SettingsToggle } from "../components/PreferenceControls.tsx";
-
-const URI_OPTIONS = [
-  {
-    value: "qemu:///session",
-    label: "User session (qemu:///session)",
-  },
-  {
-    value: "qemu:///system",
-    label: "System libvirt (qemu:///system)",
-  },
-] as const;
 
 export default function TargetSettings(props: {
   settings: TargetSettingsView | undefined;
-  onEditDraft(patch: Partial<TargetFormDraft>): void;
+  onEditDraft(
+    patch: Partial<Pick<TargetFormDraft, "id" | "label" | "mode">>,
+  ): void;
+  onSelectProvider(kind: string): void;
+  onFieldText(key: string, text: string): void;
+  onFieldValue(key: string, value?: FormValue): void;
+  onFieldChoice(key: string, value: string): void;
+  onFieldCustomText(key: string, text: string): void;
+  onFieldAddCustom(key: string): void;
+  onSetCapability(key: TargetCapabilityKey, value: boolean): void;
   editAction(id: string): ActionControl;
   cancelEditAction: ActionControl;
   onSave(): Promise<void>;
@@ -35,7 +36,7 @@ export default function TargetSettings(props: {
       <header>
         <h2>Targets</h2>
         <p>
-          Local libvirt VMs exposed live to containers over{" "}
+          Compute targets exposed live to containers over{" "}
           <code>otk-target</code> with zero restart.
         </p>
       </header>
@@ -49,7 +50,10 @@ export default function TargetSettings(props: {
               <Show when={!settings().targets.length}>
                 <p>No compute targets configured.</p>
               </Show>
-              <For each={settings().targets} keyed={(target) => target.id}>
+              <For
+                each={settings().targets}
+                keyed={(target) => target.id}
+              >
                 {(target) => (
                   <article
                     class="otk-sidecar-card"
@@ -72,21 +76,14 @@ export default function TargetSettings(props: {
                       </ActionButton>
                       <ActionButton
                         action={props.removeAction(target().id)}
-                        tooltip={`Remove ${target().label} from OTK (leaves the VM untouched).`}
+                        tooltip={`Remove ${target().label} from OTK (leaves the underlying resource untouched).`}
                         busy={!settings().connected || target().removing}
                         pendingLabel="Removing..."
                       >
                         Remove
                       </ActionButton>
                     </div>
-                    <p class="otk-muted">
-                      {target().uri} · domain <code>{target().domain}</code> ·
-                      {" "}
-                      <code>{target().sshUser}</code>@
-                      <code>{target().host ?? "auto"}</code> ·{" "}
-                      <code>{target().workspace}</code> ·{" "}
-                      {target().capabilitiesLabel}
-                    </p>
+                    <p class="otk-muted">{target().summaryLine}</p>
                     <div
                       role="group"
                       aria-label={`Grants for ${target().label}`}
@@ -138,138 +135,145 @@ export default function TargetSettings(props: {
                   </ActionButton>
                 </Show>
               </header>
-              <Form
-                title={settings().draft.editingID
-                  ? "Update target"
-                  : "Add target"}
-                submitLabel={settings().draft.editingID
-                  ? "Save target"
-                  : "Add target"}
-                tooltip="Save this compute target live without restarting OTK or containers."
-                pendingLabel="Saving target..."
-                pending={settings().saving}
-                editableWhilePending
-                submitDisabled={!settings().connected}
-                onSubmit={async () => {
-                  await props.onSave();
-                }}
+              <Show
+                when={settings().providerOptions.length > 0}
+                fallback={
+                  <p>No target providers are registered on this server.</p>
+                }
               >
-                <label>
-                  Target ID<FormInput
-                    name="targetId"
-                    value={settings().draft.id}
-                    readonly={Boolean(settings().draft.editingID)}
-                    onInput={(event) =>
-                      props.onEditDraft({ id: event.currentTarget.value })}
-                    spellcheck={false}
-                    placeholder="iput"
-                    required
-                  />
-                </label>
-                <label>
-                  Label<FormInput
-                    name="targetLabel"
-                    value={settings().draft.label}
-                    onInput={(event) =>
-                      props.onEditDraft({ label: event.currentTarget.value })}
-                    placeholder="iput VM"
-                    required
-                  />
-                </label>
-                <label>
-                  Libvirt URI<FormSelect
-                    name="targetUri"
-                    label="Libvirt URI"
-                    tooltip="Choose user-session or system libvirt connection."
-                    value={settings().draft.uri}
-                    options={URI_OPTIONS}
-                    onValue={(value) =>
-                      props.onEditDraft({
-                        uri: value === "qemu:///system"
-                          ? "qemu:///system"
-                          : "qemu:///session",
-                      })}
-                  />
-                </label>
-                <label>
-                  VM domain<FormInput
-                    name="targetDomain"
-                    value={settings().draft.domain}
-                    onInput={(event) =>
-                      props.onEditDraft({ domain: event.currentTarget.value })}
-                    spellcheck={false}
-                    placeholder="arch-iput"
-                    required
-                  />
-                </label>
-                <label>
-                  SSH user<FormInput
-                    name="targetSshUser"
-                    value={settings().draft.sshUser}
-                    onInput={(event) =>
-                      props.onEditDraft({ sshUser: event.currentTarget.value })}
-                    spellcheck={false}
-                    placeholder="tester"
-                    required
-                  />
-                </label>
-                <label>
-                  Guest workspace<FormInput
-                    name="targetWorkspace"
-                    value={settings().draft.workspace}
-                    onInput={(e) =>
-                      props.onEditDraft({ workspace: e.currentTarget.value })}
-                    spellcheck={false}
-                    placeholder="/home/tester/work"
-                    required
-                  />
-                </label>
-                <label>
-                  SSH host (optional)<FormInput
-                    name="targetHost"
-                    value={settings().draft.host}
-                    onInput={(event) =>
-                      props.onEditDraft({ host: event.currentTarget.value })}
-                    spellcheck={false}
-                    placeholder="auto from virsh domifaddr"
-                  />
-                </label>
-                <label>
-                  SSH key path (optional)<FormInput
-                    name="targetSshKeyPath"
-                    value={settings().draft.sshKeyPath}
-                    onInput={(e) =>
-                      props.onEditDraft({ sshKeyPath: e.currentTarget.value })}
-                    spellcheck={false}
-                    placeholder="/home/user/.ssh/id_ed25519"
-                  />
-                </label>
-                <SettingsToggle
-                  label="Allow start"
-                  role="switch"
-                  tooltip="Allow granted containers to start this VM."
-                  checked={settings().draft.allowStart}
-                  disabled={!settings().connected || settings().saving}
-                  onChange={(value) => props.onEditDraft({ allowStart: value })}
-                />
-                <SettingsToggle
-                  label="Allow stop"
-                  role="switch"
-                  tooltip="Allow granted containers to stop this VM."
-                  checked={settings().draft.allowStop}
-                  disabled={!settings().connected || settings().saving}
-                  onChange={(value) => props.onEditDraft({ allowStop: value })}
-                />
-                <SettingsToggle
-                  label="Allow snapshots"
-                  role="switch"
-                  tooltip="Allow granted containers to list, create, revert, and delete VM snapshots."
-                  checked={settings().draft.allowSnapshots}
-                  disabled={!settings().connected || settings().saving}
-                  onChange={(value) =>
-                    props.onEditDraft({ allowSnapshots: value })}
-                />
-              </Form>
+                <Form
+                  title={settings().draft.editingID
+                    ? "Update target"
+                    : "Add target"}
+                  submitLabel={settings().draft.editingID
+                    ? "Save target"
+                    : "Add target"}
+                  tooltip="Save this compute target live without restarting OTK or containers."
+                  pendingLabel="Saving target..."
+                  pending={settings().saving}
+                  editableWhilePending
+                  submitDisabled={!settings().connected ||
+                    !settings().activeProvider}
+                  onSubmit={async () => {
+                    await props.onSave();
+                  }}
+                >
+                  <label>
+                    Target ID<FormInput
+                      name="targetId"
+                      value={settings().draft.id}
+                      readonly={Boolean(settings().draft.editingID)}
+                      onInput={(event) =>
+                        props.onEditDraft({ id: event.currentTarget.value })}
+                      spellcheck={false}
+                      placeholder="build-target"
+                      required
+                    />
+                  </label>
+                  <label>
+                    Label<FormInput
+                      name="targetLabel"
+                      value={settings().draft.label}
+                      onInput={(event) =>
+                        props.onEditDraft({ label: event.currentTarget.value })}
+                      placeholder="Build target"
+                      required
+                    />
+                  </label>
+                  <label>
+                    Provider<FormSelect
+                      name="targetProvider"
+                      label="Provider"
+                      tooltip="Choose the compute target provider."
+                      value={settings().draft.provider}
+                      options={settings().providerOptions}
+                      readonly={Boolean(settings().draft.editingID)}
+                      onValue={props.onSelectProvider}
+                    />
+                  </label>
+                  <Show when={settings().modeOptions.length > 1}>
+                    <label>
+                      Mode<FormSelect
+                        name="targetMode"
+                        label="Mode"
+                        tooltip="Choose whether containers attach to a static target or fork ephemeral instances from a pool."
+                        value={settings().draft.mode}
+                        options={settings().modeOptions}
+                        readonly={Boolean(settings().draft.editingID)}
+                        onValue={(value) =>
+                          props.onEditDraft({
+                            mode: value === "pool" ? "pool" : "static",
+                          })}
+                      />
+                    </label>
+                  </Show>
+                  <For each={settings().fields} keyed={(field) => field.key}>
+                    {(field) => (
+                      <div>
+                        <span
+                          class="otk-control-label"
+                          title={field().title || field().key}
+                        >
+                          {field().title || field().key}
+                        </span>
+                        <Show when={field().description}>
+                          {(description) => (
+                            <p class="otk-muted">
+                              {description()}
+                            </p>
+                          )}
+                        </Show>
+                        <FormField
+                          field={field()}
+                          draft={settings().draft.fieldDrafts[field().key] ??
+                            {}}
+                          value={settings().fieldValues[field().key]}
+                          onText={(value) =>
+                            props.onFieldText(field().key, value)}
+                          onValue={(value) =>
+                            props.onFieldValue(field().key, value)}
+                          onChoice={(value) =>
+                            props.onFieldChoice(field().key, value)}
+                          onCustomText={(value) =>
+                            props.onFieldCustomText(field().key, value)}
+                          onAddCustom={() =>
+                            props.onFieldAddCustom(field().key)}
+                        />
+                        <Show
+                          when={settings().draft.attempted &&
+                            settings().fieldIssues[field().key]}
+                        >
+                          {(issue) => <FeedbackStatus validation={issue()} />}
+                        </Show>
+                      </div>
+                    )}
+                  </For>
+                  <Show when={settings().capabilityControls.length > 0}>
+                    <div
+                      role="group"
+                      aria-label="Capabilities"
+                    >
+                      <For
+                        each={settings().capabilityControls}
+                        keyed={(capability) => capability.key}
+                      >
+                        {(capability) => (
+                          <SettingsToggle
+                            label={capability().label}
+                            role="switch"
+                            tooltip={capability().tooltip}
+                            checked={capability().checked}
+                            disabled={!settings().connected ||
+                              settings().saving}
+                            onChange={(value) =>
+                              props.onSetCapability(capability().key, value)}
+                          />
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                </Form>
+              </Show>
             </section>
           </>
         )}

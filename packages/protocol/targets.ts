@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { FormField } from "./forms.ts";
 import type { RequestMetadata } from "./request-metadata.ts";
 
 export type TargetScopeKind = "program" | "project" | "other";
+
+export type TargetMode = "static" | "pool";
 
 export interface TargetScope {
   kind: TargetScopeKind;
@@ -29,10 +32,20 @@ export interface TargetCapabilitiesView {
   };
 }
 
+export interface TargetProviderDescriptor {
+  readonly kind: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly modes: readonly TargetMode[];
+  readonly fields: readonly FormField[];
+  readonly supportedCapabilities: TargetCapabilitiesView;
+}
+
 export interface ComputeTargetSummary {
   id: string;
   label: string;
   provider: string;
+  mode?: TargetMode;
   config: Record<string, unknown>;
   capabilities: TargetCapabilitiesView;
   revision: number;
@@ -52,6 +65,7 @@ export interface TargetsSnapshot {
   revision: number;
   targets: ComputeTargetSummary[];
   grants: TargetScopeGrantEntry[];
+  providers?: readonly TargetProviderDescriptor[];
 }
 
 export interface TargetsFrame extends TargetsSnapshot {
@@ -62,6 +76,7 @@ export interface TargetUpsertInput {
   id: string;
   label: string;
   provider: string;
+  mode?: TargetMode;
   config: Record<string, unknown>;
   capabilities?: TargetCapabilitiesView;
 }

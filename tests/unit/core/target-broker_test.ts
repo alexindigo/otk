@@ -93,8 +93,30 @@ function waitForAbort(
 function createFakeProvider(state: FakeState): TargetProvider {
   return {
     kind: "fake-vm",
+    descriptor: {
+      kind: "fake-vm",
+      label: "Fake VM",
+      modes: ["static"],
+      fields: [
+        {
+          key: "workspace",
+          title: "Workspace",
+          type: "string",
+          required: true,
+        },
+      ],
+      supportedCapabilities: {
+        lifecycle: { start: true, stop: true },
+        snapshots: { list: true, create: true, revert: true, delete: true },
+      },
+    },
     validateConfig(config) {
       return Promise.resolve({ ...config });
+    },
+    publicConfig(config) {
+      return config.workspace !== undefined
+        ? { workspace: config.workspace }
+        : {};
     },
     workspaceOf(config) {
       return String(config.workspace ?? "/home/tester/work");
@@ -1083,7 +1105,26 @@ test("GET /targets uses bounded concurrency, per-probe timeout returning unknown
   let fastState: "running" | "stopped" = "running";
   const provider: TargetProvider = {
     kind: "probe-vm",
+    descriptor: {
+      kind: "probe-vm",
+      label: "Probe VM",
+      modes: ["static"],
+      fields: [
+        {
+          key: "workspace",
+          title: "Workspace",
+          type: "string",
+          required: true,
+        },
+      ],
+      supportedCapabilities: {
+        lifecycle: { stop: true },
+      },
+    },
     validateConfig: (c) => Promise.resolve({ ...c }),
+    publicConfig: (
+      c,
+    ) => (c.workspace !== undefined ? { workspace: c.workspace } : {}),
     workspaceOf: (c) => String(c.workspace ?? "/work"),
     async status(target, signal) {
       statusCalls++;

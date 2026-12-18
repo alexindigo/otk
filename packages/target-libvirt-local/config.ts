@@ -1,8 +1,106 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isAbsolute } from "@std/path";
+import type { TargetProviderDescriptor } from "@otk/target-contract";
 import { validateSshHost, validateWorkspacePath } from "@otk/target-ssh-core";
 
 export type LibvirtUri = "qemu:///session" | "qemu:///system";
+
+export const LIBVIRT_PUBLIC_CONFIG_KEYS = [
+  "uri",
+  "domain",
+  "sshUser",
+  "workspace",
+  "host",
+  "port",
+  "sshKeyPath",
+  "knownHosts",
+] as const;
+
+export const LIBVIRT_LOCAL_DESCRIPTOR: TargetProviderDescriptor = {
+  kind: "libvirt-local",
+  label: "Local libvirt VM",
+  description: "Local KVM/QEMU virtual machine managed via virsh and SSH.",
+  modes: ["static"],
+  fields: [
+    {
+      key: "uri",
+      title: "Libvirt URI",
+      description: "Choose user-session or system libvirt connection.",
+      type: "string",
+      required: true,
+      default: "qemu:///session",
+      options: [
+        { value: "qemu:///session", label: "User session (qemu:///session)" },
+        { value: "qemu:///system", label: "System libvirt (qemu:///system)" },
+      ],
+    },
+    {
+      key: "domain",
+      title: "VM domain",
+      type: "string",
+      required: true,
+      placeholder: "arch-iput",
+    },
+    {
+      key: "sshUser",
+      title: "SSH user",
+      type: "string",
+      required: true,
+      default: "tester",
+      placeholder: "tester",
+    },
+    {
+      key: "workspace",
+      title: "Guest workspace",
+      type: "string",
+      required: true,
+      placeholder: "/home/tester/work",
+    },
+    {
+      key: "host",
+      title: "SSH host (optional)",
+      type: "string",
+      placeholder: "auto from virsh domifaddr",
+    },
+    {
+      key: "port",
+      title: "SSH port (optional)",
+      type: "integer",
+      minimum: 1,
+      maximum: 65535,
+    },
+    {
+      key: "sshKeyPath",
+      title: "SSH key path (optional)",
+      type: "string",
+      placeholder: "/home/user/.ssh/id_ed25519",
+    },
+    {
+      key: "knownHosts",
+      title: "Known hosts path (optional)",
+      type: "string",
+      placeholder: "/home/user/.ssh/known_hosts",
+    },
+  ],
+  supportedCapabilities: {
+    lifecycle: { start: true, stop: true },
+    snapshots: { list: true, create: true, revert: true, delete: true },
+  },
+};
+
+/** Allowlist-driven public projection stripping any internal or unknown keys. */
+export function publicLibvirtTargetConfig(
+  config: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of LIBVIRT_PUBLIC_CONFIG_KEYS) {
+    const value = config[key];
+    if (value !== undefined) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
 
 export interface LibvirtTargetConfig extends Record<string, unknown> {
   readonly uri: LibvirtUri;

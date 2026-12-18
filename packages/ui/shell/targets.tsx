@@ -22,6 +22,13 @@ export function TargetSettingsPort(props: { owner: Targets; fail: Failure }) {
     <TargetSettings
       settings={owner.settings}
       onEditDraft={owner.editDraft}
+      onSelectProvider={owner.selectProvider}
+      onFieldText={owner.setFieldText}
+      onFieldValue={owner.setFieldValue}
+      onFieldChoice={owner.pickFieldChoice}
+      onFieldCustomText={owner.setFieldCustomText}
+      onFieldAddCustom={owner.addFieldCustom}
+      onSetCapability={owner.setCapability}
       editAction={(id) =>
         commands.control(edit.commandId, id, {
           target: {

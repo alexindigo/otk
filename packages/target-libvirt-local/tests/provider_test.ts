@@ -79,6 +79,50 @@ Deno.test("validateLibvirtTargetConfig validates URIs, workspace, host, user, po
   );
 });
 
+Deno.test("LibvirtLocalProvider exposes declarative descriptor and allowlist-driven publicConfig", () => {
+  const provider = createLibvirtLocalProvider();
+  assertEquals(provider.descriptor.kind, "libvirt-local");
+  assertEquals(provider.descriptor.modes, ["static"]);
+  assertEquals(
+    provider.descriptor.fields.map((f) => f.key),
+    [
+      "uri",
+      "domain",
+      "sshUser",
+      "workspace",
+      "host",
+      "port",
+      "sshKeyPath",
+      "knownHosts",
+    ],
+  );
+  assertEquals(provider.descriptor.supportedCapabilities, {
+    lifecycle: { start: true, stop: true },
+    snapshots: { list: true, create: true, revert: true, delete: true },
+  });
+
+  // Allowlist strips any unknown, internal, or secret-bearing keys.
+  assertEquals(
+    provider.publicConfig({
+      uri: "qemu:///session",
+      domain: "vm-01",
+      sshUser: "tester",
+      workspace: "/home/tester/work",
+      host: "192.168.122.10",
+      apiToken: "secret-should-not-leak",
+      __otkMode: "static",
+      password: "nope",
+    }),
+    {
+      uri: "qemu:///session",
+      domain: "vm-01",
+      sshUser: "tester",
+      workspace: "/home/tester/work",
+      host: "192.168.122.10",
+    },
+  );
+});
+
 Deno.test("virsh parsers handle domain states, domifaddr tables, and snapshot names", () => {
   assertEquals(parseDomainState("running\n"), "running");
   assertEquals(parseDomainState("shut off\n"), "stopped");

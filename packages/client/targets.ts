@@ -1,17 +1,42 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type ComputeTargetSummary,
+  type FormAnswer,
+  type FormField,
+  type FormValue,
   OTHER_CONTAINER_PROGRAM,
   type ServerFrame,
+  type TargetCapabilitiesView,
   type TargetGrantInput,
+  type TargetMode,
+  type TargetProviderDescriptor,
   type TargetScope,
   type TargetsFrame,
   type TargetsSnapshot,
   type TargetUpsertInput,
 } from "@otk/protocol";
+import { metaList } from "./format.ts";
+import { deriveForm, type FormDraft } from "./forms.ts";
 import { createState, type StateFactory } from "./state.ts";
 
 type Receipt = { revision: number };
+
+export type TargetCapabilityKey =
+  | "lifecycle.start"
+  | "lifecycle.stop"
+  | "snapshots.list"
+  | "snapshots.create"
+  | "snapshots.revert"
+  | "snapshots.delete";
+
+export interface TargetCapabilitiesDraft {
+  readonly lifecycleStart: boolean;
+  readonly lifecycleStop: boolean;
+  readonly snapshotsList: boolean;
+  readonly snapshotsCreate: boolean;
+  readonly snapshotsRevert: boolean;
+  readonly snapshotsDelete: boolean;
+}
 
 export interface TargetScopeChoice {
   readonly scope: TargetScope;
@@ -20,20 +45,14 @@ export interface TargetScopeChoice {
 }
 
 export interface TargetFormDraft {
-  editingID?: string;
-  id: string;
-  label: string;
-  uri: "qemu:///session" | "qemu:///system";
-  domain: string;
-  sshUser: string;
-  workspace: string;
-  host: string;
-  port: string;
-  sshKeyPath: string;
-  knownHosts: string;
-  allowStart: boolean;
-  allowStop: boolean;
-  allowSnapshots: boolean;
+  readonly editingID?: string;
+  readonly id: string;
+  readonly label: string;
+  readonly provider: string;
+  readonly mode: TargetMode;
+  readonly fieldDrafts: Readonly<Record<string, FormDraft>>;
+  readonly capabilities: TargetCapabilitiesDraft;
+  readonly attempted: boolean;
 }
 
 export interface TargetGrantView extends TargetScopeChoice {
@@ -41,23 +60,49 @@ export interface TargetGrantView extends TargetScopeChoice {
   readonly pending: boolean;
 }
 
+export interface TargetSummaryDetail {
+  readonly key: string;
+  readonly label: string;
+  readonly value: string;
+}
+
 export interface TargetRowView {
   readonly id: string;
   readonly label: string;
   readonly provider: string;
-  readonly uri: string;
-  readonly domain: string;
-  readonly sshUser: string;
-  readonly workspace: string;
-  readonly host?: string;
+  readonly providerLabel: string;
+  readonly mode: TargetMode;
+  readonly details: readonly TargetSummaryDetail[];
   readonly capabilitiesLabel: string;
+  readonly summaryLine: string;
   readonly removing: boolean;
   readonly grants: readonly TargetGrantView[];
+}
+
+export interface TargetOptionView {
+  readonly value: string;
+  readonly label: string;
+  readonly detail?: string;
+}
+
+export interface TargetCapabilityControlView {
+  readonly key: TargetCapabilityKey;
+  readonly label: string;
+  readonly tooltip: string;
+  readonly checked: boolean;
 }
 
 export interface TargetSettingsView {
   readonly connected: boolean;
   readonly targets: readonly TargetRowView[];
+  readonly providers: readonly TargetProviderDescriptor[];
+  readonly providerOptions: readonly TargetOptionView[];
+  readonly activeProvider?: TargetProviderDescriptor;
+  readonly modeOptions: readonly TargetOptionView[];
+  readonly fields: readonly FormField[];
+  readonly fieldValues: Readonly<FormAnswer>;
+  readonly fieldIssues: Readonly<Record<string, string>>;
+  readonly capabilityControls: readonly TargetCapabilityControlView[];
   readonly draft: TargetFormDraft;
   readonly saving: boolean;
 }
@@ -78,7 +123,16 @@ export interface Targets {
   readonly loading: boolean;
   receive(frame: ServerFrame): void;
   refresh(): Promise<void>;
-  editDraft(patch: Partial<TargetFormDraft>): void;
+  editDraft(
+    patch: Partial<Pick<TargetFormDraft, "id" | "label" | "mode">>,
+  ): void;
+  selectProvider(kind: string): void;
+  setFieldText(key: string, text: string): void;
+  setFieldValue(key: string, value?: FormValue): void;
+  pickFieldChoice(key: string, value: string): void;
+  setFieldCustomText(key: string, text: string): void;
+  addFieldCustom(key: string): void;
+  setCapability(key: TargetCapabilityKey, value: boolean): void;
   startEdit(id: string): void;
   cancelEdit(): void;
   save(): Promise<boolean>;
@@ -91,21 +145,51 @@ export interface Targets {
   stop(): void;
 }
 
-export function emptyTargetDraft(): TargetFormDraft {
+function defaultCapabilities(
+  descriptor?: TargetProviderDescriptor,
+): TargetCapabilitiesDraft {
+  return {
+    lifecycleStart: descriptor?.supportedCapabilities.lifecycle?.start === true,
+    lifecycleStop: false,
+    snapshotsList: false,
+    snapshotsCreate: false,
+    snapshotsRevert: false,
+    snapshotsDelete: false,
+  };
+}
+
+function defaultFieldDrafts(
+  descriptor?: TargetProviderDescriptor,
+): Record<string, FormDraft> {
+  const out: Record<string, FormDraft> = {};
+  for (const field of descriptor?.fields ?? []) {
+    if (field.type !== "external" && field.default !== undefined) {
+      out[field.key] = {
+        value: Array.isArray(field.default)
+          ? [...field.default]
+          : field.default,
+        ...(typeof field.default === "number"
+          ? { text: String(field.default) }
+          : {}),
+      };
+    } else {
+      out[field.key] = {};
+    }
+  }
+  return out;
+}
+
+export function emptyTargetDraft(
+  descriptor?: TargetProviderDescriptor,
+): TargetFormDraft {
   return {
     id: "",
     label: "",
-    uri: "qemu:///session",
-    domain: "",
-    sshUser: "tester",
-    workspace: "",
-    host: "",
-    port: "",
-    sshKeyPath: "",
-    knownHosts: "",
-    allowStart: true,
-    allowStop: false,
-    allowSnapshots: false,
+    provider: descriptor?.kind ?? "",
+    mode: descriptor?.modes[0] ?? "static",
+    fieldDrafts: defaultFieldDrafts(descriptor),
+    capabilities: defaultCapabilities(descriptor),
+    attempted: false,
   };
 }
 
@@ -134,86 +218,292 @@ function summarizeCapabilities(target: ComputeTargetSummary): string {
   const labels: string[] = [];
   if (target.capabilities.lifecycle?.start) labels.push("start");
   if (target.capabilities.lifecycle?.stop) labels.push("stop");
-  if (
-    target.capabilities.snapshots?.list ||
-    target.capabilities.snapshots?.create ||
-    target.capabilities.snapshots?.revert ||
-    target.capabilities.snapshots?.delete
-  ) {
+  const snaps = target.capabilities.snapshots;
+  const snapOps = [
+    snaps?.list ? "list" : "",
+    snaps?.create ? "create" : "",
+    snaps?.revert ? "revert" : "",
+    snaps?.delete ? "delete" : "",
+  ].filter(Boolean);
+  if (snapOps.length === 4) {
     labels.push("snapshots");
+  } else if (snapOps.length > 0) {
+    labels.push(`snapshots (${snapOps.join(", ")})`);
   }
   return labels.length ? labels.join(", ") : "exec, sync, pull";
 }
 
-export function draftFromTarget(target: ComputeTargetSummary): TargetFormDraft {
-  const cfg = target.config;
-  const uri = cfg.uri === "qemu:///system"
-    ? "qemu:///system"
-    : "qemu:///session";
+function formatConfigValue(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? trimmed : undefined;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  if (Array.isArray(value)) {
+    const parts = value.map((item) => String(item).trim()).filter(Boolean);
+    return parts.length ? parts.join(", ") : undefined;
+  }
+  return undefined;
+}
+
+function summarizeConfigDetails(
+  target: ComputeTargetSummary,
+  descriptor?: TargetProviderDescriptor,
+): TargetSummaryDetail[] {
+  const details: TargetSummaryDetail[] = [];
+  if (descriptor) {
+    for (const field of descriptor.fields) {
+      const formatted = formatConfigValue(target.config[field.key]);
+      if (formatted !== undefined) {
+        details.push({
+          key: field.key,
+          label: field.title || field.key,
+          value: formatted,
+        });
+      }
+    }
+    return details;
+  }
+  for (const [key, raw] of Object.entries(target.config)) {
+    const formatted = formatConfigValue(raw);
+    if (formatted !== undefined) {
+      details.push({ key, label: key, value: formatted });
+    }
+  }
+  return details;
+}
+
+function toFormValue(value: unknown): FormValue | undefined {
+  if (
+    typeof value === "string" || typeof value === "boolean" ||
+    (typeof value === "number" && Number.isFinite(value))
+  ) {
+    return value;
+  }
+  if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
+    return [...value];
+  }
+  return undefined;
+}
+
+export function draftFromTarget(
+  target: ComputeTargetSummary,
+  descriptor?: TargetProviderDescriptor,
+): TargetFormDraft {
+  const fieldDrafts: Record<string, FormDraft> = {};
+  const knownKeys = new Set<string>();
+  for (const field of descriptor?.fields ?? []) {
+    knownKeys.add(field.key);
+    const raw = target.config[field.key];
+    const value = toFormValue(raw);
+    if (value !== undefined) {
+      fieldDrafts[field.key] = {
+        value,
+        ...(typeof value === "number" ? { text: String(value) } : {}),
+      };
+    } else {
+      fieldDrafts[field.key] = {};
+    }
+  }
+  for (const [key, raw] of Object.entries(target.config)) {
+    if (knownKeys.has(key)) continue;
+    const value = toFormValue(raw);
+    if (value !== undefined) {
+      fieldDrafts[key] = {
+        value,
+        ...(typeof value === "number" ? { text: String(value) } : {}),
+      };
+    }
+  }
+  const lc = target.capabilities.lifecycle;
   const snaps = target.capabilities.snapshots;
   return {
     editingID: target.id,
     id: target.id,
     label: target.label,
-    uri,
-    domain: typeof cfg.domain === "string" ? cfg.domain : "",
-    sshUser: typeof cfg.sshUser === "string" ? cfg.sshUser : "tester",
-    workspace: typeof cfg.workspace === "string" ? cfg.workspace : "",
-    host: typeof cfg.host === "string" ? cfg.host : "",
-    port: typeof cfg.port === "number" ? String(cfg.port) : "",
-    sshKeyPath: typeof cfg.sshKeyPath === "string" ? cfg.sshKeyPath : "",
-    knownHosts: typeof cfg.knownHosts === "string" ? cfg.knownHosts : "",
-    allowStart: target.capabilities.lifecycle?.start === true,
-    allowStop: target.capabilities.lifecycle?.stop === true,
-    allowSnapshots: Boolean(
-      snaps?.list || snaps?.create || snaps?.revert || snaps?.delete,
-    ),
+    provider: target.provider,
+    mode: target.mode === "pool" ? "pool" : "static",
+    fieldDrafts,
+    capabilities: {
+      lifecycleStart: lc?.start === true,
+      lifecycleStop: lc?.stop === true,
+      snapshotsList: snaps?.list === true,
+      snapshotsCreate: snaps?.create === true,
+      snapshotsRevert: snaps?.revert === true,
+      snapshotsDelete: snaps?.delete === true,
+    },
+    attempted: false,
   };
 }
 
-export function buildUpsertInput(draft: TargetFormDraft): TargetUpsertInput {
+function buildCapabilityControls(
+  capabilities: TargetCapabilitiesDraft,
+  descriptor?: TargetProviderDescriptor,
+): TargetCapabilityControlView[] {
+  const supported = descriptor?.supportedCapabilities;
+  if (!supported) return [];
+  const controls: TargetCapabilityControlView[] = [];
+  if (supported.lifecycle?.start) {
+    controls.push({
+      key: "lifecycle.start",
+      label: "Allow start",
+      tooltip: "Allow granted containers to start this target.",
+      checked: capabilities.lifecycleStart,
+    });
+  }
+  if (supported.lifecycle?.stop) {
+    controls.push({
+      key: "lifecycle.stop",
+      label: "Allow stop",
+      tooltip: "Allow granted containers to stop this target.",
+      checked: capabilities.lifecycleStop,
+    });
+  }
+  if (supported.snapshots?.list) {
+    controls.push({
+      key: "snapshots.list",
+      label: "Allow snapshot list",
+      tooltip: "Allow granted containers to list snapshots on this target.",
+      checked: capabilities.snapshotsList,
+    });
+  }
+  if (supported.snapshots?.create) {
+    controls.push({
+      key: "snapshots.create",
+      label: "Allow snapshot create",
+      tooltip: "Allow granted containers to create snapshots on this target.",
+      checked: capabilities.snapshotsCreate,
+    });
+  }
+  if (supported.snapshots?.revert) {
+    controls.push({
+      key: "snapshots.revert",
+      label: "Allow snapshot revert",
+      tooltip: "Allow granted containers to revert snapshots on this target.",
+      checked: capabilities.snapshotsRevert,
+    });
+  }
+  if (supported.snapshots?.delete) {
+    controls.push({
+      key: "snapshots.delete",
+      label: "Allow snapshot delete",
+      tooltip: "Allow granted containers to delete snapshots on this target.",
+      checked: capabilities.snapshotsDelete,
+    });
+  }
+  return controls;
+}
+
+function deriveFieldProjection(
+  draft: TargetFormDraft,
+  descriptor?: TargetProviderDescriptor,
+) {
+  const fields = descriptor?.fields ?? [];
+  const derived = deriveForm(fields, draft.fieldDrafts);
+  const issues: Record<string, string> = { ...derived.issues };
+  for (const field of derived.active) {
+    if (field.type === "string" && field.required) {
+      const value = derived.answer[field.key];
+      if (typeof value === "string" && !value.trim()) {
+        issues[field.key] = "An answer is required.";
+      }
+    }
+  }
+  return { ...derived, issues };
+}
+
+export function buildUpsertInput(
+  draft: TargetFormDraft,
+  descriptor?: TargetProviderDescriptor,
+): TargetUpsertInput {
   const id = (draft.editingID ?? draft.id).trim();
   const label = draft.label.trim();
-  const domain = draft.domain.trim();
-  const sshUser = draft.sshUser.trim() || "tester";
-  const workspace = draft.workspace.trim();
-  const host = draft.host.trim();
-  const portRaw = draft.port.trim();
-  const sshKeyPath = draft.sshKeyPath.trim();
-  const knownHosts = draft.knownHosts.trim();
+  const provider = draft.provider.trim();
+  const config: Record<string, unknown> = {};
 
-  const config: Record<string, unknown> = {
-    uri: draft.uri,
-    domain,
-    sshUser,
-    workspace,
-    ...(host ? { host } : {}),
-    ...(portRaw ? { port: Number(portRaw) } : {}),
-    ...(sshKeyPath ? { sshKeyPath } : {}),
-    ...(knownHosts ? { knownHosts } : {}),
-  };
+  if (descriptor) {
+    const derived = deriveFieldProjection(draft, descriptor);
+    for (const field of derived.active) {
+      if (field.type === "external") continue;
+      const value = derived.answer[field.key];
+      if (value === undefined) continue;
+      if (field.type === "string" && typeof value === "string") {
+        const trimmed = value.trim();
+        if (!trimmed && !field.required) continue;
+        config[field.key] = trimmed;
+      } else {
+        config[field.key] = Array.isArray(value) ? [...value] : value;
+      }
+    }
+  } else {
+    for (const [key, entry] of Object.entries(draft.fieldDrafts)) {
+      if (entry.value === undefined) continue;
+      if (typeof entry.value === "string") {
+        const trimmed = entry.value.trim();
+        if (!trimmed) continue;
+        config[key] = trimmed;
+      } else {
+        config[key] = Array.isArray(entry.value)
+          ? [...entry.value]
+          : entry.value;
+      }
+    }
+  }
+
+  const supported = descriptor?.supportedCapabilities;
+  const capabilities: TargetCapabilitiesView = {};
+  const includeStart = !supported || supported.lifecycle?.start === true;
+  const includeStop = !supported || supported.lifecycle?.stop === true;
+  if (includeStart || includeStop) {
+    capabilities.lifecycle = {
+      ...(includeStart ? { start: draft.capabilities.lifecycleStart } : {}),
+      ...(includeStop ? { stop: draft.capabilities.lifecycleStop } : {}),
+    };
+  }
+  const includeSnapList = !supported || supported.snapshots?.list === true;
+  const includeSnapCreate = !supported || supported.snapshots?.create === true;
+  const includeSnapRevert = !supported || supported.snapshots?.revert === true;
+  const includeSnapDelete = !supported || supported.snapshots?.delete === true;
+  if (
+    includeSnapList || includeSnapCreate || includeSnapRevert ||
+    includeSnapDelete
+  ) {
+    capabilities.snapshots = {
+      ...(includeSnapList ? { list: draft.capabilities.snapshotsList } : {}),
+      ...(includeSnapCreate
+        ? { create: draft.capabilities.snapshotsCreate }
+        : {}),
+      ...(includeSnapRevert
+        ? { revert: draft.capabilities.snapshotsRevert }
+        : {}),
+      ...(includeSnapDelete
+        ? { delete: draft.capabilities.snapshotsDelete }
+        : {}),
+    };
+  }
 
   return {
     id,
     label,
-    provider: "libvirt-local",
+    provider,
+    mode: draft.mode,
     config,
-    capabilities: {
-      lifecycle: {
-        start: draft.allowStart,
-        stop: draft.allowStop,
-      },
-      snapshots: {
-        list: draft.allowSnapshots,
-        create: draft.allowSnapshots,
-        revert: draft.allowSnapshots,
-        delete: draft.allowSnapshots,
-      },
-    },
+    capabilities,
   };
 }
 
-/** One per serving OTK. Owns live compute target state, grants, and form draft. */
+function modeOptionsFor(
+  descriptor?: TargetProviderDescriptor,
+): TargetOptionView[] {
+  return (descriptor?.modes ?? []).map((mode) => ({
+    value: mode,
+    label: mode === "pool" ? "Ephemeral pool" : "Static target",
+  }));
+}
+
+/** One per serving OTK. Owns live compute target state, grants, and generic form draft. */
 export function createTargets(ports: TargetsPorts): Targets {
   const { state, update } = (ports.factory ?? createState)({
     frame: undefined as TargetsFrame | undefined,
@@ -222,6 +512,18 @@ export function createTargets(ports: TargetsPorts): Targets {
     loading: false,
   });
   const waiters = new Set<{ revision: number; finish(): void }>();
+
+  function providersList(): readonly TargetProviderDescriptor[] {
+    return state.frame?.providers ?? [];
+  }
+
+  function findProvider(
+    kind: string | undefined,
+    list: readonly TargetProviderDescriptor[] = providersList(),
+  ): TargetProviderDescriptor | undefined {
+    if (!kind) return undefined;
+    return list.find((item) => item.kind === kind);
+  }
 
   function receive(frame: ServerFrame): void {
     if (frame.t === "welcome") {
@@ -235,6 +537,20 @@ export function createTargets(ports: TargetsPorts): Targets {
     ) return;
     update(function publish(draft) {
       draft.frame = frame;
+      const providers = frame.providers ?? [];
+      if (!draft.draft.editingID && providers.length > 0) {
+        const hasCurrent = providers.some((p) =>
+          p.kind === draft.draft.provider
+        );
+        if (!draft.draft.provider || !hasCurrent) {
+          const next = emptyTargetDraft(providers[0]);
+          draft.draft = {
+            ...next,
+            id: draft.draft.id,
+            label: draft.draft.label,
+          };
+        }
+      }
     });
     for (const waiter of waiters) {
       if (frame.revision < waiter.revision) continue;
@@ -285,29 +601,155 @@ export function createTargets(ports: TargetsPorts): Targets {
     }
   }
 
-  function editDraft(patch: Partial<TargetFormDraft>): void {
+  function editDraft(
+    patch: Partial<Pick<TargetFormDraft, "id" | "label" | "mode">>,
+  ): void {
     update(function edit(draft) {
       draft.draft = { ...draft.draft, ...patch };
+    });
+  }
+
+  function selectProvider(kind: string): void {
+    if (state.draft.editingID) return;
+    const descriptor = findProvider(kind);
+    if (!descriptor) return;
+    update(function chooseProvider(draft) {
+      const next = emptyTargetDraft(descriptor);
+      draft.draft = {
+        ...next,
+        id: draft.draft.id,
+        label: draft.draft.label,
+      };
+    });
+  }
+
+  function editField(
+    key: string,
+    change: (fieldDraft: FormDraft, field: FormField) => void,
+  ): void {
+    const descriptor = findProvider(state.draft.provider);
+    const field = descriptor?.fields.find((item) => item.key === key);
+    if (!field) return;
+    update(function updateField(draft) {
+      const existing = draft.draft.fieldDrafts[key] ?? {};
+      const nextEntry: FormDraft = {
+        ...existing,
+        ...(Array.isArray(existing.value)
+          ? { value: [...existing.value] }
+          : {}),
+      };
+      change(nextEntry, field);
+      nextEntry.touched = true;
+      draft.draft = {
+        ...draft.draft,
+        fieldDrafts: {
+          ...draft.draft.fieldDrafts,
+          [key]: nextEntry,
+        },
+      };
+    });
+  }
+
+  function setFieldText(key: string, text: string): void {
+    editField(key, (entry, field) => {
+      if (field.type === "number" || field.type === "integer") {
+        entry.text = text;
+        delete entry.value;
+      } else {
+        entry.value = text;
+        if (field.type === "string" && field.options && field.custom) {
+          entry.customValue = text;
+        }
+      }
+    });
+  }
+
+  function setFieldValue(key: string, value?: FormValue): void {
+    editField(key, (entry) => {
+      entry.value = Array.isArray(value) ? [...value] : value;
+      delete entry.text;
+    });
+  }
+
+  function pickFieldChoice(key: string, value: string): void {
+    editField(key, (entry, field) => {
+      if (field.type === "multiselect") {
+        const values = Array.isArray(entry.value) ? entry.value : [];
+        entry.value = values.includes(value)
+          ? values.filter((item) => item !== value)
+          : [...values, value];
+      } else if (field.type === "string") {
+        entry.value = value;
+      }
+    });
+  }
+
+  function setFieldCustomText(key: string, text: string): void {
+    editField(key, (entry) => {
+      entry.custom = text;
+    });
+  }
+
+  function addFieldCustom(key: string): void {
+    editField(key, (entry, field) => {
+      if (field.type !== "multiselect" || !field.custom || !entry.custom) {
+        return;
+      }
+      const values = Array.isArray(entry.value) ? entry.value : [];
+      entry.value = values.includes(entry.custom)
+        ? [...values]
+        : [...values, entry.custom];
+      entry.custom = "";
+    });
+  }
+
+  function setCapability(key: TargetCapabilityKey, value: boolean): void {
+    update(function updateCapability(draft) {
+      const caps = draft.draft.capabilities;
+      draft.draft = {
+        ...draft.draft,
+        capabilities: {
+          ...caps,
+          ...(key === "lifecycle.start" ? { lifecycleStart: value } : {}),
+          ...(key === "lifecycle.stop" ? { lifecycleStop: value } : {}),
+          ...(key === "snapshots.list" ? { snapshotsList: value } : {}),
+          ...(key === "snapshots.create" ? { snapshotsCreate: value } : {}),
+          ...(key === "snapshots.revert" ? { snapshotsRevert: value } : {}),
+          ...(key === "snapshots.delete" ? { snapshotsDelete: value } : {}),
+        },
+      };
     });
   }
 
   function startEdit(id: string): void {
     const existing = state.frame?.targets.find((item) => item.id === id);
     if (!existing) return;
+    const descriptor = findProvider(existing.provider);
     update(function beginEdit(draft) {
-      draft.draft = draftFromTarget(existing);
+      draft.draft = draftFromTarget(existing, descriptor);
     });
   }
 
   function cancelEdit(): void {
+    const firstProvider = providersList()[0];
     update(function reset(draft) {
-      draft.draft = emptyTargetDraft();
+      draft.draft = emptyTargetDraft(firstProvider);
     });
   }
 
   async function save(): Promise<boolean> {
-    const input = buildUpsertInput(state.draft);
-    if (!input.id || !input.label) return false;
+    update(function markAttempted(draft) {
+      draft.draft = { ...draft.draft, attempted: true };
+    });
+    const descriptor = findProvider(state.draft.provider);
+    const derived = deriveFieldProjection(state.draft, descriptor);
+    const input = buildUpsertInput(state.draft, descriptor);
+    if (
+      !input.id || !input.label || !input.provider ||
+      Object.keys(derived.issues).length > 0
+    ) {
+      return false;
+    }
     const ok = await mutate("save", true, ports.upsert, input);
     if (ok) cancelEdit();
     return ok;
@@ -332,6 +774,10 @@ export function createTargets(ports: TargetsPorts): Targets {
   function settings(): TargetSettingsView | undefined {
     const frame = state.frame;
     if (!frame) return undefined;
+    const providers = frame.providers ?? [];
+    const providerMap = new Map(providers.map((p) => [p.kind, p]));
+    const activeProvider = providerMap.get(state.draft.provider);
+    const derived = deriveFieldProjection(state.draft, activeProvider);
     const scopes = ports.scopes();
     const grantedSet = new Set(
       frame.grants.map((g) => `${scopeKey(g.scope)}:${g.targetID}`),
@@ -339,19 +785,42 @@ export function createTargets(ports: TargetsPorts): Targets {
     return {
       connected: ports.connected(),
       saving: state.changes.save === true,
+      providers,
+      providerOptions: providers.map((provider) => ({
+        value: provider.kind,
+        label: provider.label,
+        ...(provider.description ? { detail: provider.description } : {}),
+      })),
+      activeProvider,
+      modeOptions: modeOptionsFor(activeProvider),
+      fields: derived.visible,
+      fieldValues: derived.answer,
+      fieldIssues: derived.issues,
+      capabilityControls: buildCapabilityControls(
+        state.draft.capabilities,
+        activeProvider,
+      ),
       draft: state.draft,
       targets: frame.targets.map(function row(target) {
-        const cfg = target.config;
+        const descriptor = providerMap.get(target.provider);
+        const providerLabel = descriptor?.label ?? target.provider;
+        const mode: TargetMode = target.mode === "pool" ? "pool" : "static";
+        const details = summarizeConfigDetails(target, descriptor);
+        const capabilitiesLabel = summarizeCapabilities(target);
         return {
           id: target.id,
           label: target.label,
           provider: target.provider,
-          uri: typeof cfg.uri === "string" ? cfg.uri : "qemu:///session",
-          domain: typeof cfg.domain === "string" ? cfg.domain : "",
-          sshUser: typeof cfg.sshUser === "string" ? cfg.sshUser : "tester",
-          workspace: typeof cfg.workspace === "string" ? cfg.workspace : "",
-          host: typeof cfg.host === "string" ? cfg.host : undefined,
-          capabilitiesLabel: summarizeCapabilities(target),
+          providerLabel,
+          mode,
+          details,
+          capabilitiesLabel,
+          summaryLine: metaList([
+            providerLabel,
+            mode === "pool" && "pool",
+            ...details.map((detail) => `${detail.label}: ${detail.value}`),
+            capabilitiesLabel,
+          ]),
           removing: state.changes[`remove:${target.id}`] === true,
           grants: scopes.map(function grantView(choice) {
             const k = `grant:${choice.key}:${target.id}`;
@@ -382,6 +851,13 @@ export function createTargets(ports: TargetsPorts): Targets {
     receive,
     refresh,
     editDraft,
+    selectProvider,
+    setFieldText,
+    setFieldValue,
+    pickFieldChoice,
+    setFieldCustomText,
+    addFieldCustom,
+    setCapability,
     startEdit,
     cancelEdit,
     save,
