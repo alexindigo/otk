@@ -30,18 +30,21 @@ import {
   MESSAGE_PAGE_SIZE,
 } from "./native-page-order.ts";
 import type {
-  ClockedContent,
-  ContentClock,
-  ContentOp,
   LatestPrompt,
   Message,
-  MessagePage,
-  Part,
+  NativePart,
+  TextIdentity,
+} from "./native-transcript-content.ts";
+import type {
+  ClockedObservation as ClockedContent,
+  FixtureClock as ContentClock,
+  FixtureInvalidation as TranscriptInvalidation,
+  FixtureObservation,
+  FixturePage as MessagePage,
+  FixtureVersion as TranscriptVersion,
+  ReplayObservation as ContentOp,
   RevertCommit,
-  RevertCommitCapability,
-  TranscriptInvalidation,
-  TranscriptVersion,
-} from "@otk/protocol";
+} from "./transcript-observations.ts";
 import type { MessagePolicy } from "./native-policies.ts";
 import {
   type Derived,
@@ -278,11 +281,8 @@ function decode(token: string): Cursor {
     );
   }
 }
-type FixtureTextPart = Extract<Part, { kind: "text" | "reasoning" }>;
-type FixtureTextIdentity =
-  | Omit<Extract<FixtureTextPart, { kind: "text" }>, "blocks" | "stream">
-  | Omit<Extract<FixtureTextPart, { kind: "reasoning" }>, "blocks" | "stream">;
-type FixtureObservation = Exclude<ContentOp, { op: "part.blocks" }>;
+type FixtureTextPart = Extract<NativePart, { kind: "text" | "reasoning" }>;
+type FixtureTextIdentity = TextIdentity;
 
 /** Direct fixtures borrow the host's real publication and replay owner. */
 interface FixturePublication {
@@ -311,7 +311,7 @@ interface FixturePublication {
   };
   bind(
     emit: (id: string, op: ContentOp, clock?: ContentClock) => void,
-    decoratePart: (part: Part, messageID: string) => Part,
+    decoratePart: (part: NativePart, messageID: string) => NativePart,
   ): void;
   publish(id: string, event: FixtureObservation): void;
   retain(id: string, event: FixtureObservation): void;
@@ -372,7 +372,7 @@ interface FixturePublication {
 /** Direct legacy fixtures still exercise the pre-host wire projection. */
 interface LegacyTranscriptFixtureOptions {
   publication: FixturePublication;
-  projectPart(part: Part): Part;
+  projectPart(part: NativePart, role?: Message["role"]): NativePart;
   readPage(
     id: string,
     signal: AbortSignal | undefined,
@@ -519,8 +519,9 @@ export class Transcript {
   #finished = new Map<string, Map<string, { start?: number; at?: number }>>();
   #boundaries = new Map<string, string>();
   #revertCommits = new Map<string, RevertCommit>();
-  readonly revertCommit: RevertCommitCapability = {
-    latest: (id) => this.#revertCommits.get(id),
+  readonly revertCommit = {
+    latest: (id: string): RevertCommit | undefined =>
+      this.#revertCommits.get(id),
   };
   /** Kinds of observed queued inbox items, by session and inbox ID. */
   #queued = new Map<string, Map<string, string>>();
@@ -1916,12 +1917,19 @@ export class Transcript {
       if (!fromRecovery) this.#legacyRecovery?.message(raw.id, id);
       return mapped;
     }
-    return this.#reports ? mapped : this.publication.overlay(mapped);
+    return this.#reports
+      ? mapped
+      : this.publication.overlay(this.#fixtureResultMessage(mapped));
   }
   #fixtureResultMessage(message: Message): Message {
     const legacy = this.#legacy;
     return legacy
-      ? { ...message, parts: message.parts.map(legacy.projectPart) }
+      ? {
+        ...message,
+        parts: message.parts.map((part) =>
+          legacy.projectPart(part, message.role)
+        ),
+      }
       : message;
   }
   page(
@@ -2559,7 +2567,9 @@ export class Transcript {
       }
       if (!factsOnly && !this.#reports) {
         this.publication.checkpoint(id);
-        items = items.map((m) => this.publication.overlay(m));
+        items = items.map((m) =>
+          this.publication.overlay(this.#fixtureResultMessage(m))
+        );
       }
       const covered = new Set(items.map((m) => m.id));
       let notices: PublicFailure[] | undefined;
@@ -4130,15 +4140,11 @@ export class Transcript {
         const priorNative = live?.raw.content.filter((p) =>
           p.type === kind
         )[Number(ordinal)];
-        const shell: Extract<
-          import("@otk/protocol").Part,
-          { kind: "text" | "reasoning" }
-        > = kind === "text"
-          ? { kind: "text" as const, id: pid, synthetic: false, blocks: [] }
+        const shell: FixtureTextIdentity = kind === "text"
+          ? { kind: "text", id: pid, synthetic: false }
           : {
             kind: "reasoning" as const,
             id: pid,
-            blocks: [],
             time: {
               start: previous?.kind === "reasoning"
                 ? previous.time.start
@@ -4778,9 +4784,9 @@ export class Transcript {
   #helperPart(
     parent: string,
     message: string,
-    part: Part,
+    part: NativePart,
     children?: ReadonlyMap<string, string>,
-  ): Part {
+  ): NativePart {
     part = this.#linkHelperEdge(part, children);
     if (this.#reports) return part;
     const key = JSON.stringify([parent, message, part.id]);
@@ -4806,9 +4812,9 @@ export class Transcript {
     return { ...part, call: { ...part.call, childSessionID: child, progress } };
   }
   #linkHelperEdge(
-    part: Part,
+    part: NativePart,
     children?: ReadonlyMap<string, string>,
-  ): Part {
+  ): NativePart {
     if (
       part.kind !== "tool" || part.call.tool !== "task" ||
       part.call.childSessionID

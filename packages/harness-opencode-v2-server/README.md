@@ -196,27 +196,24 @@ advertisement, not the mere presence of resource metadata.
 
 Complete files traverse typed `fs.list` children, not capped ranked `fs.find`
 results. `.git` is pruned and physical directory identities prevent cycles.
-Stock V2 listings have no ignored flag. The existing file reader filters bounded
-groups through read-only `git check-ignore --stdin -z --no-index`, honoring
-nested rules, exceptions and repository/global excludes without a pattern parser
-or a second catalog. Runtime permission is restricted to `--allow-run=git`;
-missing Git or a failed query makes that catalog unavailable. Cancellation joins
-the owned query. Outside a Git repository, the listing remains usable. Only
-demanded file catalogs open project filesystem watches. Native catalog events
-refresh demanded kinds without reloading configuration or booting idle
-locations.
+Stock V2 listings have no ignored flag. Before it visits children, the adapter
+asks the optional `Files.ignored` facet for the exact directory and file
+verdicts. OTK provides those verdicts for host and mapped container checkouts
+using its existing read-only Git check. Without the facet, V2 performs no Git
+filtering. Only demanded file catalogs open project filesystem watches. Native
+catalog events refresh demanded kinds without reloading configuration or booting
+idle locations.
 
-`catalogReaders` and `catalogReadCodecs` are worker contributions.
-`HistoryReader(database, attachmentPolicy, yieldTurn)` borrows the worker's
-existing source-proven read-only connection; it never opens one. Compose its
-`readers()` beside the catalog contributions and select the neutral history
-codecs. The injected worker port enables `ProviderHistory` on the adapter.
-Recall is on intent only, across native user/shell messages, with selected file
-metadata but no upload bytes. Stable `file:<index>` references resolve admitted
-inline/blob bytes, never original paths. The entire requested batch passes
-count/ownership/byte admission before any selected bytes leave SQLite; point
-retrieval delegates to the batch operation. Malformed individual entries cannot
-erase healthy recall, while incompatible sources remain unavailable, not empty.
+`HistoryReader(database, attachmentPolicy, yieldTurn)` borrows a source-proven
+read-only connection. OTK routes history reads through the A10 reader and uses
+the adapter's mapped local history capability if the reader does not serve the
+request. Recall is on intent only, across native user/shell messages, with
+selected file metadata but no upload bytes. Stable `file:<index>` references
+resolve admitted inline/blob bytes, never original paths. The entire requested
+batch passes count/ownership/byte admission before any selected bytes leave
+SQLite; point retrieval delegates to the batch operation. Malformed individual
+entries cannot erase healthy recall, while incompatible sources remain
+unavailable, not empty.
 
 The transcript owner maps all native message kinds through one snapshot/tool
 mapper. Native controls update selection, not fabricated prompts. Source

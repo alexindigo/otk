@@ -180,8 +180,8 @@ test("V2 image attachment uses the exact managed worker read or the main HTTP ca
     signal,
   );
   function host(managed: boolean) {
-    // Keep the adapter's derived-store port in both cases; only the host's
-    // ability to select the managed reader changes.
+    // The adapter exposes the same HTTP capability in both cases. Only the
+    // host's ability to select the managed reader changes.
     const fixture = hostedFixture(
       registration,
       {
@@ -192,10 +192,6 @@ test("V2 image attachment uses the exact managed worker read or the main HTTP ca
       },
       managed ? { digest } : {},
       testPublication(messages),
-      undefined,
-      undefined,
-      undefined,
-      digest,
     );
     Object.defineProperty(fixture.native.stream, "readClient", {
       value: client,

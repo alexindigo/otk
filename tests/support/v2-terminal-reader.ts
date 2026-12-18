@@ -55,6 +55,7 @@ export function v2TerminalReader(
   owner.bindIndex(index);
   return {
     db,
+    path,
     digest: owner.bridge,
     derivedFile: `${providerAreaPath(statePath, binding.provider)}/digest.db`,
     get starts() {

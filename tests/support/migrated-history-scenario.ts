@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { fixtureResultMessage } from "./transcript-observation.ts";
+import { observedMessageFact } from "./transcript-observation.ts";
 import {
   mapMessage,
   type NativeMessage,
+  nativeMessageFact,
   scalarMessage,
 } from "@otk/harness-opencode-v2-server";
 import { fixture } from "./config.ts";
@@ -27,7 +28,9 @@ export async function migratedHistoryScenario() {
   const messages = (fixtureData.v2 as unknown as NativeMessage[]).flatMap(
     (m, order) => {
       const value = mapMessage(m, sessionID, { order, replyTo: "prompt" });
-      return value?.role === "assistant" ? [fixtureResultMessage(value)] : [];
+      if (value.role !== "assistant") return [];
+      const observed = observedMessageFact(sessionID, nativeMessageFact(value));
+      return observed.role === "assistant" ? [observed] : [];
     },
   );
   const timing = new TurnTimingAccumulator();
@@ -66,10 +69,15 @@ export async function migratedHistoryScenario() {
       text: "Interrupted without a recorded completion time.",
     }],
   };
-  const interrupted = mapMessage(interruptedRaw, sessionID, {
-    order: 90,
-    replyTo: "missing-end-turn",
-  });
+  const interrupted = observedMessageFact(
+    sessionID,
+    nativeMessageFact(
+      mapMessage(interruptedRaw, sessionID, {
+        order: 90,
+        replyTo: "missing-end-turn",
+      }),
+    ),
+  );
   if (!interrupted || interrupted.role !== "assistant") {
     throw new Error("Missing mapped interruption");
   }

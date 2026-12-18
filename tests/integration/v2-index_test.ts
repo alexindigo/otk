@@ -209,8 +209,9 @@ Deno.test({
           serviceFile: native.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
+          nativeDbPath: native.db,
         },
-        { digest: bridge },
+        { digest: bridge, ownDigest: true, nativeDbPath: native.db },
         testPublication(settings.messages),
         undefined,
         () => {},
@@ -221,7 +222,6 @@ Deno.test({
           );
           return fetch(input, init);
         },
-        bridge,
       );
       resources().defer("V2 topology adapter", () => adapter.core.stop());
       await adapter.core.start({
@@ -395,8 +395,9 @@ Deno.test({
           serviceFile: native.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
+          nativeDbPath: native.db,
         },
-        { digest: bridge },
+        { digest: bridge, ownDigest: true, nativeDbPath: native.db },
         testPublication(settings.messages),
         await discoverV2(native.serviceFile),
         (error) => errors.push(String(error)),
@@ -407,7 +408,6 @@ Deno.test({
           );
           return await fetch(input, init);
         },
-        bridge,
       );
       resources().defer("V2 index adapter", () => adapter.core.stop());
       const sink: HarnessSink = {

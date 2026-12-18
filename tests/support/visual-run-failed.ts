@@ -3,12 +3,14 @@ import {
   factsFrom,
   mapMessage,
   type NativeMessage,
+  nativeMessageFact,
   opencodeV2SessionID,
   scalarMessage,
 } from "@otk/harness-opencode-v2-server";
 import type { Message } from "@otk/protocol";
 import { scriptedTranscript } from "./native-testing.ts";
 import { VISUAL_TIME } from "./visual-canon-content.ts";
+import { observedMessageFact } from "./transcript-observation.ts";
 
 /** Native terminal error, anchored to the same prompt as the partial reply. */
 export async function failedRunMessages(presentationSessionID: string) {
@@ -49,7 +51,12 @@ export async function failedRunMessages(presentationSessionID: string) {
   const scalars = raw.map((row, i) => scalarMessage(row, i + 1, raw[0].id));
   const facts = factsFrom(scalars, raw.map((row) => row.id));
   const messages: Message[] = raw.slice(0, 2).map((row) =>
-    mapMessage(row, sessionID, facts.contexts[row.id])
+    observedMessageFact(
+      sessionID,
+      nativeMessageFact(
+        mapMessage(row, sessionID, facts.contexts[row.id]),
+      ),
+    )
   );
   const diagnostic = "request:failure:execution:evt_visual_failed_idle";
   const observations = await scriptedTranscript(

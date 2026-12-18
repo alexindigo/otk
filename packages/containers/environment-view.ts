@@ -3,10 +3,13 @@ import type {
   Call,
   ContractFailure,
   EnvironmentView,
+  Files,
   PipeInput,
   Process,
   ProcessInput,
 } from "@otk/contract";
+import { ignoredFiles } from "@otk/harness";
+import { isAbsolute, relative, resolve, SEPARATOR } from "@std/path";
 import { type PodmanRunner, runPodman, spawnPodman } from "./podman.ts";
 import {
   encodeInitFrame,
@@ -162,16 +165,72 @@ function waitForExecExit(
   });
 }
 
+type FileBind = { path: string; local: string };
+
+/** Resolve only the mount visible at this place path, including nested binds. */
+async function mountedLocalPath(
+  binds: readonly FileBind[],
+  path: string,
+): Promise<string> {
+  const outside = unavailable(
+    "files.not-local",
+    "This path is not mapped locally",
+  );
+  if (!isAbsolute(path)) throw outside;
+  const target = resolve(path);
+  const choices = binds.filter(function contains(bind) {
+    return containedPath(relative(bind.path, target));
+  });
+  const bind = choices.sort((a, b) => b.path.length - a.path.length)[0];
+  if (bind === undefined) throw outside;
+  const root = await Deno.realPath(bind.local);
+  const local = await Deno.realPath(resolve(root, relative(bind.path, target)));
+  if (!containedPath(relative(root, local))) throw outside;
+  return local;
+}
+
+function containedPath(path: string): boolean {
+  return path !== ".." && !path.startsWith(`..${SEPARATOR}`) &&
+    !isAbsolute(path);
+}
+
+function containerFiles(
+  binds: readonly FileBind[],
+  active: (call: Call) => void,
+): Files {
+  const local: Files["local"] = async ({ path }, call) => {
+    active(call);
+    const resolved = await mountedLocalPath(binds, path);
+    active(call);
+    return { path: resolved };
+  };
+  return {
+    local,
+    shared(_input, call) {
+      active(call);
+      return Promise.resolve({});
+    },
+    async ignored({ path, entries }, call) {
+      const resolved = await local({ path }, call);
+      const ignored = await ignoredFiles(resolved.path, entries, call.signal);
+      active(call);
+      return { ignored: [...ignored] };
+    },
+  };
+}
+
 export function containerEnvironmentView({
   profile,
   status,
   instance = profile.key,
+  fileBinds,
   runner = { run: runPodman, spawn: spawnPodman },
 }: {
   profile: { key: string; home: string };
   instance?: string;
   status(): ContainerStart | undefined;
   runner?: Runner;
+  fileBinds?: readonly FileBind[];
 }): EnvironmentView {
   const start = status();
   if (!start) throw stale();
@@ -401,6 +460,10 @@ export function containerEnvironmentView({
   return {
     id: profile.key,
     epoch,
-    facets: { home: { path: profile.home }, process },
+    facets: {
+      home: { path: profile.home },
+      process,
+      ...(fileBinds && { files: containerFiles(fileBinds, active) }),
+    },
   };
 }

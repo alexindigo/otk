@@ -247,6 +247,20 @@ export class DockerInstance {
     return this.#port !== undefined;
   }
 
+  /** Same destinations as the active launch, including its private home. */
+  get fileBinds(): readonly { path: string; local: string }[] {
+    const config = this.#snapshot?.config ?? this.#config;
+    return [
+      { path: config.home, local: this.#paths.home },
+      ...[...config.shared, ...config.readonly, ...config.mounts].map((
+        path,
+      ) => ({
+        path,
+        local: path,
+      })),
+    ];
+  }
+
   get runningContainerID(): string | undefined {
     return this.running ? this.#snapshot?.id : undefined;
   }

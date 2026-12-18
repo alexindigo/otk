@@ -21,7 +21,6 @@ import type { ClaudeExternalRuntime } from "./claude-external.ts";
 import {
   nativeProjectMetadata,
   reportedProject,
-  reportedProjects,
   V2ProjectInventory,
 } from "./project-presentation.ts";
 import type {
@@ -42,7 +41,6 @@ import type {
   StreamID,
 } from "@otk/contract";
 import { reviewActivity } from "./activity-review.ts";
-import type { DigestPort, ProviderReadPort } from "@otk/harness";
 import {
   type ErrorObservation,
   sessionErrorMessage,
@@ -251,7 +249,6 @@ export class OpencodeV2ServerAdapter implements Adapter {
       ),
   };
   readonly capabilities: AdapterCapabilities;
-  readonly digest?: DigestPort;
   readonly #deliveryObservations = new DeliveryObservations(
     () => this.config.storage,
   );
@@ -300,13 +297,9 @@ export class OpencodeV2ServerAdapter implements Adapter {
     initial?: DiscoveredService,
     readonly diagnostic: (error: unknown) => void = () => {},
     fetcher: typeof fetch = fetch,
-    reads?: ProviderReadPort,
     dispatch?: (pressure: EventDispatchPressure) => void,
     readonly phase?: (phase: string) => void,
   ) {
-    const digest = this.digest = reads && "start" in reads
-      ? reads as DigestPort
-      : undefined;
     this.#version = initial?.version ?? "";
     this.stream = new V2Stream(
       {
@@ -427,7 +420,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
           diagnostic,
         );
       },
-      ...((config.nativeDbPath || digest) && {
+      ...(config.nativeDbPath && {
         facts: (
           input: TranscriptInput,
           lifetime: AbortSignal,
@@ -471,8 +464,8 @@ export class OpencodeV2ServerAdapter implements Adapter {
         config.digest,
         { ...config.catalogs, requestms: config.harness.requestms },
         diagnostic,
-        config.nativeDbPath ? undefined : reads,
         () => config.catalogSnapshots,
+        () => this.#run?.files,
       );
     }
     const readPendingClient = () => this.stream.readClient;
@@ -532,22 +525,23 @@ export class OpencodeV2ServerAdapter implements Adapter {
       config.report.status({ changed: ["providers"] })
     );
     const stream = this.stream;
-    const nativeReads = !!(config.nativeDbPath || digest);
-    const images: Parameters<typeof contractReads>[3] = nativeReads
-      ? {
-        async attachment(input, signal) {
-          const client = stream.readClient;
-          const [item] = await apiImageAttachment(
-            new Messages(() => client),
-            client.service.version,
-            input,
-            config.attachments?.maxbytes ?? input.maxBytes,
-            signal,
-          );
-          return item?.part ?? null;
-        },
-      }
-      : undefined;
+    const nativeReads = !!config.nativeDbPath;
+    const images: Parameters<typeof contractReads>[3] =
+      config.attachments || nativeReads
+        ? {
+          async attachment(input, signal) {
+            const client = stream.readClient;
+            const [item] = await apiImageAttachment(
+              new Messages(() => client),
+              client.service.version,
+              input,
+              config.attachments?.maxbytes ?? input.maxBytes,
+              signal,
+            );
+            return item?.part ?? null;
+          },
+        }
+        : undefined;
     const projectEdit = projectEditor(
       () => this.stream.client,
       (project) => {
@@ -684,7 +678,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
               (signal) => this.#nativeTranscript(signal),
               config.attachments,
             )
-            : this.catalogs?.history,
+            : undefined,
           () => config.report.status({ changed: ["catalogs.directory"] }),
         ),
         providers: this.providers.contract(),
@@ -732,7 +726,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     const run = this.#run = { files };
     this.#readerConnected = false;
     this.#retainedSessions = retainedSessions;
-    const { digest, config } = this;
+    const { config } = this;
     this.transcript.start();
     // The typed members declare themselves; these extra names are report feeds.
     config.report.status({
@@ -756,11 +750,6 @@ export class OpencodeV2ServerAdapter implements Adapter {
       if (this.#run !== run) {
         throw startupCancelled();
       }
-      if (digest) await Promise.race([digest.start(), cancelled.promise]);
-      if (this.#run !== run) {
-        throw startupCancelled();
-      }
-      if (digest) this.phase?.("digest-worker-online");
       await Promise.race([this.stream.start(), cancelled.promise]);
       signal.throwIfAborted();
     } catch (error) {
@@ -794,7 +783,6 @@ export class OpencodeV2ServerAdapter implements Adapter {
     await this.#refresh?.stop();
     await Promise.all(this.#deliveryWrites);
     await this.transcript.stop();
-    await this.digest?.stop();
     await this.prompts.stop();
     this.pending.clear();
     this.#running.clear();
@@ -816,29 +804,19 @@ export class OpencodeV2ServerAdapter implements Adapter {
   async #readProjectScope(
     signal: AbortSignal,
     directory?: string,
-    generation = this.#generation,
   ): Promise<NativeProjectListResult> {
     const path = this.config.nativeDbPath;
-    if (path) {
-      const native = this.#nativeTranscript(signal);
-      return await readLocalProjects(
-        this.#projectSeeds,
-        this.stream.readClient,
-        path,
-        native?.source,
-        signal,
-        this.config.digest?.batch ?? 64,
-        this.diagnostic,
-        directory,
-      );
-    }
-    const result = await this.digest?.projects?.(
-      generation,
+    const native = path ? this.#nativeTranscript(signal) : undefined;
+    return await readLocalProjects(
+      this.#projectSeeds,
+      this.stream.readClient,
+      path ?? this.config.serviceFile,
+      native?.source,
       signal,
-      undefined,
+      this.config.digest?.batch ?? 64,
+      this.diagnostic,
       directory,
     );
-    return reportedProjects(result?.projects ?? []);
   }
 
   async readReportedSession(
@@ -1089,7 +1067,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         previous?.activity?.terminal !== terminal.terminal ||
         previous?.activity?.runID !== terminal.runID)
     ) {
-      this.#observeDelivery(entry.parentID, terminal.terminal);
+      this.#observeDelivery(entry.parentID);
     }
   }
   #publishMetadata(entry: NativeMetadata): void {
@@ -1120,19 +1098,9 @@ export class OpencodeV2ServerAdapter implements Adapter {
   }
   #observeDelivery(
     parentID: string,
-    revision: number,
     witness?: DeliveryObservation["witness"],
     refresh = false,
   ): void {
-    if (this.digest) {
-      this.digest.observe(this.#generation, [{
-        sessionID: parentID,
-        revision,
-        reason: "delivery",
-        delivery: witness ? { witnesses: [witness] } : { refresh },
-      }]);
-      return;
-    }
     const signal = this.stream.readSignal;
     if (!signal || signal.aborted) return;
     const write = this.#deliveryObservations.remember({
@@ -1585,11 +1553,13 @@ export class OpencodeV2ServerAdapter implements Adapter {
     const directories = new Set(
       locations.map((location) => location.directory),
     );
-    const projects = await this.#readProjectScope(
-      signal,
-      undefined,
-      generation,
-    );
+    let projects: NativeProjectListResult | undefined;
+    try {
+      projects = await this.#readProjectScope(signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      this.diagnostic(error);
+    }
     this.phase?.("v2-projects-and-shells-read");
     const inventories: (() => void)[] = [];
     const coverage = new Set<string>();
@@ -1741,7 +1711,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         await transcriptCommit?.();
       }
       this.phase?.("v2-transcript-resync-committed");
-      this.#reportProjects(projects);
+      if (projects) this.#reportProjects(projects);
       this.phase?.("v2-project-seeds-published");
       await applyStartupChunks(
         sessions,
@@ -1871,12 +1841,11 @@ export class OpencodeV2ServerAdapter implements Adapter {
       this.#queueInventory(client, signal, generation);
     }
     if (changedID && generation === this.#generation) {
-      const revision = event.durable?.seq ?? event.created ?? Date.now();
       if (
         event.type === "session.inbox.delivered" &&
         typeof event.data.inboxID === "string"
       ) {
-        this.#observeDelivery(changedID, revision, { id: event.data.inboxID });
+        this.#observeDelivery(changedID, { id: event.data.inboxID });
       }
       if (
         event.type === "session.tool.success" &&
@@ -1891,20 +1860,20 @@ export class OpencodeV2ServerAdapter implements Adapter {
           (typeof result.sessionID === "string" ||
             typeof result.sessionId === "string")
         ) {
-          this.#observeDelivery(changedID, revision, {
+          this.#observeDelivery(changedID, {
             id: event.data.assistantMessageID,
             call: event.data.id,
           });
         }
       }
       if (event.type.startsWith("session.revert.")) {
-        this.#observeDelivery(changedID, revision, undefined, true);
+        this.#observeDelivery(changedID, undefined, true);
       }
       if (
         /^session\.execution\.(succeeded|failed|interrupted)$/.test(event.type)
       ) {
         const parent = this.#cache.fact(changedID)?.parentID;
-        if (parent) this.#observeDelivery(parent, revision, undefined, true);
+        if (parent) this.#observeDelivery(parent, undefined, true);
       }
     }
     if (changedID && event.type === "session.deleted") {
@@ -1920,33 +1889,6 @@ export class OpencodeV2ServerAdapter implements Adapter {
         this.#queueProjects([previous.directory], signal, generation);
       }
       return;
-    }
-    if (
-      changedID &&
-      /^session\.tool\.(called|progress|success|failed)$/.test(event.type)
-    ) {
-      this.digest?.observe(generation, [{
-        sessionID: changedID,
-        revision: event.durable?.seq ?? event.created ?? Date.now(),
-        reason: "helper",
-        messages: typeof event.data.assistantMessageID === "string"
-          ? [event.data.assistantMessageID]
-          : undefined,
-      }]);
-    }
-    if (
-      changedID && event.data.sessionID !== "global" &&
-      /^session\.(step\.|tool\.(called|success|failed)$|usage\.updated|compaction\.|inbox\.delivered|revert\.)/
-        .test(event.type)
-    ) {
-      this.digest?.observe(generation, [{
-        sessionID: changedID,
-        revision: event.durable?.seq ?? event.created ?? Date.now(),
-        reason: "messages",
-        messages: typeof event.data.assistantMessageID === "string"
-          ? [event.data.assistantMessageID]
-          : undefined,
-      }]);
     }
     if (
       event.type === "session.execution.failed" &&
@@ -2036,8 +1978,14 @@ export class OpencodeV2ServerAdapter implements Adapter {
   ): void {
     for (const directory of new Set(directories)) {
       this.#refresh?.request(`project:${directory}`, async (current) => {
-        if (!this.config.nativeDbPath && !this.digest?.projects) return;
-        const result = await this.#readProjectScope(signal, directory);
+        let result: NativeProjectListResult;
+        try {
+          result = await this.#readProjectScope(signal, directory);
+        } catch (error) {
+          signal.throwIfAborted();
+          this.diagnostic(error);
+          return;
+        }
         if (current() && generation === this.#generation) {
           this.#reportProjects(result, directory);
         }

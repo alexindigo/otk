@@ -2,6 +2,7 @@
 import type {
   Adapter,
   Context,
+  EnvironmentView,
   InstanceID,
   Registration,
   ReportPort,
@@ -40,16 +41,37 @@ export function hostedFixture<
   settings: NoInfer<Settings>,
   options: {
     environment?: ContractHostOptions["environment"];
+    nativeDbPath?: string;
     externalTools?: readonly ExternalToolRegistration[];
     digest?: DigestPort;
+    ownDigest?: boolean;
     adapterStorage?(): Context["storage"] & object;
     diagnostic?: (value: unknown) => void;
   },
   publication: TranscriptIngress,
   ...dependencies: NoInfer<Tail>
 ) {
-  const environment = options.environment ??
-    { id: "test", epoch: 1, facets: {} };
+  const nativeDbPath = options.nativeDbPath;
+  const defaultEnvironment: EnvironmentView = {
+    id: "test",
+    epoch: 1,
+    facets: nativeDbPath
+      ? {
+        files: {
+          async local({ path }, call) {
+            call.signal.throwIfAborted();
+            if (path !== nativeDbPath || !(await Deno.lstat(path)).isFile) {
+              throw new Error("Fixture native database is not a local file");
+            }
+            call.signal.throwIfAborted();
+            return { path };
+          },
+          shared: () => Promise.resolve({}),
+        },
+      }
+      : {},
+  };
+  const environment = options.environment ?? defaultEnvironment;
   const digest = options.digest;
   let port: ReportPort | undefined;
   const tools = options.externalTools && new ExternalToolSignIns(
@@ -72,6 +94,7 @@ export function hostedFixture<
     publication,
     externalTools: tools,
     digest,
+    startDigest: options.ownDigest ? digest?.start.bind(digest) : undefined,
     adapterStorage: options.adapterStorage,
     adapter(report, ports) {
       port = report;
@@ -98,6 +121,16 @@ export function hostedFixture<
   });
   const start = host.core.start.bind(host.core);
   host.core.start = (sink) => start(withTestIndex(sink));
+  if (options.ownDigest && digest) {
+    const stop = host.core.stop.bind(host.core);
+    host.core.stop = async function stopFixture() {
+      try {
+        await stop();
+      } finally {
+        await digest.stop();
+      }
+    };
+  }
   if (!native) throw new Error("Contract host did not construct the adapter");
   return Object.assign(host, { native: native as Native });
 }

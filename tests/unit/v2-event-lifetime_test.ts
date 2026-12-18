@@ -40,6 +40,7 @@ Deno.test("V2 buffered deletion uses its event lifetime before stream readiness"
       }
       if (path === "/api/session/active") return Response.json({ data: {} });
       if (path === "/api/debug/location") return Response.json([]);
+      if (path === "/api/project") return Response.json([]);
       if (path === "/api/event") {
         connections++;
         return new Response(

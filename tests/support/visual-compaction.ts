@@ -2,8 +2,10 @@
 import {
   mapMessage,
   type NativeMessage,
+  nativeMessageFact,
 } from "@otk/harness-opencode-v2-server";
 import { VISUAL_TIME } from "./visual-canon-content.ts";
+import { observedMessageFact } from "./transcript-observation.ts";
 
 /** Two retained turns on either side of a native V2 compaction boundary. */
 export function compactedMessages(sessionID: string) {
@@ -52,11 +54,14 @@ export function compactedMessages(sessionID: string) {
     time: { created: created + 8_000, completed: created + 10_000 },
   }];
   return raw.map((row, i) =>
-    mapMessage(row, sessionID, {
-      order: i + 1,
-      agent,
-      model,
-      replyTo: row.type === "assistant" ? raw[i - 1].id : undefined,
-    })
+    observedMessageFact(
+      sessionID,
+      nativeMessageFact(mapMessage(row, sessionID, {
+        order: i + 1,
+        agent,
+        model,
+        replyTo: row.type === "assistant" ? raw[i - 1].id : undefined,
+      })),
+    )
   );
 }

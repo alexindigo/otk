@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Harness, ProviderReaders } from "@otk/harness";
+import type { Harness } from "@otk/harness";
 import { V2Catalogs } from "@otk/harness-opencode-v2-server";
 import type { IndexEntry, Message, ModelCatalog } from "@otk/protocol";
 import { ProgramStore } from "@otk/store";
@@ -24,17 +24,6 @@ function withModelCatalog(
       models: [{ ...model, variants: [], status: "active", free: false }],
     }],
   };
-  const readers: ProviderReaders = {
-    "catalog.models": () => Promise.resolve(catalog),
-    "catalog.agents": () => Promise.resolve([]),
-    "catalog.commands": () => Promise.resolve([]),
-    "catalog.skills": () => Promise.resolve([]),
-    "catalog.resources": () => Promise.resolve([]),
-    "catalog.resourceTemplates": () => Promise.resolve([]),
-    "catalog.project": () => Promise.resolve([]),
-    "catalog.repository": () => Promise.resolve([]),
-    "catalog.config": () => Promise.resolve([]),
-  };
   const publisher = new V2Catalogs(
     () => {
       throw new Error("Helper scene has no native client");
@@ -43,19 +32,28 @@ function withModelCatalog(
     settings.digest,
     { ...settings.catalogs, requestms: settings.harness.requestms },
     () => {},
-    {
-      read(kind, input, { signal }) {
-        signal?.throwIfAborted();
-        const reader = readers[kind];
-        return reader
-          ? reader(input, signal ?? new AbortController().signal)
-          : Promise.reject(
-            new Error(`Unexpected helper catalog read: ${kind}`),
-          );
-      },
-      release() {},
-    },
   );
+  const reader = publisher.standalone;
+  reader.read = function fixtureRead(kind, _input, { signal }) {
+    signal?.throwIfAborted();
+    switch (kind) {
+      case "catalog.models":
+        return Promise.resolve(catalog);
+      case "catalog.agents":
+      case "catalog.commands":
+      case "catalog.skills":
+      case "catalog.resources":
+      case "catalog.resourceTemplates":
+      case "catalog.project":
+      case "catalog.repository":
+      case "catalog.config":
+        return Promise.resolve([]);
+      default:
+        return Promise.reject(
+          new Error(`Unexpected helper catalog read: ${kind}`),
+        );
+    }
+  } as typeof reader.read;
   return {
     ...backend,
     catalogSnapshots: (snapshots) =>

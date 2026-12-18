@@ -4,7 +4,10 @@ import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
 import {
   testPublication,
 } from "../../../tests/support/transcript-publication.ts";
-import { legacyTranscriptFixture } from "./legacy-transcript-fixture.ts";
+import {
+  legacyTranscriptFixture,
+  presentedMessage,
+} from "./legacy-transcript-fixture.ts";
 import { referenced } from "../native-source.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { mapMessage, mapTool, partID } from "../map.ts";
@@ -668,7 +671,7 @@ Deno.test("V2 all native message kinds are context or controls, never fake real 
   }, assistant("msg_assistant")];
   const mapped = rows.flatMap((r, i) => {
     const m = mapMessage(r, id, { order: i });
-    return m ? [m] : [];
+    return m ? [presentedMessage(m)] : [];
   });
   assertEquals(mapped.length, rows.length);
   const projection = replayTranscript([]);
@@ -713,7 +716,7 @@ Deno.test("V2 real-user anchors and selection follow seq, not copied clocks or f
   projection.reset(
     [...rows].reverse().flatMap((r) => {
       const m = mapMessage(r, id, facts.contexts[r.id]);
-      return m ? [m] : [];
+      return m ? [presentedMessage(m)] : [];
     }),
   );
   assertEquals(projection.state.messageIDs, [

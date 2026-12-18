@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects } from "@std/assert";
-import type { ProviderReadKinds, ProviderReadPort } from "@otk/harness";
 import { registration } from "@otk/harness-opencode-v2-server";
 import type { CatalogAgent, ModelCatalog } from "@otk/protocol";
 import {
@@ -14,13 +13,8 @@ import { hostedFixture } from "../support/hosted-registration.ts";
 import { bounded, resources, tempDir, test } from "../support/resources.ts";
 import { testPublication } from "../support/transcript-publication.ts";
 
-Deno.test("V2 catalogs accept a transient read port without assuming digest lifetime ownership", async () => {
+Deno.test("V2 catalogs construct without contacting native data or opening a reader", async () => {
   const settings = cfg();
-  const reads: ProviderReadPort = {
-    read: () =>
-      Promise.reject(new Error("Construction must not read native data")),
-    release: () => {},
-  };
   const adapter = hostedFixture(
     registration,
     {
@@ -34,13 +28,11 @@ Deno.test("V2 catalogs accept a transient read port without assuming digest life
     testPublication(settings.messages),
     undefined,
     () => {},
-    fetch,
-    reads,
+    () => Promise.reject(new Error("Construction must not read native data")),
   );
   try {
-    assert(adapter.capabilities.history);
     assertEquals(adapter.capabilities.usage, undefined);
-    assertEquals(adapter.native.catalogs?.standalone, undefined);
+    assert(adapter.native.catalogs?.standalone);
   } finally {
     await adapter.core.stop();
   }
@@ -48,12 +40,6 @@ Deno.test("V2 catalogs accept a transient read port without assuming digest life
 
 Deno.test("a registered native instance owns its catalog readers and exposes its history fallback", async function testNativeCatalogComposition() {
   const settings = cfg();
-  const workerReads: ProviderReadPort = {
-    read() {
-      throw new Error("A catalog must not reach into the instance worker");
-    },
-    release() {},
-  };
   const adapter = hostedFixture(
     registration,
     {
@@ -69,12 +55,9 @@ Deno.test("a registered native instance owns its catalog readers and exposes its
     testPublication(settings.messages),
     undefined,
     () => {},
-    fetch,
-    workerReads,
   );
   try {
     assert(adapter.native.catalogs?.standalone);
-    assertEquals(adapter.native.catalogs.history, undefined);
     assert(adapter.capabilities.history);
   } finally {
     await adapter.core.stop();
@@ -148,19 +131,6 @@ async function fixture(native: () => Promise<ModelCatalog>) {
     "models",
     JSON.stringify(modelCatalog("Other instance")),
   );
-  const reads: ProviderReadPort = {
-    async read<K extends keyof ProviderReadKinds>(kind: K) {
-      switch (kind) {
-        case "catalog.agents":
-          return agents as ProviderReadKinds[K]["result"];
-        case "catalog.models":
-          return await native() as ProviderReadKinds[K]["result"];
-        default:
-          throw new Error(`Unexpected read: ${kind}`);
-      }
-    },
-    release() {},
-  };
   const server = Deno.serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
     function respond(request) {
@@ -211,11 +181,19 @@ async function fixture(native: () => Promise<ModelCatalog>) {
     },
     {},
     testPublication(settings.messages),
-    undefined,
-    () => {},
-    fetch,
-    reads,
   );
+  const reader = asset.native.catalogs?.standalone;
+  assert(reader);
+  const realRead = reader.read.bind(reader);
+  reader.read = function fixtureRead(kind, input, options) {
+    if (kind === "catalog.agents") {
+      return Promise.resolve(agents) as ReturnType<typeof realRead>;
+    }
+    if (kind === "catalog.models") {
+      return native() as ReturnType<typeof realRead>;
+    }
+    return realRead(kind, input, options);
+  } as typeof reader.read;
   asset.catalogSnapshots?.(directoryCatalogSnapshots(store, instance));
   resources().defer("hosted catalog adapter", () => asset.core.stop());
   const connected = Promise.withResolvers<void>();
