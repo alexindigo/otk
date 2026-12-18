@@ -159,8 +159,11 @@ async function verifyStalledProbe(page) {
   try {
     const dialog = await open(page);
     await expect(
-      dialog.getByText("Checking... (last: Signed in)", { exact: true }),
+      dialog.getByText("Signed in", { exact: true }),
     ).toBeVisible();
+    await expect(
+      dialog.getByText("Checking... (last: Signed in)", { exact: true }),
+    ).toHaveCount(0);
     await button(dialog, "Cancel").click();
     await expect(
       page.getByRole("article", { name: "Antigravity CLI (agy)", exact: true }),

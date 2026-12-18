@@ -252,15 +252,12 @@ export function hostedProviders(
     !declared("providers.attempt") || !declared("providers.complete") ||
     !declared("providers.cancel") || !declared("providers.account")
   ) return undefined;
+  const listPort = list;
   // A native method may refer to a registered place tool, but the place owns its launch.
-  let toolRoutes = new Map<string, string>();
+  let toolRoutes = new Map<string | undefined, Map<string, string>>();
   let routeLife: AbortSignal | undefined;
-  function routeKey(
-    directory: string | undefined,
-    integrationID: string,
-    methodID: string,
-  ) {
-    return JSON.stringify([directory, integrationID, methodID]);
+  function methodKey(integrationID: string, methodID: string) {
+    return JSON.stringify([integrationID, methodID]);
   }
   function observeTools(
     directory: string | undefined,
@@ -271,47 +268,61 @@ export function hostedProviders(
       routeLife = life;
       toolRoutes = new Map();
     }
+    const entries = new Map<string, string>();
     for (const row of rows) {
       for (const method of row.methods) {
         if (method.kind !== "external" || !method.id) continue;
-        const key = routeKey(directory, row.id, method.id);
         if (method.source?.signIn && method.source.toolID) {
-          toolRoutes.set(key, method.source.toolID);
-        } else toolRoutes.delete(key);
+          entries.set(methodKey(row.id, method.id), method.source.toolID);
+        }
       }
     }
+    if (entries.size) toolRoutes.set(directory, entries);
+    else toolRoutes.delete(directory);
+  }
+  function cachedToolID(
+    directory: string | undefined,
+    integrationID: string,
+    methodID: string,
+  ): string | undefined {
+    if (host.signal() !== routeLife || routeLife?.aborted) return undefined;
+    return toolRoutes.get(directory)?.get(methodKey(integrationID, methodID));
+  }
+  async function readList(
+    { directory }: Legacy.ProviderLocation,
+    signal?: AbortSignal,
+  ): Promise<Legacy.ProviderIntegration[]> {
+    const call = providerCall(host, host.signal(), signal);
+    const { items } = await host.result(
+      listPort.call(
+        ports,
+        omitUndefined({ workspace: providerWorkspace(directory) }),
+        call,
+      ),
+    );
+    call.signal.throwIfAborted();
+    if (host.tools) observeTools(directory, items);
+    return items.map((item) => providerIntegration(item, host.tools));
   }
   return {
     ...(host.tools && {
       signIn({ directory, integrationID, methodID }) {
-        if (host.signal() !== routeLife || routeLife?.aborted) return;
-        const id = toolRoutes.get(routeKey(directory, integrationID, methodID));
+        const id = cachedToolID(directory, integrationID, methodID);
         return id ? host.tools!.launch(id) : undefined;
       },
+      async signInToolID({ directory, integrationID, methodID }) {
+        const cached = cachedToolID(directory, integrationID, methodID);
+        if (cached) return cached;
+        await readList({ directory });
+        return cachedToolID(directory, integrationID, methodID);
+      },
     }),
-    async list({ directory }, signal) {
-      const call = providerCall(host, host.signal(), signal);
-      const { items } = await host.result(
-        list.call(
-          ports,
-          omitUndefined({ workspace: providerWorkspace(directory) }),
-          call,
-        ),
-      );
-      call.signal.throwIfAborted();
-      if (host.tools) observeTools(directory, items);
-      return items.map((item) => providerIntegration(item, host.tools));
-    },
+    list: readList,
     start(input, operation) {
       if (input.kind === "external" && input.signIn) {
-        const key = routeKey(
-          input.directory,
-          input.integrationID,
-          input.methodID,
-        );
         if (
-          host.tools && host.signal() === routeLife && !routeLife?.aborted &&
-          toolRoutes.has(key)
+          host.tools &&
+          cachedToolID(input.directory, input.integrationID, input.methodID)
         ) {
           return Promise.resolve(null);
         }

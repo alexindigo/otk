@@ -38,6 +38,10 @@ interface ClaudeSignInEvidence {
     tool: "claude",
   ): NonNullable<ProviderMethodFact["source"]> | undefined;
   refresh(tool: "claude"): Promise<void> | undefined;
+  verify?(
+    tool: "claude",
+    signal?: AbortSignal,
+  ): Promise<"signed-in" | "signed-out" | "unavailable">;
   retire(): void;
 }
 
@@ -487,11 +491,18 @@ export class V2Providers {
     if (isClaudeExternal(input.integrationID, input.methodID)) {
       // Opening the login terminal must not tell OpenCode to check the login.
       if (input.signIn) return;
-      const refresh = this.tools?.refresh("claude");
-      if (refresh) await (operation?.wait?.(refresh) ?? refresh);
-      const source = this.tools?.snapshot("claude") ??
-        await claudeExternalSource(this.claude, operation?.signal);
-      if (source.state !== "signed-in") {
+      let state: string | undefined;
+      if (this.tools?.verify) {
+        const verified = this.tools.verify("claude", operation?.signal);
+        state = await (operation?.wait?.(verified) ?? verified);
+      } else {
+        const refresh = this.tools?.refresh("claude");
+        if (refresh) await (operation?.wait?.(refresh) ?? refresh);
+        const source = this.tools?.snapshot("claude") ??
+          await claudeExternalSource(this.claude, operation?.signal);
+        state = source.state;
+      }
+      if (state !== "signed-in") {
         refuse(
           "providers.external",
           "Claude CLI sign-in has not been confirmed.",

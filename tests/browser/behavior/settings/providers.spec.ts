@@ -172,7 +172,7 @@ test("transport.providers-retain-rows-during-visible-refresh", {
   rpc.changed();
   const next = await rpc.take("providers.list");
   const progress = panel.getByText("Refreshing providers...", { exact: true });
-  await expect(progress).toBeVisible();
+  await expect(progress).toHaveCount(0);
   await expect(panel.getByRole("heading", { name: provider.name }))
     .toBeVisible();
   next.ok([]);
@@ -362,6 +362,7 @@ test("transport.external-provider-keeps-reference-and-reports-source-state", {
   await expect(dialog.getByText("Connected", { exact: true })).toHaveCount(0);
   await expect(dialog.getByRole("button", { name: "Sign in", exact: true }))
     .toBeEnabled();
+  rpc.changed();
   (await rpc.take("providers.list")).ok([{
     ...external,
     methods: [{
@@ -575,7 +576,7 @@ test("transport.sign-in-output-shares-link-menu", {
       terminal: { id: "fixture-pty", instance: "host", token: "fixture" },
     },
   });
-  (await rpc.take("providers.list")).ok([external]);
+  (await rpc.take("providers.status")).ok("pending");
   await clipboard(page);
   let unexpectedPopup = false;
   const watchPopup = () => {
