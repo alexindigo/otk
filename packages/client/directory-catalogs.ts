@@ -39,6 +39,7 @@ export interface ClientDirectoryCatalogs {
     options?: { inline?: boolean },
   ): DirectoryCatalogLease;
   receive(frame: ServerFrame): void;
+  reconnect?(): void;
   stop(): void;
 }
 type Kind = keyof DirectoryCatalogKinds & keyof CatalogChunkKinds;

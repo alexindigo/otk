@@ -12,7 +12,7 @@ import {
   createMaterializedDockerProfile,
   recordedDockerProfiles,
   SHIPPED_TEMPLATE,
-} from "@otk/harness-opencode-docker";
+} from "@otk/containers";
 import {
   entityKey,
   type ExecutionState,

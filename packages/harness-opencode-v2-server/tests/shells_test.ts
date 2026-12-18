@@ -217,7 +217,7 @@ function shellLookupFixture(
       calls.push(["fence"]);
       return Promise.resolve();
     },
-  } as OperationContext;
+  } as ActionOperation;
   return { owner, client, calls, generation, operation };
 }
 

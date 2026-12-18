@@ -3,7 +3,7 @@ import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { createInbox, lamp, permissionVisible } from "@otk/client";
 import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
+import { registration } from "@otk/harness-opencode-v2-server";
 import { OtkDb, permissionMigrations, PermissionStore } from "@otk/store";
 import { entityKey, type PermissionActivityPage } from "@otk/protocol";
 import { startApplication } from "../../application.ts";
@@ -17,10 +17,8 @@ import { ManualClock } from "../support/manual-clock.ts";
 import { nativeFixture } from "../support/native-fixture.ts";
 import { waitFor } from "../support/opencode.ts";
 import { resources, test } from "../support/resources.ts";
-import {
-  testPublication,
-  withTestReports,
-} from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
+import { testPublication } from "../support/transcript-publication.ts";
 import { WsClient } from "../support/ws-client.ts";
 
 test("@attention @transport pending startup permission is auto-approved once after native bootstrap", async () => {
@@ -269,19 +267,20 @@ for (const outcome of [false, true, "rejected", "ack-pending"] as const) {
     };
     const publication = testPublication(settings.messages);
     const adapter = oc instanceof BrowserV2Native
-      ? withTestReports(
-        OpencodeV2ServerAdapter,
+      ? hostedFixture(
+        registration,
         {
           serviceFile: oc.native.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
         },
+        {},
         publication,
         undefined,
         undefined,
         fetcher,
       )
-      : withTestReports(OpencodeV1Adapter, settings, publication, fetcher);
+      : new OpencodeV1Adapter(settings, publication, fetcher);
     const start = adapter.core.start.bind(adapter.core);
     let begin!: () => Promise<void>;
     let ready: (() => void) | undefined;

@@ -27,6 +27,7 @@ import {
   nativeProjectMetadata,
   type ProjectSeedsWirePayload,
   reportedProject,
+  reportedProjects,
   unpackProjectSeedsPayload,
   V2ProjectInventory,
 } from "./project-presentation.ts";
@@ -1693,7 +1694,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       );
       let projects: LocalProjectsResult | undefined;
       try {
-        projects = await this.#readProjectScope(signal, undefined, "activity");
+        projects = await this.#readProjectScope(signal, undefined);
       } catch (error) {
         signal.throwIfAborted();
         this.diagnostic(error);

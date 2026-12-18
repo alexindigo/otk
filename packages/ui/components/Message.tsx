@@ -55,8 +55,19 @@ import { replyCopyTarget, reportAction } from "../features/content-target.ts";
 import { bindReplyCopy } from "../features/reply-copy.ts";
 import { promptView as historyPromptView } from "@otk/client";
 import PromptBubble from "./PromptBubble.tsx";
-import TurnPath, { TurnPathChipStop, TurnPathRow } from "./TurnPath.tsx";
-import { projectReplyTurnPath } from "./turn-path.ts";
+import { useCommandPorts } from "../keyboard/context.tsx";
+import { usePathSemantics } from "./PathProvider.tsx";
+import TurnPath, {
+  TurnPathChipStop,
+  TurnPathEmpty,
+  TurnPathRow,
+  TurnPathSkillStop,
+} from "./TurnPath.tsx";
+import {
+  projectReplyTurnPath,
+  turnPathErrorStop,
+  type TurnPathSkill,
+} from "./turn-path.ts";
 export interface MessageControl {
   reveal(): void;
   revealFooter(): Promise<void>;
@@ -140,6 +151,9 @@ export default function Message(
     copyIncomplete?: boolean;
     /** The transcript's one in-flow progress for an active native record. */
     activeRecord?: boolean;
+    /** Whether the continuous turn-path spine links into this row from above/below. */
+    connectAbove?: boolean;
+    connectBelow?: boolean;
     work?: {
       runs: WorkRuns;
       shown: boolean;
@@ -149,6 +163,8 @@ export default function Message(
   },
 ): import("solid-js").Element {
   const { parts } = useUiRegistries();
+  const { commands } = useCommandPorts();
+  const pathSemantics = usePathSemantics();
   const layout = createMessageLayout();
   const sourceID = (part: Part) => layout.source(part.id) ?? props.message.id;
   const partFailure = (part: Part) => {
@@ -358,6 +374,12 @@ export default function Message(
   const runLine = () => (
     <ReplyRunStatus status={props.runStatus} openWork={props.openRunWork} />
   );
+  const replyStartedAt = () =>
+    presentation().time?.timing?.start ?? props.message.time.created;
+  const replyDurationMs = () => {
+    const timing = presentation().time?.timing;
+    return timing?.state === "known" ? timing.workingMs : undefined;
+  };
   const turnPath = createMemo(() =>
     assistant()
       ? projectReplyTurnPath({
@@ -368,9 +390,35 @@ export default function Message(
         workSummary: props.work?.runs.summary,
         workActionText: props.work?.runs.actionText,
         replyPreview: text(),
+        replyStartedAt: replyStartedAt(),
+        replyDurationMs: replyDurationMs(),
       })
       : undefined
   );
+  const hasFailedRuns = () =>
+    !!(props.work?.runs.showStrip && props.work.runs.failed.length);
+  const openSkill = (skill: TurnPathSkill) => {
+    void commands.run("dialog.open", {
+      id: "skill-preview",
+      input: {
+        ...skill,
+        sessionDirectory: props.directory,
+        pathSemantics: pathSemantics(),
+        identity: identity(),
+      },
+    });
+  };
+  const showEmptyProsePlaceholder = () => {
+    const path = turnPath();
+    if (!path || streaming() || progress()) return false;
+    if (
+      frames().some((frame) => frame.groups.length > 0) ||
+      props.endContent ||
+      props.recovery
+    ) return false;
+    return path.before.length > 0 || path.after.length > 0 ||
+      (props.work?.runs.actions ?? 0) > 0;
+  };
   function MessageBody(): Element {
     return (
       <>
@@ -499,6 +547,7 @@ export default function Message(
         ]}
         class={["otk-message", {
           "otk-user-message": userBubble(),
+          "has-turn-path-below": !!assistant() && !!props.connectBelow,
         }]}
         onPointerEnter={copy.prepare}
         onFocusIn={copy.prepare}
@@ -518,28 +567,56 @@ export default function Message(
             <TurnPath>
               <For each={path().before} keyed={(stop) => stop.id}>
                 {(stop, index) => (
-                  <TurnPathChipStop
-                    stop={stop()}
-                    first={index() === 0}
-                    onOpenChild={props.onOpenChild}
-                  />
+                  <Show
+                    when={stop().kind === "skill"}
+                    fallback={
+                      <TurnPathChipStop
+                        stop={stop()}
+                        first={!props.connectAbove && index() === 0}
+                        onOpenChild={props.onOpenChild}
+                      />
+                    }
+                  >
+                    <TurnPathSkillStop
+                      stop={stop()}
+                      first={!props.connectAbove && index() === 0}
+                      onOpenSkill={openSkill}
+                    />
+                  </Show>
                 )}
               </For>
               <TurnPathRow
                 kind="reply"
                 stop={path().reply}
-                first={path().before.length === 0}
-                last={path().after.length === 0 && !path().end}
+                first={!props.connectAbove && path().before.length === 0}
+                last={!props.connectBelow && path().after.length === 0 &&
+                  !hasFailedRuns() && !path().end}
               >
                 <MessageBody />
+                <Show when={showEmptyProsePlaceholder()}>
+                  <TurnPathEmpty />
+                </Show>
               </TurnPathRow>
               <For each={path().after} keyed={(stop) => stop.id}>
                 {(stop, index) => (
-                  <TurnPathChipStop
-                    stop={stop()}
-                    last={!path().end && index() === path().after.length - 1}
-                    onOpenChild={props.onOpenChild}
-                  />
+                  <Show
+                    when={stop().kind === "skill"}
+                    fallback={
+                      <TurnPathChipStop
+                        stop={stop()}
+                        last={!props.connectBelow && !hasFailedRuns() &&
+                          !path().end && index() === path().after.length - 1}
+                        onOpenChild={props.onOpenChild}
+                      />
+                    }
+                  >
+                    <TurnPathSkillStop
+                      stop={stop()}
+                      last={!props.connectBelow && !hasFailedRuns() &&
+                        !path().end && index() === path().after.length - 1}
+                      onOpenSkill={openSkill}
+                    />
+                  </Show>
                 )}
               </For>
             </TurnPath>
@@ -581,76 +658,81 @@ export default function Message(
                   footerControl = control;
                 }}
                 render={() => (
-                  <TurnPathRow
-                    kind="end"
-                    stop={turnPath()?.end}
-                    last
-                    onBeadClick={props.openRunWork}
-                  >
-                    <div class="otk-reply-end">
+                  <div class="otk-reply-end">
+                    <Show
+                      when={props.work?.runs.showStrip && props.work}
+                    >
+                      {(work) => (
+                        <For
+                          each={work().runs.failed}
+                          keyed={(run) => run.key}
+                        >
+                          {(run, index) => {
+                            const show = () => {
+                              const port = work();
+                              reportAction(
+                                port.action(run().key),
+                                port.onFeedback,
+                              )();
+                            };
+                            return (
+                              <TurnPathRow
+                                kind="error"
+                                stop={turnPathErrorStop(
+                                  props.ownerID ?? props.message.id,
+                                  run(),
+                                )}
+                                last={!props.connectBelow && !turnPath()?.end &&
+                                  index() === work().runs.failed.length - 1}
+                                onBeadClick={show}
+                              >
+                                <Show
+                                  when={run().repeatedFailure}
+                                  fallback={
+                                    <FeedbackStatus
+                                      feedback={workFailureFeedback(
+                                        run(),
+                                        show,
+                                      )}
+                                      summaryOnly
+                                      signal={false}
+                                    />
+                                  }
+                                >
+                                  {(failure) => (
+                                    <InlineWorkFailureGroup
+                                      run={run()}
+                                      failure={failure()}
+                                      signal={false}
+                                      action={
+                                        <ActionButton
+                                          action={work().action(run().key)}
+                                          class="otk-work-failure-show"
+                                          title="Show in Work log"
+                                          onFeedback={(outcome) =>
+                                            work().onFeedback(outcome)}
+                                        >
+                                          Show in Work log
+                                        </ActionButton>
+                                      }
+                                    />
+                                  )}
+                                </Show>
+                              </TurnPathRow>
+                            );
+                          }}
+                        </For>
+                      )}
+                    </Show>
+                    <TurnPathRow
+                      kind="end"
+                      stop={turnPath()?.end}
+                      last={!props.connectBelow}
+                      rail={props.connectBelow}
+                      tailGap={props.connectBelow ? "message" : undefined}
+                      onBeadClick={props.openRunWork}
+                    >
                       {runLine()}
-                      <Show
-                        when={props.work?.runs.showStrip &&
-                          props.work}
-                      >
-                        {(work) => (
-                          <>
-                            <WorkStrip
-                              runs={work().runs}
-                              shown={work().shown}
-                              action={(run) => work().action(run)}
-                              onFeedback={(outcome) =>
-                                work().onFeedback(outcome)}
-                            />
-                            <For
-                              each={work().runs.failed}
-                              keyed={(run) => run.key}
-                            >
-                              {(run) => {
-                                const show = () => {
-                                  const port = work();
-                                  reportAction(
-                                    port.action(run().key),
-                                    port.onFeedback,
-                                  )();
-                                };
-                                return (
-                                  <Show
-                                    when={run().repeatedFailure}
-                                    fallback={
-                                      <FeedbackStatus
-                                        feedback={workFailureFeedback(
-                                          run(),
-                                          show,
-                                        )}
-                                        summaryOnly
-                                      />
-                                    }
-                                  >
-                                    {(failure) => (
-                                      <InlineWorkFailureGroup
-                                        run={run()}
-                                        failure={failure()}
-                                        action={
-                                          <ActionButton
-                                            action={work().action(run().key)}
-                                            class="otk-work-failure-show"
-                                            title="Show in Work log"
-                                            onFeedback={(outcome) =>
-                                              work().onFeedback(outcome)}
-                                          >
-                                            Show in Work log
-                                          </ActionButton>
-                                        }
-                                      />
-                                    )}
-                                  </Show>
-                                );
-                              }}
-                            </For>
-                          </>
-                        )}
-                      </Show>
                       <MessageFooter
                         whole
                         completion={props.completion}
@@ -675,6 +757,25 @@ export default function Message(
                               class="otk-turn-time"
                               value={messageTimeValue(presentation().time)}
                             />
+                          </Show>
+                        }
+                        work={
+                          <Show
+                            when={props.work?.runs.showStrip && props.work}
+                          >
+                            {(work) => (
+                              <MetaItem rank={3} required compactInPlace>
+                                <WorkStrip
+                                  inline
+                                  runs={work().runs}
+                                  shown={work().shown}
+                                  action={(run) =>
+                                    work().action(run)}
+                                  onFeedback={(outcome) =>
+                                    work().onFeedback(outcome)}
+                                />
+                              </MetaItem>
+                            )}
                           </Show>
                         }
                       >
@@ -723,8 +824,8 @@ export default function Message(
                           {replySource}
                         </For>
                       </MessageFooter>
-                    </div>
-                  </TurnPathRow>
+                    </TurnPathRow>
+                  </div>
                 )}
               />
             );

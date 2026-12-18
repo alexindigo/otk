@@ -199,6 +199,18 @@ export const ShieldCheckIcon = () => (
     <path d="m8 12 3 3 5-6" />
   </Icon>
 );
+export const ShieldXIcon = () => (
+  <Icon>
+    <path d="m12 3 8 3v6c0 4-4 7-8 9-4-2-8-5-8-9V6l8-3Z" />
+    <path d="m9 9 6 6m0-6-6 6" />
+  </Icon>
+);
+export const ShieldAlertIcon = () => (
+  <Icon>
+    <path d="m12 3 8 3v6c0 4-4 7-8 9-4-2-8-5-8-9V6l8-3Z" />
+    <path d="M12 8v4m0 4h.01" />
+  </Icon>
+);
 export const RadioMarkIcon = (props: { checked: boolean; class?: string }) => (
   <Icon class={props.class}>
     <circle cx="12" cy="12" r="9.45" />
@@ -314,7 +326,8 @@ export const QuestionIcon = () => (
 );
 export const SkillIcon = () => (
   <Icon>
-    <path d="m12 3 9 9-9 9-9-9ZM12 7v10M7 12h10" />
+    <path d="M3.5 8.5 8.5 3.5 11 6 6 11ZM8.5 8.5 20 20" />
+    <path d="M17.2 3.4 15.5 5.1 18.9 8.5 20.6 6.8a3.82 3.82 0 1 1-3.4-3.4ZM14.1 9.9 4 20" />
   </Icon>
 );
 export const DelegateIcon = () => (

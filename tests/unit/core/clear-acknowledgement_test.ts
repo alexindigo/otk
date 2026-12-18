@@ -3,10 +3,7 @@ import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import type { DigestPort, Harness } from "@otk/harness";
 import { DigestNativeDb, OpencodeV1Adapter } from "@otk/harness-opencode-v1";
-import {
-  OpencodeV2ServerAdapter,
-  V2NativeDb,
-} from "@otk/harness-opencode-v2-server";
+import { registration, V2NativeDb } from "@otk/harness-opencode-v2-server";
 import {
   entityKey,
   type IndexMetadata,
@@ -38,10 +35,8 @@ import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { cfg, fixture } from "../../support/config.ts";
 import { ManualClock } from "../../support/manual-clock.ts";
 import { bounded, test } from "../../support/resources.ts";
-import {
-  testPublication,
-  withTestReports,
-} from "../../support/transcript-publication.ts";
+import { hostedFixture } from "../../support/hosted-registration.ts";
+import { testPublication } from "../../support/transcript-publication.ts";
 
 const root = "tstv1-main";
 const task = taskEntityID("session", root);
@@ -415,19 +410,19 @@ for (const pin of ["1.19.3", "2.2.6"]) {
     );
     const publication = testPublication(settings.messages);
     const adapter = v1
-      ? withTestReports(OpencodeV1Adapter, settings, publication, fetch, digest)
-      : withTestReports(
-        OpencodeV2ServerAdapter,
+      ? new OpencodeV1Adapter(settings, publication, fetch, digest)
+      : hostedFixture(
+        registration,
         {
           serviceFile,
           harness: settings.harness,
           messages: settings.messages,
         },
+        { digest },
         publication,
         undefined,
         () => {},
         fetch,
-        digest,
       );
     const instance = InstanceRegistry.standalone(adapter).default;
     const ownership = new OwnershipMap(f.owners, () => {});

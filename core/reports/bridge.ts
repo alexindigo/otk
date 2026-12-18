@@ -3378,7 +3378,10 @@ export function createReportBridge(
       }
       const installed = seeds.length ? sink.projectSeeds?.(seeds) : undefined;
       projectSeedCut.after(installed, function publishProjectAuthority() {
-        if (streams.get(input.stream) === stream && stream.generation === generation) {
+        if (
+          streams.get(input.stream) === stream &&
+          stream.generation === generation
+        ) {
           projectsAfterSeeds(input, authority, scope, metas);
         }
       });

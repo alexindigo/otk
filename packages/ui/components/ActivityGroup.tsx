@@ -42,6 +42,10 @@ export default function ActivityGroup(props: {
   failed?: boolean;
   /** The transcript window has already admitted this frame. */
   admitted?: true;
+  /** Whether the optional Variant C spine view replaces the disclosure tree. */
+  spineActive?: boolean;
+  /** Optional Variant C spine view rendered once while spineActive is true. */
+  spine?(): Element;
 }): Element {
   const session = useOptionalSessionPorts();
   const identify = transcriptDisclosureIdentity();
@@ -145,6 +149,7 @@ export default function ActivityGroup(props: {
   const breakouts = () => !!props.group.breakouts?.length;
   const rowHeading = { class: "otk-record-group-heading" };
   const outgoing = () => props.group.direction === "outgoing";
+  const hasSpine = () => !!props.spineActive && !!props.spine;
   return (
     <Show
       when={activityGroupRenderable(
@@ -155,7 +160,7 @@ export default function ActivityGroup(props: {
     >
       <section
         class={["otk-tool-line otk-record-group", {
-          "is-interval": props.group.interval,
+          "is-interval": props.group.interval && !hasSpine(),
         }]}
         data-background-interval={props.group.interval
           ? props.group.key
@@ -164,62 +169,70 @@ export default function ActivityGroup(props: {
         data-record-members={JSON.stringify(props.group.members)}
       >
         <Show
-          when={props.group.interval || props.group.title || props.group.silent}
-          fallback={<ContentSlot content={props.breakouts} />}
-        >
-          <Show
-            when={props.collapsible !== false}
-            fallback={
-              <TreeNode
-                class="otk-activity-group"
-                heading={rowHeading}
-                outgoing={outgoing()}
-                node={art}
-                header={heading}
-                trail={trail}
-              />
-            }
-          >
-            <BoundDisclosure
-              tooltip="Activity - show or hide this group's activity records."
-              kind={kind()}
-              binding={binding}
-              variant="label"
-              class="otk-tool-toggle otk-record-group-toggle"
-              label={title()}
-              labelContent={heading}
-              lead={art}
-              hasContent={hasContent}
-              regionId={props.meta ? recordKinds?.id : undefined}
-              regionLabel={props.meta ? recordKinds?.label : undefined}
-              layout={({ trigger, region, open, frame }) => (
-                <TreeNode
-                  class="otk-activity-group has-disclosure"
-                  heading={rowHeading}
-                  ref={frame}
-                  trigger={{ variant: "span", element: trigger }}
-                  outgoing={outgoing()}
-                  branch={open() ? "open" : "closed"}
-                  bodyVisible={open() || breakouts()}
-                  trail={props.meta || props.group.entity ||
-                      props.group.child || props.actions || props.status ||
-                      props.failed
-                    ? trail
-                    : undefined}
-                  region={() => (
-                    <>
-                      {region()}
-                      <Show when={!open()}>
-                        <ContentSlot content={props.breakouts} />
-                      </Show>
-                    </>
-                  )}
-                />
-              )}
+          when={hasSpine()}
+          fallback={
+            <Show
+              when={props.group.interval || props.group.title ||
+                props.group.silent}
+              fallback={<ContentSlot content={props.breakouts} />}
             >
-              {() => props.body()}
-            </BoundDisclosure>
-          </Show>
+              <Show
+                when={props.collapsible !== false}
+                fallback={
+                  <TreeNode
+                    class="otk-activity-group"
+                    heading={rowHeading}
+                    outgoing={outgoing()}
+                    node={art}
+                    header={heading}
+                    trail={trail}
+                  />
+                }
+              >
+                <BoundDisclosure
+                  tooltip="Activity - show or hide this group's activity records."
+                  kind={kind()}
+                  binding={binding}
+                  variant="label"
+                  class="otk-tool-toggle otk-record-group-toggle"
+                  label={title()}
+                  labelContent={heading}
+                  lead={art}
+                  hasContent={hasContent}
+                  regionId={props.meta ? recordKinds?.id : undefined}
+                  regionLabel={props.meta ? recordKinds?.label : undefined}
+                  layout={({ trigger, region, open, frame }) => (
+                    <TreeNode
+                      class="otk-activity-group has-disclosure"
+                      heading={rowHeading}
+                      ref={frame}
+                      trigger={{ variant: "span", element: trigger }}
+                      outgoing={outgoing()}
+                      branch={open() ? "open" : "closed"}
+                      bodyVisible={open() || breakouts()}
+                      trail={props.meta || props.group.entity ||
+                          props.group.child || props.actions || props.status ||
+                          props.failed
+                        ? trail
+                        : undefined}
+                      region={() => (
+                        <>
+                          {region()}
+                          <Show when={!open()}>
+                            <ContentSlot content={props.breakouts} />
+                          </Show>
+                        </>
+                      )}
+                    />
+                  )}
+                >
+                  {() => props.body()}
+                </BoundDisclosure>
+              </Show>
+            </Show>
+          }
+        >
+          <ContentSlot content={props.spine} />
         </Show>
       </section>
     </Show>

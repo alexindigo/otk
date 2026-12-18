@@ -27,13 +27,18 @@ test("messages.background-interval-owns-one-frame-and-compact-chronology", {
   const original = await interval.elementHandle();
   await action(state, "release");
   await expect(
+    interval.locator('[data-turn-path-kind="permission-allowed"]'),
+  ).toHaveCount(1);
+  await expect(
     interval.locator(
-      ".otk-record-group-toggle .otk-disclosure-label > .otk-chrome-meta",
+      '[data-turn-path-kind="permission-allowed"] .otk-turn-path-mark svg',
     ),
-  )
-    .toHaveText(
-      "1 permission",
-    );
+  ).toBeVisible();
+  await expect(
+    interval.locator(
+      '[data-turn-path-kind="permission-allowed"] .otk-turn-path-chip-text',
+    ),
+  ).toHaveText("Permission once");
   await action(state, "freeze");
   await action(state, "release");
   await action(state, "succeed");
@@ -196,13 +201,13 @@ test("messages.pending-breakout-reveal-and-settlement-retain-the-frame", {
   await action(state, "release");
   await expect(interval).toHaveAttribute("data-background-interval", key!);
   await expect(
+    interval.locator('[data-turn-path-kind="permission-allowed"]'),
+  ).toHaveCount(1);
+  await expect(
     interval.locator(
-      ".otk-record-group-toggle .otk-disclosure-label > .otk-chrome-meta",
+      '[data-turn-path-kind="permission-allowed"] .otk-turn-path-chip-text',
     ),
-  )
-    .toHaveText(
-      "1 permission",
-    );
+  ).toHaveText("Permission once");
 });
 
 test("messages.failure-separates-safe-stretches-inside-one-background-frame", {
@@ -235,11 +240,6 @@ test("messages.failure-separates-safe-stretches-inside-one-background-frame", {
   await expect(interval).toHaveAttribute("data-background-interval", key!);
   await expect(interval.locator(".otk-native-record.is-error")).toHaveCount(0);
   await expect(
-    interval.locator(
-      ".otk-record-group-toggle .otk-disclosure-label > .otk-chrome-meta",
-    ),
-  )
-    .toHaveText(
-      "2 permissions",
-    );
+    interval.locator('[data-turn-path-kind="permission-allowed"]'),
+  ).toHaveCount(2);
 });

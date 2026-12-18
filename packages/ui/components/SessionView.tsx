@@ -27,8 +27,11 @@ import type {
 import Message, { type MessageControl } from "./Message.tsx";
 import SessionBoundary from "./SessionBoundary.tsx";
 import ActivityGroup from "./ActivityGroup.tsx";
-import { TurnPathMilestone } from "./TurnPath.tsx";
-import { projectMilestoneStop } from "./turn-path.ts";
+import { TurnPathInterval } from "./TurnPath.tsx";
+import {
+  projectIntervalStops,
+  turnPathRowConnectionsByKey,
+} from "./turn-path.ts";
 import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
 import { draftHasInput, recordKindDisclosure } from "@otk/client";
@@ -375,6 +378,16 @@ export default function SessionView(props: {
     };
   };
   const gapKey = (key: string) => gaps().has(key);
+  const rowConnections = (key: string) =>
+    turnPathRowConnectionsByKey({
+      keys: renderableRows().keys,
+      rowKey: key,
+      isGap: gapKey,
+      revertKey: revertKey(),
+      boundaries: renderableRows().boundaries,
+      groups: recordGroups().groups,
+      replies: projection().repliesByID,
+    });
   const renderGroup = (key: string, one: (key: string) => Element) =>
     gapKey(key)
       ? (
@@ -428,60 +441,64 @@ export default function SessionView(props: {
           }
         >
           {(group) => (
-            <Show
-              when={projectMilestoneStop(group(), projection().repliesByID)}
-              fallback={
-                <RecordKinds
-                  items={group().children ?? []}
-                  identity={group().key}
-                  label="Background records"
-                  members={(child) => child.members}
-                  prefs={props.prefs}
-                  activity={(child) => {
-                    const reply = projection().repliesByID[child.members[0]];
-                    const part = reply?.message.parts[0];
-                    return reply?.message.parts.length === 1 &&
-                        !reply.pending &&
-                        part?.kind === "external" &&
-                        !part.failure
-                      ? part.activity
-                      : undefined;
-                  }}
-                  render={(visible, meta) => (
-                    <ActivityGroup
-                      admitted
-                      group={group()}
-                      onOpenChild={props.onOpenChild}
-                      prefs={props.prefs}
-                      meta={meta}
-                      breakouts={() => (
-                        <RecordList
-                          items={group().breakouts ?? []}
-                          key={(id) => id}
-                          scope={group().key}
-                          control={(control) =>
-                            recordWindow(group().key, control)}
-                          revision={(id) =>
-                            projection().repliesByID[id]?.revision ?? 0}
-                          outgoing={group().direction === "outgoing"}
-                          render={(id) => one(id())}
-                        />
-                      )}
-                      body={() => renderRecords(group, one, visible)}
-                    />
-                  )}
-                />
-              }
-            >
-              {(stop) => (
-                <TurnPathMilestone
-                  groupKey={group().key}
-                  members={group().members}
-                  stop={stop()}
-                  onOpenChild={props.onOpenChild}
-                />
-              )}
-            </Show>
+            <RecordKinds
+              items={group().children ?? []}
+              identity={group().key}
+              label="Background records"
+              members={(child) => child.members}
+              prefs={props.prefs}
+              activity={(child) => {
+                const reply = projection().repliesByID[child.members[0]];
+                const part = reply?.message.parts[0];
+                return reply?.message.parts.length === 1 &&
+                    !reply.pending &&
+                    part?.kind === "external" &&
+                    !part.failure
+                  ? part.activity
+                  : undefined;
+              }}
+              render={(visible, meta) => {
+                const stops = createMemo(() =>
+                  projectIntervalStops(
+                    group(),
+                    projection().repliesByID,
+                  )
+                );
+                const links = createMemo(() => rowConnections(key));
+                return (
+                  <ActivityGroup
+                    admitted
+                    group={group()}
+                    onOpenChild={props.onOpenChild}
+                    prefs={props.prefs}
+                    meta={meta}
+                    spineActive={stops().length > 0}
+                    spine={() => (
+                      <TurnPathInterval
+                        stops={stops()}
+                        connectAbove={links().connectAbove}
+                        connectBelow={links().connectBelow}
+                        onOpenChild={props.onOpenChild}
+                      />
+                    )}
+                    breakouts={() => (
+                      <RecordList
+                        items={group().breakouts ?? []}
+                        key={(id) => id}
+                        scope={group().key}
+                        control={(control) =>
+                          recordWindow(group().key, control)}
+                        revision={(id) =>
+                          projection().repliesByID[id]?.revision ?? 0}
+                        outgoing={group().direction === "outgoing"}
+                        render={(id) => one(id())}
+                      />
+                    )}
+                    body={() => renderRecords(group, one, visible)}
+                  />
+                );
+              }}
+            />
           )}
         </Show>
       }
@@ -1357,6 +1374,12 @@ export default function SessionView(props: {
                                                               : undefined}
                                                             activeRecord={progressRecord() ===
                                                               message().id}
+                                                            connectAbove={rowConnections(
+                                                              key,
+                                                            ).connectAbove}
+                                                            connectBelow={rowConnections(
+                                                              key,
+                                                            ).connectBelow}
                                                             residentCopySource={props
                                                                 .transcript
                                                                 ?.residentSource

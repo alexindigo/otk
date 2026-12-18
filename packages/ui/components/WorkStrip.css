@@ -20,6 +20,21 @@
   font: 400 var(--text-meta)/var(--line-meta) var(--font-ui);
   color: var(--otk-fg-3);
 }
+.otk-work-strip:not(:has(.otk-work-strip-track)) {
+  grid-template-columns: auto max-content;
+}
+.otk-work-strip.is-inline {
+  grid-template-columns: auto max-content auto auto;
+  padding: 0 var(--space-2);
+  gap: var(--space-1);
+}
+.otk-work-strip.is-inline .otk-work-strip-track {
+  display: var(--meta-label-full, flex);
+  min-inline-size: var(--space-8);
+}
+.otk-work-strip.is-inline .otk-work-strip-summary {
+  display: var(--meta-label-full, flex);
+}
 .otk-work-strip > svg {
   inline-size: var(--icon-compact);
   block-size: var(--icon-compact);

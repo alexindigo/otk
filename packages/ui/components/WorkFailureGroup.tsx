@@ -46,6 +46,7 @@ export function InlineWorkFailureGroup(props: {
   run: WorkRun;
   failure: NonNullable<WorkRun["repeatedFailure"]>;
   action: Element;
+  signal?: boolean;
 }): Element {
   return (
     <WorkFailureGroup
@@ -57,6 +58,7 @@ export function InlineWorkFailureGroup(props: {
             as="div"
             class="otk-work-failure-summary"
             placement="gutter"
+            enabled={props.signal}
             announcement={{
               role: "alert",
               "aria-atomic": "true",

@@ -41,12 +41,18 @@ test("messages.reply-has-one-work-strip-after-prose", {
     .toHaveAttribute("data-status", "idle");
   const log = reply.locator(".otk-work-strip");
   await expect(log).toHaveCount(1);
-  expect((await log.boundingBox())!.y).toBeLessThan(
-    (await reply.locator(".otk-message-footer").boundingBox())!.y,
-  );
-  expect((await log.boundingBox())!.y).toBeGreaterThan(
-    (await text.boundingBox())!.y,
-  );
+  const logBox = (await log.boundingBox())!;
+  const footerBox = (await reply.locator(".otk-message-footer")
+    .boundingBox())!;
+  const textBox = (await text.boundingBox())!;
+  expect(logBox.y).toBeGreaterThan(textBox.y);
+  expect(
+    Math.abs(
+      (logBox.y + logBox.height / 2) - (footerBox.y + footerBox.height / 2),
+    ),
+  ).toBeLessThanOrEqual(1);
+  await expect(reply.locator(".otk-message-footer .otk-work-strip"))
+    .toHaveCount(1);
 });
 
 test("messages.reply-footer-aligns-and-yields-whole-items", {
@@ -98,13 +104,14 @@ test("messages.reply-footer-aligns-and-yields-whole-items", {
         clipped.push(node.textContent);
       }
     }
+    const workRect = work.getBoundingClientRect();
+    const footerRect = el.getBoundingClientRect();
     return {
-      difference: Math.abs(
-        work.getBoundingClientRect().left - el.getBoundingClientRect().left,
-      ),
+      insideFooter: workRect.left >= footerRect.left - 1 &&
+        workRect.right <= footerRect.right + 1,
       clipped,
     };
   });
-  expect(widthAndAlignment.difference).toBeLessThanOrEqual(1);
+  expect(widthAndAlignment.insideFooter).toBe(true);
   expect(widthAndAlignment.clipped).toEqual([]);
 });

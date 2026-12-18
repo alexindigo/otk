@@ -222,6 +222,7 @@ export default function FailureContent(
         compact() ? "is-compact" : "",
         props.fullReason ? "shows-full-reason" : "",
         props.summaryOnly ? "is-summary-only" : "",
+        props.signal === false ? "is-unframed" : "",
         props.failure.reference ? "is-reference" : "",
         props.placement === "record" ? "is-record" : "",
         props.subgrid ? "uses-subgrid" : "",

@@ -73,10 +73,7 @@ import {
 } from "./project-projection.ts";
 import { route, type Selection } from "./session.ts";
 import { instance } from "./harnesses.ts";
-import {
-  projectRoute,
-  type ProjectSelection,
-} from "./project-navigation.ts";
+import { projectRoute, type ProjectSelection } from "./project-navigation.ts";
 import {
   type ClientSidecars,
   LOCAL_SIDECAR,

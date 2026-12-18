@@ -27,6 +27,7 @@ import {
   type HarnessCore,
   HarnessError,
   type HarnessSink,
+  type ProviderReadOptions,
   SessionIndex,
   type TranscriptIngress,
 } from "@otk/harness";
@@ -1589,7 +1590,7 @@ export class OpencodeV1Adapter implements Harness {
   async #revertInfo(
     session: Session,
     signal = this.#controller?.signal,
-    priority: import("@otk/harness").ProviderReadOptions["priority"] = "user",
+    priority: ProviderReadOptions["priority"] = "user",
   ): Promise<RevertInfo | undefined> {
     const id = ids.encode(session.id);
     if (!session.revert) {
@@ -1632,7 +1633,7 @@ export class OpencodeV1Adapter implements Harness {
   async #resolveRevert(
     session: Session,
     signal: AbortSignal | undefined,
-    priority: import("@otk/harness").ProviderReadOptions["priority"],
+    priority: ProviderReadOptions["priority"],
   ): Promise<RevertInfo> {
     const id = ids.encode(session.id), boundaryID = session.revert!.messageID;
     let messageIDs = this.#db.revertedMessageIDs(id, boundaryID);

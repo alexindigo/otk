@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-skill-preview-facts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  color: var(--otk-fg-2);
+  font-size: var(--text-meta);
+}
+.otk-skill-preview-directory {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.otk-skill-preview-paths {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.otk-skill-preview-path {
+  font-family: var(--font-mono);
+  overflow-wrap: anywhere;
+}

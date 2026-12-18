@@ -622,7 +622,7 @@ Deno.test("V2 compaction never switches the applied model or variant (2.62)", as
   const f = fixture("high");
   const { sessionActions: actions } = sessionActions({
     client: () => f.client,
-    observeResult: () => () => Promise.resolve(),
+    observed: () => {},
     removed: () => Promise.resolve(),
   });
   await actions!.compact("opcv2-ses_root", {

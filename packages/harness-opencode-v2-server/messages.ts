@@ -12,6 +12,7 @@ import {
   V2MissingSession,
 } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
+import type { NativeReadLane } from "./read-admission.ts";
 import type { V2Event } from "./stream.ts";
 export type NativeMessage = Awaited<
   ReturnType<OpenCodeClient["message"]["list"]>
