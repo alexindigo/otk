@@ -14,6 +14,7 @@ import TitleEditor, {
 import {
   type CrumbItem,
   crumbPresentation,
+  crumbRetryLabel,
   crumbTitle,
   showCompactCrumbTitle,
 } from "./crumb-presentation.ts";
@@ -42,6 +43,7 @@ export default function Crumb(props: {
   onShown?(): void;
 }) {
   const face = () => crumbPresentation(props.item, props.menu, !!props.measure);
+  const retryLabel = () => crumbRetryLabel(props.item, !!props.measure);
   const compactTitle = () => crumbTitle(face().title, !!props.measure);
   const native = nativeAttributes(() => ({
     ...face().attributes,
@@ -56,7 +58,7 @@ export default function Crumb(props: {
           state={face().light}
           running={face().running}
           dependencies={face().dependencies}
-          label={face().retryLabel}
+          label={retryLabel()}
         />
       }
     >
@@ -136,7 +138,7 @@ export default function Crumb(props: {
                 label={face().title}
                 statusDescription={[
                   props.item.tooltip ?? face().title,
-                  face().retryLabel,
+                  retryLabel(),
                 ].filter(
                   Boolean,
                 ).join(". ")}

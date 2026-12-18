@@ -5,6 +5,7 @@ import { type ComponentProps, dynamic } from "@solidjs/web";
 import {
   createEffect,
   createSignal,
+  createStore,
   createUniqueId,
   type Element,
   onSettled,
@@ -13,22 +14,16 @@ import {
 import { nativeAttributes } from "./native-attributes.ts";
 import { acquireViewport, type ViewportPosition } from "./viewport.ts";
 import {
+  createScrollGeometryPublisher,
   revealScrollItem,
   scrollbarGeometry,
   scrollbarPosition,
+  type ScrollRegionGeometry,
 } from "./scrollbar.ts";
 
 export type ScrollAxis = "both" | "x" | "y";
 export type ScrollbarPaint = "otk" | "native" | "thin" | "hidden";
-/** Committed geometry borrowed by layout consumers, never measured again by them. */
-export interface ScrollRegionGeometry {
-  top: number;
-  height: number;
-  content: number;
-  left: number;
-  width: number;
-  wide: number;
-}
+export type { ScrollRegionGeometry } from "./scrollbar.ts";
 export interface ScrollRegionControl {
   scrollTo(left: number, top: number): void;
 }
@@ -101,14 +96,15 @@ export default function ScrollRegion<
   const Frame = dynamic(() => field ? "span" : "div");
   const id = createUniqueId();
   let viewport!: HTMLElement, owner: ViewportPosition | undefined;
-  const [metrics, setMetrics] = createSignal({
+  const initialGeometry = {
     top: 0,
     height: 0,
     content: 0,
     left: 0,
     width: 0,
     wide: 0,
-  });
+  };
+  const [metrics, setMetrics] = createStore({ ...initialGeometry });
   const [active, setActive] = createSignal(false);
   const [dragging, setDragging] = createSignal(false);
   let idle: ReturnType<typeof setTimeout> | undefined;
@@ -160,11 +156,13 @@ export default function ScrollRegion<
       },
     });
     let width: number | undefined;
+    const publisher = createScrollGeometryPublisher(initialGeometry, (next) => {
+      setMetrics((draft) => Object.assign(draft, next));
+      props.onGeometry?.(next);
+    });
     const update = (horizontal = false) => {
       if (horizontal) {
-        const next = { ...metrics(), left: viewport.scrollLeft };
-        setMetrics(next);
-        props.onGeometry?.(next);
+        publisher.scrollLeft(viewport.scrollLeft);
         return;
       }
       const committed = owner!.snapshot();
@@ -175,16 +173,14 @@ export default function ScrollRegion<
         width = viewport.clientWidth;
         reveal();
       }
-      const next = {
+      publisher.commit({
         top: committed.scrollTop,
         height: committed.viewportHeight,
         content: committed.contentHeight,
         left: viewport.scrollLeft,
         width: viewport.clientWidth,
         wide: viewport.scrollWidth,
-      };
-      setMetrics(next);
-      props.onGeometry?.(next);
+      });
     };
     const release = owner.subscribeSnapshot(() => update());
     // Nonvirtual flow has no measurement transaction; the same position owner
@@ -212,14 +208,14 @@ export default function ScrollRegion<
     const values = () =>
       horizontal
         ? {
-          view: metrics().width,
-          content: metrics().wide,
-          position: metrics().left,
+          view: metrics.width,
+          content: metrics.wide,
+          position: metrics.left,
         }
         : {
-          view: metrics().height,
-          content: metrics().content,
-          position: metrics().top,
+          view: metrics.height,
+          content: metrics.content,
+          position: metrics.top,
         };
     const thumbGeometry = () => {
       const m = values();
@@ -376,7 +372,7 @@ export default function ScrollRegion<
   if (untrack(() => props.borrowed)) return content();
   return (
     <>
-      {props.paging?.previous(() => metrics().left > 1, () => apply(-1))}
+      {props.paging?.previous(() => metrics.left > 1, () => apply(-1))}
       <Frame
         class={["otk-scroll-frame", props.frameClass, {
           "otk-scroll-field": field,
@@ -392,7 +388,7 @@ export default function ScrollRegion<
         <Bar axis="x" />
       </Frame>
       {props.paging?.next(
-        () => metrics().left + metrics().width < metrics().wide - 1,
+        () => metrics.left + metrics.width < metrics.wide - 1,
         () => apply(1),
       )}
     </>

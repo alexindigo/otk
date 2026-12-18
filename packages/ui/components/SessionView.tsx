@@ -29,6 +29,7 @@ import SessionBoundary from "./SessionBoundary.tsx";
 import ActivityGroup from "./ActivityGroup.tsx";
 import { TurnPathInterval } from "./TurnPath.tsx";
 import {
+  equalTurnPathConnections,
   projectIntervalStops,
   turnPathRowConnectionsByKey,
 } from "./turn-path.ts";
@@ -475,7 +476,10 @@ export default function SessionView(props: {
                     projection().repliesByID,
                   )
                 );
-                const links = createMemo(() => rowConnections(key));
+                const links = createMemo(
+                  () => rowConnections(key),
+                  { equals: equalTurnPathConnections },
+                );
                 return (
                   <ActivityGroup
                     admitted
@@ -1316,6 +1320,13 @@ export default function SessionView(props: {
                                                         turnID(),
                                                       ),
                                                   };
+                                                  const links = createMemo(
+                                                    () => rowConnections(key),
+                                                    {
+                                                      equals:
+                                                        equalTurnPathConnections,
+                                                    },
+                                                  );
                                                   return (
                                                     <>
                                                       <Show
@@ -1385,12 +1396,10 @@ export default function SessionView(props: {
                                                               : undefined}
                                                             activeRecord={progressRecord() ===
                                                               message().id}
-                                                            connectAbove={rowConnections(
-                                                              key,
-                                                            ).connectAbove}
-                                                            connectBelow={rowConnections(
-                                                              key,
-                                                            ).connectBelow}
+                                                            connectAbove={links()
+                                                              .connectAbove}
+                                                            connectBelow={links()
+                                                              .connectBelow}
                                                             residentCopySource={props
                                                                 .transcript
                                                                 ?.residentSource

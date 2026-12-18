@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./tools/ToolFrame.css" with { type: "text" };
 import "./ActivityGroup.css" with { type: "text" };
-import { type Element, Show } from "solid-js";
+import { createMemo, type Element, Show } from "solid-js";
 import type { ActivityGroup as Group } from "@otk/client";
 import { TreeNode } from "./Tree.tsx";
 import EntityPill from "./EntityPill.tsx";
@@ -65,12 +65,17 @@ export default function ActivityGroup(props: {
   const title = () =>
     props.group.silent ? "Completion details" : props.group.title || "Details";
   const art = () => props.icon?.() ?? <ActivityIcon />;
+  const statusFactory = createMemo(() => props.status);
+  const status = createMemo(() => {
+    const render = statusFactory();
+    return render ? () => render(open) : undefined;
+  });
   const trail = () => (
     <RecordRow
       intrinsic
       failed={props.failed}
       outgoing={props.group.direction === "outgoing"}
-      status={props.status ? () => props.status?.(open) : undefined}
+      status={status()}
       actions={props.actions?.(open)}
     >
       <Show when={props.group.entity}>

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./TurnPath.css" with { type: "text" };
 import { type Element, For, Match, Show, Switch, untrack } from "solid-js";
-import { type ActionControl, metaList } from "@otk/client";
+import { metaList } from "@otk/client";
 import ActionButton from "./ActionButton.tsx";
 import {
   ShieldAlertIcon,
@@ -17,18 +17,8 @@ import {
   type TurnPathKind,
   type TurnPathSkill,
   type TurnPathStop,
+  turnPathStopAction,
 } from "./turn-path.ts";
-
-function stopAction(run?: () => void): ActionControl {
-  return {
-    availability: () => ({ available: true }),
-    subscribe: () => () => {},
-    run: () => {
-      run?.();
-      return Promise.resolve({ kind: "shown" });
-    },
-  };
-}
 
 function StopGlyph(props: { kind: TurnPathKind }): Element {
   return (
@@ -78,6 +68,7 @@ export function TurnPathRow(props: {
   onEscape?(): void;
   children: Element;
 }): Element {
+  const beadAction = turnPathStopAction(() => props.onBeadClick?.());
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Escape" && props.open && props.onEscape) {
       event.preventDefault();
@@ -124,7 +115,7 @@ export function TurnPathRow(props: {
                 class="otk-turn-path-bead"
                 label={tooltipText()}
                 tooltip={tooltipText()}
-                action={stopAction(props.onBeadClick)}
+                action={beadAction}
               >
                 <span
                   class={["otk-turn-path-mark", `is-${props.kind}`]}
@@ -166,6 +157,11 @@ export function TurnPathChipStop(props: {
     () => identify({ owner: props.stop.id }),
   );
   const hasDetail = () => !!props.stop.detail;
+  const openChildAction = turnPathStopAction(() => {
+    if (props.stop.childSessionID) {
+      props.onOpenChild?.(props.stop.childSessionID);
+    }
+  });
   return (
     <BoundDisclosure
       kind="turnPathStop"
@@ -214,9 +210,7 @@ export function TurnPathChipStop(props: {
             <ActionButton
               class="otk-turn-path-note-link"
               tooltip="Open helper - view this helper session."
-              action={stopAction(() =>
-                props.onOpenChild?.(props.stop.childSessionID!)
-              )}
+              action={openChildAction}
             >
               <span class="otk-control-label">Open helper</span>
             </ActionButton>
@@ -240,6 +234,7 @@ export function TurnPathSkillStop(props: {
   const open = () => {
     if (props.stop.skill) props.onOpenSkill?.(props.stop.skill);
   };
+  const openSkillAction = turnPathStopAction(open);
   return (
     <TurnPathRow
       kind="skill"
@@ -254,7 +249,7 @@ export function TurnPathSkillStop(props: {
         <ActionButton
           class="otk-turn-path-skill-link"
           tooltip={`Load skill ${props.stop.label} - open skill view.`}
-          action={stopAction(open)}
+          action={openSkillAction}
         >
           <span class="otk-control-label">{props.stop.label}</span>
         </ActionButton>

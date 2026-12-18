@@ -9,9 +9,19 @@ export type CrumbItem = CrumbRowItem & {
   light: LightState;
   tooltip?: string;
   retryLabel?: string;
+  retryText?: () => string | undefined;
   editing?: TitleFieldData;
   pendingTitle?: string;
 };
+
+/** Resolve a crumb's retry countdown lazily so 1s ticks stay on the retrying crumb. */
+export function crumbRetryLabel(
+  item: Pick<CrumbItem, "retryLabel" | "retryText">,
+  measure = false,
+): string | undefined {
+  if (measure) return undefined;
+  return item.retryText ? item.retryText() : item.retryLabel;
+}
 
 export function crumbTitle(value: string, measure: boolean) {
   const split = value.search(/\s/);

@@ -22,6 +22,7 @@ import { InlineWorkFailureGroup } from "./WorkFailureGroup.tsx";
 import ActionButton from "./ActionButton.tsx";
 import EntityPill from "./EntityPill.tsx";
 import ChromeMeta, { MetaItem } from "./ChromeMeta.tsx";
+import { metaTextString, metaTextToken } from "./meta-text.ts";
 import TimeValue from "./TimeValue.tsx";
 import { ContentWindow, type VirtualListControl } from "./VirtualList.tsx";
 import ResponseProgress from "./ResponseProgress.tsx";
@@ -802,16 +803,20 @@ export default function Message(
                             </MetaItem>
                           )}
                         </Show>
-                        <For each={presentation().facts}>
-                          {(fact) =>
-                            typeof fact === "string"
-                              ? <span>{fact}</span>
-                              : (
+                        <For each={presentation().facts} keyed={false}>
+                          {(fact) => (
+                            <Show
+                              when={metaTextToken(fact())}
+                              fallback={<span>{metaTextString(fact())}</span>}
+                            >
+                              {(count) => (
                                 <UsageTokenCount
-                                  count={fact}
+                                  count={count()}
                                   reserveLabelSpace
                                 />
                               )}
+                            </Show>
+                          )}
                         </For>
                         <Show when={message().interrupted}>
                           <span>interrupted</span>

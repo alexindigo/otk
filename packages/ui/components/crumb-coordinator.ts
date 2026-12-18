@@ -20,6 +20,7 @@ export function bindCrumbItem(
   project: ProjectSelection,
   rename: SessionRename | undefined,
   now: () => number,
+  options?: { liveRetry?: boolean },
 ): CrumbItem {
   const light = lamp(row.lamp);
   if (!("sessionID" in row)) return { ...row, light };
@@ -36,6 +37,11 @@ export function bindCrumbItem(
     tooltip: metaList([row.title, project.directory]),
     editing: field && rename?.editing ? field : undefined,
     pendingTitle: field?.pendingTitle,
-    retryLabel: retry ? retryTimingLabel(retry, now()) : undefined,
+    retryLabel: retry && !options?.liveRetry
+      ? retryTimingLabel(retry, now())
+      : undefined,
+    retryText: retry && options?.liveRetry
+      ? () => retryTimingLabel(retry, now())
+      : undefined,
   };
 }

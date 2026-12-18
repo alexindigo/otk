@@ -10,7 +10,11 @@ import {
 } from "solid-js";
 import ContentSlot from "./ContentSlot.tsx";
 import { hasLayoutBox } from "../keyboard/focus.ts";
-import { reflowMetaLead } from "./meta-row-fit.ts";
+import {
+  type MetaRowSettledSnapshot,
+  metaRowSettledUnchanged,
+  reflowMetaLead,
+} from "./meta-row-fit.ts";
 import "./ChromeMeta.css" with { type: "text" };
 
 export interface MetaControl {
@@ -86,14 +90,38 @@ export function MetaRow(
   onSettled(() => {
     if (props.whole) {
       const items = new Set<HTMLElement>();
-      const fitItems = () => {
+      let settled: MetaRowSettledSnapshot | undefined;
+      let settledChildren: readonly HTMLElement[] = [];
+      const fitItems = (fromResize = false) => {
         // An ancestor can hide this whole row (for example a folded footer).
         // Keep its intrinsic contribution ready for the next visible layout.
-        if (!hasLayoutBox(root)) return;
+        if (!hasLayoutBox(root)) {
+          settled = undefined;
+          settledChildren = [];
+          return;
+        }
         const gap = parseFloat(getComputedStyle(root).columnGap) || 0;
         const children = Array.from(root.children).filter((item) =>
           item instanceof HTMLElement
         );
+        const currentAvailable = root.getBoundingClientRect().width;
+        if (
+          fromResize && settled &&
+          settledChildren.length === children.length &&
+          settledChildren.every((item, index) => item === children[index])
+        ) {
+          const current: MetaRowSettledSnapshot = {
+            available: currentAvailable,
+            gap,
+            children: children.map((item) => ({
+              width: item.hidden ? 0 : item.getBoundingClientRect().width,
+              hidden: Boolean(item.hidden),
+              compact: item.classList.contains("is-compact"),
+              ownLine: item.classList.contains("is-own-line"),
+            })),
+          };
+          if (metaRowSettledUnchanged(settled, current)) return;
+        }
         const byYield = children.map((item, index) => ({
           item,
           rank: Number(item.dataset.metaRank ?? index + 1),
@@ -114,7 +142,10 @@ export function MetaRow(
             Math.max(0, visible.length - 1) * gap;
         };
         if (props.intrinsic) {
-          root.style.setProperty("--meta-intrinsic", `${total()}px`);
+          const intrinsic = `${total()}px`;
+          if (root.style.getPropertyValue("--meta-intrinsic") !== intrinsic) {
+            root.style.setProperty("--meta-intrinsic", intrinsic);
+          }
         }
         const available = root.getBoundingClientRect().width;
         const overflows = () => total() > available + 0.5;
@@ -136,12 +167,12 @@ export function MetaRow(
           }
         };
         for (const { item, required } of byYield) {
-          if (!overflows()) return;
+          if (!overflows()) break;
           if (!widths.has(item)) continue;
           if (!required) compact(item);
         }
         for (const { item, required } of byYield) {
-          if (!overflows()) return;
+          if (!overflows()) break;
           if (!widths.has(item)) continue;
           if (required) compact(item);
           else {
@@ -149,8 +180,22 @@ export function MetaRow(
             widths.delete(item);
           }
         }
+        settledChildren = children;
+        settled = {
+          available: root.getBoundingClientRect().width,
+          gap,
+          children: children.map((item) => ({
+            width: item.hidden
+              ? 0
+              : widths.get(item) ?? item.getBoundingClientRect().width,
+            hidden: Boolean(item.hidden),
+            compact: item.classList.contains("is-compact"),
+            ownLine: item.classList.contains("is-own-line"),
+          })),
+        };
       };
-      const resize = new ResizeObserver(fitItems);
+      const onResize = () => fitItems(true);
+      const resize = new ResizeObserver(onResize);
       const update = () => {
         for (const item of items) {
           if (item.parentElement !== root) {

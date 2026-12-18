@@ -572,7 +572,7 @@ export default function ProjectTabs(props: {
     },
   );
   const crumbFace = (row: CrumbRowItem) =>
-    bindCrumbItem(row, props.project, props.rename, now);
+    bindCrumbItem(row, props.project, props.rename, now, { liveRetry: true });
   const crumbItems = createMemo(() => taskNavigation().crumbs.map(crumbFace));
   const crumbActions: CrumbActions & {
     onVisible(keys: readonly string[]): readonly CrumbItem[];

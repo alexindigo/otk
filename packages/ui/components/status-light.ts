@@ -15,7 +15,24 @@ export const LIGHT_STATES = {
   none: { label: ENTITY_LABELS.none, shape: "circle" },
 } as const;
 export type LightState = keyof typeof LIGHT_STATES;
+export type LightBlinkInput = readonly [
+  event: string | number | undefined,
+  state: LightState,
+];
 const absent = createEntityStateStore({ read: () => undefined });
+/** Suppress the blink on initial mount or neutral ("none") staleness recovery,
+ * while keeping explicit standalone event pulses and live verdict transitions. */
+export function shouldBlinkLightTransition(
+  previous: LightBlinkInput | undefined,
+  next: LightBlinkInput,
+): boolean {
+  if (!previous) return false;
+  const [prevEvent, prevState] = previous;
+  const [nextEvent, nextState] = next;
+  if (prevEvent !== nextEvent) return true;
+  if (prevState === nextState) return false;
+  return prevState !== "none" && nextState !== "none";
+}
 /** Non-green lamps render a spinning activity ring while work runs underneath. */
 export function showRunningRing(
   state: LightState,

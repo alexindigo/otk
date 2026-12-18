@@ -4,6 +4,7 @@ import type { ActivityGroup, TranscriptReply } from "@otk/client";
 import type { Message, Part } from "@otk/protocol";
 import type { WorkRun } from "../components/work-log.ts";
 import {
+  equalTurnPathConnections,
   formatTurnPathTiming,
   isTurnPathChainRow,
   permissionStopDetail,
@@ -18,6 +19,7 @@ import {
   turnPathRowConnections,
   turnPathRowConnectionsByKey,
   turnPathRunStop,
+  turnPathStopAction,
 } from "../components/turn-path.ts";
 
 function run(overrides: Partial<WorkRun> = {}): WorkRun {
@@ -1255,4 +1257,37 @@ Deno.test("skillEmptyMessage distinguishes loading from empty skill calls", () =
   );
   assertEquals(skillEmptyMessage("completed"), "No skill content returned.");
   assertEquals(skillEmptyMessage("error"), "No skill content returned.");
+});
+
+Deno.test("equalTurnPathConnections compares row link flags by value and turnPathStopAction invokes live callbacks", async () => {
+  assertEquals(
+    equalTurnPathConnections(
+      { connectAbove: true, connectBelow: false },
+      { connectAbove: true, connectBelow: false },
+    ),
+    true,
+  );
+  assertEquals(
+    equalTurnPathConnections(
+      { connectAbove: true, connectBelow: false },
+      { connectAbove: false, connectBelow: false },
+    ),
+    false,
+  );
+  assertEquals(
+    equalTurnPathConnections(
+      { connectAbove: false, connectBelow: true },
+      { connectAbove: false, connectBelow: false },
+    ),
+    false,
+  );
+
+  const calls: string[] = [];
+  let handler = () => calls.push("first");
+  const action = turnPathStopAction(() => handler());
+  assertEquals(action.availability(), { available: true });
+  assertEquals(await action.run(), { kind: "shown" });
+  handler = () => calls.push("second");
+  assertEquals(await action.run(), { kind: "shown" });
+  assertEquals(calls, ["first", "second"]);
 });

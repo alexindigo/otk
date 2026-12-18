@@ -7,6 +7,7 @@ import type {
   SkillCall,
 } from "@otk/protocol";
 import {
+  type ActionControl,
   type ActivityGroup,
   elapsed,
   metaList,
@@ -651,12 +652,38 @@ export function isTurnPathChainRow(input: {
   return input.reply.message.role === "assistant";
 }
 
+export interface TurnPathRowConnections {
+  connectAbove: boolean;
+  connectBelow: boolean;
+}
+
+/** Value equality for memoized row spine connections so unchanged booleans stay quiet. */
+export function equalTurnPathConnections(
+  a: TurnPathRowConnections,
+  b: TurnPathRowConnections,
+): boolean {
+  return a.connectAbove === b.connectAbove &&
+    a.connectBelow === b.connectBelow;
+}
+
+/** Stable ActionControl identity for TurnPath bead/link buttons. */
+export function turnPathStopAction(run: () => void): ActionControl {
+  return {
+    availability: () => ({ available: true }),
+    subscribe: () => () => {},
+    run: () => {
+      run();
+      return Promise.resolve({ kind: "shown" });
+    },
+  };
+}
+
 /** Compute whether a row connects to the continuous spine above and/or below. */
 export function turnPathRowConnections(
   keys: readonly string[],
   index: number,
   isChainRow: (key: string) => boolean,
-): { connectAbove: boolean; connectBelow: boolean } {
+): TurnPathRowConnections {
   if (index < 0 || index >= keys.length || !isChainRow(keys[index])) {
     return { connectAbove: false, connectBelow: false };
   }
@@ -677,7 +704,7 @@ export function turnPathRowConnectionsByKey(input: {
   boundaries?: { has(key: string): boolean };
   groups: Readonly<Record<string, ActivityGroup>>;
   replies: Readonly<Record<string, TranscriptReply>>;
-}): { connectAbove: boolean; connectBelow: boolean } {
+}): TurnPathRowConnections {
   const index = input.keys.indexOf(input.rowKey);
   return turnPathRowConnections(
     input.keys,
