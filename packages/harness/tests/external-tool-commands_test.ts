@@ -5,6 +5,7 @@ import {
   claudeEvidence,
   externalToolCommands,
 } from "../external-tool-commands.ts";
+import { recognizeGoogleOAuthSignIn } from "../sign-in-recognizer.ts";
 
 Deno.test("external tool status rejects ambiguous or failed results", () => {
   const result = (code: number, stdout: string) => ({
@@ -49,7 +50,19 @@ for (const scope of ["host", "container"] as const) {
       "login",
       "--claudeai",
     ]);
+    assertEquals(
+      native.recognize?.(
+        `https://${program}.ai/oauth/authorize?code=true\nPaste code here if prompted > `,
+        [],
+      ),
+      {
+        kind: "ready",
+        url: `https://${program}.ai/oauth/authorize?code=true`,
+        inputKind: "code",
+      },
+    );
     assertEquals(profile.launch?.()?.argv, ["fixture", "login", "/isolated"]);
+    assertEquals(profile.recognize, recognizeGoogleOAuthSignIn);
     await native.signOut!(signal);
     await profile.signOut!(signal);
     assertEquals(calls, [

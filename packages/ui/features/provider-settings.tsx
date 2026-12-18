@@ -14,6 +14,7 @@ import {
   externalToolMenuActions,
   type ProviderControls,
   type ProviderList,
+  type ProviderSignIn,
   type ProviderTools,
 } from "@otk/client";
 import type {
@@ -26,6 +27,7 @@ import type {
   ProviderLocation,
   ProviderMethod,
   ProviderStart,
+  SignInGuidedState,
   SignInTerminal,
 } from "@otk/protocol";
 import { solidState } from "../state/binding.ts";
@@ -44,6 +46,8 @@ import Form, { FormInput } from "../components/Form.tsx";
 import FormField from "../components/FormField.tsx";
 import Select from "../components/Select.tsx";
 import FeedbackStatus from "../components/FeedbackStatus.tsx";
+import FieldFeedback from "../components/FieldFeedback.tsx";
+import ProgressStatus from "../components/ProgressStatus.tsx";
 import TerminalMount from "../components/TerminalMount.tsx";
 import LinkActions from "../components/LinkActions.tsx";
 import type { SignInTerminalState } from "../terminal/connections.ts";
@@ -584,18 +588,30 @@ function SignInTool(props: DialogProps<ToolInput>) {
     },
   );
   onCleanup(signIn.dispose);
+  let guidedDirty: (() => boolean) | undefined;
+  props.guard({ dirty: () => guidedDirty?.() === true });
   void signIn.connect({ kind: "tool", toolID: input.tool.id });
   return (
     <>
       <p>{input.tool.source.description}</p>
-      <Show when={signIn.state.pending}>
+      <Show when={signIn.state.pending && !signIn.state.terminal}>
         <FeedbackStatus
           feedback={{ kind: "pending", text: "Opening sign-in terminal..." }}
         />
       </Show>
       <Show when={signIn.state.terminal} keyed>
         {(terminal) => (
-          <ProviderTerminal terminal={terminal} mount={input.mountTerminal} />
+          <GuidedTerminalSignIn
+            terminal={terminal}
+            phase={signIn.state.phase}
+            guided={signIn.state.guided}
+            guidedCapable={signIn.state.guidedCapable}
+            pending={signIn.state.pending}
+            targetLabel={input.tool.name}
+            mount={input.mountTerminal}
+            complete={(code) => signIn.complete(code)}
+            onDirty={(dirty) => guidedDirty = dirty}
+          />
         )}
       </Show>
       <FeedbackStatus
@@ -611,6 +627,108 @@ function SignInTool(props: DialogProps<ToolInput>) {
           {complete() ? "Done" : "Cancel"}
         </ActionButton>
       </div>
+    </>
+  );
+}
+
+function GuidedTerminalSignIn(props: {
+  terminal: SignInTerminal;
+  phase: ProviderSignIn["state"]["phase"];
+  guided?: SignInGuidedState;
+  guidedCapable?: true;
+  pending: boolean;
+  targetLabel: string;
+  mount: MountTerminal;
+  complete(code: string): Promise<void>;
+  onDirty?(dirty?: () => boolean): void;
+}) {
+  const { commands } = useCommandPorts();
+  const [manualTerminal, setManualTerminal] = createSignal(false);
+  let codeInput: HTMLInputElement | undefined;
+  props.onDirty?.(() => !!codeInput?.isConnected && !!codeInput.value);
+  onCleanup(() => props.onDirty?.());
+  const showTerminal = () =>
+    (!props.guided && !props.guidedCapable) ||
+    props.guided?.kind === "interactive" ||
+    props.phase === "failed" ||
+    manualTerminal();
+  const canToggle = () =>
+    !!props.guided && props.guided.kind !== "interactive" &&
+    props.phase !== "failed";
+  const ready = () =>
+    props.phase === "waiting" && props.guided?.kind === "ready"
+      ? props.guided
+      : undefined;
+  const progressText = () =>
+    props.phase === "waiting" && props.guided?.kind === "starting"
+      ? "Starting sign-in..."
+      : props.phase === "waiting" && props.guided?.kind === "submitting"
+      ? "Completing sign-in..."
+      : undefined;
+  const toggle = ownedAction(
+    "providers.toggle-sign-in-terminal",
+    () => setManualTerminal((open) => !open),
+  );
+  const toggleControl = commands.control(toggle.commandId, undefined, {
+    target: { label: props.targetLabel },
+    shown: () => true,
+    unshown: "The sign-in terminal could not be toggled.",
+    recovery: "Select Show terminal again.",
+  });
+  return (
+    <>
+      <Show when={progressText()}>
+        {(text) => (
+          <div class="otk-provider-guided-status">
+            <ProgressStatus text={text()} />
+          </div>
+        )}
+      </Show>
+      <Show when={ready()}>
+        {(state) => (
+          <>
+            <LinkActions
+              href={state().url}
+              targetLabel={props.targetLabel}
+              description="Open the sign-in page in a new tab."
+            />
+            <FieldFeedback validation={state().error} />
+            <Form
+              title="Finish sign-in"
+              submitLabel="Complete sign-in"
+              pending={props.pending}
+              onSubmit={async (form) => {
+                await props.complete(String(form.get("code") ?? ""));
+              }}
+            >
+              <label>
+                <span class="otk-control-label">
+                  {state().inputKind === "callback-url"
+                    ? "Callback URL"
+                    : "Authorization code"}
+                </span>
+                <FormInput
+                  name="code"
+                  ref={(field) => codeInput = field}
+                  type="password"
+                  required
+                  autocomplete="off"
+                />
+              </label>
+            </Form>
+          </>
+        )}
+      </Show>
+      <Show when={canToggle()}>
+        <div class="otk-provider-actions">
+          <ActionButton class="otk-pill" action={toggleControl}>
+            {manualTerminal() ? "Hide terminal" : "Show terminal"}
+          </ActionButton>
+        </div>
+      </Show>
+      <Show when={showTerminal()}>
+        <ProviderTerminal terminal={props.terminal} mount={props.mount} />
+      </Show>
     </>
   );
 }
@@ -832,10 +950,12 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
   onCleanup(signIn.dispose);
   let authorization: HTMLInputElement | undefined;
   let fieldsDirty: (() => boolean) | undefined;
+  let guidedDirty: (() => boolean) | undefined;
   props.guard({
     dirty: () =>
       !!authorization?.isConnected && !!authorization.value ||
-      fieldsDirty?.() === true,
+      fieldsDirty?.() === true ||
+      guidedDirty?.() === true,
   });
   const oauth = () => {
     const attempt = signIn.state.attempt;
@@ -916,7 +1036,17 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
       </Show>
       <Show when={signIn.state.terminal} keyed>
         {(terminal) => (
-          <ProviderTerminal terminal={terminal} mount={input.mountTerminal} />
+          <GuidedTerminalSignIn
+            terminal={terminal}
+            phase={signIn.state.phase}
+            guided={signIn.state.guided}
+            guidedCapable={signIn.state.guidedCapable}
+            pending={signIn.state.pending}
+            targetLabel={input.integration.name}
+            mount={input.mountTerminal}
+            complete={(code) => signIn.complete(code)}
+            onDirty={(dirty) => guidedDirty = dirty}
+          />
         )}
       </Show>
       <Show

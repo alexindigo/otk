@@ -4,6 +4,7 @@ import type {
   ExternalProviderSource,
   ExternalToolRow,
   ProviderIntegration,
+  SignInGuidedState,
 } from "@otk/protocol";
 import {
   operationFailureNote,
@@ -707,6 +708,112 @@ Deno.test("OAuth status polling marks the attempt expired when a transient error
     assertEquals(signIn.state.phase, "expired");
     assertEquals(signIn.state.attempt, undefined);
     assertEquals(reports.length, 1);
+  } finally {
+    signIn.dispose();
+  }
+});
+
+Deno.test("guided terminal sign-in polls providers.guided, optimistically marks submitting, and reveals interactive on failure", async () => {
+  const terminal = { id: "guided-1", instance: "test", token: "tok-g" };
+  const authUrl = "https://auth.example.test/oauth/authorize?state=client-test";
+  let statusResult: "pending" | "complete" | "failed" = "pending";
+  let guidedResponse: SignInGuidedState | "throw" = {
+    kind: "ready",
+    url: authUrl,
+    inputKind: "code",
+  };
+  const guidedCalls: unknown[] = [];
+  const completeCalls: unknown[] = [];
+  let attemptSeq = 0;
+  let onChanged = () => {};
+  const rpc = new Rpc(() => {});
+  Object.assign(rpc, {
+    start(method: string) {
+      if (method === "providers.start") {
+        attemptSeq++;
+        return {
+          result: Promise.resolve({
+            id: `guided-attempt-${attemptSeq}`,
+            info: { kind: "terminal", terminal, guided: true },
+          }),
+          release() {},
+        };
+      }
+      return { result: Promise.resolve(null), release() {} };
+    },
+    call(method: string, params: unknown) {
+      if (method === "providers.status") {
+        return Promise.resolve(statusResult);
+      }
+      if (method === "providers.guided") {
+        guidedCalls.push(params);
+        if (guidedResponse === "throw") {
+          return Promise.reject(new Error("transient"));
+        }
+        return Promise.resolve(guidedResponse);
+      }
+      if (method === "providers.complete") {
+        completeCalls.push(params);
+        return Promise.resolve(null);
+      }
+      return Promise.resolve(null);
+    },
+  });
+  const controls = createProviderControls(
+    rpc,
+    createState,
+    { instance: "test" },
+    { externalTools: true },
+  );
+  const signIn = controls.signIn(
+    { integrationID: "fixture-agent" },
+    () => onChanged(),
+    "Fixture Agent",
+  );
+  try {
+    // First attempt: starting -> ready -> optimistic submitting -> complete.
+    const completed = Promise.withResolvers<void>();
+    onChanged = () => {
+      if (signIn.state.phase === "complete") completed.resolve();
+    };
+    await signIn.connect({ kind: "tool", toolID: "fixture-tool" });
+    await Promise.resolve();
+    await Promise.resolve();
+    assertEquals(signIn.state.phase, "waiting");
+    assertEquals(signIn.state.guided, {
+      kind: "ready",
+      url: authUrl,
+      inputKind: "code",
+    });
+    assertEquals(guidedCalls, [{ id: "guided-attempt-1" }]);
+
+    // Complete optimistically transitions guided to submitting.
+    await signIn.complete("my-code");
+    assertEquals(completeCalls, [{ id: "guided-attempt-1", code: "my-code" }]);
+    assertEquals(signIn.state.guided, {
+      kind: "submitting",
+      url: authUrl,
+      inputKind: "code",
+    });
+
+    // Transient guided error does not disturb state; completion clears guided.
+    guidedResponse = "throw";
+    statusResult = "complete";
+    await completed.promise;
+    assertEquals(signIn.state.phase, "complete");
+    assertEquals(signIn.state.guided, undefined);
+
+    // Second attempt: failure reveals terminal by setting guided to interactive.
+    const failed = Promise.withResolvers<void>();
+    onChanged = () => {
+      if (signIn.state.phase === "failed") failed.resolve();
+    };
+    statusResult = "failed";
+    guidedResponse = { kind: "starting" };
+    await signIn.connect({ kind: "tool", toolID: "fixture-tool" });
+    await failed.promise;
+    assertEquals(signIn.state.phase, "failed");
+    assertEquals(signIn.state.guided, { kind: "interactive" });
   } finally {
     signIn.dispose();
   }
