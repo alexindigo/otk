@@ -113,6 +113,7 @@ export interface ComposerFacts extends SessionActivity {
   /** False when the draft cannot enter the durable Prompt Ledger offline
    * (e.g. a pending draft session without a server ID, or a slash command). */
   ledgerAdmittable?: boolean;
+  sendingUnavailable?: string;
   supported: boolean;
   stopSupported: boolean;
   content: boolean;
@@ -179,7 +180,7 @@ export function composerAction(
   if (facts.local && !blocked) return verdict("send");
   return verdict(
     kind,
-    blocked ??
+    blocked ?? facts.sendingUnavailable ??
       (!canAdmitToPromptLedger(facts)
         ? kind === "send" ? "Reconnecting - message kept" : "Reconnect to send"
         : !facts.supported

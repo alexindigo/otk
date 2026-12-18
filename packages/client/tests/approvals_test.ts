@@ -2,7 +2,7 @@
 import { standardPermissionOptions } from "../../../tests/fixtures/permission-options.ts";
 import { assert, assertEquals } from "@std/assert";
 import { createApprovals, type InboxRpc } from "@otk/client";
-import { approvalPolicy } from "../approvals.ts";
+import { approvalPolicy, draftApprovalPolicy } from "../approvals.ts";
 import type { RequestOptions } from "../requests.ts";
 import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 import type {
@@ -47,6 +47,63 @@ const enabledBy = (id: string) => ({
   id,
   scope: "session" as const,
   enabled: true,
+});
+
+Deno.test("a draft can explicitly ask or accept while its project policy is unresolved", () => {
+  const preview = {
+    tag: "ready",
+    value: {
+      ready: false,
+      effective: false,
+      projectEnabled: null,
+      unresolved: "The native project is unavailable.",
+    },
+  } as const;
+  assertEquals(draftApprovalPolicy(preview), {
+    ready: false,
+    on: false,
+    selected: null,
+    unresolved: "The native project is unavailable.",
+  });
+  for (const choice of [true, false]) {
+    assertEquals(draftApprovalPolicy(preview, choice), {
+      ready: true,
+      on: choice,
+      selected: choice,
+    });
+  }
+});
+
+Deno.test("a placement receipt supplies policy until the scoped publication and cannot overwrite it", () => {
+  const model = createApprovals({
+    call: () => Promise.reject(new Error("Unexpected policy request")),
+  }, () => undefined);
+  try {
+    assert(
+      "adoptCreatedPolicy" in model &&
+        typeof model.adoptCreatedPolicy === "function",
+    );
+    const receipt = { selected: true, effective: true, projectEnabled: null };
+    model.adoptCreatedPolicy("created", receipt);
+    assertEquals(model.policy("created"), { on: true, selected: true });
+    model.receive({
+      t: "approvals",
+      approvals: { enabled: [], revision: 1, decisions: {} },
+    });
+    assertEquals(model.policy("created"), { on: true, selected: true });
+    model.receive({
+      t: "approvals",
+      approvals: {
+        enabled: [],
+        revision: 2,
+        decisions: { created: { ...enabledBy("created"), enabled: false } },
+      },
+    });
+    model.adoptCreatedPolicy("created", receipt);
+    assertEquals(model.policy("created"), { on: false, selected: false });
+  } finally {
+    model.stop();
+  }
 });
 
 Deno.test("approval resource follows authoritative policy, coalesces activity and rejects stale reads and RPC acknowledgements", async () => {

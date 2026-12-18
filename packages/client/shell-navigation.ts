@@ -273,6 +273,7 @@ export interface ShellNavigation {
     options?: { slot?: string; mode?: "push" | "replace" },
   ): PendingTaskMember;
   renameDraft(draftID: string, name: string): boolean;
+  setDraftPermissionAuto(draftID: string, choice: boolean | null): void;
   discardDraft(draftID: string): Promise<boolean>;
   sendDraft(
     draftID: string,
@@ -892,7 +893,10 @@ export function createShellNavigation(o: {
         pending.row.target.sidecarId,
         pending.row.id,
       );
-      if (draftHasInput(o.drafts.current(draftKey))) continue;
+      if (
+        typeof pending.row.permissionAuto === "boolean" ||
+        draftHasInput(o.drafts.current(draftKey))
+      ) continue;
       creations.delete(key);
       taskNavigation.waiting(pending.row.target);
       o.drafts.drop(draftKey);
@@ -1989,6 +1993,13 @@ export function createShellNavigation(o: {
     return true;
   }
 
+  function setDraftPermissionAuto(draftID: string, choice: boolean | null) {
+    const pending = findDraftByID(draftID);
+    if (!pending || pending.row.phase !== "draft") return;
+    pending.row = { ...pending.row, permissionAuto: choice ?? undefined };
+    taskNavigation.waiting(pending.row.target, pending.row);
+  }
+
   async function discardDraft(draftID: string): Promise<boolean> {
     const pending = findDraftByID(draftID);
     if (!pending) return false;
@@ -2082,6 +2093,7 @@ export function createShellNavigation(o: {
       target,
       slot,
       correlationKey: pending.row.correlationKey ?? draftID,
+      permissionAuto: pending.row.permissionAuto,
       execution: execution
         ? { desired: execution.desired, running: profile?.status === "running" }
         : undefined,
@@ -2089,8 +2101,15 @@ export function createShellNavigation(o: {
       containerSlots,
     });
     if (!built.ok) {
-      pending.row = { ...pending.row, phase: "failed", reason: built.reason };
-      taskNavigation.waiting(target, pending.row);
+      o.reportOperation?.(
+        operationNotice("warning", "Prompt not sent", {
+          facts: {
+            actionLabel: "Sending prompt",
+            target: { sidecarId, directory, label: "New session" },
+            reason: built.reason,
+          },
+        }),
+      );
       return undefined;
     }
     const at = revision;
@@ -2142,6 +2161,12 @@ export function createShellNavigation(o: {
         return undefined;
       }
       const created = result.session;
+      if (result.approval) {
+        resources.approvals(sidecarId).adoptCreatedPolicy(
+          created.id,
+          result.approval,
+        );
+      }
       const selection: Selection = { sidecarId, sessionID: created.id };
       const targetSessionKey = sessionKey(sidecarId, created.id);
       o.drafts.rehome?.(draftKey, targetSessionKey);
@@ -2761,6 +2786,7 @@ export function createShellNavigation(o: {
     renameDraft,
     discardDraft,
     sendDraft,
+    setDraftPermissionAuto,
     scopeKeyFor(selection: Selection): string {
       const key = sessionKey(selection.sidecarId, selection.sessionID);
       return adoptedScopeKeys.get(key) ?? key;

@@ -1,0 +1,10 @@
+{
+  "issue": "Unified composer parity: draft permissions and first-keystroke layout",
+  "frames": {
+    "cta-retry-execution@1280": {
+      "composer-frame": {
+        "expect": "The shared permissions shield leads the draft settings row while the failed execution notice and retained prompt remain in place."
+      }
+    }
+  }
+}

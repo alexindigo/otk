@@ -180,8 +180,8 @@ export default function SessionView(props: {
   isDraft?: boolean;
   waitingExecution?: boolean;
   waitingNotice?: Element;
-  draftNotice?: Element;
-  sendingUnavailable?: boolean;
+  discardDraft?: import("@otk/client").ActionControl;
+  sendingUnavailable?: string;
   /** Whether normal prompts can enter the durable Prompt Ledger while reconnecting. */
   canEnqueue?: boolean;
 }): Element {
@@ -1515,13 +1515,10 @@ export default function SessionView(props: {
               hasDraft={draftHasInput(props.draft)}
               hideDestination={props.waitingExecution}
               frameNotice={props.waitingNotice}
+              discardDraft={props.discardDraft}
               focusNotice={() => noticeControl?.focus()}
               suspended={props.composerSuspended}
-              notice={noticed()
-                ? composerNotice
-                : props.draftNotice
-                ? () => props.draftNotice!
-                : undefined}
+              notice={noticed() ? composerNotice : undefined}
               takeoverNotice={noticed() || !!failures().takeoverFeedback
                 ? takeoverNotice
                 : undefined}

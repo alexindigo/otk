@@ -3,11 +3,14 @@ import {
   type ClientSession,
   type ClientTabs,
   type Draft,
+  draftApprovalPolicy,
   type DraftCatalogBorrower,
   type DraftOfferCapabilities,
   draftOfferIssues,
+  loadHistory,
   type PendingTaskMember,
   placeDraftInstances,
+  type ProjectSelection,
   type Selection,
   type ServerResources,
   type SessionActions,
@@ -85,6 +88,11 @@ export function createConversationPorts(o: {
   session: ClientSession;
   guard: { mark(owner: string, dirty: boolean, input?: string): void };
   prefs(): Preferences;
+  choosePermissionAuto(
+    target: Selection,
+    choice: boolean | null,
+  ): Promise<void>;
+  setDraftPermissionAuto(id: string, choice: boolean | null): void;
   liveClock?: SessionPorts["liveClock"];
   tabs?(): ClientTabs | undefined;
   mountDraftImageComposer?: SessionPorts["mountDraftImageComposer"];
@@ -107,6 +115,7 @@ export function createConversationPorts(o: {
       liveClock: o.liveClock,
       mountDraftImageComposer: o.mountDraftImageComposer,
       prefs: o.prefs,
+      choosePermissionAuto: o.choosePermissionAuto,
       tabs: o.tabs,
     });
   });
@@ -141,6 +150,42 @@ export function createConversationPorts(o: {
     const slot = activeSlot();
     if (!info || !slot) return undefined;
     return info.connected.find((inst) => slotOf(inst) === slot);
+  });
+
+  const preview = o.resources.permissionPreview(() => {
+    const waiting = o.liveWaiting();
+    if (!waiting || o.liveTarget()) return;
+    const { sidecarId, directory } = waiting.target;
+    const execution = o.resources.projectExecutionTarget(waiting.target);
+    return {
+      sidecarId,
+      directory,
+      instance: activeInstance()?.id,
+      slot: activeSlot(),
+      place: execution?.targetProfile ?? execution?.desired.mode,
+    };
+  });
+  createEffect(preview.connection, preview.resource.connect);
+  onCleanup(preview.resource.dispose);
+
+  const draftFrecencyTarget = createMemo((previous?: ProjectSelection) => {
+    if (livePorts()?.frecencyCatalog) return;
+    const target = o.liveWaiting()?.target;
+    if (!target) return o.liveTarget() ? previous : undefined;
+    const { sidecarId, directory } = target;
+    return previous?.sidecarId === sidecarId && previous.directory === directory
+      ? previous
+      : { sidecarId, directory };
+  });
+  const draftFrecency = createMemo(() => {
+    const target = draftFrecencyTarget();
+    if (!target) return;
+    const lease = o.resources.frecencyCatalog(
+      target.sidecarId,
+      target.directory,
+    );
+    onCleanup(lease.release);
+    return lease;
   });
 
   const ensureBorrower = () => {
@@ -252,6 +297,9 @@ export function createConversationPorts(o: {
     supports(capability: CapabilityName) {
       const live = livePorts();
       if (live) return live.supports(capability);
+      if (capability === "history") {
+        return o.resources.anyAdvertised(capability);
+      }
       if (capability === "prompt") return true;
       if (capability === "models") return slottedModels().length > 0;
       const inst = activeInstance();
@@ -297,13 +345,25 @@ export function createConversationPorts(o: {
     slottedModels,
     activeSlot,
     get frecencyCatalog() {
-      return livePorts()?.frecencyCatalog;
+      return livePorts()?.frecencyCatalog ?? draftFrecency();
     },
-    get approvals() {
-      return livePorts()?.approvals;
+    get bumpFrecency() {
+      return livePorts()?.bumpFrecency;
     },
-    get approvalTarget() {
-      return livePorts()?.approvalTarget;
+    permissionPolicy() {
+      const live = livePorts();
+      if (live) return live.permissionPolicy?.();
+      const waiting = o.liveWaiting();
+      if (!waiting) return;
+      return {
+        ...draftApprovalPolicy(preview.resource.state, waiting.permissionAuto),
+        scope: "this new session and its helpers",
+        readOnly: waiting.phase !== "draft",
+        onChoose(choice) {
+          o.setDraftPermissionAuto(waiting.id, choice);
+          return Promise.resolve();
+        },
+      };
     },
     get feedback() {
       return livePorts()?.feedback;
@@ -443,7 +503,7 @@ export function createConversationPorts(o: {
     },
     history() {
       const live = livePorts();
-      return live ? live.history() : Promise.resolve([]);
+      return live ? live.history() : loadHistory(o.resources.historySources());
     },
     attachments(parts) {
       const live = livePorts();

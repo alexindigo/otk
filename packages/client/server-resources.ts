@@ -17,6 +17,7 @@ import type {
   AdapterSetting,
   CapabilityName,
   IndexEntry,
+  PermissionPreview,
   Preferences,
   ProjectEditTarget,
   ProjectLocation,
@@ -109,6 +110,11 @@ import {
 import type { DirectoryCatalogLease } from "./directory-catalogs.ts";
 import type { FrecencyCatalogLease } from "./frecency-catalogs.ts";
 import { createServerCatalogs } from "./server-catalogs.ts";
+import {
+  type CatalogConnection,
+  type CatalogOwner,
+  createCatalogResource,
+} from "./catalog-resource.ts";
 import { createSessionLists } from "./session-lists.ts";
 import type { CollectionState, ReadState } from "./collection-state.ts";
 import { createProjectOrder, orderProjectRows } from "./project-order.ts";
@@ -301,6 +307,18 @@ export interface ServerResources {
   ): import("@otk/protocol").ExecutionState | undefined;
   fileFacts(id: string): FileFacts;
   frecencyCatalog(id: string, directory: string): FrecencyCatalogLease;
+  permissionPreview(
+    target: () =>
+      | (ProjectSelection & {
+        instance?: string;
+        slot?: string;
+        place?: string;
+      })
+      | undefined,
+  ): {
+    connection(): CatalogConnection;
+    resource: CatalogOwner<PermissionPreview>;
+  };
   approvals(id: string): ApprovalModel;
   tabs(project: ProjectSelection): ClientTabs;
   bindTaskNavigation?(
@@ -2589,6 +2607,44 @@ export function createServerResources(o: {
     frecencyCatalog: (id, directory) => {
       live();
       return catalogs.frecencyOwner(id).acquire(directory);
+    },
+    permissionPreview(target) {
+      live();
+      function connection(): CatalogConnection {
+        const place = target();
+        if (!place) {
+          return { key: undefined, connected: false, available: false };
+        }
+        const { sidecarId } = place;
+        const snapshot = approvals(sidecarId).state.snapshot;
+        return {
+          key: JSON.stringify([
+            place,
+            server(sidecarId)?.connectionVersion,
+            snapshot.revision,
+            snapshot.projectRevision,
+          ]),
+          connected: connected(sidecarId),
+          available: true,
+        };
+      }
+      const resource = createCatalogResource({
+        connection,
+        factory,
+        load(signal) {
+          const place = target();
+          if (!place) {
+            return Promise.reject(new Error("The draft is no longer open"));
+          }
+          const { sidecarId, directory, instance } = place;
+          return sidecars.connection(sidecarId).rpc.call(
+            "permission.preview",
+            { directory, instance },
+            { signal, presentation: "background" },
+          );
+        },
+      });
+      return { connection, resource };
     },
     approvals,
     forms: (id) => requests(id).forms(),

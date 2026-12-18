@@ -73,6 +73,7 @@ export function buildDraftCreateParams(input: {
   target: CreateSessionIntent;
   slot?: string;
   correlationKey?: string;
+  permissionAuto?: boolean;
   execution?: {
     desired: import("@otk/protocol").DesiredExecution;
     running?: boolean;
@@ -80,8 +81,16 @@ export function buildDraftCreateParams(input: {
   hostSlots?: readonly string[];
   containerSlots?: readonly string[];
 }): DraftCreateParamsResult {
-  const { target, slot, correlationKey, execution, hostSlots, containerSlots } =
-    input;
+  const {
+    target,
+    slot,
+    correlationKey,
+    permissionAuto,
+    execution,
+    hostSlots,
+    containerSlots,
+  } = input;
+  const choice = typeof permissionAuto === "boolean" ? { permissionAuto } : {};
   const destination:
     | { taskID: string }
     | { directory: string; name?: string } = target.kind === "task"
@@ -109,6 +118,7 @@ export function buildDraftCreateParams(input: {
         ...(!running ? { waitFor: execution.desired } : {}),
         ...(slot !== undefined ? { slot } : {}),
         ...(correlationKey !== undefined ? { correlationKey } : {}),
+        ...choice,
       },
     };
   }
@@ -130,6 +140,7 @@ export function buildDraftCreateParams(input: {
       ...destination,
       ...(slot !== undefined ? { slot } : {}),
       ...(correlationKey !== undefined ? { correlationKey } : {}),
+      ...choice,
     },
   };
 }
@@ -166,6 +177,8 @@ export interface PendingTaskMember {
   name?: string;
   /** Selected adapter slot kind (never a raw instanceID). */
   slot?: string;
+  /** A local draft choice; absence uses the native project's setting. */
+  permissionAuto?: boolean;
   correlationKey?: string;
   requestRef?: string;
   messageID?: string;
