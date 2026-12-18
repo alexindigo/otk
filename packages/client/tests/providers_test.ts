@@ -132,7 +132,7 @@ Deno.test("sign out uses its pinned dialog and waits for the latest tools readba
   tools.dispose();
 });
 
-Deno.test("container sign-in completes by connecting after the source reports signed in", async () => {
+Deno.test("container sign-in uses single server attempt status polling with zero tool.refresh or second start", async () => {
   const external = {
     id: "claude-agent",
     name: "Claude Agent",
@@ -143,6 +143,7 @@ Deno.test("container sign-in completes by connecting after the source reports si
       source: {
         state: "sign-in-needed",
         description: "Claude Code in this container",
+        toolID: "fixture-tool",
         signIn: true,
       },
     }],
@@ -156,33 +157,39 @@ Deno.test("container sign-in completes by connecting after the source reports si
   } as const satisfies ProviderIntegration;
   const [method] = external.methods;
   const terminal = { id: "1", instance: "test", token: "fixture" };
-  const finishing = Promise.withResolvers<void>();
-  const confirmed = Promise.withResolvers<void>();
-  const changes = Promise.withResolvers<void>();
+  const completed = Promise.withResolvers<void>();
   const starts: unknown[] = [];
+  const toolRefreshes: unknown[] = [];
+  let statusCalls = 0;
+  let listCalls = 0;
   let signedIn = false;
   const rpc = new Rpc(() => {});
   Object.assign(rpc, {
-    start(name: string, params: { signIn?: boolean }) {
+    start(name: string, params: unknown) {
       if (name !== "providers.start") {
         return { result: Promise.resolve(null), release() {} };
       }
       starts.push(params);
-      if (params.signIn) {
-        return {
-          result: Promise.resolve({
-            id: "login",
-            info: { kind: "terminal", terminal },
-          }),
-          release() {},
-        };
-      }
-      finishing.resolve();
-      return { result: confirmed.promise, release() {} };
+      return {
+        result: Promise.resolve({
+          id: "login",
+          info: { kind: "terminal", terminal },
+        }),
+        release() {},
+      };
     },
-    call(name: string) {
-      return Promise.resolve(
-        name !== "providers.list" ? null : [{
+    call(name: string, params: unknown) {
+      if (name === "providers.tool.refresh") {
+        toolRefreshes.push(params);
+        return Promise.resolve(null);
+      }
+      if (name === "providers.status") {
+        statusCalls++;
+        return Promise.resolve(signedIn ? "complete" : "pending");
+      }
+      if (name === "providers.list") {
+        listCalls++;
+        return Promise.resolve([{
           ...external,
           methods: [{
             ...method,
@@ -191,25 +198,31 @@ Deno.test("container sign-in completes by connecting after the source reports si
               state: signedIn ? "signed-in" : "sign-in-needed",
             },
           }],
-        }],
-      );
+        }]);
+      }
+      return Promise.resolve(null);
     },
   });
-  const controls = createProviderControls(rpc, createState, {
-    instance: "test",
-  });
+  const controls = createProviderControls(
+    rpc,
+    createState,
+    { instance: "test" },
+    { externalTools: true },
+  );
   const list = controls.list({ directory: "/work" });
   const signIn = controls.signIn(
     { directory: "/work", integrationID: external.id },
     () => {
-      if (signIn.externalView(method)?.complete) changes.resolve();
+      void list.refresh(true).then(() => {
+        if (signIn.state.phase === "complete") completed.resolve();
+      });
     },
     external.name,
     { list, integration: external },
   );
   try {
     await list.refresh();
-    signIn.external(method.id);
+    assertEquals(listCalls, 1);
     const input = {
       kind: "external",
       integrationID: external.id,
@@ -217,18 +230,130 @@ Deno.test("container sign-in completes by connecting after the source reports si
       directory: "/work",
     } as const;
     await signIn.connect({ ...input, signIn: true });
-    const scope = { ...input, instance: "test" };
-    assertEquals(starts, [{ ...scope, signIn: true }]);
-    signedIn = true;
-    await finishing.promise;
-    assertEquals(starts, [{ ...scope, signIn: true }, {
-      ...scope,
-      answer: undefined,
-    }]);
+    assertEquals(signIn.state.phase, "waiting");
+    assertEquals(signIn.state.terminal, terminal);
+    // Zero list refresh on terminal open, zero tool.refresh polling, single providers.start.
+    assertEquals(listCalls, 1);
+    assertEquals(toolRefreshes, []);
+    assertEquals(starts, [{ ...input, instance: "test", signIn: true }]);
+    assertEquals(signIn.externalView(method)?.action, undefined);
     assertEquals(signIn.externalView(method)?.complete, false);
-    confirmed.resolve();
-    await changes.promise;
+
+    signedIn = true;
+    await completed.promise;
+    assertEquals(signIn.state.phase, "complete");
+    assertEquals(signIn.state.terminal, terminal);
     assertEquals(signIn.externalView(method)?.complete, true);
+    assertEquals(starts.length, 1);
+    assertEquals(toolRefreshes, []);
+    assert(statusCalls >= 1);
+  } finally {
+    signIn.dispose();
+    list.dispose();
+  }
+});
+
+Deno.test("failed terminal sign-in keeps exited terminal visible, refreshes list, and allows retry replacement", async () => {
+  const external = {
+    id: "fixture-agent",
+    name: "Fixture Agent",
+    methods: [{
+      kind: "external",
+      id: "fixture-login",
+      label: "Fixture CLI",
+      source: {
+        state: "signed-out",
+        description: "Fixture CLI in this container",
+        toolID: "fixture-tool",
+        signIn: true,
+      },
+    }],
+    connections: [],
+  } as const satisfies ProviderIntegration;
+  const [method] = external.methods;
+  const firstTerminal = { id: "1", instance: "test", token: "tok-1" };
+  const secondTerminal = { id: "2", instance: "test", token: "tok-2" };
+  let startCount = 0;
+  let changedCalls = 0;
+  const failed = Promise.withResolvers<void>();
+  const rpc = new Rpc(() => {});
+  Object.assign(rpc, {
+    start(name: string) {
+      if (name !== "providers.start") {
+        return { result: Promise.resolve(null), release() {} };
+      }
+      startCount++;
+      return {
+        result: Promise.resolve({
+          id: `login-${startCount}`,
+          info: {
+            kind: "terminal",
+            terminal: startCount === 1 ? firstTerminal : secondTerminal,
+          },
+        }),
+        release() {},
+      };
+    },
+    call(name: string) {
+      if (name === "providers.status") {
+        if (startCount === 1) {
+          return Promise.reject(
+            new RequestFailure({
+              code: "providers.attempt",
+              retry: "new-intent",
+              diagnosticID: "signin-failed",
+              diagnosticSource: "server",
+              facts: { reason: "Sign-in did not complete in the terminal." },
+            }),
+          );
+        }
+        return Promise.resolve("pending");
+      }
+      if (name === "providers.list") return Promise.resolve([external]);
+      return Promise.resolve(null);
+    },
+  });
+  const controls = createProviderControls(
+    rpc,
+    createState,
+    { instance: "test" },
+    { externalTools: true },
+  );
+  const list = controls.list({ directory: "/work" });
+  const signIn = controls.signIn(
+    { directory: "/work", integrationID: external.id },
+    () => {
+      changedCalls++;
+      if (signIn.state.phase === "failed") failed.resolve();
+    },
+    external.name,
+    { list, integration: external },
+  );
+  try {
+    await list.refresh();
+    await signIn.connect({
+      kind: "external",
+      integrationID: external.id,
+      methodID: method.id,
+      directory: "/work",
+      signIn: true,
+    });
+    await failed.promise;
+    assertEquals(signIn.state.phase, "failed");
+    assertEquals(signIn.state.terminal, firstTerminal);
+    assertEquals(changedCalls, 1);
+    assertEquals(signIn.externalView(method)?.action, "Sign in");
+
+    await signIn.connect({
+      kind: "external",
+      integrationID: external.id,
+      methodID: method.id,
+      directory: "/work",
+      signIn: true,
+    });
+    assertEquals(startCount, 2);
+    assertEquals(signIn.state.phase, "waiting");
+    assertEquals(signIn.state.terminal, secondTerminal);
   } finally {
     signIn.dispose();
     list.dispose();

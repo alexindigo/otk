@@ -3,6 +3,7 @@ import { isAbsolute, join } from "@std/path";
 import type { SignInTerminal, SignInTerminalLaunch } from "@otk/protocol";
 import { embeddedPtyBinary, resolvePtyBinary } from "./binary.ts";
 import {
+  type DaemonConnection,
   DaemonNotSentError,
   DaemonResponseError,
   PtyDaemon,
@@ -60,6 +61,10 @@ export interface TerminalHostOptions {
 export function signInTerminalGroup(instance: string, token: string): string {
   return `otk-sign-in:${JSON.stringify([instance, token])}`;
 }
+
+export type SignInExitOutcome =
+  | { reason: "exited"; exitCode: number | null }
+  | { reason: "disconnected" | "closed"; exitCode: null };
 
 interface SignInLease {
   terminal: SignInTerminal;
@@ -285,6 +290,81 @@ export class TerminalHost {
       lease?.daemon === daemon && lease?.terminal.id === terminal.id &&
       lease.terminal.instance === terminal.instance && lease.current()
     ) return signInTerminalGroup(terminal.instance, terminal.token);
+  }
+  async waitSignInExit(
+    terminal: SignInTerminal,
+    signal: AbortSignal,
+  ): Promise<SignInExitOutcome> {
+    const lease = this.#signIns.get(terminal.token);
+    if (!lease || lease.terminal !== terminal || !lease.daemon.alive) {
+      return { reason: "disconnected", exitCode: null };
+    }
+    if (signal.aborted) return { reason: "closed", exitCode: null };
+    let conn: DaemonConnection;
+    try {
+      conn = await lease.daemon.subscribe({
+        op: "subscribe",
+        id: Number(terminal.id),
+        offset: 0n,
+        attachment_id: `signin-exit-${crypto.randomUUID()}`,
+        role: "observer",
+        takeover: false,
+      }, signal);
+    } catch {
+      return signal.aborted
+        ? { reason: "closed", exitCode: null }
+        : { reason: "disconnected", exitCode: null };
+    }
+    const release = () => lease.daemon.release(conn);
+    signal.addEventListener("abort", release, { once: true });
+    try {
+      if (signal.aborted) return { reason: "closed", exitCode: null };
+      const first = await conn.next();
+      if (first === null) {
+        return signal.aborted
+          ? { reason: "closed", exitCode: null }
+          : { reason: "disconnected", exitCode: null };
+      }
+      if (first.kind === "json") {
+        if (first.value.type === "error") {
+          return { reason: "disconnected", exitCode: null };
+        }
+        if (
+          first.value.type === "attached" &&
+          first.value.process.lifecycle.status === "exited"
+        ) {
+          return {
+            reason: "exited",
+            exitCode: first.value.process.lifecycle.exit_code,
+          };
+        }
+        if (first.value.type === "exited") {
+          return { reason: "exited", exitCode: first.value.exit_code };
+        }
+      }
+      while (!signal.aborted) {
+        const frame = await conn.next();
+        if (frame === null) {
+          return signal.aborted
+            ? { reason: "closed", exitCode: null }
+            : { reason: "disconnected", exitCode: null };
+        }
+        if (frame.kind === "json" && frame.value.type === "exited") {
+          return { reason: "exited", exitCode: frame.value.exit_code };
+        }
+        if (frame.kind === "json" && frame.value.type === "error") {
+          return { reason: "disconnected", exitCode: null };
+        }
+      }
+      return { reason: "closed", exitCode: null };
+    } catch {
+      return signal.aborted
+        ? { reason: "closed", exitCode: null }
+        : { reason: "disconnected", exitCode: null };
+    } finally {
+      signal.removeEventListener("abort", release);
+      lease.daemon.release(conn);
+    }
   }
   async closeSignIn(terminal: SignInTerminal): Promise<void> {
     const lease = this.#signIns.get(terminal.token);
