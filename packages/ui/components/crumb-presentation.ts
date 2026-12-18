@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { CrumbRowItem } from "@otk/client";
+import { type CrumbRowItem, lampRunning } from "@otk/client";
 import { location } from "./selection.ts";
 import type { LightState } from "./status-light.ts";
 import type { TitleFieldData } from "./TitleEditor.tsx";
@@ -54,6 +54,7 @@ export function crumbPresentation(
       "data-crumb-path": session && String(session.activePath),
     },
     light: measure ? "none" as const : item.light,
+    running: measure ? false : lampRunning(item.lamp),
     dependencies: measure ? undefined : item.dependencies,
     retryLabel: measure ? undefined : item.retryLabel,
     waitingLight: waiting?.phase === "failed"

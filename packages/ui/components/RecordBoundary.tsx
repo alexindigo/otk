@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { boundaryActivity, type BoundaryView, lamp } from "@otk/client";
+import {
+  boundaryActivity,
+  type BoundaryView,
+  lamp,
+  lampRunning,
+} from "@otk/client";
 import { entityKey, type Preferences } from "@otk/protocol";
 import { createMemo, Show } from "solid-js";
 import { useContentIdentity } from "../features/transcript-context.tsx";
@@ -62,6 +67,13 @@ export default function RecordBoundary(props: {
         <StatusLight
           small
           state={lamp(
+            session?.entities?.(),
+            entityKey(
+              "session",
+              identity.sessionID ?? session?.sessionID() ?? "",
+            ),
+          )}
+          running={lampRunning(
             session?.entities?.(),
             entityKey(
               "session",

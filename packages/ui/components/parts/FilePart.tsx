@@ -17,6 +17,7 @@ import {
   type DraftImages,
   type ImageRead,
   lamp,
+  lampRunning,
   messageImageSource,
 } from "@otk/client";
 import AddImageToPrompt from "../AddImageToPrompt.tsx";
@@ -87,7 +88,11 @@ function ImageDialogBody(props: { input: ImageDialogInput }) {
         {(context) => (
           <div class="otk-image-dialog-context">
             <strong>
-              <StatusLight state={lamp(context().lamp)} small />
+              <StatusLight
+                state={lamp(context().lamp)}
+                running={lampRunning(context().lamp)}
+                small
+              />
               {context().title}
             </strong>
             <span>

@@ -35,6 +35,7 @@ export type HelperDisposition = "running" | "needsYou" | "finished" | "opened";
 export type ComposerLinkState = "none" | "idle" | "running";
 export interface EntityLamp {
   state: ProjectStatus;
+  working?: boolean;
 }
 export interface TaskHelpers {
   counts: Record<Exclude<HelperDisposition, "opened">, number> & {

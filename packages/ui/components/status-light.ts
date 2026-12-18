@@ -16,10 +16,22 @@ export const LIGHT_STATES = {
 } as const;
 export type LightState = keyof typeof LIGHT_STATES;
 const absent = createEntityStateStore({ read: () => undefined });
-export function lightDescription(state: LightState, dependencies = 0): string {
-  return state === "dependencies"
+/** Non-green lamps render a spinning activity ring while work runs underneath. */
+export function showRunningRing(
+  state: LightState,
+  running?: boolean,
+): boolean {
+  return Boolean(running) && state !== "working";
+}
+export function lightDescription(
+  state: LightState,
+  dependencies = 0,
+  running = false,
+): string {
+  const base = state === "dependencies"
     ? `${LIGHT_STATES.dependencies.label} (${dependencies})`
     : LIGHT_STATES[state].label;
+  return showRunningRing(state, running) ? `${base}, work running` : base;
 }
 /** Lamps render the entity owner; metadata is never a fallback. */
 export function sessionLight(

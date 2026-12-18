@@ -204,6 +204,14 @@ export function presentedEntity(
   };
 }
 
+/** Authoritative running-work signal from one published EntityState. */
+export function entityWorking(entry: EntityState | undefined): boolean {
+  if (!entry) return false;
+  return entry.counts.working > 0 ||
+    entry.liveWork === true ||
+    (entry.evidence?.descendants.working ?? 0) > 0;
+}
+
 /** Read a published lamp from the replica or from one of its scoped rosters. */
 export function lamp(publication: EntityLamp | undefined): ProjectStatus;
 export function lamp(
@@ -215,6 +223,21 @@ export function lamp(
   key?: string,
 ): ProjectStatus {
   return source && "state" in source ? source.state : entityState(source, key);
+}
+
+/** Read whether work is still running underneath a published lamp or entity. */
+export function lampRunning(publication: EntityLamp | undefined): boolean;
+export function lampRunning(
+  store: EntityStateStore | undefined,
+  key: string | undefined,
+): boolean;
+export function lampRunning(
+  source: EntityStateStore | EntityLamp | undefined,
+  key?: string,
+): boolean {
+  if (!source) return false;
+  if ("state" in source) return source.working === true;
+  return !source.isStale && !!key && entityWorking(source.get(key));
 }
 
 export function permissionVisible(
@@ -238,7 +261,9 @@ export function combinedLamp(
   store: EntityStateStore,
   keys: readonly string[],
 ): EntityLamp {
-  return { state: rollupStatus(...keys.map((key) => lamp(store, key))) };
+  const state = rollupStatus(...keys.map((key) => lamp(store, key)));
+  const working = keys.some((key) => lampRunning(store, key));
+  return working ? { state, working: true } : { state };
 }
 
 /** D92 ranks visible families by their published state, then activity time. */

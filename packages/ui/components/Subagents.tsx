@@ -16,6 +16,7 @@ import {
   helperCountsLabel,
   helperRoster,
   lamp,
+  lampRunning,
   type LiveWorkOwner,
   taskHelpersState,
   unknownTime,
@@ -177,6 +178,7 @@ export default function Subagents(
                     <StatusLight
                       small
                       state={lamp(group().lamp)}
+                      running={lampRunning(group().lamp)}
                     />
                     {group().title} {group().count}
                   </ChromeMeta>
@@ -214,6 +216,7 @@ export default function Subagents(
                               <StatusLight
                                 small
                                 state={lamp(group().lamp)}
+                                running={lampRunning(entities(), key)}
                               />
                               <span
                                 class="otk-control-label"

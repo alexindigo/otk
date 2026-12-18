@@ -17,6 +17,7 @@ import {
   type ImageRead,
   imageWho,
   lamp,
+  lampRunning,
   type TaskImages as TaskImagesOwner,
 } from "@otk/client";
 import type { TaskImageItem } from "@otk/protocol";
@@ -199,7 +200,11 @@ export default function TaskImages(props: {
             <section class="otk-task-image-group" aria-label={group().title}>
               <Show when={props.multipleMembers}>
                 <header>
-                  <StatusLight state={lamp(group().lamp)} small />
+                  <StatusLight
+                    state={lamp(group().lamp)}
+                    running={lampRunning(group().lamp)}
+                    small
+                  />
                   <strong>{group().title}</strong>
                   <span class="otk-task-image-count">
                     {group().count} {group().count === 1 ? "image" : "images"}

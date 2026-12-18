@@ -7,7 +7,11 @@ import {
   type SessionHierarchyNode,
   type TaskRecord,
 } from "@otk/protocol";
-import { type EntityStateStore, sessionEvidence } from "./entity-state.ts";
+import {
+  type EntityStateStore,
+  entityWorking,
+  sessionEvidence,
+} from "./entity-state.ts";
 import type { OpenedMark } from "./inbox.ts";
 import type { ProjectSelection } from "./project-navigation.ts";
 import { equalRecordContent, reconcileKeyed } from "./reconcile-keyed.ts";
@@ -274,10 +278,12 @@ export function createTaskNavigation(
       // Retain last-known attention for fitting across a disconnected gap;
       // do not paint a live lamp while the replica is stale.
       const entity = entities?.get(entityKey("session", id));
+      const state = stale ? "none" : entity?.state ?? "none";
+      const working = !stale && entityWorking(entity);
       return {
         id,
         title: sessionTitle(id, entry(id)?.title),
-        lamp: { state: stale ? "none" : entity?.state ?? "none" },
+        lamp: working ? { state, working: true } : { state },
         dependencies: stale ? undefined : entity?.dependencies,
         required: entityRequiresVisibility(entity),
       };
