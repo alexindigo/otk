@@ -178,7 +178,6 @@ export function legacyReportBinding(
             core.holdTranscript?.(id, held);
           },
         }),
-        legacyPackets: true,
         sink,
         startGeneration: function startGeneration() {
           return generation;
@@ -206,7 +205,6 @@ export function legacyReportBinding(
         await owner?.stopTranscript();
         options.publication.stop();
         options.publication.resetClock();
-        owner?.dispose();
         demand.clear();
         bridge = undefined;
         worker = undefined;

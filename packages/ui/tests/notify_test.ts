@@ -9,6 +9,7 @@ import {
   type EntryChanges,
   NotificationHub,
   operationFailure,
+  RequestFailure,
   SidecarConnection,
 } from "@otk/client";
 import {

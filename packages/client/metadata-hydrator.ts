@@ -37,6 +37,7 @@ export interface HydrationPlanInput {
   attemptedTasks?: ReadonlyMap<string, string>;
   /** Task version whose complete list an inbox snapshot already delivered. */
   deliveredTaskVersion?: (directory: string) => number | undefined;
+  sessionsAuthBlocked?: boolean;
   inFlightKey?: string;
 }
 

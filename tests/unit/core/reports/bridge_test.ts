@@ -552,6 +552,39 @@ Deno.test("keyed repair Retry publishes the full unfinished replacement before r
         };
       }),
     );
+    bridge.transcript({
+      ...scope,
+      ended: [{ message: prefix.id, part: "missing" }],
+    });
+    const ended = ops.at(-1);
+    assert(ended?.op === "part.upsert" && ended.part.kind === "text");
+    assertEquals(ended.part.blocks, markdown(repaired.parts[1].text!));
+
+    // The previous read releases the slot in its finally continuation.
+    for (let turn = 0; turn < 4; turn++) await Promise.resolve();
+    bridge.sessions({
+      stream,
+      activity: [{ session, state: "ended", reply: prefix.id }],
+    });
+    assertEquals(reads.length, 3);
+    settle.resolve({ ...repaired, time: { created: 1, completed: 2 } });
+    await settle.promise;
+    assertEquals(ops.at(-1), {
+      op: "stream.recovery",
+      ...recovery,
+      generation: 3,
+      state: "ready",
+    });
+    assertEquals(bridge.recovery(session), []);
+  } finally {
+    first.resolve(repaired);
+    retry.resolve(repaired);
+    settle.resolve(repaired);
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
 Deno.test("keyed repair publishes whole lines and keeps the raw tail until end", async function testRepairLineBatching() {
   const text = "Complete line\nHeld tail";
   const repair = Promise.withResolvers<MessageFact>();

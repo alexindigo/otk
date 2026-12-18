@@ -80,9 +80,10 @@ export interface DigestProviderConfigs {
 }
 export type DigestNativeConfig =
   DigestProviderConfigs[keyof DigestProviderConfigs];
+type ProviderDigestSink = OpencodeV1DigestSink;
 export type WorkerDigestSink =
   & DigestSink
-  & Partial<Pick<OpencodeV1DigestSink, "coverTranscript">>
+  & Partial<Pick<ProviderDigestSink, "coverTranscript">>
   & Pick<
     NativeReader,
     | "readerInventory"
@@ -93,7 +94,7 @@ export type WorkerDigestSink =
     | "readContract"
   >
   & Pick<
-    OpencodeV1DigestSink,
+    ProviderDigestSink,
     | "readers"
     | "connection"
     | "projects"

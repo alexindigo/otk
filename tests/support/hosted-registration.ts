@@ -43,8 +43,9 @@ export function hostedFixture<
     environment?: ContractHostOptions["environment"];
     nativeDbPath?: string;
     externalTools?: readonly ExternalToolRegistration[];
-    digest?: DigestPort;
+    digest?: DigestPort & ContractHostOptions["digest"];
     ownDigest?: boolean;
+    admission?: Context["admission"];
     adapterStorage?(): Context["storage"] & object;
     diagnostic?: (value: unknown) => void;
   },
@@ -107,9 +108,10 @@ export function hostedFixture<
         get catalogSnapshots() {
           return ports.catalogSnapshots;
         },
-        admission: digest?.admission
-          ? hostedAdmission(digest.admission.bind(digest))
-          : undefined,
+        admission: options.admission ??
+          (digest?.admission
+            ? hostedAdmission(digest.admission.bind(digest))
+            : undefined),
         log() {},
       });
     },

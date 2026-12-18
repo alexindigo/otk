@@ -626,13 +626,14 @@ export class PermissionFeature implements FrameSource {
           // effect needs the authoritative settlement inventory.
           const reconcile = refusedMissing.size &&
             native.capability.currentPermissions;
-          const rows = this.#reportedPermissions(root) ?? (reconcile
-            ? await reconcile(root, this.#controller.signal)
-            : await native.capability.listPermissions(
-              root,
-              this.#controller.signal,
-              true,
-            ));
+          const rows = this.#reportedPermissions(root) ??
+            (reconcile
+              ? await reconcile(root, this.#controller.signal)
+              : await native.capability.listPermissions(
+                root,
+                this.#controller.signal,
+                true,
+              ));
           if (
             this.#closed || generation !== this.#generation ||
             epoch !== native.epoch

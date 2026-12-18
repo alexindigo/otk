@@ -180,9 +180,8 @@ Deno.test("V2 reports native starts, append offsets and canonical ends through t
 });
 Deno.test("V2 report text survives a transport disconnect only for a viewed session", async function () {
   const reports: TranscriptReport[] = [];
-  const stream = "v2-native";
+  const stream = "v2-native" as import("@otk/contract").StreamID;
   const transcript = new Transcript({
-    publication: testPublication(),
     client() {
       throw new Error("Native read not expected");
     },
@@ -199,13 +198,9 @@ Deno.test("V2 report text survives a transport disconnect only for a viewed sess
         requests() {},
       },
     },
-    content(_session, op) {
-      throw new Error(`Unexpected legacy content ${op.op}`);
-    },
     diagnostic(error) {
       throw error;
     },
-    invalidated() {},
   });
   const unviewed = ids.encode("ses_unviewed");
   transcript.subscriptions(id, 1);
@@ -1025,9 +1020,8 @@ Deno.test("V2 helper hold snapshots the held session once and its release aborts
   } as unknown as V2Client;
   const reports: TranscriptReport[] = [];
   const snapshot = Promise.withResolvers<void>();
-  const stream = "v2-native";
+  const stream = "v2-native" as import("@otk/contract").StreamID;
   const t = new Transcript({
-    publication: testPublication(),
     client: () => client,
     policy,
     facts: () => Promise.resolve(factsFrom([], [])),
@@ -1046,8 +1040,6 @@ Deno.test("V2 helper hold snapshots the held session once and its release aborts
         requests() {},
       },
     },
-    content() {},
-    invalidated() {},
     diagnostic(error) {
       throw error;
     },
@@ -1872,9 +1864,8 @@ Deno.test("V2 reported step.ended without a live baseline reports activity ended
     service: { version: "2.2.6" },
     read: <T>(run: (api: unknown) => Promise<T>) => run(api),
   } as unknown as V2Client;
-  const stream = "v2-native";
+  const stream = "v2-native" as import("@otk/contract").StreamID;
   const t = new Transcript({
-    publication: testPublication(),
     client: () => client,
     policy,
     reports: {

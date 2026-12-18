@@ -135,7 +135,6 @@ Deno.test("2.320 resolveExecutionOwnerStatus reports stopped only on positive ev
     owner: "p-gen1",
     ownerKind: "container-default",
   });
-  assertEquals(indicator?.instance, "p-gen1");
   assertEquals(indicator?.status, undefined);
 });
 

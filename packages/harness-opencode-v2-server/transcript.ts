@@ -1419,7 +1419,7 @@ export class Transcript {
       input.before,
       signal,
       undefined,
-      "background",
+      "history",
     );
     const facts = await this.options.facts!(
       { ...input, messages: page.items.map((message) => message.id) },

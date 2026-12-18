@@ -2,7 +2,7 @@
 import { testPublication } from "../support/transcript-publication.ts";
 import { hostedFixture } from "../support/hosted-registration.ts";
 import { assertEquals } from "@std/assert";
-import { SessionIndex } from "@otk/harness";
+import { type DigestPort, SessionIndex } from "@otk/harness";
 import { registration } from "@otk/harness-opencode-v2-server";
 import type { SessionID } from "@otk/contract";
 import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
@@ -442,8 +442,7 @@ test("V1 terminal history publishes eligible ancestors before the child across s
       throw new Error(`Unexpected digest read: ${kind}`);
     },
   } as unknown as DigestPort;
-  const adapter = withTestReports(
-    OpencodeV1Adapter,
+  const adapter = new OpencodeV1Adapter(
     settings,
     testPublication(settings.messages),
     fetcher,
