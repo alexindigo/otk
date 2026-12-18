@@ -6,7 +6,9 @@ import type { WorkRun } from "../components/work-log.ts";
 import {
   formatTurnPathTiming,
   isTurnPathChainRow,
+  permissionStopDetail,
   permissionStopKind,
+  permissionStopTargets,
   projectIntervalStops,
   projectMilestoneStop,
   projectReplyTurnPath,
@@ -717,5 +719,300 @@ Deno.test("turnPathRowConnectionsByKey links interval rows by rowKey even when g
       replies,
     }),
     { connectAbove: false, connectBelow: false },
+  );
+});
+
+Deno.test("projectIntervalStops collapses consecutive identical permission stops and surfaces real granted details", () => {
+  const permReply = (
+    id: string,
+    created: number,
+    options: {
+      title?: string;
+      detail?: string;
+      stateKey?: string;
+      parameters?: { key: string; label: string; value: string }[];
+      source?: Extract<Part, { kind: "external" }>["source"];
+    } = {},
+  ): TranscriptReply => {
+    const stateKey = options.stateKey ?? "once";
+    const message: Message = {
+      id,
+      sessionID: "tstv1-s",
+      role: "context",
+      time: { created },
+      parts: [{
+        kind: "external",
+        id: `${id}:outcome`,
+        name: "fixture/request-outcome",
+        ...(options.source ? { source: options.source } : {}),
+        activity: {
+          kindLabel: "Permission",
+          summary: {
+            kind: "permission",
+            noun: "permission",
+            plural: "permissions",
+          },
+          title: options.title ?? "Permission once",
+          detail: options.detail ?? "external_directory",
+          layout: "row",
+          category: "record",
+          tone: "normal",
+          state: {
+            key: stateKey,
+            label: stateKey,
+            facts: { active: false, terminal: true },
+          },
+          ...(options.parameters ? { parameters: options.parameters } : {}),
+        },
+      }],
+    };
+    return {
+      key: id,
+      firstID: id,
+      lastID: id,
+      messageIDs: [id],
+      segments: [{ messageID: id, parts: message.parts }],
+      message,
+      revision: 1,
+    };
+  };
+
+  // 1. 3 consecutive identical permission records with patterns in parameters
+  // collapse into one "(3)" stop with unique granted paths and spanned timing.
+  const p1 = permReply("p1", 1000, {
+    parameters: [
+      { key: "actor", label: "actor", value: "auto" },
+      { key: "outcome", label: "outcome", value: "once" },
+      {
+        key: "patterns",
+        label: "patterns",
+        value: "/home/user/Documents/otk/*",
+      },
+      { key: "requestID", label: "requestID", value: "per_1" },
+    ],
+  });
+  const p2 = permReply("p2", 1500, {
+    parameters: [
+      { key: "actor", label: "actor", value: "auto" },
+      { key: "outcome", label: "outcome", value: "once" },
+      {
+        key: "patterns",
+        label: "patterns",
+        value: "/home/user/TemporaryFiles/otk/*",
+      },
+      { key: "requestID", label: "requestID", value: "per_2" },
+    ],
+  });
+  const p3 = permReply("p3", 3000, {
+    parameters: [
+      { key: "actor", label: "actor", value: "auto" },
+      { key: "outcome", label: "outcome", value: "once" },
+      {
+        key: "patterns",
+        label: "patterns",
+        value: "/home/user/Documents/otk/*",
+      },
+      { key: "requestID", label: "requestID", value: "per_3" },
+    ],
+  });
+  const collapsed = projectIntervalStops(
+    {
+      key: "activity:p1",
+      members: ["p1", "p2", "p3"],
+      title: "3 permissions",
+      interval: true,
+      silent: false,
+      breakouts: [],
+      revision: 1,
+    },
+    { p1, p2, p3 },
+  );
+  assertEquals(collapsed, [{
+    id: "activity:p1",
+    kind: "permission-allowed",
+    label: "Permission once · external_directory (3)",
+    detail:
+      "3 grants · /home/user/Documents/otk/*, /home/user/TemporaryFiles/otk/* · actor: auto · outcome: once",
+    preview:
+      "Permission once · external_directory (3) - 3 grants · /home/user/Documents/otk/*, /home/user/TemporaryFiles/otk/* · actor: auto · outcome: once",
+    startedAt: 1000,
+    durationMs: 2000,
+  }]);
+
+  // 2. Historical already-persisted records without parameters.patterns extract
+  // real granted paths from part.source request.resources / request.patterns.
+  const h1 = permReply("h1", 5000, {
+    parameters: [
+      { key: "outcome", label: "outcome", value: "once" },
+      { key: "requestID", label: "requestID", value: "hist_1" },
+    ],
+    source: {
+      kind: "fixture/request-outcome",
+      preview: JSON.stringify({
+        event: { type: "permission.replied", data: { reply: "once" } },
+        request: {
+          action: "external_directory",
+          resources: ["/home/user/Documents/otk/plans/*"],
+        },
+      }),
+    },
+  });
+  const h2 = permReply("h2", 5000, {
+    parameters: [
+      { key: "outcome", label: "outcome", value: "once" },
+      { key: "requestID", label: "requestID", value: "hist_2" },
+    ],
+    source: {
+      kind: "fixture/request-outcome",
+      payload: JSON.stringify({
+        event: { type: "permission.replied", data: { reply: "once" } },
+        request: {
+          action: "external_directory",
+          patterns: ["/home/user/Documents/otk/notes/*"],
+        },
+      }),
+    },
+  });
+  const h3 = permReply("h3", 5000, {
+    parameters: [
+      { key: "outcome", label: "outcome", value: "once" },
+      { key: "requestID", label: "requestID", value: "hist_3" },
+    ],
+    source: {
+      kind: "fixture/request-outcome",
+      preview: JSON.stringify({
+        event: { type: "permission.replied", data: { reply: "once" } },
+        request: {
+          action: "external_directory",
+          resources: ["/home/user/Documents/otk/plans/*"],
+        },
+      }),
+    },
+  });
+  const historical = projectIntervalStops(
+    {
+      key: "activity:h1",
+      members: ["h1", "h2", "h3"],
+      title: "3 permissions",
+      interval: true,
+      silent: false,
+      breakouts: [],
+      revision: 1,
+    },
+    { h1, h2, h3 },
+  );
+  assertEquals(historical, [{
+    id: "activity:h1",
+    kind: "permission-allowed",
+    label: "Permission once · external_directory (3)",
+    detail:
+      "3 grants · /home/user/Documents/otk/plans/*, /home/user/Documents/otk/notes/* · outcome: once",
+    preview:
+      "Permission once · external_directory (3) - 3 grants · /home/user/Documents/otk/plans/*, /home/user/Documents/otk/notes/* · outcome: once",
+    startedAt: 5000,
+  }]);
+
+  // 3. Non-identical or non-consecutive permissions remain separate in order.
+  const rej = permReply("r1", 2000, {
+    title: "Permission reject",
+    detail: "bash",
+    stateKey: "reject",
+    parameters: [
+      { key: "outcome", label: "outcome", value: "reject" },
+      { key: "patterns", label: "patterns", value: "rm -rf /tmp/x" },
+    ],
+  });
+  const mixed = projectIntervalStops(
+    {
+      key: "activity:mixed",
+      members: ["p1", "p2", "r1", "p3"],
+      title: "4 permissions",
+      interval: true,
+      silent: false,
+      breakouts: [],
+      revision: 1,
+    },
+    { p1, p2, r1: rej, p3 },
+  );
+  assertEquals(
+    mixed.map((stop) => [stop.kind, stop.label]),
+    [
+      ["permission-allowed", "Permission once · external_directory (2)"],
+      ["permission-rejected", "Permission reject · bash"],
+      ["permission-allowed", "Permission once · external_directory"],
+    ],
+  );
+  assertEquals(
+    mixed[1].detail,
+    "rm -rf /tmp/x · outcome: reject",
+  );
+  assertEquals(
+    mixed[2].detail,
+    "/home/user/Documents/otk/* · actor: auto · outcome: once",
+  );
+});
+
+Deno.test("permissionStopTargets and permissionStopDetail extract parameters and historical source fallbacks", () => {
+  const baseActivity = {
+    kindLabel: "Permission",
+    summary: {
+      kind: "permission",
+      noun: "permission",
+      plural: "permissions",
+    },
+    title: "Permission once",
+    detail: "external_directory",
+    layout: "row" as const,
+    category: "record" as const,
+    tone: "normal" as const,
+  };
+  assertEquals(
+    permissionStopTargets({
+      ...baseActivity,
+      parameters: [
+        {
+          key: "patterns",
+          label: "patterns",
+          value: '["/x/*", "/y/*", "/x/*"]',
+        },
+      ],
+    }),
+    ["/x/*", "/y/*"],
+  );
+  assertEquals(
+    permissionStopTargets(baseActivity, {
+      kind: "fixture/request-outcome",
+      preview: JSON.stringify({
+        request: { resources: ["/z/*"] },
+      }),
+    }),
+    ["/z/*"],
+  );
+  assertEquals(
+    permissionStopTargets(baseActivity, {
+      kind: "fixture/request-outcome",
+      preview: "Not JSON text",
+    }),
+    [],
+  );
+  assertEquals(
+    permissionStopDetail([{
+      activity: {
+        ...baseActivity,
+        parameters: [{ key: "actor", label: "actor", value: "manual" }],
+      },
+      source: {
+        kind: "fixture/request-outcome",
+        preview: JSON.stringify({
+          event: { data: { reply: "once" } },
+          request: { resources: ["/srv/data/*"] },
+        }),
+      },
+    }]),
+    "/srv/data/* · actor: manual · outcome: once",
+  );
+  assertEquals(
+    permissionStopDetail([{ activity: baseActivity }]),
+    "external_directory",
   );
 });

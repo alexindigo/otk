@@ -970,6 +970,24 @@ function shellActivity(
     body: output,
   };
 }
+/** Extract unique non-empty granted/requested target strings from a native request. */
+export function requestPatterns(
+  request: Record<string, unknown> | undefined,
+): string[] {
+  const collect = (value: unknown): string[] => {
+    if (!Array.isArray(value)) return [];
+    const unique: string[] = [];
+    for (const item of value) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      if (trimmed && !unique.includes(trimmed)) unique.push(trimmed);
+    }
+    return unique;
+  };
+  const patterns = collect(request?.patterns);
+  return patterns.length ? patterns : collect(request?.resources);
+}
+
 /** Ephemeral request outcomes are distinct from their associated tool result. */
 export function requestOutcome(
   event: V2Event,
@@ -985,6 +1003,7 @@ export function requestOutcome(
       ? text(event.data.reply) ?? "settled"
       : "answered",
     actor = text(event.data.actor) ?? text(event.metadata?.actor),
+    patterns = requestPatterns(request),
     source = nativeSource("request-outcome", { event, request }),
     detail = text(request?.title) ?? text(request?.action),
     kindLabel = permission
@@ -1024,6 +1043,7 @@ export function requestOutcome(
           requestID,
           outcome: state,
           ...(actor ? { actor } : {}),
+          ...(patterns.length ? { patterns: patterns.join(", ") } : {}),
           ...("answer" in event.data ? { answer: event.data.answer } : {}),
         }),
       },

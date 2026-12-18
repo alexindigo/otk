@@ -704,3 +704,335 @@ test(
     expect(Math.abs(initGap.gapBelow)).toBeLessThanOrEqual(1);
   },
 );
+
+test(
+  "messages.turn-path-permission-dedup-and-detail-disclosure",
+  {
+    tag: ["@messages"],
+  },
+  async ({ state, page }) => {
+    await page.setViewportSize({ width: 1440, height: 960 });
+    const socket = await wire(page);
+    const session = await state.native<{ id: string }>("/session", "POST", {
+      title: "Permission spine dedup and details",
+    });
+    await openSession(state, page, session.id, {
+      leftCollapsed: false,
+      rightCollapsed: true,
+    });
+
+    const firstProse = "Turn before repeated external_directory grants.";
+    await state.queue([firstProse]);
+    await prompt(page, "Start permission dedup proof.");
+    await settledNativeReply(state, session.id, firstProse);
+    await expect(
+      page.locator("[data-role=assistant]").last().getByText(
+        firstProse,
+      ),
+    ).toBeVisible();
+    await expect(page.locator(".otk-response-progress")).toHaveCount(0);
+
+    const latestClock = (): ContentClock => {
+      let clock: ContentClock | undefined;
+      for (const frame of socket.received) {
+        if (
+          frame.t === "content" && frame.sessionID === session.id &&
+          frame.clock
+        ) {
+          const next = frame.clock as ContentClock;
+          if (!clock || clock.epoch !== next.epoch || next.seq > clock.seq) {
+            clock = { ...next };
+          }
+        } else if (frame.t === "load.chunk") {
+          const data = frame.data as {
+            kind?: string;
+            page?: {
+              sessionID?: string;
+              clock?: ContentClock;
+              catchup?: { clock: ContentClock }[];
+            };
+          } | undefined;
+          if (
+            data?.kind === "message-page" &&
+            data.page?.sessionID === session.id
+          ) {
+            const clocks = [
+              ...(data.page.clock ? [data.page.clock] : []),
+              ...(data.page.catchup ?? []).map((item) => item.clock),
+            ];
+            for (const next of clocks) {
+              if (
+                !clock || clock.epoch !== next.epoch || next.seq > clock.seq
+              ) {
+                clock = { ...next };
+              }
+            }
+          }
+        }
+      }
+      if (!clock) throw new Error("Missing content clock for session");
+      return clock;
+    };
+
+    let sentSeq = 0;
+    const emitUpsert = (message: Message) => {
+      const latest = latestClock();
+      const seq = Math.max(latest.seq, sentSeq) + 1;
+      sentSeq = seq;
+      socket.fault({
+        t: "content",
+        sessionID: session.id,
+        clock: { ...latest, seq },
+        event: { op: "message.upsert", message },
+      });
+    };
+
+    const makePermission = (
+      id: string,
+      created: number,
+      options: {
+        parameters?: { key: string; label: string; value: string }[];
+        source?: { kind: string; preview?: string; payload?: string };
+      },
+    ): Message => ({
+      id,
+      sessionID: session.id,
+      role: "context",
+      time: { created },
+      parts: [{
+        kind: "external",
+        id: `${id}:outcome`,
+        name: "fixture/request-outcome",
+        ...(options.source ? { source: options.source } : {}),
+        activity: {
+          kindLabel: "Permission",
+          summary: {
+            kind: "permission",
+            noun: "permission",
+            plural: "permissions",
+          },
+          title: "Permission once",
+          detail: "external_directory",
+          layout: "row",
+          category: "record",
+          tone: "normal",
+          state: {
+            key: "once",
+            label: "once",
+            facts: { active: false, terminal: true },
+          },
+          ...(options.parameters ? { parameters: options.parameters } : {}),
+        },
+      }],
+    });
+
+    const makeAssistant = (
+      id: string,
+      created: number,
+      text: string,
+    ): Message => ({
+      id,
+      sessionID: session.id,
+      role: "assistant",
+      agent: "build",
+      model: { provider: "fixture", model: "scripted" },
+      time: { created, completed: created + 100 },
+      tokens: {
+        input: 1,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts: [{
+        kind: "text",
+        id: `${id}:text`,
+        synthetic: false,
+        blocks: [{
+          b: "paragraph",
+          inline: [{ i: "text", text }],
+        }],
+      }],
+    });
+
+    const baseTime = Date.now() + 10_000;
+
+    // 1. Three consecutive identical permission records with patterns in parameters.
+    emitUpsert(
+      makePermission("perm-param-1", baseTime, {
+        parameters: [
+          { key: "actor", label: "actor", value: "auto" },
+          { key: "outcome", label: "outcome", value: "once" },
+          {
+            key: "patterns",
+            label: "patterns",
+            value: "/home/user/Documents/otk/*",
+          },
+          { key: "requestID", label: "requestID", value: "per_1" },
+        ],
+      }),
+    );
+    emitUpsert(
+      makePermission("perm-param-2", baseTime + 500, {
+        parameters: [
+          { key: "actor", label: "actor", value: "auto" },
+          { key: "outcome", label: "outcome", value: "once" },
+          {
+            key: "patterns",
+            label: "patterns",
+            value: "/home/user/TemporaryFiles/otk/*",
+          },
+          { key: "requestID", label: "requestID", value: "per_2" },
+        ],
+      }),
+    );
+    emitUpsert(
+      makePermission("perm-param-3", baseTime + 2000, {
+        parameters: [
+          { key: "actor", label: "actor", value: "auto" },
+          { key: "outcome", label: "outcome", value: "once" },
+          {
+            key: "patterns",
+            label: "patterns",
+            value: "/home/user/Documents/otk/*",
+          },
+          { key: "requestID", label: "requestID", value: "per_3" },
+        ],
+      }),
+    );
+
+    const paramRows = page.locator(
+      '[data-turn-path-kind="permission-allowed"]',
+    );
+    await expect(paramRows).toHaveCount(1);
+    const paramRow = paramRows.first();
+    const paramChip = paramRow.locator(".otk-turn-path-chip");
+    const paramBead = paramRow.locator(".otk-turn-path-bead");
+    await expect(paramRow.locator(".otk-turn-path-chip-text")).toHaveText(
+      "Permission once · external_directory (3)",
+    );
+
+    // Clicking the pill unfolds real granted targets, then Escape closes cleanly.
+    await expect(paramChip).toHaveAttribute("aria-expanded", "false");
+    await paramChip.click();
+    await expect(paramChip).toHaveAttribute("aria-expanded", "true");
+    const paramNote = paramRow.locator(".otk-turn-path-note");
+    await expect(paramNote).toBeVisible();
+    await expect(paramNote).toContainText("3 grants");
+    await expect(paramNote).toContainText("/home/user/Documents/otk/*");
+    await expect(paramNote).toContainText("/home/user/TemporaryFiles/otk/*");
+    await expect(paramNote).toContainText("actor: auto");
+
+    await paramChip.focus();
+    await page.keyboard.press("Escape");
+    await expect(paramChip).toHaveAttribute("aria-expanded", "false");
+    await expect(paramNote).toHaveCount(0);
+
+    // Clicking the green shield bead unfolds and closes the same detail note.
+    await paramBead.click();
+    await expect(paramChip).toHaveAttribute("aria-expanded", "true");
+    await expect(paramNote).toBeVisible();
+    await expect(paramNote).toContainText("/home/user/Documents/otk/*");
+    await paramBead.click();
+    await expect(paramChip).toHaveAttribute("aria-expanded", "false");
+    await expect(paramNote).toHaveCount(0);
+
+    // 2. Historical already-persisted records (targets only in part.source).
+    emitUpsert(
+      makeAssistant(
+        "turn-mid-dedup",
+        baseTime + 3000,
+        "Turn between parameter and historical permission intervals.",
+      ),
+    );
+    await expect(
+      page.locator('[data-message="turn-mid-dedup"]').getByText(
+        "Turn between parameter and historical permission intervals.",
+      ),
+    ).toBeVisible();
+
+    emitUpsert(
+      makePermission("perm-hist-1", baseTime + 4000, {
+        parameters: [
+          { key: "outcome", label: "outcome", value: "once" },
+          { key: "requestID", label: "requestID", value: "hist_1" },
+        ],
+        source: {
+          kind: "fixture/request-outcome",
+          preview: JSON.stringify({
+            event: { type: "permission.replied", data: { reply: "once" } },
+            request: {
+              action: "external_directory",
+              resources: ["/home/user/Documents/otk/plans/*"],
+            },
+          }),
+        },
+      }),
+    );
+    emitUpsert(
+      makePermission("perm-hist-2", baseTime + 4500, {
+        parameters: [
+          { key: "outcome", label: "outcome", value: "once" },
+          { key: "requestID", label: "requestID", value: "hist_2" },
+        ],
+        source: {
+          kind: "fixture/request-outcome",
+          payload: JSON.stringify({
+            event: { type: "permission.replied", data: { reply: "once" } },
+            request: {
+              action: "external_directory",
+              patterns: ["/home/user/Documents/otk/notes/*"],
+            },
+          }),
+        },
+      }),
+    );
+    emitUpsert(
+      makePermission("perm-hist-3", baseTime + 5000, {
+        parameters: [
+          { key: "outcome", label: "outcome", value: "once" },
+          { key: "requestID", label: "requestID", value: "hist_3" },
+        ],
+        source: {
+          kind: "fixture/request-outcome",
+          preview: JSON.stringify({
+            event: { type: "permission.replied", data: { reply: "once" } },
+            request: {
+              action: "external_directory",
+              resources: ["/home/user/Documents/otk/plans/*"],
+            },
+          }),
+        },
+      }),
+    );
+
+    // Total 2 collapsed permission rows across the 2 intervals (never 6).
+    await expect(paramRows).toHaveCount(2);
+    const histRow = paramRows.nth(1);
+    const histChip = histRow.locator(".otk-turn-path-chip");
+    const histBead = histRow.locator(".otk-turn-path-bead");
+    await expect(histRow.locator(".otk-turn-path-chip-text")).toHaveText(
+      "Permission once · external_directory (3)",
+    );
+
+    await histChip.click();
+    await expect(histChip).toHaveAttribute("aria-expanded", "true");
+    const histNote = histRow.locator(".otk-turn-path-note");
+    await expect(histNote).toBeVisible();
+    await expect(histNote).toContainText("3 grants");
+    await expect(histNote).toContainText("/home/user/Documents/otk/plans/*");
+    await expect(histNote).toContainText("/home/user/Documents/otk/notes/*");
+    await histChip.click();
+    await expect(histChip).toHaveAttribute("aria-expanded", "false");
+    await expect(histNote).toHaveCount(0);
+
+    await histBead.click();
+    await expect(histChip).toHaveAttribute("aria-expanded", "true");
+    await expect(histNote).toContainText("/home/user/Documents/otk/plans/*");
+    await histBead.focus();
+    await page.keyboard.press("Escape");
+    await expect(histChip).toHaveAttribute("aria-expanded", "false");
+    await expect(histNote).toHaveCount(0);
+  },
+);

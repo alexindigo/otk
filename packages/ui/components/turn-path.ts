@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Activity, Part } from "@otk/protocol";
+import type { Activity, ExternalPart, NativeSource, Part } from "@otk/protocol";
 import {
   type ActivityGroup,
   elapsed,
@@ -211,13 +211,210 @@ export function projectReplyTurnPath(input: {
   return { before, reply, after, end };
 }
 
+function singleExternalPart(
+  reply: TranscriptReply | undefined,
+): ExternalPart | undefined {
+  const part: Part | undefined = reply?.message.parts[0];
+  return reply?.message.parts.length === 1 && part?.kind === "external"
+    ? part
+    : undefined;
+}
+
 function singleActivity(
   reply: TranscriptReply | undefined,
 ): Activity | undefined {
-  const part: Part | undefined = reply?.message.parts[0];
-  return reply?.message.parts.length === 1 && part?.kind === "external"
-    ? part.activity
+  return singleExternalPart(reply)?.activity;
+}
+
+export interface PermissionStopEntry {
+  activity: Activity;
+  source?: NativeSource;
+  created?: number;
+}
+
+function objectRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
     : undefined;
+}
+
+function collectStringList(value: unknown, into: string[]): void {
+  if (!Array.isArray(value)) return;
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (trimmed && !into.includes(trimmed)) into.push(trimmed);
+  }
+}
+
+function collectParamTargets(value: string, into: string[]): void {
+  const trimmed = value.trim();
+  if (!trimmed) return;
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        collectStringList(parsed, into);
+        return;
+      }
+    } catch {
+      // Fall through to comma-separated target parsing.
+    }
+  }
+  for (const item of trimmed.split(/,\s*/)) {
+    const clean = item.trim();
+    if (clean && !into.includes(clean)) into.push(clean);
+  }
+}
+
+function parseSourceRecord(
+  source: NativeSource | undefined,
+): Record<string, unknown> | undefined {
+  for (const raw of [source?.payload, source?.preview]) {
+    if (!raw) continue;
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Ignore non-JSON or truncated previews.
+    }
+  }
+  return undefined;
+}
+
+/** Extract unique granted target/pattern strings from a permission activity's
+ * parameters or, for historical records, its retained native source payload. */
+export function permissionStopTargets(
+  activity: Activity,
+  source?: NativeSource,
+): string[] {
+  const targets: string[] = [];
+  for (const param of activity.parameters ?? []) {
+    const key = param.key.toLowerCase();
+    if (key === "patterns" || key === "resources") {
+      collectParamTargets(param.value, targets);
+    }
+  }
+  if (targets.length) return targets;
+  const parsed = parseSourceRecord(source);
+  if (!parsed) return targets;
+  const request = objectRecord(parsed.request);
+  const eventData = objectRecord(objectRecord(parsed.event)?.data);
+  for (const holder of [request, parsed, eventData]) {
+    if (!holder) continue;
+    collectStringList(holder.patterns, targets);
+    collectStringList(holder.resources, targets);
+  }
+  return targets;
+}
+
+/** Build the unfolded inline detail text for one or more consecutive identical
+ * permission stops, preferring real granted targets/patterns plus actor/outcome
+ * metadata over repeating the pill's bare detail label. */
+export function permissionStopDetail(
+  entries: readonly PermissionStopEntry[],
+): string {
+  if (!entries.length) return "";
+  const first = entries[0].activity;
+  const kind = permissionStopKind(first);
+  const title = first.title.trim() || "Permission";
+  const detailText = first.detail?.trim();
+  const baseLabel = detailText ? metaList([title, detailText]) : title;
+
+  const targets: string[] = [];
+  const actors: string[] = [];
+  const outcomes: string[] = [];
+  const extraParams: string[] = [];
+  const pushUnique = (list: string[], value: string | undefined) => {
+    const clean = value?.trim();
+    if (clean && !list.includes(clean)) list.push(clean);
+  };
+
+  for (const entry of entries) {
+    for (const target of permissionStopTargets(entry.activity, entry.source)) {
+      pushUnique(targets, target);
+    }
+    let sawActor = false;
+    let sawOutcome = false;
+    for (const param of entry.activity.parameters ?? []) {
+      const key = param.key.toLowerCase();
+      if (key === "patterns" || key === "resources" || key === "requestid") {
+        continue;
+      }
+      if (key === "actor") {
+        sawActor = true;
+        pushUnique(actors, param.value);
+      } else if (key === "outcome") {
+        sawOutcome = true;
+        pushUnique(outcomes, param.value);
+      } else {
+        const clean = param.value.trim();
+        if (clean) pushUnique(extraParams, `${param.label}: ${clean}`);
+      }
+    }
+    if (!sawActor || !sawOutcome) {
+      const parsed = parseSourceRecord(entry.source);
+      const event = objectRecord(parsed?.event);
+      const eventData = objectRecord(event?.data);
+      const eventMeta = objectRecord(event?.metadata);
+      if (!sawActor) {
+        const actor = typeof eventData?.actor === "string"
+          ? eventData.actor
+          : typeof eventMeta?.actor === "string"
+          ? eventMeta.actor
+          : undefined;
+        pushUnique(actors, actor);
+      }
+      if (!sawOutcome) {
+        const reply = typeof eventData?.reply === "string"
+          ? eventData.reply
+          : undefined;
+        pushUnique(outcomes, reply);
+      }
+    }
+  }
+
+  const countNoun = kind === "permission-rejected"
+    ? "rejections"
+    : kind === "permission-pending"
+    ? "pending"
+    : "grants";
+  const countPrefix = entries.length > 1
+    ? `${entries.length} ${countNoun}`
+    : undefined;
+
+  const facts: string[] = [];
+  if (targets.length) facts.push(targets.join(", "));
+  if (extraParams.length) facts.push(extraParams.join(", "));
+  if (actors.length) facts.push(`actor: ${actors.join(", ")}`);
+  if (outcomes.length) facts.push(`outcome: ${outcomes.join(", ")}`);
+
+  if (facts.length) {
+    return metaList([countPrefix, ...facts]);
+  }
+
+  const paramSummary = first.parameters?.length
+    ? first.parameters.map((p) => `${p.label}: ${p.value}`).join(", ")
+    : undefined;
+  const fallback = detailText || paramSummary || baseLabel;
+  return metaList([countPrefix, fallback]);
+}
+
+function permissionRunTiming(
+  entries: readonly PermissionStopEntry[],
+): Pick<TurnPathStop, "startedAt" | "durationMs"> {
+  const times = entries
+    .map((entry) => entry.created)
+    .filter((at): at is number => at !== undefined && Number.isFinite(at));
+  if (!times.length) return {};
+  const startedAt = times[0];
+  const last = times[times.length - 1];
+  const span = last - startedAt;
+  return timingFields(startedAt, span > 0 ? span : undefined);
 }
 
 /** Classify a permission Activity record into green allowed or red rejected/pending. */
@@ -284,9 +481,9 @@ export function projectMilestoneStop(
 
 /** Project a background interval into Variant C spine stops:
  * - pure single subagent or shell completion -> 1 gold "finish" stop;
- * - pure permission-only interval (1 or more permissions) -> 1 shield stop per
- *   permission record ("permission-allowed" / "permission-rejected" /
- *   "permission-pending").
+ * - pure permission-only interval (1 or more permissions) -> shield stops
+ *   ("permission-allowed" / "permission-rejected" / "permission-pending"),
+ *   collapsing consecutive identical (kind, label) records into one "(N)" stop.
  * Mixed, silent, or pending/error breakout intervals stay on ActivityGroup. */
 export function projectIntervalStops(
   group: ActivityGroup,
@@ -318,30 +515,49 @@ export function projectIntervalStops(
     ) return [];
   }
 
-  const stops: TurnPathStop[] = [];
+  const runs: {
+    firstID: string;
+    kind: "permission-allowed" | "permission-rejected" | "permission-pending";
+    baseLabel: string;
+    entries: PermissionStopEntry[];
+  }[] = [];
   for (const id of visible) {
     const reply = replies[id];
-    const activity = singleActivity(reply);
+    const part = singleExternalPart(reply);
+    const activity = part?.activity;
     if (activity?.summary?.kind !== "permission") return [];
     const kind = permissionStopKind(activity);
     const title = activity.title.trim() || "Permission";
     const detailText = activity.detail?.trim();
-    const label = detailText ? metaList([title, detailText]) : title;
-    const paramSummary = activity.parameters?.length
-      ? activity.parameters.map((p) => `${p.label}: ${p.value}`).join(", ")
-      : undefined;
-    const detail = detailText || paramSummary || label;
+    const baseLabel = detailText ? metaList([title, detailText]) : title;
+    const entry: PermissionStopEntry = {
+      activity,
+      source: part?.source ?? reply?.message.source,
+      created: reply?.message.time.created,
+    };
+    const previous = runs.at(-1);
+    if (
+      previous && previous.kind === kind && previous.baseLabel === baseLabel
+    ) {
+      previous.entries.push(entry);
+    } else {
+      runs.push({ firstID: id, kind, baseLabel, entries: [entry] });
+    }
+  }
+  return runs.map((run) => {
+    const count = run.entries.length;
+    const label = count > 1 ? `${run.baseLabel} (${count})` : run.baseLabel;
+    const detail = permissionStopDetail(run.entries);
     const preview = detail !== label ? `${label} - ${detail}` : label;
-    stops.push({
-      id: visible.length === 1 ? group.key : `${group.key}:${id}`,
-      kind,
+    return {
+      id: runs.length === 1 ? group.key : `${group.key}:${run.firstID}`,
+      kind: run.kind,
       label,
       preview,
       detail,
-      ...timingFields(reply?.message.time.created),
-    });
-  }
-  return stops;
+      ...permissionRunTiming(run.entries),
+    };
+  });
 }
 
 /** Whether a top-level transcript row participates in the continuous spine rail. */
