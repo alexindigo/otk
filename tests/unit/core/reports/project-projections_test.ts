@@ -248,3 +248,53 @@ Deno.test("a rejected project edit marks a shared directory unknown without bran
   assertEquals(summaries.values.get("/shared")?.sessionCount, 2);
   assertEquals(summaries.values.get("/unrelated")?.authority, "current");
 });
+
+Deno.test("unchanged seedNative batch skips dirty leaf republishing and prepares in bounded slices", async function testUnchangedSeedNativeFastNoop() {
+  const published: string[] = [];
+  const summaries = new ProjectSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    (summary) => {
+      published.push(summary.directory);
+    },
+  );
+  const seeds: ProjectSeed[] = Array.from({ length: 200 }, (_, i) => ({
+    directory: `/repo-${i}`,
+    presentation: { id: `p-${i}`, name: `Repo ${i}` },
+    nativeProject: { updated: 10, topology: `["/repo-${i}",false,[]]` },
+    identities: [{
+      source: "native",
+      repoID: `p-${i}`,
+      canonicalRoot: `/repo-${i}`,
+      recordedRoot: `/repo-${i}`,
+      inventory: [{ directory: `/repo-${i}`, kind: "checkout" }],
+    }],
+    hasSessions: true,
+    sessionCount: 3,
+    lastActivity: 100,
+    authority: "current",
+  }));
+  await summaries.seedNative(seeds, "host", () => true, () => {});
+  published.length = 0;
+  let prepareSlices = 0;
+  await summaries.seedNative(
+    seeds,
+    "host",
+    () => true,
+    () => {},
+    (name) => {
+      if (name === "index:seed-prepare-end") {
+        prepareSlices++;
+      }
+    },
+  );
+  assertEquals(
+    published,
+    [],
+    "unchanged seeds must not republish all 200 leaves",
+  );
+  assertEquals(
+    prepareSlices <= 2,
+    true,
+    `expected <= 2 prepare slices for unchanged batch, got ${prepareSlices}`,
+  );
+});

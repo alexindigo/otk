@@ -3523,3 +3523,240 @@ Deno.test("a failed opened-flag write never restores the closed view or consumes
     f.stop();
   }
 });
+
+Deno.test("one-hop navigation.default with taskDestination admits project switch without calling tasks.destination", async () => {
+  const f = fixture();
+  const task = shellTask("t-target", ["tstv1-target"], "/target");
+  const row = shellEntry("tstv1-target", "/target");
+  const hierarchy = projectSessionHierarchy([row], [task]).get(row.id)!;
+  const destination: TaskDestination = {
+    directory: "/target",
+    hierarchy,
+    task,
+  };
+  f.resources.projectSession = () =>
+    Promise.resolve({ destination: row.id, taskDestination: destination });
+  try {
+    f.navigation.openProject({ sidecarId: "local", directory: "/target" });
+    await settled();
+    await settled();
+    assertEquals(f.session.state.selection?.sessionID, row.id);
+    assertEquals(f.navigation.taskNavigation.follow()?.kind, "task");
+    assertEquals(
+      f.calls.filter((call) => call[1] === "tasks.destination").length,
+      0,
+      "one-hop navigation.default must skip redundant tasks.destination RPC",
+    );
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("clicking a project with cached LocalCache preview paints immediately before navigation.default resolves and reconciles cleanly", async () => {
+  const f = fixture();
+  const cachedTask = shellTask("t-cached", ["tstv1-cached"], "/target");
+  const cachedRow = shellEntry("tstv1-cached", "/target");
+  const cachedHierarchy = projectSessionHierarchy([cachedRow], [cachedTask])
+    .get(cachedRow.id)!;
+  const liveTask = shellTask("t-live", ["tstv1-live"], "/target");
+  const liveRow = shellEntry("tstv1-live", "/target");
+  const liveHierarchy = projectSessionHierarchy([liveRow], [liveTask]).get(
+    liveRow.id,
+  )!;
+
+  f.resources.cachedProjectPreview = (project) =>
+    project.directory === "/target"
+      ? {
+        selection: { sidecarId: "local", sessionID: cachedRow.id },
+        destination: {
+          directory: "/target",
+          hierarchy: cachedHierarchy,
+          task: cachedTask,
+        },
+      }
+      : undefined;
+
+  const pendingDefault = Promise.withResolvers<
+    { destination: string | null; taskDestination?: TaskDestination }
+  >();
+  f.resources.projectSession = () => pendingDefault.promise;
+  try {
+    f.navigation.openProject({ sidecarId: "local", directory: "/target" });
+    // Before navigation.default resolves, the cached task + session are already painted.
+    assertEquals(f.session.state.selection?.sessionID, cachedRow.id);
+    assertEquals(f.navigation.taskNavigation.follow()?.kind, "task");
+    assertEquals(f.navigation.state.destinationLoad, undefined);
+
+    // Live navigation.default resolves with the authoritative destination in one hop.
+    pendingDefault.resolve({
+      destination: liveRow.id,
+      taskDestination: {
+        directory: "/target",
+        hierarchy: liveHierarchy,
+        task: liveTask,
+      },
+    });
+    await settled();
+    await settled();
+    assertEquals(f.session.state.selection?.sessionID, liveRow.id);
+    assertEquals(
+      f.calls.filter((call) => call[1] === "tasks.destination").length,
+      0,
+    );
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("2.314 needsSeenAcknowledgement enforces authoritative unseen, in-flight deduplication, and legacy fallback", () => {
+  const token = { key: "local/s", finish: 200, runID: "r1" };
+  assertEquals(
+    client.needsSeenAcknowledgement({
+      key: "local/s",
+      finish: 200,
+      runID: "r1",
+      unseen: true,
+      viewedFinish: 200,
+      viewedRun: "r1",
+    }),
+    true,
+  );
+  assertEquals(
+    client.needsSeenAcknowledgement({
+      key: "local/s",
+      finish: 200,
+      runID: "r1",
+      unseen: true,
+      viewedFinish: 0,
+      acknowledging: token,
+    }),
+    false,
+  );
+  assertEquals(
+    client.needsSeenAcknowledgement({
+      key: "local/s",
+      finish: 200,
+      unseen: false,
+      viewedFinish: 0,
+    }),
+    false,
+  );
+  assertEquals(
+    client.needsSeenAcknowledgement({
+      key: "local/s",
+      finish: 0,
+      unseen: true,
+      viewedFinish: 0,
+    }),
+    false,
+  );
+  // Legacy fixtures omitting unseen fall back to viewedFinish/viewedRun.
+  assertEquals(
+    client.needsSeenAcknowledgement({
+      key: "local/s",
+      finish: 200,
+      viewedFinish: 200,
+    }),
+    false,
+  );
+  assertEquals(
+    client.needsSeenAcknowledgement({
+      key: "local/s",
+      finish: 201,
+      viewedFinish: 200,
+    }),
+    true,
+  );
+});
+
+Deno.test("2.314 seen acknowledgement retries after failed or unsettled sessions.seen while authoritative unseen persists", async () => {
+  const f = fixture();
+  const selected = { sidecarId: "local", sessionID: "tstv1-selected" };
+  const baseView = {
+    selected,
+    directory: "/p",
+    loading: false,
+    settings: false,
+    connected: true,
+    finish: 100,
+  };
+  let seenAttempts = 0;
+  f.reply((_sidecar, method, params) => {
+    if (
+      method === "sessions.seen" &&
+      (params as { terminal: number }).terminal === 200
+    ) {
+      seenAttempts++;
+      if (seenAttempts === 1) {
+        return Promise.reject(new Error("transient reconnect drop"));
+      }
+    }
+    return Promise.resolve(null);
+  });
+  try {
+    f.navigation.observeView({ ...baseView, unseen: false });
+    await settled();
+    f.calls.length = 0;
+
+    // First attempt for terminal 200 fails while authoritative unseen is true;
+    // an immediate duplicate while in flight is deduplicated.
+    f.navigation.observeView({ ...baseView, finish: 200, unseen: true });
+    f.navigation.observeView({ ...baseView, finish: 200, unseen: true });
+    await settled();
+    assertEquals(seenAttempts, 1);
+
+    // While authoritative unseen stays true, a subsequent observation retries.
+    f.navigation.observeView({ ...baseView, finish: 200, unseen: true });
+    await settled();
+    assertEquals(seenAttempts, 2);
+    assertEquals(
+      f.calls.filter((call) => call[1] === "sessions.seen"),
+      [
+        ["local", "sessions.seen", {
+          sessionID: "tstv1-selected",
+          terminal: 200,
+        }],
+        ["local", "sessions.seen", {
+          sessionID: "tstv1-selected",
+          terminal: 200,
+        }],
+      ],
+    );
+
+    // Once the server clears unseen, no further acknowledgement fires.
+    f.calls.length = 0;
+    f.navigation.observeView({ ...baseView, finish: 200, unseen: false });
+    await settled();
+    assertEquals(f.calls.filter((call) => call[1] === "sessions.seen"), []);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("2.314 seen acknowledgement falls back to indexed directory during cached transcript paint", async () => {
+  const f = fixture();
+  const selected = { sidecarId: "local", sessionID: "tstv1-selected" };
+  try {
+    await settled();
+    f.calls.length = 0;
+    f.navigation.observeView({
+      selected,
+      directory: undefined,
+      loading: false,
+      settings: false,
+      connected: true,
+      finish: 50,
+      unseen: true,
+    });
+    await settled();
+    assertEquals(
+      f.calls.filter((call) => call[1] === "sessions.seen"),
+      [["local", "sessions.seen", {
+        sessionID: "tstv1-selected",
+        terminal: 50,
+      }]],
+    );
+  } finally {
+    f.stop();
+  }
+});

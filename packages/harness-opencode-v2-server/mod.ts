@@ -2,6 +2,7 @@
 export { nativeMessageFact } from "./transcript-reports.ts";
 export { OpencodeV2ServerAdapter } from "./adapter.ts";
 export { registration } from "./registration.ts";
+export { deliveryCoversTerminal } from "./metadata.ts";
 export {
   discoverV2,
   probeVersion,

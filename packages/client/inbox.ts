@@ -200,6 +200,20 @@ const hierarchyRows = new WeakMap<
   InboxProject,
   { key: string; row: InboxProject }
 >();
+/** Shorten a worktree label only when nested beneath its parent row. */
+export function nestedWorktreeTitle(
+  displayName: string,
+  directory: string,
+  main: string | undefined,
+  depth: number,
+  siblingNames: readonly string[],
+): { text: string; tooltip: string } | undefined {
+  if (depth <= 0 || !main || main === directory) return undefined;
+  return {
+    text: worktreeLabel(displayName, folderName(main), siblingNames),
+    tooltip: `${displayName}\n${directory}`,
+  };
+}
 /** Hierarchy is presentation only: directory/task identities are never rewritten. */
 export function projectHierarchy<
   T extends InboxProject & {
@@ -229,12 +243,13 @@ export function projectHierarchy<
       level: worktree ? "worktree" as const : "project" as const,
       artwork: worktree ? "none" as const : "avatar" as const,
       displayName,
-      worktreeTitle: worktree
-        ? {
-          text: worktreeLabel(displayName, folderName(main), siblingNames),
-          tooltip: `${displayName}\n${row.directory}`,
-        }
-        : undefined,
+      worktreeTitle: nestedWorktreeTitle(
+        displayName,
+        row.directory,
+        main,
+        depth,
+        siblingNames,
+      ),
     };
     const placement = projectBranchPlacement(
       row,
@@ -466,11 +481,34 @@ export interface InboxModel {
   ): Promise<AcknowledgedSessions>;
   clearAttention(scope: AcknowledgeScope, signal?: AbortSignal): Promise<void>;
   visit(directory: string, options?: RequestOptions): Promise<unknown>;
+  /** Acknowledge the session's current unseen finish, if any. */
+  acknowledgeIfUnseen(
+    sessionID: string,
+    options?: RequestOptions,
+  ): Promise<unknown>;
   act<T>(
     directory: string,
     action: () => Promise<T>,
     options?: RequestOptions,
+    sessionID?: string,
   ): Promise<T>;
+}
+
+/** Authoritative unseen finish target for a session (`counts.unseen > 0`). */
+export function unseenSessionFinish(
+  entities: Pick<EntityStateStore, "get">,
+  sessionID: string,
+): { sessionID: string; terminal: number; runID?: string } | undefined {
+  const value = entities.get(entityKey("session", sessionID));
+  const terminal = value?.terminal ?? 0;
+  if (!value || (value.counts.unseen ?? 0) <= 0 || terminal <= 0) {
+    return undefined;
+  }
+  return {
+    sessionID,
+    terminal,
+    ...(value.runID ? { runID: value.runID } : {}),
+  };
 }
 export interface OpenedMark {
   openedAt?: number;
@@ -1434,7 +1472,11 @@ export function createInbox(
     ): Promise<void> {
       const value = entityStates.get(entityKey("session", sessionID));
       const runID = value?.terminal === terminal ? value.runID : undefined;
-      await rpc.call("projects.visit", { directory });
+      try {
+        await rpc.call("projects.visit", { directory });
+      } catch (error) {
+        reportDiagnostic(report, error);
+      }
       await rpc.call("sessions.seen", {
         sessionID,
         terminal,
@@ -1455,17 +1497,31 @@ export function createInbox(
     visit(directory: string, options?: RequestOptions) {
       return rpc.call("projects.visit", { directory, active: true }, options);
     },
-    /** Wrap approve/answer/interrupt so every successful action resets visits. */
+    acknowledgeIfUnseen(sessionID: string, options?: RequestOptions) {
+      const target = unseenSessionFinish(entityStates, sessionID);
+      if (!target) return Promise.resolve(undefined);
+      return rpc.call("sessions.seen", target, options);
+    },
+    /** Wrap approve/answer/interrupt so every successful action resets visits
+     * and acknowledges any unseen finish on the acted-upon session. */
     async act<T>(
       directory: string,
       action: () => Promise<T>,
       options?: RequestOptions,
+      sessionID?: string,
     ): Promise<T> {
       const result = await action();
       // The successful action is settled independently of its bookkeeping read/write.
       // A lost visit receipt must not keep an already-sent draft looking unsent.
       void this.visit(directory, options)
         .catch((error) => reportDiagnostic(report, error));
+      if (sessionID) {
+        const seenOptions = options?.signal
+          ? { signal: options.signal }
+          : undefined;
+        void this.acknowledgeIfUnseen(sessionID, seenOptions)
+          .catch((error) => reportDiagnostic(report, error));
+      }
       return result;
     },
   };

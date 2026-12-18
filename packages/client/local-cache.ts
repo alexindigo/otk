@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type {
-  Message,
-  ProgramsFrame,
-  ProjectOrderFrame,
-  ProjectRecord,
-  ProjectSummary,
-  SessionStructure,
-  TaskRecord,
+import {
+  type Message,
+  type ProgramsFrame,
+  type ProjectOrderFrame,
+  type ProjectRecord,
+  projectSessionHierarchy,
+  type ProjectSummary,
+  type SessionStructure,
+  type TaskDestination,
+  type TaskRecord,
 } from "@otk/protocol";
 import {
   browserStorage,
@@ -45,6 +47,101 @@ export interface CachedProject {
   recentLimit: number;
   savedAt: number;
 }
+export interface CachedProjectPreview {
+  sessionID: string;
+  destination: TaskDestination;
+}
+
+/** Pick the best cached session + TaskDestination preview for an instant project
+ * switch from LocalCache before live navigation.default settles. */
+export function selectCachedProjectPreview(
+  cached: CachedProject | undefined,
+  preferred?: string,
+  extraTasks: readonly TaskRecord[] = [],
+): CachedProjectPreview | undefined {
+  if (!cached && !extraTasks.length) return undefined;
+  const directory = cached?.directory ?? extraTasks[0]?.directory;
+  if (!directory) return undefined;
+  const taskMap = new Map<string, TaskRecord>();
+  for (const task of cached?.tasks ?? []) taskMap.set(task.id, task);
+  for (const task of extraTasks) taskMap.set(task.id, task);
+  const openTasks = [...taskMap.values()]
+    .filter((task) => !task.closed)
+    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  const allSessions = new Map<string, SessionStructure>();
+  for (const row of cached?.recentSessions ?? []) allSessions.set(row.id, row);
+  if (cached?.taskSessions) {
+    for (const list of Object.values(cached.taskSessions)) {
+      for (const row of list) allSessions.set(row.id, row);
+    }
+  }
+  const ownerTask = (sessionID: string): TaskRecord | undefined =>
+    openTasks.find((task) =>
+      task.sessions.includes(sessionID) || task.reopenSession === sessionID ||
+      cached?.taskSessions?.[task.id]?.some((row) => row.id === sessionID)
+    );
+  const build = (
+    sessionID: string,
+    task?: TaskRecord,
+  ): CachedProjectPreview | undefined => {
+    const row = allSessions.get(sessionID);
+    const targetDir = task?.directory ?? row?.directory ?? directory;
+    const entries = [...allSessions.values()].map((s) => ({
+      id: s.id,
+      directory: s.directory,
+      parentID: s.parentID,
+    }));
+    if (!allSessions.has(sessionID)) {
+      entries.push({
+        id: sessionID,
+        directory: targetDir,
+        parentID: undefined,
+      });
+    }
+    const hierarchy = projectSessionHierarchy(entries, openTasks).get(
+      sessionID,
+    );
+    if (!hierarchy) return undefined;
+    return {
+      sessionID,
+      destination: {
+        directory: targetDir,
+        hierarchy,
+        ...(task ? { task } : {}),
+      },
+    };
+  };
+
+  if (preferred) {
+    const task = ownerTask(preferred);
+    if (task || allSessions.has(preferred)) return build(preferred, task);
+  }
+  // recentSessions is already ordered newest-first by sessions.list; keep that
+  // order, then append any taskSessions roots sorted by timeCreated DESC.
+  const orderedRoots: SessionStructure[] = [];
+  const seenRoots = new Set<string>();
+  for (const row of cached?.recentSessions ?? []) {
+    if (!row.parentID && !seenRoots.has(row.id)) {
+      seenRoots.add(row.id);
+      orderedRoots.push(row);
+    }
+  }
+  const extraRoots = [...allSessions.values()]
+    .filter((row) => !row.parentID && !seenRoots.has(row.id))
+    .sort((a, b) => b.timeCreated - a.timeCreated || b.id.localeCompare(a.id));
+  orderedRoots.push(...extraRoots);
+  for (const row of orderedRoots) {
+    const task = ownerTask(row.id);
+    if (task) return build(row.id, task);
+  }
+  for (const task of openTasks) {
+    const sessionID = task.reopenSession ?? task.sessions[0];
+    if (sessionID) return build(sessionID, task);
+  }
+  if (orderedRoots[0]) return build(orderedRoots[0].id);
+  return undefined;
+}
+
 export interface CachedTranscript {
   sessionID: string;
   items: Message[];

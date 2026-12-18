@@ -295,3 +295,60 @@ Deno.test("catalog lifetime renews released file demand before a selected refres
     await owner.stop();
   }
 });
+
+Deno.test("one-shot get(files) failure never publishes unavailable to passive watch subscribers and release clears observed unavailable", async () => {
+  const fail = true;
+  const owner = new DirectoryCatalogs({
+    read<K extends keyof ProviderReadKinds>(): Promise<
+      ProviderReadKinds[K]["result"]
+    > {
+      if (fail) {
+        return Promise.reject(
+          new Error("The native catalog did not settle while reading files."),
+        );
+      }
+      return Promise.resolve(
+        { physical: "/p", items: [] } as ProviderReadKinds[K]["result"],
+      );
+    },
+    release() {},
+  }, { pending: 64 });
+  const passive = owner.acquire("/p", true);
+  const snapshots: DirectoryCatalog[] = [];
+  const unsubscribe = passive.subscribe(() => {
+    snapshots.push(passive.snapshot());
+  });
+  try {
+    await assertRejects(() => owner.get("/p", "files"));
+    assertEquals(passive.snapshot().values.files?.state, "digesting");
+    assertEquals(
+      snapshots.some((snap) => snap.values.files?.state === "unavailable"),
+      false,
+      "passive watch must not see unavailable from one-shot get(files)",
+    );
+    // An observed file lease that fails publishes unavailable, and releasing
+    // it publishes a clearing snapshot with a higher revision so clients do
+    // not remain stuck on stale unavailable state.
+    const observed = new AbortController();
+    owner.retainFiles("/p", observed.signal);
+    await assertRejects(() =>
+      owner.demand("/p", { kinds: ["files"], intent: "consumer" })
+    );
+    const failedSnap = passive.snapshot();
+    assertEquals(failedSnap.values.files?.state, "unavailable");
+    const failedRev = failedSnap.values.files!.revision;
+    observed.abort();
+    const clearedSnap = passive.snapshot();
+    assertEquals(clearedSnap.values.files?.state, "digesting");
+    assertEquals(clearedSnap.values.files!.revision > failedRev, true);
+    assertEquals(
+      snapshots.at(-1)?.values.files?.state,
+      "digesting",
+      "release must publish the clearing snapshot to subscribers",
+    );
+  } finally {
+    unsubscribe();
+    passive.release();
+    await owner.stop();
+  }
+});

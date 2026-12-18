@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { RequestMetadata } from "../request-metadata.ts";
 import type { IntentIdentity } from "../requests.ts";
+import type { TaskDestination } from "../inbox.ts";
 export const layoutRequestMetadata: Readonly<Record<string, RequestMetadata>> =
   {
     "navigation.default": { kind: "read", pending: "Opening project" },
@@ -128,10 +129,16 @@ export type RememberedOutcome =
 export interface ProjectDefault {
   destination: string | null;
   remembered?: RememberedOutcome;
+  taskDestination?: TaskDestination;
 }
 export interface LayoutRpcMethods {
   "navigation.default": {
-    params: { directory: string; preferred?: string; attention?: boolean };
+    params: {
+      directory: string;
+      preferred?: string;
+      attention?: boolean;
+      includeDestination?: boolean;
+    };
     result: ProjectDefault;
   };
   "layout.patch": {

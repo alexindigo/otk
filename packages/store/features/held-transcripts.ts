@@ -20,8 +20,70 @@ export const heldTranscriptsMigrations: FeatureMigrations = {
   }, {
     version: 4,
     sql: new URL("./migrations/held-transcripts/004.sql", import.meta.url),
+  }, {
+    version: 5,
+    sql: new URL("./migrations/held-transcripts/005.sql", import.meta.url),
   }],
 };
+
+export const MAX_HELD_SESSIONS = 128;
+
+/** Evict oldest held transcript sessions beyond maxSessions in one bounded pass. */
+export function evictExcessHeldSessions(
+  table: OtkDb["connection"],
+  maxSessions: number,
+  legacyDrainLimit = 16,
+): number {
+  const row = table.prepare(
+    "SELECT COUNT(*) AS count FROM held_transcript_sessions",
+  ).get() as { count?: number } | undefined;
+  const count = Number(row?.count ?? 0);
+  let evicted = 0;
+  if (count > maxSessions) {
+    const excess = count - maxSessions;
+    const victims = table.prepare(
+      `SELECT instance_id, session_id FROM held_transcript_sessions
+       ORDER BY touched_at ASC, instance_id ASC, session_id ASC
+       LIMIT ?`,
+    ).all(excess) as { instance_id: string; session_id: string }[];
+    const dropMessages = table.prepare(
+      `DELETE FROM held_transcript_messages
+       WHERE instance_id = ? AND session_id = ?`,
+    );
+    const dropSession = table.prepare(
+      `DELETE FROM held_transcript_sessions
+       WHERE instance_id = ? AND session_id = ?`,
+    );
+    for (const victim of victims) {
+      dropMessages.run(victim.instance_id, victim.session_id);
+      dropSession.run(victim.instance_id, victim.session_id);
+      evicted++;
+    }
+  }
+  // Incrementally drain legacy untracked sessions from pre-v5 databases without
+  // scanning or stalling startup.
+  if (count >= maxSessions && legacyDrainLimit > 0) {
+    const legacy = table.prepare(
+      `SELECT DISTINCT m.instance_id, m.session_id
+       FROM held_transcript_messages m
+       LEFT JOIN held_transcript_sessions s
+         ON s.instance_id = m.instance_id AND s.session_id = m.session_id
+       WHERE s.session_id IS NULL
+       LIMIT ?`,
+    ).all(legacyDrainLimit) as { instance_id: string; session_id: string }[];
+    if (legacy.length) {
+      const dropMessages = table.prepare(
+        `DELETE FROM held_transcript_messages
+         WHERE instance_id = ? AND session_id = ?`,
+      );
+      for (const victim of legacy) {
+        dropMessages.run(victim.instance_id, victim.session_id);
+        evicted++;
+      }
+    }
+  }
+  return evicted;
+}
 
 export type HeldTranscriptKey = SessionDirectoryKey;
 
@@ -36,10 +98,22 @@ export interface HeldTranscriptEntry extends HeldTranscriptBody {
 
 /** Persistence owns window bounds and order; callers supply encoded bodies in source order. */
 export class HeldTranscripts {
+  #lastTouch = 0;
   constructor(
     readonly db: OtkDb,
     readonly directory: SessionDirectory = new SessionDirectory(db),
-  ) {}
+    readonly maxSessions = MAX_HELD_SESSIONS,
+  ) {
+    if (!Number.isSafeInteger(maxSessions) || maxSessions < 1) {
+      throw new TypeError("Invalid held transcript session cap");
+    }
+  }
+
+  #touchClock(): number {
+    const now = Date.now();
+    this.#lastTouch = now > this.#lastTouch ? now : this.#lastTouch + 1;
+    return this.#lastTouch;
+  }
 
   generation(key: HeldTranscriptKey): number | undefined {
     return this.directory.generation(key);
@@ -54,6 +128,10 @@ export class HeldTranscripts {
       this.directory.accept({ instanceID, sessionID }, true, tx);
       this.db.connection.prepare(
         `DELETE FROM held_transcript_messages
+         WHERE instance_id = ? AND session_id = ?`,
+      ).run(instanceID, sessionID);
+      this.db.connection.prepare(
+        `DELETE FROM held_transcript_sessions
          WHERE instance_id = ? AND session_id = ?`,
       ).run(instanceID, sessionID);
     });
@@ -128,6 +206,19 @@ export class HeldTranscripts {
           generation,
           entry.body,
         );
+      }
+      if (kept.length) {
+        table.prepare(
+          `INSERT INTO held_transcript_sessions (instance_id, session_id, touched_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(instance_id, session_id) DO UPDATE SET touched_at = excluded.touched_at`,
+        ).run(instanceID, sessionID, this.#touchClock());
+        evictExcessHeldSessions(table, this.maxSessions);
+      } else {
+        table.prepare(
+          `DELETE FROM held_transcript_sessions
+           WHERE instance_id = ? AND session_id = ?`,
+        ).run(instanceID, sessionID);
       }
     });
   }

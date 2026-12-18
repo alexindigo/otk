@@ -24,7 +24,7 @@ export * from "./clock-reads.ts";
 export { DigestScheduler } from "./digest-scheduler.ts";
 export { type NativeReadLane, ReadAdmission } from "./read-admission.ts";
 export { NativeReadiness, type WaitForNativeRead } from "./native-readiness.ts";
-export { reviewActivity } from "./activity-review.ts";
+export { createSerializedReview, reviewActivity } from "./activity-review.ts";
 export { cachedStatements } from "./sqlite-statements.ts";
 export { StartupTerminalOrder } from "./startup-terminal-order.ts";
 export { assertServingTurn, runServingTurn } from "./serving-turn.ts";

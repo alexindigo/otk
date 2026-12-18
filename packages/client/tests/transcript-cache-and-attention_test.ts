@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertStrictEquals } from "@std/assert";
 import {
+  type AttentionEntry,
   type ClientFrame,
+  entityKey,
+  type EntityState,
   type InboxSnapshot,
   type Message,
   MESSAGE_WINDOW_SIZE,
@@ -9,6 +12,7 @@ import {
   type UserMessage,
 } from "@otk/protocol";
 import { SidecarConnection } from "../connection.ts";
+import { createEntityStateStore, presentedEntity } from "../entity-state.ts";
 import { createMemoryCacheStorage, LocalCache } from "../local-cache.ts";
 import {
   newestCommittedWindow,
@@ -18,6 +22,9 @@ import { createTranscriptProjection } from "../transcript-projection.ts";
 import {
   canAdmitTranscriptJob,
   createTranscripts,
+  MAX_WARM_FINISHED,
+  selectAttentionWarm,
+  selectSupervisionRetained,
   type TranscriptClock,
 } from "../transcripts.ts";
 import {
@@ -741,5 +748,229 @@ Deno.test("coolms grace keeps recently viewed session warm and resumes via trans
     );
   } finally {
     f.stop();
+  }
+});
+
+Deno.test("selectSupervisionRetained keeps all blocked and working sessions and caps 500 historical finished sessions", () => {
+  const candidates: EntityState[] = [
+    ...Array.from(
+      { length: 6 },
+      (_, i) => presentedEntity("session", `blk-${i}`, "blocked"),
+    ),
+    ...Array.from(
+      { length: 5 },
+      (_, i) => presentedEntity("session", `wrk-${i}`, "working"),
+    ),
+    ...Array.from({ length: 500 }, (_, i) => ({
+      ...presentedEntity(
+        "session",
+        `hist-${String(i).padStart(3, "0")}`,
+        "finished",
+      ),
+      terminal: 1000 + i,
+      terminalOrigin: "historical" as const,
+    })),
+  ];
+  const selected = selectSupervisionRetained(candidates);
+  assertEquals(selected.size, 6 + 5 + MAX_WARM_FINISHED);
+  for (let i = 0; i < 6; i++) assert(selected.has(`blk-${i}`));
+  for (let i = 0; i < 5; i++) assert(selected.has(`wrk-${i}`));
+  for (let i = 496; i < 500; i++) {
+    assert(selected.has(`hist-${String(i).padStart(3, "0")}`));
+  }
+  assertEquals(selected.has("hist-000"), false);
+
+  // Live finishes take priority over historical finishes even with smaller timestamps.
+  const withLive = selectSupervisionRetained([
+    ...candidates,
+    {
+      ...presentedEntity("session", "live-1", "finished"),
+      terminal: 50,
+      terminalOrigin: "live",
+    },
+    {
+      ...presentedEntity("session", "live-2", "finished"),
+      terminal: 60,
+    },
+  ], { liveFinishes: new Set(["live-2"]) });
+  assertEquals(withLive.size, 6 + 5 + MAX_WARM_FINISHED);
+  assert(withLive.has("live-1"));
+  assert(withLive.has("live-2"));
+  assert(withLive.has("hist-499"));
+  assert(withLive.has("hist-498"));
+  assertEquals(withLive.has("hist-497"), false);
+});
+
+Deno.test("selectAttentionWarm keeps urgent attention entries and caps finished-only entries", () => {
+  const entries: AttentionEntry[] = [
+    ...Array.from({ length: 500 }, (_, i) => ({
+      sessionID: `fin-${i}`,
+      kinds: ["finished" as const],
+    })),
+    { sessionID: "perm-1", kinds: ["permission"] },
+    { sessionID: "q-1", kinds: ["question", "finished"] },
+  ];
+  const entities = new Map<string, EntityState>(
+    Array.from({ length: 500 }, (_, i) => [
+      `fin-${i}`,
+      {
+        ...presentedEntity("session", `fin-${i}`, "finished"),
+        terminal: i,
+        terminalOrigin: "historical" as const,
+      },
+    ]),
+  );
+  const selected = selectAttentionWarm(entries, {
+    entity: (id) => entities.get(id),
+  });
+  assertEquals(selected, [
+    "perm-1",
+    "q-1",
+    "fin-499",
+    "fin-498",
+    "fin-497",
+    "fin-496",
+  ]);
+});
+
+Deno.test("createTranscripts bounds 500 historical finished sessions in supervision and inbox attention while preserving cooling", async () => {
+  const states: Record<string, EntityState> = {};
+  for (let i = 0; i < 500; i++) {
+    const id = `hist-${String(i).padStart(3, "0")}`;
+    states[entityKey("session", id)] = {
+      ...presentedEntity("session", id, "finished"),
+      terminal: 1000 + i,
+      terminalOrigin: "historical",
+    };
+  }
+  states[entityKey("session", "live-work")] = presentedEntity(
+    "session",
+    "live-work",
+    "working",
+  );
+  states[entityKey("session", "live-block")] = presentedEntity(
+    "session",
+    "live-block",
+    "blocked",
+  );
+  const entities = createEntityStateStore({ read: () => states });
+  const policy: MessagePolicy = {
+    ...fixtureMessagePolicy,
+    concurrency: 4,
+    coolms: 100,
+  };
+  const requests: Extract<ClientFrame, { t: "request" }>[] = [];
+  const time = manualClock();
+  const connection = new SidecarConnection("http://example.test", {
+    status() {},
+    frame() {},
+  }, { messages: policy });
+  Object.defineProperty(connection, "connected", { get: () => true });
+  connection.send = (frame) => {
+    if (frame.t === "request" && frame.method === "session.messages") {
+      requests.push(frame);
+    }
+  };
+  connection.subscribe = () => {};
+  connectRequests(connection.rpc);
+  const owner = createTranscripts({
+    connection: () => connection,
+    entry: () => undefined,
+    clock: time.clock,
+    entities: () => entities,
+  });
+  try {
+    owner.attachServer("server");
+    await flush();
+
+    // Only live-work + live-block + top 4 historical finished sessions warm.
+    assertEquals(
+      owner.get({ sidecarId: "server", sessionID: "live-work" })?.state
+        .temperature,
+      "warm",
+    );
+    assertEquals(
+      owner.get({ sidecarId: "server", sessionID: "live-block" })?.state
+        .temperature,
+      "warm",
+    );
+    assertEquals(
+      owner.get({ sidecarId: "server", sessionID: "hist-499" })?.state
+        .temperature,
+      "warm",
+    );
+    assertEquals(
+      owner.get({ sidecarId: "server", sessionID: "hist-496" })?.state
+        .temperature,
+      "warm",
+    );
+    assertEquals(
+      owner.get({ sidecarId: "server", sessionID: "hist-495" }),
+      undefined,
+    );
+    assertEquals(
+      owner.get({ sidecarId: "server", sessionID: "hist-000" }),
+      undefined,
+    );
+
+    // Live finish evicts oldest historical finished (hist-496) and cools it.
+    const liveKey = entityKey("session", "live-fin");
+    states[liveKey] = {
+      ...presentedEntity("session", "live-fin", "finished"),
+      terminal: 50,
+      terminalOrigin: "live",
+    };
+    entities.observe([liveKey], "live");
+    await flush();
+    assertEquals(
+      owner.get({ sidecarId: "server", sessionID: "live-fin" })?.state
+        .temperature,
+      "warm",
+    );
+    assertEquals(
+      owner.get({ sidecarId: "server", sessionID: "hist-496" })?.state
+        .temperature,
+      "cold",
+    );
+
+    // 500 finished-only entries in inbox.snapshot.attention also stay bounded.
+    owner.receive(
+      "server",
+      {
+        t: "inbox.snapshot",
+        generation: "g1",
+        revision: 1,
+        inbox: emptyInbox(
+          Array.from({ length: 500 }, (_, i) => ({
+            sessionID: `hist-${String(i).padStart(3, "0")}`,
+            kinds: ["finished" as const],
+          })),
+        ),
+      },
+      true,
+    );
+    assertEquals(
+      owner.get({ sidecarId: "server", sessionID: "hist-000" }),
+      undefined,
+    );
+    assertEquals(
+      owner.get({ sidecarId: "server", sessionID: "hist-495" }),
+      undefined,
+    );
+
+    // Resolving a live working session cools it cleanly.
+    const workKey = entityKey("session", "live-work");
+    states[workKey] = presentedEntity("session", "live-work", "none");
+    entities.observe([workKey], "live");
+    await flush();
+    assertEquals(
+      owner.get({ sidecarId: "server", sessionID: "live-work" })?.state
+        .temperature,
+      "cold",
+    );
+  } finally {
+    owner.stop();
+    connection.rpc.close();
+    entities.stop();
   }
 });

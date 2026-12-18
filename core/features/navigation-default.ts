@@ -7,12 +7,30 @@ import {
   type RememberedOutcome,
   type SessionHierarchyNode,
   type SessionMetadata,
+  type TaskDestination,
   urgentStatus,
 } from "@otk/protocol";
 import type { SessionHierarchy } from "../index/session-hierarchy.ts";
 
 type OwnerState = "ready" | "pending" | "unavailable";
 type OpenMark = "open" | "closed" | "notOpened";
+
+/** Build the navigation.default result, attaching TaskDestination when available
+ * so project switches resolve in one RPC hop without a serial tasks.destination call. */
+export function projectDefaultResult(
+  destination: string | null,
+  remembered: RememberedOutcome | undefined,
+  resolveDestination?: (id: string) => TaskDestination | null | undefined,
+): ProjectDefault {
+  const taskDestination = destination && resolveDestination
+    ? resolveDestination(destination) ?? undefined
+    : undefined;
+  return {
+    destination,
+    ...(remembered ? { remembered } : {}),
+    ...(taskDestination ? { taskDestination } : {}),
+  };
+}
 
 export function rememberedOutcome(state: {
   deleted: boolean;
@@ -42,11 +60,17 @@ export class NavigationDefault {
       openMark?(id: string): OpenMark;
       owner?(id: string): OwnerState;
       deleted?(id: string): boolean;
+      taskDestination?(id: string): TaskDestination | null | undefined;
     },
   ) {}
   async resolve(
     sessions: Pick<HarnessCore, "identities" | "listSessions">,
-    input: { directory: string; preferred?: string; attention?: boolean },
+    input: {
+      directory: string;
+      preferred?: string;
+      attention?: boolean;
+      includeDestination?: boolean;
+    },
     signal?: AbortSignal,
   ): Promise<ProjectDefault> {
     const { hierarchy } = this.source;
@@ -111,9 +135,12 @@ export class NavigationDefault {
     };
     signal?.throwIfAborted();
     let remembered: RememberedOutcome | undefined;
-    function result(destination: string | null): ProjectDefault {
-      return { destination, ...(remembered && { remembered }) };
-    }
+    const result = (destination: string | null): ProjectDefault =>
+      projectDefaultResult(
+        destination,
+        remembered,
+        input.includeDestination ? this.source.taskDestination : undefined,
+      );
     // Remember the exact selection only while it is still open.
     if (input.preferred && !input.attention) {
       const id = input.preferred;

@@ -15,6 +15,10 @@
 }
 .otk-popover-panel {
   position: absolute;
+  /* Chromium defaults position-visibility to anchors-visible, hiding open
+     interactive popovers when async layout or scrolling shifts their anchor
+     past its scrollport. Passive tooltips and row previews opt in below. */
+  position-visibility: always;
   position-try-fallbacks:
     flip-inline,
     flip-block,

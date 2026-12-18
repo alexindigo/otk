@@ -83,7 +83,11 @@ import {
 import { receiptTarget } from "./placed-target.ts";
 import { openInboxView } from "./inbox-view.ts";
 import { type InboxMaps, InboxPublisher } from "./inbox-publication.ts";
-import { prepareTaskHierarchy, registerInboxTasks } from "./inbox-tasks.ts";
+import {
+  prepareTaskHierarchy,
+  projectTaskDestination,
+  registerInboxTasks,
+} from "./inbox-tasks.ts";
 import { taskCreate } from "./task-create.ts";
 import {
   admitCreated,
@@ -100,6 +104,73 @@ const orderMoveReceipt = metadataReceipt(
     return true;
   },
 );
+
+/** Build pre-hydration supervision metadata from a joined SessionIdentity. */
+export function identityMetadataStub(
+  identity: SessionIdentity,
+  finishTime: number,
+): IndexMetadata {
+  const delivered = identity.delivered &&
+      identity.parentID !== undefined &&
+      identity.delivered.parentID === identity.parentID &&
+      identity.delivered.receipt.length > 0 &&
+      Number.isSafeInteger(identity.delivered.terminal) &&
+      identity.delivered.terminal > 0 &&
+      identity.delivered.terminal >= finishTime
+    ? identity.delivered
+    : undefined;
+  const terminal = delivered ? delivered.terminal : finishTime;
+  return {
+    id: identity.id,
+    directory: identity.directory,
+    projectID: identity.projectID ?? "",
+    ...(identity.parentID ? { parentID: identity.parentID } : {}),
+    title: "",
+    archived: !!identity.archived,
+    timeCreated: 0,
+    timeUpdated: 0,
+    status: "idle",
+    ...(terminal > 0 || delivered
+      ? {
+        activity: {
+          ...(terminal > 0 ? { terminal } : {}),
+          ...(delivered
+            ? {
+              delivered,
+              ...(delivered.runID ? { runID: delivered.runID } : {}),
+            }
+            : {}),
+        },
+      }
+      : {}),
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
+}
+
+/** Only active, unarchived, non-closed-task, undelivered root sessions may
+ * restore a yellow project finish before their full metadata is hydrated. */
+export function restorableUnseenIdentity(
+  supervision: SessionSupervision,
+  identity: SessionIdentity,
+  seenTime: number,
+  finishTime: number,
+  closedTask: boolean,
+): boolean {
+  if (identity.archived || closedTask || identity.parentID !== undefined) {
+    return false;
+  }
+  const verdict = supervision.session(
+    identityMetadataStub(identity, finishTime),
+    seenTime,
+    finishTime,
+  );
+  return verdict.status === "finished" && verdict.unseen === true;
+}
 
 type SeenEntry = { sessionID: string; terminal: number; runID?: string };
 type OpenedWrite = {
@@ -242,6 +313,11 @@ export class InboxFeature implements FrameSource {
     }
   }
   #views = new Map<string, () => InboxBaseline>();
+  taskDestination(
+    id: string,
+  ): import("@otk/protocol").TaskDestination | null {
+    return projectTaskDestination(this.index, this.#tasks, id);
+  }
   retained(): readonly string[] {
     const user = this.user;
     return [
@@ -256,7 +332,8 @@ export class InboxFeature implements FrameSource {
   ): readonly string[] {
     const user = this.user;
     return candidates.filter((id) =>
-      this.#finishes.has(id) && this.#unseen(id, user)
+      (this.#finishes.get(id) ?? 0) > 0 && !this.#inClosedTask(id) &&
+      this.#unseen(id, user)
     );
   }
   async restoreUnseenProjects(
@@ -277,10 +354,11 @@ export class InboxFeature implements FrameSource {
       (rows) => {
         if (!current() || this.user !== user) return;
         const placements: [string, string][] = [];
-        for (const { id, directory, projectID } of rows) {
+        for (const identity of rows) {
+          const { id, directory, projectID } = identity;
           if (
             this.#finishes.has(id) && !this.index.getMetadata(id) &&
-            this.#unseen(id, user)
+            this.#canRestoreUnseen(identity, user)
           ) {
             placements.push([
               id,
@@ -292,31 +370,51 @@ export class InboxFeature implements FrameSource {
       },
     );
   }
-  #unseen(id: string, user: string): boolean {
+  #inClosedTask(id: string, parentID?: string): boolean {
+    const owner = this.stores.tasks.owner(id) ??
+      (parentID ? this.stores.tasks.owner(parentID) : undefined);
+    return !!(owner && this.#tasks.get(owner)?.closed);
+  }
+  #hasOpenTasks(checkout: string): boolean {
+    for (const task of this.#tasks.values()) {
+      if (task.closed) continue;
+      const leaf = this.summaries?.leaf(task.directory) ?? task.directory;
+      if (leaf === checkout || task.directory === checkout) return true;
+    }
+    return false;
+  }
+  #canRestoreUnseen(identity: SessionIdentity, user: string): boolean {
+    const published = user === this.user &&
+      this.states.get(entityKey("session", identity.id));
+    if (published) {
+      return published.state === "finished" && published.counts.unseen > 0;
+    }
+    return restorableUnseenIdentity(
+      this.supervision,
+      identity,
+      this.#seenTerminal(identity.id, user),
+      this.#finishes.get(identity.id) ?? 0,
+      this.#inClosedTask(identity.id, identity.parentID),
+    );
+  }
+  #unseen(id: string, user: string, identity?: SessionIdentity): boolean {
     const entry = this.index.getMetadata(id);
     const published = user === this.user &&
       this.states.get(entityKey("session", id));
     if (published) return published.counts.unseen > 0;
-    // Before native hydration, retained history remains conservatively unseen.
+    const finishTime = this.#finishes.get(id) ?? 0;
+    // Before native hydration, retained history uses joined identity evidence
+    // when available so delivered helpers and archived rows never appear unseen.
+    const metadata = entry ??
+      identityMetadataStub(
+        identity ?? { id, directory: "", projectID: "" },
+        finishTime,
+      );
+    if (metadata.archived) return false;
     return this.supervision.session(
-      entry ?? {
-        id,
-        directory: "",
-        projectID: "",
-        title: "",
-        archived: false,
-        timeCreated: 0,
-        timeUpdated: 0,
-        status: "idle",
-        attention: {
-          permissions: 0,
-          questions: 0,
-          childPermissions: 0,
-          childQuestions: 0,
-        },
-      },
+      metadata,
       this.#seenTerminal(id, user),
-      this.#finishes.get(id) ?? 0,
+      finishTime,
     ).unseen === true;
   }
   #seenTerminal(id: string, user: string): number {
@@ -726,6 +824,8 @@ export class InboxFeature implements FrameSource {
       (id) => this.#opened.get(this.user)?.get(id),
       (id) => this.index.hierarchy.node(id)?.membership,
       (id) => this.index.hierarchy.directory(id),
+      (id) => !!this.#tasks.get(id)?.closed,
+      (checkout) => this.#hasOpenTasks(checkout),
     );
     const identityOwner = new ProjectIdentity(
       stores.checkouts,
@@ -1048,6 +1148,12 @@ export class InboxFeature implements FrameSource {
           for (const id of task.sessions) {
             if (!before.includes(id)) changedRoots.add(id);
           }
+          if (!!oldTask?.closed !== !!task.closed) {
+            for (const id of task.sessions) {
+              changedRoots.add(id);
+              if (task.closed) this.summaries.restoredFinish(id);
+            }
+          }
           if (oldTask && oldTask.directory !== task.directory) {
             this.#invalidateTasks(oldTask.directory);
             changedDirs.add(oldTask.directory);
@@ -1080,6 +1186,7 @@ export class InboxFeature implements FrameSource {
         }
         for (const dir of changedDirs) {
           this.summaries.taskVersion(dir, stores.tasks.taskVersion(dir));
+          this.summaries.touch(dir);
         }
         this.states.membershipChanged(changedRoots);
       }),

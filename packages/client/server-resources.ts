@@ -44,7 +44,7 @@ import type {
   MergedMetadata,
 } from "./index.ts";
 import { createInbox, type InboxModel, projectHierarchy } from "./inbox.ts";
-import { LocalCache } from "./local-cache.ts";
+import { LocalCache, selectCachedProjectPreview } from "./local-cache.ts";
 import {
   deliveredProjectTasks,
   MetadataHydrator,
@@ -189,7 +189,16 @@ export interface ServerResources {
     project: ProjectSelection,
     preferred?: string,
     attention?: boolean,
+    includeDestination?: boolean,
   ): Promise<import("@otk/protocol").ProjectDefault>;
+  /** Synchronous LocalCache preview for instant project switch before RPC settles. */
+  cachedProjectPreview?(
+    project: ProjectSelection,
+    preferred?: string,
+  ): {
+    selection: Selection;
+    destination: import("@otk/protocol").TaskDestination;
+  } | undefined;
   /** Presentation routing only; native/persisted directories remain unchanged. */
   projectDirectory?(
     sidecar: string,
@@ -518,11 +527,16 @@ export function createServerResources(o: {
             projects: roster.projects,
             summaries: roster.summaries,
           });
+          for (const project of roster.projects) {
+            void cache!.loadProject(project.directory);
+          }
         });
       }
     }
     return cache;
   };
+  const isHistoryPending = (id: string): boolean =>
+    (historyPendingByServer.get(id)?.size ?? 0) > 0;
   const hydrator = (id: string): MetadataHydrator => {
     let owner = hydrators.get(id);
     if (!owner) {
@@ -530,6 +544,7 @@ export function createServerResources(o: {
       owner = new MetadataHydrator({
         cache: localCache(id),
         settings: conn.hydrationSettings,
+        historyPending: isHistoryPending(id),
         rpc: {
           taskSessions: (taskID, signal) =>
             conn.rpc.call("tasks.sessionsList", { taskID }, signal),
@@ -548,6 +563,18 @@ export function createServerResources(o: {
         },
         onProjectTasks: (directory, tasks) =>
           inbox(id).mergeProjectTasks?.(directory, tasks),
+        onTaskSessions: (_directory, _taskID, sessions) => {
+          const top = sessions[0]?.id;
+          if (top && !localCache(id).transcript(top)) {
+            void localCache(id).loadTranscript(top);
+          }
+        },
+        onProjectSessions: (_directory, sessions) => {
+          const top = sessions[0]?.id;
+          if (top && !localCache(id).transcript(top)) {
+            void localCache(id).loadTranscript(top);
+          }
+        },
       });
       hydrators.set(id, owner);
     }
@@ -561,13 +588,17 @@ export function createServerResources(o: {
         ) => item.id) ?? [],
       );
       historyPendingByServer.set(id, pending);
-      localCache(id).setHistoryPending(pending.size > 0);
+      const active = pending.size > 0;
+      localCache(id).setHistoryPending(active);
+      hydrators.get(id)?.setHistoryPending(active);
     } else if (frame.t === "harness" && frame.target) {
       const pending = historyPendingByServer.get(id) ?? new Set<string>();
       if (frame.target.historyPending) pending.add(frame.target.id);
       else pending.delete(frame.target.id);
       historyPendingByServer.set(id, pending);
-      localCache(id).setHistoryPending(pending.size > 0);
+      const active = pending.size > 0;
+      localCache(id).setHistoryPending(active);
+      hydrators.get(id)?.setHistoryPending(active);
     }
   };
   const persistRoster = (id: string) => {
@@ -610,6 +641,7 @@ export function createServerResources(o: {
       currentDirectory: visible?.project.sidecarId === id
         ? visible.project.directory
         : undefined,
+      historyPending: isHistoryPending(id),
     });
   };
   const missingOrder = new Map<string, Set<string>>();
@@ -1742,13 +1774,30 @@ export function createServerResources(o: {
         );
       }
     },
-    async projectSession(project, preferred, attention) {
+    async projectSession(project, preferred, attention, includeDestination) {
       const connection = sidecars.connection(project.sidecarId);
       return await connection.rpc.call("navigation.default", {
         directory: project.directory,
         preferred,
         ...(attention ? { attention: true } : {}),
+        ...(includeDestination ? { includeDestination: true } : {}),
       });
+    },
+    cachedProjectPreview(project, preferred) {
+      const cache = localCaches.get(project.sidecarId);
+      const cached = cache?.project(project.directory);
+      if (!cached) return undefined;
+      const liveTasks = inboxes.get(project.sidecarId)?.state.inbox.tasks
+        .filter((task) => task.directory === project.directory) ?? [];
+      const preview = selectCachedProjectPreview(cached, preferred, liveTasks);
+      if (!preview) return undefined;
+      return {
+        selection: {
+          sidecarId: project.sidecarId,
+          sessionID: preview.sessionID,
+        },
+        destination: preview.destination,
+      };
     },
     projectDirectory: (sidecar, directory, repoID) =>
       projectOwner(sidecar).resolve(directory, repoID),
@@ -1983,9 +2032,7 @@ export function createServerResources(o: {
         return owner.directories().map((directory) => {
           const row = owner.row(directory, now)!;
           const slot = order.slot(directory);
-          const program = slot?.ordinal === 0
-            ? replica.member(slot.id)
-            : undefined;
+          const program = slot ? replica.member(slot.id) : undefined;
           const unsettled = nameWriter(s.id).unsettled(directory) ||
             !!slot &&
               (order.unsettled(slot.id) ||

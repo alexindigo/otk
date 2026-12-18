@@ -141,6 +141,24 @@ export async function prepareTaskHierarchy(
   signal?.throwIfAborted();
 }
 
+/** Single server projection of a session's task destination from hierarchy + tasks. */
+export function projectTaskDestination(
+  index: IndexStore,
+  tasks: ReadonlyMap<string, TaskRecord>,
+  id: string,
+): TaskDestination | null {
+  const hierarchy = index.hierarchy;
+  const node = hierarchy.node(id), directory = hierarchy.directory(id);
+  if (!node || !directory) return null;
+  const task = node.taskID ? tasks.get(node.taskID) : undefined;
+  return {
+    directory,
+    hierarchy: node,
+    ...(task ? { task } : {}),
+    ...(index.getMetadata(id)?.deleted ? { deleted: true } : {}),
+  };
+}
+
 export function registerInboxTasks(
   rpc: RpcRegistry,
   s: { tasks: Tasks; seen: Seen },
@@ -193,16 +211,7 @@ export function registerInboxTasks(
   }
 
   function publishedTaskDestination(id: string): TaskDestination | null {
-    const hierarchy = o.index.hierarchy;
-    const node = hierarchy.node(id), directory = hierarchy.directory(id);
-    if (!node || !directory) return null;
-    const task = node.taskID ? o.tasks.get(node.taskID) : undefined;
-    return {
-      directory,
-      hierarchy: node,
-      ...(task ? { task } : {}),
-      ...(o.index.getMetadata(id)?.deleted ? { deleted: true } : {}),
-    };
+    return projectTaskDestination(o.index, o.tasks, id);
   }
 
   function checkTaskRoot(

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertStrictEquals, assertThrows } from "@std/assert";
 import { createDisclosures, DISCLOSURE_KINDS } from "../disclosure.ts";
-import { projectHierarchy } from "../inbox.ts";
+import { nestedWorktreeTitle, projectHierarchy } from "../inbox.ts";
 import { projectBranchPresentation, projectTree } from "../project-tree.ts";
 
 const repo = { scope: "one", id: "/repo" };
@@ -329,6 +329,45 @@ Deno.test("sidebar worktree titles follow the complete sibling set without renam
     text: worktree.displayName,
     tooltip:
       "infrastructure-release.backup-helpers\n/checkouts/infrastructure-release.backup-helpers",
+  });
+});
+
+Deno.test("Issue 2.313: un-nested top-level worktree rows (depth === 0) keep full displayName without stripping parent prefix", () => {
+  const main = "/Projects/configqml";
+  assertEquals(
+    nestedWorktreeTitle(
+      "configqml.hotfix-055",
+      "/Projects/configqml.hotfix-055",
+      main,
+      0,
+      [],
+    ),
+    undefined,
+  );
+  assertEquals(
+    nestedWorktreeTitle(
+      "configqml.hotfix-055",
+      "/Projects/configqml.hotfix-055",
+      main,
+      1,
+      ["configqml.hotfix-055"],
+    ),
+    {
+      text: "hotfix-055",
+      tooltip: "configqml.hotfix-055\n/Projects/configqml.hotfix-055",
+    },
+  );
+  const alias = row("/Projects/configqml.hotfix-055", "none", main);
+  const [unNested] = projectHierarchy([alias]);
+  assertEquals(unNested.displayName, "configqml.hotfix-055");
+  assertEquals(
+    "worktreeTitle" in unNested ? unNested.worktreeTitle : undefined,
+    undefined,
+  );
+  const [, nested] = projectHierarchy([row(main, "none", main), alias]);
+  assertEquals("worktreeTitle" in nested && nested.worktreeTitle, {
+    text: "hotfix-055",
+    tooltip: "configqml.hotfix-055\n/Projects/configqml.hotfix-055",
   });
 });
 Deno.test("branch collapse hides every child and archive regardless of status", () => {

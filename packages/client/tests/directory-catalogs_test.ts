@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
 import { createDirectoryCatalogs } from "../directory-catalogs.ts";
-import { createCatalogCodecs } from "@otk/protocol";
+import { createCatalogCodecs, OperationFailure } from "@otk/protocol";
 import { catalogPending, catalogReadFeedback } from "../catalog-resource.ts";
 import type { CatalogChunk, CatalogPublication } from "@otk/protocol";
 
@@ -9,7 +9,13 @@ Deno.test("an inline catalog lease shares readiness without starting or keeping 
   const notices: (string | undefined)[] = [];
   const owner = createDirectoryCatalogs({
     watch: () => ({
-      result: Promise.reject(new Error("Native unavailable")),
+      result: Promise.reject(
+        new OperationFailure(
+          "rejected",
+          "action.rejected",
+          new Error("Rejected"),
+        ),
+      ),
       release() {},
     }),
     demand: () => Promise.resolve(),
@@ -29,6 +35,28 @@ Deno.test("an inline catalog lease shares readiness without starting or keeping 
   assertEquals(notices, ["watch", undefined]);
   assertEquals(inline.view("project").state.tag, "failed");
   inline.release();
+  owner.stop();
+});
+
+Deno.test("transient native.unavailable watch failure keeps inline failed state without raising a global notice", async () => {
+  const notices: (string | undefined)[] = [];
+  const owner = createDirectoryCatalogs({
+    watch: () => ({
+      result: Promise.reject(new Error("Native unavailable")),
+      release() {},
+    }),
+    demand: () => Promise.resolve(),
+    refresh: () => Promise.resolve(),
+    codecs: createCatalogCodecs(),
+    supportsChoice: (kind) => kind === "project",
+    noticed: (_directory, scope, failure) => {
+      notices.push(failure ? scope : undefined);
+    },
+  });
+  const regular = owner.acquire("/p");
+  assertEquals((await regular.view("project").settle()).tag, "failed");
+  assertEquals(notices, []);
+  regular.release();
   owner.stop();
 });
 

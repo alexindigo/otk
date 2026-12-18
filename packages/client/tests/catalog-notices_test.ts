@@ -12,7 +12,7 @@ import { catalogNotices } from "../server-catalogs.ts";
 import type { OperationReport } from "../failure-features.ts";
 
 const failure = (diagnosticID: string): PublicFailure => ({
-  code: "native.unavailable",
+  code: "action.rejected",
   retry: "same-intent",
   diagnosticID,
   facts: { reason: "Fixture catalog unavailable", status: 503 },
@@ -98,6 +98,55 @@ Deno.test("the catalog owner announces a kind once per published identity and re
     assertEquals(seen, [["models", "outage"]]);
     owner.receive({ t: "catalog.snapshot", catalog: snapshot(3, undefined) });
     assertEquals(seen, [["models", "outage"], ["models", undefined]]);
+  } finally {
+    lease.release();
+    owner.stop();
+  }
+});
+
+Deno.test("transient native.unavailable catalog failures raise zero global notices across all scopes", async () => {
+  const r = reports();
+  const notice = catalogNotices("local", r.report);
+  const transient: PublicFailure = {
+    code: "native.unavailable",
+    retry: "same-intent",
+    diagnosticID: "transient-1",
+    facts: { reason: "The native catalog did not settle while reading files." },
+  };
+  notice("/p", "files", transient);
+  notice("/p", "models", transient);
+  notice("/p", "watch", transient);
+  assertEquals(r.raised, []);
+
+  const seen: Array<[string, string | undefined]> = [];
+  const owner = createDirectoryCatalogs({
+    watch: () => ({
+      result: Promise.resolve({
+        instance: "host",
+        directory: "/p",
+        generation: "g",
+        revision: 1,
+        paths: { style: "posix", separator: "/" },
+        values: {
+          files: { state: "unavailable", revision: 1, failure: transient },
+          models: { state: "unavailable", revision: 1, failure: transient },
+        },
+      }),
+      release() {},
+    }),
+    demand: () => Promise.resolve(),
+    refresh: () => Promise.resolve(),
+    codecs: createCatalogCodecs(),
+    noticed: (_directory, scope, value) =>
+      seen.push([scope, value?.diagnosticID]),
+  });
+  const lease = owner.acquire("/p");
+  try {
+    await lease.ready();
+    assertEquals(seen, []);
+    // Inline view feedback still surfaces the failure for the consumer.
+    assertEquals(lease.view("files").state.tag, "failed");
+    assertEquals(lease.view("models").state.tag, "failed");
   } finally {
     lease.release();
     owner.stop();

@@ -8,6 +8,28 @@ import {
   replaceDraftRange,
 } from "@otk/client";
 import { summarizePaste } from "../../components/prompt/paste.ts";
+async function resolvePastedPath(
+  ctx: {
+    supports(capability: "files"): boolean;
+    rpc(
+      method: "find.files",
+      params: { sessionID: string; query: string },
+    ): Promise<readonly { path: string }[]>;
+    sessionID(): string;
+  },
+  path: string | undefined,
+): Promise<readonly { path: string }[]> {
+  if (!path || !ctx.supports("files")) return [];
+  try {
+    return await ctx.rpc("find.files", {
+      sessionID: ctx.sessionID(),
+      query: path,
+    });
+  } catch {
+    return [];
+  }
+}
+
 export function registerPastePrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "paste",
@@ -21,7 +43,6 @@ export function registerPastePrompt(prompt: PromptRegistry): void {
       "sessionID",
       "active",
       "settleDraft",
-      "fail",
     ],
     create: (ctx) => ({
       async paste(event) {
@@ -51,40 +72,29 @@ export function registerPastePrompt(prompt: PromptRegistry): void {
           },
           summarized ? newChipCaret : start + text.length,
         );
-        try {
-          const path = serverPath(text),
-            matches = path && ctx.supports("files")
-              ? await ctx.rpc("find.files", {
-                sessionID: ctx.sessionID(),
-                query: path,
-              })
-              : [];
-          if (!ctx.active()) return;
-          if (path && matches.some((file) => file.path === path)) {
-            ctx.settleDraft(
-              (current) => {
-                prior = current;
-                return current === draft
-                  ? insertChip(
-                    current,
-                    start,
-                    start + text.length,
-                    `@${path}`,
-                    {
-                      kind: "file",
-                      source: "path",
-                      path,
-                    },
-                  )
-                  : current;
-              },
-              newChipCaret,
-            );
-          }
-        } catch (error) {
-          if (ctx.active() && ctx.settleDraft((current) => current) === draft) {
-            ctx.fail(error);
-          }
+        const path = serverPath(text);
+        const matches = await resolvePastedPath(ctx, path);
+        if (!ctx.active()) return;
+        if (path && matches.some((file) => file.path === path)) {
+          ctx.settleDraft(
+            (current) => {
+              prior = current;
+              return current === draft
+                ? insertChip(
+                  current,
+                  start,
+                  start + text.length,
+                  `@${path}`,
+                  {
+                    kind: "file",
+                    source: "path",
+                    path,
+                  },
+                )
+                : current;
+            },
+            newChipCaret,
+          );
         }
       },
     }),

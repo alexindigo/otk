@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertThrows } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import { V2NativeDb } from "../native-db.ts";
+import {
+  hasIndexPrefix,
+  idleMessagePredicateSql,
+  shellRootCandidateSql,
+  V2NativeDb,
+} from "../native-db.ts";
 import type { SessionID } from "@otk/contract";
 import { sessionIdentity } from "../../../core/reports/hosted-reads.ts";
 import { metadata } from "../metadata.ts";
@@ -214,6 +219,183 @@ Deno.test("V2 historical terminal metadata retains the native quota cause and re
           "Check your provider quota or choose another available model, then send a new prompt.",
         );
       }
+    } finally {
+      db.close();
+    }
+  } finally {
+    writer.close();
+    Deno.removeSync(root, { recursive: true });
+  }
+});
+
+Deno.test("V2 supervision terminals paginate parent-first DESC with guarded subqueries and scalar activity clocks", () => {
+  const root = Deno.makeTempDirSync({ prefix: "v2-terminals-desc-" });
+  const file = root + "/native.db";
+  const writer = new DatabaseSync(file);
+  try {
+    writer.exec(`
+      CREATE TABLE project(id TEXT,worktree TEXT);
+      INSERT INTO project VALUES('p','/repo');
+      CREATE TABLE session_v2(
+        id TEXT PRIMARY KEY,
+        project_id TEXT,
+        directory TEXT,
+        parent_id TEXT,
+        time_created INTEGER,
+        time_updated INTEGER,
+        time_busy INTEGER,
+        time_idle INTEGER,
+        idle_outcome TEXT,
+        title TEXT
+      );
+      CREATE TABLE session_message(
+        id TEXT,
+        session_id TEXT,
+        type TEXT,
+        seq INTEGER,
+        time_created INTEGER,
+        data TEXT
+      );
+      INSERT INTO session_v2 VALUES
+        ('ses_z_parent','p','/repo',NULL,10,100,20,100,'succeeded','Parent'),
+        ('ses_m_child','p','/repo','ses_z_parent',15,200,25,200,'failed','Failed child'),
+        ('ses_a_shell','p','/repo',NULL,30,300,NULL,NULL,NULL,'Shell root'),
+        ('ses_b_idle_only','p','/repo',NULL,40,400,NULL,NULL,NULL,'Non-terminal');
+      INSERT INTO session_message VALUES
+        ('m_bad','ses_z_parent','assistant',1,50,'{invalid-json'),
+        ('m_child_idle','ses_m_child','idle',1,200,'{"outcome":"failed","error":{"type":"provider.quota","message":"Quota hit"}}'),
+        ('m_shell','ses_a_shell','shell',1,300,'{"time":{"completed":350}}');
+    `);
+    const db = new V2NativeDb(file);
+    try {
+      const page1 = db.terminals("", 2);
+      assertEquals(
+        page1.map((row) => row.id),
+        ["opcv2-ses_z_parent", "opcv2-ses_m_child"],
+        "DESC scan must visit parent (higher inverted-timestamp ID) before child",
+      );
+      assertEquals(page1[0].timeUpdated, 100);
+      assertEquals(page1[1].activity?.runID, "m_child_idle");
+      assertEquals(page1[1].activity?.legacyAcknowledgement, {
+        terminal: 200,
+        runID: "m_child_idle",
+      });
+      assertEquals(
+        page1[1].activity?.terminalFailure?.facts?.reason,
+        "Quota hit",
+      );
+      const page2 = db.terminals(page1.at(-1)!.id, 2);
+      assertEquals(page2.map((row) => row.id), ["opcv2-ses_a_shell"]);
+      assertEquals(page2[0].activity?.terminal, 350);
+      assertEquals(page2[0].timeUpdated, 350);
+      const page3 = db.terminals(page2.at(-1)!.id, 2);
+      assertEquals(page3, []);
+    } finally {
+      db.close();
+    }
+  } finally {
+    writer.close();
+    Deno.removeSync(root, { recursive: true });
+  }
+});
+
+Deno.test("V2 supervision terminals skip legacy V1 and empty roots before probing shell messages and use (session_id, time_created) index for idle lookups", () => {
+  const root = Deno.makeTempDirSync({ prefix: "v2-terminals-shell-guard-" });
+  const file = root + "/native.db";
+  const writer = new DatabaseSync(file);
+  try {
+    writer.exec(`
+      CREATE TABLE project(id TEXT,worktree TEXT);
+      INSERT INTO project VALUES('p','/repo');
+      CREATE TABLE session(id TEXT PRIMARY KEY,directory TEXT,time_created INTEGER);
+      CREATE TABLE event_sequence(aggregate_id TEXT PRIMARY KEY,seq INTEGER NOT NULL,owner_id TEXT);
+      CREATE TABLE session_v2(
+        id TEXT PRIMARY KEY,
+        project_id TEXT,
+        directory TEXT,
+        parent_id TEXT,
+        time_created INTEGER,
+        time_updated INTEGER,
+        time_busy INTEGER,
+        time_idle INTEGER,
+        idle_outcome TEXT,
+        title TEXT
+      );
+      CREATE TABLE session_message(
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        type TEXT,
+        seq INTEGER,
+        time_created INTEGER,
+        data TEXT
+      );
+      CREATE INDEX session_message_session_type_seq_idx ON session_message(session_id,type,seq);
+      CREATE INDEX session_message_session_time_created_id_idx ON session_message(session_id,time_created,id);
+      INSERT INTO session VALUES ('ses_z_legacy','/repo',1);
+      INSERT INTO session_v2 VALUES
+        ('ses_z_legacy','p','/repo',NULL,1,10,NULL,NULL,NULL,'Legacy V1 root'),
+        ('ses_y_empty','p','/repo',NULL,2,20,NULL,NULL,NULL,'Empty V2 root'),
+        ('ses_m_parent','p','/repo',NULL,10,100,20,100,'succeeded','V2 parent'),
+        ('ses_k_child','p','/repo','ses_m_parent',15,200,25,200,'failed','V2 child'),
+        ('ses_a_shell','p','/repo',NULL,30,300,NULL,NULL,NULL,'V2 shell-only root');
+      INSERT INTO event_sequence VALUES
+        ('ses_z_legacy',5,NULL),
+        ('ses_y_empty',1,NULL),
+        ('ses_m_parent',4,NULL),
+        ('ses_k_child',4,NULL),
+        ('ses_a_shell',3,NULL);
+      INSERT INTO session_message VALUES
+        ('m_legacy_fake','ses_z_legacy','shell',1,10,'{"time":{"completed":11}}'),
+        ('m_empty_fake','ses_y_empty','shell',1,20,'{"time":{"completed":21}}'),
+        ('m_child_idle','ses_k_child','idle',1,200,'{"outcome":"failed","error":{"type":"provider.quota","message":"Quota hit"}}'),
+        ('m_shell','ses_a_shell','shell',1,300,'{"time":{"completed":350}}');
+    `);
+    const db = new V2NativeDb(file);
+    try {
+      assertEquals(
+        hasIndexPrefix(db.db, "session_message", [
+          "session_id",
+          "time_created",
+        ]),
+        true,
+      );
+      assertEquals(
+        hasIndexPrefix(db.db, "session_message", ["type", "session_id"]),
+        false,
+      );
+      assertEquals(
+        shellRootCandidateSql({ legacySessions: true, eventSequences: true })
+          .includes("FROM session old"),
+        true,
+      );
+      assertEquals(
+        shellRootCandidateSql({ legacySessions: true, eventSequences: true })
+          .includes("FROM event_sequence es"),
+        true,
+      );
+      const idlePredicate = idleMessagePredicateSql(true);
+      assertEquals(idlePredicate.includes("+m.type='idle'"), true);
+      const idlePlan = db.db.prepare(
+        `EXPLAIN QUERY PLAN SELECT (SELECT m.id ${idlePredicate}) FROM session_v2 s WHERE s.id='ses_k_child'`,
+      ).all().map((r) => String(r.detail)).join("\n");
+      assertEquals(
+        idlePlan.includes("session_message_session_time_created_id_idx"),
+        true,
+        idlePlan,
+      );
+      const page = db.terminals("", 10);
+      assertEquals(
+        page.map((row) => row.id),
+        ["opcv2-ses_m_parent", "opcv2-ses_k_child", "opcv2-ses_a_shell"],
+        "legacy V1 and empty V2 roots must not trigger shell EXISTS probes; real V2 idle + shell-only roots must still qualify",
+      );
+      assertEquals(page[1].activity?.runID, "m_child_idle");
+      assertEquals(
+        page[1].activity?.terminalFailure?.facts?.reason,
+        "Quota hit",
+      );
+      assertEquals(page[2].activity?.terminal, 350);
+      assertEquals(page[2].timeUpdated, 350);
     } finally {
       db.close();
     }

@@ -60,6 +60,31 @@ function deliveryToolSQL(data: string): string {
   },'$.state.resultReceived',CASE WHEN json_type(${data},'$.state.content')='array' AND EXISTS(SELECT 1 FROM json_each(${data},'$.state.content') result WHERE json_extract(result.value,'$.type')='text' AND json_type(result.value,'$.text')='text') THEN 1 ELSE 0 END)`;
 }
 
+const cachedDeliverySchemas = new WeakMap<
+  object,
+  { split: boolean; receiptBound: boolean }
+>();
+
+/** Cache PRAGMA table_info schema checks once per native SQLite connection. */
+export function deliverySchema(
+  db: Pick<DatabaseSync, "prepare">,
+): { split: boolean; receiptBound: boolean } {
+  const existing = cachedDeliverySchemas.get(db);
+  if (existing) return existing;
+  const split = db.prepare("PRAGMA table_info(session_part)").all().some((r) =>
+    r.name === "session_id"
+  );
+  const eventColumns = new Set(
+    db.prepare("PRAGMA table_info(event)").all().map((r) => r.name),
+  );
+  const receiptBound = ["created", "aggregate_id", "type", "data", "seq"].every(
+    (name) => eventColumns.has(name),
+  );
+  const value = { split, receiptBound };
+  cachedDeliverySchemas.set(db, value);
+  return value;
+}
+
 /** Bounded native keyset; split and legacy-inline calls share the same codec.
  * Only scalar metadata leaves SQL; no tool output or synthetic text is read. */
 export function scanDeliveries(
@@ -83,21 +108,13 @@ export function scanDeliveries(
     ).all(parent, seq, limit);
   if (!keys.length) return { updates: [], complete: true, cursor };
   const upper = Number(keys.at(-1)!.seq);
-  const split = db.prepare("PRAGMA table_info(session_part)").all().some((r) =>
-    r.name === "session_id"
-  );
-  const eventColumns = new Set(
-    db.prepare("PRAGMA table_info(event)").all().map((r) => r.name),
-  );
+  const { split, receiptBound: hasEventBound } = deliverySchema(db);
   // Promotion creates the parent message after enqueue, potentially after a
   // successor child execution. The materialized message proves receipt; the
   // exact matching enqueue bounds which child idle could have produced it.
-  const receiptBound =
-    ["created", "aggregate_id", "type", "data", "seq"].every((name) =>
-        eventColumns.has(name)
-      )
-      ? `(SELECT e.created FROM event e WHERE e.aggregate_id=m.session_id AND e.type IN ('session.inbox.enqueued.1','session.inbox.enqueued') AND e.seq<m.seq AND json_valid(e.data) AND json_extract(e.data,'$.inboxID')=m.id ORDER BY e.seq DESC LIMIT 1)`
-      : "NULL";
+  const receiptBound = hasEventBound
+    ? `(SELECT e.created FROM event e WHERE e.aggregate_id=m.session_id AND e.type IN ('session.inbox.enqueued.1','session.inbox.enqueued') AND e.seq<m.seq AND json_valid(e.data) AND json_extract(e.data,'$.inboxID')=m.id ORDER BY e.seq DESC LIMIT 1)`
+    : "NULL";
   const rows = db.prepare(
     `WITH bounded AS (SELECT * FROM session_message WHERE session_id=? AND seq>=? AND seq<=?), candidates AS (
     SELECT m.seq,-1 AS ordinal,m.id AS receipt,m.time_created AS received,${receiptBound} AS enqueued,json_object('type','synthetic','metadata',json_extract(m.data,'$.metadata')) AS scalar

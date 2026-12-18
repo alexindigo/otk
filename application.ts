@@ -450,6 +450,7 @@ export async function startApplication(
                 }) ===
                 undefined;
         },
+        taskDestination: (id) => inbox.taskDestination(id),
       }),
     );
     sources.push(

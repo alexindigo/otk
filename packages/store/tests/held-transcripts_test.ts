@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { HeldTranscripts, heldTranscriptsMigrations, OtkDb } from "../mod.ts";
+import {
+  evictExcessHeldSessions,
+  HeldTranscripts,
+  heldTranscriptsMigrations,
+  MAX_HELD_SESSIONS,
+  OtkDb,
+} from "../mod.ts";
 
 Deno.test("directory rejects pre-delete generations after authoritative resurrection", () => {
   const path = Deno.makeTempDirSync();
@@ -128,6 +134,43 @@ Deno.test("purging fences a captured held read or write across reopen", () => {
       db2.close();
     }
   } finally {
+    Deno.removeSync(path, { recursive: true });
+  }
+});
+
+Deno.test("HeldTranscripts enforces cross-session LRU cap and drains legacy untracked rows", () => {
+  const path = Deno.makeTempDirSync();
+  const db = new OtkDb(path, [heldTranscriptsMigrations], { busyms: 1000 });
+  const msg = (id: string) => [{
+    id,
+    body: JSON.stringify({ id }),
+    inProgress: false,
+  }];
+  try {
+    assertEquals(MAX_HELD_SESSIONS, 128);
+    const held = new HeldTranscripts(db, undefined, 2);
+    const k1 = { instanceID: "host", sessionID: "s1" };
+    const k2 = { instanceID: "host", sessionID: "s2" };
+    const k3 = { instanceID: "host", sessionID: "s3" };
+    held.replace(k1, msg("m1"), 10);
+    held.replace(k2, msg("m2"), 10);
+    // Refresh k1 so k2 becomes the least recently used session.
+    held.replace(k1, msg("m1b"), 10);
+    held.replace(k3, msg("m3"), 10);
+    assertEquals(held.read(k2), []);
+    assertEquals(held.read(k1).map((r) => r.id), ["m1b"]);
+    assertEquals(held.read(k3).map((r) => r.id), ["m3"]);
+
+    // Insert a legacy untracked row directly and prove evictExcessHeldSessions drains it.
+    db.connection.prepare(
+      `INSERT INTO held_transcript_messages
+         (instance_id, session_id, message_id, ordinal, generation, body)
+       VALUES ('host', 'legacy', 'ml', 0, 0, '{}')`,
+    ).run();
+    assertEquals(evictExcessHeldSessions(db.connection, 2, 4), 1);
+    assertEquals(held.read({ instanceID: "host", sessionID: "legacy" }), []);
+  } finally {
+    db.close();
     Deno.removeSync(path, { recursive: true });
   }
 });

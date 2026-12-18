@@ -495,6 +495,55 @@ Deno.test("programs and project order jointly gate rows per sidecar; roots borro
   }
 });
 
+Deno.test("Issue 2.313: project order aliases (ordinal > 0) inherit their slot program membership", () => {
+  const f = fixture();
+  try {
+    const inbox = metadata();
+    inbox.projects.push({ ...inbox.projects[0], directory: "/p.alias" });
+    const summary = (directory: string) => ({
+      directory,
+      status: "none" as const,
+      lastActivity: 1,
+      sessionCount: 1,
+      unseenCount: 0,
+      hasSessions: true,
+      authority: "current" as const,
+    });
+    inbox.summaries = {
+      "/p": summary("/p"),
+      "/p.alias": summary("/p.alias"),
+    };
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "alias-programs",
+      revision: 1,
+      inbox,
+    });
+    publishOrder(f, "local", [["/p", "/p.alias"]], 1, false);
+    f.receive("local", {
+      t: "programs",
+      revision: 1,
+      auto: true,
+      programs: [{
+        id: "first",
+        name: "First",
+        named: true,
+        origin: "user",
+      }],
+      members: { "/p": { program: "first", by: "user" } },
+    });
+    const rows = f.resources.projects(100)
+      .filter((r) => r.sidecarId === "local")
+      .map((r) => [r.directory, r.program]);
+    assertEquals(rows, [
+      ["/p", { id: "first", by: "user" }],
+      ["/p.alias", { id: "first", by: "user" }],
+    ]);
+  } finally {
+    f.resources.stop();
+  }
+});
+
 Deno.test("sidebar identities stay ordered through state/recency ticks, explicit moves reorder and arrivals append", () => {
   const f = fixture();
   const inbox = metadata();

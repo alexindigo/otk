@@ -7,6 +7,7 @@ import {
   MAX_CACHED_TRANSCRIPT_ITEMS,
   mergeUpsertOnlyProject,
   mergeUpsertOnlyRoster,
+  selectCachedProjectPreview,
   selectTranscriptEvictions,
 } from "../local-cache.ts";
 
@@ -259,4 +260,63 @@ Deno.test("LocalCache falls back gracefully to no-op when indexedDB is unavailab
   assertEquals(cache.roster?.projects, []);
   assertEquals(cache.transcript("s1")?.items.length, 1);
   cache.close();
+});
+
+Deno.test("selectCachedProjectPreview chooses open preferred session or newest open task root and ignores closed tasks", () => {
+  const closedTask = {
+    id: "t-closed",
+    directory: "/p",
+    name: "Closed",
+    order: 0,
+    sessions: ["s-closed"],
+    closed: true as const,
+  };
+  const openTask = {
+    id: "t-open",
+    directory: "/p",
+    name: "Open",
+    order: 1,
+    sessions: ["s-old", "s-new"],
+  };
+  const cached = {
+    directory: "/p",
+    tasks: [closedTask, openTask],
+    recentSessions: [
+      {
+        id: "s-closed",
+        directory: "/p",
+        title: "Closed",
+        timeCreated: 100,
+      },
+      {
+        id: "s-new",
+        directory: "/p",
+        title: "New",
+        timeCreated: 50,
+      },
+      {
+        id: "s-old",
+        directory: "/p",
+        title: "Old",
+        timeCreated: 10,
+      },
+    ],
+    taskVersion: 1,
+    tasksPageSize: 50,
+    tasksComplete: true,
+    tasksCursor: null,
+    lastActivity: 100,
+    sessionCount: 3,
+    scopesKey: "/p",
+    recentLimit: 10,
+    savedAt: 1,
+  };
+  const picked = selectCachedProjectPreview(cached);
+  assertEquals(picked?.sessionID, "s-new");
+  assertEquals(picked?.destination.task?.id, "t-open");
+  assertEquals(picked?.destination.hierarchy.ancestry, "complete");
+
+  const preferred = selectCachedProjectPreview(cached, "s-old");
+  assertEquals(preferred?.sessionID, "s-old");
+  assertEquals(preferred?.destination.task?.id, "t-open");
 });

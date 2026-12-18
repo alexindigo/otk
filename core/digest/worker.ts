@@ -11,6 +11,7 @@ import {
   digestMigrations,
   DigestStore,
   digestTurnCursor,
+  digestWorkerDbOptions,
   processStorage,
 } from "@otk/store";
 import { selectDigestProvider, type WorkerDigestSink } from "./providers.ts";
@@ -44,6 +45,7 @@ import {
   DigestPublicationOrder,
   type DigestPublicationReservation,
 } from "./publication-order.ts";
+import { attachDeliveryReceipts } from "./delivery-attach.ts";
 import { DigestBatch } from "./batch.ts";
 import { DigestProgress } from "./progress.ts";
 import { diagnosticsLog } from "../diagnostics-log.ts";
@@ -254,18 +256,8 @@ async function sendRaw(
   }
   signal.throwIfAborted();
   credit.available--;
-  if (value.t === "catalog" && !value.terminalInventory && sink?.delivered) {
-    const facts = new Map(
-      sink.delivered(value.entries.map((entry) => entry.id))
-        .map((fact) => [fact.id, fact.delivered]),
-    );
-    value = {
-      ...value,
-      entries: value.entries.map((entry) => ({
-        ...entry,
-        activity: { ...entry.activity, delivered: facts.get(entry.id) },
-      })),
-    };
+  if (sink?.delivered) {
+    value = attachDeliveryReceipts(value, sink.delivered.bind(sink));
   }
   post(value);
   // A completed publication is one bounded chunk, even when more credit is ready.
@@ -789,18 +781,20 @@ async function start(
       );
     db = await sqliteRetry(
       () =>
-        new DigestDb(message.statePath, [
-          digestMigrations,
-        ], {
-          busyms: 0,
-          diagnostic: (text) =>
-            diagnosticsLog("info")(
-              "info",
-              message.instance === undefined
-                ? text
-                : `digest (${message.instance}): ${text}`,
-            ),
-        }),
+        new DigestDb(
+          message.statePath,
+          [digestMigrations],
+          digestWorkerDbOptions({
+            busyms: 0,
+            diagnostic: (text) =>
+              diagnosticsLog("info")(
+                "info",
+                message.instance === undefined
+                  ? text
+                  : `digest (${message.instance}): ${text}`,
+              ),
+          }),
+        ),
       lifetime.signal,
       policy,
       wait,

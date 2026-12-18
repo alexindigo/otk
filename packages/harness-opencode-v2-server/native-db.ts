@@ -23,6 +23,58 @@ const required = {
     "time_updated",
   ],
 };
+
+/** Detect whether a table has a non-partial index starting with the given column prefix. */
+export function hasIndexPrefix(
+  db: Pick<DatabaseSync, "prepare">,
+  table: string,
+  prefix: readonly string[],
+): boolean {
+  const indexes = db.prepare(
+    `PRAGMA index_list("${table.replaceAll('"', '""')}")`,
+  )
+    .all();
+  for (const index of indexes) {
+    if (Number(index.partial) === 1 || typeof index.name !== "string") continue;
+    const cols = db.prepare(
+      `PRAGMA index_info("${index.name.replaceAll('"', '""')}")`,
+    ).all().map((row) => String(row.name));
+    if (
+      cols.length >= prefix.length &&
+      prefix.every((name, i) => cols[i] === name)
+    ) return true;
+  }
+  return false;
+}
+
+/** Narrow non-idle root candidates before probing session_message for shell terminals. */
+export function shellRootCandidateSql(options: {
+  legacySessions: boolean;
+  eventSequences: boolean;
+}): string {
+  const guards = ["s.parent_id IS NULL"];
+  if (options.legacySessions) {
+    guards.push(
+      "NOT EXISTS(SELECT 1 FROM session old WHERE old.id=s.id AND old.time_created=s.time_created AND old.directory=s.directory)",
+    );
+  }
+  if (options.eventSequences) {
+    guards.push(
+      "EXISTS(SELECT 1 FROM event_sequence es WHERE es.aggregate_id=s.id AND es.seq>1)",
+    );
+  }
+  return guards.join(" AND ");
+}
+
+/** Prefer a (session_id, time_created) index when present so idle lookups seek one timestamp. */
+export function idleMessagePredicateSql(
+  hasMessageTimeIndex: boolean,
+): string {
+  return hasMessageTimeIndex
+    ? "FROM session_message m WHERE m.session_id=s.id AND m.time_created=s.time_idle AND +m.type='idle'"
+    : "FROM session_message m WHERE m.session_id=s.id AND m.type='idle' AND m.time_created=s.time_idle";
+}
+
 /** Read-only native metadata owner; the application opens it in the digest worker.
  * Never creates or migrates native data. */
 export class V2NativeDb {
@@ -31,6 +83,9 @@ export class V2NativeDb {
   readonly columns: Set<string>;
   readonly messageClocks: boolean;
   readonly messageIDs: boolean;
+  readonly hasMessageTimeIndex: boolean;
+  readonly legacySessions: boolean;
+  readonly eventSequences: boolean;
   readonly worktreeColumns: Set<string>;
   constructor(
     readonly file: string,
@@ -67,6 +122,24 @@ export class V2NativeDb {
       this.messageClocks = ["session_id", "seq", "type", "time_created", "data"]
         .every((name) => messages.has(name));
       this.messageIDs = messages.has("id");
+      this.hasMessageTimeIndex = this.messageClocks &&
+        hasIndexPrefix(db, "session_message", ["session_id", "time_created"]);
+      const legacy = new Set(
+        db.prepare("PRAGMA table_info(session)").all().map((row) =>
+          String(row.name)
+        ),
+      );
+      this.legacySessions = ["id", "directory", "time_created"].every((name) =>
+        legacy.has(name)
+      );
+      const sequences = new Set(
+        db.prepare("PRAGMA table_info(event_sequence)").all().map((row) =>
+          String(row.name)
+        ),
+      );
+      this.eventSequences = ["aggregate_id", "seq"].every((name) =>
+        sequences.has(name)
+      );
       this.worktreeColumns = new Set(
         db.prepare("PRAGMA table_info(worktree)").all().map((row) =>
           String(row.name)
@@ -97,8 +170,7 @@ export class V2NativeDb {
   #projection(): string {
     const idleRecords = this.messageClocks && this.columns.has("time_idle") &&
       this.columns.has("idle_outcome");
-    const idleAtTerminal =
-      "FROM session_message m WHERE m.session_id=s.id AND m.type='idle' AND m.time_created=s.time_idle";
+    const idleAtTerminal = idleMessagePredicateSql(this.hasMessageTimeIndex);
     return "s.id,s.parent_id,s.directory,s.project_id,s.time_created,s.time_updated," +
       sessionRecencySql(this.columns, this.messageClocks) +
       " AS activity_time," +
@@ -116,11 +188,11 @@ export class V2NativeDb {
         : "NULL AS idle_outcome") +
       "," +
       (this.messageClocks
-        ? "coalesce((SELECT json_extract(m.data,'$.time.completed') FROM session_message m WHERE m.session_id=s.id AND m.type='shell' AND json_valid(m.data) AND json_extract(m.data,'$.time.completed')>0 ORDER BY m.seq DESC LIMIT 1),0)"
+        ? "CASE WHEN s.parent_id IS NULL THEN coalesce((SELECT json_extract(m.data,'$.time.completed') FROM session_message m WHERE m.session_id=s.id AND m.type='shell' AND json_valid(m.data) AND json_extract(m.data,'$.time.completed')>0 ORDER BY m.seq DESC LIMIT 1),0) ELSE 0 END"
         : "0") +
       " AS terminal," +
       (idleRecords && this.messageIDs
-        ? `(SELECT m.id ${idleAtTerminal} AND s.parent_id IS NOT NULL AND json_valid(m.data) AND json_extract(m.data,'$.outcome')=s.idle_outcome ORDER BY m.seq DESC LIMIT 1)`
+        ? `CASE WHEN s.parent_id IS NOT NULL AND s.time_idle>0 THEN (SELECT m.id ${idleAtTerminal} AND json_valid(m.data) AND json_extract(m.data,'$.outcome')=s.idle_outcome ORDER BY m.seq DESC LIMIT 1) END`
         : "NULL") +
       " AS run_id," +
       (idleRecords && this.messageIDs
@@ -128,9 +200,8 @@ export class V2NativeDb {
            THEN (SELECT count(*) FROM (SELECT 1 ${idleAtTerminal} LIMIT 2)) END`
         : "NULL") +
       " AS terminal_matches," +
-      (this.messageClocks && this.columns.has("time_idle") &&
-          this.columns.has("idle_outcome")
-        ? "(SELECT json_object('type',json_extract(m.data,'$.error.type'),'message',json_extract(m.data,'$.error.message')) FROM session_message m WHERE s.idle_outcome='failed' AND m.session_id=s.id AND m.type='idle' AND m.time_created=s.time_idle AND json_valid(m.data) AND json_extract(m.data,'$.outcome')='failed' ORDER BY m.seq DESC LIMIT 1)"
+      (idleRecords
+        ? `CASE WHEN s.idle_outcome='failed' AND s.time_idle>0 THEN (SELECT json_object('type',json_extract(m.data,'$.error.type'),'message',json_extract(m.data,'$.error.message')) ${idleAtTerminal} AND json_valid(m.data) AND json_extract(m.data,'$.outcome')='failed' ORDER BY m.seq DESC LIMIT 1) END`
         : "NULL") +
       " AS terminal_error";
   }
@@ -227,27 +298,88 @@ export class V2NativeDb {
         this.#metadata(row)
       );
   }
-  /** Only proven finishes are startup supervision demand, never an idle catalog. */
+  /** Only proven finishes are startup supervision demand, never an idle catalog.
+   * V2 session IDs are inverted-timestamp descending, so DESC visits parents before children. */
   terminals(after: string, limit: number): NativeMetadata[] {
     this.observe?.("supervision-terminals");
-    return this.#terminalRows(
-      "session_v2 s WHERE s.id>?",
-      after ? ids.decode(after) : "",
-      limit,
-    );
+    return after
+      ? this.#terminalRows(
+        "session_v2 s",
+        "s.id<?",
+        [ids.decode(after)],
+        limit,
+      )
+      : this.#terminalRows("session_v2 s", undefined, [], limit);
   }
-  terminalsByID(keys: readonly string[]): SessionMetadata[] {
+  terminalsByID(keys: readonly string[]): NativeMetadata[] {
     this.observe?.("supervision-terminals-keyed");
     return this.#terminalRows(
       "json_each(?) wanted CROSS JOIN session_v2 s ON s.id=wanted.value",
-      JSON.stringify([...new Set(keys.map(ids.decode))]),
+      undefined,
+      [JSON.stringify([...new Set(keys.map(ids.decode))])],
       keys.length,
     );
   }
-  #terminalRows(source: string, parameter: string, limit: number) {
-    return this.db.prepare(
-      `SELECT * FROM (SELECT ${this.#projection()} FROM ${source}) WHERE (time_idle>0 AND idle_outcome IN ('succeeded','failed','interrupted')) OR (parent_id IS NULL AND terminal>0) ORDER BY id LIMIT ?`,
-    ).all(parameter, limit).map((row) => this.#metadata(row));
+  #terminalRows(
+    source: string,
+    keyset: string | undefined,
+    parameters: readonly string[],
+    limit: number,
+  ): NativeMetadata[] {
+    const hasIdle = this.columns.has("time_idle") &&
+      this.columns.has("idle_outcome");
+    if (!hasIdle && !this.messageClocks) return [];
+    const idleQualified = hasIdle
+      ? "(coalesce(s.time_idle,0)>0 AND coalesce(s.idle_outcome,'') IN ('succeeded','failed','interrupted'))"
+      : "0";
+    const shellCandidate = shellRootCandidateSql({
+      legacySessions: this.legacySessions,
+      eventSequences: this.eventSequences,
+    });
+    const shellQualified = this.messageClocks
+      ? `(${shellCandidate} AND EXISTS(SELECT 1 FROM session_message m WHERE m.session_id=s.id AND m.type='shell' AND json_valid(m.data) AND json_extract(m.data,'$.time.completed')>0))`
+      : "0";
+    const whereClause = keyset
+      ? `WHERE ${keyset} AND (${idleQualified} OR ${shellQualified})`
+      : `WHERE (${idleQualified} OR ${shellQualified})`;
+    const terminalExpr = this.messageClocks
+      ? `CASE WHEN s.parent_id IS NULL THEN coalesce((SELECT json_extract(m.data,'$.time.completed') FROM session_message m WHERE m.session_id=s.id AND m.type='shell' AND json_valid(m.data) AND json_extract(m.data,'$.time.completed')>0 ORDER BY m.seq DESC LIMIT 1),0) ELSE 0 END`
+      : "0";
+    const idleAtTerminal = idleMessagePredicateSql(this.hasMessageTimeIndex);
+    const idleRecords = this.messageClocks && hasIdle;
+    const scalarClocks = [
+      "coalesce(s.time_created,0)",
+      this.columns.has("time_busy") ? "coalesce(s.time_busy,0)" : "0",
+      this.columns.has("time_idle") ? "coalesce(s.time_idle,0)" : "0",
+      "s.terminal",
+    ].join(",");
+    const optionalCols = [
+      this.columns.has("path") ? "s.path" : "NULL AS path",
+      this.columns.has("agent") ? "s.agent" : "NULL AS agent",
+      this.columns.has("title") ? "s.title" : "NULL AS title",
+      this.columns.has("time_archived")
+        ? "s.time_archived"
+        : "NULL AS time_archived",
+      this.columns.has("time_busy") ? "s.time_busy" : "NULL AS time_busy",
+      this.columns.has("time_idle") ? "s.time_idle" : "NULL AS time_idle",
+      this.columns.has("idle_outcome")
+        ? "s.idle_outcome"
+        : "NULL AS idle_outcome",
+    ].join(",");
+    const runIDExpr = idleRecords && this.messageIDs
+      ? `CASE WHEN s.parent_id IS NOT NULL AND ${idleQualified} THEN (SELECT m.id ${idleAtTerminal} AND json_valid(m.data) AND json_extract(m.data,'$.outcome')=s.idle_outcome ORDER BY m.seq DESC LIMIT 1) END`
+      : "NULL";
+    const matchesExpr = idleRecords && this.messageIDs
+      ? `CASE WHEN s.parent_id IS NOT NULL AND ${idleQualified} THEN (SELECT count(*) FROM (SELECT 1 ${idleAtTerminal} LIMIT 2)) END`
+      : "NULL";
+    const errorExpr = idleRecords
+      ? `CASE WHEN s.idle_outcome='failed' AND s.time_idle>0 THEN (SELECT json_object('type',json_extract(m.data,'$.error.type'),'message',json_extract(m.data,'$.error.message')) ${idleAtTerminal} AND json_valid(m.data) AND json_extract(m.data,'$.outcome')='failed' ORDER BY m.seq DESC LIMIT 1) END`
+      : "NULL";
+    const sql =
+      `WITH qualified AS (SELECT s.id,s.parent_id,s.directory,s.project_id,s.time_created,s.time_updated,${optionalCols} FROM ${source} ${whereClause} ORDER BY s.id DESC LIMIT ?), enriched AS (SELECT s.*,${terminalExpr} AS terminal FROM qualified s) SELECT s.id,s.parent_id,s.directory,s.project_id,s.time_created,s.time_updated,max(${scalarClocks}) AS activity_time,s.path,s.agent,s.title,s.time_archived,s.time_idle,s.idle_outcome,s.terminal,${runIDExpr} AS run_id,${matchesExpr} AS terminal_matches,${errorExpr} AS terminal_error FROM enriched s ORDER BY s.id DESC`;
+    return this.db.prepare(sql).all(...parameters, limit).map((row) =>
+      this.#metadata(row)
+    );
   }
   facts(keys: readonly string[]): SessionFacts[] {
     this.observe?.("session-facts");
@@ -295,8 +427,11 @@ export class V2NativeDb {
   }
   identities(keys: readonly SessionID[]): SessionIdentityFact[] {
     this.observe?.("identities");
+    const archived = this.columns.has("time_archived")
+      ? ",s.time_archived"
+      : ",NULL AS time_archived";
     return this.db.prepare(
-      "SELECT s.id,s.directory,s.parent_id FROM session_v2 s JOIN json_each(?) wanted ON s.id=wanted.value ORDER BY s.id",
+      `SELECT s.id,s.directory,s.parent_id${archived} FROM session_v2 s JOIN json_each(?) wanted ON s.id=wanted.value ORDER BY s.id`,
     )
       .all(JSON.stringify([...new Set(keys.map(ids.decode))])).map((row) => ({
         id: ids.encode(String(row.id)) as SessionID,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { preserveFailure, randomID } from "@otk/protocol";
+import { OperationFailure, preserveFailure, randomID } from "@otk/protocol";
 import type {
   CatalogChunk,
   CatalogChunkKinds,
@@ -15,6 +15,7 @@ import type {
 import { createState, type StateFactory } from "./state.ts";
 import type { CatalogOwner, CatalogState } from "./catalog-resource.ts";
 import { presentFailure } from "./failure-features.ts";
+import { RequestFailure } from "./failures.ts";
 export interface DirectoryCatalogState {
   catalog?: DirectoryCatalog;
   watchFailure?: PublicFailure;
@@ -93,6 +94,23 @@ interface Resource {
   >;
   retired: Set<string>;
 }
+/** Preserve an already-typed catalog RPC failure code; untyped read errors default to transient native.unavailable. */
+export function catalogReadFailure(cause: unknown): PublicFailure {
+  if (cause instanceof RequestFailure) return cause.failure;
+  return preserveFailure(cause, {
+    code: cause instanceof OperationFailure ? cause.code : "native.unavailable",
+    diagnosticID: randomID(),
+    retry: "same-intent",
+  });
+}
+
+/** Transient catalog outages (D141/D146 Class b) resolve silently without global toasts. */
+export function isTransientCatalogFailure(
+  failure: PublicFailure | undefined,
+): boolean {
+  return failure?.code === "native.unavailable";
+}
+
 /** One demanded directory resource; volatile values and builders leave with its final borrower. */
 /** A kind's failure as the notice sees it: the sidecar's published failure
  * (one identity across its retries) wins over this tab's read attempt. */
@@ -136,12 +154,7 @@ export function createDirectoryCatalogs(o: {
 }): ClientDirectoryCatalogs {
   const resources = new Map<string, Resource>();
   let stopped = false;
-  const readFailure = (cause: unknown) =>
-    preserveFailure(cause, {
-      code: "native.unavailable",
-      diagnosticID: randomID(),
-      retry: "same-intent",
-    });
+  const readFailure = catalogReadFailure;
   const refresh = (r: Resource, kinds?: (keyof DirectoryCatalogKinds)[]) => {
     const key = JSON.stringify(kinds ? [...kinds].sort() : null);
     const pending = r.refreshes.get(key);
@@ -349,11 +362,7 @@ export function createDirectoryCatalogs(o: {
     })
       .catch((cause) => {
         if (!r.alive || at !== r.version) return;
-        r.current.watchFailure = preserveFailure(cause, {
-          code: "native.unavailable",
-          diagnosticID: randomID(),
-          retry: "same-intent",
-        });
+        r.current.watchFailure = readFailure(cause);
         r.notify();
         o.diagnostic?.(cause);
       }).finally(() => {
@@ -375,7 +384,12 @@ export function createDirectoryCatalogs(o: {
     if (!o.noticed) return;
     const next = new Map<string, PublicFailure>();
     if (r.alive && r.noticeRefs) {
-      if (r.current.watchFailure) next.set("watch", r.current.watchFailure);
+      if (
+        r.current.watchFailure &&
+        !isTransientCatalogFailure(r.current.watchFailure)
+      ) {
+        next.set("watch", r.current.watchFailure);
+      }
       const kinds = new Set<keyof DirectoryCatalogKinds>([
         ...Object.keys(r.current.catalog?.values ?? {}) as Kind[],
         ...r.readFailures.keys(),
@@ -385,7 +399,9 @@ export function createDirectoryCatalogs(o: {
           r.current.catalog?.values[kind],
           r.readFailures.get(kind)?.failure,
         );
-        if (failure) next.set(kind, failure);
+        if (failure && !isTransientCatalogFailure(failure)) {
+          next.set(kind, failure);
+        }
       }
     }
     for (const [scope, id] of r.noticed) {
