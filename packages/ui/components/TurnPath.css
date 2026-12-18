@@ -222,9 +222,8 @@
 }
 .otk-turn-path-note-text {
   min-inline-size: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 .otk-turn-path-note-link {
   flex: none;
