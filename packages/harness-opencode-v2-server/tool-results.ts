@@ -9,7 +9,9 @@ const record = (value: unknown): Record<string, unknown> =>
     : {};
 /** Strip only a known producer's exact outer envelope. Descriptions can contain
  * quotes/newlines and the body can contain nested tag-like text. Metadata, never
- * parsing arbitrary attributes, supplies identity and state. */
+ * parsing arbitrary attributes, supplies identity and state. OpenCode 2.5.1
+ * wraps the same report as a `<background-result kind="subagent">`, whose
+ * state is `running` while a completed child still has outstanding work. */
 export function subagentBody(
   output: string,
   sessionID: string | undefined,
@@ -17,13 +19,26 @@ export function subagentBody(
   description?: string,
 ): string | undefined {
   if (sessionID === undefined || state === undefined) return;
-  const prefix = `<subagent sessionID="${sessionID}" state="${state}"${
-      description === undefined ? "" : ` description="${description}"`
-    }>\n`,
-    suffix = "\n</subagent>";
-  return output.startsWith(prefix) && output.endsWith(suffix)
-    ? output.slice(prefix.length, -suffix.length)
-    : undefined;
+  const named = description === undefined
+    ? ""
+    : ` description="${description}"`;
+  const identity = `sessionID="${sessionID}"`;
+  const envelopes: [string, string][] = [
+    [`<subagent ${identity} state="${state}"${named}>\n`, "\n</subagent>"],
+    ...[state, ...(state === "completed" ? ["running"] : [])].map(
+      function backgroundEnvelope(wrapped): [string, string] {
+        return [
+          `<background-result kind="subagent" ${identity} state="${wrapped}"${named}>\n`,
+          "\n</background-result>",
+        ];
+      },
+    ),
+  ];
+  for (const [prefix, suffix] of envelopes) {
+    if (output.startsWith(prefix) && output.endsWith(suffix)) {
+      return output.slice(prefix.length, -suffix.length);
+    }
+  }
 }
 type Result<
   K extends ToolResultFact["kind"],

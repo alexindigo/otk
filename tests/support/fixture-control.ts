@@ -135,6 +135,8 @@ export const profiles = {
   "transport-enrichment": "v1",
   "transport-cooling": "v1",
   "transport-restart": "v1",
+  "v2-synthetic-fresh": "v1",
+  "v2-synthetic-upgrade": "v1",
   "contract-core": "neutral",
   "contract-messages-highlight": "neutral",
   "contract-messages-codeblocks": "neutral",
@@ -327,6 +329,30 @@ export interface TestLease {
   lease: string;
   directory: string;
   baseline: Record<string, Json>;
+}
+export interface SyntheticProjectSeed {
+  name: "alpha" | "beta" | "gamma";
+  directory: string;
+}
+export interface SyntheticSessionSeed {
+  id: string;
+  nativeID: string;
+  directory: string;
+  title: string;
+  prompt: string;
+  reply: string;
+}
+export interface SyntheticV2Seed {
+  projects: {
+    alpha: SyntheticProjectSeed;
+    beta: SyntheticProjectSeed;
+    gamma: SyntheticProjectSeed;
+  };
+  sessions: {
+    alphaA: SyntheticSessionSeed;
+    alphaB: SyntheticSessionSeed;
+    all: SyntheticSessionSeed[];
+  };
 }
 
 export function object(value: unknown): Record<string, unknown> {

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ReportPort } from "@otk/contract";
-import type { HarnessCore } from "@otk/harness";
+import type { ReportPort, SessionID } from "@otk/contract";
+import type {
+  HarnessCore,
+  SessionIndexView,
+  TranscriptIngress,
+} from "@otk/harness";
 import {
   createReportBridge,
   type ReportBridge,
@@ -24,13 +28,69 @@ function boundStream<T extends { stream: string }>(
   }
 }
 
+type ChangeSubscription = (
+  id: string,
+  count: number,
+  resumed?: Parameters<NonNullable<HarnessCore["subscriptions"]>>[2],
+) => void;
+
+/** One subscription demand per session: browser viewers plus a helper hold.
+ * The adapter sees a change only when the combined count changes, and a
+ * session is released only when neither a viewer nor a hold remains. */
+export class SessionDemand {
+  #viewers = new Map<string, number>();
+  #holds = new Set<string>();
+  #change?: ChangeSubscription;
+  bind(change: ChangeSubscription): void {
+    this.#change = change;
+  }
+  count(id: string): number {
+    return (this.#viewers.get(id) ?? 0) + (this.#holds.has(id) ? 1 : 0);
+  }
+  view(
+    id: string,
+    count: number,
+    resumed?: Parameters<ChangeSubscription>[2],
+  ): void {
+    if (count) this.#viewers.set(id, count);
+    else this.#viewers.delete(id);
+    this.#change?.(id, this.count(id), resumed);
+  }
+  hold(id: string, held: boolean): void {
+    const before = this.count(id);
+    if (held) this.#holds.add(id);
+    else this.#holds.delete(id);
+    const after = this.count(id);
+    if (before !== after) this.#change?.(id, after);
+  }
+  clear(): void {
+    this.#viewers.clear();
+    this.#holds.clear();
+  }
+}
+
 /** Holds a legacy instance's report port before its own scoped start sink exists. */
 export function legacyReportBinding(
-  options: Omit<ReportBridgeOptions, "sink" | "startGeneration"> & {
-    publication: PagePublication;
-  },
+  options:
+    & Omit<
+      ReportBridgeOptions,
+      "sink" | "startGeneration" | "publication" | "holdChild"
+    >
+    & {
+      publication:
+        & ReportBridgeOptions["publication"]
+        & PagePublication
+        & Pick<TranscriptIngress, "bind" | "ownerLost" | "stop">;
+      /** The adapter streams only subscribed sessions, so a helper child whose
+       * parent is viewed must be held as a subscription of its own. */
+      holdChildren?: boolean;
+    },
 ) {
+  const { holdChildren, ...bridgeOptions } = options;
   let bridge: ReportBridge | undefined;
+  const demand = new SessionDemand();
+  let worker: SessionIndexView | undefined;
+  let stopping: Promise<void> | undefined;
   let generation = 0;
   const report: ReportPort = {
     open(input) {
@@ -39,7 +99,7 @@ export function legacyReportBinding(
     },
     close(input) {
       const active = boundStream(input, generation);
-      if (active) bridge?.close(active);
+      if (active && !stopping) bridge?.close(active);
     },
     status(input) {
       bridge?.status(input);
@@ -61,6 +121,32 @@ export function legacyReportBinding(
       if (active) bridge?.projects(active);
     },
   };
+  // Temporary worker and transcript reads. The reporting adapter never holds the
+  // scoped index or sees its request, hierarchy or publication operations.
+  const digestReadback = {
+    hydrated(id: string) {
+      const row = worker?.getMetadata(id);
+      if (row && !row.deleted) return row;
+    },
+    helper(id: string) {
+      return worker?.helper(id);
+    },
+    observeHelper(notify: (id: string) => void) {
+      return worker?.observeDigest(notify);
+    },
+    turns(id: string) {
+      return worker?.get(id)?.digest.turns;
+    },
+    activityRecovery(): readonly string[] {
+      return (worker?.snapshotEntries() ?? []).flatMap(function demand(row) {
+        return !row.deleted &&
+            (row.status !== "idle" || row.attention.error ||
+              row.attention.permissions || row.attention.questions)
+          ? [row.id]
+          : [];
+      });
+    },
+  };
   function bind(core: HarnessCore, readPage?: ReadNativePage): void {
     const { start, stop, subscriptions } = core;
     let pageSink: Parameters<HarnessCore["start"]>[0] | undefined;
@@ -80,8 +166,19 @@ export function legacyReportBinding(
       if (bridge) return await start.call(core, sink);
       const epoch = ++generation;
       pageSink = sink;
+      worker = sink.index;
+      options.publication.bind(function deliver(id, op, clock) {
+        if (epoch === generation) sink.content(id, op, clock);
+      });
       const next = createReportBridge({
-        ...options,
+        ...bridgeOptions,
+        ...(holdChildren && {
+          holdChild: function holdChild(id: SessionID, held: boolean) {
+            demand.hold(id, held);
+            core.holdTranscript?.(id, held);
+          },
+        }),
+        legacyPackets: true,
         sink,
         startGeneration: function startGeneration() {
           return generation;
@@ -90,32 +187,40 @@ export function legacyReportBinding(
       bridge = next;
       try {
         await start.call(core, sink);
+        // Startup includes installing the project seeds it reported.
+        await next.projectsSettled();
       } catch (error) {
         if (generation === epoch) {
           bridge = undefined;
+          worker = undefined;
           generation++;
         }
         throw error;
       }
     };
-    core.stop = async function stopReporting() {
-      const epoch = generation;
+    core.stop = function stopReporting() {
+      if (stopping) return stopping;
       const owner = bridge;
-      try {
-        await stop.call(core);
-      } finally {
-        if (epoch === generation) {
-          await owner?.stopTranscript();
-          bridge = undefined;
-          generation++;
-        }
-      }
+      options.publication.ownerLost();
+      stopping = stop.call(core).finally(async function stopped() {
+        await owner?.stopTranscript();
+        options.publication.stop();
+        options.publication.resetClock();
+        owner?.dispose();
+        demand.clear();
+        bridge = undefined;
+        worker = undefined;
+        generation++;
+        stopping = undefined;
+      });
+      return stopping;
     };
-    core.subscriptions = function reportDemand(id, count) {
-      if (!count) {
-        bridge?.releaseViewer(id as import("@otk/contract").SessionID);
-      }
-      subscriptions?.call(core, id, count);
+    demand.bind(function changeSubscription(id, count, resumed) {
+      if (!count) bridge?.releaseViewer(id as SessionID);
+      subscriptions?.call(core, id, count, resumed);
+    });
+    core.subscriptions = function reportSubscriptions(id, count, resumed) {
+      demand.view(id, count, resumed);
     };
     publishReads(core);
   }
@@ -124,5 +229,5 @@ export function legacyReportBinding(
       return bridge;
     });
   }
-  return { report, bind, publishReads };
+  return { report, bind, publishReads, digestReadback };
 }

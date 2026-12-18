@@ -42,6 +42,8 @@ import {
   isAssistantTerminal,
   knownHarnessState,
   latestTerminal,
+  type OutcomeTime,
+  outcomeTime,
   promptTextBlocks,
   reduceMessage,
 } from "@otk/protocol";
@@ -69,6 +71,7 @@ import type {
   FormRequest,
   HarnessProblem,
   HarnessState,
+  HelperSummary,
   Message,
   Part,
   RunStatus,
@@ -145,6 +148,8 @@ interface RequestCut {
   readonly kind?: RequestView;
 }
 export interface ReportBridge extends ReportPort {
+  /** Joins project seed installations and the publications ordered behind them. */
+  projectsSettled(): Promise<void>;
   readonly capabilities: ReadonlySet<string>;
   markRequests(
     input: { session: SessionID; kind?: RequestView },
@@ -156,6 +161,10 @@ export interface ReportBridge extends ReportPort {
     input: { session: SessionID; correlation: string },
   ): Delivery | undefined;
   requestViews(session: string): RequestUpsert[];
+  requestsCovered(
+    session: string,
+    kind: "permission" | "question" | "form",
+  ): boolean;
   formCut(): number;
   mergeLocationForms(
     items: FormRequest[],
@@ -365,6 +374,41 @@ function mergeSessionMetadata(
   };
 }
 
+/** Ordered publication behind project seed installation. Synchronous seeds
+ * publish at once; an asynchronous installation delays this and every later
+ * publication until it settles, so authority never precedes its seeds. */
+export class SeedCut {
+  #tail: Promise<void> | undefined;
+  after(installed: void | Promise<void>, publish: () => void): void {
+    const tail = this.#tail;
+    if (!tail && !(installed instanceof Promise)) {
+      publish();
+      return;
+    }
+    const work: Promise<void> = Promise.all([tail, installed])
+      .catch(function ignoreSeedFailure() {})
+      .then(publish);
+    this.#tail = work;
+    work.catch(function reportedByPublisher() {}).finally(() => {
+      if (this.#tail === work) this.#tail = undefined;
+    });
+  }
+  async settled(): Promise<void> {
+    while (this.#tail) await this.#tail.catch(() => {});
+  }
+}
+
+/** A full fact reported while its text streams refreshes the buffered
+ * identity (such as a reasoning `time.end`); the streamed text stays. */
+export function refreshStreamingIdentity(
+  buffered: TextPartIdentity,
+  reported: TextPartIdentity,
+): TextPartIdentity {
+  return buffered.kind === reported.kind && buffered.id === reported.id
+    ? reported
+    : buffered;
+}
+
 /** Preserve the legacy message envelope and delegate all text rendering. */
 export function messageFactToMessage(
   sessionID: SessionID,
@@ -387,10 +431,10 @@ export function messageFactToMessage(
     ? {}
     : { outcomeTime: fact.outcomeTime };
   if (fact.role === "assistant") {
+    const outcomeTime = fact.outcomeTime ?? reportedOutcomeTime(fact);
     // Legacy V2 classify.ts:359-360 uses unknown (null) cost and token counts.
     return {
       ...base,
-      ...outcome,
       role: "assistant",
       agent: fact.agent ?? "",
       model: model ?? { provider: "", model: "" },
@@ -412,6 +456,7 @@ export function messageFactToMessage(
       cost: fact.cost ?? null,
       error: fact.error,
       interrupted: fact.interrupted ?? false,
+      ...(outcomeTime && { outcomeTime }),
     };
   }
   if (fact.role === "user") {
@@ -440,6 +485,29 @@ export function messageFactToMessage(
     ...(fact.revert === undefined ? {} : { revert: fact.revert }),
     ...(runStatus === undefined ? {} : { runStatus }),
   };
+}
+
+/** The canonical outcome instant of a settled reported reply. It uses the
+ * native completion, then the latest native output/part clock, never usage
+ * timing; an unsettled reply has none. */
+export function reportedOutcomeTime(
+  fact: MessageFact,
+): OutcomeTime | undefined {
+  const state = fact.runStatus?.state;
+  const settled = fact.terminal === true ||
+    fact.time.completed !== undefined || !!fact.error ||
+    fact.interrupted === true || state === "done" || state === "failed";
+  if (!settled) return;
+  return outcomeTime({
+    completed: fact.time.completed,
+    parts: [
+      fact.time.lastOutput,
+      ...fact.parts.map(function partClock(part) {
+        const time = part.call?.time ?? part.time;
+        return time?.end ?? time?.start;
+      }),
+    ],
+  });
 }
 
 function runStatusFor(
@@ -953,6 +1021,50 @@ export function snapshotRemovals(
   return { messages, parts };
 }
 
+/** A native reply point is settled once it is terminal. */
+export function settledReplyFact(fact: MessageFact): boolean {
+  return fact.role === "assistant" &&
+    (fact.terminal === true || fact.time.completed !== undefined);
+}
+
+/** Open parts whose reconnect checkpoint is a stale prefix of the retained
+ * source. Native deltas are live-only, so a shorter checkpoint never
+ * replaces source the stream already delivered. */
+export function staleCheckpointParts(
+  parts: ReadonlyMap<string, TrackedPart>,
+  snapshot: TranscriptSnapshot,
+): Map<string, TrackedPart> {
+  const messages = new Map(snapshot.messages.map(function byID(message) {
+    return [message.id, message] as const;
+  }));
+  const kept = new Map<string, TrackedPart>();
+  for (const [id, part] of parts) {
+    if (!part.open) continue;
+    const [messageID, partID]: [string, string] = JSON.parse(id);
+    const message = messages.get(messageID);
+    if (!message) continue;
+    const fact = message.parts.find(function samePart(value) {
+      return value.id === partID;
+    });
+    if (!fact) continue;
+    const checkpoint = fact.text ?? "";
+    if (
+      checkpoint.length < part.text.length && part.text.startsWith(checkpoint)
+    ) kept.set(id, part);
+  }
+  return kept;
+}
+
+/** Choose the helper summary attached to an acquired page. A ready live
+ * summary from reported child facts wins over an unavailable index summary. */
+export function pageHelperSummary(
+  indexed: HelperSummary | undefined,
+  live: HelperSummary | undefined,
+): HelperSummary | undefined {
+  if (indexed?.state === "unavailable" && live?.state === "ready") return live;
+  return indexed ?? live;
+}
+
 export function createReportBridge(
   {
     sink,
@@ -1002,6 +1114,7 @@ export function createReportBridge(
   const projectsByID = new Map<string, NativeProjectFact>();
   const directories = new Map<string, NativeDirectoryFact>();
   let projectRead: Promise<void> | undefined;
+  const projectSeedCut = new SeedCut();
   let projectReadAfter = 0, projectReadAttempts = 0;
   const routeReads = new Map<
     string,
@@ -1043,6 +1156,7 @@ export function createReportBridge(
       apply: function apply({ session }, fact) {
         return applyRepair(session, fact);
       },
+      settled: settledReplyFact,
       publish: function publish(
         { session, messageID },
         partID,
@@ -1346,6 +1460,7 @@ export function createReportBridge(
       projectActivity(fact);
       if (state === "busy" && reply) publication.replyOpened(session, reply);
       if (state === "idle" || state === "ended") {
+        repair?.terminal(session, state === "ended" ? reply : undefined);
         if (reply) publication.replyEnded(session, reply);
         if (state === "idle") publication.sessionEnded(session, "idle");
         else if (outcome === "idle") publication.sessionEnded(session, "idle");
@@ -1601,6 +1716,7 @@ export function createReportBridge(
       ? publication.replaceFullPoint(session, message, identity, checkpoint())
       : publication.observePart(session, message, identity, checkpoint, ended);
     if (previous?.open && projectedPart.stream?.mode === "appendable") {
+      previous.identity = refreshStreamingIdentity(previous.identity, identity);
       return projectedPart;
     }
     view.parts.set(id, {
@@ -1772,8 +1888,15 @@ export function createReportBridge(
     }
   }
 
-  function resumeTranscript(session: SessionID, view: Transcript): void {
+  function resumeTranscript(
+    session: SessionID,
+    view: Transcript,
+    snapshot?: TranscriptSnapshot,
+  ): Map<string, TrackedPart> | undefined {
     if (!suspended.delete(session)) return;
+    const kept = snapshot
+      ? staleCheckpointParts(view.parts, snapshot)
+      : new Map<string, TrackedPart>();
     for (const [id, part] of view.parts) {
       if (!part.open) continue;
       const [messageID, partID]: [string, string] = JSON.parse(id);
@@ -1785,8 +1908,21 @@ export function createReportBridge(
         state: "ready",
       });
     }
-    publication.release(session);
+    if (!kept.size) publication.release(session);
+    else {
+      for (const id of view.parts.keys()) {
+        if (kept.has(id)) continue;
+        const [messageID, partID]: [string, string] = JSON.parse(id);
+        publication.discardText(session, messageID, partID);
+      }
+    }
     view.parts.clear();
+    for (const [id, part] of kept) view.parts.set(id, part);
+    // The snapshot starts a new native generation: retire the pre-outage
+    // baseline so only a page or continuation from this cut settles Latest.
+    // Retained source past a stale checkpoint continues in that generation.
+    sink.invalidate(publication.invalidate(session));
+    return kept;
   }
 
   function recovery(id: SessionID, retry = false): MessagePage["recovering"] {
@@ -1819,7 +1955,10 @@ export function createReportBridge(
     }
     const summaries: MessagePage["helpers"] = {};
     for (const { child } of pageHelperLinks(id, page.items)) {
-      const summary = sink.index?.helper(child) ?? helpers.summary(child);
+      const summary = pageHelperSummary(
+        sink.index?.helper(child),
+        helpers.display(child),
+      );
       if (summary) summaries[child] = summary;
     }
     attachPageHelpers(page, summaries);
@@ -1831,7 +1970,7 @@ export function createReportBridge(
 
   function withLiveHelper(part: Part): Part {
     return attachPartHelper(part, function currentSummary(child) {
-      return helpers.summary(child);
+      return helpers.display(child);
     });
   }
 
@@ -1980,6 +2119,7 @@ export function createReportBridge(
     for (const part of message.parts) {
       settleTrackedPart(session, view, message.id, part.id);
     }
+    if (terminal && !repairing) repair?.terminal(session, fact.id);
     const parts = replacing
       ? new Set<string>()
       : known.get(message.id)?.parts ?? new Set<string>();
@@ -1998,7 +2138,7 @@ export function createReportBridge(
   }
   function transcriptSnapshot(input: TranscriptReport, view: Transcript): void {
     if (!input.snapshot) return;
-    resumeTranscript(input.session, view);
+    resumeTranscript(input.session, view, input.snapshot);
     repair?.release(input.session);
     view.invalid = false;
     view.snapshot = true;
@@ -2123,6 +2263,9 @@ export function createReportBridge(
     } else if (
       invalid?.kind === "tail" || (invalid && invalid.from === undefined)
     ) {
+      if (invalid.kind === "tail" && invalid.from !== undefined) {
+        reverts.staged(session, invalid.from);
+      }
       sink.heldRepair?.(session, { kind: "revert", boundaryID: invalid.from });
     } else if (invalid?.from !== undefined) {
       sink.heldRepair?.(session, { kind: "message", messageID: invalid.from });
@@ -2136,6 +2279,8 @@ export function createReportBridge(
   ): void {
     for (const append of appends) {
       if (view.invalid || suspended.has(session)) return;
+      // A recovering part waits for its terminal re-read; deltas never rearm it.
+      if (repair?.owns(session, append.message, append.part)) continue;
       const partKey = key(append.message, append.part);
       const part = view.parts.get(partKey);
       if (part?.applied.get(append.offset) === append.text) continue;
@@ -2167,6 +2312,13 @@ export function createReportBridge(
           part.text += append.text;
           continue;
         }
+      }
+      // An unseeded delta is dropped, not opened over a checkpoint: the
+      // viewer's repair point owns the part until its terminal re-read.
+      if (repair && !view.invalid && publication.subscribed(session)) {
+        repair.request(session, append.message, append.part);
+        log({ report: "transcript.append", stream: view.stream, session });
+        continue;
       }
       // No previous identity is an unknown transcript change (G4). Match
       // existing recovery rather than assuming a text/reasoning kind from an ID.
@@ -2368,19 +2520,24 @@ export function createReportBridge(
       observeTranscript?.(input);
       stream.sessions.add(session);
       let view = transcripts.get(session);
-      if (view && view.stream !== input.stream && !input.snapshot) return;
+      const replace = view !== undefined && view.stream !== input.stream;
+      if (replace && !input.snapshot && !suspended.has(session)) return;
       for (const message of input.changed ?? []) {
         publication.replay.observeWitness(session, message);
       }
-      if (view && view.stream !== input.stream && input.snapshot) {
+      if (view && replace && input.snapshot) {
         retirePageEdits(session, view.stream);
-        resumeTranscript(session, view);
       }
-      if (!view || view.stream !== input.stream) {
+      const kept = view && replace && input.snapshot
+        ? resumeTranscript(session, view, input.snapshot)
+        : undefined;
+      // Full facts don't depend on the old offset baseline. They may arrive
+      // during suspension, but only a snapshot transfers append authority.
+      if (!view || (replace && input.snapshot)) {
         delivery.delete(session);
         view = {
           stream: input.stream,
-          parts: new Map(),
+          parts: new Map(kept),
           settling: new Map(),
           invalid: false,
           snapshot: false,
@@ -2645,6 +2802,19 @@ export function createReportBridge(
     return result;
   }
 
+  /** Typed absence needs complete coverage: every session in the scope is
+   * placed and its inventory of this kind is current. */
+  function requestsCovered(session: string, kind: RequestView): boolean {
+    synchronizeStart();
+    const index = sink.index;
+    for (const id of index ? index.descendants(session) : [session]) {
+      if (index?.snapshotEntry(id)?.deleted) continue;
+      if (index && !index.getMetadata(id)?.directory) return false;
+      const state = pending.get(id as SessionID);
+      if (!state || !requestIsCurrent(state, kind)) return false;
+    }
+    return true;
+  }
   function recordPermissionFreshness(
     state: RequestState,
     key: string,
@@ -3080,11 +3250,11 @@ export function createReportBridge(
 
   function projects(input: ProjectsReport): void {
     try {
-      if (!accept(input.stream, "projects")) return;
+      const stream = accept(input.stream, "projects");
+      if (!stream) return;
       const authority = input.directories?.complete?.authority ??
         input.authority;
       const scope = input.directoryScope;
-      if (scope === undefined) projectAuthority(authority);
       const seeds: ProjectSeed[] = [];
       const metas: Parameters<
         NonNullable<HarnessSink["projectMetadata"]>
@@ -3130,7 +3300,25 @@ export function createReportBridge(
         directories.set(fact.directory, fact);
         seeds.push(seed);
       }
-      if (seeds.length) sink.projectSeeds?.(seeds);
+      const installed = seeds.length ? sink.projectSeeds?.(seeds) : undefined;
+      projectSeedCut.after(installed, function publishProjectAuthority() {
+        if (streams.get(input.stream) === stream && stream.generation === generation) {
+          projectsAfterSeeds(input, authority, scope, metas);
+        }
+      });
+    } catch (error) {
+      log({ report: "projects", stream: input.stream, error });
+    }
+  }
+  /** Authority and placement only describe seeds that are installed. */
+  function projectsAfterSeeds(
+    input: ProjectsReport,
+    authority: ReportAuthority | undefined,
+    scope: ProjectsReport["directoryScope"],
+    metas: Parameters<NonNullable<HarnessSink["projectMetadata"]>>[0][],
+  ): void {
+    try {
+      if (scope === undefined) projectAuthority(authority);
       if (authority === "current") {
         for (const fact of input.directories?.items ?? []) {
           if (scope === undefined || scope.includes(fact.directory)) {
@@ -3170,10 +3358,14 @@ export function createReportBridge(
     formCut,
     mergeLocationForms,
     projects,
+    projectsSettled: function projectsSettled() {
+      return projectSeedCut.settled();
+    },
     markRequests,
     applyPulledRequests,
     deliveryFor,
     requestViews: listRequestViews,
+    requestsCovered,
     mergeListed,
     hasTranscriptSnapshot,
     capturePageEdits,

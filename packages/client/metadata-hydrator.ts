@@ -28,7 +28,16 @@ export interface HydrationPlanInput {
   settings: HydrationSettings;
   hydratedTaskSessions?: ReadonlySet<string>;
   attemptedSessions?: ReadonlyMap<string, string>;
+  /** Task version whose complete list an inbox snapshot already delivered. */
+  deliveredTaskVersion?: (directory: string) => number | undefined;
   inFlightKey?: string;
+}
+
+/** A project's complete task list, as delivered by an inbox snapshot. */
+export interface DeliveredProjectTasks {
+  directory: string;
+  taskVersion: number;
+  tasks: readonly TaskRecord[];
 }
 
 export interface HydrationRpc {
@@ -98,6 +107,30 @@ export function isProjectSessionsFresh(
       cached.scopesKey === projectScopesKey(summary) &&
       cached.recentLimit === settings.recentSessionsPerProject,
   );
+}
+
+/** Projects whose complete task list an inbox snapshot already carries: the
+ * snapshot's view directory (all tasks in its scopes), and untouched projects
+ * (`taskVersion === 0`) for which the snapshot delivered no task. */
+export function deliveredProjectTasks(input: {
+  summaries: Readonly<Record<string, ProjectSummary>>;
+  tasks: readonly TaskRecord[];
+  covered?: string;
+}): DeliveredProjectTasks[] {
+  return Object.values(input.summaries).flatMap((summary) => {
+    const scopes = new Set(summary.scopes ?? [summary.directory]);
+    const tasks = input.tasks.filter((task) => scopes.has(task.directory));
+    if (summary.directory === input.covered) {
+      return [{
+        directory: summary.directory,
+        taskVersion: summary.taskVersion ?? 0,
+        tasks,
+      }];
+    }
+    return summary.taskVersion === 0 && !tasks.length
+      ? [{ directory: summary.directory, taskVersion: 0, tasks: [] }]
+      : [];
+  });
 }
 
 export function hydrationStepKey(step: HydrationStep): string {
@@ -194,6 +227,10 @@ export function planNextHydrationStep(
   for (const summary of taskOrder) {
     const entry = cached(summary.directory);
     if (isProjectTasksFresh(entry, summary, settings)) continue;
+    if (
+      input.deliveredTaskVersion?.(summary.directory) ===
+        (summary.taskVersion ?? 0)
+    ) continue;
     const sameVersion = entry &&
       entry.taskVersion === (summary.taskVersion ?? 0) &&
       entry.tasksPageSize === settings.tasksPageSize;
@@ -222,6 +259,7 @@ export class MetadataHydrator {
   #tasks: TaskRecord[] = [];
   #hydratedTaskSessions = new Set<string>();
   #attemptedSessions = new Map<string, string>();
+  #deliveredTasks = new Map<string, number>();
   #inFlight: { key: string; promise: Promise<void> } | undefined;
   #controller = new AbortController();
   #stopped = false;
@@ -269,7 +307,47 @@ export class MetadataHydrator {
   reset(): void {
     this.#hydratedTaskSessions.clear();
     this.#attemptedSessions.clear();
+    this.#deliveredTasks.clear();
     this.#loadedProjects.clear();
+  }
+
+  /** Record task lists an inbox snapshot delivered, so no `tasks.list`
+   * re-reads them, and keep them in the local cache for the next load. */
+  deliver(
+    summaries: Readonly<Record<string, ProjectSummary>>,
+    delivered: readonly DeliveredProjectTasks[],
+  ): void {
+    if (this.#stopped) return;
+    for (const entry of delivered) {
+      this.#deliveredTasks.set(entry.directory, entry.taskVersion);
+      const summary = summaries[entry.directory];
+      if (summary) void this.#saveDelivered(summary, entry);
+    }
+  }
+
+  async #saveDelivered(
+    summary: ProjectSummary,
+    entry: DeliveredProjectTasks,
+  ): Promise<void> {
+    try {
+      const existing = await this.#ensureLoaded(entry.directory);
+      if (
+        this.#stopped ||
+        this.#deliveredTasks.get(entry.directory) !== entry.taskVersion ||
+        isProjectTasksFresh(existing, entry, this.#settings)
+      ) return;
+      await this.#savePatch(entry.directory, summary, existing, {
+        tasks: [...entry.tasks].sort((a, b) =>
+          a.order - b.order || a.id.localeCompare(b.id)
+        ),
+        taskVersion: entry.taskVersion,
+        tasksPageSize: this.#settings.tasksPageSize,
+        tasksComplete: true,
+        tasksCursor: null,
+      });
+    } catch {
+      // The cache is an optimization; the delivered snapshot stays live.
+    }
   }
 
   /** Wait until no background hydration step is in flight (useful in tests). */
@@ -304,6 +382,7 @@ export class MetadataHydrator {
       settings: this.#settings,
       hydratedTaskSessions: this.#hydratedTaskSessions,
       attemptedSessions: this.#attemptedSessions,
+      deliveredTaskVersion: (dir) => this.#deliveredTasks.get(dir),
       inFlightKey: this.#inFlight?.key,
     });
   }
@@ -359,6 +438,10 @@ export class MetadataHydrator {
         this.#callbacks.onProjectSessions?.(step.directory, page.items);
       } else {
         if (isProjectTasksFresh(existing, summary, this.#settings)) return;
+        if (
+          this.#deliveredTasks.get(step.directory) ===
+            (summary.taskVersion ?? 0)
+        ) return;
         const page = await this.#rpc.projectTasks(
           step.directory,
           step.cursor,

@@ -10,6 +10,7 @@ import {
 import { SidecarConnection } from "../connection.ts";
 import {
   applyAuthoritativeHeldPreview,
+  olderJoinsNewestRead,
   shouldJoinNewestRead,
 } from "../transcript.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
@@ -318,6 +319,78 @@ Deno.test("advisory load.chunk ignores stale/mismatched page.load without throwi
     assertEquals(f.transcript.state.syncState, "live");
     assertEquals(f.transcript.state.messageIDs, ["m1", "m2"]);
     assertEquals(f.transcript.state.load, undefined);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("olderJoinsNewestRead holds older() on the newest read until a baseline exists", () => {
+  assertEquals(
+    olderJoinsNewestRead({
+      hasBaseline: false,
+      fetching: true,
+      syncState: "idle",
+    }),
+    true,
+  );
+  assertEquals(
+    olderJoinsNewestRead({
+      hasBaseline: false,
+      fetching: false,
+      syncState: "cached",
+    }),
+    true,
+  );
+  assertEquals(
+    olderJoinsNewestRead({
+      hasBaseline: true,
+      fetching: true,
+      syncState: "live",
+    }),
+    false,
+  );
+  assertEquals(
+    olderJoinsNewestRead({
+      hasBaseline: false,
+      fetching: false,
+      syncState: "idle",
+    }),
+    false,
+  );
+});
+
+Deno.test("older() on a painted cached preview joins the in-flight newest read instead of repeating it", async () => {
+  const f = fixture();
+  try {
+    await flush();
+    assertEquals(f.requests.length, 1);
+    const initial = f.requests[0];
+    f.owner.receive(
+      target.sidecarId,
+      f.heldChunk(initial, [msg("m1", 1), msg("m2", 2)]),
+      true,
+    );
+    assertEquals(f.transcript.state.syncState, "cached");
+    let settled = false;
+    const older = f.transcript.older().then(() => {
+      settled = true;
+    });
+    await flush();
+    assertEquals(settled, false);
+    assertEquals(
+      f.requests.length,
+      1,
+      "older() must not start a second newest read over a cached preview",
+    );
+    replyRequest(
+      f.connection.rpc,
+      initial,
+      fixturePage(target.sessionID, [msg("m1", 1), msg("m2", 2)]),
+    );
+    await older;
+    assertEquals(settled, true);
+    assertEquals(f.requests.length, 1);
+    assertEquals(f.transcript.state.syncState, "live");
   } finally {
     f.stop();
   }

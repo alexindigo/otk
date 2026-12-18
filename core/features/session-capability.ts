@@ -48,7 +48,7 @@ export async function sessionEffect<R>(
     signal?.throwIfAborted();
     if (admission && !admission.allows(id)) foreignSession();
   };
-  ctx.execution?.requireNativeReady?.(target);
+  await ctx.execution?.requireNativeReady?.(target);
   check();
   if (ctx.execution && admission && !admission.owns(id)) {
     const pending = ctx.sessionReads.for(target).identities([id], signal);

@@ -8,6 +8,10 @@ type Repair = RepairKey & {
   generation: number;
   parts: Set<string>;
   state: RepairState;
+  /** Armed by the reply's terminal edge; only this read can settle the work. */
+  terminal?: true;
+  /** A non-terminal point is applied; deltas wait for the terminal read. */
+  checkpointed?: true;
   controller?: AbortController;
 };
 
@@ -16,6 +20,8 @@ export interface TranscriptRepairOptions {
   wanted(session: SessionID): boolean;
   read(key: RepairKey, signal: AbortSignal): Promise<MessageFact | undefined>;
   apply(key: RepairKey, fact: MessageFact): boolean;
+  /** A settled native point ends repair without waiting for a terminal edge. */
+  settled(fact: MessageFact): boolean;
   publish(
     key: RepairKey,
     partID: string,
@@ -26,7 +32,8 @@ export interface TranscriptRepairOptions {
   failed(session: SessionID, error: unknown): void;
 }
 
-/** Repair owns only viewer work. Live reports and page reads keep their lifetimes. */
+/** Repair owns only viewer work. Live reports and page reads keep their lifetimes.
+ * A non-terminal point keeps the part recovering until the terminal re-read. */
 export class TranscriptRepair {
   readonly #work = new Map<string, Repair>();
   readonly #overflow = new Set<SessionID>();
@@ -62,6 +69,31 @@ export class TranscriptRepair {
     work.parts.add(partID);
     this.#work.set(key, work);
     this.options.publish(work, partID, work.generation, work.state);
+    this.#admit();
+  }
+
+  /** Deltas for a recovering part never rearm it; the repair point owns it. */
+  owns(session: SessionID, messageID: string, partID: string): boolean {
+    const work = this.#work.get(this.#key({ session, messageID }));
+    return work !== undefined && work.state !== "ready" &&
+      work.parts.has(partID);
+  }
+
+  /** The reply's terminal edge arms one terminal re-read of each open repair. */
+  terminal(session: SessionID, messageID?: string): void {
+    if (!this.options.wanted(session)) return;
+    for (const work of this.#work.values()) {
+      if (
+        work.session !== session || work.state === "ready" || work.terminal ||
+        (messageID !== undefined && work.messageID !== messageID)
+      ) continue;
+      work.controller?.abort();
+      work.controller = undefined;
+      work.terminal = true;
+      work.checkpointed = undefined;
+      work.generation = ++this.#serial;
+      this.#state(work, "recovering");
+    }
     this.#admit();
   }
 
@@ -102,7 +134,9 @@ export class TranscriptRepair {
   #admit(): void {
     for (const [key, work] of this.#work) {
       if (this.#running.size >= this.options.policy.recoveryconcurrency) break;
-      if (work.state !== "recovering" || work.controller) continue;
+      if (
+        work.state !== "recovering" || work.controller || work.checkpointed
+      ) continue;
       work.controller = new AbortController();
       const task = this.#read(key, work, work.controller.signal).finally(
         function settle(this: TranscriptRepair) {
@@ -118,15 +152,17 @@ export class TranscriptRepair {
     try {
       const fact = await this.options.read(work, signal);
       if (signal.aborted || this.#work.get(key) !== work) return;
-      if (fact?.id === work.messageID && this.options.apply(work, fact)) {
+      if (fact?.id !== work.messageID || !this.options.apply(work, fact)) {
+        this.#state(work, "unavailable");
+      } else if (work.terminal || this.options.settled(fact)) {
         this.#state(work, "ready");
-      } else this.#state(work, "unavailable");
+      } else work.checkpointed = true;
     } catch (error) {
       if (signal.aborted || this.#work.get(key) !== work) return;
       this.#state(work, "unavailable");
       this.options.failed(work.session, error);
     } finally {
-      work.controller = undefined;
+      if (work.controller?.signal === signal) work.controller = undefined;
     }
   }
 

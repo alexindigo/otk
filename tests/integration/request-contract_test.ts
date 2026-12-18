@@ -367,10 +367,14 @@ test("native saturation gate: answer, Send and catalog publication precede backg
       frame.event.op === "permission.upsert"
     );
     assert(ask.t === "content" && ask.event.op === "permission.upsert");
+    const allowOnce = ask.event.request.options.find((option) =>
+      option.kind === "allow_once"
+    );
+    assert(allowOnce, "The observed permission offers allow-once");
     await actor.rpc("permission.reply", {
       requestID: ask.event.request.id,
       sessionID: permission.id,
-      reply: "once",
+      optionId: allowOnce.id,
     });
     await actor.wait((frame) =>
       frame.t === "content" && frame.sessionID === permission.id &&

@@ -13,7 +13,7 @@ import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
 import { object, text } from "../ws/params.ts";
 import { projectPath } from "./project-scan.ts";
 import { pendingTaskCreate, placedTaskCreate } from "./inbox-receipts.ts";
-import { receiptTarget } from "./placed-target.ts";
+import { readReceiptOwner, receiptTarget } from "./placed-target.ts";
 import {
   admitCreated,
   decodeCreatedSession,
@@ -149,27 +149,35 @@ export function taskCreate(
             if (record.receipt_kind === pendingTaskCreate.kind) {
               const receipt = pendingTaskCreate.restore(record);
               const target = receiptTarget(ctx, record);
-              const core = target.harness.core;
               let session = receipt.confirmed &&
                 decodeCreatedSession(receipt.confirmed);
               if (!session) {
-                const witnessed = receipt.kind === "identity"
+                const marked = receipt.kind === "identity"
                   ? receipt.key
                   : index.snapshotEntries().find((row) =>
                     row.owner === record.scope_instance &&
                     row.directory === receipt.directory &&
                     !row.parentID && row.taskCreateMarker === receipt.key
-                  )?.id ?? await core.findTaskCreateMarker?.(
-                    receipt.directory,
-                    receipt.key,
-                    execution.signal,
-                  );
-                if (witnessed) {
-                  session = await ctx.sessionReads.for(target).getSession(
-                    witnessed,
-                    execution.signal,
-                  );
-                }
+                  )?.id;
+                session = await readReceiptOwner(
+                  ctx,
+                  record,
+                  async (owner) => {
+                    const witnessed = marked ??
+                      await owner.harness.core.findTaskCreateMarker?.(
+                        receipt.directory,
+                        receipt.key,
+                        execution.signal,
+                      );
+                    return witnessed
+                      ? await ctx.sessionReads.for(owner).getSession(
+                        witnessed,
+                        execution.signal,
+                      )
+                      : undefined;
+                  },
+                  execution.signal,
+                );
               }
               if (session) {
                 return {
@@ -252,7 +260,7 @@ export function taskCreate(
               execution,
             )
             : ctx.placedTarget({ directory, instance: p.instance }, execution);
-          execution?.requireNativeReady?.(target);
+          await execution?.requireNativeReady?.(target);
           const current = taskID ? tasks.get(taskID) : undefined;
           if (
             current?.closed || current?.closeRevision !== before?.closeRevision

@@ -90,7 +90,7 @@ async function providerDialog(
     }
   };
   check();
-  ctx.execution?.requireNativeReady?.(target);
+  await ctx.execution?.requireNativeReady?.(target);
   return { target, current, check };
 }
 

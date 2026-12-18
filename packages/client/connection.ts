@@ -341,6 +341,10 @@ export class SidecarConnection {
   get viewEpoch(): number {
     return this.#view.epoch;
   }
+  /** The project directory the current view lease names, if any. */
+  get viewDirectory(): string | undefined {
+    return this.#view.directory;
+  }
   /** Last-good resources do not imply a currently welcomed live transport. */
   get connected(): boolean {
     return this.#welcomed && this.#socket?.readyState === WebSocket.OPEN;

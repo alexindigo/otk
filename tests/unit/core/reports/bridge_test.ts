@@ -3,17 +3,25 @@ import { assert, assertEquals } from "@std/assert";
 import { markdown } from "@otk/content";
 import type { MessageFact, SessionID } from "@otk/contract";
 import type { HarnessSink, TranscriptIngress } from "@otk/harness";
-import type { ContentOp } from "@otk/protocol";
+import {
+  type ContentOp,
+  type HelperSummary,
+  knownDerived,
+} from "@otk/protocol";
 import {
   createReportBridge,
   harnessStatusFor,
   messageFactToMessage,
+  pageHelperSummary,
   partFactToPart,
   requestFactToOp,
   sessionFactToMetadata,
+  settledReplyFact,
   snapshotRange,
   snapshotRemovals,
+  staleCheckpointParts,
 } from "../../../../core/reports/bridge.ts";
+import { buildMessagePage } from "../../../../core/reports/message-page.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
 import { heldOperation } from "../../../../core/held-transcript-input.ts";
 
@@ -458,11 +466,12 @@ Deno.test("keyed repair Retry publishes the full unfinished replacement before r
   };
   const first = Promise.withResolvers<MessageFact>();
   const retry = Promise.withResolvers<MessageFact>();
+  const settle = Promise.withResolvers<MessageFact>();
   const reads: [SessionID, string][] = [];
   const { bridge, publication, ops, stream } = liveFixture(
     function read(id, messageID) {
       reads.push([id, messageID]);
-      return reads.length === 1 ? first.promise : retry.promise;
+      return [first, retry, settle][Math.min(reads.length, 3) - 1].promise;
     },
   );
   const scope = { session, stream };
@@ -505,7 +514,7 @@ Deno.test("keyed repair Retry publishes the full unfinished replacement before r
     retry.resolve(repaired);
     await retry.promise;
 
-    const [body, ready] = ops.slice(cut);
+    const [body, ...afterBody] = ops.slice(cut);
     assert(body?.op === "message.upsert" && body.message.role === "assistant");
     assertEquals(body.message.id, prefix.id);
     assertEquals(body.message.time.completed, undefined);
@@ -516,12 +525,8 @@ Deno.test("keyed repair Retry publishes the full unfinished replacement before r
       }),
       ["prefix", "missing"],
     );
-    assertEquals(ready, {
-      op: "stream.recovery",
-      ...recovery,
-      generation: 2,
-      state: "ready",
-    });
+    // A non-terminal point stays recovering until the terminal re-read.
+    assertEquals(afterBody, []);
     for (const [index, part] of body.message.parts.entries()) {
       assert(part.kind === "text");
       const text = repaired.parts[index].text!;
@@ -529,7 +534,9 @@ Deno.test("keyed repair Retry publishes the full unfinished replacement before r
       assertEquals(part.stream?.sourceLength, text.length);
       assertEquals(part.stream?.mode, "replace");
     }
-    assertEquals(bridge.recovery(session), []);
+    assertEquals(bridge.recovery(session), [
+      { ...recovery, generation: 2, state: "recovering" },
+    ]);
 
     const checkpoint = ops.length;
     publication.checkpoint(session);
@@ -544,9 +551,65 @@ Deno.test("keyed repair Retry publishes the full unfinished replacement before r
         };
       }),
     );
+Deno.test("keyed repair publishes whole lines and keeps the raw tail until end", async function testRepairLineBatching() {
+  const text = "Complete line\nHeld tail";
+  const repair = Promise.withResolvers<MessageFact>();
+  const settle = Promise.withResolvers<MessageFact>();
+  let reads = 0;
+  const { bridge, publication, ops, stream } = liveFixture(function read() {
+    return reads++ ? settle.promise : repair.promise;
+  });
+  const scope = { session, stream };
+  const key = { message: "reply", part: "missing" };
+  const point: MessageFact = {
+    id: key.message,
+    role: "assistant",
+    time: { created: 1 },
+    parts: [{ id: key.part, kind: "text", text }],
+  };
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({ ...scope, snapshot: { messages: [] } });
+    bridge.transcript({ ...scope, append: [{ ...key, offset: 4, text: "?" }] });
+    const cut = ops.length;
+    repair.resolve(point);
+    await repair.promise;
+
+    const [body, ready] = ops.slice(cut);
+    assert(body?.op === "message.upsert");
+    const part = body.message.parts[0];
+    assert(part?.kind === "text");
+    assertEquals(part.blocks, markdown("Complete line\n"));
+    assertEquals(part.stream?.mode, "replace");
+    assertEquals(publication.source(key.part, session, key.message), text);
+    assertEquals(ready, undefined);
+    assertEquals(
+      bridge.recovery(session).map(function state(entry) {
+        return entry.state;
+      }),
+      ["recovering"],
+    );
+
+    bridge.transcript({ ...scope, ended: [key] });
+    const final = ops.at(-1);
+    assert(final?.op === "part.upsert" && final.part.kind === "text");
+    assertEquals(final.part.blocks, markdown(text));
+    assertEquals(final.part.stream, undefined);
+
+    for (let turn = 0; turn < 4; turn++) await Promise.resolve();
+    bridge.transcript({
+      ...scope,
+      upsert: { messages: [{ ...point, time: { created: 1, completed: 2 } }] },
+    });
+    assertEquals(reads, 2);
+    settle.resolve({ ...point, time: { created: 1, completed: 2 } });
+    await settle.promise;
+    const settled = ops.at(-1);
+    assert(settled?.op === "stream.recovery" && settled.state === "ready");
+    assertEquals(bridge.recovery(session), []);
   } finally {
-    first.resolve(repaired);
-    retry.resolve(repaired);
+    repair.resolve(point);
+    settle.resolve(point);
     await bridge.stopTranscript();
     publication.stop();
   }
@@ -990,6 +1053,207 @@ Deno.test("report reconnect flushes the old tail and accepts appends only after 
   }
 });
 
+Deno.test("report reconnect keeps retained source past a stale checkpoint and drops unseeded deltas", async function testStaleCheckpoint() {
+  const read = Promise.withResolvers<MessageFact>();
+  const { bridge, publication, stream } = liveFixture(function repair() {
+    return read.promise;
+  });
+  const key = { message: "reply", part: "text" };
+  const part = { kind: "text", id: key.part };
+  const retained = "# Retained\n\n";
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({
+      session,
+      stream,
+      upsert: { parts: [{ message: key.message, part }] },
+      append: [{ ...key, text: retained, offset: 0 }],
+    });
+    bridge.status({ state: "reconnecting" });
+    const replacement = bridge.open({}).stream;
+    bridge.transcript({
+      session,
+      stream: replacement,
+      snapshot: {
+        messages: [{
+          id: key.message,
+          role: "assistant",
+          time: { created: 1 },
+          parts: [{ ...part, text: "" }],
+        }],
+      },
+    });
+    assertEquals(bridge.recovery(session), []);
+    assertEquals(publication.source(key.part, session, key.message), retained);
+    bridge.transcript({
+      session,
+      stream: replacement,
+      append: [{ ...key, text: "Next chunk.\n\n", offset: retained.length }],
+    });
+    const continued = `${retained}Next chunk.\n\n`;
+    assertEquals(publication.source(key.part, session, key.message), continued);
+    bridge.transcript({
+      session,
+      stream: replacement,
+      append: [{ ...key, text: "Unseeded.", offset: 0 }],
+    });
+    assertEquals(publication.source(key.part, session, key.message), continued);
+    assertEquals(
+      bridge.recovery(session).map(function state(entry) {
+        return entry.state;
+      }),
+      ["recovering"],
+    );
+  } finally {
+    read.resolve({
+      id: key.message,
+      role: "assistant",
+      time: { created: 1 },
+      parts: [],
+    });
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
+Deno.test("only an open part past a shorter checkpoint prefix is retained", function testStaleCheckpointParts() {
+  function tracked(text: string, open = true) {
+    return {
+      identity: { kind: "text" as const, id: "p", synthetic: false },
+      text,
+      open,
+      applied: new Map<number, string>(),
+    };
+  }
+  const id = (part: string) => JSON.stringify(["m", part]);
+  const parts = new Map([
+    [id("stale"), tracked("prefix tail")],
+    [id("equal"), tracked("same")],
+    [id("diverged"), tracked("abc")],
+    [id("closed"), tracked("closed text", false)],
+    [id("absent"), tracked("absent text")],
+  ]);
+  const kept = staleCheckpointParts(parts, {
+    messages: [{
+      id: "m",
+      role: "assistant",
+      time: { created: 1 },
+      parts: [
+        { id: "stale", kind: "text", text: "prefix" },
+        { id: "equal", kind: "text", text: "same" },
+        { id: "diverged", kind: "text", text: "x" },
+        { id: "closed", kind: "text", text: "" },
+      ],
+    }],
+  });
+  assertEquals([...kept.keys()], [id("stale")]);
+});
+
+Deno.test("a reply fact is settled only when terminal or completed", function testSettledReplyFact() {
+  const reply: MessageFact = {
+    id: "r",
+    role: "assistant",
+    time: { created: 1 },
+    parts: [],
+  };
+  assertEquals(settledReplyFact(reply), false);
+  assertEquals(settledReplyFact({ ...reply, terminal: true }), true);
+  assertEquals(
+    settledReplyFact({ ...reply, time: { created: 1, completed: 2 } }),
+    true,
+  );
+  assertEquals(
+    settledReplyFact({ ...reply, role: "user", terminal: true }),
+    false,
+  );
+});
+
+for (const boundary of ["reconnect", "close"] as const) {
+  Deno.test(`${boundary} suspends appends without blocking full transcript and activity facts`, function testSuspendedReports() {
+    const { bridge, publication, ops, stream } = liveFixture();
+    const key = { message: "reply", part: "text" };
+    const part = { kind: "text", id: key.part };
+    publication.subscriptions(session, 1);
+    try {
+      bridge.transcript({
+        session,
+        stream,
+        upsert: { parts: [{ message: key.message, part }] },
+        append: [{ ...key, offset: 0, text: "before\n" }],
+      });
+      if (boundary === "close") bridge.close({ stream });
+      else bridge.status({ state: "reconnecting" });
+      const scope = { session, stream: bridge.open({}).stream };
+      const cut = ops.length;
+      bridge.transcript({
+        ...scope,
+        upsert: {
+          messages: [{
+            id: key.message,
+            role: "assistant",
+            time: { created: 1 },
+            agent: "build",
+            parts: [],
+          }],
+        },
+      });
+      assert(
+        ops.slice(cut).some(function upsert(op) {
+          return op.op === "message.upsert" && op.message.id === key.message;
+        }),
+      );
+      bridge.transcript({
+        ...scope,
+        upsert: {
+          parts: [{
+            message: key.message,
+            part: { ...part, text: "checkpoint\n" },
+          }],
+        },
+        append: [{ ...key, offset: 0, text: "must not append\n" }],
+      });
+      assertEquals(
+        publication.source(key.part, session, key.message),
+        "checkpoint\n",
+      );
+      bridge.transcript({
+        ...scope,
+        ended: [key],
+        final: [{ key, kind: "text", text: "canonical tail" }],
+        state: { todos: [] },
+      });
+      assert(
+        ops.slice(cut).some(function ended(op) {
+          return op.op === "part.upsert" && op.part.kind === "text" &&
+            JSON.stringify(op.part.blocks) ===
+              JSON.stringify(markdown("canonical tail"));
+        }),
+      );
+      assert(
+        ops.slice(cut).some(function state(op) {
+          return op.op === "todo.set";
+        }),
+      );
+      bridge.sessions({
+        stream: scope.stream,
+        activity: [{
+          session,
+          state: "ended",
+          outcome: "error",
+          cause: "failed",
+        }],
+      });
+      assert(
+        ops.slice(cut).some(function activity(op) {
+          return op.op === "session.error" && op.error === "failed";
+        }),
+      );
+    } finally {
+      publication.stop();
+    }
+  });
+}
+
 Deno.test("unscoped report invalidation flushes live text on the old epoch before close", function testInvalidationFlush() {
   const { bridge, publication, frames, stream } = liveFixture();
   const key = { message: "reply", part: "text" };
@@ -1357,7 +1621,7 @@ Deno.test("native project reports update authority, seeds, and metadata", functi
     calls.map(function label([name]) {
       return name;
     }),
-    ["authority", "seeds", "project"],
+    ["seeds", "authority", "project"],
   );
 });
 
@@ -1794,4 +2058,142 @@ Deno.test("reported compaction deltas publish live without retaining each chunk"
   assertEquals(ops.length, 12);
   assertEquals(retained.length, 2);
   assert(retained[1].includes("final summary"));
+});
+
+Deno.test("pageHelperSummary prefers a ready live summary over an unavailable index summary", function testPageHelperSummaryPrecedence() {
+  const unavailable: HelperSummary = {
+    state: "unavailable",
+    revision: 1,
+    progress: knownDerived({ toolCount: 0 }, "digest", 1, true),
+  };
+  const digesting: HelperSummary = {
+    state: "digesting",
+    revision: 0,
+    progress: { state: "pending" },
+  };
+  const liveReady: HelperSummary = {
+    state: "ready",
+    revision: 2,
+    progress: knownDerived({ toolCount: 0 }, "reported-helper", 1, true),
+  };
+  const indexedReady: HelperSummary = {
+    state: "ready",
+    revision: 3,
+    progress: knownDerived({ toolCount: 1 }, "digest", 1, true),
+  };
+  assertEquals(pageHelperSummary(unavailable, liveReady), liveReady);
+  assertEquals(pageHelperSummary(unavailable, digesting), unavailable);
+  assertEquals(pageHelperSummary(unavailable, undefined), unavailable);
+  assertEquals(pageHelperSummary(indexedReady, liveReady), indexedReady);
+  assertEquals(pageHelperSummary(undefined, liveReady), liveReady);
+  assertEquals(pageHelperSummary(undefined, undefined), undefined);
+});
+
+Deno.test("attachHelpers prefers a ready live helper summary over an unavailable index entry", function testAttachHelpersLiveOverUnavailable() {
+  const child = "tstv1-child" as SessionID;
+  const unavailable: HelperSummary = {
+    state: "unavailable",
+    revision: 1,
+    progress: knownDerived({ toolCount: 0 }, "digest", 1, true),
+  };
+  const publication = new TranscriptPublication({
+    replayops: 32,
+    replaybytes: 16384,
+  });
+  const bridge = createReportBridge({
+    sink: {
+      index: {
+        publicationPacket: function publicationPacket(apply: () => void) {
+          apply();
+        },
+        helper: function helper(id: string) {
+          return id === child ? unavailable : undefined;
+        },
+      } as HarnessSink["index"],
+      invalidate: function invalidate() {},
+      connection: function connection() {},
+      indexReset: function indexReset() {},
+      indexUpsert: function indexUpsert() {},
+      indexRemove: function indexRemove() {},
+      content: function content() {},
+      bootstrapComplete: function bootstrapComplete() {},
+    },
+    publication,
+    now: function now() {
+      return 10;
+    },
+    startGeneration: function startGeneration() {
+      return 1;
+    },
+    diagnostic: function diagnostic() {},
+  });
+  const { stream } = bridge.open({});
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({
+      stream,
+      session: child,
+      snapshot: {
+        messages: [{
+          id: "child_reply",
+          role: "assistant",
+          time: { created: 1, completed: 2 },
+          parts: [{ id: "p", kind: "text", text: "done" }],
+        }],
+      },
+    });
+    bridge.sessions({
+      stream,
+      activity: [{ session: child, state: "ended", at: 2 }],
+    });
+    const reply = messageFactToMessage(session, {
+      id: "parent_reply",
+      role: "assistant",
+      time: { created: 1 },
+      parts: [{
+        id: "task",
+        kind: "tool",
+        call: {
+          callID: "task",
+          kind: "task",
+          status: "completed",
+          time: {},
+          childSessionID: child,
+        },
+      }],
+    });
+    const clock = { epoch: "e", seq: 0 };
+    const page = buildMessagePage({
+      session: {
+        id: session,
+        directory: "/work",
+        projectID: "project",
+        title: "Example",
+        archived: false,
+        time: { created: 1, updated: 3 },
+      },
+      items: [reply],
+      from: clock,
+      clock,
+      version: { generation: 1, revision: 1 },
+      catchup: [],
+      turns: {},
+    });
+    bridge.attachHelpers(page);
+    assertEquals(page.helpers[child]?.state, "ready");
+    assertEquals(
+      page.helpers[child]?.progress,
+      knownDerived(
+        { toolCount: 0, time: { start: 1, end: 2 } },
+        "reported-helper",
+        2,
+        true,
+      ),
+    );
+    const taskPart = page.items[0].parts[0];
+    assert(taskPart.kind === "tool" && taskPart.call.tool === "task");
+    assertEquals(taskPart.call.progress, page.helpers[child]);
+  } finally {
+    publication.stop();
+  }
 });

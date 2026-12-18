@@ -56,7 +56,7 @@ test("sessions.explicit-host-placement-keeps-its-indicator", {
     });
   }
   const composer = page.locator(".otk-prompt").getByRole("img", {
-    name: /^Host \(this server's opencode\)/,
+    name: /^This machine\b/,
   });
   await expect(composer).toHaveAttribute("data-owner-kind", "host-custom");
   const explicitRow = page.locator(
@@ -74,7 +74,9 @@ test("sessions.explicit-host-placement-keeps-its-indicator", {
   await composer.hover();
   await expect(page.getByRole("tooltip")).toContainText("Set in this project");
   await expect(page.getByRole("tooltip")).toContainText("1 session");
-  await expect(explicitRow.getByRole("img", { name: /^Host .*1 session/ }))
+  await expect(
+    explicitRow.getByRole("img", { name: /^This machine 1 session/ }),
+  )
     .toBeVisible();
   await page.keyboard.press("Escape");
   await page.mouse.move(2, 2);

@@ -696,6 +696,7 @@ async function start(
         policy,
         {
           sql: providerDb!.connection,
+          placements: db!.connection,
           transaction: function transactReader(callback) {
             return db!.transaction(function lockProjection() {
               return providerDb!.transaction(callback);

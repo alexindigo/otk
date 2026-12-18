@@ -12,6 +12,19 @@ async function startPeers(info: TestInfo) {
     info.project.metadata.nativeVersion ??
       info.project.name.replace(/^oc-/, ""),
   );
+  const inherited = Object.fromEntries(
+    Object.entries(process.env).filter(([key]) =>
+      key.startsWith("OTK_TEST_") ||
+      ["PATH", "TMPDIR", "DENO_DIR", "HOME", "PLAYWRIGHT_BROWSERS_PATH"]
+        .includes(key)
+    ),
+  );
+  const imageNative = {
+    OTK_TEST_OPENCODE: `/opt/otk-test/opencode/${version}/opencode`,
+    OTK_TEST_PROVIDER_CACHE: `/opt/otk-test/provider-cache/opencode-${version}`,
+  };
+  // A run prepared for this version keeps its own native and provider cache.
+  const prepared = process.env.OTK_TEST_VERSION === version;
   const child = spawn("deno", [
     "run",
     "-A",
@@ -19,17 +32,10 @@ async function startPeers(info: TestInfo) {
   ], {
     cwd: resolve(process.cwd(), "../.."),
     env: {
-      ...Object.fromEntries(
-        Object.entries(process.env).filter(([key]) =>
-          key.startsWith("OTK_TEST_") ||
-          ["PATH", "TMPDIR", "DENO_DIR", "HOME", "PLAYWRIGHT_BROWSERS_PATH"]
-            .includes(key)
-        ),
-      ),
+      ...(prepared
+        ? { ...imageNative, ...inherited }
+        : { ...inherited, ...imageNative }),
       OTK_TEST_VERSION: version,
-      OTK_TEST_OPENCODE: `/opt/otk-test/opencode/${version}/opencode`,
-      OTK_TEST_PROVIDER_CACHE:
-        `/opt/otk-test/provider-cache/opencode-${version}`,
       OTK_TEST_STACK_ID: `sd3-${randomUUID()}`,
     },
     stdio: ["pipe", "pipe", "pipe"],

@@ -75,6 +75,7 @@ export class SidecarTest {
       stableOrigin?: boolean;
       home?: string;
       container?: boolean;
+      overrideAdapters?: boolean;
       beforeStart?(statePath: string): void;
     } = {},
   ): Promise<SidecarTest> {

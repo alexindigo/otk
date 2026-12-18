@@ -125,6 +125,18 @@ export function shouldJoinNewestRead(input: {
     input.fetching || input.resuming;
 }
 
+/** Whether older() must join the newest read instead of starting another:
+ * no baseline yet, and a newest read is in flight or a clockless preview is
+ * painted in place of one. */
+export function olderJoinsNewestRead(input: {
+  hasBaseline: boolean;
+  fetching: boolean;
+  syncState: TranscriptSyncState;
+}): boolean {
+  return !input.hasBaseline &&
+    (input.fetching || input.syncState === "cached");
+}
+
 /** Replace any clockless cached preview with the server's authoritative held
  * window, pruning retired rows while preserving browser-held Sends. */
 export function applyAuthoritativeHeldPreview(
@@ -2633,6 +2645,17 @@ export function createTranscript(
       if (inFlight) return inFlight;
       if (repairingHead) return repairingHead;
       if (!selected || state.loading || state.paging) return Promise.resolve();
+      if (
+        olderJoinsNewestRead({
+          hasBaseline,
+          fetching,
+          syncState: state.syncState,
+        })
+      ) {
+        // A painted cached preview has no older cursor yet. Its newest read
+        // owns the window (and reports its own failure); join, don't repeat.
+        return owner.latest().catch(function newestReadOwnsFailure() {});
+      }
       if (state.gaps.length && !missing && acquired.frontier != null) {
         return owner.bridge();
       }
