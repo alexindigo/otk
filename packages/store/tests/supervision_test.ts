@@ -5,6 +5,7 @@ import {
   finishesMigrations,
   OtkDb,
   Seen,
+  type SeenChange,
   seenMigrations,
 } from "@otk/store";
 import { tempDir, test } from "../../../tests/support/resources.ts";
@@ -68,6 +69,43 @@ test("terminal acknowledgements are per-user, monotone, transactional and indepe
       session: "s",
       time: 100,
     }]);
+  } finally {
+    db.close();
+  }
+});
+
+test("run acknowledgements persist and publish a monotone terminal", async () => {
+  const path = await tempDir("supervision-run-seen-");
+  const db = new OtkDb(path, [seenMigrations], { busyms: 5000 });
+  try {
+    const seen = new Seen(db);
+    const changes: SeenChange[] = [];
+    seen.listen((change) => changes.push(change));
+    const acknowledge = (terminal: number) =>
+      seen.acknowledge("alice", "s", terminal, undefined, "run-a");
+
+    assertEquals(acknowledge(200), 200);
+    assertEquals(seen.runTerminal("alice", "s", "run-a"), 200);
+    assertEquals(acknowledge(207), 207);
+    assertEquals(seen.runTerminal("alice", "s", "run-a"), 207);
+    assertEquals(acknowledge(199), 207);
+    assertEquals(seen.runTerminal("alice", "s", "run-a"), 207);
+    assertEquals(seen.runTerminal("alice", "s", "run-b"), 0);
+    assertEquals(seen.runTerminal("bob", "s", "run-a"), 0);
+    assertEquals(
+      changes.map(({ user, session, time, terminal, runID }) => [
+        user,
+        session,
+        time,
+        terminal,
+        runID,
+      ]),
+      [
+        ["alice", "s", 200, 200, "run-a"],
+        ["alice", "s", 207, 207, "run-a"],
+        ["alice", "s", 207, 207, "run-a"],
+      ],
+    );
   } finally {
     db.close();
   }
