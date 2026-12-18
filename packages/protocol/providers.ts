@@ -27,6 +27,26 @@ export interface ExternalToolRow {
   source: ExternalProviderSource;
 }
 
+export type SignInGuidedState =
+  | { kind: "starting" }
+  | {
+    kind: "ready";
+    url: string;
+    inputKind: "code" | "callback-url";
+    error?: string;
+  }
+  | {
+    kind: "submitting";
+    url: string;
+    inputKind: "code" | "callback-url";
+  }
+  | { kind: "interactive"; reason?: string };
+
+export type SignInPromptRecognizer = (
+  text: string,
+  links: readonly string[],
+) => SignInGuidedState;
+
 export interface ExternalToolsCapability {
   list(): ExternalToolRow[];
   refresh(id: string): void | Promise<void>;
@@ -35,6 +55,7 @@ export interface ExternalToolsCapability {
     signal?: AbortSignal,
   ): Promise<"signed-in" | "signed-out" | "unavailable">;
   launch(id: string): SignInTerminalLaunch | undefined;
+  recognizer?(id: string): SignInPromptRecognizer | undefined;
   signOut?(id: string, signal?: AbortSignal): Promise<void>;
 }
 
@@ -105,7 +126,7 @@ export type ProviderAccountAction = ProviderLocation & {
   connectionID: string;
 } & ({ kind: "rename"; label: string } | { kind: "activate" | "remove" });
 export type ProviderAttemptInfo =
-  | { kind: "terminal"; terminal: SignInTerminal }
+  | { kind: "terminal"; terminal: SignInTerminal; guided?: true }
   | (
     & { expires: number }
     & (
@@ -130,6 +151,7 @@ export interface ProviderAttemptHandle {
   /** The native generation that created the attempt, never a reconnecting facade. */
   signal: AbortSignal;
   status(signal?: AbortSignal): Promise<ProviderAttemptState>;
+  guided?(): SignInGuidedState | undefined;
   complete(code: string, operation?: OperationContext): Promise<void>;
   cancel(operation?: OperationContext): Promise<void>;
 }
@@ -191,6 +213,10 @@ export interface ProviderRpcMethods {
     result: null;
   };
   "providers.status": { params: { id: string }; result: ProviderAttemptState };
+  "providers.guided": {
+    params: { id: string };
+    result: SignInGuidedState | null;
+  };
   "providers.complete": { params: { id: string; code: string }; result: null };
   "providers.cancel": { params: { id: string }; result: null };
   "providers.account": {
@@ -235,6 +261,11 @@ export const providerRequestMetadata: Readonly<
     privatePayload: true,
   },
   "providers.status": {
+    kind: "read",
+    pending: "Checking sign-in",
+    presentation: "feature-owned",
+  },
+  "providers.guided": {
     kind: "read",
     pending: "Checking sign-in",
     presentation: "feature-owned",

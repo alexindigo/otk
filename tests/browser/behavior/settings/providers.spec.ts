@@ -788,3 +788,201 @@ test("transport.provider-mismatch-offers-one-other-sign-in-without-toasts", {
   await expect(toasts).toHaveCount(0);
   await captureSignInScene(page, article, "compatible", changeTheme);
 });
+
+test(
+  "transport.guided-external-signin-hides-terminal-toggles-and-submits-code",
+  {
+    tag: ["@transport", "@isolated"],
+  },
+  async ({ isolatedState, page }) => {
+    const rpc = await fixture(page, true);
+    const panel = await settings(page, isolatedState.url);
+    const authUrl =
+      `${isolatedState.url}/api/health?guided=fixture&state=fixture-1`;
+    const externalMethod = {
+      kind: "external" as const,
+      id: "fixture-login",
+      label: "Example CLI",
+      source: {
+        description: "Uses Example CLI's own sign-in in this container",
+        state: "sign-in-needed" as const,
+        toolID: "fixture-tool",
+        signIn: true,
+      },
+    };
+    const external: ProviderIntegration = {
+      id: "fixture-agent",
+      name: "Example Agent",
+      methods: [externalMethod],
+      connections: [{
+        kind: "credential",
+        id: "fixture-ref",
+        label: "Example CLI",
+        method: "fixture-login",
+        needsAuth: true,
+      }],
+    };
+    (await rpc.take("providers.list")).ok([external]);
+    (await rpc.take("providers.tools")).ok([]);
+
+    await panel.getByRole("button", { name: "Add provider" }).click();
+    await page.getByRole("option", { name: /Example Agent/ }).click();
+    const dialog = page.getByRole("dialog", { name: "Connect Example Agent" });
+    await dialog.getByRole("button", { name: "Sign in", exact: true }).click();
+
+    (await rpc.take("providers.start")).ok({
+      id: "guided-attempt",
+      info: {
+        kind: "terminal",
+        terminal: { id: "guided-pty-1", instance: "host", token: "tok-g1" },
+        guided: true,
+      },
+    });
+
+    // Starting state: spinner visible, terminal hidden by default.
+    const terminalRegion = dialog.getByRole("region", {
+      name: "Sign-in terminal",
+    });
+    await expect(dialog.getByText("Starting sign-in...", { exact: true }))
+      .toBeVisible();
+    await expect(terminalRegion).toHaveCount(0);
+
+    // Transition to ready: LinkActions + masked code input, no raw URL text.
+    (await rpc.take("providers.status")).ok("pending");
+    (await rpc.take("providers.guided")).ok({
+      kind: "ready",
+      url: authUrl,
+      inputKind: "code",
+    });
+
+    await expect(dialog.getByRole("button", { name: "Copy link", exact: true }))
+      .toBeVisible();
+    const openLink = dialog.getByRole("link", {
+      name: "Open in new tab",
+      exact: true,
+    });
+    await expect(openLink).toBeVisible();
+    await expect(openLink).toHaveAttribute("rel", "noopener noreferrer");
+    await expect(openLink).toHaveAttribute("href", authUrl);
+    await expect(dialog.getByText(authUrl)).toHaveCount(0);
+
+    const codeInput = dialog.getByLabel("Authorization code", { exact: true });
+    await expect(codeInput).toBeVisible();
+    await expect(codeInput).toHaveAttribute("type", "password");
+    await expect(terminalRegion).toHaveCount(0);
+
+    // Manual Show terminal / Hide terminal toggle.
+    await dialog.getByRole("button", { name: "Show terminal", exact: true })
+      .click();
+    await expect(terminalRegion).toBeVisible();
+    await dialog.getByRole("button", { name: "Hide terminal", exact: true })
+      .click();
+    await expect(terminalRegion).toHaveCount(0);
+
+    // Submit code -> optimistic Completing sign-in spinner -> complete.
+    await codeInput.fill("fixture-auth-code");
+    await dialog.getByRole("button", { name: "Complete sign-in", exact: true })
+      .click();
+    const complete = await rpc.take("providers.complete");
+    expect(complete.params).toEqual({
+      id: "guided-attempt",
+      code: "fixture-auth-code",
+    });
+    complete.ok(null);
+    await expect(dialog.getByText("Completing sign-in...", { exact: true }))
+      .toBeVisible();
+
+    (await rpc.take("providers.status")).ok("complete");
+    (await rpc.take("providers.list")).ok([{
+      ...external,
+      methods: [{
+        ...externalMethod,
+        source: { ...externalMethod.source, state: "signed-in" },
+      }],
+      connections: [{ ...external.connections[0], needsAuth: false }],
+    }]);
+    (await rpc.take("providers.tools")).ok([]);
+
+    await expect(dialog.getByText("Signed in", { exact: true })).toBeVisible();
+    await expect(dialog.getByRole("button", { name: "Done", exact: true }))
+      .toBeVisible();
+    await expect(terminalRegion).toHaveCount(0);
+  },
+);
+
+test(
+  "transport.guided-external-signin-auto-reveals-terminal-on-interactive-and-failure",
+  {
+    tag: ["@transport", "@isolated"],
+  },
+  async ({ isolatedState, page }) => {
+    const rpc = await fixture(page, true);
+    const panel = await settings(page, isolatedState.url);
+    const tool: ExternalToolRow = {
+      id: "fixture-cli",
+      name: "Example CLI Tool",
+      source: {
+        description: "Uses the tool's private sign-in in this container.",
+        state: "signed-out",
+        signIn: true,
+      },
+    };
+    (await rpc.take("providers.list")).ok([]);
+    (await rpc.take("providers.tools")).ok([tool]);
+
+    const row = panel.getByRole("article", { name: tool.name });
+    await row.getByRole("button", { name: "Sign in", exact: true }).click();
+    const dialog = page.getByRole("dialog", {
+      name: `Sign in to ${tool.name}`,
+    });
+    const terminalRegion = dialog.getByRole("region", {
+      name: "Sign-in terminal",
+    });
+
+    // 1. Unexpected interactive output auto-reveals terminal and hides toggle.
+    (await rpc.take("providers.start")).ok({
+      id: "guided-tool-1",
+      info: {
+        kind: "terminal",
+        terminal: { id: "guided-pty-2", instance: "host", token: "tok-g2" },
+        guided: true,
+      },
+    });
+    await expect(dialog.getByText("Starting sign-in...", { exact: true }))
+      .toBeVisible();
+    await expect(terminalRegion).toHaveCount(0);
+
+    (await rpc.take("providers.status")).ok("pending");
+    (await rpc.take("providers.guided")).ok({ kind: "interactive" });
+    await expect(terminalRegion).toBeVisible();
+    await expect(
+      dialog.getByRole("button", { name: "Show terminal", exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      dialog.getByRole("button", { name: "Hide terminal", exact: true }),
+    ).toHaveCount(0);
+
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    (await rpc.take("providers.cancel")).ok(null);
+    await expect(dialog).toBeHidden();
+
+    // 2. Attempt failure auto-reveals terminal with Try again action.
+    await row.getByRole("button", { name: "Sign in", exact: true }).click();
+    (await rpc.take("providers.start")).ok({
+      id: "guided-tool-2",
+      info: {
+        kind: "terminal",
+        terminal: { id: "guided-pty-3", instance: "host", token: "tok-g3" },
+        guided: true,
+      },
+    });
+    await expect(terminalRegion).toHaveCount(0);
+    (await rpc.take("providers.status")).ok("failed");
+    (await rpc.take("providers.list")).ok([]);
+    (await rpc.take("providers.tools")).ok([tool]);
+    await expect(terminalRegion).toBeVisible();
+    await expect(
+      dialog.getByRole("button", { name: "Try again", exact: true }),
+    ).toBeVisible();
+  },
+);

@@ -15,6 +15,7 @@ import {
   type ProviderStart,
   type ProviderStartResult,
   type RpcMethod,
+  type SignInGuidedState,
   type SignInTerminal,
   type ToolSignIn,
 } from "@otk/protocol";
@@ -281,7 +282,29 @@ interface AttemptView {
   pending: boolean;
   attempt?: ProviderAttemptInfo;
   terminal?: SignInTerminal;
+  guided?: SignInGuidedState;
+  guidedCapable?: true;
   phase: "idle" | "waiting" | "complete" | "failed" | "expired";
+}
+
+function sameGuidedState(
+  a: SignInGuidedState | undefined,
+  b: SignInGuidedState | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case "starting":
+      return true;
+    case "ready":
+      return b.kind === "ready" && a.url === b.url &&
+        a.inputKind === b.inputKind && a.error === b.error;
+    case "submitting":
+      return b.kind === "submitting" && a.url === b.url &&
+        a.inputKind === b.inputKind;
+    case "interactive":
+      return b.kind === "interactive" && a.reason === b.reason;
+  }
 }
 export interface ProviderSignIn {
   state: Readonly<AttemptView>;
@@ -373,7 +396,29 @@ function createProviderSignIn(
       );
       if (controller.signal.aborted) return;
       if (status === "pending") {
-        timer = setTimeout(() => void poll(), 750);
+        if (store.state.guidedCapable) {
+          try {
+            const nextGuided = await rpc.call(
+              "providers.guided",
+              { id },
+              controller.signal,
+            );
+            if (controller.signal.aborted) return;
+            if (
+              nextGuided &&
+              !sameGuidedState(store.state.guided, nextGuided)
+            ) {
+              store.update((s) => {
+                s.guided = nextGuided;
+              });
+            }
+          } catch {
+            /* Gracefully ignore transient errors while polling guided state. */
+          }
+        }
+        if (controller.signal.aborted) return;
+        const delay = store.state.guided?.kind === "starting" ? 400 : 750;
+        timer = setTimeout(() => void poll(), delay);
         return;
       }
       id = undefined;
@@ -381,6 +426,11 @@ function createProviderSignIn(
       store.update((s) => {
         s.phase = status;
         delete s.attempt;
+        if (status === "failed" && s.guidedCapable) {
+          s.guided = { kind: "interactive" };
+        } else {
+          delete s.guided;
+        }
       });
       if (status === "complete") changed();
       else {
@@ -410,6 +460,11 @@ function createProviderSignIn(
       store.update((s) => {
         s.phase = terminal ? "failed" : "expired";
         delete s.attempt;
+        if (terminal && s.guidedCapable) {
+          s.guided = { kind: "interactive" };
+        } else {
+          delete s.guided;
+        }
       });
       if (terminal) {
         if (store.state.terminal) changed();
@@ -456,6 +511,8 @@ function createProviderSignIn(
         store.update((s) => {
           delete s.terminal;
           delete s.attempt;
+          delete s.guided;
+          delete s.guidedCapable;
           s.phase = "idle";
         });
         start = input.kind === "tool"
@@ -479,9 +536,14 @@ function createProviderSignIn(
         if (result?.info.kind === "terminal") {
           id = result.id;
           const terminal = result.info.terminal;
+          const guided = result.info.guided;
           store.update((s) => {
             s.terminal = terminal;
             s.phase = "waiting";
+            if (guided) {
+              s.guidedCapable = true;
+              s.guided = { kind: "starting" };
+            }
           });
           void poll();
         } else if (result) {
@@ -502,7 +564,15 @@ function createProviderSignIn(
     },
     complete(code: string) {
       return run("providers.complete", async () => {
-        if (id) await rpc.call("providers.complete", { id, code });
+        if (!id) return;
+        await rpc.call("providers.complete", { id, code });
+        if (controller.signal.aborted) return;
+        if (store.state.guided?.kind === "ready") {
+          const { url, inputKind } = store.state.guided;
+          store.update((s) => {
+            s.guided = { kind: "submitting", url, inputKind };
+          });
+        }
       });
     },
     dispose() {

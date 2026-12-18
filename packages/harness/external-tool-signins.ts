@@ -2,6 +2,7 @@
 import type {
   ExternalProviderSource,
   ExternalToolRow,
+  SignInPromptRecognizer,
   SignInTerminalLaunch,
 } from "@otk/protocol";
 
@@ -13,6 +14,7 @@ export interface ExternalToolRegistration {
   standalone?: boolean;
   probe(signal: AbortSignal): Promise<ToolEvidence>;
   launch?(): SignInTerminalLaunch | undefined;
+  recognize?: SignInPromptRecognizer;
   signOut?(signal: AbortSignal): Promise<void>;
 }
 
@@ -118,6 +120,10 @@ export class ExternalToolSignIns {
       name: tool.name,
       source: this.snapshot(tool.id)!,
     }));
+  }
+
+  recognizer(id: string): SignInPromptRecognizer | undefined {
+    return this.#tools.get(id)?.recognize;
   }
 
   launch(id: string): SignInTerminalLaunch | undefined {

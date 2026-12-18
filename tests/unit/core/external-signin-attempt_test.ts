@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
-import { OperationFailure, type SignInTerminal } from "@otk/protocol";
-import type { HarnessSink } from "@otk/harness";
+import {
+  OperationFailure,
+  type SignInGuidedState,
+  type SignInTerminal,
+} from "@otk/protocol";
+import {
+  createCodePromptSignInRecognizer,
+  type HarnessSink,
+} from "@otk/harness";
 import { OtkDb, SessionOwners, sessionOwnersMigrations } from "@otk/store";
 import {
   createTerminalSignInAttempt,
@@ -394,4 +401,274 @@ Deno.test("hostedProviders.signInToolID discovers cold toolRoutes and removes st
     }),
     undefined,
   );
+});
+
+Deno.test("createTerminalSignInAttempt: guided flow streams output, validates & writes code, retries invalid code, and reveals on failure/timeout", async () => {
+  const enc = (text: string) => new TextEncoder().encode(text);
+  const recognizeFixture = createCodePromptSignInRecognizer([
+    "auth.example.test",
+  ]);
+  const exit = Promise.withResolvers<SignInExitOutcome>();
+  const written: string[] = [];
+  let pushOutput: ((bytes: Uint8Array) => void) | undefined;
+  const url = "https://auth.example.test/oauth/authorize?code=true&state=test";
+  const handle = createTerminalSignInAttempt({
+    terminal: terminalFixture,
+    lifetime: new AbortController(),
+    current: () => true,
+    waitExit: (_signal, onOutput) => {
+      pushOutput = onOutput;
+      return exit.promise;
+    },
+    closeTerminal: () => Promise.resolve(),
+    verifyTool: () => Promise.resolve("signed-in"),
+    recognize: recognizeFixture,
+    writeInput: (text) => {
+      written.push(text);
+      return Promise.resolve();
+    },
+    startingTimeoutMs: 60_000,
+  });
+
+  assertEquals(handle.info, {
+    kind: "terminal",
+    terminal: terminalFixture,
+    guided: true,
+  });
+  assertEquals(handle.guided?.(), { kind: "starting" });
+
+  // Rejects complete() before ready.
+  const notReady = await assertRejects(
+    () => handle.complete("abc"),
+    OperationFailure,
+  );
+  assertEquals(notReady.code, "providers.code");
+  assertEquals(written, []);
+
+  // Streaming recognized URL + prompt moves to ready.
+  pushOutput!(enc(`Open ${url}\r\nPaste code here if prompted > `));
+  assertEquals(handle.guided?.(), { kind: "ready", url, inputKind: "code" });
+
+  // Rejects empty or control characters.
+  for (const bad of ["", "   ", "abc\ndef", "abc\rdef", "abc\x1bdef"]) {
+    const err = await assertRejects(
+      () => handle.complete(bad),
+      OperationFailure,
+    );
+    assertEquals(err.code, "providers.code");
+  }
+  assertEquals(written, []);
+
+  // Valid code trims and writes with CR, transitioning to submitting.
+  await handle.complete("  code-123  ");
+  assertEquals(written, ["code-123\r"]);
+  assertEquals(handle.guided?.(), {
+    kind: "submitting",
+    url,
+    inputKind: "code",
+  });
+
+  // Rejects duplicate complete while submitting.
+  await assertRejects(() => handle.complete("code-456"), OperationFailure);
+
+  // CLI invalid-code feedback returns to ready with error and allows retry.
+  pushOutput!(
+    enc(
+      "\r\nInvalid code. Please make sure the full code was copied.\r\nPaste code here if prompted > ",
+    ),
+  );
+  assertEquals(handle.guided?.(), {
+    kind: "ready",
+    url,
+    inputKind: "code",
+    error: "Invalid code. Please make sure the full code was copied.",
+  });
+  await handle.complete("code-good");
+  assertEquals(written, ["code-123\r", "code-good\r"]);
+  assertEquals(handle.guided?.(), {
+    kind: "submitting",
+    url,
+    inputKind: "code",
+  });
+
+  exit.resolve({ reason: "exited", exitCode: 0 });
+  await flush();
+  assertEquals(await handle.status(), "complete");
+});
+
+Deno.test("createTerminalSignInAttempt: guided writeInput error and starting timeout auto-reveal interactive", async () => {
+  const enc = (text: string) => new TextEncoder().encode(text);
+  const recognizeFixture = createCodePromptSignInRecognizer([
+    "auth.example.test",
+  ]);
+  // 1. writeInput error reveals interactive.
+  const exit1 = Promise.withResolvers<SignInExitOutcome>();
+  let push1: ((bytes: Uint8Array) => void) | undefined;
+  const url = "https://auth.example.test/oauth/authorize?code=true&state=err";
+  const handle1 = createTerminalSignInAttempt({
+    terminal: terminalFixture,
+    lifetime: new AbortController(),
+    current: () => true,
+    waitExit: (_signal, onOutput) => {
+      push1 = onOutput;
+      return exit1.promise;
+    },
+    closeTerminal: () => Promise.resolve(),
+    verifyTool: () => Promise.resolve("signed-out"),
+    recognize: recognizeFixture,
+    writeInput: () => Promise.reject(new Error("pty closed")),
+    startingTimeoutMs: 60_000,
+  });
+  push1!(enc(`${url}\nPaste code here > `));
+  assertEquals(handle1.guided?.(), { kind: "ready", url, inputKind: "code" });
+  await assertRejects(() => handle1.complete("abc"), OperationFailure);
+  assertEquals(handle1.guided?.(), { kind: "interactive" });
+  await handle1.cancel();
+  exit1.resolve({ reason: "closed", exitCode: null });
+
+  // 2. starting timeout reveals interactive.
+  const exit2 = Promise.withResolvers<SignInExitOutcome>();
+  const handle2 = createTerminalSignInAttempt({
+    terminal: terminalFixture,
+    lifetime: new AbortController(),
+    current: () => true,
+    waitExit: () => exit2.promise,
+    closeTerminal: () => Promise.resolve(),
+    verifyTool: () => Promise.resolve("signed-out"),
+    recognize: recognizeFixture,
+    writeInput: () => Promise.resolve(),
+    startingTimeoutMs: 25,
+  });
+  assertEquals(handle2.guided?.(), { kind: "starting" });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assertEquals(handle2.guided?.(), { kind: "interactive" });
+  await handle2.cancel();
+  exit2.resolve({ reason: "closed", exitCode: null });
+});
+
+test("providers.guided and providers.complete route guided terminal attempts while rejecting non-guided terminals", async () => {
+  const db = new OtkDb(await fixture(), [sessionOwnersMigrations], {
+    busyms: 0,
+  });
+  const submitted: string[] = [];
+  let guidedState: SignInGuidedState = {
+    kind: "ready",
+    url: "https://auth.example.test/oauth/authorize?state=rpc",
+    inputKind: "code",
+  };
+  let startCount = 0;
+  const host = stub({
+    providers: {
+      list: () => Promise.resolve([]),
+      observe: () => () => {},
+      account: () => Promise.resolve(),
+      start: () => {
+        startCount++;
+        const guided = startCount === 1;
+        return Promise.resolve({
+          signal: new AbortController().signal,
+          info: guided
+            ? { kind: "terminal", terminal: terminalFixture, guided: true }
+            : { kind: "terminal", terminal: terminalFixture },
+          status: () => Promise.resolve("pending"),
+          guided: guided ? () => guidedState : undefined,
+          complete: (code: string) => {
+            submitted.push(code);
+            guidedState = {
+              kind: "submitting",
+              url: "https://auth.example.test/oauth/authorize?state=rpc",
+              inputKind: "code",
+            };
+            return Promise.resolve();
+          },
+          cancel: () => Promise.resolve(),
+        });
+      },
+    },
+  });
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, host);
+  const rpc = new RpcRegistry(host, db);
+  rpc.bindSessions(
+    instances,
+    new OwnershipMap(new SessionOwners(db), () => {}),
+  );
+  registerProviders(rpc, host);
+  const request = {
+    id: "req-guided",
+    signal: new AbortController().signal,
+    defer() {},
+  };
+  const makeExecution = (): RequestExecution => ({
+    signal: new AbortController().signal,
+    key: { clientID: "test", key: "k", window: "w" },
+    principal: "owner",
+    pinInstance() {},
+    progress() {},
+    checkpoint: () => Promise.resolve(),
+    beforeEffect: () => Promise.resolve(),
+    local() {
+      throw new Error("Expected native effect");
+    },
+  });
+  try {
+    await instances.default.start({} as HarnessSink);
+    instances.default.connectionState = "connected";
+
+    const guidedAttempt = await rpc.prepare("providers.start", {
+      instance: "host",
+      integrationID: "fixture-agent",
+      kind: "command",
+      methodID: "cmd",
+    }).run(makeExecution(), request) as { id: string };
+    assertEquals(
+      await rpc.prepare("providers.guided", { id: guidedAttempt.id }).run(
+        makeExecution(),
+      ),
+      {
+        kind: "ready",
+        url: "https://auth.example.test/oauth/authorize?state=rpc",
+        inputKind: "code",
+      },
+    );
+    await rpc.prepare("providers.complete", {
+      id: guidedAttempt.id,
+      code: "rpc-code",
+    }).run(makeExecution());
+    assertEquals(submitted, ["rpc-code"]);
+    assertEquals(
+      await rpc.prepare("providers.guided", { id: guidedAttempt.id }).run(
+        makeExecution(),
+      ),
+      {
+        kind: "submitting",
+        url: "https://auth.example.test/oauth/authorize?state=rpc",
+        inputKind: "code",
+      },
+    );
+
+    const plainAttempt = await rpc.prepare("providers.start", {
+      instance: "host",
+      integrationID: "plain-agent",
+      kind: "command",
+      methodID: "cmd",
+    }).run(makeExecution(), request) as { id: string };
+    assertEquals(
+      await rpc.prepare("providers.guided", { id: plainAttempt.id }).run(
+        makeExecution(),
+      ),
+      null,
+    );
+    const rejected = await assertRejects(
+      () =>
+        rpc.prepare("providers.complete", {
+          id: plainAttempt.id,
+          code: "nope",
+        }).run(makeExecution()),
+      OperationFailure,
+    );
+    assertEquals(rejected.code, "providers.code");
+  } finally {
+    await instances.default.stop();
+    db.close();
+  }
 });
