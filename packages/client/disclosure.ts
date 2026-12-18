@@ -29,6 +29,7 @@ export type DisclosureKind =
   | "permissionActivityScope"
   | "takeover"
   | "formDecline"
+  | "addProjectAdvanced"
   | "containerPaths"
   | "turnPathStop"
   | "turnPathFold"
@@ -67,6 +68,7 @@ export const DISCLOSURE_KINDS = {
   },
   takeover: { default: true, lifetime: "request", empty: "leaf" },
   formDecline: { default: false, lifetime: "request", empty: "hide" },
+  addProjectAdvanced: { default: false, lifetime: "occurrence", empty: "hide" },
   containerPaths: { default: false, lifetime: "tab", empty: "hide" },
   turnPathStop: { default: false, lifetime: "tab", empty: "hide" },
   turnPathFold: { default: false, lifetime: "tab", empty: "hide" },

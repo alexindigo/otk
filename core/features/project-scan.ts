@@ -8,6 +8,7 @@ import {
   SEPARATOR,
 } from "@std/path";
 import { HarnessError } from "@otk/harness";
+import { previewProjectDirectory, projectBaseTemplate } from "@otk/protocol";
 import { validateKey } from "@otk/store";
 import { ExecutionFailure } from "../requests/failures.ts";
 export const MAX_NATIVE_PATH = 4096;
@@ -39,6 +40,41 @@ export function projectDirectoryParam(value: unknown): string {
     }, error);
   }
 }
+export function validateProjectName(value: unknown): string {
+  if (
+    typeof value === "string" && !/[\p{Cc}\\/{}*?]/u.test(value)
+  ) {
+    const name = value.trim();
+    if (name && name !== "." && name !== "..") return name;
+  }
+  throw new ExecutionFailure({
+    code: "project.name.invalid",
+    field: "name",
+    retry: "new-intent",
+    facts: {
+      reason: "Enter a valid project folder name.",
+      outcome: "rejected",
+    },
+  });
+}
+
+export function resolveProjectDirectoryFromTemplates(
+  name: string,
+  templates: readonly string[],
+): string {
+  const template = projectBaseTemplate(templates);
+  if (template) return projectPath(previewProjectDirectory(template, name));
+  throw new ExecutionFailure({
+    code: "project.template.missing",
+    field: "name",
+    retry: "new-intent",
+    facts: {
+      reason: "Set a path template with {project} in Settings.",
+      outcome: "rejected",
+    },
+  });
+}
+
 export async function assertProjectDirectory(
   directory: string,
   stat: typeof Deno.stat = Deno.stat,
@@ -92,6 +128,42 @@ export async function assertProjectDirectory(
         outcome: "rejected",
       },
     });
+  }
+}
+
+export async function ensureProjectDirectory(
+  directory: string,
+  create: boolean,
+  stat: typeof Deno.stat = Deno.stat,
+  mkdir: typeof Deno.mkdir = Deno.mkdir,
+): Promise<void> {
+  try {
+    return await assertProjectDirectory(directory, stat);
+  } catch (error) {
+    if (
+      !create || !(error instanceof ExecutionFailure) ||
+      error.failure.code !== "project.directory.missing"
+    ) throw error;
+  }
+  try {
+    await mkdir(directory, { recursive: true });
+  } catch (error) {
+    if (error instanceof Deno.errors.PermissionDenied) {
+      throw new ExecutionFailure({
+        code: "project.directory.denied",
+        field: "directory",
+        retry: "new-intent",
+        facts: {
+          reason: "Permission denied creating that directory.",
+          outcome: "rejected",
+        },
+      }, error);
+    }
+    if (
+      error instanceof Deno.errors.AlreadyExists ||
+      error instanceof Deno.errors.NotADirectory
+    ) return await assertProjectDirectory(directory, stat);
+    throw error;
   }
 }
 export function pathTemplate(template: string): string {

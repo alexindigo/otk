@@ -165,6 +165,8 @@ test(
     await dismiss(page);
     await rightClick(page, ".otk-inbox-scroll", true);
     await pick(page, "Add project");
+    await page.getByRole("dialog", { name: "Add project", exact: true })
+      .getByRole("button", { name: "Advanced", exact: true }).click();
     await expect(
       page.getByRole("dialog", { name: "Add project", exact: true }).locator(
         "input[name=directory]",

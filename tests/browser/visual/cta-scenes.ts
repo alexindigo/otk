@@ -190,13 +190,18 @@ export async function openCtaScene(
       case "cta-remove-account":
         await providerPose(page, scene);
         break;
-      case "cta-add-project":
+      case "cta-add-project": {
         await openCommand(page, "project.add");
-        await expect(
-          page.getByText("No matching directories.", { exact: false }),
-        )
+        const dialog = page.getByRole("dialog", {
+          name: "Add project",
+          exact: true,
+        });
+        await expect(dialog.getByRole("textbox", { name: "Project name" }))
           .toBeVisible();
+        await expect(dialog.getByRole("button", { name: "Advanced" }))
+          .toHaveAttribute("aria-expanded", "false");
         break;
+      }
       case "cta-save-task":
         await openCommand(page, "task.rename");
         break;

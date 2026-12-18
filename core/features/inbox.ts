@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   type AcknowledgeScope,
+  type AddedProject,
   type AttentionEntry,
   entityKey,
   entityRequiresVisibility,
@@ -70,11 +71,13 @@ import {
 } from "../ws/registry.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import {
-  assertProjectDirectory,
+  ensureProjectDirectory,
   pathTemplate,
   projectDirectoryParam,
   projectPath,
+  resolveProjectDirectoryFromTemplates,
   scanProjects,
+  validateProjectName,
 } from "./project-scan.ts";
 import {
   localExecution,
@@ -2011,7 +2014,7 @@ export class InboxFeature implements FrameSource {
   async #addTrackedProject(
     ctx: RpcContext,
     directory: string,
-  ): Promise<ProjectRecord> {
+  ): Promise<AddedProject> {
     const execution = ctx.execution;
     const principal = execution?.principal ?? this.user;
     const needsRank = !this.projectOrder.committedDirectory(
@@ -2023,10 +2026,12 @@ export class InboxFeature implements FrameSource {
       await (execution?.wait?.(ready) ?? ready);
     }
     const { projects } = this.stores;
-    function save(tx: StoreWrite): ProjectRecord {
+    const save = (tx: StoreWrite): AddedProject => {
       if (!needsRank) projects.activate(principal, directory, tx);
-      return projects.get(principal, directory);
-    }
+      const saved = projects.get(principal, directory);
+      const id = this.projectOrder.store.alias(principal, saved.directory);
+      return id === undefined ? saved : { ...saved, otkProjectID: id };
+    };
     return execution
       ? execution.local(save, projectReceipt.encode)
       : ctx.directStore().write(save);
@@ -2134,7 +2139,9 @@ export class InboxFeature implements FrameSource {
     rpc.register("projects.add", {
       execution: {
         ...localExecution(
-          (directory: string) => ({ directory }),
+          (p: { directory: string; create: boolean }) => ({
+            directory: p.directory,
+          }),
           projectReceipt,
         ),
         checkpoint: (receipt) =>
@@ -2185,10 +2192,28 @@ export class InboxFeature implements FrameSource {
           };
         },
       },
-      params: (p) => projectDirectoryParam(p.directory),
-      handler: async (ctx, directory) => {
-        await assertProjectDirectory(directory);
-        return await this.#addTrackedProject(ctx, directory);
+      params: (p) => {
+        if (p.create !== undefined && typeof p.create !== "boolean") {
+          throw new HarnessError("params", "Expected create boolean");
+        }
+        if (p.directory === undefined && p.name !== undefined) {
+          return {
+            directory: resolveProjectDirectoryFromTemplates(
+              validateProjectName(p.name),
+              this.#templates,
+            ),
+            create: p.create !== false,
+          };
+        }
+        return {
+          directory: projectDirectoryParam(p.directory),
+          create: p.create === true,
+        };
+      },
+      handler: async (ctx, p) => {
+        const ready = ensureProjectDirectory(p.directory, p.create);
+        await (ctx.execution?.wait?.(ready) ?? ready);
+        return await this.#addTrackedProject(ctx, p.directory);
       },
     });
     rpc.register("projects.inactive", {

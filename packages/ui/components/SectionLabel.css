@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-section-label {
   display: flex;
+  align-items: center;
   min-inline-size: 0;
   padding-inline-start: var(--selection-mark);
   color: var(--otk-fg-faint);
@@ -11,6 +12,8 @@
 }
 .otk-section-toggle {
   --disclosure-gutter: var(--tree-indent);
+  flex: 1 1 auto;
+  min-inline-size: 0;
   color: inherit;
   border-radius: inherit;
   font: 600 var(--text-meta) / var(--space-4) var(--font-ui);
@@ -29,6 +32,7 @@
 }
 .otk-section-label.is-compact .otk-section-toggle {
   --disclosure-gutter: var(--icon-compact);
+  flex: none;
 }
 .otk-section-edit-icon {
   align-self: start;
@@ -43,6 +47,10 @@
   padding-inline: var(--space-1) var(--space-2);
 }
 .otk-section-control {
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
   opacity: 0;
 }
 .otk-section-label:is(:hover, :focus-within, :has([data-open=true])) .otk-section-control {

@@ -124,6 +124,7 @@ test.describe("inbox ownership", () => {
       await page.goto(state.url);
       await page.getByRole("button", { name: "Add project", exact: true })
         .click();
+      await page.getByRole("button", { name: "Advanced", exact: true }).click();
       await expect(page.locator(".otk-template-paths button")).toHaveCount(4);
       await page.locator(".otk-template-paths button").first().click();
       await expect(page.locator("input[name=directory]")).not.toHaveValue("");

@@ -141,7 +141,11 @@ export const closedReceipt = metadataReceipt("task-closed", (value) => {
   if (row.closed !== true) throw new TypeError("Invalid close receipt");
   return { taskID: text(row, "taskID")!, closed: true };
 });
-export const projectReceipt = metadataReceipt("project", project);
+export const projectReceipt = metadataReceipt("project", (value) => {
+  const saved = project(value);
+  const id = text(object(value), "otkProjectID", true);
+  return id === undefined ? saved : { ...saved, otkProjectID: id };
+});
 export const projectSessionReceipt = metadataReceipt(
   "project-session",
   (value) => {

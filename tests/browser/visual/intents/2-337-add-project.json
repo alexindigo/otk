@@ -1,0 +1,26 @@
+{
+  "issue": "2.337",
+  "frames": {
+    "cta-add-project@1280": {
+      "add-project-dialog": {
+        "expect": "Add project opens with Project name instead of Path. Advanced is collapsed, hiding the manual path and scanned suggestions. The dialog and its shadow shrink with the content.",
+        "rects": [
+          [408, 176, 464, 254],
+          [408, 430, 321, 40],
+          [839, 430, 33, 40],
+          [408, 470, 464, 20],
+          [408, 490, 321, 44],
+          [839, 490, 33, 44],
+          [408, 534, 464, 106]
+        ]
+      },
+      "primary-cta": {
+        "expect": "The Add project button follows the name field and Advanced disclosure at the right edge of the form.",
+        "rects": [
+          [729, 430, 110, 40],
+          [729, 490, 110, 44]
+        ]
+      }
+    }
+  }
+}
