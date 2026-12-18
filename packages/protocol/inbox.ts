@@ -8,6 +8,7 @@ import type {
 } from "./entity-state.ts";
 import type { PublicFailure } from "./requests.ts";
 import type { ContentSession } from "./content.ts";
+import type { CreatedSessionApproval } from "./approvals.ts";
 export type TaskCreateCorrelation =
   | { kind: "identity"; key: string }
   | { kind: "marker"; key: string };
@@ -629,12 +630,17 @@ export interface InboxRpcMethods {
       instance?: string;
       slot?: string;
       correlationKey?: string;
+      permissionAuto?: boolean;
       waitFor?: Extract<
         import("./programs.ts").DesiredExecution,
         { mode: "container" }
       >;
     };
-    result: { task: TaskRecord; session: ContentSession };
+    result: {
+      task: TaskRecord;
+      session: ContentSession;
+      approval?: CreatedSessionApproval;
+    };
   };
   "tasks.promote": {
     params: { sessionID: string; name?: string };

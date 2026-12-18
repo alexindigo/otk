@@ -21,8 +21,7 @@ export function registerMentionsPrompt(prompt: PromptRegistry): void {
       "frecencyCatalog",
       "fail",
       "change",
-      "rpc",
-      "sessionID",
+      "bumpFrecency",
       "focus",
     ],
     create: (ctx) => {
@@ -150,10 +149,7 @@ export function registerMentionsPrompt(prompt: PromptRegistry): void {
                   option.part!,
                 ), token.start + option.label.length + 2);
               if (option.path) {
-                void ctx.rpc("frecency.bump", {
-                  sessionID: ctx.sessionID(),
-                  path: option.path,
-                }).catch(ctx.fail);
+                void ctx.bumpFrecency?.(option.path).catch(ctx.fail);
               }
             }
             ctx.focus("pick");

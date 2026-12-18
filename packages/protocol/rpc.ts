@@ -588,11 +588,13 @@ export interface CoreRequestReceipts {
   "task-create-pending": import("./inbox.ts").TaskCreateCorrelation & {
     directory: string;
     name?: string;
+    permissionAuto?: boolean;
     confirmed?: CreatedSessionReceipt;
   };
   "task-session-created": {
     task: import("./inbox.ts").TaskRecord;
     session: CreatedSessionReceipt;
+    approval?: import("./approvals.ts").CreatedSessionApproval;
   };
   "session-rename-intent": { sessionID: string; title: string };
   "session-boundary-intent": {

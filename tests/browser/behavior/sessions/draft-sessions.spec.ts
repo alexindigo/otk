@@ -11,13 +11,113 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { newSessionInTask } from "../../pages/crumbs.ts";
-import { seed } from "../../pages/attention.ts";
+import { seed, tool } from "../../pages/attention.ts";
 import { samplePng } from "../../pages/inline-images.ts";
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
 
 test.use({ profile: "sessions-tasks" });
 
 const TINY_PNG = samplePng(16, 16, 0);
+
+test.describe("draft project permissions", () => {
+  test.use({ profile: "project-settings" });
+
+  test("sessions.draft-permission-policy-survives-promotion", {
+    tag: ["@sessions", "@composer", "@isolated"],
+  }, async ({ isolatedState: state, page }) => {
+    const stream = await wire(page);
+    const initial = await seed(state, "Permission policy seed");
+    const { projectID, directory } = await state.product("session.get", {
+      sessionID: initial.id,
+    });
+    await state.product("tasks.create", {
+      directory,
+      name: "Permission policy task",
+      sessions: [initial.id],
+    });
+    await state.product("permission.project.set", {
+      directory,
+      projectID,
+      enabled: true,
+      expected: false,
+    });
+    await openSession(state, page, initial.id);
+    await newSessionInTask(page).click();
+    const shield = page.getByRole("button", {
+      name: "Auto-approve",
+      exact: true,
+    });
+    const choice = (name: string) =>
+      page.getByRole("menuitem", { name, exact: true });
+    await expect(shield).toHaveAttribute("aria-pressed", "true");
+    await shield.click();
+    await choice("Always ask").click();
+    await expect(shield).toHaveAttribute("aria-pressed", "false");
+    await page.reload();
+    await expect(shield).toHaveAttribute("aria-pressed", "false");
+    await shield.click();
+    await expect(choice("Always ask")).toHaveAttribute("aria-pressed", "true");
+    await choice("Use project setting").click();
+    await expect(shield).toHaveAttribute("aria-pressed", "true");
+
+    const previewRequests = () =>
+      stream.sent.filter(({ frame }) => frame.method === "permission.preview")
+        .length;
+    const beforeProjectChange = previewRequests();
+    await state.product("permission.project.set", {
+      directory,
+      projectID,
+      enabled: false,
+      expected: true,
+    });
+    await expect.poll(previewRequests).toBeGreaterThan(beforeProjectChange);
+    await expect(shield).toHaveAttribute("aria-pressed", "false");
+    await shield.click();
+    await choice("Auto-accept").click();
+    await expect(shield).toHaveAttribute("aria-pressed", "true");
+
+    const input = promptBox(page);
+    const shieldBefore = await shield.elementHandle();
+    await tool(state, "bash", {
+      command: "printf draft-permission",
+      description: "First prompt permission witness",
+    });
+    await state.queue(["Draft permissions reply"]);
+    await input.fill("Send with the draft permission override");
+    stream.hold((frame) => frame.t === "approvals");
+    try {
+      await input.press("Enter");
+      await expect(page).toHaveURL(/#\/local\/(?!.*\/new\/)/);
+      await expect(shield).toHaveAttribute("aria-pressed", "true");
+      expect(
+        await shield.evaluate((now, before) => now === before, shieldBefore),
+      )
+        .toBe(true);
+      await expect(page.getByText("Draft permissions reply", { exact: true }))
+        .toBeVisible();
+      const creation = stream.sent.find(({ frame }) =>
+        frame.method === "tasks.createSession"
+      )?.frame;
+      expect(creation?.params?.permissionAuto).toBe(true);
+      expect(
+        stream.sent.some(({ frame }) => frame.method === "permission.auto"),
+      )
+        .toBe(false);
+      const sessionID = page.url().split("/").at(-1)!;
+      const activity = await state.product("permission.activity", {
+        sessionID,
+      });
+      expect(activity.entries.map(({ source, outcome }) => [source, outcome]))
+        .toEqual([["auto", "confirmed"]]);
+    } finally {
+      stream.release();
+    }
+    await shield.click();
+    await expect(choice("Auto-accept")).toHaveAttribute("aria-pressed", "true");
+    await choice("Always ask").click();
+    await expect(shield).toHaveAttribute("aria-pressed", "false");
+  });
+});
 
 test("sessions.draft-composer-lifecycle-live-place-and-image-send", {
   tag: ["@sessions", "@composer", "@isolated"],
@@ -176,6 +276,13 @@ test("sessions.draft-composer-lifecycle-live-place-and-image-send", {
     ...published!,
     revision: published!.revision + 2,
   });
+  await page.locator(".otk-model-trigger").click();
+  await dialog.getByRole("option").getByText("scripted", { exact: true })
+    .click();
+  const model = pane.locator(".otk-composer-model-name");
+  const provider = pane.locator(".otk-composer-provider");
+  await expect(model).toHaveText("scripted");
+  const providerLabel = await provider.innerText();
 
   // 5. Stage an image + text in the draft, Send -> creates native session without remounting composer and replaces URL.
   const fileInput = page.locator(
@@ -203,6 +310,8 @@ test("sessions.draft-composer-lifecycle-live-place-and-image-send", {
   ).toBeVisible();
   await expect(page.getByText("Reply after draft send", { exact: true }))
     .toBeVisible();
+  await expect(model).toHaveText("scripted");
+  await expect(provider).toHaveText(providerLabel);
   expect(await input.evaluate((now, before) => now === before, beforeSend))
     .toBe(true);
 });

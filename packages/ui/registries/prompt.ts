@@ -20,7 +20,7 @@ export type { PromptCompletion, PromptSource } from "@otk/client";
 export interface PromptProps {
   owner?: import("@otk/client").ExecutionIndicator;
   onOpenOwnerDrain?(owner: import("@otk/client").ExecutionIndicator): void;
-  sendingUnavailable?: boolean;
+  sendingUnavailable?: string;
   /** Whether normal prompt sends can enter the durable Prompt Ledger while reconnecting. */
   canEnqueue?: boolean;
   value: Draft;

@@ -32,6 +32,7 @@ import {
 import type {
   Checkouts,
   Finishes,
+  PermissionStore,
   ProgramStore,
   Projects,
   ProjectTemplates,
@@ -262,6 +263,7 @@ export interface InboxStores {
   order?: ProjectOrderStore;
   tasks: Tasks;
   seen: Seen;
+  permissions?: PermissionStore;
   finishes: Finishes;
   templates: ProjectTemplates;
   checkouts?: Checkouts;
@@ -854,6 +856,7 @@ export class InboxFeature implements FrameSource {
       (directory, tx) => this.activate(directory, tx),
       requests,
       (ids, roots) => this.#taskProjection(ids, roots),
+      stores.permissions,
     );
     this.supervision = new SessionSupervision(
       (id) => index.projectInstance(id),

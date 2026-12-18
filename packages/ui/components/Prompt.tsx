@@ -262,6 +262,7 @@ export default function Composer(
     active,
     suspended: !editable(),
     connected: props.connected && !props.sendingUnavailable,
+    sendingUnavailable: props.sendingUnavailable,
     ledgerAdmittable: (props.canEnqueue ?? true) && !props.sendingUnavailable &&
       !features.some((feature) => feature.requiresConnection?.()),
     supported:

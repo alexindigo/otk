@@ -23,8 +23,12 @@ export function bindComposerSelection(
     change: ctx.change,
     context: () => ctx.props.context,
     connection,
-    onToolCompleted: ctx.onToolCompleted,
-    modelCatalog: ctx.modelCatalog,
+    get onToolCompleted() {
+      return ctx.onToolCompleted;
+    },
+    get modelCatalog() {
+      return ctx.modelCatalog;
+    },
     get directoryCatalog() {
       return ctx.directoryCatalog;
     },
@@ -54,6 +58,8 @@ export function bindComposerSelection(
         connection(),
         ctx.activeDirectoryCatalog?.(),
         ctx.directoryCatalog,
+        ctx.onToolCompleted,
+        ctx.modelCatalog,
       ] as const,
     ([conn]) => untrack(() => owner.connect(conn)),
   );

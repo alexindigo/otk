@@ -136,7 +136,10 @@ function fixture(loadAgents = () => Promise.resolve(agents)) {
     answer("session.messages", messages);
     await settle();
   };
-  const composer = () => {
+  const composer = (toolsLive = () => true) => {
+    const toolSource = (
+      listener: Parameters<typeof session.onToolCompleted>[1],
+    ) => session.onToolCompleted(target, listener);
     const owner = createComposerSelection({
       draft: () => drafts.get("server/s"),
       change,
@@ -156,7 +159,9 @@ function fixture(loadAgents = () => Promise.resolve(agents)) {
         get: () => ({ "models.favourite": [], "models.recent": [] }),
         set: () => Promise.resolve(),
       },
-      onToolCompleted: (listener) => session.onToolCompleted(target, listener),
+      get onToolCompleted() {
+        return toolsLive() ? toolSource : undefined;
+      },
     });
     owner.connect();
     return owner;
@@ -212,6 +217,25 @@ Deno.test("plan tools switch only on live completed parts in the current session
     assertEquals(f.draft().agent, "plan");
     assertEquals(f.draft().model, agents[1].model);
     assertEquals(f.draft().variant, "low");
+  } finally {
+    owner.dispose();
+    f.stop();
+  }
+});
+
+Deno.test("the same composer receives tool choices once it promotes to a live session", async () => {
+  const f = fixture();
+  let live = false;
+  const owner = f.composer(() => live);
+  try {
+    await f.snapshot();
+    await owner.ready();
+    f.change((draft) => ({ ...draft, agent: "plan" }));
+    live = true;
+    owner.connect();
+    f.part(tool("exit-after-promotion"));
+    await settle();
+    assertEquals(f.draft().agent, "build");
   } finally {
     owner.dispose();
     f.stop();

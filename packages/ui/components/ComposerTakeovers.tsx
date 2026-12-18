@@ -24,6 +24,7 @@ import ChromeMeta from "./ChromeMeta.tsx";
 import CollapsedTakeover from "./CollapsedTakeover.tsx";
 import { collapsedRequest } from "./collapsed-request.ts";
 import { bindRequestResponse } from "./request-response.ts";
+import ActionButton from "./ActionButton.tsx";
 import { POPOVER_BOUNDS } from "./surface/Popover.tsx";
 import ComposerTakeover from "./prompt/ComposerTakeover.tsx";
 
@@ -59,6 +60,7 @@ export default function ComposerTakeovers(
     children?: (suspended: () => boolean) => Element;
     notice?: () => Element;
     frameNotice?: Element;
+    discardDraft?: import("@otk/client").ActionControl;
     takeoverNotice?: () => Element;
     focusNotice?(): void;
     hasDraft?: boolean;
@@ -187,6 +189,17 @@ export default function ComposerTakeovers(
                   <LiveLink state={link()} />
                 </div>
                 <div class="otk-composer-live-controls">
+                  <Show when={props.discardDraft}>
+                    {(action) => (
+                      <ActionButton
+                        action={action()}
+                        class="otk-action-compact"
+                        tooltip="Discard this draft session"
+                      >
+                        Discard
+                      </ActionButton>
+                    )}
+                  </Show>
                   <Subagents
                     task={trail()?.task}
                     helpers={helpers()}

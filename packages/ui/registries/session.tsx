@@ -2,7 +2,7 @@
 import { createContext, type Element, useContext } from "solid-js";
 import type { LiveClock } from "../components/live-clock.ts";
 import type {
-  ApprovalModel,
+  ApprovalPolicy,
   DirectoryCatalogLease,
   EntityFacts,
   EntityIdentity,
@@ -30,6 +30,14 @@ import type {
   RunningShells,
 } from "@otk/protocol";
 
+export interface SessionPermissionPolicy extends ApprovalPolicy {
+  scope: string;
+  ready: boolean;
+  unresolved?: string;
+  readOnly?: boolean;
+  onChoose(choice: boolean | null): Promise<void>;
+}
+
 /** Session-scoped data and typed operations, independent of any feature list. */
 export interface SessionPorts {
   /** Reactive advertised features; transport loss must not unmount dirty owners. */
@@ -51,9 +59,8 @@ export interface SessionPorts {
   /** Currently selected adapter slot kind for draft sessions. */
   activeSlot?(): string | undefined;
   frecencyCatalog?: FrecencyCatalogLease;
-  approvals?: ApprovalModel;
-  /** The explicit approval policy controls this whole session family. */
-  approvalTarget?(): { sidecarId: string; sessionID: string; title?: string };
+  bumpFrecency?(path: string): Promise<unknown>;
+  permissionPolicy?(): SessionPermissionPolicy | undefined;
   feedback?: FeedbackOwner;
   sessionID(): string;
   /** Name of the captured send destination, supplied by the selection owner. */

@@ -1404,6 +1404,9 @@ test("composer.draft-retains-focus-across-live-updates", {
   await newSessionInTask(page).click();
   await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
   const input = promptBox(page);
+  const textboxTop = () =>
+    input.evaluate((field) => field.getBoundingClientRect().top);
+  const originalTop = await textboxTop();
   await input.focus();
   await input.fill("Keep focus across live updates");
   const handle = await input.elementHandle();
@@ -1445,6 +1448,7 @@ test("composer.draft-retains-focus-across-live-updates", {
     .toBe(true);
   await expect(input).toBeFocused();
   await expectPrompt(input, "Keep focus across live updates");
+  expect(Math.abs(await textboxTop() - originalTop)).toBeLessThan(1);
 });
 
 declare global {

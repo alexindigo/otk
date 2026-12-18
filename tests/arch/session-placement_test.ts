@@ -8,6 +8,30 @@ const creation = new Map([
   ["core/features/task-create.ts", "tasks.createSession"],
 ]);
 
+function inPermissionPreviewHandler(source: Source, port: t.Node): boolean {
+  if (source.path !== "core/features/approvals.ts") return false;
+  for (
+    let node = source.parent.get(port);
+    node;
+    node = source.parent.get(node)
+  ) {
+    const definition = source.parent.get(node);
+    if (definition?.type !== "ObjectExpression") continue;
+    const registration = source.parent.get(definition);
+    if (
+      registration?.type === "CallExpression" &&
+      registration.arguments[1] === definition &&
+      source.name(registration.callee)?.endsWith(".register")
+    ) {
+      return source.name(registration.callee) === "rpc.register" &&
+        source.string(registration.arguments[0]) === "permission.preview" &&
+        (node.type === "ObjectProperty" || node.type === "ObjectMethod") &&
+        !node.computed && property(node.key) === "handler";
+    }
+  }
+  return false;
+}
+
 function placementAllowed(source: Source, port: t.Node): boolean {
   for (
     let node: t.Node | undefined = port;
@@ -113,6 +137,9 @@ function namedInstanceAllowed(source: Source, port: t.Node): boolean {
     case "core/features/catalogs.ts":
     case "core/features/providers.ts":
       return source.name(argument) === "instance";
+    case "core/features/approvals.ts":
+      return source.name(argument) === "instance" &&
+        inPermissionPreviewHandler(source, port);
     case "core/features/request-handles.ts":
       return verifiedHandleOwner(source, call);
     case "core/features/placed-target.ts":
@@ -147,7 +174,8 @@ function sessionPlacementErrors(source: Source): string[] {
       ? source.string(node.property)
       : property(node.property);
     const allowed = name === "placedTarget" || name === "preparePlacedTarget"
-      ? placementAllowed(source, node)
+      ? placementAllowed(source, node) ||
+        name === "placedTarget" && inPermissionPreviewHandler(source, node)
       : name !== "instanceTarget" || namedInstanceAllowed(source, node);
     return allowed ? [] : [
       `${source.path}:${node.loc?.start.line}: ${name} is not an existing-session owner`,
@@ -209,6 +237,41 @@ Deno.test("session placement guard permits root creation and receipt witnesses o
       ],
     ]
   ) assert(sessionPlacementErrors(new Source(snippet, path)).length, snippet);
+});
+
+Deno.test("only the directory permission preview handler may resolve a target without a session", () => {
+  const path = "core/features/approvals.ts";
+  const fixture =
+    'rpc.register("permission.preview", { handler: (ctx, { directory, instance }) => instance ? ctx.instanceTarget(instance) : ctx.placedTarget({ directory }) });';
+  assertEquals(sessionPlacementErrors(new Source(fixture, path)), []);
+  for (
+    const [snippet, count] of [
+      [fixture.replace("permission.preview", "permission.auto"), 2],
+      [fixture.replace("handler:", "params:"), 2],
+      [
+        fixture.replace(
+          "instanceTarget(instance)",
+          "instanceTarget(directory)",
+        ),
+        1,
+      ],
+      [fixture.replace("placedTarget", "preparePlacedTarget"), 1],
+      [
+        'rpc.register("permission.preview", { handler: () => rpc.register("permission.auto", { handler: (ctx, { instance }) => ctx.instanceTarget(instance) }) });',
+        1,
+      ],
+      [
+        "function preview(ctx, instance) { return ctx.instanceTarget(instance); }",
+        1,
+      ],
+    ] as const
+  ) {
+    assertEquals(
+      sessionPlacementErrors(new Source(snippet, path)).length,
+      count,
+      snippet,
+    );
+  }
 });
 
 Deno.test("request handles route only through their verified current owner", () => {

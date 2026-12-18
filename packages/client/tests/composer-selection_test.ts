@@ -29,6 +29,17 @@ Deno.test("opening effort promotes the first catalog read without changing the d
     load: () => Promise.resolve(catalog),
   });
   let promotions = 0;
+  let live = false;
+  const borrowed = {
+    ...catalogOwner,
+    get state() {
+      return catalogOwner.state;
+    },
+    settle() {
+      promotions++;
+      return catalogOwner.settle();
+    },
+  };
   const owner = createComposerSelection({
     draft: () => drafts.get(key),
     change: drafts.writer(key),
@@ -42,19 +53,14 @@ Deno.test("opening effort promotes the first catalog read without changing the d
       get: () => ({ "models.favourite": [], "models.recent": [] }),
       set: () => Promise.resolve(),
     },
-    modelCatalog: {
-      ...catalogOwner,
-      get state() {
-        return catalogOwner.state;
-      },
-      settle() {
-        promotions++;
-        return catalogOwner.settle();
-      },
+    get modelCatalog() {
+      return live ? borrowed : undefined;
     },
   });
   try {
     const before = drafts.get(key);
+    owner.connect();
+    live = true;
     owner.connect();
     assertEquals(owner.state.models.tag, "first-loading");
     owner.openPicker("effort", "pointer");

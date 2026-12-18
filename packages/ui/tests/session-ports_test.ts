@@ -105,6 +105,7 @@ async function verifySessionPorts() {
     actions,
     session,
     guard: { mark: (owner, value) => dirty.push([owner, value]) },
+    choosePermissionAuto: () => Promise.resolve(),
     prefs: () => DEFAULT_PREFS,
     tabs: () => {
       const project = { sidecarId: "local", directory: "/original" };

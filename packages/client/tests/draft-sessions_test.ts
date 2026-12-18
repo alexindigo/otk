@@ -506,6 +506,7 @@ Deno.test("ShellNavigation draft lifecycle: openDraft, empty GC, reload + orphan
           archived: false,
           time: { created: 1, updated: 1 },
         },
+        approval: { selected: false, effective: false, projectEnabled: true },
       });
     }
     return Promise.resolve(null);
@@ -561,6 +562,34 @@ Deno.test("ShellNavigation draft lifecycle: openDraft, empty GC, reload + orphan
     assertEquals(nav.pane().waiting?.phase, "draft");
 
     // 2. Navigating away drops empty untouched draft.
+    nav.openProject({ sidecarId: "local", directory: "/p" });
+    assertEquals(nav.taskNavigation.selectedWaiting(), undefined);
+
+    // A permission-only draft is deliberate input, including explicit false.
+    const permissionDraft = nav.openDraft({
+      kind: "project",
+      sidecarId: "local",
+      directory: "/p",
+    });
+    assert(
+      "setDraftPermissionAuto" in nav &&
+        typeof nav.setDraftPermissionAuto === "function",
+    );
+    for (const choice of [true, false]) {
+      nav.setDraftPermissionAuto(permissionDraft.id, choice);
+      nav.openProject({ sidecarId: "local", directory: "/p" });
+      const saved = JSON.parse(JSON.stringify(nav.draftReload.snapshot()));
+      const row = saved.drafts.find((item: { row: { id: string } }) =>
+        item.row.id === permissionDraft.id
+      )?.row;
+      assertEquals(row?.permissionAuto, choice);
+      nav.draftReload.restore(saved);
+      assertEquals(
+        nav.openDraft(permissionDraft.target).id,
+        permissionDraft.id,
+      );
+    }
+    nav.setDraftPermissionAuto(permissionDraft.id, null);
     nav.openProject({ sidecarId: "local", directory: "/p" });
     assertEquals(nav.taskNavigation.selectedWaiting(), undefined);
 
@@ -623,11 +652,20 @@ Deno.test("ShellNavigation draft lifecycle: openDraft, empty GC, reload + orphan
     });
     const dk2 = sessionKey("local", row2.id);
     drafts.writer(dk2)({ ...emptyDraft(), input: "Hello world" });
+    nav.setDraftPermissionAuto(row2.id, false);
     let deliveredText = "";
-    const created = await nav.sendDraft(row2.id, (_sel, draft) => {
+    const created = await nav.sendDraft(row2.id, (selection, draft) => {
+      assertEquals(
+        f.resources.approvals(selection.sidecarId).policy(selection.sessionID),
+        { on: false, selected: false },
+      );
       deliveredText = draft.input;
       return Promise.resolve();
     });
+    assertEquals(
+      (createdCalls.at(-1) as { permissionAuto?: boolean }).permissionAuto,
+      false,
+    );
     assertEquals(created, {
       sidecarId: "local",
       sessionID: "tstv1-from-draft",

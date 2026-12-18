@@ -5,6 +5,10 @@ export const approvalsRequestMetadata: Readonly<
   Record<string, RequestMetadata>
 > = {
   "permission.auto": { kind: "mutation", pending: "Saving auto-approve" },
+  "permission.preview": {
+    kind: "read",
+    pending: "Loading project permission policy",
+  },
   "permission.project.get": {
     kind: "read",
     pending: "Loading project permission policy",
@@ -35,6 +39,18 @@ export interface ApprovalSnapshot {
   /** Effective appearance if the session override is removed. Not authorization. */
   projectFallbacks?: Record<string, boolean>;
   projectRevision?: number;
+}
+export interface PermissionPreview {
+  ready: boolean;
+  effective: boolean;
+  projectEnabled: boolean | null;
+  unresolved?: string;
+}
+/** Policy at task placement, for painting until the scoped approvals frame arrives. */
+export interface CreatedSessionApproval {
+  selected: boolean | null;
+  effective: boolean;
+  projectEnabled: boolean | null;
 }
 export interface ApprovalRequestReceipts {
   "approval-policy": { enabled: string[]; revision: number };
@@ -90,6 +106,10 @@ export interface ApprovalRpcMethods {
   "permission.auto": {
     params: { sessionID: string; enabled: boolean | null };
     result: ApprovalRequestReceipts["approval-policy"];
+  };
+  "permission.preview": {
+    params: { directory: string; instance?: string };
+    result: PermissionPreview;
   };
   "permission.project.get": {
     params: ProjectEditTarget & { instance?: string };
