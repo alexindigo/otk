@@ -157,6 +157,7 @@ export default function VirtualList(props: {
   label: string;
   scope?: string;
   class?: string;
+  frameClass?: string;
   samples?: readonly { role: string; class: string }[];
   role?(key: string): string;
   estimate?: number;
@@ -1226,6 +1227,7 @@ export default function VirtualList(props: {
         }}
         id={props.id}
         borrowed={borrowed}
+        frameClass={props.frameClass}
         class={`otk-virtual-list ${borrowed ? "otk-virtual-borrowed" : ""} ${
           props.class ?? ""
         }`}

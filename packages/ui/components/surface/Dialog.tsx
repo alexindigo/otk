@@ -20,7 +20,7 @@ import ActionButton from "../ActionButton.tsx";
 import ScrollRegion from "../ScrollRegion.tsx";
 import { createBackdropGesture } from "./backdrop-gesture.ts";
 import { dialogAction } from "./dialog-action.ts";
-import Surface, { SurfaceResponse } from "./Surface.tsx";
+import Surface, { SurfaceResponse, type SurfaceScroll } from "./Surface.tsx";
 import { dialogDismissal } from "@otk/client";
 
 type Dismiss = (occurrence: object, afterClose?: () => void) => void;
@@ -49,6 +49,7 @@ export default function Dialog(props: {
   id: string;
   title: string;
   size?: "form" | "standard" | "editor";
+  scroll?: SurfaceScroll;
   focusReturn?: "origin";
   origin?: HTMLElement;
   initialFocus?(): HTMLElement | undefined;
@@ -229,6 +230,7 @@ export default function Dialog(props: {
       </Show>
       <Surface
         layout="dialog"
+        scroll={props.scroll}
         fullHeight={props.size === "editor"}
         title={<h2 class="otk-control-label">{props.title}</h2>}
         titleAction={
@@ -251,7 +253,7 @@ export default function Dialog(props: {
               }]}
               inert={reviewing()}
             >
-              <SurfaceResponse actions={props.actions}>
+              <SurfaceResponse actions={props.actions} scroll={props.scroll}>
                 {props.children}
               </SurfaceResponse>
             </div>

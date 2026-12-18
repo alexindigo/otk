@@ -3,25 +3,42 @@ import "./Surface.css" with { type: "text" };
 import ScrollRegion from "../ScrollRegion.tsx";
 import { type Element, Show } from "solid-js";
 
+export type SurfaceScroll = "surface" | "content" | "none";
+
 /** Body and footer share a region when the surface has a disclosure. */
 export function SurfaceResponse(props: {
-  scrollable?: boolean;
+  scroll?: SurfaceScroll;
   bodyLabel?: string;
   actions?: Element;
   children: Element;
 }): Element {
   return (
     <>
-      <ScrollRegion
-        borrowed={props.scrollable === false}
-        tabindex={props.bodyLabel ? 0 : undefined}
-        aria-label={props.bodyLabel}
-        role={props.bodyLabel ? "region" : undefined}
-        frameClass="otk-surface-scroll"
-        class="otk-surface-body"
+      <Show
+        when={props.scroll === undefined || props.scroll === "surface"}
+        fallback={
+          <div
+            class={["otk-surface-body", {
+              "otk-surface-response": props.scroll === "content",
+            }]}
+            tabindex={props.bodyLabel ? 0 : undefined}
+            aria-label={props.bodyLabel}
+            role={props.bodyLabel ? "region" : undefined}
+          >
+            {props.children}
+          </div>
+        }
       >
-        {props.children}
-      </ScrollRegion>
+        <ScrollRegion
+          tabindex={props.bodyLabel ? 0 : undefined}
+          aria-label={props.bodyLabel}
+          role={props.bodyLabel ? "region" : undefined}
+          frameClass="otk-surface-scroll"
+          class="otk-surface-body"
+        >
+          {props.children}
+        </ScrollRegion>
+      </Show>
       <Show when={props.actions}>
         <footer class="otk-surface-actions">{props.actions}</footer>
       </Show>
@@ -41,6 +58,7 @@ export default function Surface(
       signal?: "error" | "warning" | "info";
       staticChildren?: boolean;
       scrollable?: boolean;
+      scroll?: SurfaceScroll;
       ref?(face: HTMLDivElement): void;
       title?: Element;
       titleAction?: Element;
@@ -64,6 +82,7 @@ export default function Surface(
         "is-popover": props.layout === "popover",
         "is-full-height": props.fullHeight,
         "has-static-children": props.staticChildren,
+        "is-content-scroll": props.scroll === "content",
       }]}
       data-signal={props.signal}
     >
@@ -82,7 +101,8 @@ export default function Surface(
       </Show>
       {props.response ? props.response() : (
         <SurfaceResponse
-          scrollable={props.scrollable}
+          scroll={props.scroll ??
+            (props.scrollable === false ? "none" : undefined)}
           actions={props.actions}
         >
           {props.children}

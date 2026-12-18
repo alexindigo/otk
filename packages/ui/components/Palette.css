@@ -1,8 +1,12 @@
+.otk-palette-list-frame {
+  max-height: 55vh;
+  flex: 1 1 auto;
+  min-block-size: 0;
+}
 .otk-palette-list {
   list-style: none;
   padding: 0;
   margin: var(--space-3) 0 0;
-  max-height: 55vh;
 }
 .otk-palette-list button {
   width: 100%;
@@ -29,4 +33,15 @@
 .otk-palette-content {
   justify-content: space-between;
   gap: var(--space-3);
+}
+.otk-palette {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  flex: 1 1 auto;
+  min-block-size: 0;
+  overflow: hidden;
+}
+.otk-palette > :not(.otk-palette-list-frame) {
+  flex: 0 0 auto;
 }

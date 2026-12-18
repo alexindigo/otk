@@ -14,7 +14,7 @@ import {
 import { type ComponentProps, Portal } from "@solidjs/web";
 import { nativeAttributes } from "../native-attributes.ts";
 import { ownedCommand, useCommandPorts } from "../../keyboard/context.tsx";
-import Surface from "./Surface.tsx";
+import Surface, { type SurfaceScroll } from "./Surface.tsx";
 import { selection } from "../selection.ts";
 import { hoverIntent } from "../hover-intent.ts";
 import {
@@ -159,6 +159,7 @@ export default function Popover(props: {
   anchorName?: string;
   restoreOnLightDismiss?: boolean;
   density?: "menu";
+  scroll?: SurfaceScroll;
   class?: string;
   dismissOnAction?: boolean;
   /** Non-modal detail previews, available on hover and keyboard focus. */
@@ -667,7 +668,7 @@ export default function Popover(props: {
               ref={(element) => face = element}
               layout="popover"
               density={props.density}
-              scrollable={!props.tooltipOnly}
+              scroll={props.scroll ?? (props.tooltipOnly ? "none" : "surface")}
               title={props.title ? <h2>{props.title}</h2> : undefined}
               titleAction={props.titleAction}
               description={props.preview ? props.tooltip : undefined}

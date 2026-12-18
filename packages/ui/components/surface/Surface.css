@@ -154,3 +154,9 @@
   padding-block: var(--space-2) 0;
   border-top: 1px solid var(--otk-border);
 }
+.otk-surface.is-content-scroll {
+  min-block-size: 0;
+}
+.otk-surface-response {
+  min-block-size: 0;
+}
