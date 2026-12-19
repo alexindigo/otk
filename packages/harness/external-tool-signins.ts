@@ -52,6 +52,23 @@ export function canLaunchSignIn(entry: {
       (entry.state === "checking" && entry.lastGood === "signed-out"));
 }
 
+export function raceAbort<T>(
+  work: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  let onAbort: (() => void) | undefined;
+  return Promise.race([
+    work,
+    new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    }),
+  ]).finally(() => {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  });
+}
+
 function accountEqual(
   previous: ProviderAccountIdentity | undefined,
   current: ProviderAccountIdentity | undefined,
@@ -201,13 +218,12 @@ export class ExternalToolSignIns {
       }
       active.throwIfAborted();
       if (!current()) throw new Error("This tool is no longer available here.");
+    }).finally(() => {
+      if (entry.signingOut === pending) entry.signingOut = undefined;
     });
     entry.signingOut = pending;
-    try {
-      await pending;
-    } finally {
-      if (entry.signingOut === pending) entry.signingOut = undefined;
-    }
+    pending.catch(() => {});
+    await raceAbort(pending, active);
   }
 
   refresh(id: string): Promise<void> | undefined {
@@ -225,21 +241,8 @@ export class ExternalToolSignIns {
     const generation = this.#generation;
     const active = signal ? AbortSignal.any([lifetime, signal]) : lifetime;
     const current = () => !lifetime.aborted && generation === this.generation();
-    const waitAbortable = async (work: Promise<unknown> | undefined) => {
-      if (!work || active.aborted) return;
-      let onAbort: (() => void) | undefined;
-      try {
-        await Promise.race([
-          work.catch(() => {}),
-          new Promise<void>((resolve) => {
-            onAbort = () => resolve();
-            active.addEventListener("abort", onAbort, { once: true });
-          }),
-        ]);
-      } finally {
-        if (onAbort) active.removeEventListener("abort", onAbort);
-      }
-    };
+    const waitAbortable = (work: Promise<void> | undefined) =>
+      work && raceAbort(work.catch(() => {}), active).catch(() => {});
     while (
       !active.aborted && current() && (entry.signingOut || entry.pending)
     ) {
