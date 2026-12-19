@@ -1,10 +1,29 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
-import { OtkDb, permissionMigrations, PermissionStore } from "@otk/store";
-import type { StorageReconcileState } from "@otk/protocol";
+import {
+  OtkDb,
+  permissionMigrations,
+  PermissionStore,
+  Prefs,
+  prefsMigrations,
+  requestsMigrations,
+  sessionOwnersMigrations,
+} from "@otk/store";
+import type { ReportPort, SessionID } from "@otk/contract";
+import { OperationFailure, type StorageReconcileState } from "@otk/protocol";
 import { DigestBridge } from "../../core/digest/bridge.ts";
+import {
+  InstanceRegistry,
+  prefsOptions,
+  registerSessions,
+  type RequestCoordinator,
+  RpcRegistry,
+  startCore,
+} from "../../core/mod.ts";
+import { hostContractAdapter } from "../../core/reports/host.ts";
 import { startupPhases } from "../../core/startup-phases.ts";
+import { TranscriptPublication } from "../../core/transcript-publication.ts";
 import { start } from "../../main.ts";
 import { cfg } from "../support/config.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
@@ -13,8 +32,140 @@ import {
   useNativeDiscovery,
 } from "../support/native-testing.ts";
 import { waitFor } from "../support/opencode.ts";
-import { test } from "../support/resources.ts";
+import { resources, test } from "../support/resources.ts";
 import { WsClient } from "../support/ws-client.ts";
+
+test("the same parked transcript read returns at the readable edge before start settles", async () => {
+  const root = await resources().tempDir("readable-edge-");
+  const settings = cfg();
+  settings.auth.type = "none";
+  const port = Deno.listen({ hostname: "127.0.0.1", port: 0 });
+  settings.server.port = port.addr.port;
+  port.close();
+  const id = "tstv1-read-before-start" as SessionID;
+  const entered = Promise.withResolvers<ReportPort>();
+  const release = Promise.withResolvers<void>();
+  const reads: unknown[] = [];
+  let readable = false;
+  const session = {
+    id,
+    workspace: { kind: "directory", path: root } as const,
+  };
+  const harness = hostContractAdapter({
+    adapter(report) {
+      return {
+        async start() {
+          const { stream } = report.open({});
+          report.sessions({ stream, upsert: [session] });
+          entered.resolve(report);
+          await release.promise;
+          return {};
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.resolve({ session }),
+          identities: () => Promise.resolve({ items: [] }),
+          list: () => Promise.resolve({ items: [] }),
+          children: () => Promise.resolve({ items: [] }),
+        },
+        messages: {
+          list(input) {
+            reads.push(Reflect.get(input, "priority"));
+            if (!readable) {
+              throw new OperationFailure(
+                "unavailable",
+                "native.unavailable",
+                undefined,
+              );
+            }
+            return Promise.resolve({
+              items: [{
+                id: "readable-body",
+                role: "user",
+                time: { created: 1 },
+                parts: [],
+              }],
+              page: { session },
+            });
+          },
+        },
+      };
+    },
+    registration: {
+      kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment: { id: "place", epoch: 1, facets: {} },
+    settings: {},
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: Date.now, diagnostic: () => {} },
+  });
+  const instances = InstanceRegistry.standalone(harness);
+  const db = new OtkDb(root, [
+    prefsMigrations,
+    requestsMigrations,
+    sessionOwnersMigrations,
+  ], { busyms: 5000 });
+  const rpc = new RpcRegistry(harness, db);
+  registerSessions(rpc, harness);
+  let coordinator: RequestCoordinator | undefined;
+  const readyEffects: string[] = [];
+  const service = startCore({
+    cfg: settings,
+    instances,
+    store: db,
+    prefs: new Prefs(db, prefsOptions),
+    rpc,
+    staticRoot: root,
+    bindRequestEffects: (owner) => coordinator = owner,
+    wakeRequestEffects: (id) => readyEffects.push(id),
+  });
+  let socket: WsClient | undefined;
+  try {
+    const report = await entered.promise;
+    const client = socket = new WsClient(
+      `http://127.0.0.1:${settings.server.port}`,
+    );
+    await client.connect(root, id);
+    const parked = client.rpc("session.messages", { sessionID: id });
+    void parked.catch(() => {});
+    const waiting = await client.wait((frame) =>
+      frame.t === "request.progress" &&
+      frame.progress.code === "backend-unavailable"
+    );
+    assert(waiting.t === "request.progress");
+    assert(coordinator);
+    await coordinator.idle();
+    assertEquals(reads.length, 1);
+    readable = true;
+    report.status({ state: "connected" });
+    await coordinator.idle();
+    assertEquals(
+      reads.length,
+      2,
+      "the readable edge replays the parked intent",
+    );
+    assertEquals(instances.default.status, "starting");
+    assertEquals(instances.default.nativeReady, false);
+    assertEquals(readyEffects, []);
+    assertEquals(reads, ["foreground", "foreground"]);
+    assert(JSON.stringify(await parked).includes("readable-body"));
+    assert(
+      client.frames.some((frame) =>
+        frame.t === "request.result" && frame.ref.key === waiting.ref.key &&
+        frame.outcome.ok
+      ),
+    );
+  } finally {
+    await socket?.close();
+    release.resolve();
+    await (await service).stop();
+  }
+});
 
 test("native ready serves Send, an approval and two historical sessions while history is held", async () => {
   const fake = new FakeLlm();

@@ -200,10 +200,16 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
   get status(): InstanceStatus {
     return this.#status;
   }
-  /** Connected is the adapter's post-bootstrap edge, not merely start() returning. */
-  get nativeReady(): boolean {
-    return this.#status === "started" && this.serving &&
+  /** Finite reads can run while the connected adapter finishes starting. */
+  get readable(): boolean {
+    return (this.#status === "starting" || this.#status === "started") &&
+      this.serving &&
       this.connectionState === "connected";
+  }
+
+  /** Effects wait for both connection and completed startup. */
+  get nativeReady(): boolean {
+    return this.#status === "started" && this.readable;
   }
 
   nativeUnavailable(): OperationFailure | undefined {

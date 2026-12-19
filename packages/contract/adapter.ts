@@ -131,6 +131,7 @@ export interface SessionReads {
 export interface MessagesListInput {
   id: SessionID;
   before?: string;
+  priority?: "foreground" | "background";
 }
 
 /** Draft 9 A5. @implementedBy adapter */

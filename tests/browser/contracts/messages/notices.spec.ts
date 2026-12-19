@@ -1,8 +1,111 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import { openWork, revealAcquired } from "../../pages/transcript.ts";
+
+test.describe("Transcript read notices", () => {
+  test.use({ profile: "messages-tools" });
+
+  test("messages.transient-transcript-read-recovers-without-global-notice", {
+    tag: ["@messages", "@contracts"],
+  }, async ({ isolatedState: state, page }) => {
+    const text = "Keep this last good message visible";
+    const { id } = await state.native<{ id: string }>("/session", "POST", {
+      title: "Recovering transcript",
+      messages: [{ parts: [{ type: "text", text }] }],
+    });
+    await state.product("prefs.set", { key: "notify.toast", value: true });
+    await page.addInitScript(() => {
+      const original = AbortSignal.timeout.bind(AbortSignal);
+      let deadline: AbortController | undefined;
+      AbortSignal.timeout = (ms) => {
+        if (ms !== 75_000) return original(ms);
+        deadline = new AbortController();
+        return deadline.signal;
+      };
+      Object.defineProperty(window, "expireTranscriptRead", {
+        value: () =>
+          deadline!.abort(new DOMException("Timed out", "TimeoutError")),
+      });
+      const notices: string[] = [];
+      Object.defineProperty(window, "transcriptReadNotices", {
+        value: notices,
+      });
+      new MutationObserver((changes) => {
+        const selector = '.otk-toast[data-note^="notice/"]';
+        for (const change of changes) {
+          for (const node of Array.from(change.addedNodes)) {
+            if (!(node instanceof Element)) continue;
+            const cards = node.matches(selector)
+              ? [node]
+              : Array.from(node.querySelectorAll(selector));
+            for (const card of cards) {
+              if (/Loading messages failed/.test(card.textContent ?? "")) {
+                notices.push(card.textContent!);
+              }
+            }
+          }
+        }
+      }).observe(document, { childList: true, subtree: true });
+    });
+    const socket = await wire(page);
+    await openSession(state, page, id);
+    const transcript = page.getByRole("region", {
+      name: "Transcript",
+      exact: true,
+    });
+    const painted = transcript.getByText(text, { exact: true });
+    await expect(painted).toBeVisible();
+    socket.hold((frame, request) =>
+      request?.method === "session.messages" &&
+      request.params?.sessionID === id && request.params.before === undefined &&
+      (frame.t === "load.chunk" || frame.t === "request.result")
+    );
+    // The browser no longer owns a current cut but must keep the painted
+    // session while it reacquires.
+    socket.fault({
+      t: "content",
+      sessionID: id,
+      event: { op: "stream.reconcile" },
+    });
+    const result = async () => {
+      await expect.poll(() =>
+        socket.held.some(({ frame }) => frame.t === "request.result")
+      ).toBe(true);
+      return socket.held.find(({ frame }) => frame.t === "request.result")!
+        .frame;
+    };
+    const first = await result();
+    socket.held.splice(0);
+    socket.fault({
+      ...first,
+      outcome: {
+        ok: false,
+        error: {
+          code: "native.unavailable",
+          retry: "same-intent",
+          diagnosticID: "recovering-native-read",
+        },
+      },
+    });
+    await expect(painted).toBeVisible();
+    const second = await result();
+    expect(second.ref).not.toEqual(first.ref);
+    socket.held.splice(0);
+    await page.evaluate(() => Reflect.get(window, "expireTranscriptRead")());
+    await expect(painted).toBeVisible();
+    const third = await result();
+    expect(third.ref).not.toEqual(second.ref);
+    socket.release();
+    await expect(transcript).toHaveAttribute("aria-busy", "false");
+    await expect(painted).toBeVisible();
+    expect(
+      await page.evaluate(() => Reflect.get(window, "transcriptReadNotices")),
+    ).toEqual([]);
+  });
+});
+
 test.describe("V1 records", () => {
   test.use({ profile: "contract-messages-v1-notices" });
   test("messages.running-record-progress-survives-queued-prompt", {

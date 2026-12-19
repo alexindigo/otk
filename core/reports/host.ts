@@ -1509,9 +1509,17 @@ export function hostContractAdapter(
         return core.getSession(id, signal);
       },
       presentSession: pageSession,
-      read: function read(id, before, signal) {
+      read: function read(id, before, signal, foreground) {
+        const priority = foreground === undefined
+          ? undefined
+          : foreground
+          ? "foreground" as const
+          : "background" as const;
         return transcriptResult(
-          adapter.messages.list(omitUndefined({ id, before }), call(signal)),
+          adapter.messages.list(
+            omitUndefined({ id, before, priority }),
+            call(signal),
+          ),
         );
       },
       scalars: adapter.messages.scalars &&

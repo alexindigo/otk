@@ -133,7 +133,7 @@ export const contractSnapshotBaseline: readonly ContractSymbol[] = [
   {"kind":"type","name":"MessageRole","text":"= OpenValue < \"user\" | \"assistant\" | \"context\" >"},
   {"kind":"interface","name":"MessagesGetInput","text":"","implementedBy":"otk","members":[{"name":"id","optional":false,"text":": SessionID"},{"name":"messageID","optional":false,"text":": string"}]},
   {"kind":"interface","name":"MessagesGetResult","text":"","implementedBy":"adapter","members":[{"name":"message","optional":true,"text":": MessageFact"}]},
-  {"kind":"interface","name":"MessagesListInput","text":"","implementedBy":"otk","members":[{"name":"before","optional":true,"text":": string"},{"name":"id","optional":false,"text":": SessionID"}]},
+  {"kind":"interface","name":"MessagesListInput","text":"","implementedBy":"otk","members":[{"name":"before","optional":true,"text":": string"},{"name":"id","optional":false,"text":": SessionID"},{"name":"priority","optional":true,"text":": \"foreground\" | \"background\""}]},
   {"kind":"interface","name":"MessagesListResult","text":"","implementedBy":"adapter","members":[{"name":"items","optional":false,"text":": readonly MessageFact [ ]"},{"name":"older","optional":true,"text":": string"},{"name":"page","optional":true,"text":": MessagePageFacts"},{"name":"scalarWitness","optional":true,"text":": string"}]},
   {"kind":"interface","name":"MessagesScalarsInput","text":"","implementedBy":"otk","members":[{"name":"id","optional":false,"text":": SessionID"},{"name":"witness","optional":false,"text":": string"}]},
   {"kind":"interface","name":"MessagesScalarsResult","text":"","implementedBy":"adapter","members":[{"name":"page","optional":true,"text":": MessagePageFacts"}]},
