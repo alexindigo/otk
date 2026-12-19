@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { DatabaseSync } from "node:sqlite";
-import { assert, assertEquals, assertThrows } from "@std/assert";
-import { TranscriptReads } from "../transcript-reads.ts";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { type TranscriptFacts, TranscriptReads } from "../transcript-reads.ts";
 import { Messages, type NativeSession, SCAN_ROWS } from "../messages.ts";
 import type { V2Client } from "../client.ts";
+import type { ReaderReadInput } from "@otk/contract";
+import { OpencodeV2DigestSink } from "../digest.ts";
 import { readNativeTranscriptFacts } from "../native-transcript-facts.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";
+import { cfg } from "../../../tests/support/config.ts";
+import { tempDir, test } from "../../../tests/support/resources.ts";
 const sid = ids.encode("ses_fixture");
 function fixture(path = ":memory:"): DatabaseSync {
   const db = new DatabaseSync(path);
@@ -14,6 +18,201 @@ function fixture(path = ":memory:"): DatabaseSync {
   );
   return db;
 }
+
+test("V2 worker transcript reads prove SQL authority and fence yielded question batches", async () => {
+  const root = await tempDir("worker-transcript-");
+  const path = `${root}/native.db`, serviceFile = `${root}/service.json`;
+  const db = fixture(path);
+  const settings = cfg();
+  const unexpected: string[] = [];
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const { pathname } = new URL(request.url);
+      if (pathname === "/api/info") {
+        return Response.json({ version: "2.2.6", pid: 42 });
+      }
+      if (pathname === "/api/project") {
+        return Response.json([{ id: "project", canonical: "/fixture" }]);
+      }
+      unexpected.push(pathname);
+      return new Response(null, { status: 500 });
+    },
+  );
+  let onYield = () => {};
+  const digest = new OpencodeV2DigestSink(
+    {
+      db: path,
+      serviceFile,
+      attachments: settings.attachments,
+      requestms: settings.harness.requestms,
+    },
+    settings.digest,
+    {
+      sql: db,
+      transaction: (run) => run(),
+      known: () => [],
+      read: () => undefined,
+      turn: () => undefined,
+      write() {},
+      publish() {},
+      diagnostic() {},
+    },
+    {
+      ioWait: (pending) => pending,
+      async wait(pending) {
+        const result = await pending;
+        onYield();
+        return result;
+      },
+    },
+  );
+  const { signal } = new AbortController();
+  function read(
+    member: string,
+    input: ReaderReadInput["input"],
+    lifetime = signal,
+  ) {
+    const value = digest.readContract({ member, input }, lifetime);
+    assert(value, `worker must serve ${member}`);
+    return value;
+  }
+  const live = { providerID: "live-provider", id: "live-model", variant: "hi" };
+  const raw = {
+    id: "ses_fixture",
+    projectID: "project",
+    location: { directory: "/fixture" },
+    model: live,
+  };
+  const latest = SCAN_ROWS + 4;
+  const input = { sessionID: sid, messages: ["msg_turn", "msg_latest"] };
+  const request = { input, raw };
+  try {
+    db.exec(`
+      CREATE TABLE project(id TEXT, worktree TEXT);
+      INSERT INTO project VALUES ('project','/fixture');
+      CREATE TABLE session_v2(id TEXT,project_id TEXT,directory TEXT,
+        parent_id TEXT,time_created INTEGER,time_updated INTEGER);
+      INSERT INTO session_v2 VALUES ('ses_fixture','project','/fixture',NULL,1,2);
+      INSERT INTO session_message VALUES
+        ('msg_turn','ses_fixture','user',1,1,'{}'),
+        ('msg_latest','ses_fixture','user',${latest},2,'{}'),
+        ('msg_latest','ses_other','user',999,2,'{}');
+    `);
+    const put = db.prepare(
+      "INSERT INTO session_message VALUES (?,'ses_fixture','assistant',?,?,?)",
+    );
+    for (let seq = 2; seq <= SCAN_ROWS + 2; seq++) {
+      put.run(
+        `msg_${seq}`,
+        seq,
+        seq,
+        JSON.stringify({
+          time: { created: seq, completed: seq + 1 },
+        }),
+      );
+    }
+    db.exec(`
+      INSERT INTO session_part VALUES
+        ('msg_2','ses_fixture',0,'tool','ask',
+         '{"id":"ask","name":"question","time":{"created":2}}');
+    `);
+    await Deno.writeTextFile(
+      serviceFile,
+      JSON.stringify({
+        url: `http://127.0.0.1:${server.addr.port}`,
+        version: "2.2.6",
+        pid: 42,
+      }),
+    );
+
+    assertEquals(await read("transcript.position", { sessionID: sid }), {
+      native: true,
+      seq: latest,
+    });
+    assertEquals(
+      await read("transcript.position", { sessionID: sid, messageID: "msg_2" }),
+      { native: true, seq: 2 },
+    );
+    assertEquals(
+      await read("transcript.head", { sessionID: sid, cutoff: "msg_latest" }),
+      {
+        native: true,
+        head: { id: `msg_${SCAN_ROWS + 2}`, seq: SCAN_ROWS + 2 },
+      },
+    );
+    let yields = 0;
+    onYield = () => yields++;
+    const value = await read("transcript.facts", request) as {
+      native: boolean;
+      facts: TranscriptFacts;
+    };
+    assert(value.native && value.facts.source.startsWith("sql:"));
+    assertEquals(value.facts.contexts.msg_latest.model, live);
+    assertEquals(value.facts.contexts.msg_latest.order, latest);
+    assertEquals(value.facts.questionSteps?.length, SCAN_ROWS + 1);
+    assertEquals(value.facts.questionSteps?.[0].questions[0].callID, "ask");
+    assertEquals(yields, 1);
+
+    const explicit = await read("transcript.facts", {
+      input: {
+        ...input,
+        messages: ["msg_latest"],
+        live: { model: { providerID: "explicit", id: "override" } },
+      },
+      raw,
+    }) as { facts: TranscriptFacts };
+    assertEquals(explicit.facts.contexts.msg_latest.model, {
+      providerID: "explicit",
+      id: "override",
+    });
+    assertEquals(
+      await read("transcript.facts", {
+        input,
+        raw: { ...raw, location: { directory: "/other" } },
+      }),
+      { native: false },
+    );
+    assertEquals(
+      await read("transcript.facts", {
+        input: { sessionID: sid, messages: ["msg_missing"] },
+        raw,
+      }),
+      { native: false },
+    );
+
+    const cancel = new AbortController();
+    onYield = () => cancel.abort();
+    await assertRejects(
+      () => read("transcript.facts", request, cancel.signal),
+      DOMException,
+      "aborted",
+    );
+    // A canceled read leaves the persistent source usable.
+    assertEquals(await read("transcript.position", { sessionID: sid }), {
+      native: true,
+      seq: latest,
+    });
+    db.exec("ALTER TABLE session_part RENAME TO unavailable_part");
+    assertEquals(await read("transcript.facts", request), { native: false });
+    db.exec("ALTER TABLE unavailable_part RENAME TO session_part");
+    onYield = () => {
+      Deno.renameSync(path, `${path}.retired`);
+      fixture(path).close();
+    };
+    await assertRejects(
+      () => read("transcript.facts", request),
+      Error,
+      "V2 native database was replaced",
+    );
+    assertEquals(unexpected, []);
+  } finally {
+    digest.close();
+    db.close();
+    await server.shutdown();
+  }
+});
+
 Deno.test("foreground transcript context uses the exact mapped session and native cutoff order", async function mappedTranscriptFacts() {
   const root = await Deno.makeTempDir();
   const path = `${root}/native.db`;
