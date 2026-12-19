@@ -35,6 +35,7 @@ export {
   type HypervisorCommandRunner,
   hypervisorKnownHostsKey,
   isDomainNotFoundError,
+  isUndefineNvramError,
   OTK_METADATA_KEY,
   OTK_METADATA_URI,
   type OtkManagedMetadata,
@@ -49,4 +50,5 @@ export {
   virshEnv,
   type VirshOutput,
   type VirshRunner,
+  virshUndefineDomain,
 } from "./virsh.ts";

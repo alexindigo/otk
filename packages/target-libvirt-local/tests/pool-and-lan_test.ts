@@ -10,6 +10,7 @@ import {
   ensureLocalUvmEvidence,
   formatOtkManagedMetadata,
   isPathStrictlyInsideDir,
+  isUndefineNvramError,
   parseOtkManagedMetadata,
   parseUvmForkResult,
   type SshProcess,
@@ -17,6 +18,7 @@ import {
   validateLibvirtTargetConfig,
   virshEnv,
   type VirshOutput,
+  virshUndefineDomain,
 } from "../mod.ts";
 
 const enc = new TextEncoder();
@@ -488,7 +490,14 @@ Deno.test("Libvirt config validation enforces LAN hypervisor separation, non-num
   const xml = formatOtkManagedMetadata("f-0123456789ab", "install-abc");
   assertEquals(
     xml,
-    '<otk:managed instance="f-0123456789ab" install="install-abc"/>',
+    '<managed instance="f-0123456789ab" install="install-abc"/>',
+  );
+  // Libvirt prefixes the `--key otk` namespace on storage; parser must accept both forms.
+  assertEquals(
+    parseOtkManagedMetadata(
+      '<otk:managed xmlns:otk="https://otk.local/ns/compute-target/1" instance="f-0123456789ab" install="install-abc"/>',
+    ),
+    { instance: "f-0123456789ab", install: "install-abc" },
   );
   assertEquals(parseOtkManagedMetadata(xml), {
     instance: "f-0123456789ab",
@@ -800,10 +809,10 @@ Deno.test("Libvirt pool fork/destroy/listManaged tracks overlays strictly under 
     assertEquals(tracked1, [join(storageDir, "f-111111111111", "vda.qcow2")]);
     await Deno.stat(tracked1[0]); // Overlay disk exists on disk.
 
-    // Domain XML metadata was written with exact <otk:managed .../>.
+    // Domain XML metadata was written unprefixed so libvirt stores well-formed <otk:managed .../>.
     assertEquals(
       fake.domains.get("otk-f-111111111111")?.metadata,
-      '<otk:managed instance="f-111111111111" install="install-alpha"/>',
+      '<managed instance="f-111111111111" install="install-alpha"/>',
     );
 
     // Fork 2 via uvm-fork excludes external shared disk from tracked overlays.
@@ -982,7 +991,7 @@ Deno.test("LAN libvirt pool runs fork, listManaged, and safe destroy over harden
         script.includes("'virsh'") && script.includes("'metadata'") &&
         script.includes("'--set'")
       ) {
-        const m = /'(<otk:managed[^']+)'/.exec(script);
+        const m = /'(<(?:otk:)?managed[^']+)'/.exec(script);
         metadata = m ? m[1] : "";
       } else if (script.includes("'virsh'") && script.includes("'metadata'")) {
         if (defined && metadata) {
@@ -1242,5 +1251,50 @@ Deno.test("ensureLocalUvmEvidence writes schema-1 ark-user-vms manifest with SHA
     assertEquals(expectedHash, actualHash);
   } finally {
     await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("virshUndefineDomain retries with --nvram on UEFI NVRAM/varstore error without --remove-all-storage", async () => {
+  assertEquals(
+    isUndefineNvramError(
+      "error: Requested operation is not valid: Cannot undefine domain with NVRAM/varstore",
+    ),
+    true,
+  );
+  assertEquals(isUndefineNvramError("error: Domain not found"), false);
+
+  const calls: string[][] = [];
+  const runner = (args: readonly string[]) => {
+    calls.push([...args]);
+    if (!args.includes("--nvram")) {
+      return Promise.resolve({
+        code: 1,
+        stdout: "",
+        stderr:
+          "error: Requested operation is not valid: Cannot undefine domain with NVRAM/varstore\n",
+      });
+    }
+    return Promise.resolve({ code: 0, stdout: "", stderr: "" });
+  };
+
+  await virshUndefineDomain(runner, "qemu:///session", "otk-f-uefi00000001");
+  assertEquals(calls.length, 2);
+  assertEquals(calls[0], [
+    "-c",
+    "qemu:///session",
+    "undefine",
+    "--",
+    "otk-f-uefi00000001",
+  ]);
+  assertEquals(calls[1], [
+    "-c",
+    "qemu:///session",
+    "undefine",
+    "--nvram",
+    "--",
+    "otk-f-uefi00000001",
+  ]);
+  for (const call of calls) {
+    assertEquals(call.includes("--remove-all-storage"), false);
   }
 });
