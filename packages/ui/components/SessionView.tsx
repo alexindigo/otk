@@ -18,6 +18,7 @@ import {
 } from "solid-js";
 import type {
   ContentSession,
+  DisclosureCategory,
   IndexEntry,
   Message as OtkMessage,
   ModelCatalog,
@@ -30,13 +31,16 @@ import Message, { type MessageControl } from "./Message.tsx";
 import SessionBoundary from "./SessionBoundary.tsx";
 import ActivityGroup from "./ActivityGroup.tsx";
 import { TurnPathInterval } from "./TurnPath.tsx";
-import TurnPathFold from "./TurnPathFold.tsx";
+import TurnPathFold, { TurnPathStepFold } from "./TurnPathFold.tsx";
 import {
   equalTurnPathConnections,
+  intervalRecordCategory,
   projectIntervalStops,
   turnPathRowConnectionsByKey,
+  type TurnPathStop,
 } from "./turn-path.ts";
 import {
+  isFoldableIntervalRow,
   projectSilentTurnFolds,
   resolveTranscriptAnchor,
   silentTurnFoldRowKeys,
@@ -78,6 +82,7 @@ import { reportAction } from "../features/content-target.ts";
 import type { WorkSessionActions } from "../features/work-ports.ts";
 import SessionError from "./SessionError.tsx";
 import {
+  type ActivityGroup as RecordGroup,
   createRevertRecordProjection,
   createTranscriptInteraction,
   createTranscriptProjection,
@@ -404,9 +409,13 @@ export default function SessionView(props: {
     };
   };
   const gapKey = (key: string) => gaps().has(key);
-  const silentTurns = createMemo(() => {
+  function sessionUnseen() {
     const entities = sessionPorts.entities?.();
-    return projectSilentTurnFolds({
+    return !!(entities &&
+      unseenSessionFinish(entities, sessionPorts.sessionID()));
+  }
+  const silentTurns = createMemo(() =>
+    projectSilentTurnFolds({
       keys: renderableRows().keys,
       groups: recordGroups().groups,
       replies: projection().repliesByID,
@@ -418,13 +427,22 @@ export default function SessionView(props: {
         : undefined,
       progressID: progressRecord(),
       revertKey: revertKey(),
-      sessionUnseen: !!(entities &&
-        unseenSessionFinish(entities, sessionPorts.sessionID())),
-    });
-  });
+      sessionUnseen: sessionUnseen(),
+    })
+  );
   const displayKeys = createMemo((before?: readonly string[]) =>
     reconcileKeyed(before, silentTurns().keys, (key) => key)
   );
+  function compactInterval(
+    key: string,
+    group: RecordGroup,
+    stops: readonly TurnPathStop[],
+  ) {
+    return stops.filter((stop) => !stop.completion).length >= 2 &&
+      !sessionUnseen() &&
+      !silentTurns().members.has(key) &&
+      isFoldableIntervalRow(group, projection().repliesByID, stops);
+  }
   function rowConnections(key: string) {
     const member = silentTurns().members.get(key);
     const links = turnPathRowConnectionsByKey({
@@ -549,10 +567,70 @@ export default function SessionView(props: {
                     projection().repliesByID,
                   )
                 );
+                const bookkeeping = createMemo(() =>
+                  new Set<DisclosureCategory>(
+                    stops().flatMap((stop) => {
+                      const category = intervalRecordCategory(stop);
+                      return category ? [category] : [];
+                    }),
+                  )
+                );
+                const visibleIDs = createMemo(() =>
+                  new Set(visible().flatMap(({ members }) => members))
+                );
+                const visibleStops = createMemo(() =>
+                  stops().filter((stop) =>
+                    !intervalRecordCategory(stop) ||
+                    stop.memberIDs?.some((id) => visibleIDs().has(id))
+                  )
+                );
                 const links = createMemo(
                   () => rowConnections(key),
                   { equals: equalTurnPathConnections },
                 );
+                const identity = () => ({
+                  ownerID: group().key,
+                  sessionID: sessionPorts.sessionID(),
+                  sidecarId: props.sidecarId,
+                  directory: props.info?.directory,
+                  label: props.entry?.title ?? props.info?.title,
+                });
+                function intervalRows(connectAbove: () => boolean) {
+                  return (
+                    <TurnPathInterval
+                      stops={visibleStops()}
+                      identity={identity()}
+                      prefs={props.prefs}
+                      progressID={progressRecord()}
+                      bookkeeping={bookkeeping().size
+                        ? () => meta((category) => bookkeeping().has(category))
+                        : undefined}
+                      connectAbove={connectAbove()}
+                      connectBelow={links().connectBelow}
+                      control={(focus) => {
+                        intervalControls.set(key, focus);
+                        return () => {
+                          if (intervalControls.get(key) === focus) {
+                            intervalControls.delete(key);
+                          }
+                        };
+                      }}
+                      onOpenChild={props.onOpenChild}
+                      onOpenSkill={(skill) => {
+                        void commandPorts.commands.run("dialog.open", {
+                          id: "skill-preview",
+                          input: {
+                            ...skill,
+                            identity: identity(),
+                            sessionDirectory: props.info?.directory,
+                            pathSemantics: sessionPorts.directoryCatalog?.state
+                              .catalog?.paths,
+                          },
+                        });
+                      }}
+                    />
+                  );
+                }
                 return (
                   <ActivityGroup
                     admitted
@@ -562,20 +640,19 @@ export default function SessionView(props: {
                     meta={meta}
                     spineActive={stops().length > 0}
                     spine={() => (
-                      <TurnPathInterval
-                        stops={stops()}
-                        connectAbove={links().connectAbove}
-                        connectBelow={links().connectBelow}
-                        control={(focus) => {
-                          intervalControls.set(key, focus);
-                          return () => {
-                            if (intervalControls.get(key) === focus) {
-                              intervalControls.delete(key);
-                            }
-                          };
-                        }}
-                        onOpenChild={props.onOpenChild}
-                      />
+                      <Show
+                        when={compactInterval(key, group(), stops())}
+                        fallback={intervalRows(() => links().connectAbove)}
+                      >
+                        <TurnPathStepFold
+                          owner={group().key}
+                          stops={stops()}
+                          connectAbove={links().connectAbove}
+                          connectBelow={links().connectBelow}
+                        >
+                          {() => intervalRows(() => true)}
+                        </TurnPathStepFold>
+                      </Show>
                     )}
                     breakouts={() => (
                       <RecordList
@@ -899,14 +976,19 @@ export default function SessionView(props: {
         return;
       }
       let intervalStop: string | undefined;
-      if (folded && interval && !completionOf) {
-        projectIntervalStops(
+      if (interval && !completionOf) {
+        const stops = projectIntervalStops(
           interval,
           projection().repliesByID,
           (member, stop) => {
             if (member === key) intervalStop = stop;
           },
         );
+        if (intervalStop && compactInterval(recordOwner, interval, stops)) {
+          interaction.disclosures.reveal("turnPathTurn", [
+            interaction.identify(interval.key),
+          ]);
+        }
       }
       const ancestors = intervalStop ? [] : recordGroups().parents[key] ?? [];
       const part = message.parts[0];

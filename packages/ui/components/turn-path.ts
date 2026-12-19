@@ -11,9 +11,11 @@ import {
   type ActivityGroup,
   elapsed,
   metaList,
+  passiveRecord,
   type TranscriptReply,
   workLogBookkeeping,
 } from "@otk/client";
+import { blocksText } from "./parts/text.ts";
 import type { WorkRun } from "./work-log.ts";
 
 export type TurnPathKind =
@@ -25,6 +27,7 @@ export type TurnPathKind =
   | "permission-pending"
   | "error"
   | "finish"
+  | "event"
   | "end";
 
 export interface TurnPathSkill {
@@ -42,8 +45,13 @@ export interface TurnPathStop {
   label: string;
   /** Hover / focus preview text shown through OTK's shared TooltipHost. */
   preview: string;
-  /** Optional single-line detail unfolded inline below a chip. */
+  /** Optional detail unfolded inline below a chip. */
   detail?: string;
+  /** Native facts for the existing record detail and source renderers. */
+  records?: readonly TurnPathRecord[];
+  memberIDs?: readonly string[];
+  /** Mixed intervals retain footer evidence without counting it as a step. */
+  completion?: boolean;
   /** Underlying WorkRun key for action/delegation stops. */
   runKey?: string;
   /** Child session link for milestone stops when available. */
@@ -56,6 +64,12 @@ export interface TurnPathStop {
   startedAt?: number;
   /** Real elapsed duration in ms when known. */
   durationMs?: number;
+}
+
+export interface TurnPathRecord {
+  messageID: string;
+  time: number;
+  part: Part;
 }
 
 export interface ReplyTurnPath {
@@ -340,12 +354,6 @@ function singleExternalPart(
     : undefined;
 }
 
-function singleActivity(
-  reply: TranscriptReply | undefined,
-): Activity | undefined {
-  return singleExternalPart(reply)?.activity;
-}
-
 export interface PermissionStopEntry {
   activity: Activity;
   source?: NativeSource;
@@ -562,9 +570,27 @@ export function permissionStopKind(
   return "permission-allowed";
 }
 
-/** Project a pure single-record subagent or shell completion interval into a
- * Variant C gold/finished milestone stop on the transcript spine. Mixed or
- * error/breakout intervals keep the standard ActivityGroup tree. */
+function milestoneStop(
+  id: string,
+  activity: Activity,
+  created: number,
+  fallbackDetail?: string,
+): TurnPathStop {
+  const entity = activity.entity?.label?.trim();
+  const label = entity ? `${entity} ${activity.title}` : activity.title;
+  const detail = activity.detail?.trim() || fallbackDetail?.trim() || label;
+  return {
+    id,
+    kind: "finish",
+    label,
+    preview: detail !== label ? `${label} - ${detail}` : label,
+    detail,
+    childSessionID: activity.child?.sessionID ?? activity.entity?.sessionID,
+    ...timingFields(created),
+  };
+}
+
+/** Preserve group-supplied detail for a standalone completion milestone. */
 export function projectMilestoneStop(
   group: ActivityGroup,
   replies: Readonly<Record<string, TranscriptReply>>,
@@ -578,113 +604,222 @@ export function projectMilestoneStop(
   });
   if (visible.length !== 1) return undefined;
   const reply = replies[visible[0]];
-  const activity = singleActivity(reply);
+  const activity = singleExternalPart(reply)?.activity;
   const kind = activity?.summary?.kind;
   if (
     !activity || activity.tone === "error" ||
     (kind !== "subagent" && kind !== "shell")
   ) return undefined;
-  const entity = activity.entity?.label?.trim();
-  const label = entity ? `${entity} ${activity.title}` : activity.title;
-  const detail = activity.detail?.trim() || group.detail?.trim() || label;
-  const preview = detail !== label ? `${label} - ${detail}` : label;
+  return milestoneStop(
+    group.key,
+    activity,
+    reply.message.time.created,
+    group.detail,
+  );
+}
+
+function contextPermissionEntry(
+  reply: TranscriptReply,
+): PermissionStopEntry | undefined {
+  for (const part of reply.message.parts) {
+    if (
+      part.kind !== "external" || part.activity?.summary?.kind !== "permission"
+    ) {
+      continue;
+    }
+    return {
+      activity: part.activity,
+      source: part.source ?? reply.message.source,
+      created: reply.message.time.created,
+    };
+  }
+}
+
+/** Project one admitted context member; unknown native content is still a stop. */
+export function projectContextRecordStop(
+  id: string,
+  reply: TranscriptReply,
+  groupKey: string,
+): TurnPathStop {
+  const { parts, time } = reply.message;
+  const external = parts.filter((part) => part.kind === "external");
+  const part = external.find((part) => part.failure) ??
+    external.find((part) => part.activity) ?? external[0];
+  const activity = part?.activity;
+  const kind = activity?.summary?.kind;
+  const timing = timingFields(time.created);
+  const stopID = `${groupKey}:${id}`;
+  const records = parts.map((part) => ({
+    messageID: id,
+    time: time.created,
+    part,
+  }));
+  if (kind === "permission" && !part?.failure && activity) {
+    const label = metaList([
+      activity.title.trim() || "Permission",
+      activity.detail?.trim(),
+    ]);
+    const decision = permissionStopKind(activity);
+    const detail = permissionStopDetail([{
+      activity,
+      source: part?.source ?? reply.message.source,
+      created: time.created,
+    }]);
+    return {
+      id: stopID,
+      kind: decision === "permission-allowed" && reply.pending
+        ? "permission-pending"
+        : decision,
+      label,
+      preview: detail !== label ? `${label} - ${detail}` : label,
+      detail,
+      records,
+      ...timing,
+    };
+  }
+  const error = !!(part?.failure || activity?.tone === "error" ||
+    kind === "subagent-failure" || kind === "error");
+  const active = reply.pending || activity?.state?.facts.active ||
+    activity?.state && activity.state.facts.terminal !== true;
+  if (
+    !error && !active && activity &&
+    (kind === "subagent" || kind === "shell" ||
+      activity.category === "delegation" && !!activity.child)
+  ) {
+    return { ...milestoneStop(stopID, activity, time.created), records };
+  }
+  if (!error && activity && kind === "skill") {
+    const name = activity.parameters?.find(({ key }) => key === "name")
+      ?.value.trim() ||
+      activity.title.replace(/^Skill\s+/i, "").trim() || "skill";
+    const skill: TurnPathSkill = {
+      name,
+      text: part?.source?.payload || blocksText(activity.body ?? []),
+      status: active ? "pending" : "completed",
+    };
+    return {
+      id: stopID,
+      kind: "skill",
+      label: name,
+      preview: `Load skill ${name}`,
+      skill,
+      ...timing,
+    };
+  }
+  const childSessionID = activity?.child?.sessionID ??
+    activity?.entity?.sessionID;
+  const first = parts[0];
+  const title = activity?.title.trim() || activity?.kindLabel.trim() ||
+    (first?.kind === "unknown" ? first.label : part?.name) || "Context";
+  const detail = part?.failure?.facts?.reason?.trim() ||
+    activity?.detail?.trim() ||
+    (first?.kind === "text" ? blocksText(first.blocks).trim() : undefined);
+  const firstLine = (detail || blocksText(activity?.body ?? []))
+    .split(/\r?\n/).find((line) => line.trim())?.trim();
+  const label = metaList([
+    activity?.entity?.label && error
+      ? `${activity.entity.label} ${title}`
+      : title,
+    firstLine !== title ? firstLine : undefined,
+  ]);
   return {
-    id: group.key,
-    kind: "finish",
+    id: stopID,
+    kind: error ? "error" : "event",
     label,
-    preview,
+    preview: label,
     detail,
-    childSessionID: activity.child?.sessionID,
-    ...timingFields(reply?.message.time.created),
+    records,
+    childSessionID,
+    ...timing,
   };
 }
 
-/** Project a background interval into Variant C spine stops:
- * - pure single subagent or shell completion -> 1 gold "finish" stop;
- * - pure permission-only interval (1 or more permissions) -> shield stops
- *   ("permission-allowed" / "permission-rejected" / "permission-pending"),
- *   collapsing consecutive identical (kind, label) records into one "(N)" stop.
- * Mixed, silent, or pending/error breakout intervals stay on ActivityGroup. */
+function sameIntervalStop(previous: TurnPathStop, next: TurnPathStop): boolean {
+  if (previous.kind !== next.kind || previous.completion !== next.completion) {
+    return false;
+  }
+  return next.kind === "skill" ||
+    ((next.kind === "event" || next.kind.startsWith("permission-")) &&
+      previous.label === next.label &&
+      intervalRecordCategory(previous) === intervalRecordCategory(next));
+}
+
+export function intervalRecordCategory(stop: TurnPathStop) {
+  const part = stop.records?.[0]?.part;
+  const activity = part?.kind === "external" ? part.activity : undefined;
+  return passiveRecord(activity) &&
+      (activity.category === "stepMarkers" || activity.category === "snapshots")
+    ? activity.category
+    : undefined;
+}
+
+/** Project all visible interval members in source order, including breakouts. */
 export function projectIntervalStops(
   group: ActivityGroup,
   replies: Readonly<Record<string, TranscriptReply>>,
   onMember?: (key: string, stopID: string) => void,
 ): TurnPathStop[] {
   if (!group.interval || group.silent) return [];
-  const visible = group.members.filter((id) => {
-    const part = replies[id]?.message.parts[0];
-    return !part || workLogBookkeeping(part) !== "completion";
-  });
-  if (!visible.length) return [];
-
-  if (!group.breakouts?.length && visible.length === 1) {
-    const milestone = projectMilestoneStop(group, replies);
-    if (milestone) {
-      onMember?.(visible[0], milestone.id);
-      return [milestone];
-    }
-  }
-
-  // Pending breakouts and mixed error breakouts stay on ActivityGroup so the
-  // pending/failed record stays visible. A V1 single terminal rejected
-  // permission breakout maps cleanly onto a red permission-rejected shield stop.
-  if (group.breakouts?.length) {
-    if (visible.length !== 1) return [];
-    const reply = replies[visible[0]];
-    const activity = singleActivity(reply);
-    if (
-      activity?.summary?.kind !== "permission" ||
-      !activity.state?.facts?.terminal ||
-      permissionStopKind(activity) !== "permission-rejected"
-    ) return [];
-  }
-
-  const runs: {
-    memberKeys: string[];
-    kind: "permission-allowed" | "permission-rejected" | "permission-pending";
-    baseLabel: string;
-    entries: PermissionStopEntry[];
-  }[] = [];
-  for (const id of visible) {
+  const runs: { members: string[]; stops: TurnPathStop[] }[] = [];
+  for (const id of group.members) {
     const reply = replies[id];
-    const part = singleExternalPart(reply);
-    const activity = part?.activity;
-    if (activity?.summary?.kind !== "permission") return [];
-    const kind = permissionStopKind(activity);
-    const title = activity.title.trim() || "Permission";
-    const detailText = activity.detail?.trim();
-    const baseLabel = detailText ? metaList([title, detailText]) : title;
-    const entry: PermissionStopEntry = {
-      activity,
-      source: part?.source ?? reply?.message.source,
-      created: reply?.message.time.created,
+    if (!reply) continue;
+    const part = reply.message.parts[0];
+    const stop = {
+      ...projectContextRecordStop(id, reply, group.key),
+      completion: !!part && workLogBookkeeping(part) === "completion",
     };
     const previous = runs.at(-1);
-    if (
-      previous && previous.kind === kind && previous.baseLabel === baseLabel
-    ) {
-      previous.entries.push(entry);
-      previous.memberKeys.push(id);
+    if (previous && sameIntervalStop(previous.stops[0], stop)) {
+      previous.members.push(id);
+      previous.stops.push(stop);
     } else {
-      runs.push({ memberKeys: [id], kind, baseLabel, entries: [entry] });
+      runs.push({ members: [id], stops: [stop] });
     }
   }
-  return runs.map((run) => {
-    const count = run.entries.length;
-    const label = count > 1 ? `${run.baseLabel} (${count})` : run.baseLabel;
-    const detail = permissionStopDetail(run.entries);
-    const preview = detail !== label ? `${label} - ${detail}` : label;
-    const id = runs.length === 1
-      ? group.key
-      : `${group.key}:${run.memberKeys[0]}`;
-    for (const member of run.memberKeys) onMember?.(member, id);
+  return runs.map(({ members, stops }) => {
+    const first = stops[0];
+    const id = runs.length === 1 ? group.key : first.id;
+    const identity = { id, memberIDs: members };
+    for (const member of members) onMember?.(member, id);
+    if (first.kind === "skill") {
+      return { ...coalesceSkillStops(stops)[0], ...identity };
+    }
+    if (stops.length === 1) {
+      const milestone = group.detail && first.kind === "finish"
+        ? projectMilestoneStop(group, replies)
+        : undefined;
+      return { ...first, ...milestone, ...identity };
+    }
+    const label = `${first.label} (${stops.length})`;
+    const records = stops.flatMap((stop) => stop.records ?? []);
+    if (first.kind === "event") {
+      const detail = [
+        ...new Set(stops.map((stop) => stop.detail).filter(Boolean)),
+      ]
+        .join("\n\n");
+      return {
+        ...first,
+        ...identity,
+        label,
+        preview: label,
+        detail,
+        records,
+      };
+    }
+    const entries = members.map((member) =>
+      contextPermissionEntry(replies[member])
+    )
+      .filter((entry) => entry !== undefined);
+    const detail = permissionStopDetail(entries);
     return {
-      id,
-      kind: run.kind,
+      ...first,
+      ...identity,
       label,
-      preview,
+      preview: detail !== label ? `${label} - ${detail}` : label,
       detail,
-      ...permissionRunTiming(run.entries),
+      records,
+      ...permissionRunTiming(entries),
     };
   });
 }

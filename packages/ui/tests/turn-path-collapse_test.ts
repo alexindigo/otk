@@ -246,6 +246,64 @@ Deno.test("fold projection preserves chronology, singleton rows and the unseen t
   );
 });
 
+Deno.test("settled mixed intervals with an event and a skill join silent folds", async () => {
+  const { isFoldableIntervalRow, projectSilentTurnFolds } = await import(
+    "../components/turn-path-collapse.ts"
+  );
+  const group = { ...interval, members: ["system", "skill"] };
+  const replies = {
+    system: contextRecord("system"),
+    skill: contextRecord("skill"),
+    a: reply("a"),
+    b: reply("b"),
+  };
+  assertEquals(isFoldableIntervalRow(group, replies), true);
+  const projection = projectSilentTurnFolds({
+    keys: ["interval", "a", "b"],
+    groups: { interval: group },
+    replies,
+    work: () => work,
+  });
+  assertEquals(projection.folds.get("silent-turns:a")?.badges, [
+    { kind: "skill", count: 1, label: "1 skill load" },
+    { kind: "tool", count: 2, label: "2 tool stops" },
+    { kind: "event", count: 1, label: "1 event" },
+  ]);
+  assertEquals(
+    isFoldableIntervalRow(group, {
+      ...replies,
+      system: { ...replies.system, pending: true },
+    }),
+    false,
+  );
+});
+
+function contextRecord(kind: string): TranscriptReply {
+  const part: Part = {
+    kind: "external",
+    id: `${kind}:record`,
+    name: `fixture/${kind}`,
+    activity: {
+      kindLabel: kind,
+      summary: { kind, noun: kind, plural: kind },
+      title: kind,
+      category: "record",
+      layout: "row",
+      tone: "normal",
+    },
+  };
+  return {
+    ...reply(kind, [part]),
+    message: {
+      id: kind,
+      sessionID: "s",
+      role: "context",
+      time: { created: 0 },
+      parts: [part],
+    },
+  };
+}
+
 Deno.test("five split replies sharing a turn contribute their own fold usage", async () => {
   const { projectSilentTurnFolds, silentTurnOwnUsage } = await import(
     "../components/turn-path-collapse.ts"
@@ -429,6 +487,7 @@ Deno.test("coalesced skill rows count each skill toward the fold threshold and b
       tool,
       tool,
       tool,
+      { kind: "event", durationMs: 1000, completion: true },
       { kind: "skill", durationMs: 500 },
     ]),
     {

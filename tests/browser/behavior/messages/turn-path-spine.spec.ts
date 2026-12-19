@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Locator, Page } from "@playwright/test";
 import type {
+  Activity,
   AssistantMessage,
   ContentClock,
   IndexEntry,
@@ -241,13 +242,14 @@ for (const fail of [false, true]) {
 
 type SpineAnchor = Awaited<ReturnType<typeof spineAnchor>>;
 
-function spineAnchor(row: Locator, faceSelector: string) {
-  return row.evaluate((element, selector) => {
-    const pin = element.querySelector(".otk-turn-path-pin")!;
-    const mark = pin.querySelector(
+function spineAnchor(row: Locator, faceSelector: string, tailRail = false) {
+  return row.evaluate((element, { faceSelector, tailRail }) => {
+    const pins = element.querySelectorAll(".otk-turn-path-pin");
+    const pin = tailRail ? pins[pins.length - 1] : pins[0];
+    const mark = pins[0].querySelector(
       ".otk-turn-path-bead, .otk-turn-path-fold-sign",
     )!.getBoundingClientRect();
-    const face = element.querySelector(selector)!.getBoundingClientRect();
+    const face = element.querySelector(faceSelector)!.getBoundingClientRect();
     const box = pin.getBoundingClientRect();
     function railWidth(pseudo: "::before" | "::after") {
       const style = getComputedStyle(pin, pseudo);
@@ -265,7 +267,7 @@ function spineAnchor(row: Locator, faceSelector: string) {
       railBefore: railWidth("::before"),
       railAfter: railWidth("::after"),
     };
-  }, faceSelector);
+  }, { faceSelector, tailRail });
 }
 
 function expectSpineJoin(
@@ -295,6 +297,219 @@ function expectSpineCenter(name: string, anchor: SpineAnchor) {
   expect.soft(anchor.centerError, `${name} center error`).toBeLessThanOrEqual(
     0.5,
   );
+}
+
+interface ContextSpineFixture {
+  kind: string;
+  title: string;
+  detail: string;
+  tone?: Activity["tone"];
+}
+
+const systemUpdate = {
+  kind: "system",
+  title: "System",
+  detail: "Restart finished\nThe full update stays inspectable.",
+};
+const helperFinished = {
+  kind: "subagent",
+  title: "Helper finished",
+  detail: "Checked the transcript",
+};
+for (
+  const scenario of [
+    {
+      name: "system-and-helper",
+      records: [systemUpdate, helperFinished],
+      stops: ["event", "finish"],
+    },
+    {
+      name: "permission-helper-system",
+      records: [
+        { kind: "permission", title: "Permission once", detail: "Read file" },
+        helperFinished,
+        systemUpdate,
+      ],
+      stops: ["permission-allowed", "finish", "event"],
+    },
+    {
+      name: "error-breakout",
+      records: [systemUpdate, {
+        kind: "subagent-failure",
+        title: "Helper failed",
+        detail: "No provider route",
+        tone: "error",
+      }],
+      stops: ["event", "error"],
+    },
+    {
+      name: "future-native-event",
+      records: [{
+        kind: "future-unknown-record",
+        title: "Future native update",
+        detail: "A new event arrived\nIts full body still appears.",
+      }],
+      stops: ["event"],
+    },
+  ] satisfies {
+    name: string;
+    records: ContextSpineFixture[];
+    stops: string[];
+  }[]
+) {
+  test(`messages.turn-path-context-${scenario.name}`, {
+    tag: ["@messages"],
+  }, async ({ state, page }) => {
+    await page.setViewportSize({ width: 1440, height: 960 });
+    const socket = await wire(page);
+    const session = await state.native<{ id: string }>("/session", "POST", {
+      title: `Context spine: ${scenario.name}`,
+    });
+    await openSession(state, page, session.id, {
+      leftCollapsed: false,
+      rightCollapsed: true,
+    });
+    const seed = "Reply directly above the context interval.";
+    await state.queue([seed]);
+    await prompt(page, "Start the context interval geometry proof.");
+    const aboveID = await settledNativeReply(state, session.id, seed);
+    const above = page.locator(`[data-message="${aboveID}"]`);
+    await expect(above.getByText(seed)).toBeVisible();
+    await expect(page.locator(".otk-response-progress")).toHaveCount(0);
+    socket.hold((frame) =>
+      frame.t === "content" && frame.sessionID === session.id
+    );
+    const clock = socket.received.slice().reverse().find((frame) =>
+      frame.t === "content" && frame.sessionID === session.id && frame.clock
+    )?.clock as ContentClock | undefined;
+    if (!clock) throw new Error("Missing content clock for context interval");
+    let seq = clock.seq;
+    function upsert(message: Message) {
+      socket.fault({
+        t: "content",
+        sessionID: session.id,
+        clock: { ...clock, seq: ++seq },
+        event: { op: "message.upsert", message },
+      });
+    }
+    const start = Date.now() + 10_000;
+    scenario.records.forEach((record: ContextSpineFixture, index) => {
+      const id = `context-spine-${index}`;
+      upsert({
+        id,
+        sessionID: session.id,
+        role: "context",
+        time: { created: start + index },
+        parts: [{
+          kind: "external",
+          id: `${id}:record`,
+          name: `fixture/${record.kind}`,
+          activity: {
+            kindLabel: record.title,
+            summary: {
+              kind: record.kind,
+              noun: record.kind,
+              plural: `${record.kind}s`,
+            },
+            title: record.title,
+            detail: record.detail,
+            layout: "row",
+            category: "record",
+            tone: record.tone ?? "normal",
+          },
+        }],
+      });
+    });
+    const tail = "Reply directly below the context interval.";
+    upsert({
+      id: "context-spine-tail",
+      sessionID: session.id,
+      role: "assistant",
+      agent: "build",
+      model: { provider: "fixture", model: "scripted" },
+      time: { created: start + 100, completed: start + 200 },
+      tokens: {
+        input: 1,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts: [{
+        kind: "text",
+        id: "context-spine-tail:text",
+        synthetic: false,
+        blocks: [{ b: "paragraph", inline: [{ i: "text", text: tail }] }],
+      }],
+    });
+    const below = page.locator('[data-message="context-spine-tail"]');
+    await expect(below.getByText(tail)).toBeVisible();
+    const interval = page.locator(
+      '[data-background-interval][data-record-members*="context-spine-0"]',
+    );
+    const fold = interval.getByRole("button", { name: /^\d+ steps$/ });
+    const rows = interval.locator("[data-turn-path-kind]");
+    await expect(above.locator(".otk-turn-path-pin").last()).toHaveClass(
+      /\bis-passthrough\b/,
+    );
+    const aboveAnchor = await spineAnchor(above, ".otk-reply-end", true);
+    const belowAnchor = () =>
+      spineAnchor(
+        below.locator('[data-turn-path-kind="reply"]'),
+        ".otk-message-content p",
+      );
+    if (scenario.stops.length > 1 && !scenario.stops.includes("error")) {
+      await expect(fold).toHaveAttribute("aria-expanded", "false");
+      const card = await spineAnchor(fold, ".otk-fold-card-surface");
+      expectSpineJoin("reply -> closed interval fold", aboveAnchor, card, 0);
+      expectSpineJoin(
+        "closed interval fold -> reply",
+        card,
+        await belowAnchor(),
+        0,
+      );
+      await fold.click();
+    } else {
+      await expect(fold).toHaveCount(0);
+    }
+    const fixtureRows = rows.and(
+      page.locator('[data-turn-path-members*="context-spine-"]'),
+    );
+    await expect(fixtureRows).toHaveCount(scenario.stops.length);
+    expect(
+      await fixtureRows.evaluateAll((items) =>
+        items.map((item) => item.getAttribute("data-turn-path-kind"))
+      ),
+    ).toEqual(scenario.stops);
+    let previous = await fold.count()
+      ? await spineAnchor(fold, ".otk-fold-card-surface")
+      : aboveAnchor;
+    for (const [index, row] of (await rows.all()).entries()) {
+      const anchor = await spineAnchor(row, ".otk-turn-path-chip");
+      const label = `${scenario.name} stop ${index + 1}`;
+      expectSpineCenter(label, anchor);
+      expectSpineJoin(label, previous, anchor, 0);
+      previous = anchor;
+    }
+    expectSpineJoin(
+      `${scenario.name} -> reply`,
+      previous,
+      await belowAnchor(),
+      0,
+    );
+    const firstEvent = fixtureRows.and(
+      page.locator('[data-turn-path-kind="event"]'),
+    )
+      .first();
+    await firstEvent.locator(".otk-turn-path-chip").click();
+    await expect(firstEvent.locator(".otk-turn-path-note")).toContainText(
+      scenario.name === "future-native-event"
+        ? "Its full body still appears."
+        : "The full update stays inspectable.",
+    );
+    socket.release();
+  });
 }
 
 test("messages.turn-path-silent-fold-discloses-one-turn-at-a-time", {
@@ -1122,6 +1337,11 @@ test(
       return clock;
     };
 
+    // This portion supplies the transcript suffix; late native updates must not
+    // claim the same sequence numbers as the test records.
+    socket.hold((frame) =>
+      frame.t === "content" && frame.sessionID === session.id
+    );
     const clock = latestClock();
     const emitUpsert = (message: Message) => {
       clock.seq += 1;
@@ -1242,6 +1462,16 @@ test(
         }
         const abovePins = above.querySelectorAll(".otk-turn-path-pin");
         const abovePin = abovePins[abovePins.length - 1]!;
+        const intervalRows = Array.from(
+          middle.closest(".otk-turn-path")!.children,
+        );
+        const interveningPins = intervalRows.slice(
+          0,
+          intervalRows.indexOf(middle),
+        )
+          .flatMap((row) =>
+            Array.from(row.querySelectorAll(".otk-turn-path-pin"))
+          );
         const middlePin = middle.querySelector(".otk-turn-path-pin")!;
         const belowPin = below.querySelector(".otk-turn-path-pin")!;
         const aboveMark = above.querySelector(".otk-turn-path-mark")!
@@ -1253,6 +1483,11 @@ test(
         const aboveRect = abovePin.getBoundingClientRect();
         const middleRect = middlePin.getBoundingClientRect();
         const belowRect = belowPin.getBoundingClientRect();
+        const incoming = [
+          aboveRect,
+          ...interveningPins.map((pin) => pin.getBoundingClientRect()),
+          middleRect,
+        ];
         const milestone = middle.closest(".otk-turn-path-milestone")!;
         const belowRow = below.querySelector(".otk-turn-path-row")!;
         return {
@@ -1271,7 +1506,11 @@ test(
           middleBeforeDisplay: getComputedStyle(middlePin, "::before").display,
           middleAfterDisplay: getComputedStyle(middlePin, "::after").display,
           belowBeforeDisplay: getComputedStyle(belowPin, "::before").display,
-          gapAbove: middleRect.top - aboveRect.bottom,
+          gapAbove: Math.max(
+            ...incoming.slice(1).map((rect, i) =>
+              Math.abs(rect.top - incoming[i].bottom)
+            ),
+          ),
           gapBelow: belowRect.top - middleRect.bottom,
           aboveCenterX: aboveMark.left + aboveMark.width / 2,
           middleCenterX: middleMark.left + middleMark.width / 2,
@@ -1372,6 +1611,7 @@ test(
     expect(Math.abs(finishGap.gapAbove)).toBeLessThanOrEqual(1);
     expect(Math.abs(finishGap.gapBelow)).toBeLessThanOrEqual(1);
 
+    socket.release();
     // 4. Initial mount proof: Turn 1 -> permission shield -> Turn 2 already present on first paint.
     const session2 = await state.native<{ id: string }>("/session", "POST", {
       title: "Initial mount interval spine",

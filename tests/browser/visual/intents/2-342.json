@@ -1,0 +1,15 @@
+{
+  "issue": "2.342",
+  "frames": {
+    "recovered-retry@600": {
+      "reply-footer": {
+        "expect": "The reply rail connects to the two-step fold for the context record and system update."
+      }
+    },
+    "recovered-retry@1280": {
+      "reply-footer": {
+        "expect": "The reply rail connects to the two-step fold for the context record and system update."
+      }
+    }
+  }
+}
