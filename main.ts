@@ -73,6 +73,7 @@ import {
 } from "@otk/protocol";
 import type { SigningBroker } from "./core/features/signing-broker.ts";
 import type { TargetBroker } from "./core/features/target-broker.ts";
+import { resolveTargetSecret } from "./core/features/target-secrets.ts";
 import {
   installSigning,
   renderGitSigningWrapper,
@@ -82,6 +83,7 @@ import {
 import { installTargets, renderTargetsLaunchShim } from "@otk/targets";
 import { createLibvirtLocalProvider } from "@otk/target-libvirt-local";
 import { createSshTargetProvider } from "@otk/target-ssh";
+import { createProxmoxLxcProvider } from "@otk/target-proxmox-lxc";
 import {
   describeContainer,
   describeInstance,
@@ -744,6 +746,10 @@ export async function start(
         createSshTargetProvider(
           isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : undefined,
         ),
+        createProxmoxLxcProvider({
+          ...(isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : {}),
+          resolveSecret: resolveTargetSecret,
+        }),
       ],
       targetBroker(broker) {
         targetBroker = broker;
