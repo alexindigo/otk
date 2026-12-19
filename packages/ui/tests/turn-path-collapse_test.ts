@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
+import { silentTurnFoldLabel } from "../components/turn-path-collapse.ts";
 import type { ActivityGroup, TranscriptReply } from "@otk/client";
 import type { Part } from "@otk/protocol";
 import {
@@ -511,4 +512,9 @@ Deno.test("coalesced skill rows count each skill toward the fold threshold and b
   );
   assertEquals(turnPathStopCount(coalesced), 3);
   assertEquals(turnPathStopCount(tool), 1);
+});
+
+Deno.test("silentTurnFoldLabel formats accessible label for silent-turn folds", () => {
+  assertEquals(silentTurnFoldLabel(1), "1 silent turn");
+  assertEquals(silentTurnFoldLabel(4), "4 silent turns");
 });

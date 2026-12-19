@@ -322,3 +322,8 @@ export function projectSilentTurnFolds(
     unseenReplyKey: unseen,
   };
 }
+
+/** Accessible name and tooltip for a folded run of silent turns. */
+export function silentTurnFoldLabel(turns: number): string {
+  return countLabel(turns, "silent turn");
+}
