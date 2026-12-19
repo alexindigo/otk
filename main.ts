@@ -104,14 +104,18 @@ import {
 } from "./core/features/signing-broker.ts";
 import { defaultSigningScope } from "./core/features/signing-policy.ts";
 import type { TargetBroker } from "./core/features/target-broker.ts";
+import { resolveTargetSecret } from "./core/features/target-secrets.ts";
 import {
   installSigning,
   renderGitSigningWrapper,
   signingProcessOwner,
   signingWrapperVersion,
 } from "@otk/signing";
-import { installTargets, renderTargetsCliWrapper } from "@otk/targets";
+import { installTargets, renderTargetsLaunchShim } from "@otk/targets";
 import { createLibvirtLocalProvider } from "@otk/target-libvirt-local";
+import { createSshTargetProvider } from "@otk/target-ssh";
+import { createProxmoxLxcProvider } from "@otk/target-proxmox-lxc";
+import { createDigitalOceanProvider } from "@otk/target-digitalocean";
 import {
   describeContainer,
   describeInstance,
@@ -468,12 +472,13 @@ async function compose(
         },
       },
       targets: {
-        wrapper: renderTargetsCliWrapper(),
-        async open({ home }) {
-          const dir = await installTargets(home, signingUid);
+        wrapper: renderTargetsLaunchShim(),
+        async open({ home, control }) {
+          const directory = await installTargets(home, signingUid);
           return await targetBroker.open({
             scope,
-            socketPath: dir.socketPath,
+            directory,
+            stagingDir: control,
           });
         },
       },
@@ -1108,7 +1113,22 @@ async function compose(
         signingUid = await signingProcessOwner(cfg.state.path);
         await startHostSigning(broker, env.HOME, signingUid, diagnostic);
       },
-      targetProviders: [createLibvirtLocalProvider()],
+      targetProviders: [
+        createLibvirtLocalProvider(
+          isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : undefined,
+        ),
+        createSshTargetProvider(
+          isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : undefined,
+        ),
+        createProxmoxLxcProvider({
+          ...(isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : {}),
+          resolveSecret: resolveTargetSecret,
+        }),
+        createDigitalOceanProvider({
+          ...(isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : {}),
+          resolveSecret: resolveTargetSecret,
+        }),
+      ],
       targetBroker(broker) {
         targetBroker = broker;
       },

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { FormField } from "./forms.ts";
 import type { RequestMetadata } from "./request-metadata.ts";
 
 export type TargetScopeKind = "program" | "project" | "other";
+
+export type TargetMode = "static" | "pool";
 
 export interface TargetScope {
   kind: TargetScopeKind;
@@ -29,10 +32,20 @@ export interface TargetCapabilitiesView {
   };
 }
 
+export interface TargetProviderDescriptor {
+  readonly kind: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly modes: readonly TargetMode[];
+  readonly fields: readonly FormField[];
+  readonly supportedCapabilities: TargetCapabilitiesView;
+}
+
 export interface ComputeTargetSummary {
   id: string;
   label: string;
   provider: string;
+  mode?: TargetMode;
   config: Record<string, unknown>;
   capabilities: TargetCapabilitiesView;
   revision: number;
@@ -48,10 +61,26 @@ export interface TargetScopeGrantEntry {
   grantedAt: number;
 }
 
+export type TargetForkState = "creating" | "ready" | "destroying" | "failed";
+
+export interface TargetForkSummary {
+  id: string;
+  poolID: string;
+  provider: string;
+  state: TargetForkState;
+  ownerScope: TargetScope;
+  label: string;
+  ttlExpiresAt: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface TargetsSnapshot {
   revision: number;
   targets: ComputeTargetSummary[];
   grants: TargetScopeGrantEntry[];
+  providers?: readonly TargetProviderDescriptor[];
+  forks?: readonly TargetForkSummary[];
 }
 
 export interface TargetsFrame extends TargetsSnapshot {
@@ -62,6 +91,7 @@ export interface TargetUpsertInput {
   id: string;
   label: string;
   provider: string;
+  mode?: TargetMode;
   config: Record<string, unknown>;
   capabilities?: TargetCapabilitiesView;
 }
@@ -92,10 +122,15 @@ export interface TargetsRpcMethods {
     params: TargetGrantInput;
     result: { revision: number };
   };
+  "targets.fork.destroy": {
+    params: { id: string };
+    result: { revision: number };
+  };
 }
 
 export interface TargetsRequestReceipts {
   "targets-changed": true;
+  "target-upserted": ComputeTargetSummary;
 }
 
 export const targetsRequestMetadata: Readonly<
@@ -106,4 +141,8 @@ export const targetsRequestMetadata: Readonly<
   "targets.remove": { kind: "mutation", pending: "Removing compute target" },
   "targets.grant": { kind: "mutation", pending: "Granting target access" },
   "targets.revoke": { kind: "mutation", pending: "Revoking target access" },
+  "targets.fork.destroy": {
+    kind: "mutation",
+    pending: "Destroying target fork",
+  },
 };

@@ -610,6 +610,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "targets.remove",
     "targets.grant",
     "targets.revoke",
+    "targets.fork.destroy",
   ];
   // These are speculative/acquisition-only, not the result of a user control.
   const background = new Set([
@@ -671,7 +672,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     assertEquals(counts, {
       read: 58,
       native: 34,
-      local: 48,
+      local: 49,
       "prepared-local": 13,
       lease: 3,
     });
