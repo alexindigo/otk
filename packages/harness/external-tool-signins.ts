@@ -24,6 +24,23 @@ interface Entry {
   signingOut?: Promise<void>;
 }
 
+export function raceAbort<T>(
+  work: Promise<T>,
+  signal: AbortSignal,
+): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  let onAbort: (() => void) | undefined;
+  return Promise.race([
+    work,
+    new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    }),
+  ]).finally(() => {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  });
+}
+
 export class ExternalToolSignIns {
   #entries = new Map<string, Entry>();
   #lifetime = new AbortController();
@@ -113,13 +130,12 @@ export class ExternalToolSignIns {
       }
       active.throwIfAborted();
       if (!current()) throw new Error("This tool is no longer available here.");
+    }).finally(() => {
+      if (entry.signingOut === pending) entry.signingOut = undefined;
     });
     entry.signingOut = pending;
-    try {
-      await pending;
-    } finally {
-      if (entry.signingOut === pending) entry.signingOut = undefined;
-    }
+    pending.catch(() => {});
+    await raceAbort(pending, active);
   }
 
   refresh(id: string): Promise<void> | undefined {
