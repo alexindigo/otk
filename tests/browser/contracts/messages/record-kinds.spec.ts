@@ -18,16 +18,19 @@ test(
     await openSession(state, page, "tstv1-otk");
     const interval = page.locator("[data-background-interval]");
     await expect(interval).toHaveCount(1);
-    await interval.locator(".otk-record-group-toggle").first().click();
-    await expect(interval.locator(".otk-native-record")).toHaveCount(0);
+    await interval.getByRole("button", { name: "3 steps", exact: true })
+      .click();
+    const stops = interval.locator("[data-turn-path-members]");
+    const steps = interval.locator(
+      '[data-turn-path-members~="context-0"], [data-turn-path-members~="context-1"]',
+    );
+    const snapshot = interval.locator('[data-turn-path-members~="context-2"]');
+    await expect(stops).toHaveCount(0);
     await interval.locator('[data-record-kind="stepMarkers"]').click();
-    await expect(interval.locator('[data-native-record^="opencode-v1/step-"]'))
-      .toHaveCount(2);
-    await expect(
-      interval.locator('[data-native-record="opencode-v1/snapshot"]'),
-    ).toHaveCount(0);
+    await expect(steps).toHaveCount(2);
+    await expect(snapshot).toHaveCount(0);
     await interval.locator('[data-record-kind="snapshots"]').click();
-    await expect(interval.locator(".otk-native-record")).toHaveCount(3);
+    await expect(stops).toHaveCount(3);
   },
 );
 

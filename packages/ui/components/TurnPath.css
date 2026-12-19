@@ -27,6 +27,7 @@
 .otk-turn-path-row.is-permission-pending,
 .otk-turn-path-row.is-error,
 .otk-turn-path-row.is-finish,
+.otk-turn-path-row.is-event,
 .otk-turn-path-row.is-end {
   --turn-path-bead-size: var(--control-size);
 }
@@ -311,6 +312,19 @@
 button:is(:hover, :focus-visible) .otk-turn-path-fold-sign {
   color: var(--otk-accent-text);
 }
-.otk-turn-path-mark.is-inline:not(.is-error, .is-finish) {
+.otk-turn-path-mark.is-inline:not(.is-error, .is-finish, .is-event) {
   background: transparent;
+}
+.otk-turn-path-mark.is-event {
+  background: var(--otk-fg-3);
+}
+.otk-turn-path-row.is-event .otk-turn-path-chip-text {
+  color: var(--otk-fg-2);
+}
+.otk-turn-path-row.is-event .otk-turn-path-note-text {
+  white-space: pre-line;
+}
+.otk-turn-path-record-details {
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }

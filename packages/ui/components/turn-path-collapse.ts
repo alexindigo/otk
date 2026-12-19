@@ -23,6 +23,7 @@ const badgeKinds = [
   ["tool", "tool stop"],
   ["error", "error"],
   ["finish", "milestone"],
+  ["event", "event"],
 ] as const;
 type BadgeKind = typeof badgeKinds[number][0];
 
@@ -39,10 +40,11 @@ export function turnPathStopCount(
 }
 
 export function aggregateTurnPathBadges(
-  stops: Iterable<Pick<TurnPathStop, "kind" | "skills">>,
+  stops: Iterable<Pick<TurnPathStop, "kind" | "skills" | "completion">>,
 ): TurnPathBadge[] {
   const counts = new Map<TurnPathStop["kind"], number>();
   for (const stop of stops) {
+    if (stop.completion) continue;
     counts.set(
       stop.kind,
       (counts.get(stop.kind) ?? 0) + turnPathStopCount(stop),
@@ -67,12 +69,16 @@ export function shouldCompactTurnSteps(input: {
 }
 
 export function summarizeTurnStepStops(
-  stops: readonly Pick<TurnPathStop, "kind" | "skills" | "durationMs">[],
+  stops: readonly Pick<
+    TurnPathStop,
+    "kind" | "skills" | "durationMs" | "completion"
+  >[],
 ) {
+  const steps = stops.filter((stop) => !stop.completion);
   return {
-    count: stops.reduce((count, stop) => count + turnPathStopCount(stop), 0),
-    durationMs: sumKnown(stops.map((stop) => stop.durationMs)),
-    badges: aggregateTurnPathBadges(stops),
+    count: steps.reduce((count, stop) => count + turnPathStopCount(stop), 0),
+    durationMs: sumKnown(steps.map((stop) => stop.durationMs)),
+    badges: aggregateTurnPathBadges(steps),
   };
 }
 
@@ -108,11 +114,12 @@ export function isCollapsibleSilentTurn(
 export function isFoldableIntervalRow(
   group: ActivityGroup,
   replies: Readonly<Record<string, TranscriptReply>>,
-  stops = projectIntervalStops(group, replies),
+  stops: readonly TurnPathStop[] = projectIntervalStops(group, replies),
 ): boolean {
   return !group.breakouts?.length && stops.length > 0 &&
     stops.every(({ kind }) =>
-      kind === "permission-allowed" || kind === "finish"
+      kind === "permission-allowed" || kind === "finish" ||
+      kind === "skill" || kind === "event"
     ) &&
     group.members.every((key) => replies[key] && !replies[key].pending);
 }

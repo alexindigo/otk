@@ -13,9 +13,11 @@ test.describe("V1 records", () => {
     await expect(
       page.locator('[data-message="queued-prompt"] .otk-user-bubble'),
     ).toHaveText("Queued next prompt");
-    const progress = page.locator(
-      '[data-message="running-record"] .otk-response-progress',
-    );
+    const recordSelector = '[data-turn-path-members~="running-record"]';
+    const record = page.locator(recordSelector);
+    const progress = record.getByRole("status", {
+      name: "Response in progress",
+    });
     await expect(progress).toBeVisible();
     await expect(page.locator(".otk-response-progress")).toHaveCount(1);
     await page.reload();
@@ -33,10 +35,8 @@ test.describe("V1 records", () => {
     await expect(page.locator(".otk-response-progress")).toHaveCount(0);
     await page.reload();
     // Settled records rejoin the interval; inspect through its reveal owner.
-    await revealAcquired(page, '[data-message="running-record"]');
-    await expect(page.locator('[data-message="running-record"]')).toContainText(
-      "Native work finished",
-    );
+    await revealAcquired(page, recordSelector);
+    await expect(record).toContainText("Native work finished");
     await expect(page.locator(".otk-response-progress")).toHaveCount(0);
     await expect(
       page.locator('[data-message="queued-prompt"] .otk-user-bubble'),
@@ -47,20 +47,14 @@ test.describe("V1 records", () => {
   }, async ({ isolatedState: state, page }) => {
     await page.setViewportSize({ width: 1280, height: 1000 });
     await openSession(state, page, "tstv1-otk");
-    // Eligible singleton records retain the same public span/fold hierarchy.
-    const openRecords = async () => {
-      const closed = page.locator(
-        '.otk-record-group-toggle[aria-expanded="false"]',
-      );
-      while (await closed.count()) await closed.first().click();
-    };
-    await openRecords();
-    await revealAcquired(page, '[data-message="context"]');
-    const standalone = page.locator('[data-message="context"]');
-    await expect(standalone).toHaveAttribute("data-role", "context");
+    const standaloneSelector = '[data-turn-path-members~="context"]';
+    await revealAcquired(page, standaloneSelector);
+    const standalone = page.locator(standaloneSelector);
+    await expect(standalone).toHaveAttribute("data-turn-path-kind", "event");
     await expect(standalone.locator(".otk-user-bubble")).toHaveCount(0);
-    await expect(standalone.getByRole("button", { name: "Outgoing context" }))
-      .toHaveAttribute("aria-expanded", "false");
+    const standaloneChip = standalone.locator(".otk-turn-path-chip");
+    await expect(standaloneChip).toContainText("Outgoing context");
+    await expect(standaloneChip).toHaveAttribute("aria-expanded", "false");
     const prompt = page.locator('[data-message="prompt"]');
     await expect(prompt).toHaveAttribute("data-role", "user");
     await expect(prompt.locator(".otk-user-bubble")).toContainText(
@@ -71,9 +65,12 @@ test.describe("V1 records", () => {
     await prompt.getByRole("button", { name: "Outgoing context" }).click();
     await expect(prompt.locator("strong")).toHaveText("Attached context");
     await expect(prompt.locator("footer")).toHaveCount(1);
-    const failed = page.locator('[data-message="task-notice"]');
-    await expect(failed.locator(".otk-native-record")).toHaveClass(/is-error/);
-    await failed.getByRole("button", { name: /Helper failed/ }).click();
+    const failed = page.locator('[data-turn-path-members~="task-notice"]');
+    await expect(failed).toHaveAttribute("data-turn-path-kind", "error");
+    await expect(failed).toHaveClass(/is-error/);
+    await failed.locator(".otk-turn-path-chip").filter({
+      hasText: /Helper failed/,
+    }).click();
     await expect(failed.locator(".otk-failure-reason")).toHaveText(
       "The usage limit has been reached",
     );
@@ -91,27 +88,32 @@ test.describe("V1 records", () => {
       "data-role",
       "context",
     );
-    await revealAcquired(page, '[data-message="permission:retained"]');
-    await expect(page.locator('[data-message="permission:retained"]'))
+    const permissionSelector =
+      '[data-turn-path-members~="permission:retained"]';
+    const questionSelector = '[data-turn-path-members~="question:retained"]';
+    await revealAcquired(page, permissionSelector);
+    const permission = page.locator(permissionSelector);
+    await expect(permission)
       .toContainText("Permission rejected");
-    await revealAcquired(page, '[data-message="question:retained"]');
-    await expect(page.locator('[data-message="question:retained"]'))
+    await revealAcquired(page, questionSelector);
+    const question = page.locator(questionSelector);
+    await expect(question)
       .toContainText("Question cancelled");
-    const permission = page.locator('[data-message="permission:retained"]');
-    const question = page.locator('[data-message="question:retained"]');
+    await expect(permission).toHaveClass(/is-(error|permission-rejected)/);
+    await expect(question).toHaveAttribute("data-turn-path-kind", "error");
     await expect(
-      permission.locator(".otk-failure-main-reason .otk-failure-reason"),
+      permission.locator(".otk-turn-path-chip-text"),
     ).toHaveText(
-      "bash: git status --short",
+      "Permission rejected · bash: git status --short",
     );
     await expect(
-      question.locator(".otk-failure-main-reason .otk-failure-reason"),
+      question.locator(".otk-turn-path-chip-text"),
     ).toHaveText(
-      "Verification: Run the focused checks?",
+      "Question cancelled · Verification: Run the focused checks?",
     );
-    await expect(page.locator('[data-message="retry:retained"]')).toHaveCount(
-      0,
-    );
+    await expect(page.locator(
+      '[data-message="retry:retained"], [data-turn-path-members~="retry:retained"]',
+    )).toHaveCount(0);
     const work = await openWork(page.locator('[data-message="reply"]'));
     const retry = work.getByRole("group", { name: "Run attempts" });
     await expect(retry).toContainText("Free usage exceeded");
@@ -131,9 +133,8 @@ test.describe("V1 records", () => {
       retry.locator(".otk-tool-body > p").filter({ hasText: /^Retry 1$/ }),
     ).toHaveCount(0);
     await page.reload();
-    await openRecords();
-    await revealAcquired(page, '[data-message="context"]');
-    await expect(standalone).toHaveAttribute("data-role", "context");
+    await revealAcquired(page, standaloneSelector);
+    await expect(standalone).toHaveAttribute("data-turn-path-kind", "event");
     await expect(prompt.locator(".otk-user-bubble")).toContainText(
       "Please investigate",
     );
@@ -150,12 +151,14 @@ test.describe("V1 records", () => {
       question: /Question cancelled/,
     };
     const notice = async (kind: keyof typeof titles) => {
-      const selector = `[data-message="${kind}:retained"]`;
+      const selector = `[data-turn-path-members~="${kind}:retained"]`;
       await revealAcquired(page, selector);
       const row = page.locator(selector);
       await expect(row).toBeInViewport();
       return {
-        heading: row.getByRole("button", { name: titles[kind] }),
+        heading: row.locator(".otk-turn-path-chip").filter({
+          hasText: titles[kind],
+        }),
         source: row.getByRole("button", { name: "Source", exact: true }),
         preview: row.locator(".otk-native-preview"),
       };
@@ -215,7 +218,8 @@ test.describe("V2 records", () => {
   }, async ({ isolatedState: state, page }, info) => {
     await page.setViewportSize({ width: 1280, height: 1600 });
     await openSession(state, page, "tstv1-otk");
-    const idle = page.locator('[data-native-record="opencode-v2/idle"]');
+    const idle = page.locator('[data-turn-path-members~="msg_idle"]');
+    await expect(idle).toHaveAttribute("data-turn-path-kind", "error");
     await expect(idle).toHaveClass(/is-error/);
     await expect(idle).toContainText("The usage limit has been reached");
     await revealAcquired(
@@ -269,33 +273,30 @@ test.describe("V2 records", () => {
     async ({ isolatedState: state, page }) => {
       await page.setViewportSize({ width: 1280, height: 1600 });
       await openSession(state, page, "tstv1-otk");
-      const system = page.locator('[data-native-record="opencode-v2/system"]');
-      await revealAcquired(page, '[data-native-record="opencode-v2/system"]');
+      const systemSelector = '[data-turn-path-members~="msg_system"]';
+      const system = page.locator(systemSelector);
+      await revealAcquired(page, systemSelector);
       await expect(system).toContainText("System");
       await expect(system).toContainText("Instructions updated: codemode");
-      const failed = page.locator(
-        '[data-native-record="opencode-v2/synthetic"]',
-      )
-        .filter({
-          has: page.locator(".otk-entity-pill", { hasText: "Junior" }),
-        })
-        .filter({ has: page.getByText("failed", { exact: true }) });
+      const failed = page.locator('[data-turn-path-members~="msg_failed"]');
+      await expect(failed).toHaveClass(/is-error/);
+      await expect(failed.getByRole("img", { name: "Failed" })).toBeVisible();
+      await failed.locator(".otk-turn-path-chip").click();
       await expect(
         failed.getByRole("button", {
           name: "Junior details",
           exact: true,
         }),
       ).toHaveText("Junior");
-      await expect(failed.getByText("failed", { exact: true })).toBeVisible();
-      await expect(failed).toHaveClass(/is-error/);
-      await expect(failed.getByRole("img", { name: "Failed" })).toBeVisible();
+      await expect(failed.locator(".otk-turn-path-chip-text")).toContainText(
+        "Junior failed",
+      );
       await expect(
         failed.getByRole("button", {
           name: /^Open helper session(?:$|:)/,
         }),
       )
         .toBeVisible();
-      await failed.locator(".otk-tool-toggle").click();
       await expect(failed.getByRole("img", { name: "Failed" }).locator("svg"))
         .toHaveCSS("transform", "none");
       await expect(failed).toContainText("The usage limit has been reached");
@@ -349,17 +350,14 @@ test.describe("V2 records", () => {
           '[data-message="msg_parent"] .otk-reply-end [role="alert"]',
         ),
       ).toHaveCount(0);
-      await expect(page.locator('[data-native-record="opencode-v2/idle"]'))
+      await expect(page.locator('[data-turn-path-members~="msg_idle"]'))
         .toContainText("The usage limit has been reached");
-      await expect(page.locator('[data-native-record="opencode-v2/shell"]'))
+      await expect(page.locator('[data-turn-path-members~="msg_shell"]'))
         .toContainText("Exited with code 7");
-      await revealAcquired(
-        page,
-        '[data-native-record="opencode-v2/request-outcome"]',
-      );
-      await expect(
-        page.locator('[data-native-record="opencode-v2/request-outcome"]'),
-      ).toContainText("Question cancelled");
+      const outcomeSelector = '[data-turn-path-members~="request:frm_fixture"]';
+      const outcome = page.locator(outcomeSelector);
+      await revealAcquired(page, outcomeSelector);
+      await expect(outcome).toContainText("Question cancelled");
       const result = page.locator('.otk-messages [data-role="assistant"]')
         .filter({
           has: page.getByRole("button", {
@@ -392,13 +390,8 @@ test.describe("V2 records", () => {
       await expect(execute).toBeVisible();
       await page.reload();
       await expect(failed).toBeVisible();
-      await revealAcquired(
-        page,
-        '[data-native-record="opencode-v2/request-outcome"]',
-      );
-      await expect(
-        page.locator('[data-native-record="opencode-v2/request-outcome"]'),
-      ).toBeVisible();
+      await revealAcquired(page, outcomeSelector);
+      await expect(outcome).toBeVisible();
     },
   );
 });
