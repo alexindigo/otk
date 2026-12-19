@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import type { ProjectSeed } from "@otk/harness";
+import { type ProjectSeed, runServingTurn } from "@otk/harness";
 import {
   longestMatchingRoot,
   ProjectIdentity,
@@ -195,4 +195,39 @@ Deno.test("concurrent seedNative calls serialize cleanly without restarting each
   assertEquals(summaries.values.has("/alpha/0"), true);
   assertEquals(summaries.values.has("/beta/0"), true);
   assertEquals(summaries.values.has("/gamma/0"), false);
+});
+
+Deno.test("native seed installation gives other serving work a turn between slices", async function seedNativeYields() {
+  const summaries = new ProjectSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    () => {},
+  );
+  const seeds: ProjectSeed[] = Array.from({ length: 512 }, (_, i) => ({
+    directory: `/seed/${i}`,
+    hasSessions: true,
+    sessionCount: 1,
+    lastActivity: 10,
+    authority: "current",
+  }));
+  const events: string[] = [];
+  let intervening: Promise<void> | undefined;
+  await summaries.seedNative(
+    seeds,
+    "",
+    () => true,
+    () => events.push("hierarchy"),
+    (name) => {
+      if (name !== "index:seed-install-end") return;
+      events.push("slice");
+      intervening ??= runServingTurn(() => {
+        events.push("other work");
+      });
+    },
+  );
+  events.push("complete");
+  await intervening;
+
+  assertEquals(events.slice(0, 3), ["slice", "other work", "slice"]);
+  assertEquals(events.slice(-2), ["hierarchy", "complete"]);
+  assertEquals(summaries.values.size, seeds.length);
 });

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertObjectMatch } from "@std/assert";
 import type { NativeProjectListResult } from "@otk/contract";
-import type { ProjectSeed } from "@otk/harness";
+import { type ProjectSeed, runServingTurn } from "@otk/harness";
 import { IndexStore } from "../../../../core/index/store.ts";
 import { ProjectSummaries } from "../../../../core/index/project-summaries.ts";
 import { createReportBridge } from "../../../../core/reports/bridge.ts";
@@ -297,4 +297,49 @@ Deno.test("unchanged seedNative batch skips dirty leaf republishing and prepares
     true,
     `expected <= 2 prepare slices for unchanged batch, got ${prepareSlices}`,
   );
+});
+
+Deno.test("native seed cancellation between install slices stops before hierarchy publication", async function testCancelSeedInstall() {
+  const seeds: ProjectSeed[] = Array.from({ length: 512 }, (_, i) => ({
+    directory: `/cancelled/${i}`,
+    hasSessions: true,
+    sessionCount: 1,
+    lastActivity: 10,
+    authority: "current",
+  }));
+  for (const retire of ["cancel", "evict"] as const) {
+    const { summaries } = reportedProjects();
+    const instance = summaries.identity.legacyInstance;
+    const events: string[] = [];
+    let current = true;
+    let cancellation: Promise<void> | undefined;
+    summaries.seed(seeds.map((seed) => ({ ...seed, lastActivity: 5 })));
+    await summaries.seedNative(
+      seeds,
+      instance,
+      () => current,
+      () => events.push("hierarchy"),
+      (name) => {
+        if (name !== "index:seed-install-end") return;
+        events.push("slice");
+        cancellation ??= runServingTurn(() => {
+          events.push(retire);
+          if (retire === "evict") summaries.evictInstance(instance);
+          else current = false;
+        });
+      },
+    );
+    await cancellation;
+    assertEquals(events, ["slice", retire]);
+    assertEquals(
+      [...summaries.values.values()].map((row) => row.lastActivity),
+      retire === "evict" ? [] : seeds.map(() => 5),
+    );
+
+    await summaries.seedNative(seeds, instance, () => true, () => {});
+    assertEquals(
+      [...summaries.values.values()].map((row) => row.lastActivity),
+      seeds.map(() => 10),
+    );
+  }
 });
