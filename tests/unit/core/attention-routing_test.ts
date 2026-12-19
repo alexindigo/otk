@@ -34,6 +34,7 @@ Deno.test("WP5 cross-project attention retains only request identities for share
     snapshotEntries: () => [entry],
     observe: () => () => {},
     observeRemoval: () => () => {},
+    observeDeparture: () => () => {},
     getMetadata: () => entry,
     ancestors: () => ancestors,
   } as unknown as IndexStore, () => false);
