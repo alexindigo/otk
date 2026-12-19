@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type * as Contract from "@otk/contract";
 import { HarnessError } from "@otk/harness";
+import { normalizeProviderAccount } from "@otk/protocol";
 import type * as Legacy from "@otk/protocol";
 import { directoryWorkspace, omitUndefined } from "./capability-data.ts";
 import { formField } from "./hosted-forms.ts";
@@ -41,6 +42,7 @@ function providerMethod(
       fields,
       source: source && omitUndefined({
         ...source,
+        account: normalizeProviderAccount(source.account),
         signIn: advertisedSignIn,
         signOut: advertisedSignOut,
         state: state === "checking"
@@ -88,6 +90,7 @@ function providerConnection(
         method,
         recordedMethod,
         needsAuth,
+        account: normalizeProviderAccount(fact.account),
       }),
     ];
   }

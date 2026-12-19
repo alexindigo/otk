@@ -4957,9 +4957,17 @@ Deno.test("hostedProviders allows external terminal sign-in for registered tool 
               signIn: true,
               signOut: true,
               toolID: "fixture-tool",
+              account: { email: " user@example.test ", org: "\u0000bad" },
             },
           }],
-          connections: [],
+          connections: [{
+            kind: "credential" as const,
+            id: "test-connection",
+            label: "Fixture account",
+            method: "oauth",
+            needsAuth: false,
+            account: { plan: " Pro ", token: "private" },
+          }],
         }],
       });
     },
@@ -4984,6 +4992,10 @@ Deno.test("hostedProviders allows external terminal sign-in for registered tool 
     assert(method.kind === "external");
     assertEquals(method.source?.signIn, undefined);
     assertEquals(method.source?.signOut, undefined);
+    assertEquals(method.source?.account, { email: "user@example.test" });
+    const [connection] = listed[0].connections;
+    assert(connection.kind === "credential");
+    assertEquals(connection.account, { plan: "Pro" });
   } finally {
     await withoutTools.harness.core.stop();
   }

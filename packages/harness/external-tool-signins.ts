@@ -1,18 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type {
-  ExternalProviderSource,
-  ExternalToolRow,
-  SignInPromptRecognizer,
-  SignInTerminalLaunch,
+import {
+  type ExternalProviderSource,
+  type ExternalToolRow,
+  normalizeProviderAccount,
+  type ProviderAccountIdentity,
+  type SignInPromptRecognizer,
+  type SignInTerminalLaunch,
 } from "@otk/protocol";
 
 export type ToolEvidence = "signed-in" | "signed-out" | "unavailable";
+export type ToolProbeResult = {
+  state: ToolEvidence;
+  account?: ProviderAccountIdentity;
+};
 export interface ExternalToolRegistration {
   id: string;
   name: string;
   description: string;
   standalone?: boolean;
-  probe(signal: AbortSignal): Promise<ToolEvidence>;
+  probe(signal: AbortSignal): Promise<ToolEvidence | ToolProbeResult>;
   launch?(): SignInTerminalLaunch | undefined;
   recognize?: SignInPromptRecognizer;
   signOut?(signal: AbortSignal): Promise<void>;
@@ -21,6 +27,7 @@ export interface ExternalToolRegistration {
 interface Entry {
   state: ExternalProviderSource["state"];
   lastGood?: "signed-in" | "signed-out";
+  account?: ProviderAccountIdentity;
   checkedAt?: number;
   pending?: Promise<void>;
   signingOut?: Promise<void>;
@@ -43,6 +50,15 @@ export function canLaunchSignIn(entry: {
   return !entry.signingOut && !entry.signingIn &&
     (entry.state === "signed-out" ||
       (entry.state === "checking" && entry.lastGood === "signed-out"));
+}
+
+function accountEqual(
+  previous: ProviderAccountIdentity | undefined,
+  current: ProviderAccountIdentity | undefined,
+): boolean {
+  return previous?.email === current?.email &&
+    previous?.plan === current?.plan &&
+    previous?.org === current?.org;
 }
 
 export class ExternalToolSignIns {
@@ -90,6 +106,7 @@ export class ExternalToolSignIns {
       description: tool.description,
       state: entry.state,
       ...(entry.lastGood ? { lastGood: entry.lastGood } : {}),
+      ...(entry.account ? { account: entry.account } : {}),
       ...(tool.launch ? { signIn: true } : {}),
       ...(tool.signOut ? { signOut: true } : {}),
     };
@@ -242,28 +259,34 @@ export class ExternalToolSignIns {
     const generation = this.#generation;
     const prevState = entry.state;
     const prevLastGood = entry.lastGood;
+    const prevAccount = entry.account;
     const publishChecking = shouldPublishCheckingOnRefresh(entry);
     const notifyChecking = publishChecking && prevState !== "checking";
     if (publishChecking) entry.state = "checking";
     const settle = async () => {
-      let state: ToolEvidence = "unavailable";
+      let result: ToolProbeResult = { state: "unavailable" };
       try {
-        state = await tool.probe(
+        const probe = await tool.probe(
           AbortSignal.any([lifetime, AbortSignal.timeout(this.probeTimeoutMs)]),
         );
+        result = typeof probe === "string" ? { state: probe } : probe;
       } catch {
         /* Status is unknown; raw diagnostics may contain credentials. */
       }
       if (lifetime.aborted || generation !== this.generation()) return;
-      entry.state = state;
+      entry.state = result.state;
       if (entry.state === "signed-in" || entry.state === "signed-out") {
         entry.lastGood = entry.state;
+        entry.account = entry.state === "signed-in"
+          ? normalizeProviderAccount(result.account)
+          : undefined;
       }
       entry.checkedAt = Date.now();
       entry.pending = undefined;
       if (
         notifyChecking || entry.state !== prevState ||
-        entry.lastGood !== prevLastGood
+        entry.lastGood !== prevLastGood ||
+        !accountEqual(prevAccount, entry.account)
       ) {
         this.changed();
       }

@@ -6,6 +6,35 @@ import type { AgentOption } from "./rpc.ts";
 import type { ModelCatalog } from "./models.ts";
 import type { SignInTerminal, SignInTerminalLaunch } from "./terminals.ts";
 
+export interface ProviderAccountIdentity {
+  email?: string;
+  plan?: string;
+  org?: string;
+}
+
+function accountField(value: unknown): string | undefined {
+  // deno-lint-ignore no-control-regex -- Display metadata excludes ASCII controls.
+  if (typeof value !== "string" || /[\x00-\x1f\x7f]/.test(value)) return;
+  return value.trim().slice(0, 256) || undefined;
+}
+
+export function normalizeProviderAccount(
+  raw: unknown,
+): ProviderAccountIdentity | undefined {
+  if (typeof raw !== "object" || raw === null) return;
+  const prototype = Object.getPrototypeOf(raw);
+  if (prototype !== Object.prototype && prototype !== null) return;
+  const fields = raw as Record<string, unknown>;
+  const account: ProviderAccountIdentity = {};
+  for (const field of ["email", "plan", "org"] as const) {
+    const text = accountField(
+      Object.hasOwn(fields, field) ? fields[field] : undefined,
+    );
+    if (text) account[field] = text;
+  }
+  return Object.keys(account).length ? account : undefined;
+}
+
 export interface ExternalProviderSource {
   description: string;
   state:
@@ -19,6 +48,7 @@ export interface ExternalProviderSource {
   reason?: string;
   signIn?: boolean;
   signOut?: boolean;
+  account?: ProviderAccountIdentity;
 }
 
 export interface ExternalToolRow {
@@ -85,6 +115,7 @@ export type ProviderConnection =
     method: string;
     recordedMethod?: string;
     needsAuth: boolean;
+    account?: ProviderAccountIdentity;
   }
   | { kind: "environment"; label: string; needsAuth: boolean };
 export interface ProviderIntegration {

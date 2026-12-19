@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
+import { DatabaseSync } from "node:sqlite";
 import type { OpenCodeClient } from "@opencode/client";
 import type { ProviderStartInput } from "@otk/contract";
 import { V2Client } from "../client.ts";
@@ -11,6 +12,174 @@ import {
   reconciledExternalLabel,
   V2Providers,
 } from "../providers.ts";
+import { tempDir, test } from "../../../tests/support/resources.ts";
+
+function testToken(payload: Record<string, unknown>) {
+  const bytes = new TextEncoder().encode(JSON.stringify(payload));
+  return `fixture.${
+    btoa(String.fromCharCode(...bytes)).replaceAll("+", "-")
+      .replaceAll("/", "_").replace(/=+$/, "")
+  }.fixture`;
+}
+
+Deno.test("account identity from JWTs allows only bounded display claims", async () => {
+  const { jwtAccountIdentity } = await import("../credential-identity.ts");
+  assertEquals(
+    jwtAccountIdentity(testToken({
+      "https://api.openai.com/profile": { email: " zoë@example.test " },
+      "https://api.openai.com/auth": {
+        chatgpt_plan_type: " Pro ",
+        chatgpt_account_id: "private",
+      },
+      token: "private",
+      org: "Unapproved",
+    })),
+    { email: "zoë@example.test", plan: "Pro" },
+  );
+  assertEquals(
+    jwtAccountIdentity(testToken({
+      email: "plain@example.test",
+      "https://api.openai.com/profile": { email: "other@example.test" },
+      preferred_username: "third@example.test",
+    })),
+    { email: "plain@example.test" },
+  );
+  assertEquals(
+    jwtAccountIdentity(testToken({
+      "https://api.openai.com/profile": ["ignored"],
+      "https://api.openai.com/auth": { chatgpt_plan_type: "\u0000bad" },
+      preferred_username: "person@example.test",
+    })),
+    { email: "person@example.test" },
+  );
+  assertEquals(
+    jwtAccountIdentity(testToken({
+      "https://api.openai.com/auth": { chatgpt_plan_type: "x".repeat(300) },
+    })),
+    { plan: "x".repeat(256) },
+  );
+  for (
+    const token of [
+      "opaque",
+      "fixture._w.fixture",
+      testToken({ preferred_username: "user" }),
+      testToken({ email: " ", access_token: "private" }),
+    ]
+  ) {
+    assertEquals(jwtAccountIdentity(token), undefined);
+  }
+});
+
+test("account identity reads only OAuth access claims from the local credential table", async () => {
+  const { readNativeCredentialIdentities } = await import(
+    "../credential-identity.ts"
+  );
+  const root = await tempDir("v2-display-identity-");
+  const path = root + "/credentials.db";
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("CREATE TABLE credential(id TEXT PRIMARY KEY, value TEXT)");
+    const insert = db.prepare("INSERT INTO credential VALUES (?, ?)");
+    const access = testToken({ email: "user@example.test" });
+    insert.run("browser", JSON.stringify({ type: "oauth", access }));
+    insert.run("key", JSON.stringify({ type: "api", access }));
+    insert.run("opaque", JSON.stringify({ type: "oauth", access: "private" }));
+    insert.run("refresh", JSON.stringify({ type: "oauth", refresh: access }));
+    const source = {
+      path,
+      files: {
+        local: ({ path }: { path: string }) => Promise.resolve({ path }),
+        shared: () => Promise.resolve({}),
+      },
+    };
+    const signal = new AbortController().signal;
+    assertEquals(
+      await readNativeCredentialIdentities(source, signal),
+      new Map([
+        ["browser", { email: "user@example.test" }],
+      ]),
+    );
+    db.exec("DROP TABLE credential");
+    assertEquals(
+      await readNativeCredentialIdentities(source, signal),
+      undefined,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("account identity last-good evidence is scoped to the native client generation", async () => {
+  const service = {
+    endpoint: { url: "http://127.0.0.1:1" },
+  } as DiscoveredService;
+  const externalAccount = { email: "external@example.test" };
+  const fetcher: typeof fetch = (input, init) => {
+    const { pathname } = new URL(new Request(input, init).url);
+    if (pathname === "/api/mcp") {
+      return Promise.resolve(Response.json({ data: [] }));
+    }
+    assertEquals(pathname, "/api/integration");
+    return Promise.resolve(Response.json({
+      data: [{
+        id: "fixture",
+        name: "Fixture",
+        methods: [],
+        connections: [
+          {
+            type: "credential",
+            id: "oauth",
+            label: "Default",
+            method: "oauth",
+          },
+          { type: "credential", id: "key", label: "Other", method: "key" },
+        ],
+      }, {
+        id: "claude-agent",
+        name: "Tool",
+        methods: [claudeMethod],
+        connections: [externalCredential("external", "Tool")],
+      }],
+    }));
+  };
+  const client = () =>
+    new V2Client(service, 1000, new AbortController().signal, fetcher);
+  let current = client();
+  const account = { email: "user@example.test" };
+  let evidence: ReadonlyMap<string, typeof account> | undefined = new Map([
+    ["oauth", account],
+    ["key", account],
+  ]);
+  const providers = new V2Providers(
+    () => current,
+    undefined,
+    undefined,
+    {
+      snapshot: () => ({
+        state: "signed-in",
+        description: "Uses the tool",
+        account: externalAccount,
+      }),
+      refresh: () => undefined,
+      retire: () => {},
+    },
+    () => Promise.resolve(evidence),
+  );
+  const accounts = async () => {
+    const [native, external] = await providers.list({});
+    assertEquals(external.connections[0].account, externalAccount);
+    return native.connections.map((row) => row.account);
+  };
+  assertEquals(await accounts(), [account, undefined]);
+  evidence = undefined;
+  assertEquals(await accounts(), [account, undefined]);
+  current = client();
+  assertEquals(await accounts(), [undefined, undefined]);
+  evidence = new Map([["oauth", account]]);
+  assertEquals(await accounts(), [account, undefined]);
+  evidence = new Map();
+  assertEquals(await accounts(), [undefined, undefined]);
+});
 
 type Integration = Awaited<
   ReturnType<OpenCodeClient["integration"]["get"]>
