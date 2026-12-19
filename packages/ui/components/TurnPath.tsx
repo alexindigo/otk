@@ -9,7 +9,7 @@ import {
   ShieldXIcon,
   SkillIcon,
 } from "./ChromeIcons.tsx";
-import { clockText } from "./Clock.tsx";
+import { clockText, useClockDay } from "./Clock.tsx";
 import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
 import { transcriptDisclosureIdentity } from "../features/transcript-context.tsx";
 import {
@@ -78,6 +78,7 @@ export function TurnPathRow(props: {
   onEscape?(): void;
   children: Element;
 }): Element {
+  const today = useClockDay();
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Escape" && props.open && props.onEscape) {
       event.preventDefault();
@@ -115,7 +116,7 @@ export function TurnPathRow(props: {
             formatTurnPathTiming(
               stop().startedAt,
               stop().durationMs,
-              clockText,
+              (at) => clockText(at, false, today?.()),
             );
           const tooltipText = () => metaList([stop().preview, timing()]);
           return (

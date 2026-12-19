@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ContentOp, OutboxItem, ServerFrame } from "@otk/protocol";
-import type { Page, WebSocketRoute } from "@playwright/test";
+import type { Locator, Page, WebSocketRoute } from "@playwright/test";
 import { Buffer } from "node:buffer";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -435,6 +435,54 @@ test("composer.ledger-events-preserve-other-rendered-records", {
   }
 });
 
+async function expectClockTextFits(
+  text: Locator,
+  frame: string,
+): Promise<void> {
+  await expect(text).toBeVisible();
+  const geometry = await text.evaluate((element, selector) => {
+    const frame = element.closest(selector);
+    if (!frame) throw new Error(`Missing clock frame ${selector}`);
+    const bounds = frame.getBoundingClientRect();
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const text = range.getBoundingClientRect();
+    return {
+      withinFrame: text.left >= bounds.left && text.right <= bounds.right,
+      lines: range.getClientRects().length,
+      documentFits: document.documentElement.scrollWidth <= innerWidth,
+    };
+  }, frame);
+  expect(geometry).toEqual({ withinFrame: true, lines: 1, documentFits: true });
+}
+
+test("composer.shell-shows-the-day-of-a-retained-reply", {
+  tag: ["@composer", "@messages", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  const { id } = await state.native<{ id: string }>("/session", "POST", {
+    title: "Retained reply clock",
+  });
+  await openSession(state, page, id);
+  const reply = "This reply has a local calendar day.";
+  await state.queue([reply]);
+  await prompt(page, "Record a reply with a timestamp");
+  await settledNativeReply(state, id, reply);
+  const clock = page.locator(
+    '[data-role="assistant"] .otk-message-footer time[title]:visible',
+  );
+  await expect(clock).toBeVisible();
+  const datetime = await clock.getAttribute("datetime");
+  if (!datetime) throw new Error("Missing reply timestamp");
+  const followingDay = new Date(datetime);
+  followingDay.setUTCHours(12, 0, 0, 0);
+  followingDay.setUTCDate(followingDay.getUTCDate() + 1);
+  await page.clock.setFixedTime(followingDay);
+  await page.reload();
+
+  await expect(clock).toHaveText(/^1 day ago \d{1,2}:\d{2} [AP]M$/);
+  await expect(clock).toHaveAttribute("datetime", datetime);
+});
+
 test.describe("shared clock", () => {
   test.use({
     profile: "contract-visual-styles",
@@ -443,66 +491,104 @@ test.describe("shared clock", () => {
     timezoneId: "UTC",
   });
 
-  test("composer.clock-tick-writes-only-clock-text", {
-    tag: ["@composer", "@messages", "@isolated"],
-  }, async ({ isolatedState: state, page }) => {
-    await page.clock.install({ time: new Date("2026-01-10T00:00:00Z") });
-    await page.clock.pauseAt(new Date("2026-01-10T23:59:59Z"));
-    await page.goto(state.url + "?scene=clock-tick");
-    await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+  for (
+    const [mode, name] of [
+      ["explicit", "composer.clock-tick-writes-only-clock-text"],
+      ["context", "composer.clock-day-context-writes-only-clock-text"],
+    ]
+  ) {
+    test(name, {
+      tag: ["@composer", "@messages", "@isolated"],
+    }, async ({ isolatedState: state, page }) => {
+      await page.clock.install({ time: new Date("2026-01-10T00:00:00Z") });
+      await page.clock.pauseAt(new Date("2026-01-10T23:59:59Z"));
+      await page.goto(`${state.url}?scene=clock-tick&mode=${mode}`);
+      await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
 
-    const clock = page.locator('time[data-record-time="clock-tick"]');
-    const datetime = "2026-01-10T12:34:00.000Z";
-    await expect(clock).toBeVisible();
-    await expect(clock).toHaveText("12:34 PM", { useInnerText: true });
-    await expect(clock).toHaveAttribute("datetime", datetime);
-    const title = await clock.getAttribute("title");
-    expect(title).not.toBeNull();
-
-    const witness = await clock.evaluateHandle((element) => {
-      const text = element.firstChild;
-      if (!(text instanceof Text)) throw new Error("Missing clock text node");
-      const records: MutationRecord[] = [];
-      const observer = new MutationObserver((batch) => records.push(...batch));
-      observer.observe(document, {
-        attributes: true,
-        childList: true,
-        characterData: true,
-        subtree: true,
-      });
-      return { element, text, records, observer };
-    });
-    try {
-      await page.clock.runFor(1000);
+      const clock = page.locator('time[data-record-time="clock-tick"]');
+      const datetime = "2026-01-10T12:34:00.000Z";
       await expect(clock).toBeVisible();
-      await expect(clock).toHaveText("Yesterday 12:34 PM", {
-        useInnerText: true,
-      });
+      await expect(clock).toHaveText("12:34 PM", { useInnerText: true });
       await expect(clock).toHaveAttribute("datetime", datetime);
-      expect(await clock.getAttribute("title")).toBe(title);
-      const tick = await witness.evaluate(
-        ({ element, text, records, observer }) => ({
-          sameText: element.firstChild === text && text.isConnected,
-          writes: [...records, ...observer.takeRecords()].map((record) => ({
-            type: record.type,
-            originalText: record.target === text,
-            attribute: record.attributeName,
-          })),
-        }),
-      );
-      expect(tick).toEqual({
-        sameText: true,
-        writes: [{
-          type: "characterData",
-          originalText: true,
-          attribute: null,
-        }],
+      const title = await clock.getAttribute("title");
+      expect(title).not.toBeNull();
+
+      const witness = await clock.evaluateHandle((element) => {
+        const text = element.firstChild;
+        if (!(text instanceof Text)) throw new Error("Missing clock text node");
+        const records: MutationRecord[] = [];
+        const observer = new MutationObserver((batch) =>
+          records.push(...batch)
+        );
+        observer.observe(document, {
+          attributes: true,
+          childList: true,
+          characterData: true,
+          subtree: true,
+        });
+        return { element, text, records, observer };
       });
-    } finally {
-      await witness.evaluate(({ observer }) => observer.disconnect());
-      await witness.dispose();
-    }
-  });
+      try {
+        await page.clock.runFor(1000);
+        await expect(clock).toBeVisible();
+        await expect(clock).toHaveText("1 day ago 12:34 PM", {
+          useInnerText: true,
+        });
+        await expect(clock).toHaveAttribute("datetime", datetime);
+        expect(await clock.getAttribute("title")).toBe(title);
+        const tick = await witness.evaluate(
+          ({ element, text, records, observer }) => ({
+            sameText: element.firstChild === text && text.isConnected,
+            writes: [...records, ...observer.takeRecords()].map((record) => ({
+              type: record.type,
+              originalText: record.target === text,
+              attribute: record.attributeName,
+            })),
+          }),
+        );
+        expect(tick).toEqual({
+          sameText: true,
+          writes: [{
+            type: "characterData",
+            originalText: true,
+            attribute: null,
+          }],
+        });
+      } finally {
+        await witness.evaluate(({ observer }) => observer.disconnect());
+        await witness.dispose();
+      }
+    });
+  }
+
+  for (const width of [1280, 600]) {
+    test(`composer.long-clock-labels-fit-at-${width}`, {
+      tag: ["@composer", "@messages", "@isolated"],
+    }, async ({ isolatedState: state, page }) => {
+      await page.setViewportSize({ width, height: 800 });
+      await page.goto(`${state.url}?scene=clock-tick&mode=layout`);
+      await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+
+      const range = page.locator(".otk-record-group-time");
+      const start = "Dec 10, 2025 4:25 PM";
+      await expect(range).toHaveText(`${start} - Dec 11, 2025 12:05 AM`);
+      await expectClockTextFits(range, ".otk-record-group-heading");
+      await expect(page.locator('[data-record-time="clock-precise"]'))
+        .toHaveText(/Dec 10, 2025.*4:25:31\.871 PM UTC/);
+
+      const hoverTime = page.locator(".otk-turn-path-hover-time");
+      await page.locator(".otk-turn-path-bead").hover();
+      const help = page.getByRole("tooltip").locator(".otk-action-help");
+      await expect(help).toContainText(start);
+      await expectClockTextFits(help, '[role="tooltip"]');
+      if (width === 1280) {
+        await expect(hoverTime).toContainText(start);
+        await expectClockTextFits(hoverTime, ".otk-transcript-viewport");
+      } else {
+        await expect(hoverTime).toBeHidden();
+      }
+    });
+  }
 });
 
 const burstSize = 4;

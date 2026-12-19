@@ -11,7 +11,7 @@ import type { Preferences } from "@otk/protocol";
 import { transcriptDisclosureIdentity } from "../features/transcript-context.tsx";
 import { activityTimeRange } from "./activity-time.ts";
 import ChromeMeta, { metaList } from "./ChromeMeta.tsx";
-import { clockText, clockTitle } from "./Clock.tsx";
+import { clockRangeText, clockTitle, useClockDay } from "./Clock.tsx";
 import ContentSlot from "./ContentSlot.tsx";
 import { ActivityIcon } from "./ChromeIcons.tsx";
 import RecordRow from "./RecordRow.tsx";
@@ -47,6 +47,7 @@ export default function ActivityGroup(props: {
   /** Optional Variant C spine view rendered once while spineActive is true. */
   spine?(): Element;
 }): Element {
+  const today = useClockDay();
   const session = useOptionalSessionPorts();
   const identify = transcriptDisclosureIdentity();
   const descriptor = () =>
@@ -136,7 +137,7 @@ export default function ActivityGroup(props: {
                 class="otk-record-group-time"
                 title={activityTimeRange(time(), clockTitle)}
               >
-                {activityTimeRange(time(), clockText)}
+                {clockRangeText(time().first, time().last, today?.())}
               </ChromeMeta>
             )}
           </Show>

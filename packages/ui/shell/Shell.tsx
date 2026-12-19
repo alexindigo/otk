@@ -11,7 +11,7 @@ import PaneState from "../components/PaneState.tsx";
 import PaneHero from "../components/PaneHero.tsx";
 import GlobalSurfaces from "../components/GlobalSurfaces.tsx";
 import ProgressStatus from "../components/ProgressStatus.tsx";
-import { clockText, clockTitle } from "../components/Clock.tsx";
+import { clockText, clockTitle, localDayStart } from "../components/Clock.tsx";
 import { TimeFace } from "../components/TimeText.tsx";
 import { POPOVER_BLOCK_CLEARANCE } from "../components/surface/Popover.tsx";
 import "./Shell.css" with { type: "text" };
@@ -218,7 +218,7 @@ export default function Shell(
     build: props.build,
     legacyTextSize: props.legacyTextSize,
     confirm: confirmCommand,
-    forkReplyTime: clockText,
+    forkReplyTime: (at) => clockText(at, false, today()),
     reportOperation,
     openExecutionSettings: (target) => openProjectSettings(target),
     promptCommitted: (message) => recentModel(message),
@@ -298,6 +298,7 @@ export default function Shell(
   const forwardTarget = createMemo(() => target("forward"));
   const [dialog, setDialog] = createSignal("");
   const now = sidebarTime(30_000);
+  const today = createMemo(() => localDayStart(now()));
   const [modalLayer, setModalLayer] = createSignal<HTMLDialogElement>();
   const [transcriptLayer, setTranscriptLayer] = createSignal<HTMLDivElement>();
   const [root, setRoot] = createSignal<HTMLDivElement>();
@@ -985,6 +986,7 @@ export default function Shell(
           ports={{
             ...dockHost,
             now,
+            today,
             theme: props.theme,
             toggles,
             usage: session.usage,

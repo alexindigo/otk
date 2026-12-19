@@ -141,7 +141,6 @@ export function registerImagesPanel(
                       lamp: group.lamp,
                       who: imageWho(item),
                       created: item.created,
-                      now: shell.now(),
                       text: item.text,
                     };
                   },
@@ -167,7 +166,6 @@ export function registerImagesPanel(
                 state={model.state}
                 groups={model.groups()}
                 multipleMembers={members().length > 1}
-                now={shell.now}
                 thumbnail={(position) =>
                   imageRead(commands, thumbnail(position))}
                 rank={model.index}
