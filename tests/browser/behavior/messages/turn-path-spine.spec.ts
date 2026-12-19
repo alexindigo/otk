@@ -6,21 +6,238 @@ import type {
   IndexEntry,
   IndexOp,
   Message,
+  MessagePage,
   Part,
   ToolCall,
   UsageSummary,
 } from "@otk/protocol";
 import { expect, test } from "../../fixtures/evidence.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
-import { openSession, wire } from "../../fixtures/wire.ts";
+import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
 import {
   prompt,
+  revealAcquired,
+  scrollTranscript,
   settledNativeReply,
   toolScript,
   workPanel,
 } from "../../pages/transcript.ts";
 
 const prose = "The Variant C turn path rendered cleanly.";
+
+function foldedPagingMessages(sessionID: string): Message[] {
+  const base = Date.now();
+  // These admitted but nonrenderable rows put even the fold's first source
+  // beyond the source watermark, so the request needs the geometric edge.
+  const suppressed: Message[] = Array.from({ length: 25 }, (_, index) => ({
+    id: `prefetch-suppressed-${index}`,
+    sessionID,
+    role: "user",
+    time: { created: base - (25 - index) * 100 },
+    parts: [],
+  }));
+  const silent: AssistantMessage[] = Array.from({ length: 15 }, (_, index) => {
+    const id = `prefetch-silent-${index}`;
+    const time = base + index * 100;
+    return {
+      id,
+      sessionID,
+      role: "assistant",
+      agent: "build",
+      model: { provider: "fixture", model: "scripted" },
+      time: { created: time, completed: time + 50 },
+      tokens: {
+        input: 1,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts: [{
+        id: `${id}:part`,
+        kind: "tool",
+        call: {
+          tool: "read",
+          callID: `${id}:read`,
+          path: `fixture-${index}.txt`,
+          status: "completed",
+          loaded: [],
+          time: { start: time, end: time + 25 },
+        },
+      }],
+    };
+  });
+  const tail: Message[] = Array.from({ length: 36 }, (_, index) => ({
+    id: `prefetch-tail-${index}`,
+    sessionID,
+    role: "user",
+    time: { created: base + (silent.length + index) * 100 },
+    parts: [{
+      id: `prefetch-tail-${index}:text`,
+      kind: "text",
+      synthetic: false,
+      blocks: [{
+        b: "paragraph",
+        inline: [{ i: "text", text: `Later prompt ${index}` }],
+      }],
+    }],
+  }));
+  return [...suppressed, ...silent, ...tail];
+}
+
+interface FoldSourceProbe {
+  foldSourceRegions: WeakSet<Element>;
+}
+
+for (const fail of [false, true]) {
+  test(`messages.turn-path-fold-auto-prefetch${fail ? "-retry" : ""}`, {
+    tag: ["@messages"],
+  }, async ({ state, page }) => {
+    const session = await state.native<{ id: string }>("/session", "POST", {
+      title: "Older history behind a silent fold",
+      messages: Array.from({ length: 11 }, (_, index) => ({
+        parts: index === 0
+          ? [{ type: "text", text: "Native earlier prompt" }]
+          : [],
+      })),
+    });
+    const newest = foldedPagingMessages(session.id);
+    await page.setViewportSize({ width: 1280, height: 1800 });
+    await page.addInitScript(() => {
+      const sourceRegions = new WeakSet<Element>();
+      (globalThis as typeof globalThis & FoldSourceProbe).foldSourceRegions =
+        sourceRegions;
+      const observe = IntersectionObserver.prototype.observe;
+      IntersectionObserver.prototype.observe = function (element) {
+        if (
+          this.root instanceof Element && this.root.matches(".otk-messages")
+        ) {
+          sourceRegions.add(element);
+        }
+        observe.call(this, element);
+      };
+    });
+    const capture = await wire(page);
+    const messageRead = (request?: Frame) =>
+      request?.method === "session.messages" &&
+      request.params?.sessionID === session.id;
+    capture.hold((frame, request) =>
+      messageRead(request) &&
+      (frame.t === "load.chunk" || frame.t === "request.result")
+    );
+    const body = (frame: Frame) =>
+      frame.t === "load.chunk"
+        ? (frame.data as { page?: MessagePage }).page
+        : undefined;
+    await page.goto(`${state.url}/#/local/${session.id}`);
+    await expect.poll(() =>
+      capture.held.some(({ frame }) => frame.t === "request.result")
+    ).toBe(true);
+    const initial = capture.held.map(({ frame }) => body(frame)).find((
+      page,
+    ): page is MessagePage => !!page)!;
+    const { older } = initial;
+    expect(older).not.toBeNull();
+    const items = [...initial.items, ...newest].sort(
+      (a, b) => a.time.created - b.time.created || a.id.localeCompare(b.id),
+    );
+    // Preserve native identities and coverage. The newest native prompts have
+    // no presentation in this fixture, so the first visible row is the fold.
+    for (const { frame, deliver } of capture.held.splice(0)) {
+      const page = body(frame);
+      if (page) {
+        capture.fault({
+          ...frame,
+          data: { ...(frame.data as object), page: { ...page, items } },
+        });
+      } else deliver();
+    }
+    const pane = page.getByRole("region", { name: "Transcript", exact: true });
+    const source = pane.locator("[data-message-count]");
+    const manual = pane.getByRole("button", {
+      name: "Load older messages",
+      exact: true,
+    });
+    const fold = pane.getByRole("button", {
+      name: "15 silent turns",
+      exact: true,
+    });
+    const earliest = pane.getByText("Native earlier prompt", { exact: true });
+    const olderReads = () =>
+      capture.sent.map(({ frame }) => frame).filter((frame) =>
+        messageRead(frame) && !!frame.params?.before
+      );
+    await expect(source).toHaveAttribute(
+      "data-message-count",
+      `${items.length}`,
+    );
+    await expect(pane.getByText("Later prompt 35", { exact: true }))
+      .toBeInViewport();
+    await expect(earliest).toHaveCount(0);
+    expect(olderReads()).toHaveLength(0);
+    await expect.soft(manual).toHaveCount(0);
+
+    await scrollTranscript(page, false);
+    if (!await fold.count()) {
+      await revealAcquired(page, ".otk-turn-path-fold-toggle");
+    }
+    await expect(fold).toBeInViewport();
+    await expect(fold).toHaveAttribute("aria-expanded", "false");
+    await expect(pane.locator('[data-message^="prefetch-silent-"]'))
+      .toHaveCount(0);
+    await expect.soft.poll(() =>
+      fold.evaluate((button) => {
+        const { foldSourceRegions } = globalThis as
+          & typeof globalThis
+          & FoldSourceProbe;
+        return [button.closest(".otk-turn-path-fold-frame")!, button].map(
+          (element) => foldSourceRegions.has(element),
+        );
+      })
+    ).toEqual([true, true]);
+    await expect.poll(() => olderReads().map(({ params }) => params?.before))
+      .toEqual([older]);
+    await expect.poll(() =>
+      capture.held.some(({ frame }) => frame.t === "request.result")
+    ).toBe(true);
+    await expect.soft(manual).toHaveCount(0);
+    if (fail) {
+      const result = capture.held.find(({ frame }) =>
+        frame.t === "request.result"
+      )!;
+      capture.held.splice(0);
+      capture.release();
+      capture.fault({
+        ...result.frame,
+        outcome: {
+          ok: false,
+          error: {
+            code: "transport.disconnected",
+            retry: "new-intent",
+            diagnosticID: "turn-path-older-retry",
+          },
+        },
+      });
+      await expect(manual).toBeVisible();
+      expect(olderReads()).toHaveLength(1);
+      await manual.click();
+      await expect.poll(() => olderReads().map(({ params }) => params?.before))
+        .toEqual([older, older]);
+    } else {
+      capture.release();
+    }
+    await expect(source).toHaveAttribute(
+      "data-message-count",
+      `${items.length + 1}`,
+    );
+    await scrollTranscript(page, false);
+    await expect(earliest).toBeInViewport();
+    await expect(fold).toHaveAttribute("aria-expanded", "false");
+    await expect(manual).toHaveCount(0);
+    expect(olderReads()).toHaveLength(fail ? 2 : 1);
+  });
+}
 
 type SpineAnchor = Awaited<ReturnType<typeof spineAnchor>>;
 

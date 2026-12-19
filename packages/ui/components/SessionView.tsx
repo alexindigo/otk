@@ -335,8 +335,10 @@ export default function SessionView(props: {
       progressID: progressRecord(),
       revertKey: revertKey(),
       gapKeys: gapKeys(),
-      olderBoundary: state?.olderCursor ?? state?.gaps[0]?.older ??
-        projection().messageIDs[0],
+      olderBoundary: state || props.exhausted
+        ? undefined
+        : projection().messageIDs[0],
+      olderPage: state,
       loading: props.loading,
       paging: props.paging,
       continuity: props.continuity,
@@ -646,6 +648,7 @@ export default function SessionView(props: {
           return (
             <TurnPathFold
               fold={fold()}
+              messageIDs={silentTurnFoldRowKeys(fold()).flatMap(rowMessageIDs)}
               connectAbove={links().connectAbove}
               connectBelow={links().connectBelow}
               showCost={props.prefs.showCost}
@@ -1012,6 +1015,15 @@ export default function SessionView(props: {
   const mountViewport = () => {
     // The branch owner chooses a single viewport. The live geometry and its
     // diagnostics only exist while that viewport owns the transcript slot.
+    createEffect(() => {
+      const snapshot = geometry(), transcript = props.transcript;
+      const state = transcript?.state;
+      const edge = snapshot?.revision && state?.olderCursor != null &&
+          state.continuity === "ready" && !state.loading && !state.paging
+        ? snapshot
+        : undefined;
+      return { transcript, edge };
+    }, ({ transcript, edge }) => transcript?.prefetchOlder?.(edge));
     createEffect(() => ({
       sessionID: props.info?.id,
       keys: renderableRows().keys,
@@ -1075,6 +1087,7 @@ export default function SessionView(props: {
       const releaseSends = sessionPorts?.ledger?.subscribe(onSend);
       publishHistory();
       setGeometry(following.snapshot());
+      const transcript = props.transcript;
       const releaseGeometry = following.subscribeSnapshot(setGeometry);
       source = sourceViewport(
         list,
@@ -1086,6 +1099,7 @@ export default function SessionView(props: {
       }
       return () => {
         releaseGeometry();
+        transcript?.prefetchOlder?.(undefined);
         releaseSends?.();
         following?.dispose();
         source?.dispose();

@@ -2,7 +2,7 @@
 import { assert, assertEquals } from "@std/assert";
 import type { ClientFrame, UserMessage } from "@otk/protocol";
 import { SidecarConnection } from "../connection.ts";
-import { shouldShowPagingStatus } from "../transcript.ts";
+import * as transcriptModel from "../transcript.ts";
 import { createTranscripts } from "../transcripts.ts";
 import {
   connectRequests,
@@ -13,6 +13,7 @@ import {
   fixturePage,
 } from "../../../tests/support/message-pages.ts";
 
+const { shouldShowPagingStatus } = transcriptModel;
 const target = { sidecarId: "server", sessionID: "s-reserve" };
 const msg = (id: string, created: number): UserMessage => ({
   id,
@@ -94,6 +95,73 @@ Deno.test("shouldShowPagingStatus hides automatic background reserve over painte
     }),
     true,
   );
+});
+
+Deno.test("shouldPrefetchOlderEdge requires a usable viewport and an available older page", () => {
+  const input = {
+    scrollTop: 400,
+    viewportHeight: 300,
+    hasOlder: true,
+    exhausted: false,
+    loading: false,
+    paging: false,
+  };
+  const edge = transcriptModel.shouldPrefetchOlderEdge;
+  assertEquals(typeof edge, "function");
+  assert(edge(input));
+  assert(!edge({ ...input, scrollTop: 401 }));
+  assert(edge({ ...input, scrollTop: 700, viewportHeight: 700 }));
+  assert(!edge({ ...input, scrollTop: 701, viewportHeight: 700 }));
+  assert(!edge({ ...input, viewportHeight: 0 }));
+  assert(!edge({ ...input, hasOlder: false }));
+  assert(!edge({ ...input, exhausted: true }));
+  assert(!edge({ ...input, loading: true }));
+  assert(!edge({ ...input, paging: true }));
+});
+
+Deno.test("near-edge reserve admits a page outside the source watermark", async () => {
+  const f = fixture();
+  try {
+    await flush();
+    const all = Array.from(
+      { length: 35 },
+      (_, i) => msg(`m${String(i).padStart(2, "0")}`, i),
+    );
+    for (
+      const [index, before] of [undefined, "fixture:25", "fixture:15"].entries()
+    ) {
+      replyRequest(
+        f.connection.rpc,
+        f.requests[index],
+        fixturePage(target.sessionID, all, before),
+      );
+      await flush();
+      f.transcript.viewport({ first: "m32", last: "m34" });
+      await flush();
+    }
+    f.transcript.prefetchOlder?.({ scrollTop: 401, viewportHeight: 300 });
+    assertEquals(f.requests.length, 3);
+
+    f.transcript.prefetchOlder?.({ scrollTop: 400, viewportHeight: 300 });
+    f.transcript.prefetchOlder?.({ scrollTop: 0, viewportHeight: 300 });
+    assertEquals(f.requests.length, 4);
+    assertEquals(f.requests[3].params, {
+      sessionID: target.sessionID,
+      before: "fixture:5",
+    });
+    assertEquals(f.transcript.state.paging, false);
+    replyRequest(
+      f.connection.rpc,
+      f.requests[3],
+      fixturePage(target.sessionID, all, "fixture:5"),
+    );
+    await flush();
+    assertEquals(f.transcript.state.messageIDs, all.map(({ id }) => id));
+    assertEquals(f.transcript.state.olderCursor, null);
+    assertEquals(f.requests.length, 4);
+  } finally {
+    f.stop();
+  }
 });
 
 Deno.test("automatic background reserve() fetches older messages silently while explicit older() shows paging status", async function silentReserveVsExplicitOlder() {

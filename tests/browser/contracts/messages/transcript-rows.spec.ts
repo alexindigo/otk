@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import { transcriptRowViolations } from "../../pages/transcript-rows.ts";
 
 test.use({ profile: "contract-messages-window" });
@@ -60,6 +60,11 @@ test("messages.quiet-completion-page-keeps-older-history-reachable", {
   tag: ["@messages", "@contracts"],
 }, async ({ isolatedState: state, page }) => {
   await state.product("prefs.set", { key: "expandRecords", value: false });
+  const capture = await wire(page);
+  capture.hold((frame, request) =>
+    request?.method === "session.messages" && !!request.params?.before &&
+    (frame.t === "load.chunk" || frame.t === "request.result")
+  );
   await openSession(state, page, "tstv1-quiet-completion");
   const pane = page.getByRole("region", { name: "Transcript", exact: true });
   const source = pane.locator("[data-message-count]");
@@ -74,14 +79,9 @@ test("messages.quiet-completion-page-keeps-older-history-reachable", {
   await expect(list.locator(":scope > [data-virtual-key]")).toHaveCount(0);
   await expect(source).toHaveAttribute("data-renderable-row-count", "0");
   await expect(prompt).toHaveCount(0);
-  await expect(older).toBeVisible();
-  for (let page = 0; page < 5 && !await prompt.count(); page++) {
-    const before = Number(await source.getAttribute("data-message-count"));
-    await older.click();
-    await expect.poll(async () =>
-      Number(await source.getAttribute("data-message-count"))
-    ).toBeGreaterThan(before);
-  }
+  await expect(older).toHaveCount(0);
+  await expect.poll(() => capture.held.length).toBeGreaterThan(0);
+  capture.release();
   await expect(prompt).toBeInViewport();
   const finalSourceCount = (await source.getAttribute("data-message-count"))!;
   expect(Number(finalSourceCount)).toBeGreaterThan(initialSourceCount);

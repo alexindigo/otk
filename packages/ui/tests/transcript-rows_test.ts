@@ -104,6 +104,50 @@ Deno.test("renderable transcript rows reuse publication and isolate paging", () 
   assertStrictEquals(paging.completions, before.completions);
 });
 
+Deno.test("live older control requires a real boundary and a failed page", () => {
+  const { rows, source } = fixture([empty]);
+  const olderBoundary = source.messageIDs[0];
+  const retryOlderPage = () => Promise.resolve();
+  const exhausted = { olderCursor: null, gaps: [] };
+  const open = { ...exhausted, olderCursor: "cursor:before" };
+  assertEquals(
+    rows(false, { olderBoundary, olderPage: exhausted }).showOlder,
+    false,
+  );
+  assertEquals(
+    rows(false, { olderBoundary, olderPage: open }).showOlder,
+    false,
+  );
+  assertEquals(
+    rows(false, {
+      olderBoundary,
+      olderPage: { ...exhausted, retryOlderPage },
+    }).showOlder,
+    false,
+  );
+  assertEquals(
+    rows(false, { olderPage: { ...open, retryOlderPage } }).showOlder,
+    true,
+  );
+  assertEquals(
+    rows(false, {
+      olderPage: {
+        ...exhausted,
+        gaps: [{ older: "cursor:gap" }],
+        retryOlderPage,
+      },
+    }).showOlder,
+    true,
+  );
+  assertEquals(
+    rows(false, {
+      olderPage: { ...open, retryOlderPage },
+      paging: true,
+    }).showOlder,
+    false,
+  );
+});
+
 Deno.test("D113: standalone silent completion follows the existing disclosure and keeps the raw paging boundary", async () => {
   const { rows, source, interaction } = fixture([idle]);
   const key = "activity:idle";
