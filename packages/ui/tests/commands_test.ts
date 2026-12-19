@@ -665,6 +665,7 @@ Deno.test("palette native slash waits for composer readiness and sends the curre
       agent: "review",
       model,
       variant: "high",
+      selectionEdits: ["agent", "model", "variant"],
       parts: [],
     }]);
   } finally {

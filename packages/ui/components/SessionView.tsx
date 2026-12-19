@@ -1697,6 +1697,7 @@ export default function SessionView(props: {
                         props.latestPrompt,
                         props.info?.selection,
                         props.sessionSelectionPending,
+                        sessionPorts?.ledger?.pendingSelection(),
                       )}
                       activity={props.activity}
                       deliveryVerdict={props.deliveryVerdict}

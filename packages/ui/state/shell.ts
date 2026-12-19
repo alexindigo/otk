@@ -615,6 +615,7 @@ export function createShellState(
     resources,
     session,
     current,
+    drafts,
     prompts: drafts.prompts,
     recallRecords: drafts.recallRecords,
     takeRecalledPrompt: (target, prompt, remove, stop) =>

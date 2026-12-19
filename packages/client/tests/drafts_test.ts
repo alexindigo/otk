@@ -71,6 +71,32 @@ Deno.test("Edit and Recall keep model and effort together, including explicit De
   assertEquals(legacy.input, "Try that again");
 });
 
+Deno.test("Recall restores only edited selection fields, including explicit Default", () => {
+  const model = { provider: "selected", model: "astra" };
+  const prompt = {
+    agent: "review",
+    model,
+    variant: "high",
+    parts: [{ kind: "text" as const, text: "Try that again" }],
+  };
+  const content = { ...emptyDraft(), input: "Try that again" };
+  const unedited = { ...prompt, selectionEdits: [] };
+  assertEquals(recalledPromptDraft([unedited], new Set()), content);
+  const modelOnly = { ...prompt, selectionEdits: ["model"] as const };
+  assertEquals(recalledPromptDraft([modelOnly], new Set()), {
+    ...content,
+    model,
+  });
+  const explicitDefault = {
+    ...prompt,
+    variant: undefined,
+    selectionEdits: ["agent", "variant"] as const,
+  };
+  const recalled = recalledPromptDraft([explicitDefault], new Set());
+  assertEquals(recalled, { ...content, agent: "review", variant: undefined });
+  assert(Object.hasOwn(recalled, "variant"));
+});
+
 Deno.test("a command refusal can restore its input using the empty draft identity it installed", () => {
   const drafts = createDrafts(createState, {
     scope: "empty-command-draft",
