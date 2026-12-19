@@ -257,10 +257,15 @@ export class OpencodeV2ServerAdapter implements Adapter {
   };
   readonly sessionCreation: ReturnType<typeof sessionCreation>;
   readonly messages: MessageReads = {
-    list: ({ id, before }, { signal }) =>
+    list: ({ id, before, priority }, { signal }) =>
       transcriptRead(signal, async () => {
         await this.#errors.retryHistory(id);
-        const result = await this.transcript.listFacts(id, before, signal);
+        const result = await this.transcript.listFacts(
+          id,
+          before,
+          signal,
+          priority === "foreground",
+        );
         const session = result.page?.session;
         if (session) {
           session.failure = this.#errors.snapshot(id);
