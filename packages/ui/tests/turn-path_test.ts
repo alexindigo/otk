@@ -1259,6 +1259,72 @@ Deno.test("skillEmptyMessage distinguishes loading from empty skill calls", () =
   assertEquals(skillEmptyMessage("error"), "No skill content returned.");
 });
 
+Deno.test("projectReplyTurnPath coalesces consecutive skills on either side of prose", async () => {
+  function skill(name: string): Part {
+    return {
+      kind: "tool",
+      id: name,
+      call: {
+        tool: "skill",
+        callID: name,
+        name,
+        output: `Instructions for ${name}.`,
+        status: "completed",
+        time: {},
+      },
+    };
+  }
+  const parts: Part[] = [
+    skill("a"),
+    skill("b"),
+    skill("c"),
+    { kind: "text", id: "prose", synthetic: false, blocks: [] },
+    skill("d"),
+    skill("e"),
+    { kind: "meta", id: "tool" },
+    skill("f"),
+  ];
+  const path = projectReplyTurnPath({
+    ownerID: "reply",
+    segments: [{ messageID: "reply", parts }],
+    runs: [
+      run({ key: "a", partIDs: ["a"], start: 30, end: 34 }),
+      run({ key: "b", partIDs: ["b"], start: 20, end: 27 }),
+      run({ key: "c", partIDs: ["c"], start: 40, end: 40 }),
+      run({ key: "d", partIDs: ["d"], start: 50 }),
+      run({ key: "e", partIDs: ["e"], start: 40, end: 45 }),
+      run({ key: "tool", partIDs: ["tool"] }),
+      run({ key: "f", partIDs: ["f"] }),
+    ],
+  });
+  assertEquals(path.before, [{
+    id: "reply:run:a",
+    kind: "skill",
+    label: "a, b, c",
+    preview: "Load skills a, b, c",
+    skills: ["a", "b", "c"].map((name) => ({
+      name,
+      text: `Instructions for ${name}.`,
+      status: "completed" as const,
+    })),
+    startedAt: 20,
+    durationMs: 11,
+  }]);
+  const [pair, tool, single] = path.after;
+  assertEquals(path.after.map((stop) => stop.label), [
+    "d, e",
+    "Used 1 Shell",
+    "f",
+  ]);
+  assertEquals(pair.startedAt, 40);
+  assertEquals(pair.durationMs, undefined);
+  assertEquals(single.skill?.name, "f");
+  assertEquals(single.preview, "Load skill f");
+
+  const { coalesceSkillStops } = await import("../components/turn-path.ts");
+  assertEquals(coalesceSkillStops([tool, single]), [tool, single]);
+});
+
 Deno.test("equalTurnPathConnections compares row link flags by value and turnPathStopAction invokes live callbacks", async () => {
   assertEquals(
     equalTurnPathConnections(

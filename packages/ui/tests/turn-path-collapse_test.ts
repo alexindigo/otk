@@ -409,3 +409,47 @@ Deno.test("prose step summary counts projected stops, totals their own duration 
     ],
   });
 });
+
+Deno.test("coalesced skill rows count each skill toward the fold threshold and badges", async () => {
+  const {
+    shouldCompactTurnSteps,
+    summarizeTurnStepStops,
+    turnPathStopCount,
+  } = await import("../components/turn-path-collapse.ts");
+  const skill = { name: "d", text: "", status: "completed" as const };
+  const coalesced = {
+    kind: "skill" as const,
+    skills: ["a", "b", "c"].map((name) => ({ ...skill, name })),
+    durationMs: 900,
+  };
+  const tool = { kind: "tool" as const, durationMs: 200 };
+  assertEquals(
+    summarizeTurnStepStops([
+      coalesced,
+      tool,
+      tool,
+      tool,
+      { kind: "skill", durationMs: 500 },
+    ]),
+    {
+      count: 7,
+      durationMs: 2000,
+      badges: [
+        { kind: "skill", count: 4, label: "4 skill loads" },
+        { kind: "tool", count: 3, label: "3 tool stops" },
+      ],
+    },
+  );
+  assertEquals(
+    shouldCompactTurnSteps({
+      stops: [coalesced],
+      terminal: true,
+      pending: false,
+      live: false,
+      seen: true,
+    }),
+    true,
+  );
+  assertEquals(turnPathStopCount(coalesced), 3);
+  assertEquals(turnPathStopCount(tool), 1);
+});

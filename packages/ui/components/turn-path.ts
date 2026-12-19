@@ -50,6 +50,8 @@ export interface TurnPathStop {
   childSessionID?: string;
   /** Skill payload for dedicated `"skill"` stops. */
   skill?: TurnPathSkill;
+  /** Skill payloads in chronological order for a coalesced `"skill"` stop. */
+  skills?: readonly TurnPathSkill[];
   /** Real start timestamp (epoch ms) when known. */
   startedAt?: number;
   /** Real elapsed duration in ms when known. */
@@ -238,6 +240,45 @@ export function turnPathErrorStop(
   };
 }
 
+/** Coalesce a run of skill loads without crossing any other spine stop. */
+export function coalesceSkillStops(
+  stops: readonly TurnPathStop[],
+): TurnPathStop[] {
+  const result: TurnPathStop[] = [];
+  for (let start = 0; start < stops.length;) {
+    const first = stops[start];
+    let end = start + 1;
+    if (first.kind === "skill") {
+      while (stops[end]?.kind === "skill") end++;
+    }
+    if (end === start + 1) result.push(first);
+    else {
+      const run = stops.slice(start, end);
+      const skills = run.flatMap((stop) =>
+        stop.skills ?? (stop.skill ? [stop.skill] : [])
+      );
+      const label = skills.map(({ name }) => name).join(", ");
+      const startedAt = run.reduce(
+        (earliest, stop) => Math.min(earliest, stop.startedAt ?? Infinity),
+        Infinity,
+      );
+      const durationMs = run.every((stop) => stop.durationMs !== undefined)
+        ? run.reduce((total, stop) => total + (stop.durationMs ?? 0), 0)
+        : undefined;
+      result.push({
+        id: first.id,
+        kind: "skill",
+        skills,
+        label,
+        preview: `Load skills ${label}`,
+        ...timingFields(startedAt, durationMs),
+      });
+    }
+    start = end;
+  }
+  return result;
+}
+
 /** Project one assistant reply's chronological Variant C spine stops from its
  * segments and prepared WorkRuns (single source of truth). */
 export function projectReplyTurnPath(input: {
@@ -282,7 +323,12 @@ export function projectReplyTurnPath(input: {
       ...replyTiming,
     }
     : undefined;
-  return { before, reply, after, end };
+  return {
+    before: coalesceSkillStops(before),
+    reply,
+    after: coalesceSkillStops(after),
+    end,
+  };
 }
 
 function singleExternalPart(

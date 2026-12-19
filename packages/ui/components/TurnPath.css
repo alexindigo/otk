@@ -245,7 +245,9 @@
 }
 .otk-turn-path-skill-row {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
+  align-content: start;
   vertical-align: top;
   min-block-size: var(--control-size);
   max-inline-size: 100%;
@@ -253,12 +255,16 @@
   font: 400 var(--text-ui)/var(--line-ui) var(--font-ui);
 }
 .otk-turn-path-skill-prefix {
+  display: flex;
+  align-items: center;
+  min-block-size: var(--control-size);
   flex: none;
   white-space: nowrap;
   color: var(--otk-fg-3);
 }
 .otk-turn-path-skill-link {
   min-inline-size: 0;
+  max-inline-size: 100%;
   padding: 0;
   border: 0;
   border-radius: var(--radius-inline-code);

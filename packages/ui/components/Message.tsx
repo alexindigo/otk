@@ -123,6 +123,8 @@ export default function Message(
     pending?: boolean;
     /** The session's latest terminal reply awaiting acknowledgement. */
     unseen?: boolean;
+    /** Level 2 already discloses this turn's steps. */
+    inSilentFold?: boolean;
     send?: import("@otk/client").TranscriptReply["send"];
     /** The session's Prompt Ledger projection, for this prompt's bubble. */
     prompt?: Pick<import("@otk/client").PromptLedgerView, "view" | "run">;
@@ -415,7 +417,7 @@ export default function Message(
     });
   };
   function canCompactSteps(stops: readonly TurnPathStop[]): boolean {
-    return shouldCompactTurnSteps({
+    return !props.inSilentFold && shouldCompactTurnSteps({
       stops,
       terminal: isAssistantTerminal(props.message),
       pending: !!props.pending,
@@ -423,11 +425,7 @@ export default function Message(
         props.runStatus?.state === "running" ||
         props.runStatus?.state === "retrying",
       seen: props.unseen === false,
-    }) && segments().some((segment) =>
-      segment.parts.some((part) =>
-        part.kind === "text"
-      )
-    );
+    });
   }
   function StepRun(run: {
     position: "before" | "after";
@@ -482,7 +480,7 @@ export default function Message(
       </Show>
     );
   }
-  const showEmptyProsePlaceholder = () => {
+  function showEmptyProsePlaceholder() {
     const path = turnPath();
     if (!path || streaming() || progress()) return false;
     if (
@@ -492,7 +490,14 @@ export default function Message(
     ) return false;
     return path.before.length > 0 || path.after.length > 0 ||
       (props.work?.runs.actions ?? 0) > 0;
-  };
+  }
+  function showReplyRow() {
+    const path = turnPath();
+    // If the placeholder is all this row would render, let the fold and footer
+    // meet directly on the rail.
+    return !path || !showEmptyProsePlaceholder() ||
+      !(canCompactSteps(path.before) || canCompactSteps(path.after));
+  }
   function MessageBody(): Element {
     return (
       <>
@@ -643,24 +648,28 @@ export default function Message(
                 position="before"
                 stops={path().before}
                 connectAbove={!!props.connectAbove}
-                connectBelow
+                connectBelow={showReplyRow() || path().after.length > 0 ||
+                  !!props.connectBelow || hasFailedRuns() || !!path().end}
               />
-              <TurnPathRow
-                kind="reply"
-                stop={path().reply}
-                first={!props.connectAbove && path().before.length === 0}
-                last={!props.connectBelow && path().after.length === 0 &&
-                  !hasFailedRuns() && !path().end}
-              >
-                <MessageBody />
-                <Show when={showEmptyProsePlaceholder()}>
-                  <TurnPathEmpty />
-                </Show>
-              </TurnPathRow>
+              <Show when={showReplyRow()}>
+                <TurnPathRow
+                  kind="reply"
+                  stop={path().reply}
+                  first={!props.connectAbove && path().before.length === 0}
+                  last={!props.connectBelow && path().after.length === 0 &&
+                    !hasFailedRuns() && !path().end}
+                >
+                  <MessageBody />
+                  <Show when={showEmptyProsePlaceholder()}>
+                    <TurnPathEmpty />
+                  </Show>
+                </TurnPathRow>
+              </Show>
               <StepRun
                 position="after"
                 stops={path().after}
-                connectAbove
+                connectAbove={showReplyRow() || path().before.length > 0 ||
+                  !!props.connectAbove}
                 connectBelow={!!props.connectBelow || hasFailedRuns() ||
                   !!path().end}
               />
