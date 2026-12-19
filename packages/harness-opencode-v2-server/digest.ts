@@ -54,7 +54,17 @@ import {
 } from "./client.ts";
 import { discoverV2 } from "./discovery.ts";
 import { V2NativeDb } from "./native-db.ts";
-import { proveTranscriptSession } from "./native-transcript-facts.ts";
+import {
+  proveTranscriptSession,
+  readSqlTranscriptFacts,
+  type TranscriptSessionIdentity,
+} from "./native-transcript-facts.ts";
+import {
+  type NativeHeadInput,
+  type NativePositionInput,
+  queryNativeTranscriptHead,
+  queryNativeTranscriptPosition,
+} from "./native-transcript-position.ts";
 import {
   sessionListFacts,
   sessionListScope,
@@ -80,6 +90,7 @@ import {
   type NativeTranscriptMetadata,
   type ScalarMessage,
   scalarMessage,
+  type TranscriptInput,
   TranscriptReads,
 } from "./transcript-reads.ts";
 import { nativeMessageFact } from "./transcript-reports.ts";
@@ -224,6 +235,9 @@ export function indexBackground(
       "usage.get",
       "projects.seeds",
       "sessions.facts",
+      "transcript.position",
+      "transcript.head",
+      "transcript.facts",
     ],
   };
 }
@@ -1382,7 +1396,108 @@ export class OpencodeV2DigestSink {
       };
       return this.readSessionFacts(wanted ?? [], signal);
     }
+    if (request.member === "transcript.position") {
+      return this.#readTranscriptPosition(
+        request.input as NativePositionInput,
+        signal,
+      );
+    }
+    if (request.member === "transcript.head") {
+      return this.#readTranscriptHead(request.input as NativeHeadInput, signal);
+    }
+    if (request.member === "transcript.facts") {
+      return this.#readTranscriptFacts(
+        request.input as {
+          input: TranscriptInput;
+          raw: TranscriptSessionIdentity;
+        },
+        signal,
+      );
+    }
     return undefined;
+  }
+  async #transcriptSource(signal: AbortSignal) {
+    const connection = this.#connection;
+    const { client, db } = await this.#prepare(signal);
+    this.#check(signal, connection);
+    if (!db) return;
+    const check = () => {
+      this.#check(signal, connection);
+      if (this.#native !== db || db.identity !== db.fileIdentity()) {
+        throw new Error("V2 native transcript source changed");
+      }
+    };
+    const sql = db.db;
+    function readSQL<T>(read: (sql: V2NativeDb["db"]) => T): T {
+      check();
+      try {
+        return read(sql);
+      } finally {
+        check();
+      }
+    }
+    return {
+      client,
+      readSQL,
+      check,
+      source:
+        `sql:${db.identity}:${client.service.endpoint.url}:${client.service.pid}`,
+      yieldRead: () => this.#yield(signal, connection),
+    };
+  }
+  async #readTranscriptPosition(
+    input: NativePositionInput,
+    signal: AbortSignal,
+  ) {
+    const source = await this.#transcriptSource(signal);
+    if (!source) return { native: false };
+    const sessionID = ids.decode(input.sessionID);
+    const seq = source.readSQL((sql) =>
+      queryNativeTranscriptPosition(sql, { ...input, sessionID })
+    );
+    return { native: true, seq };
+  }
+  async #readTranscriptHead(input: NativeHeadInput, signal: AbortSignal) {
+    const source = await this.#transcriptSource(signal);
+    if (!source) return { native: false, head: null };
+    const sessionID = ids.decode(input.sessionID);
+    const head = source.readSQL((sql) =>
+      queryNativeTranscriptHead(sql, { ...input, sessionID })
+    );
+    return { native: true, head };
+  }
+  async #readTranscriptFacts(
+    { input, raw }: { input: TranscriptInput; raw: TranscriptSessionIdentity },
+    signal: AbortSignal,
+  ) {
+    const source = await this.#transcriptSource(signal);
+    if (!source || ids.decode(input.sessionID) !== raw.id) {
+      return { native: false };
+    }
+    const proven = source.readSQL((sql) => {
+      try {
+        proveTranscriptSession(sql, raw);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (!proven) return { native: false };
+    const reads = new TranscriptReads(
+      new Messages(() => source.client),
+      () => undefined,
+      source.yieldRead,
+      () => source.source,
+    );
+    const facts = await readSqlTranscriptFacts(
+      reads,
+      source.readSQL,
+      input,
+      raw,
+      signal,
+    );
+    source.check();
+    return facts ? { native: true, facts } : { native: false };
   }
   async readProjectSeeds(
     signal: AbortSignal,

@@ -688,26 +688,41 @@ export class TranscriptReads {
   async facts(
     input: TranscriptInput,
     signal: AbortSignal,
-    readSql: TranscriptSQL = (read) => {
+  ): Promise<TranscriptFacts> {
+    const native = await this.readSqlFacts(input, signal, (read) => {
       const sql = this.native();
       return sql && read(sql);
-    },
-    fallbackSource?: () => string,
-  ): Promise<TranscriptFacts> {
+    });
+    return native ?? await this.readScannedFacts(input, signal);
+  }
+  /** SQL-only: the caller owns the source proof and chooses any fallback. */
+  async readSqlFacts(
+    input: TranscriptInput,
+    signal: AbortSignal,
+    readSql: TranscriptSQL,
+  ): Promise<TranscriptFacts | undefined> {
+    signal.throwIfAborted();
     const native = await readSql((sql) => this.sqlFacts(input, sql));
-    if (native) {
-      const steps = await this.#sqlQuestionSteps(
-        input.sessionID,
-        native.metadata.boundaries,
-        signal,
-        readSql,
-      );
-      if (steps.length) {
-        native.questionSteps = steps;
-        native.metadata.questionTurns = questionTurnBoundaries(steps);
-      }
-      return native;
+    signal.throwIfAborted();
+    if (!native) return;
+    const steps = await this.#sqlQuestionSteps(
+      input.sessionID,
+      native.metadata.boundaries,
+      signal,
+      readSql,
+    );
+    signal.throwIfAborted();
+    if (steps.length) {
+      native.questionSteps = steps;
+      native.metadata.questionTurns = questionTurnBoundaries(steps);
     }
+    return native;
+  }
+  async readScannedFacts(
+    input: TranscriptInput,
+    signal: AbortSignal,
+    source?: string,
+  ): Promise<TranscriptFacts> {
     // Fallback retains only scalar headers. Body pages are discarded on each chunk.
     const rows: ScalarMessage[] = [];
     const wanted = new Set([
@@ -732,7 +747,7 @@ export class TranscriptReads {
         input.cutoff,
         input.live,
       ),
-      source: fallbackSource?.() ??
+      source: source ??
         (this.native()
           ? `api:fallback:${this.source?.() ?? "sql"}`
           : this.source?.() ?? "api"),
