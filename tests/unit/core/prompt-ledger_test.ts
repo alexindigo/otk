@@ -1003,3 +1003,62 @@ test("2.320 admitKnownLedgerSession and enqueue admit known persistent sessions 
     db.close();
   }
 });
+
+test("2.345: a held record projects its edited selection, never its captured context", async () => {
+  const db = new OtkDb(await fixture(), [promptLedgerMigrations], {
+    busyms: 5000,
+  });
+  const native = stub({
+    prompt: {
+      prompt: () => {
+        throw new Error("session is not ready");
+      },
+      abort: () => Promise.resolve(),
+    },
+  });
+  const rpc = new RpcRegistry(native, db);
+  const ledger = new PromptLedger(rpc, new IndexStore());
+  const sessionID = "tstv1-selection";
+  const model = { provider: "live-provider", model: "live" };
+  const parts = [{ kind: "text" as const, text: "after the revert" }];
+  try {
+    const send = (messageID: string, extra: Record<string, unknown>) =>
+      rpc.prepare("session.outbox.enqueue", {
+        sessionID,
+        messageID,
+        mode: "normal",
+        parts,
+        agent: "build",
+        model,
+        ...extra,
+      }).run();
+    await send("msg_23452345234523452345", {
+      variant: "high",
+      selectionEdits: ["model"],
+    });
+    await send("msg_23452345234523452346", { selectionEdits: [] });
+    await send("msg_23452345234523452347", {
+      selectionEdits: ["variant", "agent"],
+    });
+    assertEquals(
+      ledger.frame(sessionID).items.map(({ messageID, selection }) => ({
+        messageID,
+        selection,
+      })),
+      [
+        {
+          messageID: "msg_23452345234523452345",
+          selection: { model, selectionEdits: ["model"] },
+        },
+        { messageID: "msg_23452345234523452346", selection: undefined },
+        {
+          messageID: "msg_23452345234523452347",
+          selection: { agent: "build", selectionEdits: ["agent", "variant"] },
+        },
+      ],
+    );
+  } finally {
+    ledger.close();
+    db.close();
+  }
+});

@@ -3,6 +3,7 @@
  * flags are what the ledger would accept now. */
 import {
   ledgerLocal,
+  type LedgerSelection,
   type LedgerState,
   type OutboxItem,
   type OutboxPrompt,
@@ -70,6 +71,7 @@ export function ledgerItem(
   parts: OutboxPrompt["parts"],
   facts: ProjectionFacts,
   resentAs?: string,
+  selection?: LedgerSelection,
 ): OutboxItem {
   return {
     messageID: row.messageID,
@@ -98,6 +100,7 @@ export function ledgerItem(
     ...(row.linkedTo ? { linkedTo: row.linkedTo } : {}),
     ...(resentAs ? { resentAs } : {}),
     ...(nativeBubble(row, facts.delivery) ? { nativeBubble: true } : {}),
+    ...(selection ? { selection } : {}),
   };
 }
 

@@ -13,6 +13,7 @@ import {
   nativeAhead,
   type WaitReason,
 } from "../prompt-ledger.ts";
+import { ledgerSelection } from "../prompt-outbox.ts";
 
 const reasons: WaitReason[] = [
   "disconnected",
@@ -259,4 +260,44 @@ Deno.test("a prompt behind an earlier one names that wait, whatever holds the ea
     ledgerLabel({ phase: "waiting", reason: "earlier-prompt" }),
     "Waiting for an earlier prompt",
   );
+});
+
+Deno.test("2.345: a ledger record projects only a Send's edited selection", () => {
+  const model = { provider: "live-provider", model: "live" };
+  const prompt = {
+    sessionID: "s",
+    messageID: "m",
+    mode: "normal" as const,
+    parts: [],
+    agent: "build",
+    model,
+    variant: "high",
+  };
+  assertEquals(ledgerSelection(prompt), undefined);
+  assertEquals(ledgerSelection({ ...prompt, selectionEdits: [] }), undefined);
+  assertEquals(
+    ledgerSelection({ ...prompt, selectionEdits: ["model", "variant"] }),
+    { model, variant: "high", selectionEdits: ["model", "variant"] },
+  );
+  // An explicit Default carries no value, only its edit.
+  assertEquals(
+    ledgerSelection({
+      ...prompt,
+      variant: undefined,
+      selectionEdits: ["variant"],
+    }),
+    { selectionEdits: ["variant"] },
+  );
+  assertEquals(
+    ledgerSelection(
+      {
+        kind: "shell",
+        sessionID: "s",
+        messageID: "m",
+        command: "ls",
+      } as Parameters<typeof ledgerSelection>[0],
+    ),
+    undefined,
+  );
+  assertEquals(ledgerSelection(undefined), undefined);
 });

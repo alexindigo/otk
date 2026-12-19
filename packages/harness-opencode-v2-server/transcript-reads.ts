@@ -44,6 +44,7 @@ import {
   type MessageReadPurpose,
   type Messages,
   type NativeMessage,
+  type NativeSession,
   SCAN_ROWS,
 } from "./messages.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
@@ -105,6 +106,8 @@ export interface TranscriptInput {
   cutoff?: string;
   foreground?: boolean;
   purpose?: "history";
+  /** The native session's live selection, see `liveTurnSelection`. */
+  live?: TurnSelection;
 }
 export interface PrefetchInput extends TranscriptInput {
   before: string;
@@ -189,15 +192,51 @@ export interface TurnSelection {
   model?: MessageContext["model"];
 }
 
-/** Prefer the actual assistant turn's selection over an older switch row; fall
- * back to the prior switch row only when no assistant turn has run yet. */
+/** Prefer the actual assistant turn's selection over an older switch row. A
+ * latest prompt with no reply yet runs with the live session selection: a
+ * revert can delete the switch rows that made it, never their effect. Only
+ * without either does the prior switch row speak. */
 export function resolveTurnSelection(
   switched: TurnSelection,
   following?: TurnSelection,
+  live?: TurnSelection,
 ): TurnSelection {
   return {
-    agent: following?.agent ?? switched.agent,
-    model: following?.model ?? switched.model,
+    agent: following?.agent ?? live?.agent ?? switched.agent,
+    model: following?.model ?? live?.model ?? switched.model,
+  };
+}
+
+/** The live selection speaks for the latest prompt only while it has no
+ * reply, nothing was switched after it, and no staged rewind cuts history. */
+export function unansweredRunsLive(
+  unanswered: boolean,
+  cutoff: string | undefined,
+  switchedAfter: boolean,
+  live: TurnSelection | undefined,
+): TurnSelection | undefined {
+  return unanswered && cutoff === undefined && !switchedAfter
+    ? live
+    : undefined;
+}
+
+/** The selection native runs the latest, unanswered prompt with: the live
+ * session's. A staged rewind keeps history's selection at its cutoff. */
+export function liveTurnSelection(
+  raw: Pick<NativeSession, "agent" | "model" | "revert"> | undefined,
+): TurnSelection | undefined {
+  if (!raw || raw.revert?.messageID || (!raw.agent && !raw.model)) return;
+  return {
+    ...(raw.agent ? { agent: raw.agent } : {}),
+    ...(raw.model
+      ? {
+        model: {
+          id: raw.model.id,
+          providerID: raw.model.providerID,
+          variant: raw.model.variant ?? undefined,
+        },
+      }
+      : {}),
   };
 }
 
@@ -216,6 +255,7 @@ export function factsFrom(
   rows: readonly ScalarMessage[],
   wanted: readonly string[],
   cutoff?: string,
+  live?: TurnSelection,
 ): TranscriptFacts {
   const contexts: TranscriptFacts["contexts"] = {},
     cutoffOrder = rows.find((r) => r.id === cutoff)?.seq;
@@ -301,30 +341,49 @@ export function factsFrom(
       }
     }
     const ctx = contexts[row.id];
-    if (ctx && firstFollowing) {
+    let postAgent: string | undefined;
+    let postModel: MessageContext["model"] | undefined;
+    let switchedAfter = false;
+    if (prompt?.id === row.id) {
+      const afterSeq = lastFollowing?.seq ?? row.seq;
+      for (let j = i + 1; j < rows.length; j++) {
+        if (cutoffOrder !== undefined && rows[j].seq >= cutoffOrder) break;
+        if (rows[j].seq <= afterSeq) continue;
+        if (rows[j].type === "agent-switched") {
+          postAgent = rows[j].agent;
+          switchedAfter = true;
+        }
+        if (rows[j].type === "model-switched") {
+          postModel = rows[j].model;
+          switchedAfter = true;
+        }
+      }
+    }
+    const runsLive = unansweredRunsLive(
+      prompt?.id === row.id && !firstFollowing,
+      cutoff,
+      switchedAfter,
+      live,
+    );
+    if (ctx && (firstFollowing || runsLive)) {
       const resolved = resolveTurnSelection(
         { agent: ctx.agent, model: ctx.model },
-        { agent: firstFollowing.agent, model: firstFollowing.model },
+        firstFollowing
+          ? { agent: firstFollowing.agent, model: firstFollowing.model }
+          : undefined,
+        runsLive,
       );
       ctx.agent = resolved.agent;
       ctx.model = resolved.model;
     }
     if (prompt?.id === row.id) {
-      const afterSeq = lastFollowing?.seq ?? row.seq;
-      let postAgent: string | undefined;
-      let postModel: MessageContext["model"] | undefined;
-      for (let j = i + 1; j < rows.length; j++) {
-        if (cutoffOrder !== undefined && rows[j].seq >= cutoffOrder) break;
-        if (rows[j].seq <= afterSeq) continue;
-        if (rows[j].type === "agent-switched") postAgent = rows[j].agent;
-        if (rows[j].type === "model-switched") postModel = rows[j].model;
-      }
       const turn = ctx ??
         resolveTurnSelection(
           { agent: prompt.agent },
           firstFollowing
             ? { agent: firstFollowing.agent, model: firstFollowing.model }
             : undefined,
+          runsLive,
         );
       const activeModel = postModel ?? turn.model;
       prompt.agent = postAgent ?? turn.agent;
@@ -671,6 +730,7 @@ export class TranscriptReads {
         rows.sort((a, b) => a.seq - b.seq),
         input.messages,
         input.cutoff,
+        input.live,
       ),
       source: fallbackSource?.() ??
         (this.native()
@@ -883,6 +943,17 @@ export class TranscriptReads {
     const postModel = selectedModel?.model
       ? parseModelRecord(JSON.parse(String(selectedModel.model)))
       : undefined;
+    const runsLive = unansweredRunsLive(
+      !!latest && lastAssistant?.seq == null,
+      input.cutoff,
+      !!selectedAgent || !!selectedModel,
+      input.live,
+    );
+    if (ctx && runsLive) {
+      const resolved = resolveTurnSelection(ctx, undefined, runsLive);
+      ctx.agent = resolved.agent;
+      ctx.model = resolved.model;
+    }
     const activeModel = postModel ?? ctx?.model;
     return {
       source: this.source?.() ?? "sql",

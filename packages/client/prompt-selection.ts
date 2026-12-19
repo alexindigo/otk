@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type {
-  AgentOption,
-  ModelCatalog,
-  ModelRef,
-  PromptInput,
-  SelectionField as EditedField,
-  UserMessage,
+import {
+  type AgentOption,
+  type ModelCatalog,
+  type ModelRef,
+  type PromptInput,
+  sameModelRef,
+  type SelectionField as EditedField,
+  type UserMessage,
 } from "@otk/protocol";
 import type { Draft } from "./drafts.ts";
 
@@ -82,6 +83,29 @@ export type PromptChoices = Pick<
 
 type SelectionContext = Pick<UserMessage, "agent" | "model" | "variant">;
 
+/** The native session's live selection is the one authority for the next
+ * prompt. The latest prompt is history: it only fills what the session does
+ * not report (V1 reports nothing), and a model always keeps the variant of
+ * its own source, so no tuple is assembled from two different models. */
+export function appliedSessionSelection(
+  latestPrompt: SelectionContext | undefined,
+  sessionSelection: SelectionContext | undefined,
+): SelectionContext | undefined {
+  if (!sessionSelection) return latestPrompt;
+  if (!latestPrompt) return sessionSelection;
+  const live = sessionSelection.model;
+  return {
+    agent: sessionSelection.agent ?? latestPrompt.agent,
+    model: live ?? latestPrompt.model,
+    variant: !live
+      ? latestPrompt.variant
+      : sessionSelection.variant === undefined &&
+          sameModelRef(latestPrompt.model, live)
+      ? latestPrompt.variant
+      : sessionSelection.variant,
+  };
+}
+
 /** An empty transcript still has the native session's applied selection. */
 export function resolveSessionSelectionContext(
   latestPrompt: SelectionContext | undefined,
@@ -89,14 +113,8 @@ export function resolveSessionSelectionContext(
   pending = false,
   admittedSelection?: SelectionContext,
 ): PromptSelectionContext["context"] {
-  const applied = latestPrompt && sessionSelection
-    ? {
-      agent: latestPrompt.agent ?? sessionSelection.agent,
-      model: latestPrompt.model ?? sessionSelection.model,
-      variant: latestPrompt.variant ?? sessionSelection.variant,
-    }
-    : latestPrompt ?? sessionSelection ??
-      (pending ? { pending: true as const } : undefined);
+  const applied = appliedSessionSelection(latestPrompt, sessionSelection) ??
+    (pending ? { pending: true as const } : undefined);
   return admittedSelection ? { ...applied, admittedSelection } : applied;
 }
 

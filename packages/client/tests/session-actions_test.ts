@@ -1518,3 +1518,59 @@ Deno.test("2.314 explicit session actions acknowledge an unseen finish", async (
     f.resources.stop();
   }
 });
+
+Deno.test("2.345: admission keeps a model picked again with the sent value before the receipt", async () => {
+  const f = shellFixture();
+  const target = { sidecarId: "local", sessionID: "selected" };
+  const key = "local/selected";
+  const drafts = createDrafts(createState, {
+    scope: "send-reselection",
+    savePrompts() {},
+    unavailable() {},
+  });
+  const actions = client.createSessionActions({
+    ...f,
+    drafts,
+    prompts: drafts.prompts,
+  });
+  f.entries("local", [shellEntry("selected")]);
+  const entered = Promise.withResolvers<unknown>();
+  const release = Promise.withResolvers<void>();
+  f.reply(async (_server, method, params) => {
+    if (method !== "session.outbox.enqueue") return null;
+    entered.resolve(params);
+    await release.promise;
+    return ledgerReceipt(params);
+  });
+  const firstModel = { provider: "fixture", model: "first" };
+  const secondModel = { provider: "fixture", model: "second" };
+  const sent = drafts.writer(key)({
+    ...emptyDraft(),
+    input: "First prompt",
+    agent: "review",
+    model: firstModel,
+  });
+  try {
+    const result = actions.prompt(
+      [{ kind: "text", text: sent.input }],
+      {
+        agent: sent.agent,
+        model: sent.model,
+        selectionEdits: ["agent", "model"],
+      },
+      drafts.captureSend(key, sent),
+      "queue",
+      target,
+    );
+    await entered.promise;
+    drafts.writer(key)((current) => ({ ...current, model: secondModel }));
+    drafts.writer(key)((current) => ({ ...current, model: firstModel }));
+    release.resolve();
+    assertEquals((await result).kind, "accepted");
+    assertEquals(drafts.current(key), { ...emptyDraft(), model: firstModel });
+  } finally {
+    release.resolve();
+    actions.dispose();
+    f.resources.stop();
+  }
+});

@@ -513,3 +513,118 @@ Deno.test("V2 SQL facts prefer actual assistant turn model/agent over older swit
     db.close();
   }
 });
+
+Deno.test("2.345: an unanswered prompt after a committed revert runs with the live session model", async () => {
+  const root = await Deno.makeTempDir();
+  const path = `${root}/native.db`;
+  const db = fixture(path);
+  try {
+    db.exec(`
+      CREATE TABLE session_v2(id TEXT,project_id TEXT,directory TEXT);
+      INSERT INTO session_v2 VALUES ('ses_fixture','project','/fixture');
+    `);
+    const put = db.prepare(
+      "INSERT INTO session_message VALUES (?,'ses_fixture',?,?,1,?)",
+    );
+    // The only switch row a revert left behind: the original Opus choice.
+    put.run(
+      "msg_sw_opus",
+      "model-switched",
+      1,
+      JSON.stringify({ model: { providerID: "claude-agent", id: "opus" } }),
+    );
+    put.run("msg_user_old", "user", 2, JSON.stringify({ text: "earlier" }));
+    put.run(
+      "msg_asst_old",
+      "assistant",
+      3,
+      JSON.stringify({
+        agent: "build",
+        model: { providerID: "opencode", id: "gemini-4-neon" },
+      }),
+    );
+    // The Neon switch that preceded this prompt was deleted with the reverted
+    // tail; the prompt has no reply yet.
+    put.run("msg_user_new", "user", 9, JSON.stringify({ text: "after" }));
+    const neon = {
+      providerID: "openrouter",
+      id: "~google/gemini-neon-latest",
+      variant: "default",
+    };
+    const raw = {
+      id: "ses_fixture",
+      projectID: "project",
+      location: { directory: "/fixture" },
+      model: neon,
+    } as NativeSession;
+    const messages = new Messages(() =>
+      ({
+        service: { endpoint: { url: "http://fixture" }, pid: 1 },
+        signal: new AbortController().signal,
+        read() {
+          throw new Error("A proven scalar read must not scan body pages");
+        },
+      }) as unknown as V2Client
+    );
+    const source = {
+      path: "/native/service.db",
+      files: {
+        local: () => Promise.resolve({ path }),
+        shared() {
+          throw new Error("Unexpected shared lookup");
+        },
+      },
+      admission: {
+        acquire: () => Promise.resolve({ release() {} }),
+      },
+    } as Parameters<typeof readNativeTranscriptFacts>[0];
+    const read = (session: NativeSession) =>
+      readNativeTranscriptFacts(
+        source,
+        messages,
+        { sessionID: sid, messages: ["msg_user_new"] },
+        new AbortController().signal,
+        "foreground",
+        session,
+      );
+    const facts = await read(raw);
+    assert(facts.source.startsWith("sql:"));
+    assertEquals(facts.contexts.msg_user_new.model, neon);
+    assertEquals(facts.metadata.prompt?.model, {
+      provider: "openrouter",
+      model: "~google/gemini-neon-latest",
+    });
+    // A staged rewind keeps history's selection at its cutoff.
+    const staged = await read({
+      ...raw,
+      revert: { messageID: "msg_user_old" },
+    } as NativeSession);
+    assertEquals(staged.contexts.msg_user_new.model, {
+      providerID: "claude-agent",
+      id: "opus",
+      variant: undefined,
+    });
+    // Once the reply exists, the turn's actual selection speaks.
+    put.run(
+      "msg_asst_new",
+      "assistant",
+      10,
+      JSON.stringify({
+        agent: "build",
+        model: { providerID: "openrouter", id: "~google/gemini-neon-latest" },
+      }),
+    );
+    const answered = await read({
+      ...raw,
+      model: { providerID: "claude-agent", id: "opus" },
+    } as NativeSession);
+    assertEquals(answered.contexts.msg_user_new.model, {
+      providerID: "openrouter",
+      id: "~google/gemini-neon-latest",
+      variant: undefined,
+    });
+  } finally {
+    db.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});

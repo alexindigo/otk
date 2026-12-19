@@ -112,13 +112,11 @@ Deno.test("a fully specified equal tuple is no change", () => {
   });
 });
 
-Deno.test("a present field is a request, a reset field is an edit, an omitted one keeps", () => {
+Deno.test("a recorded mask is authoritative, a reset field is an edit, an omitted one keeps", () => {
   assertEquals([...editedFields({ agent: "a" })], ["agent"]);
   assertEquals([...editedFields({ variant: "x" })], ["variant"]);
   assertEquals([...editedFields({})], []);
-  assertEquals([...editedFields({ agent: "a", selectionEdits: [] })], [
-    "agent",
-  ]);
+  assertEquals([...editedFields({ agent: "a", selectionEdits: [] })], []);
   assertEquals([...editedFields({ selectionEdits: ["variant"] })], [
     "variant",
   ]);
@@ -203,4 +201,27 @@ Deno.test("property: a switch happens only when an edit changes the applied tupl
       target.variant === applied.variant
     ) assertEquals(switches, { agent: false, model: false }, label);
   }
+});
+
+Deno.test("2.345: a recorded edit mask is authoritative, so captured context never switches", () => {
+  const other = { provider: "second", model: "other" };
+  const captured: SelectionRequest = {
+    agent: "plan",
+    model: other,
+    variant: "low",
+    selectionEdits: [],
+  };
+  assertEquals([...editedFields(captured)], []);
+  const plan = planSelection(high, captured);
+  assertEquals(plan, { variant: { kind: "keep" } });
+  assertEquals(selectionSwitches(high, plannedSelection(high, plan)), {
+    agent: false,
+    model: false,
+  });
+  const modelOnly = { ...captured, selectionEdits: ["model"] as const };
+  assertEquals([...editedFields(modelOnly)], ["model"]);
+  assertEquals(planSelection(high, modelOnly), {
+    model: other,
+    variant: { kind: "set", value: "low" },
+  });
 });

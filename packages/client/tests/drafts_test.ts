@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertStrictEquals } from "@std/assert";
-import { createDrafts, emptyDraft, recalledPromptDraft } from "../drafts.ts";
+import {
+  choiceUnchanged,
+  consumeSentDraftSelection,
+  createDrafts,
+  emptyDraft,
+  recalledPromptDraft,
+  stampChoices,
+} from "../drafts.ts";
 import { createState } from "../state.ts";
 import { serialize } from "../draft-content.ts";
 import { prepareAttachments } from "../attachment-batches.ts";
@@ -397,4 +404,57 @@ Deno.test("the prompt-backed writer does not replace its empty draft during a re
   if (read() !== before) {
     throw new Error("Draft identity changed without editing");
   }
+});
+
+Deno.test("2.345: every change of a selection field is a new choice, even back to an earlier value", () => {
+  let stamps = 0;
+  const stamp = () => ++stamps;
+  const first = { provider: "fixture", model: "first" };
+  const second = { provider: "fixture", model: "second" };
+  const a = { ...emptyDraft(), model: first };
+  const b = { ...a, model: second };
+  let choices = stampChoices({}, emptyDraft(), a, stamp);
+  assertEquals(choices, { model: 1 });
+  assertStrictEquals(
+    stampChoices(choices, a, { ...a, model: { ...first }, input: "x" }, stamp),
+    choices,
+  );
+  choices = stampChoices(choices, a, b, stamp);
+  choices = stampChoices(choices, b, a, stamp);
+  assertEquals(choices, { model: 3 });
+  // An own undefined variant is an explicit Default: a choice of its own.
+  assertEquals(stampChoices({}, a, { ...a, variant: undefined }, stamp), {
+    variant: 4,
+  });
+  const unchanged = choiceUnchanged(choices, { model: 1 });
+  assertEquals(unchanged("model"), false);
+  assertEquals(unchanged("agent"), true);
+  assertEquals(choiceUnchanged(choices, undefined)("model"), true);
+  assertStrictEquals(consumeSentDraftSelection(a, a, unchanged), a);
+  assertEquals(consumeSentDraftSelection(a, a), emptyDraft());
+});
+
+Deno.test("2.345: Send A, pick B, pick A again before the receipt keeps the deliberate A", () => {
+  const drafts = createDrafts(createState, {
+    scope: "reselect-before-receipt",
+    unavailable() {},
+    savePrompts() {},
+  });
+  const key = "local/selected";
+  const first = { provider: "fixture", model: "first" };
+  const second = { provider: "fixture", model: "second" };
+  const sent = drafts.writer(key)({
+    ...emptyDraft(),
+    model: first,
+    variant: "high",
+  });
+  const capture = drafts.captureSend(key, sent);
+  drafts.writer(key)((current) => ({ ...current, model: second }));
+  drafts.writer(key)((current) => ({ ...current, model: first }));
+  drafts.consumeSentSelection(key, capture.draft, capture.choices);
+  // The untouched variant was the sent one; the model is a new choice.
+  assertEquals(drafts.current(key), { ...emptyDraft(), model: first });
+  const again = drafts.captureSend(key, drafts.current(key));
+  drafts.consumeSentSelection(key, again.draft, again.choices);
+  assertEquals(drafts.current(key), emptyDraft());
 });

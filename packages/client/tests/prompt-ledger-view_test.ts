@@ -13,8 +13,10 @@ import type {
 } from "@otk/protocol";
 import {
   commandProgress,
+  confirmedSelections,
   createPromptLedgerView,
   runningCommands,
+  selectionConfirmed,
 } from "../prompt-ledger-view.ts";
 import { deliveryLabel, promptView, recallLimit } from "../prompt-view.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
@@ -50,7 +52,10 @@ function fixture(
     for (const listener of listeners) listener();
   };
   const transcript = {
-    state: {} as { latestPrompt?: PromptSelection & { id: string } },
+    state: {} as {
+      latestPrompt?: PromptSelection & { id: string };
+      info?: { selection?: PromptSelection };
+    },
     projection,
     send(value: import("../pending-send.ts").PendingSend) {
       projection.send(value);
@@ -90,7 +95,19 @@ function fixture(
     transcript.state.latestPrompt = { id, ...selection };
     publish();
   };
-  return { view, projection, calls, committed, publish, applySelection };
+  const applyLive = (selection: PromptSelection) => {
+    Object.assign(transcript.state, { info: { selection } });
+    publish();
+  };
+  return {
+    view,
+    projection,
+    calls,
+    committed,
+    publish,
+    applySelection,
+    applyLive,
+  };
 }
 
 Deno.test("admitted choices stay visible until the native echo without becoming Send edits", () => {
@@ -737,4 +754,184 @@ Deno.test("addendum 6: a restored Send handed over again keeps one bubble and it
   } finally {
     view.stop();
   }
+});
+
+const opus = { provider: "history-provider", model: "historical" };
+const neon = { provider: "live-provider", model: "live" };
+const sendingRecord = (messageID: string): LocalPromptRecord => ({
+  session: "server/root",
+  messageID,
+  phase: "sending",
+  content: { ...emptyDraft(), input: messageID },
+});
+
+Deno.test("2.345: a same-ID echo with a historical model never confirms a pending choice", () => {
+  const { view, applySelection, applyLive } = fixture();
+  applySelection("previous", { model: opus });
+  view.adopt(item("msg_b", { phase: "admitted" }), {
+    model: neon,
+    selectionEdits: ["model"],
+  });
+  // Native promoted the prompt; its annotation came from the only switch row
+  // a revert left behind.
+  applySelection("msg_b", { model: opus });
+  assertEquals(view.pendingSelection(), { model: neon });
+  applyLive({ model: neon });
+  assertEquals(view.pendingSelection(), undefined);
+  // A later repair of the same prompt neither re-arms nor outranks it.
+  applySelection("msg_b", { model: opus });
+  assertEquals(view.pendingSelection(), undefined);
+  view.stop();
+});
+
+Deno.test("2.345: a row native promoted before the receipt still waits for its selection", () => {
+  const { view, applyLive } = fixture(sendingRecord);
+  view.frame([item("msg_b", { phase: "handed", evidence: "in-flight" })]);
+  view.frame([], [{
+    messageID: "msg_b",
+    state: { phase: "started", evidence: "native-promotion" },
+  }]);
+  view.adopt(item("msg_b", { phase: "admitted" }), {
+    model: neon,
+    selectionEdits: ["model"],
+  });
+  assertEquals(view.pendingSelection(), { model: neon });
+  applyLive({ model: neon });
+  assertEquals(view.pendingSelection(), undefined);
+
+  // A Send the ledger withdrew before its receipt shows nothing.
+  view.frame([], [{
+    messageID: "msg_c",
+    state: { phase: "withdrawn", by: "recall" },
+  }]);
+  view.adopt(item("msg_c", { phase: "admitted" }), {
+    model: opus,
+    selectionEdits: ["model"],
+  });
+  assertEquals(view.pendingSelection(), undefined);
+  view.stop();
+});
+
+Deno.test("2.345: a reload or another tab shows a waiting Send's choices from its ledger record", () => {
+  const { view, applyLive } = fixture();
+  applyLive({ model: opus, variant: "high" });
+  const waiting = item("msg_b", { phase: "waiting", reason: "current-reply" }, {
+    selection: { model: neon, selectionEdits: ["model"] },
+  });
+  view.frame([waiting]);
+  assertEquals(view.pendingSelection(), { model: neon });
+  applyLive({ model: neon });
+  assertEquals(view.pendingSelection(), undefined);
+  // The same record in a later frame does not show a confirmed choice again.
+  view.frame([{
+    ...waiting,
+    state: { phase: "handed", evidence: "in-flight" },
+  }]);
+  assertEquals(view.pendingSelection(), undefined);
+  // An explicit Default travels as its edit alone.
+  applyLive({ model: neon, variant: "high" });
+  view.frame([item("msg_c", { phase: "admitted" }, {
+    selection: { selectionEdits: ["variant"] },
+  })]);
+  const pending = view.pendingSelection();
+  assertEquals(pending, { variant: undefined });
+  assert(pending && Object.hasOwn(pending, "variant"));
+  // A failed Send ends its intent.
+  view.frame([item("msg_c", {
+    phase: "settled",
+    result: "failed",
+    reason: "No",
+  })]);
+  assertEquals(view.pendingSelection(), undefined);
+  view.stop();
+});
+
+Deno.test("2.345: Default is native's to resolve once native has the prompt; a later delivered Send supersedes", () => {
+  const { view, applyLive } = fixture();
+  const model = { provider: "fixture", model: "configured" };
+  applyLive({ model, variant: "low" });
+  view.adopt(item("msg_d", { phase: "admitted" }), {
+    model,
+    variant: undefined,
+    selectionEdits: ["model", "variant"],
+  });
+  // The applied variant from before the Send cannot confirm Default.
+  assertEquals(view.pendingSelection(), { model, variant: undefined });
+  applyLive({ model, variant: "high" });
+  assertEquals(view.pendingSelection(), { model, variant: undefined });
+  view.frame([item("msg_d", { phase: "accepted", evidence: "native-inbox" })]);
+  assertEquals(view.pendingSelection(), undefined);
+
+  view.adopt(item("msg_e", { phase: "admitted" }), {
+    agent: "plan",
+    selectionEdits: ["agent"],
+  });
+  view.adopt(item("msg_f", { phase: "admitted" }), {
+    model: neon,
+    selectionEdits: ["model"],
+  });
+  applyLive({ model: neon });
+  // Neon alone cannot pass the earlier waiting agent before native has it.
+  assertEquals(view.pendingSelection(), { agent: "plan", model: neon });
+  view.frame([
+    item("msg_f", { phase: "started", evidence: "native-promotion" }),
+  ]);
+  assertEquals(view.pendingSelection(), undefined);
+
+  view.adopt(item("msg_g", { phase: "admitted" }), {
+    model: opus,
+    selectionEdits: ["model"],
+  });
+  view.rejected(
+    "msg_g",
+    {
+      diagnosticID: "diag",
+      message: "Refused",
+    } as unknown as Parameters<typeof view.rejected>[1],
+  );
+  assertEquals(view.pendingSelection(), undefined);
+  view.stop();
+});
+
+Deno.test("2.345: confirmation needs the applied values, in Send order", () => {
+  const none = () => false;
+  assertEquals(
+    selectionConfirmed({ model: opus }, { model: neon }, true),
+    false,
+  );
+  assertEquals(selectionConfirmed(undefined, { model: neon }), false);
+  assertEquals(selectionConfirmed({ model: neon }, { model: neon }), true);
+  assertEquals(
+    selectionConfirmed({ model: neon, variant: "high" }, {
+      model: neon,
+      variant: undefined,
+    }),
+    false,
+  );
+  assertEquals(
+    selectionConfirmed({ model: neon, variant: "high" }, {
+      model: neon,
+      variant: undefined,
+    }, true),
+    true,
+  );
+  const pending = [
+    ["a", { model: opus }],
+    ["b", { model: neon }],
+    ["c", { agent: "plan" }],
+  ] as const;
+  assertEquals(confirmedSelections(pending, { model: neon }, none), []);
+  assertEquals(confirmedSelections(pending, { model: opus }, none), ["a"]);
+  assertEquals(
+    confirmedSelections(pending, { model: neon }, (id) => id === "b"),
+    ["a", "b"],
+  );
+  assertEquals(
+    confirmedSelections(
+      pending,
+      { agent: "plan", model: neon },
+      (id) => id === "c",
+    ),
+    ["a", "b", "c"],
+  );
 });

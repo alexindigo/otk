@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 /** The one selection resolver (addendum 4, rule 2). A prompt carries the
- * selection the composer shows; a present field asks for that value and an
- * omitted one keeps the session's applied value. Only a difference from the
- * applied selection is a switch. `selectionEdits` adds what the payload
- * cannot say by itself: a field the person reset, such as an explicit
- * Default variant. Adapters translate the plan; they never compare
- * selections themselves. */
+ * selection the composer shows. `selectionEdits` names the fields the person
+ * set, including a reset such as an explicit Default variant; every other
+ * field is captured context and keeps the session's applied value. Only
+ * payloads written before edits were recorded fall back to treating a
+ * present field as a request. Only a difference from the applied selection
+ * is a switch. Adapters translate the plan; they never compare selections
+ * themselves. */
 import type { ModelRef } from "./content.ts";
 
 export type SelectionField = "agent" | "model" | "variant";
@@ -49,13 +50,17 @@ export function sameModelRef(a?: ModelRef, b?: ModelRef): boolean {
   return !!a && !!b && a.provider === b.provider && a.model === b.model;
 }
 
-/** Which fields a request asks for: every present field, and every field
- * the person reset. An omitted variant nobody reset is "keep", never a reset
- * (2.275). */
+/** Which fields a request asks for. A recorded edit mask is authoritative:
+ * captured context is never a switch, so `[]` asks for nothing. A payload
+ * without a mask asks for every present field. An omitted variant nobody
+ * reset is "keep", never a reset (2.275). */
 export function editedFields(
   request: SelectionRequest,
 ): ReadonlySet<SelectionField> {
-  const edits = new Set<SelectionField>(request.selectionEdits);
+  if (request.selectionEdits !== undefined) {
+    return new Set(request.selectionEdits);
+  }
+  const edits = new Set<SelectionField>();
   if (request.agent !== undefined) edits.add("agent");
   if (request.model !== undefined) edits.add("model");
   if (request.variant !== undefined) edits.add("variant");
