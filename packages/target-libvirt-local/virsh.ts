@@ -303,7 +303,12 @@ export function createHypervisorCommandRunner(
     });
 }
 
-/** Format canonical OTK ownership metadata XML stored in a managed libvirt domain. */
+/**
+ * Format canonical OTK ownership metadata XML passed to `virsh metadata --key otk --set`.
+ * Libvirt automatically prefixes the root element with the `--key` namespace (`otk:`),
+ * storing `<otk:managed xmlns:otk="https://otk.local/ns/compute-target/1" .../>`.
+ * Passing `<otk:managed .../>` here would produce malformed `<otk:otk:managed .../>`.
+ */
 export function formatOtkManagedMetadata(
   instanceID: string,
   installID: string,
@@ -314,7 +319,7 @@ export function formatOtkManagedMetadata(
   if (!SAFE_META_ID_PATTERN.test(installID)) {
     throw new Error(`Invalid OTK metadata install ID "${installID}"`);
   }
-  return `<otk:managed instance="${instanceID}" install="${installID}"/>`;
+  return `<managed instance="${instanceID}" install="${installID}"/>`;
 }
 
 /** Parse `<otk:managed instance="..." install="..."/>` (or namespace-normalized `<managed .../>`) XML. */
@@ -512,14 +517,34 @@ export async function virshDestroyDomain(
   }
 }
 
-/** Undefine a domain WITHOUT `--remove-all-storage` so backing images can never be deleted. */
+/** Return true when `virsh undefine` failed because a UEFI/OVMF domain requires `--nvram`. */
+export function isUndefineNvramError(stderr: string): boolean {
+  return /nvram|varstore/i.test(stderr);
+}
+
+/**
+ * Undefine a domain WITHOUT `--remove-all-storage` so backing images can never be deleted.
+ * Retries with `--nvram` when libvirt rejects undefining a UEFI/OVMF domain with NVRAM/varstore.
+ */
 export async function virshUndefineDomain(
   runner: VirshRunner,
   uri: LibvirtUri,
   domain: string,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await runVirsh(runner, uri, ["undefine", "--", domain], signal);
+  let res = await runVirsh(runner, uri, ["undefine", "--", domain], signal);
+  if (
+    res.code !== 0 &&
+    !isDomainNotFoundError(res.stderr) &&
+    isUndefineNvramError(res.stderr)
+  ) {
+    res = await runVirsh(
+      runner,
+      uri,
+      ["undefine", "--nvram", "--", domain],
+      signal,
+    );
+  }
   if (res.code !== 0 && !isDomainNotFoundError(res.stderr)) {
     throw new Error(
       res.stderr.trim() || `virsh undefine failed with code ${res.code}`,
