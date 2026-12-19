@@ -12,6 +12,7 @@ import type { Draft } from "./drafts.ts";
 export type SelectionSource =
   | "explicit"
   | "restored"
+  | "pending"
   | "configured"
   | "default"
   | "absent";
@@ -25,6 +26,8 @@ export function selectionProvenance(
       return "Draft choice";
     case "restored":
       return "Session choice";
+    case "pending":
+      return "Waiting for native confirmation";
     case "configured":
     case "default":
       return "Native default";
@@ -41,7 +44,10 @@ export interface SelectionField<T> {
 }
 export interface PromptSelectionContext {
   /** Prior prompt or native session choices, never copied into the draft. */
-  context?: SelectionContext & { pending?: true };
+  context?: SelectionContext & {
+    pending?: true;
+    admittedSelection?: SelectionContext;
+  };
   /** Primary, non-hidden agents, in the backend's configured-default order. */
   agents: readonly AgentOption[];
   catalog?: ModelCatalog;
@@ -81,16 +87,17 @@ export function resolveSessionSelectionContext(
   latestPrompt: SelectionContext | undefined,
   sessionSelection: SelectionContext | undefined,
   pending = false,
+  admittedSelection?: SelectionContext,
 ): PromptSelectionContext["context"] {
-  if (!latestPrompt || !sessionSelection) {
-    return latestPrompt ?? sessionSelection ??
-      (pending ? { pending: true } : undefined);
-  }
-  return {
-    agent: latestPrompt.agent ?? sessionSelection.agent,
-    model: latestPrompt.model ?? sessionSelection.model,
-    variant: latestPrompt.variant ?? sessionSelection.variant,
-  };
+  const applied = latestPrompt && sessionSelection
+    ? {
+      agent: latestPrompt.agent ?? sessionSelection.agent,
+      model: latestPrompt.model ?? sessionSelection.model,
+      variant: latestPrompt.variant ?? sessionSelection.variant,
+    }
+    : latestPrompt ?? sessionSelection ??
+      (pending ? { pending: true as const } : undefined);
+  return admittedSelection ? { ...applied, admittedSelection } : applied;
 }
 
 /** What a Send carries: the captured choices and the edited fields. */
@@ -183,6 +190,39 @@ function modelInfo(model: ModelRef | undefined, catalog?: ModelCatalog) {
 
 /** One projection for both next-prompt display and submission. No state is seeded. */
 export function effectiveSelection(
+  draft: Readonly<Choices>,
+  input: PromptSelectionContext,
+): PromptSelection {
+  const applied = projectSelection(draft, input);
+  const admitted = input.context?.admittedSelection;
+  if (!admitted) return applied;
+  const display = projectSelection(draft, {
+    ...input,
+    context: { ...input.context, ...admitted },
+  });
+  return {
+    ...display,
+    agent: markPendingChoice(display.agent, admitted.agent !== undefined),
+    model: markPendingChoice(display.model, admitted.model !== undefined),
+    variant: markPendingChoice(
+      display.variant,
+      Object.hasOwn(admitted, "variant"),
+    ),
+    input: applied.input,
+    selectionEdits: applied.selectionEdits,
+  };
+}
+
+function markPendingChoice<T extends SelectionField<unknown>>(
+  choice: T,
+  pending: boolean,
+): T {
+  return pending && choice.source === "restored"
+    ? { ...choice, source: "pending" }
+    : choice;
+}
+
+function projectSelection(
   draft: Readonly<Choices>,
   { context, agents, catalog }: PromptSelectionContext,
 ): PromptSelection {

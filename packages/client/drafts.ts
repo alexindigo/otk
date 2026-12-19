@@ -7,6 +7,7 @@ import {
   type OutboxPrompt,
   type PromptPart,
   randomID,
+  sameModelRef,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { createDraftReverts, type DraftReverts } from "./draft-revert.ts";
@@ -100,6 +101,7 @@ export function legacySendCapture(saved: LegacyCapture): boolean {
 type DraftOwner = {
   draft: Draft;
   setFallbackSelection(selection: DraftSelection): void;
+  consumeFallbackSelection(sent: Draft): boolean;
   revision: number;
   captures: Map<string, Capture>;
   writer: object;
@@ -197,6 +199,21 @@ export function clearDraft(draft: Draft): Draft {
   return replaceDraftContent(draft, emptyDraft());
 }
 
+/** Retire the exact choices admitted by this Send, leaving later edits alone. */
+function consumeSentDraftSelection(fallback: Draft, sent: Draft): Draft {
+  const selection = draftSelection(fallback);
+  const before = Object.keys(selection).length;
+  if (selection.agent === sent.agent) delete selection.agent;
+  if (sameModelRef(selection.model, sent.model)) delete selection.model;
+  if (selection.slot === sent.slot) delete selection.slot;
+  if (Object.hasOwn(sent, "variant") && selection.variant === sent.variant) {
+    delete selection.variant;
+  }
+  return Object.keys(selection).length === before
+    ? fallback
+    : replaceDraftSelection(fallback, selection);
+}
+
 export const draftHasInput = (draft: Readonly<Draft>) =>
   !!draft.input || draft.chips.length > 0 || !!draft.editor;
 const isReading = (draft: Draft) => draft.chips.some((chip) => chip.pending);
@@ -279,6 +296,7 @@ export interface Drafts {
     release?: () => void,
   ): void;
   captureSend(key: string, draft: Draft): DraftSendCapture;
+  consumeSentSelection(key: string, sent: Draft): void;
   recall(
     key: string,
     prompts: readonly OutboxInput[],
@@ -374,6 +392,12 @@ export function createDrafts(
       },
       setFallbackSelection(selection) {
         fallback = replaceDraftSelection(fallback, selection);
+      },
+      consumeFallbackSelection(sent) {
+        const next = consumeSentDraftSelection(fallback, sent);
+        if (next === fallback) return false;
+        fallback = next;
+        return true;
       },
       revision: 0,
       captures: new Map(),
@@ -885,6 +909,19 @@ export function createDrafts(
         promptID: prompts?.draft(key)?.messageID,
       };
     },
+    consumeSentSelection(key, sent) {
+      const owner = values.get(key);
+      const open = prompts?.draft(key)?.content;
+      const next = open && consumeSentDraftSelection(open, sent);
+      const fallbackChanged = owner?.consumeFallbackSelection(sent);
+      if (!fallbackChanged && open === next) return;
+      if (owner) owner.revision++;
+      reverts.changed(key);
+      // Text entered while the first Send was admitting may already have
+      // opened another prompt record with the same unconsumed choices.
+      if (next && next !== open) prompts?.updateDraft(key, next, true);
+      else changed();
+    },
     async recall(key, prompts, missing, persist, remove, stop) {
       const first = prompts[0];
       if (!first) return { accepted: false };
@@ -1031,25 +1068,44 @@ export function recalledInputDraft(
       agent: input.agent,
       model: input.model,
       variant: input.kind === "shell" ? undefined : input.variant,
+      selectionEdits: input.kind === "shell" ? undefined : input.selectionEdits,
     })),
     missing,
   );
 }
 
+type RecalledSelection = Pick<
+  OutboxPrompt,
+  "agent" | "model" | "variant" | "selectionEdits"
+>;
+
+function recalledSelectionFields(prompt?: RecalledSelection): DraftSelection {
+  if (!prompt) return {};
+  const { agent, model, variant, selectionEdits } = prompt;
+  return {
+    ...(agent !== undefined &&
+        (selectionEdits === undefined || selectionEdits.includes("agent"))
+      ? { agent }
+      : {}),
+    ...(model !== undefined &&
+        (selectionEdits === undefined || selectionEdits.includes("model"))
+      ? { model }
+      : {}),
+    ...((selectionEdits === undefined
+        ? model !== undefined
+        : selectionEdits.includes("variant"))
+      ? { variant }
+      : {}),
+  };
+}
+
 export function recalledPromptDraft(
-  prompts: readonly Pick<
-    OutboxPrompt,
-    "agent" | "model" | "variant" | "parts"
-  >[],
+  prompts: readonly (RecalledSelection & Pick<OutboxPrompt, "parts">)[],
   missing: ReadonlySet<string>,
 ): Draft {
-  const first = prompts[0];
   const draft: Draft = {
     ...emptyDraft(),
-    ...(first?.agent === undefined ? {} : { agent: first.agent }),
-    ...(first?.model === undefined
-      ? {}
-      : { model: first.model, variant: first.variant }),
+    ...recalledSelectionFields(prompts[0]),
   };
   for (const [index, prompt] of prompts.entries()) {
     const text = prompt.parts.flatMap((part) =>

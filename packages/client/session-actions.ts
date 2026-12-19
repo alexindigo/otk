@@ -44,6 +44,7 @@ import type { BranchHistory } from "./branch-history.ts";
 import { createState, type StateFactory } from "./state.ts";
 import {
   type Draft,
+  type Drafts,
   type DraftSendCapture,
   recalledInputDraft,
   recalledPromptDraft,
@@ -198,6 +199,7 @@ export function createSessionActions(o: {
   ): void;
   current: CurrentClient;
   prompts?: ReturnType<typeof createPromptRecords>;
+  drafts?: Pick<Drafts, "consumeSentSelection">;
   recallRecords?: NonNullable<import("./drafts.ts").Drafts["recallRecords"]>;
   takeRecalledPrompt?(
     target: Selection,
@@ -808,7 +810,12 @@ export function createSessionActions(o: {
       );
       retries.get(messageID)?.cancel?.();
       retries.delete(messageID);
-      records.receipt(messageID, () =>
+      const browserRecord = records.get(messageID);
+      const sent = capture?.draft ??
+        (browserRecord?.phase === "sending"
+          ? browserRecord.content
+          : undefined);
+      records.receipt(messageID, () => {
         view.adopt({
           messageID,
           createdAt: Date.now(),
@@ -820,7 +827,14 @@ export function createSessionActions(o: {
             : {}),
           parts: ledgerInputParts(input),
           state: receipt.state,
-        }));
+        }, input.kind === "shell" ? undefined : input);
+        if (sent && input.kind !== "shell") {
+          o.drafts?.consumeSentSelection(
+            sessionKey(target.sidecarId, target.sessionID),
+            sent,
+          );
+        }
+      });
       view.acknowledged(messageID);
       return { kind: "accepted", messageID };
     } catch (cause) {
@@ -1086,6 +1100,7 @@ export function createSessionActions(o: {
             agent: selection.agent,
             model: selection.model,
             variant: selection.variant,
+            selectionEdits: selection.selectionEdits,
           }], new Set()),
         retry,
       );
@@ -1107,7 +1122,10 @@ export function createSessionActions(o: {
         delivery: deliveryMode,
         ...(afterRecall ? { afterRecall } : {}),
       };
-      return await admitRecord(target, request, group, records, { sending });
+      return await admitRecord(target, request, group, records, {
+        sending,
+        capture,
+      });
     } catch (cause) {
       return refusedSend(cause);
     }

@@ -5,9 +5,12 @@
  * pending rows and derives each bubble from them. */
 import {
   coreRequestMetadata,
+  type LedgerState,
   type OutboxFrame,
   type OutboxItem,
+  type PromptSelection,
   type PublicFailure,
+  sameModelRef,
   type UserMessage,
 } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
@@ -23,6 +26,10 @@ import {
   type PromptViewSource,
 } from "./prompt-view.ts";
 import type { ClientIntent } from "./requests.ts";
+import {
+  type PromptChoices,
+  resolveSessionSelectionContext,
+} from "./prompt-selection.ts";
 
 export interface PromptLedgerPorts {
   recall(messageID: string): Promise<unknown>;
@@ -39,7 +46,9 @@ export interface PromptLedgerView {
   /** Apply one ledger frame for this session. */
   frame(items: readonly OutboxItem[], settled?: OutboxFrame["settled"]): void;
   /** Show a ledger record learned outside a frame (reload evidence). */
-  adopt(item: OutboxItem): void;
+  adopt(item: OutboxItem, selection?: PromptChoices): void;
+  /** Display only: the fields this tab has handed to the ledger for this session. */
+  pendingSelection(): PromptSelection | undefined;
   /** The ledger acknowledged this tab's intent: its record speaks now. */
   acknowledged(messageID: string): void;
   /** Show (or update) the browser's own unacknowledged intent; `intent` is
@@ -68,6 +77,35 @@ export interface PromptLedgerView {
   stop(): void;
 }
 
+function pendingPromptSelection(
+  input: PromptChoices,
+): PromptSelection | undefined {
+  const { agent, model, variant, selectionEdits } = input;
+  if (!selectionEdits?.length) return;
+  return {
+    ...(selectionEdits.includes("agent") ? { agent } : {}),
+    ...(selectionEdits.includes("model") ? { model } : {}),
+    ...(selectionEdits.includes("variant") ? { variant } : {}),
+  };
+}
+
+function selectionConfirmed(
+  applied: PromptSelection | undefined,
+  pending: PromptSelection,
+): boolean {
+  return !!applied &&
+    (pending.agent === undefined || applied.agent === pending.agent) &&
+    (pending.model === undefined ||
+      sameModelRef(applied.model, pending.model)) &&
+    (!Object.hasOwn(pending, "variant") || applied.variant === pending.variant);
+}
+
+function selectionSettled(state: LedgerState): boolean {
+  return state.phase === "withdrawn" || state.phase === "settled" ||
+    state.phase === "unknown" ||
+    state.phase === "started" && state.evidence === "adapter-completed";
+}
+
 export function createPromptLedgerView(input: {
   target: Selection;
   transcript(): TranscriptOwner | undefined;
@@ -90,6 +128,7 @@ export function createPromptLedgerView(input: {
   // recency bookkeeping. Only the matching native history can do that.
   const awaitingModel = new Set<string>();
   const rejections = new Map<string, string>();
+  const pendingSelections = new Map<string, PromptSelection>();
   // Row readers and the composer observe different facts. A delivery label
   // update must not wake other bubbles or republish the Stop membership.
   const binding = (input.factory ?? createState)({
@@ -98,6 +137,7 @@ export function createPromptLedgerView(input: {
     byID: Object.create(null) as Record<string, number>,
     unstarted: [] as readonly string[],
     running: [] as readonly string[],
+    pendingSelection: undefined as PromptSelection | undefined,
   });
   const views = new Map<
     string,
@@ -204,6 +244,7 @@ export function createPromptLedgerView(input: {
     return !same;
   }
   function observe(): void {
+    confirmSelection();
     for (const id of awaitingModel) {
       const message = transcript?.projection.state.messagesByID[id];
       if (
@@ -218,6 +259,42 @@ export function createPromptLedgerView(input: {
           console.error("Prompt admission bookkeeping", cause);
         }
       }
+    }
+  }
+  function publishSelection(): void {
+    const pending = pendingSelections.size
+      ? Object.assign({}, ...pendingSelections.values())
+      : undefined;
+    binding.update((value) => value.pendingSelection = pending);
+  }
+
+  function confirmSelection(): void {
+    if (!pendingSelections.size || !transcript) return;
+    const { latestPrompt, info } = transcript.state;
+    const applied = resolveSessionSelectionContext(
+      latestPrompt,
+      info?.selection,
+    );
+    let changed = false;
+    for (const [id, pending] of pendingSelections) {
+      // The current selection cannot confirm a later Send while an earlier
+      // one is still waiting. A confirmed prompt can also advance past older
+      // records that were no longer resident when this transcript caught up.
+      if (
+        !(latestPrompt && pendingSelections.has(latestPrompt.id)) &&
+        !selectionConfirmed(applied, pending)
+      ) {
+        break;
+      }
+      pendingSelections.delete(id);
+      changed = true;
+    }
+    if (changed) publishSelection();
+  }
+
+  function settleSelection(id: string, state: LedgerState): void {
+    if (selectionSettled(state) && pendingSelections.delete(id)) {
+      publishSelection();
     }
   }
   function bind(): void {
@@ -290,8 +367,18 @@ export function createPromptLedgerView(input: {
     locals.delete(messageID);
     retiredBeforeReceipt.delete(messageID);
   }
-  function adopt(item: OutboxItem): void {
+  function adopt(item: OutboxItem, selection?: PromptChoices): void {
     bind();
+    const state = rows.get(item.messageID)?.state ?? item.state;
+    const pending = selection && pendingPromptSelection(selection);
+    if (
+      pending && !selectionSettled(state) &&
+      !retiredBeforeReceipt.has(item.messageID)
+    ) {
+      pendingSelections.set(item.messageID, pending);
+      confirmSelection();
+      if (pendingSelections.has(item.messageID)) publishSelection();
+    }
     const id = item.messageID;
     // An RPC result only fills in a row until the live projection speaks.
     if (!rows.has(id) && !retiredBeforeReceipt.has(id)) updateRow(item);
@@ -318,7 +405,10 @@ export function createPromptLedgerView(input: {
       bind();
       const ids = new Set(items.map((item) => item.messageID));
       const touched: string[] = [];
-      for (const row of settled ?? []) rememberRetirement(row.messageID);
+      for (const row of settled ?? []) {
+        rememberRetirement(row.messageID);
+        settleSelection(row.messageID, row.state);
+      }
       for (const id of [...rows.keys()]) {
         if (ids.has(id)) continue;
         rememberRetirement(id);
@@ -333,11 +423,13 @@ export function createPromptLedgerView(input: {
       }
       for (const item of items) {
         if (updateRow(item)) touched.push(item.messageID);
+        settleSelection(item.messageID, item.state);
       }
       observe();
       changed(touched);
     },
     adopt,
+    pendingSelection: () => binding.state.pendingSelection,
     acknowledged(messageID) {
       // The pending row stays: the ledger's record or native history owns it.
       forgetLocal(messageID);

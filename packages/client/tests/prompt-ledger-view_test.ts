@@ -5,7 +5,12 @@ import {
   assertNotStrictEquals,
   assertStrictEquals,
 } from "@std/assert";
-import type { LedgerState, OutboxItem, UserMessage } from "@otk/protocol";
+import type {
+  LedgerState,
+  OutboxItem,
+  PromptSelection,
+  UserMessage,
+} from "@otk/protocol";
 import {
   commandProgress,
   createPromptLedgerView,
@@ -14,6 +19,7 @@ import {
 import { deliveryLabel, promptView, recallLimit } from "../prompt-view.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
 import type { TranscriptOwner } from "../transcript.ts";
+import { effectiveSelection, submittedChoices } from "../prompt-selection.ts";
 import { emptyDraft } from "../drafts.ts";
 import {
   createPromptRecords,
@@ -44,6 +50,7 @@ function fixture(
     for (const listener of listeners) listener();
   };
   const transcript = {
+    state: {} as { latestPrompt?: PromptSelection & { id: string } },
     projection,
     send(value: import("../pending-send.ts").PendingSend) {
       projection.send(value);
@@ -79,8 +86,66 @@ function fixture(
       sendLocalAgain: (id) => (calls.push(["again", id]), done()),
     },
   });
-  return { view, projection, calls, committed, publish };
+  const applySelection = (id: string, selection: PromptSelection) => {
+    transcript.state.latestPrompt = { id, ...selection };
+    publish();
+  };
+  return { view, projection, calls, committed, publish, applySelection };
 }
+
+Deno.test("admitted choices stay visible until the native echo without becoming Send edits", () => {
+  const { view, applySelection } = fixture();
+  const old = { provider: "fixture", model: "old" };
+  const next = { provider: "fixture", model: "next" };
+  const later = { provider: "fixture", model: "later" };
+  const first = item("first", { phase: "admitted" });
+  applySelection("previous", { model: old });
+  view.adopt(first, { model: next, selectionEdits: ["model"] });
+
+  const projected = effectiveSelection(emptyDraft(), {
+    agents: [],
+    context: { model: old, admittedSelection: view.pendingSelection() },
+  });
+  assertEquals(projected.model.value, next);
+  assertEquals(projected.model.source, "pending");
+  assertEquals(submittedChoices(projected).selectionEdits, []);
+  assertEquals(submittedChoices(projected).model, old);
+  const edited = effectiveSelection({ ...emptyDraft(), model: later }, {
+    agents: [],
+    context: { model: old, admittedSelection: view.pendingSelection() },
+  });
+  assertEquals(edited.model.value, later);
+  assertEquals(submittedChoices(edited).selectionEdits, ["model"]);
+
+  const second = item("second", { phase: "admitted" });
+  view.adopt(second, { model: old, selectionEdits: ["model"] });
+  assertEquals(view.pendingSelection(), { model: old });
+  applySelection("first", { model: next });
+  assertEquals(view.pendingSelection(), { model: old });
+  view.frame([second], [{
+    messageID: "first",
+    state: {
+      phase: "started",
+      evidence: "native-promotion",
+    },
+  }]);
+  view.frame([], [{
+    messageID: "second",
+    state: {
+      phase: "withdrawn",
+      by: "recall",
+    },
+  }]);
+  assertEquals(view.pendingSelection(), undefined);
+
+  view.adopt(item("third", { phase: "admitted" }), {
+    model: later,
+    selectionEdits: ["model"],
+  });
+  applySelection("unrelated-prompt", { model: later });
+  assertEquals(view.pendingSelection(), undefined);
+  view.stop();
+});
 
 Deno.test("applied model recency survives the ledger-to-native handoff", () => {
   for (const frameFirst of [true, false]) {
