@@ -237,6 +237,13 @@ export function resolveAssignedTask(input: {
     answer;
 }
 
+export function pendingSelectionChangesPane(
+  pending: Selection | undefined,
+  current: Selection | undefined,
+): boolean {
+  return !!pending && !sameSessionIdentity(current, pending);
+}
+
 export function shouldSkipRedundantExplicitRevisit(input: {
   explicit: boolean;
   at: number;
@@ -2894,7 +2901,14 @@ export function createShellNavigation(o: {
     recoverDeletedPrompt,
     cancelDeletedRecovery,
     createOffer() {
-      if (store.state.pendingSelection) return;
+      if (
+        pendingSelectionChangesPane(
+          store.state.pendingSelection,
+          pane().session,
+        )
+      ) {
+        return;
+      }
       const intent = taskNavigation.creation();
       if (!intent || !resources.connected(intent.sidecarId)) return;
       if (
