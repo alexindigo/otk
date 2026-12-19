@@ -2,13 +2,16 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import {
   OperationFailure,
+  type ProviderStartResult,
   type SignInGuidedState,
   type SignInTerminal,
 } from "@otk/protocol";
+import { type HarnessSink, recognizeCodePromptSignIn } from "@otk/harness";
 import {
-  createCodePromptSignInRecognizer,
-  type HarnessSink,
-} from "@otk/harness";
+  createDockerPlace,
+  resolveDockerConfig,
+  SHIPPED_TEMPLATE,
+} from "@otk/containers";
 import { OtkDb, SessionOwners, sessionOwnersMigrations } from "@otk/store";
 import {
   createTerminalSignInAttempt,
@@ -19,8 +22,12 @@ import { OwnershipMap } from "../../../core/index/ownership.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import type { RequestExecution } from "../../../core/requests/types.ts";
-import type { SignInExitOutcome } from "../../../core/terminals/host.ts";
+import {
+  type SignInExitOutcome,
+  TerminalHost,
+} from "../../../core/terminals/host.ts";
 import { test } from "../../support/resources.ts";
+import { waitFor } from "../../support/wait-for.ts";
 import { stub } from "./rpc_test.ts";
 import { fixture } from "./support.ts";
 
@@ -403,11 +410,117 @@ Deno.test("hostedProviders.signInToolID discovers cold toolRoutes and removes st
   );
 });
 
+test("container provider sign-in starts guided and verifies the selected tool before binding", async () => {
+  const root = await fixture();
+  const terminal = { ...terminalFixture, instance: "work" };
+  const exit = Promise.withResolvers<SignInExitOutcome>();
+  const events: string[] = [];
+  const url = "https://auth.example.test/authorize?state=container";
+  const launch = { argv: ["fixture-cli"] as const, cwd: root };
+  const terminals = await TerminalHost.start({
+    statePath: root,
+    dataDir: root,
+    environment: {},
+    signal: new AbortController().signal,
+  });
+  terminals.prepareSignIn = (instance, spec) => {
+    assertEquals(instance, terminal.instance);
+    assertEquals(spec, launch);
+    return Promise.resolve(() => Promise.resolve(terminal));
+  };
+  terminals.waitSignInExit = (_terminal, _signal, onOutput) => {
+    onOutput?.(new TextEncoder().encode(`Visit: ${url}\nPaste code here >`));
+    return exit.promise;
+  };
+  terminals.closeSignIn = () => {
+    events.push("close");
+    return Promise.resolve();
+  };
+
+  const place = createDockerPlace({
+    config: resolveDockerConfig(SHIPPED_TEMPLATE, terminal.instance, {
+      HOME: root,
+    }),
+    statePath: root,
+  });
+  const harness = place.createPrimaryHarness(() =>
+    stub({
+      providers: {
+        list: () => Promise.resolve([]),
+        observe: () => () => {},
+        account: () => Promise.resolve(),
+        signIn: () => launch,
+        signInToolID: () => Promise.resolve("fixture-tool"),
+        start: (input) => {
+          if (input.kind === "external" && !input.signIn) events.push("bind");
+          return Promise.resolve(null);
+        },
+      },
+      externalTools: {
+        list: () => [],
+        refresh() {},
+        launch: (id) => id === "fixture-tool" ? launch : undefined,
+        recognizer: (id) =>
+          id === "fixture-tool" ? recognizeCodePromptSignIn : undefined,
+        verify: (id) => {
+          assertEquals(id, "fixture-tool");
+          events.push("verify");
+          return Promise.resolve("signed-in");
+        },
+      },
+    })
+  );
+  const db = new OtkDb(root, [sessionOwnersMigrations], { busyms: 0 });
+  const instances = new InstanceRegistry({
+    id: terminal.instance,
+    kind: "container",
+  }, harness);
+  const rpc = new RpcRegistry(harness, db);
+  rpc.bindSessions(
+    instances,
+    new OwnershipMap(new SessionOwners(db), () => {}),
+  );
+  registerProviders(rpc, harness, terminals);
+  let attempt: ProviderStartResult = null;
+  try {
+    await instances.default.start({} as HarnessSink);
+    instances.default.connectionState = "connected";
+    attempt = await rpc.dispatch("providers.start", {
+      instance: terminal.instance,
+      integrationID: "fixture-agent",
+      kind: "external",
+      methodID: "fixture-login",
+      signIn: true,
+    }, {
+      id: "container-guided",
+      signal: new AbortController().signal,
+      defer() {},
+    }) as ProviderStartResult;
+    assertEquals(attempt?.info, { kind: "terminal", terminal, guided: true });
+    const params = { id: attempt!.id };
+    assertEquals(await rpc.dispatch("providers.guided", params), {
+      kind: "ready",
+      url,
+      inputKind: "code",
+    });
+    exit.resolve({ reason: "exited", exitCode: 0 });
+    const status = await waitFor(
+      () => rpc.dispatch("providers.status", params),
+      (state) => state !== "pending",
+    );
+    assertEquals(status, "complete");
+    assertEquals(events, ["close", "verify", "bind"]);
+  } finally {
+    if (attempt) await rpc.dispatch("providers.cancel", { id: attempt.id });
+    exit.resolve({ reason: "closed", exitCode: null });
+    await instances.default.stop();
+    await terminals.stop();
+    db.close();
+  }
+});
+
 Deno.test("createTerminalSignInAttempt: guided flow streams output, validates & writes code, retries invalid code, and reveals on failure/timeout", async () => {
   const enc = (text: string) => new TextEncoder().encode(text);
-  const recognizeFixture = createCodePromptSignInRecognizer([
-    "auth.example.test",
-  ]);
   const exit = Promise.withResolvers<SignInExitOutcome>();
   const written: string[] = [];
   let pushOutput: ((bytes: Uint8Array) => void) | undefined;
@@ -422,7 +535,7 @@ Deno.test("createTerminalSignInAttempt: guided flow streams output, validates & 
     },
     closeTerminal: () => Promise.resolve(),
     verifyTool: () => Promise.resolve("signed-in"),
-    recognize: recognizeFixture,
+    recognize: recognizeCodePromptSignIn,
     writeInput: (text) => {
       written.push(text);
       return Promise.resolve();
@@ -498,9 +611,6 @@ Deno.test("createTerminalSignInAttempt: guided flow streams output, validates & 
 
 Deno.test("createTerminalSignInAttempt: guided writeInput error and starting timeout auto-reveal interactive", async () => {
   const enc = (text: string) => new TextEncoder().encode(text);
-  const recognizeFixture = createCodePromptSignInRecognizer([
-    "auth.example.test",
-  ]);
   // 1. writeInput error reveals interactive.
   const exit1 = Promise.withResolvers<SignInExitOutcome>();
   let push1: ((bytes: Uint8Array) => void) | undefined;
@@ -515,7 +625,7 @@ Deno.test("createTerminalSignInAttempt: guided writeInput error and starting tim
     },
     closeTerminal: () => Promise.resolve(),
     verifyTool: () => Promise.resolve("signed-out"),
-    recognize: recognizeFixture,
+    recognize: recognizeCodePromptSignIn,
     writeInput: () => Promise.reject(new Error("pty closed")),
     startingTimeoutMs: 60_000,
   });
@@ -535,7 +645,7 @@ Deno.test("createTerminalSignInAttempt: guided writeInput error and starting tim
     waitExit: () => exit2.promise,
     closeTerminal: () => Promise.resolve(),
     verifyTool: () => Promise.resolve("signed-out"),
-    recognize: recognizeFixture,
+    recognize: recognizeCodePromptSignIn,
     writeInput: () => Promise.resolve(),
     startingTimeoutMs: 25,
   });
