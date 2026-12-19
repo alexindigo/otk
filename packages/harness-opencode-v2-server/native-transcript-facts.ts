@@ -8,6 +8,7 @@ import {
   withNativeTranscriptDb,
 } from "./native-transcript-position.ts";
 import {
+  liveTurnSelection,
   type TranscriptFacts,
   type TranscriptInput,
   TranscriptReads,
@@ -107,7 +108,9 @@ export async function readNativeTranscriptFacts(
       if (identity) throw error;
       return undefined;
     }, lane);
-  return await reader.facts(input, signal, readSQL, function fallbackSource() {
+  // The same session read that proves the source names the live selection.
+  const facts = { ...input, live: input.live ?? liveTurnSelection(raw) };
+  return await reader.facts(facts, signal, readSQL, function fallbackSource() {
     return identity
       ? `api:fallback:sql:${identity}:${service}`
       : `api:${service}`;

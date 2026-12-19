@@ -13,10 +13,16 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { mapMessage, mapTool, partID } from "../map.ts";
 import {
   factsFrom,
+  liveTurnSelection,
   resolveTurnSelection,
   scalarMessage,
+  unansweredRunsLive,
 } from "../transcript-reads.ts";
-import { Messages, type NativeMessage } from "../messages.ts";
+import {
+  Messages,
+  type NativeMessage,
+  type NativeSession,
+} from "../messages.ts";
 import { toolImagePartID } from "../image-reads.ts";
 import { MessagePrefetchCache } from "../prefetch.ts";
 import { Transcript } from "../transcript.ts";
@@ -2400,4 +2406,79 @@ Deno.test("V2 cancelled page read does not map or repopulate #live when there ar
   } finally {
     await t.stop();
   }
+});
+
+Deno.test("2.345: the latest unanswered prompt runs with the live selection, not a surviving switch row", () => {
+  const opus = { providerID: "claude-agent", id: "opus" };
+  const neon = { providerID: "openrouter", id: "~google/gemini-neon-latest" };
+  const live = { model: { ...neon, variant: "default" } };
+  assertEquals(resolveTurnSelection({ model: opus }, undefined, live), {
+    agent: undefined,
+    model: live.model,
+  });
+  assertEquals(
+    resolveTurnSelection({ agent: "plan", model: opus }, { model: neon }, {
+      model: opus,
+    }),
+    { agent: "plan", model: neon },
+  );
+  assertEquals(
+    liveTurnSelection({ model: live.model } as NativeSession),
+    live,
+  );
+  assertEquals(
+    liveTurnSelection({
+      model: live.model,
+      revert: { messageID: "msg_cut" },
+    } as NativeSession),
+    undefined,
+  );
+  assertEquals(liveTurnSelection({} as NativeSession), undefined);
+  assertEquals(unansweredRunsLive(true, undefined, false, live), live);
+  assertEquals(unansweredRunsLive(false, undefined, false, live), undefined);
+  assertEquals(unansweredRunsLive(true, "msg_cut", false, live), undefined);
+  assertEquals(unansweredRunsLive(true, undefined, true, live), undefined);
+
+  const rows: NativeMessage[] = [
+    {
+      type: "model-switched",
+      id: "msg_sw_opus",
+      model: opus,
+      time: { created: 1 },
+    },
+    user("msg_user_old"),
+    { ...assistant("msg_asst_old", 3), model: neon },
+    user("msg_user_new"),
+  ];
+  const scalar = rows.map((r, i) => scalarMessage(r, i));
+  const facts = factsFrom(scalar, ["msg_user_new"], undefined, live);
+  assertEquals(facts.contexts.msg_user_new.model, live.model);
+  assertEquals(facts.metadata.prompt?.model, {
+    provider: neon.providerID,
+    model: neon.id,
+  });
+  // Without the live session (or under a cutoff) history still speaks.
+  assertEquals(
+    factsFrom(scalar, ["msg_user_new"]).contexts.msg_user_new.model,
+    { ...opus, variant: undefined },
+  );
+  // A switch made after the unanswered prompt is not that prompt's model.
+  const switched = factsFrom(
+    [
+      ...scalar,
+      scalarMessage({
+        type: "model-switched",
+        id: "msg_sw_later",
+        model: { providerID: "fake", id: "later" },
+        time: { created: 9 },
+      } as NativeMessage, scalar.length),
+    ],
+    ["msg_user_new"],
+    undefined,
+    { model: { providerID: "fake", id: "later", variant: undefined } },
+  );
+  assertEquals(switched.contexts.msg_user_new.model, {
+    ...opus,
+    variant: undefined,
+  });
 });

@@ -11,6 +11,7 @@ import {
   appliedSelection,
   deliberateSelection,
   nativeApplied,
+  runningAgent,
   selectionChanges,
 } from "../selection.ts";
 import type { NativeSession } from "../messages.ts";
@@ -1109,6 +1110,70 @@ Deno.test("a session without a model compares against native's own choice, so na
       model: { provider: "fake", model: "gpt-scripted" },
     }, undefined)).model,
     { providerID: "fake", id: "gpt-scripted" },
+  );
+});
+
+Deno.test("2.345: a session without an agent runs native's default agent, so its configured model and variant are the applied ones", async () => {
+  const agents = [
+    { id: "helper", mode: "subagent", hidden: false },
+    { id: "secret", mode: "primary", hidden: true },
+    {
+      id: "reviewer",
+      mode: "primary",
+      hidden: false,
+      model: { providerID: "fake2", id: "scripted", variant: "high" },
+    },
+    { id: "build", mode: "primary", hidden: false },
+  ];
+  assertEquals(runningAgent(agents)?.id, "reviewer");
+  assertEquals(runningAgent(agents, "build")?.id, "build");
+  assertEquals(runningAgent(agents, "missing"), undefined);
+  assertEquals(runningAgent([]), undefined);
+
+  const reads: string[] = [];
+  const client = {
+    read: (run: (api: unknown) => unknown) =>
+      Promise.resolve(run({
+        agent: {
+          list: () => {
+            reads.push("agents");
+            return { data: agents };
+          },
+        },
+        model: {
+          default: () => {
+            reads.push("default");
+            return { data: { providerID: "fake", id: "scripted" } };
+          },
+        },
+      })),
+  } as unknown as V2Client;
+  const session = {
+    id: "ses_x",
+    location: { directory: "/repo" },
+  } as NativeSession;
+  assertEquals(await nativeApplied(client, session), {
+    model: { provider: "fake2", model: "scripted" },
+    variant: "high",
+  });
+  assertEquals(reads, ["agents"]);
+  // An explicit Default variant is the default agent's own: no switch.
+  assertEquals(
+    await selectionChanges(client, session, {
+      model: { provider: "fake2", model: "scripted" },
+      selectionEdits: ["variant"],
+    }, undefined),
+    {},
+  );
+  // Another variant switches the default agent's model, never the
+  // location's default model.
+  assertEquals(
+    await selectionChanges(client, session, {
+      model: { provider: "fake2", model: "scripted" },
+      variant: "low",
+      selectionEdits: ["variant"],
+    }, undefined),
+    { model: { providerID: "fake2", id: "scripted", variant: "low" } },
   );
 });
 

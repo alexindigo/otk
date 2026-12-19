@@ -92,6 +92,7 @@ import {
   V2RequestRetention,
 } from "./request-retention.ts";
 import {
+  liveTurnSelection,
   type PrefetchInput,
   type PrefetchPage,
   type TranscriptFacts,
@@ -1303,17 +1304,18 @@ export class Transcript {
     signal: AbortSignal,
     reader = this.reader,
   ): Promise<TranscriptFacts> {
+    const raw = this.#baselines.get(input.sessionID)?.raw;
     if (this.options.facts) {
       return await this.options.facts(
         input,
         signal,
         reader,
-        this.#baselines.get(input.sessionID)?.raw,
+        raw,
         input.purpose === "history" ? "background" : "foreground",
       );
     }
     return await new TranscriptReads(reader, () => undefined).facts(
-      input,
+      { ...input, live: input.live ?? liveTurnSelection(raw) },
       signal,
     );
   }

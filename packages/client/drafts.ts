@@ -53,6 +53,9 @@ export interface DraftSendCapture {
   readonly draft: Draft;
   readonly activation?: string;
   readonly promptID?: string;
+  /** Which choice each sent selection field was: a later choice of the same
+   * value is a new one, so its admission does not consume it. */
+  readonly choices?: DraftChoices;
 }
 
 /** A draft kept apart from the composer: recall's safety copy, a closed
@@ -101,7 +104,9 @@ export function legacySendCapture(saved: LegacyCapture): boolean {
 type DraftOwner = {
   draft: Draft;
   setFallbackSelection(selection: DraftSelection): void;
-  consumeFallbackSelection(sent: Draft): boolean;
+  consumeFallbackSelection(sent: Draft, unchanged: ChoiceUnchanged): boolean;
+  /** The stamp of each selection field's latest change. */
+  choices: DraftChoices;
   revision: number;
   captures: Map<string, Capture>;
   writer: object;
@@ -134,6 +139,53 @@ export interface Draft {
   editor?: { text: string; chipID?: string };
 }
 type DraftSelection = Pick<Draft, "agent" | "model" | "variant" | "slot">;
+type ChoiceField = keyof DraftSelection;
+const choiceFields: readonly ChoiceField[] = [
+  "agent",
+  "model",
+  "variant",
+  "slot",
+];
+/** Per selection field, the stamp of its latest change on this draft. */
+export type DraftChoices = Readonly<Partial<Record<ChoiceField, number>>>;
+type ChoiceUnchanged = (field: ChoiceField) => boolean;
+
+function sameChoice(field: ChoiceField, previous: Draft, next: Draft): boolean {
+  if (field === "model") {
+    return previous.model === next.model ||
+      sameModelRef(previous.model, next.model);
+  }
+  if (field === "variant") {
+    return Object.hasOwn(previous, "variant") ===
+        Object.hasOwn(next, "variant") && previous.variant === next.variant;
+  }
+  return previous[field] === next[field];
+}
+
+/** Each change of a selection field is a new choice, even back to an earlier
+ * value: picking B and then A again after sending A is a deliberate A. */
+export function stampChoices(
+  choices: DraftChoices,
+  previous: Draft,
+  next: Draft,
+  stamp: () => number,
+): DraftChoices {
+  let result = choices;
+  for (const field of choiceFields) {
+    if (!sameChoice(field, previous, next)) {
+      result = { ...result, [field]: stamp() };
+    }
+  }
+  return result;
+}
+
+/** A field is still the sent choice when no change was stamped since Send. */
+export function choiceUnchanged(
+  current: DraftChoices,
+  sent: DraftChoices | undefined,
+): ChoiceUnchanged {
+  return (field) => !sent || (current[field] ?? 0) === (sent[field] ?? 0);
+}
 
 function draftSelection(draft?: Draft): DraftSelection {
   if (!draft) return {};
@@ -199,14 +251,26 @@ export function clearDraft(draft: Draft): Draft {
   return replaceDraftContent(draft, emptyDraft());
 }
 
-/** Retire the exact choices admitted by this Send, leaving later edits alone. */
-function consumeSentDraftSelection(fallback: Draft, sent: Draft): Draft {
+/** Retire the exact choices admitted by this Send, leaving later edits alone,
+ * including a later choice of the same value. */
+export function consumeSentDraftSelection(
+  fallback: Draft,
+  sent: Draft,
+  unchanged: ChoiceUnchanged = () => true,
+): Draft {
   const selection = draftSelection(fallback);
   const before = Object.keys(selection).length;
-  if (selection.agent === sent.agent) delete selection.agent;
-  if (sameModelRef(selection.model, sent.model)) delete selection.model;
-  if (selection.slot === sent.slot) delete selection.slot;
-  if (Object.hasOwn(sent, "variant") && selection.variant === sent.variant) {
+  if (unchanged("agent") && selection.agent === sent.agent) {
+    delete selection.agent;
+  }
+  if (unchanged("model") && sameModelRef(selection.model, sent.model)) {
+    delete selection.model;
+  }
+  if (unchanged("slot") && selection.slot === sent.slot) delete selection.slot;
+  if (
+    unchanged("variant") && Object.hasOwn(sent, "variant") &&
+    selection.variant === sent.variant
+  ) {
     delete selection.variant;
   }
   return Object.keys(selection).length === before
@@ -296,7 +360,7 @@ export interface Drafts {
     release?: () => void,
   ): void;
   captureSend(key: string, draft: Draft): DraftSendCapture;
-  consumeSentSelection(key: string, sent: Draft): void;
+  consumeSentSelection(key: string, sent: Draft, choices?: DraftChoices): void;
   recall(
     key: string,
     prompts: readonly OutboxInput[],
@@ -393,12 +457,13 @@ export function createDrafts(
       setFallbackSelection(selection) {
         fallback = replaceDraftSelection(fallback, selection);
       },
-      consumeFallbackSelection(sent) {
-        const next = consumeSentDraftSelection(fallback, sent);
+      consumeFallbackSelection(sent, unchanged) {
+        const next = consumeSentDraftSelection(fallback, sent, unchanged);
         if (next === fallback) return false;
         fallback = next;
         return true;
       },
+      choices: {},
       revision: 0,
       captures: new Map(),
       writer: {},
@@ -416,7 +481,13 @@ export function createDrafts(
       state.revision++;
     });
   };
+  let choiceStamp = 0;
+  const stamp = () => ++choiceStamp;
+  const choose = (owner: DraftOwner, previous: Draft, next: Draft) => {
+    owner.choices = stampChoices(owner.choices, previous, next, stamp);
+  };
   const assign = (key: string, owner: DraftOwner, draft: Draft) => {
+    choose(owner, owner.draft, draft);
     owner.draft = draft;
     owner.revision++;
     reverts.changed(key);
@@ -463,6 +534,7 @@ export function createDrafts(
       const previous = captured.draft;
       const next = typeof change === "function" ? change(previous) : change;
       if (next !== previous) {
+        choose(captured, previous, next);
         captured.draft = next;
         captured.revision++;
         if (!transaction) reverts.changed(key);
@@ -904,16 +976,19 @@ export function createDrafts(
       changed();
     },
     captureSend(key, draft) {
+      const choices = values.get(key)?.choices;
       return {
         draft: structuredClone(draft),
         promptID: prompts?.draft(key)?.messageID,
+        ...(choices ? { choices: { ...choices } } : {}),
       };
     },
-    consumeSentSelection(key, sent) {
+    consumeSentSelection(key, sent, choices) {
       const owner = values.get(key);
+      const unchanged = choiceUnchanged(owner?.choices ?? {}, choices);
       const open = prompts?.draft(key)?.content;
-      const next = open && consumeSentDraftSelection(open, sent);
-      const fallbackChanged = owner?.consumeFallbackSelection(sent);
+      const next = open && consumeSentDraftSelection(open, sent, unchanged);
+      const fallbackChanged = owner?.consumeFallbackSelection(sent, unchanged);
       if (!fallbackChanged && open === next) return;
       if (owner) owner.revision++;
       reverts.changed(key);
@@ -998,6 +1073,8 @@ export function createDrafts(
           destination.setFallbackSelection(sourceSelection);
           destination.revision++;
         }
+        // The choices travel with the selection they stamp.
+        if (!hasOwnSelection) destination.choices = source.choices;
         for (const [id, capture] of source.captures) {
           destination.captures.set(id, capture);
         }
