@@ -4,7 +4,7 @@ import type {
   ToolEvidence,
 } from "./external-tool-signins.ts";
 import {
-  createCodePromptSignInRecognizer,
+  recognizeCodePromptSignIn,
   recognizeGoogleOAuthSignIn,
 } from "./sign-in-recognizer.ts";
 import type { SignInTerminalLaunch } from "@otk/protocol";
@@ -53,10 +53,7 @@ export function externalToolCommands(
       return claudeEvidence(await run([executable, "auth", "status"], signal));
     },
     launch: () => launch([executable, "auth", "login", "--claudeai"]),
-    recognize: createCodePromptSignInRecognizer([
-      `${executable}.ai`,
-      "console.anthropic.com",
-    ]),
+    recognize: recognizeCodePromptSignIn,
     async signOut(signal) {
       const result = await run([executable, "auth", "logout"], signal);
       if (result.code !== 0) {

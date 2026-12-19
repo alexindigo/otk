@@ -1,19 +1,34 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import {
-  createCodePromptSignInRecognizer,
   createGuidedPromptTracker,
   extractUrls,
+  isHttpsUrl,
   normalizeTerminalOutput,
+  recognizeCodePromptSignIn as recognizeCodePrompt,
   recognizeGoogleOAuthSignIn,
 } from "../sign-in-recognizer.ts";
 
 const enc = (text: string) => new TextEncoder().encode(text);
 
-const recognizeCodePrompt = createCodePromptSignInRecognizer([
-  "auth.example.test",
-  "console.anthropic.com",
-]);
+Deno.test("isHttpsUrl requires a parseable HTTPS URL", () => {
+  for (
+    const url of [
+      "https://sso.example.org/oauth/authorize",
+      "https://accounts.google.com/o/oauth2/auth",
+      "HTTPS://auth.example.test/sign-in",
+    ]
+  ) assertEquals(isHttpsUrl(url), true, url);
+  for (
+    const url of [
+      "http://sso.example.org/oauth/authorize",
+      "javascript:void(0)",
+      "file:///home/example",
+      "https://",
+      "not a URL",
+    ]
+  ) assertEquals(isHttpsUrl(url), false, url);
+});
 
 Deno.test("normalizeTerminalOutput extracts deduplicated OSC-8 links and strips ANSI/control sequences", () => {
   const url =
@@ -49,7 +64,87 @@ Deno.test("extractUrls prefers OSC-8 links and unwraps 80-column wrapped plain U
   assertEquals(extractUrls(wrappedText, [expectedWrapped]), [expectedWrapped]);
 });
 
-Deno.test("createCodePromptSignInRecognizer recognizes ready prompt, wrapped URL, console.anthropic.com, invalid code, starting, and interactive", () => {
+Deno.test("extractUrls rejoins the narrow sign-in URL across the host and query", () => {
+  const text = [
+    "If the browser didn't open, visit: https://login",
+    ".example/cai/oauth/authorize?code=true&client_id=9d1c",
+    "de&redirect_uri=https%3A%2F%2Fplatform.login.example",
+    "%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api",
+    "_key&code_challenge=swICZWh9wolW&state=riwq0FwUfQ",
+    "Paste code here if prompted >",
+  ].join("\n");
+  assertEquals(extractUrls(text, []), [
+    "https://login.example/cai/oauth/authorize?code=true&client_id=9d1cde" +
+    "&redirect_uri=https%3A%2F%2Fplatform.login.example%2Foauth%2Fcode%2Fcallback" +
+    "&scope=org%3Acreate_api_key&code_challenge=swICZWh9wolW&state=riwq0FwUfQ",
+  ]);
+});
+
+Deno.test("extractUrls joins a short query continuation and stops at terminal prose", () => {
+  const url = "https://sso.example.org/?state=";
+  assertEquals(
+    extractUrls(`${url}\nabc123\nLoading...\nPaste code here >`, []),
+    [`${url}abc123`],
+  );
+  assertEquals(
+    extractUrls(`${url}abc123\nLoading...\nPaste code here >`, []),
+    [`${url}abc123`],
+  );
+});
+
+Deno.test("code prompt prefers the sign-in cue to unrelated links", () => {
+  const url = "https://sso.example.org/oauth/authorize?state=fixture";
+  const text = [
+    "Documentation: https://auth.example.test/help",
+    "If the browser didn't open, visit:",
+    url,
+    "Support: https://auth.example.test/support",
+    "Paste code here >",
+    "https://auth.example.test/after-prompt",
+  ].join("\n");
+
+  assertEquals(recognizeCodePrompt(text, []), {
+    kind: "ready",
+    url,
+    inputKind: "code",
+  });
+});
+
+Deno.test("code prompt uses the last HTTPS URL before the prompt without a cue", () => {
+  const url = "https://sso.example.org/authorize";
+  const text = [
+    url,
+    "https://auth.example.test/help",
+    url,
+    "Paste code here >",
+    "https://auth.example.test/after-prompt",
+  ].join("\n");
+  assertEquals(recognizeCodePrompt(text, []), {
+    kind: "ready",
+    url,
+    inputKind: "code",
+  });
+  assertEquals(
+    recognizeCodePrompt(
+      "Paste code here >\nhttps://auth.example.test/after",
+      [],
+    ),
+    { kind: "starting" },
+  );
+});
+
+Deno.test("code prompt prefers a valid OSC-8 destination to a displayed URL", () => {
+  const url = "https://sso.example.org/oauth/authorize?state=osc";
+  assertEquals(
+    recognizeCodePrompt(
+      "Visit: https://auth.example.test/displayed\nPaste code here >",
+      ["http://idp.example.org/insecure", url],
+    ),
+    { kind: "ready", url, inputKind: "code" },
+  );
+});
+
+Deno.test("code prompt recognizes ready state, a wrapped URL, invalid code, starting, and interactive", () => {
   const url =
     "https://auth.example.test/oauth/authorize?code=true&client_id=abc&state=123";
   assertEquals(

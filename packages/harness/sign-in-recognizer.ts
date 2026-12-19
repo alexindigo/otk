@@ -5,7 +5,7 @@ export type { SignInGuidedState, SignInPromptRecognizer };
 
 const OSC8_LINK_PATTERN =
   // deno-lint-ignore no-control-regex
-  /\x1b\]8;[^;\x07\x1b]*;(https:\/\/[^\x07\x1b]+)(?:\x07|\x1b\\)/g;
+  /\x1b\]8;[^;\x07\x1b]*;(https:\/\/[^\x07\x1b]+)(?:\x07|\x1b\\)/gi;
 // deno-lint-ignore no-control-regex
 const OSC_PATTERN = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
 // deno-lint-ignore no-control-regex
@@ -17,17 +17,21 @@ const ESC_OTHER_PATTERN = /\x1b[@-Z\\-_]/g;
 // deno-lint-ignore no-control-regex
 const CONTROL_PATTERN = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 
-const URL_IN_LINE_PATTERN = /https:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+/g;
+const URL_IN_LINE_PATTERN = /https:\/\/[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+/gi;
 const URL_CONTINUATION_PATTERN = /^[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+$/;
-const WRAP_COLUMN_FLOOR = 76;
+const URL_QUERY_PATTERN = /[?&%]/;
+const URL_FRAGMENT_PATTERN = /[&=%_-]/;
+const ONE_WORD_SENTENCE_PATTERN = /^[A-Za-z]+[.!]+$/;
+const WRAP_COLUMN_FLOOR = 40;
+const SIGN_IN_URL_CUE_PATTERN =
+  /\b(?:visit|sign in at|authorize the application|open this url):$/i;
 
-const CODE_PROMPT_PATTERN = /Paste code here(?:\s+if prompted)?\s*>/i;
+const CODE_PROMPT_PATTERN = /Paste code here(?:\s+if prompted)?\s*>/gi;
 const CODE_INVALID_PATTERN =
   /Invalid code\.\s*Please make sure the full code was copied\./i;
 const CODE_INTERACTIVE_PATTERN =
   /Press Enter|Select login method|Choose the text style|Login failed:|Already logged in/i;
 
-const GOOGLE_URL_PATTERN = /^https:\/\/accounts\.google\.com\//;
 const GOOGLE_CALLBACK_PROMPT_PATTERN =
   /manually copy the URL you get redirected to|paste it below/i;
 const GOOGLE_CODE_PROMPT_PATTERN = /Enter the authorization code\s*:/i;
@@ -43,10 +47,6 @@ const INVALID_CODE_MESSAGE =
 
 const MAX_BUFFER_CHARS = 32 * 1024;
 const DEFAULT_STARTING_TIMEOUT_MS = 5_000;
-
-function escapeRegex(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 export function normalizeTerminalOutput(
   raw: string,
@@ -71,88 +71,110 @@ export function normalizeTerminalOutput(
   return { text, links };
 }
 
-export function extractUrls(
-  text: string,
-  links: readonly string[],
-): string[] {
-  const urls: string[] = [];
-  const seen = new Set<string>();
-  const add = (url: string) => {
-    if (url && !seen.has(url)) {
-      seen.add(url);
-      urls.push(url);
-    }
-  };
-  for (const link of links) add(link);
+export function isHttpsUrl(candidate: string): boolean {
+  try {
+    return new URL(candidate).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
+function isUrlContinuation(line: string, url: string): boolean {
+  return URL_CONTINUATION_PATTERN.test(line) && !/^https?:\/\//i.test(line) &&
+    (line.length >= WRAP_COLUMN_FLOOR || URL_FRAGMENT_PATTERN.test(line) ||
+      URL_QUERY_PATTERN.test(url) && !ONE_WORD_SENTENCE_PATTERN.test(line));
+}
+
+function* plainUrlCandidates(
+  text: string,
+): Generator<{ url: string; afterCue: boolean }> {
   const lines = text.split("\n");
+  let previousLine = "";
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     for (const match of line.matchAll(URL_IN_LINE_PATTERN)) {
       let url = match[0];
-      const end = (match.index ?? 0) + url.length;
-      if (end === line.length && line.length >= WRAP_COLUMN_FLOOR) {
-        let j = i + 1;
-        while (j < lines.length) {
-          const next = lines[j];
-          if (
-            !next || /^https?:\/\//i.test(next) ||
-            !URL_CONTINUATION_PATTERN.test(next)
-          ) {
-            break;
-          }
+      const prefix = line.slice(0, match.index).trimEnd();
+      const end = match.index + url.length;
+      if (
+        end === line.length &&
+        (line.length >= WRAP_COLUMN_FLOOR || URL_QUERY_PATTERN.test(url))
+      ) {
+        const minWidth = Math.min(line.length, WRAP_COLUMN_FLOOR);
+        while (i + 1 < lines.length && isUrlContinuation(lines[i + 1], url)) {
+          const next = lines[++i];
           url += next;
-          i = j;
-          j++;
-          if (next.length < WRAP_COLUMN_FLOOR) break;
+          if (next.length < minWidth) break;
         }
       }
-      add(url);
-    }
-  }
-  return urls;
-}
-
-export function createCodePromptSignInRecognizer(
-  hosts: readonly string[],
-): SignInPromptRecognizer {
-  const urlPattern = new RegExp(
-    `^https://(?:${hosts.map(escapeRegex).join("|")})/`,
-  );
-  return (text, links) => {
-    const url = extractUrls(text, links).find((candidate) =>
-      urlPattern.test(candidate)
-    );
-    if (url && CODE_PROMPT_PATTERN.test(text)) {
-      const hasInvalid = CODE_INVALID_PATTERN.test(text);
-      return {
-        kind: "ready",
+      yield {
         url,
-        inputKind: "code",
-        ...(hasInvalid ? { error: INVALID_CODE_MESSAGE } : {}),
+        afterCue: SIGN_IN_URL_CUE_PATTERN.test(prefix || previousLine),
       };
     }
-    if (CODE_INTERACTIVE_PATTERN.test(text)) {
-      return { kind: "interactive" };
-    }
-    return { kind: "starting" };
-  };
+    previousLine = lines[i].trimEnd() || previousLine;
+  }
+}
+
+export function extractUrls(text: string, links: readonly string[]): string[] {
+  const urls = new Set(links.filter(Boolean));
+  for (const { url } of plainUrlCandidates(text)) urls.add(url);
+  return [...urls];
+}
+
+function signInUrl(
+  outputBeforePrompt: string,
+  links: readonly string[],
+): string | undefined {
+  // OSC-8 provides the exact destination, even when its displayed label wraps.
+  const link = links.find(isHttpsUrl);
+  if (link) return link;
+  let cued: string | undefined;
+  let latest: string | undefined;
+  for (const { url, afterCue } of plainUrlCandidates(outputBeforePrompt)) {
+    if (!isHttpsUrl(url)) continue;
+    latest = url;
+    if (afterCue) cued = url;
+  }
+  return cued ?? latest;
+}
+
+export function recognizeCodePromptSignIn(
+  text: string,
+  links: readonly string[],
+): SignInGuidedState {
+  const prompt = [...text.matchAll(CODE_PROMPT_PATTERN)].at(-1);
+  const url = prompt && signInUrl(text.slice(0, prompt.index), links);
+  if (url) {
+    const hasInvalid = CODE_INVALID_PATTERN.test(text);
+    return {
+      kind: "ready",
+      url,
+      inputKind: "code",
+      ...(hasInvalid ? { error: INVALID_CODE_MESSAGE } : {}),
+    };
+  }
+  if (CODE_INTERACTIVE_PATTERN.test(text)) {
+    return { kind: "interactive" };
+  }
+  return { kind: "starting" };
 }
 
 export function recognizeGoogleOAuthSignIn(
   text: string,
   links: readonly string[],
 ): SignInGuidedState {
-  const url = extractUrls(text, links).find((candidate) =>
-    GOOGLE_URL_PATTERN.test(candidate)
-  );
+  const callback = text.search(GOOGLE_CALLBACK_PROMPT_PATTERN);
+  const prompt = callback >= 0
+    ? callback
+    : text.search(GOOGLE_CODE_PROMPT_PATTERN);
+  const url = prompt >= 0 ? signInUrl(text.slice(0, prompt), links) : undefined;
   if (url) {
-    if (GOOGLE_CALLBACK_PROMPT_PATTERN.test(text)) {
-      return { kind: "ready", url, inputKind: "callback-url" };
-    }
-    if (GOOGLE_CODE_PROMPT_PATTERN.test(text)) {
-      return { kind: "ready", url, inputKind: "code" };
-    }
+    return {
+      kind: "ready",
+      url,
+      inputKind: callback >= 0 ? "callback-url" : "code",
+    };
   }
   if (GOOGLE_INTERACTIVE_PATTERN.test(text)) {
     return { kind: "interactive" };

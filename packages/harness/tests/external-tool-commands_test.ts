@@ -5,7 +5,10 @@ import {
   claudeEvidence,
   externalToolCommands,
 } from "../external-tool-commands.ts";
-import { recognizeGoogleOAuthSignIn } from "../sign-in-recognizer.ts";
+import {
+  isHttpsUrl,
+  recognizeGoogleOAuthSignIn,
+} from "../sign-in-recognizer.ts";
 
 Deno.test("external tool status rejects ambiguous or failed results", () => {
   const result = (code: number, stdout: string) => ({
@@ -50,19 +53,59 @@ for (const scope of ["host", "container"] as const) {
       "login",
       "--claudeai",
     ]);
+    for (
+      const url of [
+        `https://${program}.ai/oauth/authorize?code=true`,
+        `https://${program}.com/cai/oauth/authorize?code=true`,
+        `https://platform.${program}.com/oauth/authorize?code=true`,
+        "https://sso.example.org/oauth/authorize",
+      ]
+    ) {
+      assertEquals(isHttpsUrl(url), true, url);
+      assertEquals(
+        native.recognize?.(`Visit: ${url}\nPaste code here if prompted > `, []),
+        { kind: "ready", url, inputKind: "code" },
+      );
+    }
+    const wrapped = [
+      `If the browser didn't open, visit: https://${program}`,
+      ".com/cai/oauth/authorize?code=true&client_id=9d1c",
+      `de&redirect_uri=https%3A%2F%2Fplatform.${program}.com`,
+      "%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api",
+      "_key&code_challenge=swICZWh9wolW&state=riwq0FwUfQ",
+      "Paste code here if prompted >",
+    ].join("\n");
+    assertEquals(native.recognize?.(wrapped, []), {
+      kind: "ready",
+      inputKind: "code",
+      url:
+        `https://${program}.com/cai/oauth/authorize?code=true&client_id=9d1cde` +
+        `&redirect_uri=https%3A%2F%2Fplatform.${program}.com%2Foauth%2Fcode%2Fcallback` +
+        "&scope=org%3Acreate_api_key&code_challenge=swICZWh9wolW&state=riwq0FwUfQ",
+    });
     assertEquals(
       native.recognize?.(
-        `https://${program}.ai/oauth/authorize?code=true\nPaste code here if prompted > `,
+        "Visit: http://idp.example.org/\nPaste code here >",
         [],
       ),
-      {
-        kind: "ready",
-        url: `https://${program}.ai/oauth/authorize?code=true`,
-        inputKind: "code",
-      },
+      { kind: "starting" },
     );
     assertEquals(profile.launch?.()?.argv, ["fixture", "login", "/isolated"]);
     assertEquals(profile.recognize, recognizeGoogleOAuthSignIn);
+    for (
+      const url of [
+        "https://accounts.google.com/o/oauth2/auth",
+        "https://idp.example.org/sso/authorize",
+      ]
+    ) {
+      assertEquals(
+        profile.recognize?.(
+          `Sign in at: ${url}\nManually copy the URL you get redirected to:`,
+          [],
+        ),
+        { kind: "ready", url, inputKind: "callback-url" },
+      );
+    }
     await native.signOut!(signal);
     await profile.signOut!(signal);
     assertEquals(calls, [
