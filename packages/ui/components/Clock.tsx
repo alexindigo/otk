@@ -1,6 +1,31 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { createContext, useContext } from "solid-js";
+import { clockRangeTextWith, clockTextWith } from "./clock-day.ts";
 import ChromeMeta from "./ChromeMeta.tsx";
 import { TimeFace } from "./TimeText.tsx";
+
+export { calendarDayDistance, localDayStart } from "./clock-day.ts";
+
+export const ClockDayContext = createContext<(() => number) | null>(null);
+
+export function useClockDay(): (() => number) | null {
+  return useContext(ClockDayContext);
+}
+
+function formatTime(at: number): string {
+  return new Date(at).toLocaleTimeString(undefined, {
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+function formatDate(at: number, includeYear: boolean): string {
+  return new Date(at).toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    year: includeYear ? "numeric" : undefined,
+  });
+}
 
 export function clockText(
   at: number,
@@ -19,23 +44,24 @@ export function clockText(
       timeZoneName: "short",
     });
   }
-  const time = new Date(at).toLocaleTimeString(undefined, {
-    hour: "numeric",
-    minute: "2-digit",
-  });
-  if (relativeTo === undefined) return time;
-  const date = new Date(at),
-    today = new Date(relativeTo),
-    yesterday = new Date(relativeTo);
-  yesterday.setDate(yesterday.getDate() - 1);
-  return date.toDateString() === today.toDateString()
-    ? time
-    : date.toDateString() === yesterday.toDateString()
-    ? `Yesterday ${time}`
-    : `${
-      date.toLocaleDateString(undefined, { month: "short", day: "numeric" })
-    } ${time}`;
+  return clockTextWith(at, relativeTo, formatTime, formatDate);
 }
+
+export function clockRangeText(
+  first: number,
+  last?: number,
+  relativeTo?: number,
+): string {
+  return clockRangeTextWith(
+    first,
+    last,
+    relativeTo,
+    " - ",
+    formatTime,
+    formatDate,
+  );
+}
+
 export function clockTitle(at: number): string {
   return new Date(at).toLocaleString(undefined, { timeZoneName: "short" });
 }
@@ -50,6 +76,7 @@ export default function Clock(
     "data-record-time"?: string;
   },
 ) {
+  const today = useClockDay();
   const date = () => new Date(props.at);
   return (
     <ChromeMeta class={props.class}>
@@ -58,7 +85,7 @@ export default function Clock(
         title={clockTitle(props.at)}
         recordTime={props["data-record-time"]}
       >
-        {clockText(props.at, props.precise, props.relativeTo)}
+        {clockText(props.at, props.precise, props.relativeTo ?? today?.())}
       </TimeFace>
     </ChromeMeta>
   );

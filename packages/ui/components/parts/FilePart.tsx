@@ -39,7 +39,6 @@ export interface ImageDialogInput {
     lamp: EntityLamp;
     who: string;
     created: number;
-    now: number;
     text?: string;
   };
   position?: { index: number; total: number };
@@ -96,8 +95,7 @@ function ImageDialogBody(props: { input: ImageDialogInput }) {
               {context().title}
             </strong>
             <span>
-              {context().who}{" "}
-              <Clock at={context().created} relativeTo={context().now} />
+              {context().who} <Clock at={context().created} />
             </span>
             <Show when={context().text}>
               <span>{context().text}</span>

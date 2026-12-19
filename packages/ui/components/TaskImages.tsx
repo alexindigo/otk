@@ -114,7 +114,6 @@ export default function TaskImages(props: {
   state: TaskImagesOwner["state"];
   groups: ImageGroup[];
   multipleMembers: boolean;
-  now(): number;
   thumbnail(position: ImagePosition): ImageRead;
   rank(position: ImagePosition): number;
   open(position: ImagePosition): Promise<unknown>;
@@ -227,10 +226,7 @@ export default function TaskImages(props: {
                     >
                       <span class="otk-task-image-meta">
                         <strong>{imageWho(items()[0])}</strong>
-                        <Clock
-                          at={items()[0].created}
-                          relativeTo={props.now()}
-                        />
+                        <Clock at={items()[0].created} />
                       </span>
                       <Show when={items()[0].text}>
                         <span class="otk-task-image-text">
