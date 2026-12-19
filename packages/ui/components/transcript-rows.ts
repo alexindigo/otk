@@ -12,6 +12,7 @@ import {
   type SessionRevertState,
   type TranscriptInteraction,
   type TranscriptReply,
+  type TranscriptState,
 } from "@otk/client";
 import type { Message, Part, Preferences } from "@otk/protocol";
 import type { PartPresentation } from "../registries/renderers.ts";
@@ -105,6 +106,9 @@ export function projectRenderableTranscriptRows(input: {
   revertKey?: string;
   gapKeys?: ReadonlySet<string>;
   olderBoundary?: string;
+  olderPage?: Pick<TranscriptState, "olderCursor" | "retryOlderPage"> & {
+    gaps: readonly Pick<TranscriptState["gaps"][number], "older">[];
+  };
   loading?: boolean;
   paging?: boolean;
   exhausted?: boolean;
@@ -181,9 +185,16 @@ export function projectRenderableTranscriptRows(input: {
     ) keys.push(key);
   }
   const collapsed = collapseAdjacentGaps(keys, input.gapKeys ?? []);
-  // This is an acquired source boundary, not a row or a visual count.
-  const showOlder = input.olderBoundary !== undefined && !input.exhausted &&
-    !input.loading && !input.paging && input.continuity !== "missing";
+  // Live history uses acquired cursors only. The standalone boundary belongs
+  // to callers without a transcript owner.
+  const { olderPage } = input;
+  const olderBoundary = olderPage
+    ? olderPage.olderCursor ?? olderPage.gaps[0]?.older
+    : input.olderBoundary;
+  const showOlder = olderBoundary !== undefined &&
+    (!olderPage || !!olderPage.retryOlderPage) &&
+    !input.exhausted && !input.loading && !input.paging &&
+    input.continuity !== "missing";
   const ordered = reconcileKeyed(
     previous?.keys,
     collapsed.keys,

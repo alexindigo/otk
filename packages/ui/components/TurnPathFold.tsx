@@ -2,7 +2,10 @@
 import "./TurnPathFold.css" with { type: "text" };
 import { createMemo, type Element, For, Show } from "solid-js";
 import { countLabel, elapsed, UNKNOWN_TIME, usageCost } from "@otk/client";
-import { transcriptDisclosureIdentity } from "../features/transcript-context.tsx";
+import {
+  sourceRegion,
+  transcriptDisclosureIdentity,
+} from "../features/transcript-context.tsx";
 import Clock from "./Clock.tsx";
 import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
 import TimeText from "./TimeText.tsx";
@@ -18,6 +21,7 @@ function TurnPathFoldDisclosure(props: {
   kind: "turnPathFold" | "turnPathTurn";
   owner: string;
   title: string;
+  messageIDs?: readonly string[];
   startedAt?: number;
   actions?: number;
   errors?: number;
@@ -34,6 +38,8 @@ function TurnPathFoldDisclosure(props: {
     () => identify({ owner: props.owner }),
   );
   const outer = props.kind === "turnPathFold";
+  const firstSource = sourceRegion(() => props.messageIDs?.[0] ?? "");
+  const lastSource = sourceRegion(() => props.messageIDs?.at(-1) ?? "");
   let button: HTMLButtonElement | undefined;
 
   function closeOnEscape(event: KeyboardEvent) {
@@ -54,7 +60,10 @@ function TurnPathFoldDisclosure(props: {
       label={props.title}
       accessibleLabel={props.title}
       hasContent={() => true}
-      triggerRef={(element) => button = element}
+      triggerRef={(element) => {
+        button = element;
+        lastSource(element);
+      }}
       lead={() => (
         <TurnPathFoldPin
           large={outer}
@@ -137,7 +146,10 @@ function TurnPathFoldDisclosure(props: {
               "has-tail-gap": !props.connectBelow && !open(),
             },
           ]}
-          ref={frame}
+          ref={(element) => {
+            frame(element);
+            firstSource(element);
+          }}
           onKeyDown={closeOnEscape}
         >
           {trigger()}
@@ -175,6 +187,7 @@ export function TurnPathStepFold(props: {
 
 export default function TurnPathFold(props: {
   fold: SilentTurnFold;
+  messageIDs: readonly string[];
   connectAbove: boolean;
   connectBelow: boolean;
   showCost: boolean;
@@ -185,6 +198,7 @@ export default function TurnPathFold(props: {
       kind="turnPathFold"
       owner={props.fold.key}
       title={countLabel(props.fold.turns.length, "silent turn")}
+      messageIDs={props.messageIDs}
       actions={props.fold.actions}
       errors={props.fold.errors}
       durationMs={props.fold.durationMs}

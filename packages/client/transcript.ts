@@ -141,6 +141,25 @@ export function olderJoinsNewestRead(input: {
     (input.fetching || input.syncState === "cached");
 }
 
+interface TranscriptEdge {
+  scrollTop: number;
+  viewportHeight: number;
+}
+
+export function shouldPrefetchOlderEdge(
+  input: TranscriptEdge & {
+    hasOlder: boolean;
+    exhausted: boolean;
+    loading: boolean;
+    paging: boolean;
+  },
+): boolean {
+  return input.hasOlder && !input.exhausted && !input.loading &&
+    !input.paging &&
+    input.viewportHeight > 0 &&
+    input.scrollTop <= Math.max(input.viewportHeight, 400);
+}
+
 /** Show visible paging status only for explicit user paging, explicit gap
  * bridges, or an empty view; automatic background reserve fills stay silent
  * when messages are already painted. */
@@ -328,6 +347,7 @@ export interface TranscriptOwner {
   clearCachedPreview?(): void;
   selected(value: boolean): void;
   viewport(value: TranscriptRange | undefined): void;
+  prefetchOlder?(edge: TranscriptEdge | undefined): void;
   ensure(messageID: string, signal?: AbortSignal): Promise<void>;
   /** Join current newest-page/live-tail authority, never walk older cursors. */
   latest(signal?: AbortSignal): Promise<void>;
@@ -1240,6 +1260,7 @@ export function createTranscript(
   };
   let range: TranscriptRange | undefined;
   let readingRange: TranscriptRange | undefined;
+  let readingEdge: TranscriptEdge | undefined;
   const visited = new Set<string>(), pins = new Map<string, number>();
   const pinMessages = (keys: readonly string[]) => {
     for (const key of keys) pins.set(key, (pins.get(key) ?? 0) + 1);
@@ -2123,10 +2144,19 @@ export function createTranscript(
     ) return;
     const ids = state.messageIDs;
     const first = range ? ids.indexOf(range.first) : -1;
+    const nearTop = state.temperature === "screen" && readingEdge &&
+      shouldPrefetchOlderEdge({
+        ...readingEdge,
+        hasOlder: state.olderCursor !== null,
+        exhausted: state.exhausted,
+        loading: state.loading,
+        paging: state.paging,
+      });
     const normal = ids.length < MESSAGE_ADMISSION_WATERMARK ||
       (acquired.next === undefined && state.temperature === "screen") ||
       (state.temperature === "screen" && first >= 0 &&
-        first <= MESSAGE_ADMISSION_WATERMARK);
+        first <= MESSAGE_ADMISSION_WATERMARK) ||
+      nearTop;
     // Selected newest-page admission has its own path. Do not grow the
     // resident tail on the first layout before source has intersected it.
     const fill = retainedWindow && ids.length < MESSAGE_WINDOW_SIZE &&
@@ -2354,6 +2384,7 @@ export function createTranscript(
         });
         range = undefined;
         readingRange = undefined;
+        readingEdge = undefined;
         visited.clear();
         pins.clear();
         toolListeners.clear();
@@ -2390,6 +2421,10 @@ export function createTranscript(
         }
       }
       reserve();
+    },
+    prefetchOlder(edge) {
+      readingEdge = edge;
+      if (edge) reserve();
     },
     async ensure(messageID, signal) {
       const lifetime = generation;
@@ -2883,6 +2918,7 @@ export function createTranscript(
         // owns the window (and reports its own failure); join, don't repeat.
         return owner.latest().catch(function newestReadOwnsFailure() {});
       }
+      if (state.retryOlderPage) return state.retryOlderPage();
       if (state.gaps.length && !missing && acquired.frontier != null) {
         return owner.bridge();
       }
