@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertStrictEquals } from "@std/assert";
 import {
   canLaunchSignIn,
   ExternalToolSignIns,
+  raceAbort,
   shouldPublishCheckingOnRefresh,
 } from "../external-tool-signins.ts";
 
@@ -246,13 +247,136 @@ for (const abortWith of ["caller", "retirement"] as const) {
       DOMException,
     );
     const active = await started.promise;
+    const readback = abortWith === "caller" ? owner.refresh("test") : undefined;
     if (abortWith === "caller") caller.abort();
     else owner.retire();
     await settled;
     assertEquals(active.aborted, true);
+    await readback;
     assertEquals(probes, abortWith === "caller" ? 1 : 0);
   });
 }
+
+for (const preAborted of [false, true]) {
+  Deno.test(`sign-out with a ${preAborted ? "pre-aborted" : "cancelled"} signal rejects before a queued probe finishes`, async () => {
+    const probe = Promise.withResolvers<"signed-out">();
+    const controller = new AbortController();
+    const reason = new Error("cancel sign-out");
+    let signOutCalls = 0;
+    const owner = new ExternalToolSignIns(
+      [{
+        id: "test",
+        name: "Tool",
+        description: "Uses this instance",
+        probe: () => probe.promise,
+        signOut: () => {
+          signOutCalls++;
+          return Promise.resolve();
+        },
+      }],
+      () => 1,
+      () => {},
+    );
+    const initial = owner.refresh("test");
+    if (preAborted) controller.abort(reason);
+    const logout = owner.signOut("test", controller.signal).catch(
+      (error: unknown) => error,
+    );
+    if (!preAborted) controller.abort(reason);
+    // Release the probe in the next task. Cancellation must win that ordering.
+    const release = new Promise<void>((resolve) =>
+      setTimeout(() => {
+        probe.resolve("signed-out");
+        resolve();
+      }, 0)
+    );
+    const outcome = await Promise.race([logout, release]);
+    await release;
+    await initial;
+    await logout;
+    assertStrictEquals(outcome, reason);
+    assertEquals(signOutCalls, 0);
+  });
+}
+
+Deno.test("cancelled sign-out keeps launch gated until the readback finishes", async () => {
+  const readback = Promise.withResolvers<"signed-out">();
+  const readbackStarted = Promise.withResolvers<void>();
+  const caller = new AbortController();
+  let probes = 0;
+  const owner = new ExternalToolSignIns(
+    [{
+      id: "test",
+      name: "Tool",
+      description: "Uses this instance",
+      probe() {
+        if (++probes === 1) return Promise.resolve("signed-out");
+        readbackStarted.resolve();
+        return readback.promise;
+      },
+      signOut: () => Promise.resolve(),
+      launch: () => ({ argv: ["fixture"], cwd: "/fixture" }),
+    }],
+    () => 1,
+    () => {},
+  );
+  await owner.refresh("test");
+  const logout = assertRejects(
+    () => owner.signOut("test", caller.signal),
+    DOMException,
+  );
+  await readbackStarted.promise;
+  caller.abort();
+  const refresh = owner.refresh("test");
+  const release = new Promise<void>((resolve) =>
+    setTimeout(() => {
+      readback.resolve("signed-out");
+      resolve();
+    }, 0)
+  );
+  const outcome = await Promise.race([logout.then(() => "cancelled"), release]);
+  const gated = owner.launch("test");
+  await release;
+  await logout;
+  await refresh;
+  assertEquals(outcome, "cancelled");
+  assertEquals(gated, undefined);
+  assertEquals(owner.launch("test")?.argv, ["fixture"]);
+  assertEquals(probes, 2);
+});
+
+Deno.test("raceAbort preserves work values and rejection reasons", async () => {
+  const signal = new AbortController().signal;
+  assertEquals(
+    await raceAbort(Promise.resolve("finished"), signal),
+    "finished",
+  );
+  const failure = new Error("work failed");
+  const rejected = await assertRejects(
+    () => raceAbort(Promise.reject(failure), signal),
+  );
+  assertStrictEquals(rejected, failure);
+});
+
+Deno.test("raceAbort rejects pending and pre-aborted waits with the abort reason", async () => {
+  const work = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  const reason = new Error("cancel wait");
+  const waiting = assertRejects(() =>
+    raceAbort(work.promise, controller.signal)
+  );
+  controller.abort(reason);
+  const preAborted = assertRejects(
+    () => raceAbort(work.promise, controller.signal),
+  );
+  try {
+    const [during, before] = await Promise.all([waiting, preAborted]);
+    assertStrictEquals(during, reason);
+    assertStrictEquals(before, reason);
+  } finally {
+    work.resolve();
+  }
+});
 
 Deno.test("shouldPublishCheckingOnRefresh only publishes checking for unchecked or unavailable tools", () => {
   assertEquals(shouldPublishCheckingOnRefresh({ state: "checking" }), true);
@@ -356,6 +480,37 @@ Deno.test("verify drains pre-exit in-flight probes and runs a fresh post-exit pr
   await initial;
   assertEquals(await verified, "signed-in");
   assertEquals(calls, 2);
+  assertEquals(owner.snapshot("test")?.state, "signed-in");
+});
+
+Deno.test("cancelled verify returns unavailable without cancelling an in-flight refresh", async () => {
+  const probe = Promise.withResolvers<"signed-in">();
+  const started = Promise.withResolvers<AbortSignal>();
+  const caller = new AbortController();
+  const owner = new ExternalToolSignIns(
+    [{
+      id: "test",
+      name: "Tool",
+      description: "Uses this instance",
+      probe(signal) {
+        started.resolve(signal);
+        return probe.promise;
+      },
+    }],
+    () => 1,
+    () => {},
+  );
+  const refresh = owner.refresh("test");
+  const probeSignal = await started.promise;
+  const verified = owner.verify("test", caller.signal);
+  caller.abort();
+  try {
+    assertEquals(await verified, "unavailable");
+    assertEquals(probeSignal.aborted, false);
+  } finally {
+    probe.resolve("signed-in");
+    await refresh;
+  }
   assertEquals(owner.snapshot("test")?.state, "signed-in");
 });
 

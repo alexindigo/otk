@@ -10,7 +10,7 @@ Deno.test("SSH auth wrapper handles Git's variant probe, safe options, broker er
   const scratch = join(home, "auth scratch");
   const socketDir = join(home, ".local/share/otk-signing");
   const abort = new AbortController();
-  const hosts: string[] = [];
+  const requests: { host: string; port: string | null }[] = [];
   const cwd = await Deno.realPath(home);
   let server: Deno.HttpServer<Deno.UnixAddr> | undefined;
   function run(...args: string[]) {
@@ -68,11 +68,14 @@ exit 23
       assertEquals(url.pathname, "/ssh-auth");
       assertEquals(url.searchParams.get("cwd"), cwd);
       const host = url.searchParams.get("host")!;
-      hosts.push(host);
+      const port = url.searchParams.get("port");
+      requests.push({ host, port });
       return new Response(
         host === "forbidden"
           ? "error\nkey not allowed\n"
-          : "auth\na-1234567890\nexample.test\nresolved\n2200\nssh-ed25519 AAAA\n",
+          : `auth\na-1234567890\nexample.test\nresolved\n${
+            port === null ? 2200 : Number(port)
+          }\nssh-ed25519 AAAA\n`,
       );
     });
     const denied = await run("forbidden", "git-upload-pack 'repo.git'");
@@ -84,7 +87,7 @@ exit 23
         "SendEnv=GIT_PROTOCOL",
         "-v",
         "-p",
-        "2222",
+        "02222",
         "--",
         "aur@alias",
         "git-upload-pack 'a b.git'",
@@ -116,7 +119,11 @@ exit 23
       "\n",
     );
     assertEquals(defaultArgs[defaultArgs.indexOf("-p") + 1], "2200");
-    assertEquals(hosts, ["forbidden", "aur@alias", "aur@alias"]);
+    assertEquals(requests, [
+      { host: "forbidden", port: null },
+      { host: "aur@alias", port: "02222" },
+      { host: "aur@alias", port: null },
+    ]);
   } finally {
     abort.abort();
     await server?.finished;

@@ -9,6 +9,7 @@ import {
   answerSigningRequest,
   chooseSigningKey,
   containerSshAuthScope,
+  expandSshIdentityTokens,
   resolveBrokerSigningPolicy,
   resolveHostPublicKeyFingerprint,
   resolveHostSshTarget,
@@ -46,7 +47,7 @@ Deno.test("new checkouts inherit the container program, or server default for pr
   });
 });
 
-Deno.test("broker policy uses the resolved project policy before the instance scope", () => {
+Deno.test("broker policy prefers specific project policy, then instance program policy", () => {
   const scope = { kind: "program", id: "work-program" } as const;
   const program = {
     source: scope,
@@ -60,10 +61,20 @@ Deno.test("broker policy uses the resolved project policy before the instance sc
     source: { kind: "default", id: "" } as const,
     key: { holderID: "local", fingerprint: "SHA256:default" },
   };
+  const other = {
+    source: { kind: "program", id: OTHER_CONTAINER_PROGRAM } as const,
+    key: { holderID: "local", fingerprint: "SHA256:other" },
+  };
+  const member = {
+    source: { kind: "program", id: "member-program" } as const,
+    key: { holderID: "local", fingerprint: "SHA256:member" },
+  };
   const policy = {
     desired(id: string) {
       if (id === "assigned") return project;
+      if (id === "member") return member;
       if (id === "inherited") return fallback;
+      if (id === "other-inherited") return other;
     },
     desiredScope(actual: typeof scope) {
       assertEquals(actual, scope);
@@ -71,8 +82,24 @@ Deno.test("broker policy uses the resolved project policy before the instance sc
     },
   };
   assertEquals(resolveBrokerSigningPolicy("assigned", scope, policy), project);
+  assertEquals(resolveBrokerSigningPolicy("member", scope, policy), member);
   assertEquals(
     resolveBrokerSigningPolicy("inherited", scope, policy),
+    program,
+  );
+  assertEquals(
+    resolveBrokerSigningPolicy("other-inherited", scope, policy),
+    program,
+  );
+  assertEquals(
+    resolveBrokerSigningPolicy("other-inherited", scope, {
+      ...policy,
+      desiredScope: () => fallback,
+    }),
+    other,
+  );
+  assertEquals(
+    resolveBrokerSigningPolicy("inherited", undefined, policy),
     fallback,
   );
   assertEquals(
@@ -130,6 +157,71 @@ Deno.test("SSH destination lookup passes only a validated destination to host ss
   );
 });
 
+Deno.test("SSH config expands IdentityFile tokens using the explicitly requested port", async () => {
+  const commands: string[][] = [];
+  const target = await resolveHostSshTarget("aur@work", {
+    home: "/host/home",
+    localUser: "local-user",
+    localUid: "1234",
+    localHost: "local.example",
+    sshConfig(args: string[]) {
+      commands.push(args);
+      const port = args.includes("-p") ? args[args.indexOf("-p") + 1] : "22";
+      return Promise.resolve(
+        `hostname aur.example\nuser aur\nport ${port}\n` +
+          "identityfile ~/.ssh/%%-%h-%n-%p-%r-%u-%i-%k-%L-%l\n" +
+          "identityfile %d/.ssh/backup\nidentityfile none\n",
+      );
+    },
+  }, 2200);
+  assertEquals(commands, [["-T", "-G", "-p", "2200", "--", "aur@work"]]);
+  assertEquals(target, {
+    hostname: "aur.example",
+    user: "aur",
+    port: 2200,
+    identityFiles: [
+      "/host/home/.ssh/%-aur.example-work-2200-aur-local-user-1234-work-local-local.example",
+      "/host/home/.ssh/backup",
+    ],
+  });
+});
+
+Deno.test("SSH config rejects unsupported IdentityFile tokens and missing local host or UID inputs", async () => {
+  for (const token of ["%C", "%", "${IDENTITY}", "%i", "%l", "%L"]) {
+    const value = `~/.ssh/key-${token}`;
+    await assertRejects(
+      () =>
+        resolveHostSshTarget("work", {
+          home: "/host/home",
+          sshConfig: () =>
+            Promise.resolve(
+              `hostname git.example\nuser git\nport 22\nidentityfile ${value}\n`,
+            ),
+        }),
+      Error,
+      `Unsupported SSH IdentityFile token in ${value}`,
+    );
+  }
+});
+
+Deno.test("IdentityFile expansion preserves a literal percent and a home-relative path without home", () => {
+  const context = {
+    hostname: "git.example",
+    originalHost: "work",
+    port: 22,
+    user: "git",
+  };
+  assertEquals(
+    expandSshIdentityTokens("~/.ssh/%%n-%k", context),
+    "~/.ssh/%n-work",
+  );
+  assertThrows(
+    () => expandSshIdentityTokens("%d/.ssh/key", context),
+    Error,
+    "Unsupported SSH IdentityFile token in %d/.ssh/key",
+  );
+});
+
 Deno.test("SSH auth uses the admitted checkout policy or, for new projects, the instance policy", async () => {
   const a = ed25519KeyBlob(11), b = ed25519KeyBlob(22);
   const refA = { holderID: "local", fingerprint: await fingerprint(a) };
@@ -142,6 +234,7 @@ Deno.test("SSH auth uses the admitted checkout policy or, for new projects, the 
   };
   const calls: unknown[] = [];
   const policy = {
+    localHolderID: "local",
     project: ({ root }: { root: string }) => {
       if (root === "/work/discovered") return "discovered";
       return root === "/work/registered" ? "registered" : undefined;
@@ -182,20 +275,23 @@ Deno.test("SSH auth uses the admitted checkout policy or, for new projects, the 
     },
     sshConfig(args: string[]) {
       const host = args.at(-1);
+      const port = args.includes("-p") ? args[args.indexOf("-p") + 1] : "22";
       const file = host === "aur-atmosphera"
         ? "atmosphera.pub"
         : host === "aur@aur.archlinux.org"
         ? "a_i"
+        : host === "port-specific"
+        ? "custom-%p"
         : "id_ecdsa";
       return Promise.resolve(
-        `hostname aur.archlinux.org\nuser aur\nport 22\nidentityfile /host/.ssh/${file}\n`,
+        `hostname aur.archlinux.org\nuser aur\nport ${port}\nidentityfile /host/.ssh/${file}\n`,
       );
     },
     stat: () => Promise.resolve({ isFile: true, size: 90 }),
     readFile(path: string) {
       const key = path.endsWith("/a_i.pub")
         ? a
-        : path.endsWith("/atmosphera.pub")
+        : path.endsWith("/atmosphera.pub") || path.endsWith("/custom-2201.pub")
         ? b
         : undefined;
       return key
@@ -205,8 +301,14 @@ Deno.test("SSH auth uses the admitted checkout policy or, for new projects, the 
         : Promise.reject(new Deno.errors.NotFound());
     },
   };
-  async function auth(cwd: string, host: string, mounts = profile.mounts) {
+  async function auth(
+    cwd: string,
+    host: string,
+    mounts = profile.mounts,
+    port?: string,
+  ) {
     const query = new URLSearchParams({ cwd, host });
+    if (port !== undefined) query.set("port", port);
     const response = await answerSigningRequest(
       new Request(`http://otk-signing/ssh-auth?${query}`),
       { ...profile, mounts },
@@ -220,8 +322,8 @@ Deno.test("SSH auth uses the admitted checkout policy or, for new projects, the 
     );
     return await response.text();
   }
-  function reply(key: Uint8Array) {
-    return `auth\na-1234567890\naur.archlinux.org\naur\n22\nssh-ed25519 ${
+  function reply(key: Uint8Array, port = 22) {
+    return `auth\na-1234567890\naur.archlinux.org\naur\n${port}\nssh-ed25519 ${
       encodeBase64(key)
     }\n`;
   }
@@ -246,6 +348,10 @@ Deno.test("SSH auth uses the admitted checkout policy or, for new projects, the 
     assertEquals((await auth(cwd, "aur-atmosphera")).includes("outside"), true);
   }
   assertEquals(await auth("/work/discovered", "aur-atmosphera"), reply(b));
+  assertEquals(
+    await auth("/work", "port-specific", profile.mounts, "2201"),
+    reply(b, 2201),
+  );
   assertEquals(calls, [
     { ref: refA, data: a, flags: 0, purpose: "ssh-userauth" },
     { ref: refB, data: b, flags: 0, purpose: "ssh-userauth" },
@@ -253,10 +359,11 @@ Deno.test("SSH auth uses the admitted checkout policy or, for new projects, the 
     { ref: refA, data: a, flags: 0, purpose: "ssh-userauth" },
     { ref: refA, data: a, flags: 0, purpose: "ssh-userauth" },
     { ref: refB, data: b, flags: 0, purpose: "ssh-userauth" },
+    { ref: refB, data: b, flags: 0, purpose: "ssh-userauth" },
   ]);
 });
 
-Deno.test("stored SSH aliases take precedence, enforce the requested user and require the scoped key", async function () {
+Deno.test("stored SSH aliases take precedence and enforce user, port and key holder", async function () {
   const key = ed25519KeyBlob(1);
   const ref = { holderID: "local", fingerprint: await fingerprint(key) };
   const scope = { kind: "program", id: "work" } as const;
@@ -270,8 +377,9 @@ Deno.test("stored SSH aliases take precedence, enforce the requested user and re
   let allowedHolder: string | undefined = ref.holderID;
   let hostConfigCalls = 0;
   const selected: string[] = [];
-  async function auth(host: string) {
+  async function auth(host: string, port?: string) {
     const query = new URLSearchParams({ cwd: "/work", host });
+    if (port !== undefined) query.set("port", port);
     const response = await answerSigningRequest(
       new Request(`http://otk-signing/ssh-auth?${query}`),
       {
@@ -318,8 +426,13 @@ Deno.test("stored SSH aliases take precedence, enforce the requested user and re
     );
     return (await response.text()).split("\n").slice(0, 5);
   }
-  for (const host of [alias.alias, `${alias.user}@${alias.alias}`]) {
-    assertEquals(await auth(host), [
+  for (
+    const [host, port] of [
+      [alias.alias, undefined],
+      [`${alias.user}@${alias.alias}`, String(alias.port)],
+    ] as const
+  ) {
+    assertEquals(await auth(host, port), [
       "auth",
       "socket",
       alias.hostname,
@@ -331,6 +444,16 @@ Deno.test("stored SSH aliases take precedence, enforce the requested user and re
     "error",
     "SSH host alias aur-work is configured for user aur, not git",
   ]);
+  for (const port of ["", "0", "65536", "+22", "000022"]) {
+    assertEquals((await auth(alias.alias, port)).slice(0, 2), [
+      "error",
+      "Invalid SSH port",
+    ]);
+  }
+  assertEquals((await auth(alias.alias, "22")).slice(0, 2), [
+    "error",
+    "SSH host alias aur-work is configured for port 2222, not 22",
+  ]);
   allowedHolder = undefined;
   assertEquals((await auth(alias.alias)).slice(0, 2), [
     "error",
@@ -339,7 +462,7 @@ Deno.test("stored SSH aliases take precedence, enforce the requested user and re
   allowedHolder = "peer";
   assertEquals((await auth(alias.alias)).slice(0, 2), [
     "error",
-    "SSH host alias aur-work requires an allowed local signing key",
+    "SSH authentication for aur-work requires an allowed local signing key",
   ]);
   assertEquals(hostConfigCalls, 0);
   assertEquals(selected, [ref.fingerprint, ref.fingerprint]);
@@ -351,6 +474,41 @@ Deno.test("stored SSH aliases take precedence, enforce the requested user and re
     "22",
   ]);
   assertEquals(hostConfigCalls, 1);
+});
+
+Deno.test("SSH auth without a stored alias rejects a peer-held key before pinning it", async () => {
+  const key = ed25519KeyBlob(1);
+  const ref = { holderID: "peer", fingerprint: await fingerprint(key) };
+  const scope = { kind: "program", id: "work" } as const;
+  let pinCalls = 0;
+  const response = await answerSigningRequest(
+    new Request("http://otk-signing/ssh-auth?cwd=/work&host=git.example"),
+    { directory: { path: "/broker", async validate() {} }, scope },
+    {
+      project: () => undefined,
+      desired: () => undefined,
+      desiredScope: () => ({ source: scope, key: ref }),
+      localHolderID: "local",
+      pin: () => {
+        pinCalls++;
+        return key;
+      },
+      sign: () => Promise.resolve(Uint8Array.of(42)),
+    },
+    () => Promise.resolve("a-1234567890"),
+    {
+      realPath: (path) => Promise.resolve(path),
+      observedCommon: () => Promise.resolve(undefined),
+      observedCheckout: () => Promise.resolve(undefined),
+      sshConfig: () =>
+        Promise.resolve("hostname git.example\nuser git\nport 22\n"),
+    },
+  );
+  assertEquals(
+    await response.text(),
+    "error\nSSH authentication for git.example requires an allowed local signing key\n",
+  );
+  assertEquals(pinCalls, 0);
 });
 
 Deno.test("broker admits a linked worktree only through its verified checkout and common directory", async () => {
