@@ -661,6 +661,12 @@ test("messages.turn-path-silent-fold-discloses-one-turn-at-a-time", {
     "x 4",
     "x 1",
   ]);
+  await expect(outer.locator(".otk-turn-path-fold-icon")).toBeVisible();
+  await expect(outer.locator(".otk-turn-path-fold-fact").first()).toHaveText(
+    "4",
+  );
+  await expect(outer).not.toContainText("silent turn");
+  await expect(outer).not.toContainText("action");
   await expect(outer).toContainText("1 error");
   await expect(turns).toHaveCount(0);
   await expect(raw).toHaveCount(0);

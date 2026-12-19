@@ -40,6 +40,11 @@
   margin-inline-end: var(--space-1);
   color: var(--otk-fg-3);
 }
+.otk-turn-path-fold-icon {
+  flex: none;
+  inline-size: var(--space-4);
+  block-size: var(--space-4);
+}
 .otk-turn-path-fold-fact.is-error {
   color: var(--otk-danger);
 }
