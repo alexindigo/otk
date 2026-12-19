@@ -48,6 +48,60 @@ interface ClaudeSignInEvidence {
 type NativeIntegration = Awaited<
   ReturnType<OpenCodeClient["integration"]["get"]>
 >["data"];
+type NativeConnection = NativeIntegration["connections"][number];
+type NativeCredential = Extract<NativeConnection, { type: "credential" }>;
+
+export function externalReferenceIsSingleton(
+  integration: Pick<NativeIntegration, "methods">,
+  methodID: string,
+  answer: ProviderStartInput["answer"],
+): boolean {
+  if (answer && Object.keys(answer).length > 0) return false;
+  const methods = integration.methods.filter((method) =>
+    method.type === "external"
+  );
+  return methods.length === 1 && methods[0].id === methodID &&
+    !methods[0].form?.length;
+}
+
+function isExternalCredential(
+  row: NativeConnection | undefined,
+): row is NativeCredential & { method: "external" } {
+  return row?.type === "credential" && row.method === "external";
+}
+
+export function reconciledExternalLabel(
+  integrationName: string,
+  connections: readonly NativeConnection[],
+): string {
+  const activeLabel = connections.find(isExternalCredential)?.label;
+  const prefix = `${integrationName} `;
+  if (
+    activeLabel && activeLabel !== integrationName &&
+    !(activeLabel.startsWith(prefix) &&
+      /^[1-9]\d*$/.test(activeLabel.slice(prefix.length)))
+  ) {
+    return activeLabel;
+  }
+  const occupied = new Set(
+    connections.flatMap((row) =>
+      row.type === "credential" && row.method !== "external" ? [row.label] : []
+    ),
+  );
+  let label = integrationName;
+  for (let suffix = 2; occupied.has(label); suffix++) {
+    label = `${prefix}${suffix}`;
+  }
+  return label;
+}
+
+export function duplicateExternalCredentials(
+  connections: readonly NativeConnection[],
+): NativeCredential[] {
+  if (!isExternalCredential(connections[0])) return [];
+  return connections.slice(1).filter(isExternalCredential);
+}
+
 const finite = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
 
@@ -57,10 +111,7 @@ function oauthMethodLabel(method: string, name?: string): string {
 
 function oauthLabel(
   integration: NativeIntegration,
-  connection: Extract<
-    NativeIntegration["connections"][number],
-    { type: "credential" }
-  >,
+  connection: NativeCredential,
 ): { recordedMethod?: string; label: string } {
   if (connection.method === "oauth") {
     const match = /^otk:([^ ]+)(?: (.*))?$/.exec(connection.label);
@@ -509,16 +560,50 @@ export class V2Providers {
         );
       }
     }
+    const target = {
+      integrationID: input.integrationID,
+      location: input.directory ? { directory: input.directory } : undefined,
+    };
+    function readIntegration() {
+      return client.read(
+        (api) => api.integration.get(target),
+        operation?.signal,
+        "interactive",
+      );
+    }
+    const { data: before } = await readIntegration();
+    const singleton = externalReferenceIsSingleton(
+      before,
+      input.methodID,
+      input.answer,
+    );
+    const label = singleton
+      ? reconciledExternalLabel(before.name, before.connections)
+      : undefined;
     // V2 re-probes on Credential.Switched. Activating an already-active
     // reference is a no-op; connect creates and activates a fresh reference.
     await client.effect((api) =>
       api.integration.connect.external({
-        integrationID: input.integrationID,
-        location: input.directory ? { directory: input.directory } : undefined,
+        ...target,
         methodID: input.methodID,
         answer: input.answer,
+        ...(label ? { label } : {}),
       }), operation);
-    this.changed();
+    try {
+      if (!singleton) return;
+      const { data: after } = await readIntegration();
+      for (const duplicate of duplicateExternalCredentials(after.connections)) {
+        // Another connect may already have removed this row. Try each one.
+        await client.effect(
+          (api) => api.credential.remove({ credentialID: duplicate.id }),
+          operation,
+        ).catch(() => {});
+      }
+    } catch {
+      // Connecting already succeeded even when cleanup cannot run.
+    } finally {
+      this.changed();
+    }
   }
   account = (
     input: ProviderAccount,
