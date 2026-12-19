@@ -133,6 +133,7 @@ import { messagePartPresentation } from "./message-layout.ts";
 import {
   bridgeGapRun,
   projectRenderableTranscriptRows,
+  stagedRevertRevealKey,
 } from "./transcript-rows.ts";
 import { transcriptOpeningReady } from "./transcript-opening.ts";
 import { transcriptAriaBusy } from "./transcript-status.ts";
@@ -755,32 +756,45 @@ export default function SessionView(props: {
     last: projection().messageIDs.at(-1),
     exhausted: props.exhausted,
   }), () => publishHistory());
-  let window: VirtualListControl | undefined;
+  const [virtualWindow, setVirtualWindow] = createSignal<VirtualListControl>();
   let focusHome: HTMLElement | undefined;
   let source: ReturnType<typeof sourceViewport> | undefined;
+  let revealedBoundary: string | undefined;
+  const revealBoundary = createMemo(() => {
+    const state = rollbackState();
+    return state.phase === "confirming" ? undefined : revertFlowBoundary(state);
+  });
+  const revealKey = createMemo(() =>
+    stagedRevertRevealKey(rollbackState(), (key) => displayKeys().includes(key))
+  );
   createEffect(() => ({
-    boundary: revertFlowBoundary(rollbackState()),
-    phase: rollbackState().phase,
-  }), (next, previous) => {
-    if (
-      !next.boundary || next.phase === "confirming" ||
-      next.boundary === previous?.boundary && previous.phase !== "confirming"
-    ) return;
+    boundary: revealBoundary(),
+    targetKey: revealKey(),
+    control: virtualWindow(),
+  }), ({ boundary, targetKey, control }) => {
+    if (!boundary) revealedBoundary = undefined;
+    if (!targetKey || !control || targetKey === revealedBoundary) return;
+    let active = true;
+    onCleanup(() => {
+      active = false;
+    });
+    const isCurrent = () => active && revealKey() === targetKey;
     onSettled(() => {
-      void window?.reveal(revertRecordKey(next.boundary!), {
+      if (!isCurrent()) return;
+      revealedBoundary = targetKey;
+      void control.reveal(targetKey, {
         align: "nearest",
         intent: "user",
       })
         .catch((cause) => {
-          if (!isCancellation(cause)) {
-            report(cause, {
-              actionLabel: "Revealing the staged revert",
-              target: failureTarget(),
-              reason: "The reverted messages could not be brought into view.",
-              recovery:
-                "Use Jump to latest to see the revert and its Restore action.",
-            });
-          }
+          if (!isCurrent() || isCancellation(cause)) return;
+          report(cause, {
+            actionLabel: "Revealing the staged revert",
+            target: failureTarget(),
+            reason: "The reverted messages could not be brought into view.",
+            recovery:
+              "Use Jump to latest to see the revert and its Restore action.",
+          });
         });
     });
   });
@@ -872,7 +886,7 @@ export default function SessionView(props: {
         ? runs?.runOf(target.partID)
         : message.parts.map((part) => runs?.runOf(part.id)).find(Boolean);
       if (run && reply) {
-        await window?.reveal(folded?.fold.key ?? key, {
+        await virtualWindow()?.reveal(folded?.fold.key ?? key, {
           align: "nearest",
           intent: "user",
         });
@@ -918,7 +932,7 @@ export default function SessionView(props: {
           document.activeElement?.scrollIntoView({ block: "nearest" });
         }
       };
-      await window?.reveal(
+      await virtualWindow()?.reveal(
         folded?.fold.key ?? completionOf ?? recordOwner ?? key,
         {
           align: "center",
@@ -966,7 +980,9 @@ export default function SessionView(props: {
     const sessionID = props.info?.id;
     if (!sessionID) return;
     const temperature = props.transcript?.state.temperature ?? "screen";
-    const paint = temperature === "screen" ? window?.paint?.() : undefined;
+    const paint = temperature === "screen"
+      ? virtualWindow()?.paint?.()
+      : undefined;
     if (
       !transcriptPaintFailed({
         renderableRowCount: renderableRowCount(),
@@ -1287,11 +1303,13 @@ export default function SessionView(props: {
                                         ?.interaction
                                         .measurements}
                                       control={(control) => {
-                                        window = control;
+                                        setVirtualWindow(control);
                                         onCleanup(() => {
-                                          if (window === control) {
-                                            window = undefined;
-                                          }
+                                          setVirtualWindow((current) =>
+                                            current === control
+                                              ? undefined
+                                              : current
+                                          );
                                         });
                                       }}
                                       onPaintChange={() =>

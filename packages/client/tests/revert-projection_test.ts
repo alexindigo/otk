@@ -69,6 +69,58 @@ Deno.test("confirmation snapshots framework-bound message DTOs without cloning t
   owner.dispose();
 });
 
+Deno.test("revert publication identifies the session that owns the staged record", () => {
+  const a = { sidecarId: "local", sessionID: "s" };
+  const b = { sidecarId: "remote", sessionID: "s" };
+  const record = {
+    boundaryID: "boundary",
+    messageIDs: ["boundary"],
+    files: [],
+  };
+  const session = createState<SessionState>({
+    selection: { ...a, rootID: "root" },
+    content: { ...emptyContent(), revert: record },
+    loading: false,
+    paging: false,
+    exhausted: true,
+    continuity: "ready",
+  });
+  const gap: boolean[] = [];
+  const unsubscribe = session.subscribe(() => {
+    gap.push(owner.matches(a), owner.matches(b));
+  });
+  const owner = createSessionRevert({
+    session,
+    drafts: createDrafts(),
+    actions: {
+      revert: () => Promise.reject(new Error("Unexpected revert")),
+      restore: () => Promise.reject(new Error("Unexpected restore")),
+      abort: () => Promise.resolve(),
+    },
+    status: { working: () => false, subscribe: () => () => {} },
+  });
+
+  assertEquals(owner.state.target, a);
+  assertEquals(owner.state.recordState?.record, record);
+  assertEquals(owner.matches(a), true);
+  session.update((state) => {
+    state.selection = b;
+    state.content = emptyContent();
+  });
+  // Selection observers may run before the revert owner publishes its state.
+  assertEquals(gap, [false, false]);
+  assertEquals(owner.state.target, b);
+  assertEquals(owner.state.recordState, undefined);
+  assertEquals(owner.matches(b), true);
+  session.update((state) => {
+    state.selection = undefined;
+  });
+  assertEquals(owner.state.target, undefined);
+  assertEquals(owner.matches(b), false);
+  unsubscribe();
+  owner.dispose();
+});
+
 Deno.test("an invocation-current empty draft can refill after command editing without discarding edited content", () => {
   const drafts = createDrafts(), write = drafts.writer("local/s");
   write((draft) => ({ ...draft, input: "Prior draft" }));
