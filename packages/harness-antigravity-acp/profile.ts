@@ -39,8 +39,9 @@ def copy_credential(root, relative_path, destination):
             destination.parent.mkdir(parents=True, mode=0o700)
             dst = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
             with os.fdopen(dst, 'wb') as copy: copy.write(data)
+            return data
     except FileNotFoundError:
-        pass
+        return None
     finally:
         for fd in reversed(opened): os.close(fd)
 
@@ -68,7 +69,7 @@ def launch(executable, action, root, private_home):
 def capture(executable, args, action, root, fd, relative_path):
     with tempfile.TemporaryDirectory(prefix=action + '-', dir=root) as scratch:
         home = pathlib.Path(scratch)
-        copy_credential(fd, relative_path, home / CREDENTIAL)
+        cred_bytes = copy_credential(fd, relative_path, home / CREDENTIAL)
         env = dict(environment(home, home / CREDENTIAL.parts[0]), TMPDIR=scratch)
         with subprocess.Popen(
             [executable, *args], env=env, cwd=scratch,
@@ -81,21 +82,27 @@ def capture(executable, args, action, root, fd, relative_path):
                     child.kill()
                 child.wait()
                 raise
-        return child.returncode, stdout, stderr
+        return child.returncode, stdout, stderr, cred_bytes
 
 def probe(executable, root, fd, relative_path):
-    code, stdout, stderr = capture(executable, ['usage', '--json'], 'probe', root, fd, relative_path)
+    code, stdout, stderr, cred_bytes = capture(executable, ['usage', '--json'], 'probe', root, fd, relative_path)
     negative = b'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.'
     if code == 1 and not stdout and stderr.strip() == negative:
         return 'signed-out'
     if code == 0:
         value = json.loads(stdout)
         if value.get('status') == 'SUCCESS' and value.get('command', {}).get('name') == 'usage' and isinstance(value['command'].get('data', {}).get('groups'), list):
+            try:
+                email = json.loads(cred_bytes.decode('utf-8')).get('id_token_email')
+                if isinstance(email, str) and email.strip():
+                    return json.dumps({'state': 'signed-in', 'email': email.strip()})
+            except (AttributeError, ValueError):
+                pass
             return 'signed-in'
     return 'unavailable'
 
 def models(executable, root, fd, relative_path):
-    code, stdout, _stderr = capture(executable, ['models'], 'models', root, fd, relative_path)
+    code, stdout, _stderr, _cred = capture(executable, ['models'], 'models', root, fd, relative_path)
     if code != 0:
         return 1
     sys.stdout.buffer.write(stdout)

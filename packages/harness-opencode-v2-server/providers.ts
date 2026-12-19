@@ -2,7 +2,9 @@
 import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
 import type { OpenCodeClient } from "@opencode/client";
 import type {
+  ProviderAccountIdentity,
   ProviderAccountInput,
+  ProviderConnectionFact,
   ProviderIntegrationFact,
   ProviderMethodFact,
   ProvidersCapability as ContractProviders,
@@ -44,6 +46,7 @@ interface ClaudeSignInEvidence {
 type NativeIntegration = Awaited<
   ReturnType<OpenCodeClient["integration"]["get"]>
 >["data"];
+type NativeConnection = NativeIntegration["connections"][number];
 const finite = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
 
@@ -53,10 +56,7 @@ function oauthMethodLabel(method: string, name?: string): string {
 
 function oauthLabel(
   integration: NativeIntegration,
-  connection: Extract<
-    NativeIntegration["connections"][number],
-    { type: "credential" }
-  >,
+  connection: Extract<NativeConnection, { type: "credential" }>,
 ): { recordedMethod?: string; label: string } {
   if (connection.method === "oauth") {
     const match = /^otk:([^ ]+)(?: (.*))?$/.exec(connection.label);
@@ -116,6 +116,7 @@ function summary(
   mcp: boolean,
   mcpNeedsAuth: boolean,
   tools?: ClaudeSignInEvidence,
+  identities?: ReadonlyMap<string, ProviderAccountIdentity>,
 ): ProviderIntegrationFact {
   const methods = value.methods.flatMap((row) => {
     const mapped = method(row);
@@ -130,24 +131,39 @@ function summary(
     ...(mcpNeedsAuth ? { mcpNeedsAuth } : {}),
     methods,
     connections: value.connections.map((row) =>
-      row.type === "credential"
-        ? {
-          kind: "credential",
-          id: row.id,
-          ...oauthLabel(value, row),
-          method: row.method,
-          needsAuth: row.method === "external"
-            ? external.length === 1
-              ? external[0].source?.state !== "signed-in"
-              : true
-            : row.status?.status === "needs_auth",
-        }
-        : {
-          kind: "environment",
-          label: row.name,
-          needsAuth: row.status?.status === "needs_auth",
-        }
+      providerConnection(value, row, external, identities)
     ),
+  };
+}
+
+function providerConnection(
+  integration: NativeIntegration,
+  row: NativeConnection,
+  external: readonly ProviderMethodFact[],
+  identities?: ReadonlyMap<string, ProviderAccountIdentity>,
+): ProviderConnectionFact {
+  if (row.type !== "credential") {
+    return {
+      kind: "environment",
+      label: row.name,
+      needsAuth: row.status?.status === "needs_auth",
+    };
+  }
+  const source = external.length === 1 ? external[0].source : undefined;
+  const account = row.method === "oauth"
+    ? identities?.get(row.id)
+    : row.method === "external"
+    ? source?.account
+    : undefined;
+  return {
+    kind: "credential",
+    id: row.id,
+    ...oauthLabel(integration, row),
+    method: row.method,
+    needsAuth: row.method === "external"
+      ? source?.state !== "signed-in"
+      : row.status?.status === "needs_auth",
+    ...(account ? { account } : {}),
   };
 }
 
@@ -218,11 +234,19 @@ function providerAccount(
 export class V2Providers {
   #listeners = new Set<() => void>();
   #attempts = new Map<string, NativeAttempt>();
+  #identities = new WeakMap<V2Client, {
+    requested: number;
+    settled: number;
+    accounts?: ReadonlyMap<string, ProviderAccountIdentity>;
+  }>();
   constructor(
     readonly client: () => V2Client,
     readonly claude: ClaudeExternalRuntime = { status: noClaudeStatus },
     readonly readAgentModels?: ReadAgentModels,
     readonly tools?: ClaudeSignInEvidence,
+    readonly readIdentities?: (
+      signal?: AbortSignal,
+    ) => Promise<ReadonlyMap<string, ProviderAccountIdentity> | undefined>,
   ) {}
   contract(): ContractProviders {
     const readAgentModels = this.readAgentModels;
@@ -319,6 +343,25 @@ export class V2Providers {
   changed(): void {
     for (const listener of this.#listeners) listener();
   }
+  async #readAccountIdentities(client: V2Client, signal?: AbortSignal) {
+    if (!this.readIdentities) return;
+    let evidence = this.#identities.get(client);
+    if (!evidence) {
+      evidence = { requested: 0, settled: 0 };
+      this.#identities.set(client, evidence);
+    }
+    const request = ++evidence.requested;
+    const active = signal
+      ? AbortSignal.any([client.signal, signal])
+      : client.signal;
+    const accounts = await this.readIdentities(active);
+    active.throwIfAborted();
+    if (accounts && request > evidence.settled) {
+      evidence.settled = request;
+      evidence.accounts = accounts;
+    }
+    return evidence.accounts;
+  }
   list = (
     { directory }: { directory?: string },
     signal?: AbortSignal,
@@ -326,13 +369,14 @@ export class V2Providers {
     safe(async () => {
       const client = this.client();
       const location = directory ? { directory } : undefined;
-      const [integrations, mcp] = await Promise.all([
+      const [integrations, mcp, identities] = await Promise.all([
         client.read(
           (api) => api.integration.list({ location }),
           signal,
           "interactive",
         ),
         client.read((api) => api.mcp.list({ location }), signal, "interactive"),
+        this.#readAccountIdentities(client, signal),
       ]);
       const values = new Map(integrations.data.map((row) => [row.id, row]));
       const mcpIDs = new Set<string>();
@@ -358,6 +402,7 @@ export class V2Providers {
           mcpIDs.has(value.id),
           mcpAuth.has(value.id),
           this.tools,
+          identities,
         )
       );
     });

@@ -2,8 +2,12 @@
 import type {
   ExternalToolRegistration,
   ToolEvidence,
+  ToolProbeResult,
 } from "./external-tool-signins.ts";
-import type { SignInTerminalLaunch } from "@otk/protocol";
+import {
+  normalizeProviderAccount,
+  type SignInTerminalLaunch,
+} from "@otk/protocol";
 
 type Result = { code: number; stdout: string; stderr: string };
 type Run = (argv: readonly string[], signal: AbortSignal) => Promise<Result>;
@@ -12,21 +16,50 @@ export type CredentialCommand = (
   home: string,
 ) => readonly [string, ...string[]];
 
-export function claudeEvidence(result: Result): ToolEvidence {
+function nativeProbeResult(result: Result): ToolProbeResult {
   try {
-    const { loggedIn } = JSON.parse(result.stdout);
-    if (loggedIn === true && result.code === 0) return "signed-in";
-    if (loggedIn === false && [0, 1].includes(result.code)) return "signed-out";
+    const { loggedIn, email, planTier, subscriptionType, orgName } = JSON.parse(
+      result.stdout,
+    );
+    if (loggedIn === true && result.code === 0) {
+      const account = normalizeProviderAccount({
+        email,
+        plan: planTier ?? subscriptionType,
+        org: orgName,
+      });
+      return account ? { state: "signed-in", account } : { state: "signed-in" };
+    }
+    if (loggedIn === false && [0, 1].includes(result.code)) {
+      return { state: "signed-out" };
+    }
   } catch { /* There is no structured auth evidence. */ }
-  return "unavailable";
+  return { state: "unavailable" };
+}
+
+export function claudeEvidence(result: Result): ToolEvidence {
+  return nativeProbeResult(result).state;
+}
+
+function agyProbeResult(result: Result): ToolProbeResult {
+  if (result.code !== 0) return { state: "unavailable" };
+  const state = result.stdout.trim();
+  if (state === "signed-in" || state === "signed-out") return { state };
+  if (state.startsWith("{")) {
+    try {
+      const probe = JSON.parse(state);
+      if (probe.state === "signed-in") {
+        const account = normalizeProviderAccount({ email: probe.email });
+        return account
+          ? { state: "signed-in", account }
+          : { state: "signed-in" };
+      }
+    } catch { /* There is no structured auth evidence. */ }
+  }
+  return { state: "unavailable" };
 }
 
 export function agyEvidence(result: Result): ToolEvidence {
-  const state = result.stdout.trim();
-  if (result.code === 0 && (state === "signed-in" || state === "signed-out")) {
-    return state;
-  }
-  return "unavailable";
+  return agyProbeResult(result).state;
 }
 
 export function externalToolCommands(
@@ -44,7 +77,9 @@ export function externalToolCommands(
     name: "Claude Code",
     description: `Uses Claude Code's own sign-in ${where}`,
     async probe(signal) {
-      return claudeEvidence(await run(["claude", "auth", "status"], signal));
+      return nativeProbeResult(
+        await run(["claude", "auth", "status"], signal),
+      );
     },
     launch: () => launch(["claude", "auth", "login", "--claudeai"]),
   }];
@@ -56,7 +91,9 @@ export function externalToolCommands(
         `Uses Antigravity's private sign-in ${where}. Complete the browser step and paste the code into the terminal.`,
       standalone: true,
       async probe(signal) {
-        return agyEvidence(await run(credentialCommand("probe", home), signal));
+        return agyProbeResult(
+          await run(credentialCommand("probe", home), signal),
+        );
       },
       launch: () => launch(credentialCommand("login", home)),
     });

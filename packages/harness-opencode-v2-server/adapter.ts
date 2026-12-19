@@ -22,6 +22,7 @@ import {
 import { V2ProjectSeeds } from "./project-seeds.ts";
 import { V2Providers } from "./providers.ts";
 import type { ClaudeExternalRuntime } from "./claude-external.ts";
+import { readNativeCredentialIdentities } from "./credential-identity.ts";
 import {
   affectedProjectDirectories,
   nativeProjectMetadata,
@@ -569,6 +570,16 @@ export class OpencodeV2ServerAdapter implements Adapter {
         return this.catalogs!.readAgentModels(resolved, signal);
       }),
       config.toolSignIns,
+      async (signal) => {
+        if (!signal) return;
+        const native = this.#nativeTranscript(signal);
+        if (native) {
+          return await readNativeCredentialIdentities(
+            native.source,
+            native.signal,
+          );
+        }
+      },
     );
     this.providers.observe(() =>
       config.report.status({ changed: ["providers"] })

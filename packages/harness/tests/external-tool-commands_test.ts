@@ -24,6 +24,55 @@ Deno.test("external tool status rejects ambiguous or failed results", () => {
   );
 });
 
+Deno.test("account identity comes only from confirmed tool probe fields", async () => {
+  const result = (code: number, value: unknown) => ({
+    code,
+    stdout: JSON.stringify(value),
+    stderr: "private",
+  });
+  const email = "user@example.test";
+  const status = {
+    loggedIn: true,
+    email: ` ${email} `,
+    orgName: " Team ",
+    planTier: " Pro ",
+    subscriptionType: "Fallback",
+    access: "private",
+  };
+  let output = result(0, status);
+  const [native, profile] = externalToolCommands(
+    "/isolated",
+    "container",
+    () => Promise.resolve(output),
+    () => undefined,
+    (action, home) => ["fixture", action, home],
+  );
+  const signal = new AbortController().signal;
+  assertEquals(await native.probe(signal), {
+    state: "signed-in",
+    account: { email, plan: "Pro", org: "Team" },
+  });
+  output = result(0, { ...status, planTier: null });
+  assertEquals(await native.probe(signal), {
+    state: "signed-in",
+    account: { email, plan: "Fallback", org: "Team" },
+  });
+  output = result(1, status);
+  assertEquals(await native.probe(signal), { state: "unavailable" });
+  const structured = { state: "signed-in", email, token: "private" };
+  output = result(0, structured);
+  assertEquals(await profile.probe(signal), {
+    state: "signed-in",
+    account: { email },
+  });
+  output = result(1, structured);
+  assertEquals(await profile.probe(signal), { state: "unavailable" });
+  output = { code: 0, stdout: " {", stderr: "" };
+  assertEquals(await profile.probe(signal), {
+    state: "unavailable",
+  });
+});
+
 Deno.test("external registrations choose their own commands and home", async () => {
   const probes: string[][] = [];
   const tools = externalToolCommands(

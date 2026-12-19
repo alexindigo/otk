@@ -1213,6 +1213,7 @@ Deno.test("contract hosting: deferred providers make a start-bound attempt and o
                   description: "External",
                   state: "signed-out",
                   lastGood: "signed-in",
+                  account: { email: " user@example.test ", org: "\u0000bad" },
                 },
               },
               { kind: "future", label: "Future" },
@@ -1224,6 +1225,7 @@ Deno.test("contract hosting: deferred providers make a start-bound attempt and o
                 method: "key",
                 label: "Saved",
                 needsAuth: true,
+                account: { plan: " Pro ", token: "private" },
               },
               { kind: "environment", label: "Env", needsAuth: false },
               { kind: "future", label: "Future", needsAuth: false },
@@ -1312,12 +1314,18 @@ Deno.test("contract hosting: deferred providers make a start-bound attempt and o
   const method = row.methods[4];
   assert(method.kind === "external");
   assertEquals(method.source?.reason, "Requires a newer OTK");
+  const external = row.methods[3];
+  assert(external.kind === "external");
+  assertEquals(external.source?.account, { email: "user@example.test" });
   assertEquals(
     row.connections.map(function kind(connection) {
       return connection.kind;
     }),
     ["credential", "environment"],
   );
+  const [credential] = row.connections;
+  assert(credential.kind === "credential");
+  assertEquals(credential.account, { plan: "Pro" });
   assertEquals((await port.readAgentModels!({ directory: "/work" })).agents, [{
     id: "ask",
     name: "ask",

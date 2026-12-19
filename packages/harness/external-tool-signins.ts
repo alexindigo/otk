@@ -1,23 +1,30 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type {
-  ExternalProviderSource,
-  ExternalToolRow,
-  SignInTerminalLaunch,
+import {
+  type ExternalProviderSource,
+  type ExternalToolRow,
+  normalizeProviderAccount,
+  type ProviderAccountIdentity,
+  type SignInTerminalLaunch,
 } from "@otk/protocol";
 
 export type ToolEvidence = "signed-in" | "signed-out" | "unavailable";
+export type ToolProbeResult = {
+  state: ToolEvidence;
+  account?: ProviderAccountIdentity;
+};
 export interface ExternalToolRegistration {
   id: string;
   name: string;
   description: string;
   standalone?: boolean;
-  probe(signal: AbortSignal): Promise<ToolEvidence>;
+  probe(signal: AbortSignal): Promise<ToolEvidence | ToolProbeResult>;
   launch?(): SignInTerminalLaunch | undefined;
 }
 
 interface Entry {
   state: ExternalProviderSource["state"];
   lastGood?: "signed-in" | "signed-out";
+  account?: ProviderAccountIdentity;
   checkedAt?: number;
   pending?: Promise<void>;
 }
@@ -66,6 +73,7 @@ export class ExternalToolSignIns {
       description: tool.description,
       state: entry.state,
       ...(entry.lastGood ? { lastGood: entry.lastGood } : {}),
+      ...(entry.account ? { account: entry.account } : {}),
       ...(tool.launch ? { signIn: true } : {}),
     };
   }
@@ -97,16 +105,20 @@ export class ExternalToolSignIns {
     const publishChecking = entry.state !== "checking";
     entry.state = "checking";
     const settle = async () => {
-      let state: ToolEvidence = "unavailable";
+      let result: ToolProbeResult = { state: "unavailable" };
       try {
-        state = await tool.probe(lifetime);
+        const probe = await tool.probe(lifetime);
+        result = typeof probe === "string" ? { state: probe } : probe;
       } catch {
         /* Status is unknown; raw diagnostics may contain credentials. */
       }
       if (lifetime.aborted || generation !== this.generation()) return;
-      entry.state = state;
+      entry.state = result.state;
       if (entry.state === "signed-in" || entry.state === "signed-out") {
         entry.lastGood = entry.state;
+        entry.account = entry.state === "signed-in"
+          ? normalizeProviderAccount(result.account)
+          : undefined;
       }
       entry.checkedAt = Date.now();
       entry.pending = undefined;
