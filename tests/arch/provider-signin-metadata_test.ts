@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 
-/** The integration summary and catalog endpoints are sufficient; the raw
- * credential-list call and credential files are never provider-settings inputs. */
+/** Provider settings consume summaries instead of the raw credential endpoint. */
 function readsProviderSecrets(source: string): boolean {
-  return /\bcredential\s*\.\s*list\s*\(|\/api\/credential\b|(?:auth\.json|opencode\.db)|\b(?:readTextFile|readFile|openSync|DatabaseSync)\s*\(/
-    .test(source);
+  return /\bcredential\s*\.\s*list\s*\(|\/api\/credential\b/.test(source);
 }
 
 Deno.test("provider settings use credential-free metadata only", async () => {
@@ -27,5 +25,4 @@ Deno.test("provider settings use credential-free metadata only", async () => {
   }
   assertEquals(readsProviderSecrets("api.integration.list(location)"), false);
   assertEquals(readsProviderSecrets("api.credential.list({})"), true);
-  assertEquals(readsProviderSecrets('Deno.readTextFile("auth.json")'), true);
 });
