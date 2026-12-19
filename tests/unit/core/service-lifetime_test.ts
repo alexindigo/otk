@@ -213,6 +213,8 @@ test("single harness application RPC methods and welcome wire", async () => {
       "signing.peers.add",
       "signing.peers.remove",
       "signing.set",
+      "signing.sshHosts.remove",
+      "signing.sshHosts.upsert",
       "signing.state",
       "signing.volunteer",
       "storage.reconcile",
