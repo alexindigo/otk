@@ -2,6 +2,7 @@
 import { type Element, For, Show } from "solid-js";
 import { instanceLabel, type ProgramTemplate } from "@otk/protocol";
 import {
+  executionAccountPlace,
   otherExecutionScope,
   type PlaceInstanceStatus,
   type ProgramsReplica,
@@ -123,6 +124,7 @@ export function ProgramExecutionSettings(props: {
   instances(place: string): readonly PlaceInstanceStatus[];
   requested?(scope: ExecutionScope): ExecutionSetting | undefined;
   signing?(programID: string): Element;
+  accounts?(place: string): Element;
   onChange(setting: ExecutionSet): void;
   onAction(
     action: "start" | "stop",
@@ -174,17 +176,27 @@ export function ProgramExecutionSettings(props: {
       </For>
     </Show>
   );
-  function followup(profile?: ExecutionProfile) {
-    if (profile?.effectivePaths === undefined) return templateChanges(profile);
+  function followup(
+    profile: ExecutionProfile | undefined,
+    place: string | undefined,
+  ) {
+    const accounts = place ? props.accounts?.(place) : undefined;
+    const changes = templateChanges(profile);
+    if (!accounts && !changes && profile?.effectivePaths === undefined) return;
     return (
       <>
-        {templateChanges(profile)}
-        <ProfilePaths
-          profile={profile}
-          connected={props.connected}
-          editor={profilePathsEditor(props.programs, profile)}
-          placement="programs"
-        />
+        {accounts}
+        {changes}
+        {profile?.effectivePaths !== undefined
+          ? (
+            <ProfilePaths
+              profile={profile}
+              connected={props.connected}
+              editor={profilePathsEditor(props.programs, profile)}
+              placement="programs"
+            />
+          )
+          : undefined}
       </>
     );
   }
@@ -253,7 +265,10 @@ export function ProgramExecutionSettings(props: {
                   }
                   status={status(profile())}
                   actions={actions(profile())}
-                  followup={followup(profile())}
+                  followup={followup(
+                    profile(),
+                    executionAccountPlace(entry()?.desired, profile()),
+                  )}
                 />
                 <For
                   each={retained(scope(), projects())}
@@ -270,7 +285,10 @@ export function ProgramExecutionSettings(props: {
                       }
                       status={status(profile(), false)}
                       actions={actions(profile())}
-                      followup={followup(profile())}
+                      followup={followup(
+                        profile(),
+                        executionAccountPlace(undefined, profile()),
+                      )}
                     />
                   )}
                 </For>
@@ -297,7 +315,10 @@ export function ProgramExecutionSettings(props: {
                           </>
                         }
                         status={status(profile())}
-                        followup={followup(profile())}
+                        followup={followup(
+                          profile(),
+                          executionAccountPlace(project().desired, profile()),
+                        )}
                         actions={
                           <>
                             {actions(profile())}

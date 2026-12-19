@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
+  ExecutionProfile,
+  ExecutionScope,
   HarnessInstance,
   ProgramsFrame,
   ProjectOrderFrame,
@@ -14,7 +16,7 @@ import { promisify } from "node:util";
 import { expect } from "../fixtures/evidence.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import type { TestState } from "../fixtures/test-state.ts";
-import { openSession, wire } from "../fixtures/wire.ts";
+import { type Frame, openSession, wire } from "../fixtures/wire.ts";
 
 // Reuse the isolated profile's dedicated sidecar HOME rather than changing
 // the stock native fixtures or depending on directories in the runner's HOME.
@@ -119,6 +121,200 @@ function projectIDFor(
   return frame?.projects.find((entry) => entry.directories.includes(directory))
     ?.id;
 }
+
+test("settings.program-account-identity", { tag: ["@menus"] }, async ({
+  isolatedState,
+  page,
+}) => {
+  const hostScope = { kind: "program", id: "host-work" } as const;
+  const workScope = { kind: "program", id: "container-work" } as const;
+  const otherScope = { kind: "other", id: "other" } as const;
+  const stoppedScope = { kind: "program", id: "stopped-work" } as const;
+  const projectScope = { kind: "project", id: "override" } as const;
+  const container = { mode: "container", template: "debian" } as const;
+  const host = { mode: "host" } as const;
+  function profile(
+    place: string,
+    label: string,
+    scope: ExecutionScope,
+    status: ExecutionProfile["status"],
+    retained = false,
+  ): ExecutionProfile {
+    return {
+      key: place,
+      instance: place,
+      label,
+      scope,
+      scopes: retained ? [] : [scope],
+      template: "debian",
+      templateLabel: "Debian",
+      status,
+      sessions: retained ? 1 : 0,
+      controls: false,
+    };
+  }
+  const profiles = [
+    profile("running", "Container work", workScope, "running"),
+    profile("retained", "Previous container", workScope, "running", true),
+    profile("stopped", "Stopped work", stoppedScope, "stopped"),
+  ];
+  const instances = ["host", "running", "retained", "stopped"].map((
+    place,
+  ): HarnessInstance => ({
+    id: place === "host" ? "host" : `${place}-adapter`,
+    place,
+    label: place,
+    kind: "external",
+    version: "fixture",
+    status: "connected",
+    capabilities: ["providers", "externalTools"],
+  }));
+  const pending = new Map<string, () => void>();
+  const requests: { method: string; target: string; directory: unknown }[] = [];
+  await page.routeWebSocket("**/api/ws", (socket) => {
+    const server = socket.connectToServer();
+    server.onMessage((message) => {
+      const frame = JSON.parse(message.toString()) as ServerFrame;
+      if (frame.t === "welcome") {
+        socket.send(JSON.stringify({
+          ...frame,
+          roster: { default: "host", instances },
+        }));
+      } else if (frame.t === "programs") {
+        socket.send(JSON.stringify({
+          ...frame,
+          programs: [
+            {
+              id: hostScope.id,
+              name: "Host work",
+              named: true,
+              origin: "user",
+            },
+            {
+              id: workScope.id,
+              name: "Container work",
+              named: true,
+              origin: "user",
+            },
+            {
+              id: stoppedScope.id,
+              name: "Stopped work",
+              named: true,
+              origin: "user",
+            },
+          ],
+          execution: [
+            { scope: hostScope, setting: host, desired: host },
+            { scope: otherScope, setting: host, desired: host },
+            {
+              scope: workScope,
+              setting: container,
+              desired: { ...container, scope: workScope },
+              targetProfile: "running",
+            },
+            {
+              scope: stoppedScope,
+              setting: container,
+              desired: { ...container, scope: stoppedScope },
+              targetProfile: "stopped",
+            },
+            {
+              scope: projectScope,
+              setting: host,
+              desired: host,
+              label: "Project override",
+              parentScope: workScope,
+            },
+          ],
+          profiles,
+        }));
+      } else if (frame.t !== "harness") socket.send(message);
+    });
+    socket.onMessage((message) => {
+      const frame = JSON.parse(message.toString()) as Frame;
+      if (frame.t !== "request" || !frame.method?.startsWith("providers.")) {
+        server.send(message);
+        return;
+      }
+      const target = String(frame.params?.instance ?? "host");
+      requests.push({
+        method: frame.method,
+        target,
+        directory: frame.params?.directory,
+      });
+      const respond = (result: unknown) =>
+        socket.send(JSON.stringify({
+          t: "request.result",
+          ref: frame.ref,
+          seq: 1,
+          outcome: { ok: true, result },
+        }));
+      if (frame.method === "providers.watch") respond(null);
+      if (frame.method === "providers.tools") respond([]);
+      if (frame.method === "providers.list") {
+        pending.set(target, () =>
+          respond([{
+            id: "fixture",
+            name: "Example provider",
+            methods: [],
+            connections: [{
+              kind: "credential",
+              method: "oauth",
+              id: "account",
+              label: "Example provider",
+              needsAuth: false,
+              account: { email: `${target}@example.test` },
+            }],
+          }]));
+      }
+    });
+  });
+  await page.goto(isolatedState.url);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const programs = page.getByRole("table", { name: "Programs", exact: true });
+  const row = (name: string) =>
+    programs.getByRole("row").filter({
+      has: page.getByRole("rowheader", { name, exact: true }),
+    });
+  await expect(
+    row("Host work").getByText("Loading accounts...", { exact: true }),
+  ).toBeVisible();
+  await expect.poll(() => [...pending.keys()].sort()).toEqual([
+    "host",
+    "retained-adapter",
+    "running-adapter",
+  ]);
+  for (const respond of pending.values()) respond();
+  for (
+    const [name, target] of [
+      ["Host work", "host"],
+      ["Other", "host"],
+      ["Project override", "host"],
+      ["Container work", "running-adapter"],
+      ["Previous container: Debian", "retained-adapter"],
+    ]
+  ) {
+    await expect(
+      row(name).getByText(`${target}@example.test`, { exact: false }),
+    ).toBeVisible();
+  }
+  await expect(row("Stopped work").getByText("@example.test", { exact: false }))
+    .toHaveCount(0);
+  for (const target of ["host", "running-adapter", "retained-adapter"]) {
+    expect(
+      requests.filter((request) => request.target === target).map((
+        { method },
+      ) => method).sort(),
+    )
+      .toEqual(["providers.list", "providers.tools", "providers.watch"]);
+  }
+  expect(requests.every((request) => request.directory === undefined)).toBe(
+    true,
+  );
+  expect(requests.some((request) => request.target === "stopped-adapter")).toBe(
+    false,
+  );
+});
 
 test(
   "settings.container-paths",

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type ExecutionProfile,
+  type ExecutionSetting,
   type HarnessInstance,
   type HarnessRoster,
   knownHarnessState,
@@ -12,6 +14,24 @@ type Status = Extract<ServerFrame, { t: "harness" }>;
 
 export function instance(roster: HarnessRoster | undefined, id?: string) {
   return roster?.instances.find((value) => value.id === (id ?? roster.default));
+}
+
+export function providerInstanceForPlace(
+  roster: readonly HarnessInstance[] | undefined,
+  place: string,
+): HarnessInstance | undefined {
+  return roster?.find((row) =>
+    (row.place === place || (place === "host" && row.id === "host")) &&
+    row.status === "connected" && row.capabilities.includes("providers")
+  );
+}
+
+export function executionAccountPlace(
+  desired: ExecutionSetting | undefined,
+  profile: ExecutionProfile | undefined,
+): string | undefined {
+  if (desired?.mode === "host") return "host";
+  if (profile?.status === "running") return profile.instance;
 }
 
 export function acceptHarnesses(frame: Welcome): HarnessRoster {

@@ -2,6 +2,7 @@
 import { bindSourceSelectionCopy, copyText } from "../clipboard.ts";
 import { solidState } from "../state/binding.ts";
 import {
+  acquireProviderInventory,
   attentionCount,
   createDraftImages,
   createModelRecency,
@@ -40,12 +41,42 @@ import {
   historyTarget,
   LOCAL_SIDECAR,
   operationFailure,
+  projectProgramAccounts,
   type ProjectSelection,
+  providerInstanceForPlace,
   sameView,
   type Selection,
+  type ServerResources,
   sessionKey,
   shellTitle,
 } from "@otk/client";
+import type { ProviderDialogTarget } from "@otk/protocol";
+
+function ProgramAccountsRow(props: {
+  resources: ServerResources;
+  serverId: string;
+  scopeKey: string;
+  scope: ProviderDialogTarget;
+}) {
+  const { resources, serverId, scopeKey, scope } = props;
+  const inventory = acquireProviderInventory(
+    serverId,
+    scopeKey,
+    resources.providerControls(serverId, scope),
+    undefined,
+    (listener) =>
+      resources.observeProviders(serverId, listener, scope.instance),
+  );
+  onCleanup(inventory.release);
+  return (
+    <ProgramAccountsSummary
+      accounts={projectProgramAccounts(
+        inventory.list.state,
+        inventory.tools.state,
+      )}
+    />
+  );
+}
 
 function ProjectLanding(props: {
   state: CollectionState | "unavailable";
@@ -112,7 +143,10 @@ import {
   ContainerTemplates,
   ProgramExecutionSettings,
 } from "../features/program-container-settings.tsx";
-import { ProviderSettings } from "../features/provider-settings.tsx";
+import {
+  ProgramAccountsSummary,
+  ProviderSettings,
+} from "../features/provider-settings.tsx";
 import SessionView from "../components/SessionView.tsx";
 import { transcriptStatus } from "../components/transcript-status.ts";
 import Prompt from "../components/Prompt.tsx";
@@ -1784,6 +1818,34 @@ export default function Shell(
                               <>
                                 <ProgramExecutionSettings
                                   programs={resources.programs(LOCAL_SIDECAR)}
+                                  accounts={(place) => {
+                                    const server = sidecars.state.list.find((
+                                      server,
+                                    ) => server.id === LOCAL_SIDECAR);
+                                    const instance = providerInstanceForPlace(
+                                      server?.roster?.instances,
+                                      place,
+                                    );
+                                    const target = instance &&
+                                      resources.providerTarget(
+                                        LOCAL_SIDECAR,
+                                        undefined,
+                                        instance.id,
+                                      );
+                                    if (!target) return;
+                                    return (
+                                      <Show when={target.key} keyed>
+                                        {(scopeKey) => (
+                                          <ProgramAccountsRow
+                                            resources={resources}
+                                            serverId={LOCAL_SIDECAR}
+                                            scopeKey={scopeKey}
+                                            scope={target.scope}
+                                          />
+                                        )}
+                                      </Show>
+                                    );
+                                  }}
                                   instances={function instances(place) {
                                     const server = sidecars.state.list.find((
                                       server,
@@ -1862,6 +1924,7 @@ export default function Shell(
                                 >
                                   {(target) => (
                                     <ProviderSettings
+                                      serverId={server().id}
                                       target={target()}
                                       choose={(instance) =>
                                         resources.chooseProviderInstance(

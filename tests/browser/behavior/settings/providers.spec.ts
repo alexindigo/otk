@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { HarnessInstance, ProviderIntegration } from "@otk/protocol";
+import type {
+  ExternalToolRow,
+  HarnessInstance,
+  ProviderIntegration,
+} from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { Frame } from "../../fixtures/wire.ts";
@@ -26,14 +30,16 @@ const provider: ProviderIntegration = {
   }],
 };
 
-async function fixture(page: Page) {
+async function fixture(page: Page, externalTools = false) {
   const target: HarnessInstance = {
     id: "host",
     label: "Host",
     kind: "external",
     version: "fake",
     status: "connected",
-    capabilities: ["providers"],
+    capabilities: externalTools
+      ? ["providers", "externalTools"]
+      : ["providers"],
   };
   const requests: {
     method: string;
@@ -152,8 +158,26 @@ test("transport.providers-retain-rows-during-visible-refresh", {
   const first = await rpc.take("providers.list");
   await expect(panel.getByText("Loading providers...", { exact: true }))
     .toBeVisible();
-  first.ok([provider]);
-  await expect(panel.getByRole("heading", { name: provider.name }))
+  first.ok([{
+    ...provider,
+    connections: [{
+      ...provider.connections[0],
+      method: "oauth",
+      label: provider.name,
+      account: { email: "active@example.test", plan: "Pro" },
+    }, {
+      ...provider.connections[0],
+      id: "saved-account",
+      label: "Work account",
+      method: "oauth",
+      account: { email: "saved@example.test" },
+    }],
+  }]);
+  const row = panel.getByRole("article", { name: provider.name });
+  await expect(row.getByText("active@example.test (Pro)", { exact: true }))
+    .toBeVisible();
+  await expect(row.getByText("Work account", { exact: true })).toBeVisible();
+  await expect(row.getByText("saved@example.test", { exact: true }))
     .toBeVisible();
   rpc.changed();
   const next = await rpc.take("providers.list");
@@ -352,13 +376,65 @@ test("transport.external-provider-keeps-reference-and-reports-source-state", {
     ...external,
     methods: [{
       ...external.methods[0],
-      source: { ...external.methods[0].source, state: "signed-in" },
+      source: {
+        ...external.methods[0].source,
+        state: "signed-in",
+        account: { email: "external@example.test", plan: "Pro" },
+      },
     }],
     connections: [{ ...external.connections[0], needsAuth: false }],
   }]);
   await expect(dialog.getByText("Signed in", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("external@example.test (Pro)", { exact: true }))
+    .toBeVisible();
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await expect(row.getByText("Connected", { exact: true })).toBeVisible();
+});
+
+test("transport.standalone-tool-account-follows-provider-inventory", {
+  tag: ["@transport", "@isolated"],
+}, async ({ isolatedState, page }) => {
+  const rpc = await fixture(page, true);
+  const panel = await settings(page, isolatedState.url);
+  const signedIn: ExternalToolRow = {
+    id: "fixture-tool",
+    name: "Example CLI",
+    source: {
+      description: "Uses the CLI's own sign-in.",
+      state: "signed-in",
+      signIn: true,
+      account: { email: "first@example.test" },
+    },
+  };
+  async function settleInventory(tool: ExternalToolRow) {
+    const [list, tools] = await Promise.all([
+      rpc.take("providers.list"),
+      rpc.take("providers.tools"),
+    ]);
+    list.ok([]);
+    tools.ok([tool]);
+  }
+  await settleInventory(signedIn);
+  const row = panel.getByRole("article", { name: signedIn.name });
+  const firstAccount = row.getByText("first@example.test", { exact: true });
+  await expect(firstAccount).toBeVisible();
+
+  rpc.changed();
+  await settleInventory({
+    ...signedIn,
+    source: { ...signedIn.source, state: "signed-out", account: undefined },
+  });
+  await expect(firstAccount).toHaveCount(0);
+  await expect(row.getByRole("button", { name: "Sign in", exact: true }))
+    .toBeVisible();
+
+  rpc.changed();
+  await settleInventory({
+    ...signedIn,
+    source: { ...signedIn.source, account: { email: "second@example.test" } },
+  });
+  await expect(row.getByText("second@example.test", { exact: true }))
+    .toBeVisible();
 });
 
 test("transport.sign-in-output-shares-link-menu", {
@@ -463,15 +539,38 @@ test("transport.provider-mismatch-offers-one-other-sign-in-without-toasts", {
     (await rpc.take("providers.status")).ok("complete");
   };
 
-  (await rpc.take("providers.list")).ok([{ ...provider, methods: [browser] }]);
-  await expect(line).toHaveCount(0);
-  await open();
-  await settle("browser");
+  const prior = {
+    ...provider.connections[0],
+    kind: "credential",
+    id: "prior-oauth-account",
+    method: "oauth",
+    account: { email: "prior@example.test" },
+  } as const;
+  const signedIn = {
+    ...prior,
+    id: "current-oauth-account",
+    account: { email: "current@example.test" },
+  };
   (await rpc.take("providers.list")).ok([{
     ...provider,
     methods: [browser],
+    connections: [prior],
+  }]);
+  await expect(line).toHaveCount(0);
+  await open();
+  await settle("browser");
+  const firstList = await rpc.take("providers.list");
+  await expect(connect.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(connect.getByText("prior@example.test", { exact: true }))
+    .toHaveCount(0);
+  firstList.ok([{
+    ...provider,
+    methods: [browser],
+    connections: [signedIn, prior],
     mismatch: { agent: "Junior", model: "Fixture Sol", method: device },
   }]);
+  await expect(connect.getByText("current@example.test", { exact: true }))
+    .toBeVisible();
   await connect.getByRole("button", { name: "Done" }).click();
   await expect(line).toHaveCount(1);
   await expect(line).toBeVisible();

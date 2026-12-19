@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertStrictEquals } from "@std/assert";
-import type { ProviderIntegration } from "@otk/protocol";
+import type { ExternalToolRow, ProviderIntegration } from "@otk/protocol";
 import {
   operationFailureNote,
   type OperationReport,
@@ -9,6 +9,209 @@ import { RequestFailure } from "../failures.ts";
 import { createProviderControls, externalProviderView } from "../providers.ts";
 import { Rpc } from "../rpc.ts";
 import { createState } from "../state.ts";
+
+Deno.test("program account labels preserve custom names and fall back honestly", async () => {
+  const {
+    formatProviderAccount,
+    providerAccountParts,
+    projectProgramAccounts,
+  } = await import("../providers.ts");
+  const email = "user@example.test";
+  const account = { email, plan: "Pro", org: "Example org" };
+  assertEquals(formatProviderAccount(account), `${email} (Pro)`);
+  assertEquals(formatProviderAccount({ org: "Example org" }), "Example org");
+  assertEquals(formatProviderAccount({ plan: "Pro" }), undefined);
+  assertEquals(providerAccountParts("Provider", "Provider", account), {
+    primary: `${email} (Pro)`,
+    title: `${email} (Pro) (Example org)`,
+  });
+  assertEquals(providerAccountParts("Work", "Provider", account), {
+    primary: "Work",
+    secondary: `${email} (Pro)`,
+    title: `Work - ${email} (Pro)`,
+  });
+  assertEquals(providerAccountParts("Work", "Provider"), {
+    primary: "Work",
+    title: "Work",
+  });
+  const active = {
+    kind: "credential",
+    id: "a",
+    label: "Default",
+    method: "oauth",
+    needsAuth: false,
+    account,
+  } as const;
+  const integration = {
+    id: "fixture",
+    name: "Provider",
+    methods: [],
+    connections: [active],
+  };
+  const row = {
+    integration,
+    active,
+    otherAccounts: [],
+    connected: true,
+    connectionLabel: "Connected",
+  };
+  const tool: ExternalToolRow = {
+    id: "fixture",
+    name: "Tool",
+    source: { description: "Tool sign-in", state: "signed-in" },
+  };
+  const tools = {
+    rows: [tool, {
+      ...tool,
+      id: "offline",
+      source: { ...tool.source, state: "signed-out" as const },
+    }],
+  };
+  assertEquals(projectProgramAccounts({ tag: "first-loading" }, tools), {
+    tag: "loading",
+    items: [],
+  });
+  assertEquals(
+    projectProgramAccounts(
+      { tag: "unsupported", reason: "Unavailable" },
+      tools,
+    ),
+    { tag: "unavailable", items: [] },
+  );
+  assertEquals(
+    projectProgramAccounts({ tag: "failed", cause: "Offline" }, tools),
+    { tag: "failed", items: [] },
+  );
+  assertEquals(
+    projectProgramAccounts({
+      tag: "ready",
+      value: {
+        choices: [row],
+        empty: false,
+        visible: [row, {
+          ...row,
+          integration: { ...integration, id: "inactive" },
+          active: { ...active, needsAuth: true },
+        }],
+      },
+    }, tools),
+    {
+      tag: "ready",
+      items: [
+        {
+          key: "provider:fixture",
+          name: "Provider",
+          account: `${email} (Pro)`,
+        },
+        { key: "tool:fixture", name: "Tool", account: "Signed in" },
+      ],
+    },
+  );
+});
+
+Deno.test("sign-in account display waits for a new active credential", async () => {
+  const { newlyConnectedProviderAccount } = await import("../providers.ts");
+  const previous = {
+    kind: "credential",
+    id: "previous",
+    label: "Provider",
+    method: "oauth",
+    needsAuth: false,
+    account: { email: "previous@example.test" },
+  } as const;
+  const current = {
+    ...previous,
+    id: "current",
+    account: { email: "current@example.test" },
+  };
+  assertEquals(newlyConnectedProviderAccount([previous], previous), undefined);
+  assertEquals(
+    newlyConnectedProviderAccount([previous], current),
+    current.account,
+  );
+  assertEquals(
+    newlyConnectedProviderAccount([previous], { ...current, id: previous.id }),
+    current.account,
+  );
+  assertEquals(
+    newlyConnectedProviderAccount([previous], { ...current, needsAuth: true }),
+    undefined,
+  );
+});
+
+Deno.test("program account inventory shares one watch and read stream per exact target", async () => {
+  const { acquireProviderInventory } = await import("../server-providers.ts");
+  const rpc = new Rpc(() => {});
+  const reads: [string, unknown][] = [];
+  const initialRead = Promise.withResolvers<void>();
+  const directoryRead = Promise.withResolvers<void>();
+  const listeners = new Set<() => Promise<void> | void>();
+  let watches = 0;
+  let released = 0;
+  Object.assign(rpc, {
+    start(method: string) {
+      assertEquals(method, "providers.watch");
+      watches++;
+      return { result: Promise.resolve(null), release: () => released++ };
+    },
+    call(method: string, params: unknown) {
+      reads.push([method, params]);
+      if (reads.length === 2) initialRead.resolve();
+      if (reads.length === 6) directoryRead.resolve();
+      return Promise.resolve([]);
+    },
+  });
+  const observe = (listener: () => Promise<void> | void) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  const scoped = (directory?: string) =>
+    acquireProviderInventory(
+      "test-server",
+      "target",
+      createProviderControls(rpc, createState, { instance: "place" }, {
+        externalTools: true,
+      }),
+      directory,
+      observe,
+    );
+  const first = scoped();
+  const second = scoped();
+  try {
+    assertStrictEquals(second.list, first.list);
+    assertStrictEquals(second.tools, first.tools);
+    assertStrictEquals(second.changed, first.changed);
+    assertEquals(watches, 1);
+    assertEquals(listeners.size, 1);
+    await initialRead.promise;
+    assertEquals(reads.map(([method]) => method).sort(), [
+      "providers.list",
+      "providers.tools",
+    ]);
+    await second.changed();
+    assertEquals(reads.length, 4);
+    const directory = scoped("/exact");
+    try {
+      await directoryRead.promise;
+      assertEquals(watches, 2);
+      assertEquals(listeners.size, 2);
+      assert(reads.some(([method, params]) =>
+        method === "providers.list" &&
+        (params as { directory?: string }).directory === "/exact"
+      ));
+    } finally {
+      directory.release();
+    }
+    first.release();
+    assertEquals(released, 1);
+    assertEquals(listeners.size, 1);
+  } finally {
+    first.release();
+    second.release();
+  }
+  assertEquals(released, 2);
+  assertEquals(listeners.size, 0);
+});
 
 Deno.test("container sign-in completes by connecting after the source reports signed in", async () => {
   const external = {

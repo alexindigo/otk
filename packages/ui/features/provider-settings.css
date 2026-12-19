@@ -93,3 +93,8 @@
 .otk-provider-tool-row {
   grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) max-content max-content;
 }
+
+.otk-provider-account-label {
+  display: grid;
+  min-inline-size: 0;
+}

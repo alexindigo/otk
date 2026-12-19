@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export {
+  executionAccountPlace,
   type PlaceInstanceStatus,
   placeInstanceStatuses,
+  providerInstanceForPlace,
 } from "./harnesses.ts";
 export type { TranscriptInsertion } from "./transcript-projection.ts";
 export {
@@ -149,6 +151,7 @@ export {
 } from "./browser-storage.ts";
 export * from "./text-size.ts";
 export * from "./server-resources.ts";
+export { acquireProviderInventory } from "./server-providers.ts";
 export type { ProjectProjectionRow } from "./project-projection.ts";
 export * from "./messages.ts";
 export * from "./timeline.ts";
