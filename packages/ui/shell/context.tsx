@@ -17,6 +17,7 @@ import type { Toggles } from "../components/Toggles.ts";
 import type { IndexEntry, Message } from "@otk/protocol";
 import type { ThemeEngine } from "../theme/engine.ts";
 import { ReloadProvider } from "../state/reload.tsx";
+import { ClockDayContext } from "../components/Clock.tsx";
 import { DisclosuresProvider } from "../components/Disclosure.tsx";
 import { TranscriptActions } from "../features/transcript-context.tsx";
 import type { ShellWork } from "../state/shell.ts";
@@ -35,6 +36,7 @@ export interface ShellPorts {
   ): Promise<void>;
   observeIndex: import("@otk/client").ServerResources["observeIndex"];
   now(): number;
+  today(): number;
   theme: ThemeEngine;
   toggles: Toggles;
   usage: SessionUsageOwner;
@@ -120,7 +122,9 @@ export function ShellProvider(
       <FilePathServices value={props.ports.filePaths ?? null}>
         <Context value={props.ports}>
           <DisclosuresProvider owner={props.ports.disclosures}>
-            <TranscriptActions>{props.children}</TranscriptActions>
+            <ClockDayContext value={props.ports.today}>
+              <TranscriptActions>{props.children}</TranscriptActions>
+            </ClockDayContext>
           </DisclosuresProvider>
         </Context>
       </FilePathServices>
