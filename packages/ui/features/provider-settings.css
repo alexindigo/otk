@@ -101,3 +101,8 @@
   align-items: center;
   block-size: var(--line-ui);
 }
+
+.otk-provider-account-label {
+  display: grid;
+  min-inline-size: 0;
+}

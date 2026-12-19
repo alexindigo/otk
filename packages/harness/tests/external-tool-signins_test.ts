@@ -57,6 +57,42 @@ Deno.test("external tool remembers last-good after a failed refresh", async () =
   assertEquals(owner.snapshot("test")?.lastGood, "signed-in");
 });
 
+Deno.test("account identity changes notify without a state change and clear on sign-out", async () => {
+  let probe: Awaited<
+    ReturnType<
+      import("../external-tool-signins.ts").ExternalToolRegistration["probe"]
+    >
+  > = { state: "signed-in", account: { email: " first@example.test " } };
+  let changes = 0;
+  const owner = new ExternalToolSignIns(
+    [{
+      id: "tool",
+      name: "Tool",
+      description: "Uses this instance",
+      probe: () => Promise.resolve(probe),
+    }],
+    () => 1,
+    () => changes++,
+  );
+  await owner.refresh("tool");
+  assertEquals(owner.snapshot("tool")?.account, {
+    email: "first@example.test",
+  });
+  probe = { state: "signed-in", account: { email: "second@example.test" } };
+  await owner.refresh("tool");
+  assertEquals(changes, 2);
+  await owner.refresh("tool");
+  assertEquals(changes, 2);
+  probe = "unavailable";
+  await owner.refresh("tool");
+  assertEquals(owner.snapshot("tool")?.account, {
+    email: "second@example.test",
+  });
+  probe = "signed-out";
+  await owner.refresh("tool");
+  assertEquals(owner.snapshot("tool")?.account, undefined);
+});
+
 Deno.test("external tool probes are non-blocking, notify on completion, and cancel only on retire", async () => {
   const first = Promise.withResolvers<"signed-in">();
   const second = Promise.withResolvers<"signed-out">();

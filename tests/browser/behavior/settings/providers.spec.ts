@@ -166,8 +166,26 @@ test("transport.providers-retain-rows-during-visible-refresh", {
   const first = await rpc.take("providers.list");
   await expect(panel.getByText("Loading providers...", { exact: true }))
     .toBeVisible();
-  first.ok([provider]);
-  await expect(panel.getByRole("heading", { name: provider.name }))
+  first.ok([{
+    ...provider,
+    connections: [{
+      ...provider.connections[0],
+      method: "oauth",
+      label: provider.name,
+      account: { email: "active@example.test", plan: "Pro" },
+    }, {
+      ...provider.connections[0],
+      id: "saved-account",
+      label: "Work account",
+      method: "oauth",
+      account: { email: "saved@example.test" },
+    }],
+  }]);
+  const row = panel.getByRole("article", { name: provider.name });
+  await expect(row.getByText("active@example.test (Pro)", { exact: true }))
+    .toBeVisible();
+  await expect(row.getByText("Work account", { exact: true })).toBeVisible();
+  await expect(row.getByText("saved@example.test", { exact: true }))
     .toBeVisible();
   rpc.changed();
   const next = await rpc.take("providers.list");
@@ -367,11 +385,17 @@ test("transport.external-provider-keeps-reference-and-reports-source-state", {
     ...external,
     methods: [{
       ...external.methods[0],
-      source: { ...external.methods[0].source, state: "signed-in" },
+      source: {
+        ...external.methods[0].source,
+        state: "signed-in",
+        account: { email: "external@example.test", plan: "Pro" },
+      },
     }],
     connections: [{ ...external.connections[0], needsAuth: false }],
   }]);
   await expect(dialog.getByText("Signed in", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("external@example.test (Pro)", { exact: true }))
+    .toBeVisible();
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await expect(row.getByText("Connected", { exact: true })).toBeVisible();
 });
@@ -389,15 +413,18 @@ test("transport.standalone-tool-sign-out-and-switch-wait-for-updated-status", {
       state: "signed-in",
       signIn: true,
       signOut: true,
+      account: { email: "first@example.test" },
     },
   };
   const signedOut: ExternalToolRow = {
     ...signedIn,
-    source: { ...signedIn.source, state: "signed-out" },
+    source: { ...signedIn.source, state: "signed-out", account: undefined },
   };
   (await rpc.take("providers.list")).ok([]);
   (await rpc.take("providers.tools")).ok([signedIn]);
   const row = panel.getByRole("article", { name: signedIn.name });
+  await expect(row.getByText("first@example.test", { exact: true }))
+    .toBeVisible();
   const actions = row.getByRole("button", {
     name: `Tool actions for ${signedIn.name}`,
   });
@@ -425,6 +452,8 @@ test("transport.standalone-tool-sign-out-and-switch-wait-for-updated-status", {
   (await rpc.take("providers.tools")).ok([signedOut]);
   await expect(confirm).toBeHidden();
   await expect(signIn).toBeVisible();
+  await expect(row.getByText("first@example.test", { exact: true }))
+    .toHaveCount(0);
 
   rpc.changed();
   (await rpc.take("providers.list")).ok([]);
@@ -450,7 +479,16 @@ test("transport.standalone-tool-sign-out-and-switch-wait-for-updated-status", {
     .toBeVisible();
   login.ok(null);
   (await rpc.take("providers.list")).ok([]);
-  (await rpc.take("providers.tools")).ok([signedOut]);
+  (await rpc.take("providers.tools")).ok([{
+    ...signedIn,
+    source: { ...signedIn.source, account: { email: "second@example.test" } },
+  }]);
+  const dialog = page.getByRole("dialog", {
+    name: `Sign in to ${signedIn.name}`,
+  });
+  await expect(dialog.getByText("Signed in", { exact: true })).toBeVisible();
+  await expect(dialog.getByText("second@example.test", { exact: true }))
+    .toBeVisible();
 });
 
 test(
@@ -761,15 +799,38 @@ test("transport.provider-mismatch-offers-one-other-sign-in-without-toasts", {
     (await rpc.take("providers.status")).ok("complete");
   };
 
-  (await rpc.take("providers.list")).ok([{ ...provider, methods: [browser] }]);
-  await expect(line).toHaveCount(0);
-  await open();
-  await settle("browser");
+  const prior = {
+    ...provider.connections[0],
+    kind: "credential",
+    id: "prior-oauth-account",
+    method: "oauth",
+    account: { email: "prior@example.test" },
+  } as const;
+  const signedIn = {
+    ...prior,
+    id: "current-oauth-account",
+    account: { email: "current@example.test" },
+  };
   (await rpc.take("providers.list")).ok([{
     ...provider,
     methods: [browser],
+    connections: [prior],
+  }]);
+  await expect(line).toHaveCount(0);
+  await open();
+  await settle("browser");
+  const firstList = await rpc.take("providers.list");
+  await expect(connect.getByText("Connected", { exact: true })).toBeVisible();
+  await expect(connect.getByText("prior@example.test", { exact: true }))
+    .toHaveCount(0);
+  firstList.ok([{
+    ...provider,
+    methods: [browser],
+    connections: [signedIn, prior],
     mismatch: { agent: "Junior", model: "Fixture Sol", method: device },
   }]);
+  await expect(connect.getByText("current@example.test", { exact: true }))
+    .toBeVisible();
   await connect.getByRole("button", { name: "Done" }).click();
   await expect(line).toHaveCount(1);
   await expect(line).toBeVisible();

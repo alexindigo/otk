@@ -177,6 +177,7 @@ test("V2 resync reads project seeds and non-active retained owners through the d
       time_created INTEGER,
       data TEXT
     );
+    CREATE TABLE credential(id TEXT PRIMARY KEY, value TEXT);
     INSERT INTO session_v2 VALUES
       ('ses_parent', 'repo-a', '/repo-a', NULL, 10, 100, 15, 100, 'succeeded', 'Parent', ''),
       ('ses_idle_1', 'repo-a', '/repo-a', 'ses_parent', 20, 110, 25, 110, 'succeeded', 'Idle 1', ''),
@@ -188,6 +189,12 @@ test("V2 resync reads project seeds and non-active retained owners through the d
     INSERT INTO session_message VALUES
       ('m_active', 'ses_active', 'user', 1, 165, '{}');
   `);
+  const account = { email: "user@example.test" };
+  const payload = btoa(JSON.stringify(account)).replace(/=+$/, "");
+  writer.prepare("INSERT INTO credential VALUES (?, ?)").run(
+    "browser",
+    JSON.stringify({ type: "oauth", access: `fixture.${payload}.fixture` }),
+  );
   writer.close();
 
   const httpSessionGets: string[] = [];
@@ -203,6 +210,22 @@ test("V2 resync reads project seeds and non-active retained owners through the d
       }
       if (path === "/api/session/active") {
         return Response.json({ data: { ses_active: { started: 75 } } });
+      }
+      if (path === "/api/mcp") return Response.json({ data: [] });
+      if (path === "/api/integration") {
+        return Response.json({
+          data: [{
+            id: "fixture",
+            name: "Fixture",
+            methods: [],
+            connections: [{
+              type: "credential",
+              method: "oauth",
+              id: "browser",
+              label: "Fixture",
+            }],
+          }],
+        });
       }
       if (path === "/api/debug/location") {
         return Response.json([{ directory: "/repo-a" }]);
@@ -403,6 +426,12 @@ test("V2 resync reads project seeds and non-active retained owners through the d
       assert(upserted.has(id), `expected ${id} to be published by resync`);
     }
     assertEquals(seedCounts.get("/repo-a"), 7);
+    const providers = host.capabilities.providers;
+    assert(providers);
+    const [integration] = await providers.list({});
+    const [connection] = integration.connections;
+    assert(connection.kind === "credential");
+    assertEquals(connection.account, account);
   } finally {
     await host.core.stop();
     await server.shutdown();

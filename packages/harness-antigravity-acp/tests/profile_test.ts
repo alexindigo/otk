@@ -148,7 +148,7 @@ elif sys.argv[1:] == ['models']:
     print('orchestrator\\tOrchestrator (Neon)')
     print('Loading models...', file=sys.stderr)
 elif sys.argv[1:] in (['usage', '--json'], ['acp']):
-    if not token.is_file() or token.read_text() != 'fixture':
+    if not token.is_file():
         sys.exit('Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.')
     print(json.dumps({'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {'groups': []}}}))
 else:
@@ -184,6 +184,17 @@ else:
       const directory =
         `${home}/.otk-antigravity/profile/.gemini/antigravity-cli`;
       const token = `${directory}/antigravity-oauth-token`;
+      await Deno.writeTextFile(
+        token,
+        JSON.stringify({
+          id_token_email: " user@example.test ",
+          access_token: "private",
+        }),
+      );
+      assertEquals(JSON.parse(await run(agyArgv("probe", home))), {
+        state: "signed-in",
+        email: "user@example.test",
+      });
       const conversation = `${directory}/conversation.json`;
       await Deno.writeTextFile(conversation, "conversation");
       await run(agyArgv("logout", home));

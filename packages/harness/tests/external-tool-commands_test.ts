@@ -20,12 +20,59 @@ Deno.test("external tool status rejects ambiguous or failed results", () => {
   assertEquals(agyEvidence(result(0, "signed-in\n")), "signed-in");
   assertEquals(agyEvidence(result(1, "signed-in\n")), "unavailable");
   assertEquals(agyEvidence(result(0, "not a status\n")), "unavailable");
-  assertEquals(claudeEvidence(result(1, '{"loggedIn":false}')), "signed-out");
-  assertEquals(claudeEvidence(result(0, '{"loggedIn":true}')), "signed-in");
+  for (
+    const [loggedIn, code, expected] of [
+      [false, 1, "signed-out"],
+      [true, 0, "signed-in"],
+    ] as const
+  ) {
+    assertEquals(
+      claudeEvidence(result(code, JSON.stringify({ loggedIn }))),
+      expected,
+    );
+  }
   assertEquals(
     claudeEvidence(result(125, '{"loggedIn":false}')),
     "unavailable",
   );
+});
+
+Deno.test("account identity comes only from confirmed tool probe fields", async () => {
+  const { claudeProbeResult: nativeProbeResult, agyProbeResult } = await import(
+    "../external-tool-commands.ts"
+  );
+  const result = (code: number, value: unknown) => ({
+    code,
+    stdout: JSON.stringify(value),
+    stderr: "private",
+  });
+  const email = "user@example.test";
+  const status = {
+    loggedIn: true,
+    email: ` ${email} `,
+    orgName: " Team ",
+    planTier: " Pro ",
+    subscriptionType: "Fallback",
+    access: "private",
+  };
+  assertEquals(nativeProbeResult(result(0, status)), {
+    state: "signed-in",
+    account: { email, plan: "Pro", org: "Team" },
+  });
+  assertEquals(nativeProbeResult(result(0, { ...status, planTier: null })), {
+    state: "signed-in",
+    account: { email, plan: "Fallback", org: "Team" },
+  });
+  assertEquals(nativeProbeResult(result(1, status)), { state: "unavailable" });
+  const structured = { state: "signed-in", email, token: "private" };
+  assertEquals(agyProbeResult(result(0, structured)), {
+    state: "signed-in",
+    account: { email },
+  });
+  assertEquals(agyProbeResult(result(1, structured)), { state: "unavailable" });
+  assertEquals(agyProbeResult({ code: 0, stdout: " {", stderr: "" }), {
+    state: "unavailable",
+  });
 });
 
 for (const scope of ["host", "container"] as const) {
