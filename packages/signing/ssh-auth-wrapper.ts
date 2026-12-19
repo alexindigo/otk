@@ -58,9 +58,15 @@ ssh_path() {
 request_auth() {
   find_broker
   cwd=$(pwd -P) || fail 'cannot resolve the working directory'
+  destination=$1
+  if [ -n "\${2:-}" ]; then
+    set -- --data-urlencode "port=$2"
+  else
+    set --
+  fi
   result=$(curl -q --silent --show-error --noproxy '*' --max-time 10 -G \\
     --unix-socket "$broker" --data-urlencode "cwd=$cwd" \\
-    --data-urlencode "host=$1" http://otk-signing/ssh-auth) || fail 'broker unavailable'
+    --data-urlencode "host=$destination" "$@" http://otk-signing/ssh-auth) || fail 'broker unavailable'
   {
     IFS= read -r decision || fail 'invalid broker response'
     if [ "$decision" = error ]; then
@@ -105,10 +111,9 @@ ssh_auth() {
     esac
   done
   [ "$remaining" -gt 0 ] && [ -n "$1" ] || fail 'missing SSH destination'
-  request_auth "$1"
+  request_auth "$1" "$port"
   shift
   remaining=$((remaining - 1))
-  port=\${port:-$resolved_port}
 
   # Reassemble as options, resolved destination, then the original remote command.
   set -- "$@" -- "$user@$hostname"
@@ -125,7 +130,7 @@ ssh_auth() {
   agent=$(ssh_path "$socket_dir/$socket")
   status=0
   /usr/bin/ssh -F /dev/null -o IdentitiesOnly=yes -o "IdentityFile=$identity" \\
-    -o "IdentityAgent=$agent" -o StrictHostKeyChecking=accept-new -p "$port" "$@" || status=$?
+    -o "IdentityAgent=$agent" -o StrictHostKeyChecking=accept-new -p "$resolved_port" "$@" || status=$?
   exit "$status"
 }
 ssh_auth "$@"
