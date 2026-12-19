@@ -1516,6 +1516,8 @@ export default function SessionView(props: {
                                                             unseen={silentTurns()
                                                               .unseenReplyKey ===
                                                               reply().key}
+                                                            inSilentFold={silentTurns()
+                                                              .members.has(key)}
                                                             completion={completionPort(
                                                               key,
                                                               renderReply,

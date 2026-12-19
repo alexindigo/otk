@@ -32,11 +32,22 @@ export interface TurnPathBadge {
   label: string;
 }
 
+export function turnPathStopCount(
+  stop: Pick<TurnPathStop, "kind" | "skills">,
+): number {
+  return stop.skills?.length ?? 1;
+}
+
 export function aggregateTurnPathBadges(
-  stops: Iterable<Pick<TurnPathStop, "kind">>,
+  stops: Iterable<Pick<TurnPathStop, "kind" | "skills">>,
 ): TurnPathBadge[] {
   const counts = new Map<TurnPathStop["kind"], number>();
-  for (const { kind } of stops) counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  for (const stop of stops) {
+    counts.set(
+      stop.kind,
+      (counts.get(stop.kind) ?? 0) + turnPathStopCount(stop),
+    );
+  }
   return badgeKinds.flatMap(([kind, noun]) => {
     const count = counts.get(kind);
     return count ? [{ kind, count, label: countLabel(count, noun) }] : [];
@@ -44,21 +55,22 @@ export function aggregateTurnPathBadges(
 }
 
 export function shouldCompactTurnSteps(input: {
-  stops: readonly Pick<TurnPathStop, "kind">[];
+  stops: readonly Pick<TurnPathStop, "kind" | "skills">[];
   terminal: boolean;
   pending: boolean;
   live: boolean;
   seen: boolean;
 }): boolean {
-  return input.stops.length >= 2 && input.terminal && !input.pending &&
-    !input.live && input.seen;
+  return input.terminal && !input.pending && !input.live && input.seen &&
+    input.stops.reduce((count, stop) => count + turnPathStopCount(stop), 0) >=
+      2;
 }
 
 export function summarizeTurnStepStops(
-  stops: readonly Pick<TurnPathStop, "kind" | "durationMs">[],
+  stops: readonly Pick<TurnPathStop, "kind" | "skills" | "durationMs">[],
 ) {
   return {
-    count: stops.length,
+    count: stops.reduce((count, stop) => count + turnPathStopCount(stop), 0),
     durationMs: sumKnown(stops.map((stop) => stop.durationMs)),
     badges: aggregateTurnPathBadges(stops),
   };

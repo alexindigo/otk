@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Locator } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import type {
   AssistantMessage,
   ContentClock,
@@ -11,6 +11,7 @@ import type {
   UsageSummary,
 } from "@otk/protocol";
 import { expect, test } from "../../fixtures/evidence.ts";
+import type { TestState } from "../../fixtures/test-state.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import {
   prompt,
@@ -2221,4 +2222,228 @@ test("messages.turn-path-prose-steps-compact-only-after-seen-and-settled", {
   });
   await expect(running.locator('[data-turn-path-kind="tool"]')).toHaveCount(3);
   await expect(running.locator(".otk-turn-path-fold-toggle")).toHaveCount(0);
+});
+
+async function compactTurnFixture(state: TestState, page: Page) {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const socket = await wire(page);
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Compact turn path",
+  });
+  await openSession(state, page, session.id, {
+    leftCollapsed: false,
+    rightCollapsed: true,
+  });
+  const seed = "A prose turn precedes the compact turn.";
+  await state.queue([seed]);
+  await prompt(page, "Seed the turn path.");
+  const seedID = await settledNativeReply(state, session.id, seed);
+  await expect(page.locator(`[data-message="${seedID}"]`).getByText(seed))
+    .toBeVisible();
+  await expect(page.locator(".otk-response-progress")).toHaveCount(0);
+  let sequence = 0;
+
+  function upsert(id: string, at: number, parts: Part[]) {
+    const clock = socket.received.slice().reverse().find((frame) =>
+      frame.t === "content" && frame.sessionID === session.id && frame.clock
+    )?.clock as ContentClock | undefined;
+    if (!clock) throw new Error("Missing content clock for the seed reply");
+    sequence = Math.max(clock.seq, sequence) + 1;
+    const message: AssistantMessage = {
+      id,
+      sessionID: session.id,
+      role: "assistant",
+      agent: "build",
+      model: { provider: "fixture", model: "scripted" },
+      time: { created: at, completed: at + 2400 },
+      tokens: {
+        input: 1,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts,
+    };
+    socket.fault({
+      t: "content",
+      sessionID: session.id,
+      clock: { ...clock, seq: sequence },
+      event: { op: "message.upsert", message },
+    });
+    return page.locator(`[data-message="${id}"]`);
+  }
+
+  return upsert;
+}
+
+function compactSkillPart(id: string, name: string, at: number): Part {
+  return {
+    kind: "tool",
+    id,
+    call: {
+      tool: "skill",
+      callID: id,
+      name,
+      output: `Instructions for ${name}.`,
+      status: "completed",
+      time: { start: at, end: at + 200 },
+    },
+  };
+}
+
+test("messages.turn-path-compact-skills-keep-individual-previews", {
+  tag: ["@messages"],
+}, async ({ state, page }) => {
+  const upsert = await compactTurnFixture(state, page);
+  const start = Date.now() + 10_000;
+  const names = ["a", "b", "c"];
+  const reply = upsert("compact-skills", start, [
+    ...names.map((name, index) =>
+      compactSkillPart(`compact-skill-${name}`, name, start + index * 200)
+    ),
+    {
+      kind: "text",
+      id: "compact-skill-prose",
+      synthetic: false,
+      blocks: [{ b: "paragraph", inline: [{ i: "text", text: prose }] }],
+    },
+  ]);
+  const fold = reply.getByRole("button", { name: "3 steps", exact: true });
+  await expect(fold).toBeVisible();
+  await fold.click();
+  const skill = reply.locator('[data-turn-path-kind="skill"]');
+  await expect(skill).toHaveCount(1);
+  const row = skill.locator(".otk-turn-path-skill-row");
+  await expect(row).toHaveText("Load skills a, b, c");
+  await expect(row.locator(":scope > button.otk-turn-path-skill-link"))
+    .toHaveCount(3);
+  expectSpineCenter(
+    "coalesced skill icon",
+    await spineAnchor(skill, ".otk-turn-path-skill-prefix"),
+  );
+  for (const name of names) {
+    const link = row.getByRole("button", { name, exact: true });
+    await link.click();
+    const dialog = page.locator('dialog[open][data-dialog="skill-preview"]');
+    await expect(dialog.getByRole("heading")).toHaveText(`Skill: ${name}`);
+    await expect(dialog.getByText(`Instructions for ${name}.`)).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await expect(link).toBeFocused();
+  }
+
+  // Constrain the width available to this row so even the short fixture names wrap.
+  await row.evaluate((element) => {
+    (element as HTMLElement).style.maxInlineSize = "84px";
+  });
+  const layout = await row.evaluate((element) => {
+    const bounds = element.getBoundingClientRect();
+    const prefix = element.querySelector(".otk-turn-path-skill-prefix")!
+      .getBoundingClientRect();
+    const buttons = Array.from(
+      element.querySelectorAll("button"),
+      (button) => button.getBoundingClientRect(),
+    );
+    return {
+      wrapped: buttons.some((button) => button.top >= prefix.bottom),
+      overflow: Math.max(...buttons.map((button) => button.right)) >
+        bounds.right,
+    };
+  });
+  expect(layout).toEqual({ wrapped: true, overflow: false });
+  expectSpineCenter(
+    "wrapped skill icon on first line",
+    await spineAnchor(skill, ".otk-turn-path-skill-prefix"),
+  );
+});
+
+test("messages.turn-path-single-silent-turn-compacts-without-double-folding", {
+  tag: ["@messages"],
+}, async ({ state, page }) => {
+  const upsert = await compactTurnFixture(state, page);
+  const start = Date.now() + 10_000;
+  const tools: ToolCall[] = [
+    {
+      tool: "read",
+      callID: "compact-read",
+      path: `${state.directory}/compact.txt`,
+      loaded: [],
+      status: "completed",
+      time: { start: start + 600, end: start + 800 },
+    },
+    {
+      tool: "bash",
+      callID: "compact-bash",
+      command: "true",
+      output: "",
+      status: "completed",
+      time: { start: start + 800, end: start + 1000 },
+    },
+    {
+      tool: "search",
+      callID: "compact-search",
+      mode: "glob",
+      pattern: "*.txt",
+      status: "completed",
+      time: { start: start + 1000, end: start + 1200 },
+    },
+  ];
+  const reply = upsert("compact-silent", start, [
+    ...["a", "b", "c"].map((name, index) =>
+      compactSkillPart(`silent-skill-${name}`, name, start + index * 200)
+    ),
+    ...tools.map((call): Part => ({ kind: "tool", id: call.callID, call })),
+    compactSkillPart("silent-skill-d", "d", start + 1200),
+  ]);
+  const fold = reply.getByRole("button", { name: "7 steps", exact: true });
+  const skillRows = reply.locator(".otk-turn-path-skill-row");
+  const toolRows = reply.locator('[data-turn-path-kind="tool"]');
+  const empty = reply.getByText("No text beyond tool calls.", { exact: true });
+  const footer = reply.locator('[data-turn-path-kind="end"]');
+  await expect(fold).toBeVisible();
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await expect(fold.locator(".otk-turn-path-fold-fact")).toHaveText([
+    "7 steps",
+    "1.4s",
+  ]);
+  const skills = fold.getByRole("img", { name: "4 skill loads" });
+  await expect(skills).toHaveText("x 4");
+  await expect(skills.locator(".otk-turn-path-mark.is-skill svg"))
+    .toBeVisible();
+  const toolBadge = fold.getByRole("img", { name: "3 tool stops" });
+  await expect(toolBadge).toHaveText("x 3");
+  await expect(toolBadge.locator(".otk-turn-path-mark.is-tool")).toBeVisible();
+  await expect(empty).toHaveCount(0);
+  await expect(reply.locator('[data-turn-path-kind="reply"]')).toHaveCount(0);
+  await expect(skillRows).toHaveCount(0);
+  await expect(toolRows).toHaveCount(0);
+  await expect(
+    footer.getByRole("button", { name: "build details", exact: true }),
+  )
+    .toBeVisible();
+  expectSpineJoin(
+    "single silent step fold -> footer",
+    await spineAnchor(fold, ".otk-fold-card-surface"),
+    await spineAnchor(footer, ".otk-message-footer"),
+    0,
+  );
+  await fold.click();
+  await expect(skillRows).toHaveText(["Load skills a, b, c", "Load skill d"]);
+  await expect(toolRows).toHaveCount(3);
+  await expect(empty).toHaveCount(0);
+  await fold.click();
+  await expect(skillRows).toHaveCount(0);
+
+  upsert("second-silent", start + 3000, [
+    compactSkillPart("second-silent-skill", "e", start + 3000),
+  ]);
+  const outer = page.getByRole("button", { name: /^2 silent turns/ });
+  await expect(outer).toBeVisible();
+  await outer.click();
+  await page.getByRole("button", { name: "Turn 1", exact: true }).click();
+  await expect(fold).toHaveCount(0);
+  await expect(skillRows).toHaveText(["Load skills a, b, c", "Load skill d"]);
+  await expect(toolRows).toHaveCount(3);
 });

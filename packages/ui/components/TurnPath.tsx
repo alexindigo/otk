@@ -274,9 +274,7 @@ export function TurnPathChipStop(props: {
   );
 }
 
-/** Dedicated Variant C skill-loading stop: yellow hammer+wrench icon on the
- * spine with a quiet "Load skill" prefix and direct link button opening the
- * skill preview view (no pill box, chevron, or inline expander). */
+/** One skill spine bead and a direct preview button for each skill loaded. */
 export function TurnPathSkillStop(props: {
   stop: TurnPathStop;
   first?: boolean;
@@ -284,10 +282,12 @@ export function TurnPathSkillStop(props: {
   tailGap?: "message" | "milestone";
   onOpenSkill?(skill: TurnPathSkill): void;
 }): Element {
-  const open = () => {
-    if (props.stop.skill) props.onOpenSkill?.(props.stop.skill);
-  };
-  const openSkillAction = turnPathStopAction(open);
+  const skills = () =>
+    props.stop.skills ?? (props.stop.skill ? [props.stop.skill] : []);
+  function openFirstSkill() {
+    const first = skills()[0];
+    if (first) props.onOpenSkill?.(first);
+  }
   return (
     <TurnPathRow
       kind="skill"
@@ -295,17 +295,29 @@ export function TurnPathSkillStop(props: {
       first={props.first}
       last={props.last}
       tailGap={props.tailGap}
-      onBeadClick={open}
+      onBeadClick={openFirstSkill}
     >
       <div class="otk-turn-path-skill-row">
-        <span class="otk-turn-path-skill-prefix">Load skill</span>
-        <ActionButton
-          class="otk-turn-path-skill-link"
-          tooltip={`Load skill ${props.stop.label} - open skill view.`}
-          action={openSkillAction}
-        >
-          <span class="otk-control-label">{props.stop.label}</span>
-        </ActionButton>
+        <span class="otk-turn-path-skill-prefix">
+          {skills().length > 1 ? "Load skills " : "Load skill "}
+        </span>
+        <For each={skills()} keyed={false}>
+          {(skill, index) => (
+            <ActionButton
+              class="otk-turn-path-skill-link"
+              label={skill().name}
+              tooltip={`Load skill ${skill().name} - open skill view.`}
+              action={turnPathStopAction(() => props.onOpenSkill?.(skill()))}
+            >
+              <span class="otk-control-label">
+                {skill().name}
+                <span aria-hidden="true">
+                  {index < skills().length - 1 ? ", " : ""}
+                </span>
+              </span>
+            </ActionButton>
+          )}
+        </For>
       </div>
     </TurnPathRow>
   );
