@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { basename, dirname, isAbsolute, join, relative } from "@std/path";
 import { encodeBase64 } from "@std/encoding/base64";
-import type {
-  DesiredSigning,
-  ExecutionScope,
-  SigningKeyRef,
-  SigningScope,
-  SigningSshHost,
+import {
+  type DesiredSigning,
+  type ExecutionScope,
+  OTHER_CONTAINER_PROGRAM,
+  type SigningKeyRef,
+  type SigningScope,
+  type SigningSshHost,
 } from "@otk/protocol";
 import {
   captureOwnedSocket,
@@ -211,14 +212,22 @@ interface BrokerPolicy {
   ): Promise<Uint8Array>;
 }
 
+function isSpecificProjectPolicy(desired: DesiredSigning): boolean {
+  const { source } = desired;
+  return source.kind === "project" ||
+    (source.kind === "program" && source.id !== OTHER_CONTAINER_PROGRAM);
+}
+
 export function resolveBrokerSigningPolicy(
   project: string | undefined,
   scope: SigningScope | undefined,
   policy: Pick<BrokerPolicy, "desired" | "desiredScope">,
 ): DesiredSigning | undefined {
   const fromProject = project ? policy.desired(project) : undefined;
-  if (fromProject) return fromProject;
-  return scope ? policy.desiredScope?.(scope) : undefined;
+  if (fromProject && isSpecificProjectPolicy(fromProject)) return fromProject;
+  const fromScope = scope ? policy.desiredScope?.(scope) : undefined;
+  if (fromScope && fromScope.source.kind !== "default") return fromScope;
+  return fromProject ?? fromScope;
 }
 
 function reply(...lines: string[]): Response {
@@ -303,6 +312,11 @@ function splitSshDestination(
   };
 }
 
+function parseSshPort(value: string): number | undefined {
+  const port = Number(value);
+  if (/^[0-9]{1,5}$/.test(value) && port >= 1 && port <= 65535) return port;
+}
+
 async function readHostSshConfig(args: string[]): Promise<string> {
   const output = await new Deno.Command("/usr/bin/ssh", {
     args,
@@ -320,9 +334,60 @@ async function readHostSshConfig(args: string[]): Promise<string> {
   return new TextDecoder().decode(output.stdout);
 }
 
+interface SshIdentityContext {
+  home?: string;
+  hostname: string;
+  originalHost: string;
+  port: number;
+  user: string;
+  localUser?: string;
+  localUid?: string;
+  hostAlias?: string;
+  localHost?: string;
+}
+
+export function expandSshIdentityTokens(
+  value: string,
+  context: SshIdentityContext,
+): string {
+  if (/\$\{[^}]*\}/.test(value)) {
+    throw new Error(`Unsupported SSH IdentityFile token in ${value}`);
+  }
+  const tokens: Record<string, string | undefined> = {
+    "%": "%",
+    d: context.home,
+    h: context.hostname,
+    i: context.localUid,
+    k: context.hostAlias ?? context.originalHost,
+    L: context.localHost?.split(".")[0],
+    l: context.localHost,
+    n: context.originalHost,
+    p: String(context.port),
+    r: context.user,
+    u: context.localUser,
+  };
+  const expanded = value.replace(/%(.|$)/gs, (_match, token: string) => {
+    const replacement = tokens[token];
+    if (replacement === undefined) {
+      throw new Error(`Unsupported SSH IdentityFile token in ${value}`);
+    }
+    return replacement;
+  });
+  return context.home !== undefined && value.startsWith("~/")
+    ? join(context.home, expanded.slice(2))
+    : expanded;
+}
+
 export async function resolveHostSshTarget(
   destination: string,
-  ports: { home?: string; sshConfig?(args: string[]): Promise<string> } = {},
+  ports: {
+    home?: string;
+    localUser?: string;
+    localUid?: string;
+    localHost?: string;
+    sshConfig?(args: string[]): Promise<string>;
+  } = {},
+  requestedPort?: number,
 ): Promise<
   { hostname: string; user: string; port: number; identityFiles: string[] }
 > {
@@ -330,6 +395,7 @@ export async function resolveHostSshTarget(
   const config = await (ports.sshConfig ?? readHostSshConfig)([
     "-T",
     "-G",
+    ...(requestedPort === undefined ? [] : ["-p", String(requestedPort)]),
     "--",
     host,
   ]);
@@ -342,11 +408,7 @@ export async function resolveHostSshTarget(
     const field = line.slice(0, separator);
     const value = line.slice(separator + 1);
     if (field === "identityfile") {
-      if (value !== "none") {
-        identityFiles.push(
-          home && value.startsWith("~/") ? join(home, value.slice(2)) : value,
-        );
-      }
+      if (value !== "none") identityFiles.push(value);
     } else if (field === "hostname" || field === "user" || field === "port") {
       if (values.has(field)) throw new Error("Invalid resolved SSH target");
       values.set(field, value);
@@ -354,18 +416,36 @@ export async function resolveHostSshTarget(
   }
   const hostname = values.get("hostname") ?? "";
   const user = values.get("user") ?? "";
-  const rawPort = values.get("port") ?? "";
-  const port = Number(rawPort);
+  const port = parseSshPort(values.get("port") ?? "");
   if (
     !/^(?!-)(?:[A-Za-z0-9._-]{1,255}|[A-Fa-f0-9:]+(?:%[A-Za-z0-9._-]+)?)$/.test(
       hostname,
     ) ||
     !/^(?!-)[A-Za-z0-9._-]{1,128}$/.test(user) ||
-    !/^[0-9]{1,5}$/.test(rawPort) || port < 1 || port > 65535
+    port === undefined
   ) {
     throw new Error("Invalid resolved SSH target");
   }
-  return { hostname, user, port, identityFiles };
+  const originalHost = splitSshDestination(host).host;
+  const context: SshIdentityContext = {
+    home,
+    hostname,
+    originalHost,
+    port,
+    user,
+    localUser: ports.localUser ?? Deno.env.get("USER"),
+    localUid: ports.localUid,
+    hostAlias: originalHost,
+    localHost: ports.localHost,
+  };
+  return {
+    hostname,
+    user,
+    port,
+    identityFiles: identityFiles.map((value) =>
+      expandSshIdentityTokens(value, context)
+    ),
+  };
 }
 
 /** Resolve a host-side ~/.ssh/*.pub reference to its SHA256 fingerprint. */
@@ -504,32 +584,44 @@ async function resolveSshAuthTarget(
   desired: DesiredSigning,
   policy: BrokerPolicy,
   ports: SigningBrokerPorts,
+  port?: number,
 ) {
   const { user: requestedUser, host: alias } = splitSshDestination(destination);
   const configured = policy.sshHost?.(alias);
+  let target: Pick<SigningSshHost, "hostname" | "user" | "port">;
+  let ref: SigningKeyRef;
   if (configured) {
     if (requestedUser !== undefined && requestedUser !== configured.user) {
       throw new Error(
         `SSH host alias ${alias} is configured for user ${configured.user}, not ${requestedUser}`,
       );
     }
-    const ref = chooseSigningKey(desired, configured.fingerprint);
-    if (ref.holderID !== policy.localHolderID) {
+    if (port !== undefined && port !== configured.port) {
       throw new Error(
-        `SSH host alias ${alias} requires an allowed local signing key`,
+        `SSH host alias ${alias} is configured for port ${configured.port}, not ${port}`,
       );
     }
-    return { target: configured, ref };
+    target = configured;
+    ref = chooseSigningKey(desired, configured.fingerprint);
+  } else {
+    const resolved = await resolveHostSshTarget(
+      destination,
+      { sshConfig: ports.sshConfig },
+      port,
+    );
+    target = resolved;
+    ref = await selectSshAuthKey(
+      desired,
+      resolved.identityFiles,
+      destination,
+      ports,
+    );
   }
-  const target = await resolveHostSshTarget(destination, {
-    sshConfig: ports.sshConfig,
-  });
-  const ref = await selectSshAuthKey(
-    desired,
-    target.identityFiles,
-    destination,
-    ports,
-  );
+  if (ref.holderID !== policy.localHolderID) {
+    throw new Error(
+      `SSH authentication for ${destination} requires an allowed local signing key`,
+    );
+  }
   return { target, ref };
 }
 
@@ -541,6 +633,11 @@ async function answerSshAuth(
   ports: SigningBrokerPorts,
 ): Promise<Response> {
   const destination = validateSshDestination(params.get("host") ?? "");
+  const rawPort = params.get("port");
+  const port = rawPort === null ? undefined : parseSshPort(rawPort);
+  if (rawPort !== null && port === undefined) {
+    throw new Error("Invalid SSH port");
+  }
   const cwd = await admitSigningDirectory(
     params.get("cwd") ?? "",
     profile.mounts,
@@ -565,6 +662,7 @@ async function answerSshAuth(
     desired,
     policy,
     ports,
+    port,
   );
   const key = policy.pin(ref);
   if (!key) {
