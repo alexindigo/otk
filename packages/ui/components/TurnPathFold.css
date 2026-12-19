@@ -3,7 +3,7 @@
   min-inline-size: 0;
 }
 .otk-turn-path-fold-frame.has-tail-gap {
-  padding-block-end: var(--space-6);
+  padding-block-end: var(--space-4);
 }
 .otk-turn-path-fold {
   container-type: inline-size;

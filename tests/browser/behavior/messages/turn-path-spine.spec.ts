@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { Locator } from "@playwright/test";
 import type {
   AssistantMessage,
   ContentClock,
@@ -19,6 +20,64 @@ import {
 } from "../../pages/transcript.ts";
 
 const prose = "The Variant C turn path rendered cleanly.";
+
+type SpineAnchor = Awaited<ReturnType<typeof spineAnchor>>;
+
+function spineAnchor(row: Locator, faceSelector: string) {
+  return row.evaluate((element, selector) => {
+    const pin = element.querySelector(".otk-turn-path-pin")!;
+    const mark = pin.querySelector(
+      ".otk-turn-path-bead, .otk-turn-path-fold-sign",
+    )!.getBoundingClientRect();
+    const face = element.querySelector(selector)!.getBoundingClientRect();
+    const box = pin.getBoundingClientRect();
+    function railWidth(pseudo: "::before" | "::after") {
+      const style = getComputedStyle(pin, pseudo);
+      return style.display === "none" ? "hidden" : style.borderLeftWidth;
+    }
+    return {
+      faceTop: face.top,
+      faceBottom: face.bottom,
+      centerError: Math.abs(
+        mark.top + mark.height / 2 - (face.top + face.height / 2),
+      ),
+      pinTop: box.top,
+      pinBottom: box.bottom,
+      railX: box.left + box.width / 2,
+      railBefore: railWidth("::before"),
+      railAfter: railWidth("::after"),
+    };
+  }, faceSelector);
+}
+
+function expectSpineJoin(
+  name: string,
+  upper: SpineAnchor,
+  lower: SpineAnchor,
+  minimumClearance: number,
+) {
+  const clearance = lower.faceTop - upper.faceBottom;
+  const railGap = lower.pinTop - upper.pinBottom;
+  console.log(
+    `${name}: clearance=${clearance.toFixed(2)} px; rail gap=${
+      railGap.toFixed(2)
+    } px`,
+  );
+  expect.soft(clearance, `${name} clearance`).toBeGreaterThanOrEqual(
+    minimumClearance,
+  );
+  expect.soft(railGap, `${name} rail gap`).toBe(0);
+  expect.soft(lower.railX, `${name} rail centerline`).toBe(upper.railX);
+  expect.soft([upper.railAfter, lower.railBefore], `${name} rail widths`)
+    .toEqual(["1px", "1px"]);
+}
+
+function expectSpineCenter(name: string, anchor: SpineAnchor) {
+  console.log(`${name}: center error=${anchor.centerError.toFixed(2)} px`);
+  expect.soft(anchor.centerError, `${name} center error`).toBeLessThanOrEqual(
+    0.5,
+  );
+}
 
 test("messages.turn-path-silent-fold-discloses-one-turn-at-a-time", {
   tag: ["@messages"],
@@ -204,6 +263,16 @@ test("messages.turn-path-silent-fold-discloses-one-turn-at-a-time", {
   expect(rail.rails).toEqual(["1px", "1px", "1px", "1px"]);
   expect(rail.centers).toEqual(Array(3).fill(rail.centers[0]));
 
+  const stack = await spineAnchor(outer, ".otk-fold-card-stack");
+  const belowRow = below.locator('[data-turn-path-kind="reply"]');
+  const belowProse = await spineAnchor(belowRow, ".otk-message-content p");
+  expectSpineJoin("stacked fold -> prose reply", stack, belowProse, 8);
+  expectSpineCenter("reply below stacked fold", belowProse);
+  expectSpineCenter(
+    "closed outer fold sign",
+    await spineAnchor(outer, ".otk-fold-card-surface"),
+  );
+
   await outer.locator(".otk-turn-path-fold-sign").click();
   await expect(outer).toHaveAttribute("aria-expanded", "true");
   await expect(outer.locator(".otk-turn-path-fold-plus"))
@@ -217,6 +286,27 @@ test("messages.turn-path-silent-fold-discloses-one-turn-at-a-time", {
     "x 1",
     "x 1",
   ]);
+
+  expectSpineCenter(
+    "open outer fold sign",
+    await spineAnchor(outer, ".otk-fold-card-surface"),
+  );
+  const innerCards = await Promise.all(
+    (await turns.all()).map((turn) =>
+      spineAnchor(turn, ".otk-fold-card-surface")
+    ),
+  );
+  for (const [index, card] of innerCards.entries()) {
+    expectSpineCenter(`Turn ${index + 1} fold sign`, card);
+    if (index > 0) {
+      expectSpineJoin(
+        `Turn ${index} -> Turn ${index + 1} cards`,
+        innerCards[index - 1]!,
+        card,
+        10,
+      );
+    }
+  }
 
   const second = fold.getByRole("button", { name: "Turn 2", exact: true });
   await second.click();
@@ -239,6 +329,24 @@ test("messages.turn-path-silent-fold-discloses-one-turn-at-a-time", {
   await outer.locator(".otk-turn-path-fold-sign").click();
   await expect(outer).toHaveAttribute("aria-expanded", "false");
   await expect(turns).toHaveCount(0);
+
+  upsert(permission(5, base + 4500));
+  const permissionRow = page.locator(
+    '[data-turn-path-kind="permission-allowed"]',
+  );
+  await expect(permissionRow.locator(".otk-turn-path-chip")).toBeVisible();
+  const permissionPill = await spineAnchor(
+    permissionRow,
+    ".otk-turn-path-chip",
+  );
+  expectSpineJoin(
+    "stacked fold -> permission pill",
+    await spineAnchor(outer, ".otk-fold-card-stack"),
+    permissionPill,
+    8,
+  );
+  expectSpineCenter("permission pill", permissionPill);
+  expect.soft(permissionPill.faceBottom - permissionPill.faceTop).toBe(28);
 
   const running = silent("unfolded-running", base + 7000, []);
   running.time = { created: base + 7000 };
@@ -1988,12 +2096,53 @@ test("messages.turn-path-prose-steps-compact-only-after-seen-and-settled", {
   });
   expect(rail).toEqual({ gap: 0, centerDelta: 0, widths: ["1px", "1px"] });
 
+  const stepCard = await spineAnchor(fold, ".otk-fold-card-surface");
+  const replyRow = reply.locator('[data-turn-path-kind="reply"]');
+  expectSpineJoin(
+    "prose step fold -> reply body",
+    stepCard,
+    await spineAnchor(replyRow, ".otk-turn-path-body"),
+    8,
+  );
+  expectSpineCenter("closed prose step fold sign", stepCard);
+  expectSpineCenter(
+    "prose reply first line",
+    await spineAnchor(replyRow, ".otk-message-content p"),
+  );
+
   await fold.locator(".otk-turn-path-fold-sign").click();
   await expect(fold).toHaveAttribute("aria-expanded", "true");
   await expect(fold.locator(".otk-turn-path-fold-plus"))
     .toHaveCSS("display", "none");
   await expect(rows).toHaveCount(4);
   for (const row of await rows.all()) await expect(row).toBeVisible();
+  expectSpineCenter(
+    "open prose step fold sign",
+    await spineAnchor(fold, ".otk-fold-card-surface"),
+  );
+  const toolChips = await Promise.all(
+    (await reply.locator('[data-turn-path-kind="tool"]').all()).map((row) =>
+      spineAnchor(row, ".otk-turn-path-chip")
+    ),
+  );
+  for (const [index, chip] of toolChips.entries()) {
+    const name = `visible tool chip ${index + 1}`;
+    expectSpineCenter(name, chip);
+    const rowHeight = chip.pinBottom - chip.pinTop;
+    console.log(`${name}: row height=${rowHeight.toFixed(2)} px`);
+    expect.soft(rowHeight, `${name} row height`).toBe(32);
+    expect.soft(chip.faceTop - chip.pinTop, `${name} top padding`).toBe(2);
+    expect.soft(chip.pinBottom - chip.faceBottom, `${name} bottom padding`)
+      .toBe(2);
+    if (index > 0) {
+      expectSpineJoin(
+        `tool chip ${index} -> ${index + 1}`,
+        toolChips[index - 1]!,
+        chip,
+        4,
+      );
+    }
+  }
   const skill = reply.locator(".otk-turn-path-skill-link");
   await expect(skill).toHaveText(skillName);
   const mark = reply.locator(

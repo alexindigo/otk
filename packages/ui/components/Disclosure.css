@@ -177,7 +177,7 @@
 .otk-disclosure-button.is-card {
   display: grid;
   grid-template-columns: var(--disclosure-gutter) minmax(0, 1fr);
-  grid-template-rows: 1fr 1fr 0;
+  grid-template-rows: var(--space-1) 1fr 1fr 0 var(--space-2);
   gap: 0 var(--space-2);
   align-items: stretch;
   justify-self: stretch;
@@ -186,7 +186,7 @@
   background: transparent;
 }
 .otk-disclosure-button.is-card.has-card-stack {
-  grid-template-rows: 1fr 1fr var(--space-2);
+  grid-template-rows: var(--space-1) 1fr 1fr var(--space-2) var(--space-2);
 }
 .otk-disclosure-icon.is-card-lead {
   grid-column: 1;
@@ -197,7 +197,7 @@
 }
 .otk-fold-card-surface {
   grid-column: 2;
-  grid-row: 1 / 3;
+  grid-row: 2 / 4;
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, max-content) auto;
   align-items: center;
@@ -238,7 +238,7 @@ button:is(:hover, :focus-visible) > .otk-fold-card-surface,
   transform: rotate(180deg);
 }
 .otk-fold-card-stack {
-  grid-area: 3 / 2;
+  grid-area: 4 / 2;
   display: grid;
   grid-template-rows: 1fr 1fr;
   justify-items: center;
