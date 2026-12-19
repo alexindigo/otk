@@ -202,6 +202,7 @@ export interface ServerResources {
   providerTarget(
     id: string,
     selection?: Selection,
+    instanceID?: string,
   ): {
     key: string;
     scope: ProviderDialogTarget;

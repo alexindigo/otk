@@ -8,10 +8,15 @@ import {
   Show,
 } from "solid-js";
 import {
+  acquireProviderInventory,
   createForm,
   externalStatusLabel,
   externalToolAction,
   externalToolMenuActions,
+  formatProviderAccount,
+  newlyConnectedProviderAccount,
+  type projectProgramAccounts,
+  providerAccountParts,
   type ProviderControls,
   type ProviderList,
   type ProviderSignIn,
@@ -21,6 +26,7 @@ import type {
   ExternalProviderSource,
   ExternalToolRow,
   FormAnswer,
+  ProviderAccountIdentity,
   ProviderConnection,
   ProviderDialogTarget,
   ProviderIntegration,
@@ -38,6 +44,7 @@ import {
 } from "../keyboard/context.tsx";
 import ActionButton from "../components/ActionButton.tsx";
 import CommandMenu from "../components/CommandMenu.tsx";
+import ChromeMeta, { metaList } from "../components/ChromeMeta.tsx";
 import ListPicker from "../components/ListPicker.tsx";
 import { MoreIcon } from "../components/ChromeIcons.tsx";
 import { copyText } from "../clipboard.ts";
@@ -175,6 +182,7 @@ export function registerProviderDialogs(dialogs: DialogRegistry): void {
 }
 
 export function ProviderSettings(props: {
+  serverId: string;
   target: {
     key: string;
     scope: ProviderDialogTarget;
@@ -209,6 +217,8 @@ export function ProviderSettings(props: {
           const scope = props.target.scope;
           return (
             <ProviderListSettings
+              serverId={props.serverId}
+              scopeKey={props.target.key}
               controls={props.controls(scope, props.target.unavailable)}
               label={props.label}
               directory={props.directory}
@@ -223,6 +233,8 @@ export function ProviderSettings(props: {
 }
 
 function ProviderListSettings(props: {
+  serverId: string;
+  scopeKey: string;
   controls: ProviderControls;
   label: string;
   directory?: string;
@@ -231,14 +243,13 @@ function ProviderListSettings(props: {
 }) {
   const { commands } = useCommandPorts();
   const target = { directory: props.directory };
-  const list = props.controls.list(target);
-  const tools = props.controls.tools();
-  const initial = async () => {
-    await Promise.all([list.refresh(), tools.refresh()]);
-  };
-  const changed = async () => {
-    await Promise.all([list.refresh(true), tools.refresh()]);
-  };
+  const { list, tools, changed, release } = acquireProviderInventory(
+    props.serverId,
+    props.scopeKey,
+    props.controls,
+    props.directory,
+    props.observe,
+  );
   const refresh = ownedAction("providers.refresh", () => list.refresh());
   const refreshControl = commands.control(refresh.commandId, undefined, {
     target: { label: props.label },
@@ -246,10 +257,7 @@ function ProviderListSettings(props: {
     unshown: "The refresh action did not run.",
     recovery: "Select Refresh providers again.",
   });
-  if (list.state.tag !== "unsupported") onCleanup(props.observe(changed));
-  onCleanup(list.dispose);
-  onCleanup(tools.dispose);
-  void initial();
+  onCleanup(release);
   const capture = (integration: ProviderIntegration): ConnectInput => ({
     controls: props.controls,
     target,
@@ -332,9 +340,10 @@ function ProviderListSettings(props: {
                 {row().integration.name}
                 {row().integration.mcp ? " (MCP)" : ""}
               </h3>
-              <span class="otk-control-label" title={row().active?.label}>
-                {row().active?.label}
-              </span>
+              <ProviderAccountLabel
+                connection={row().active}
+                integrationName={row().integration.name}
+              />
               <span class="otk-provider-status">{row().connectionLabel}</span>
               <ProviderRowMenu
                 input={capture(row().integration)}
@@ -364,9 +373,10 @@ function ProviderListSettings(props: {
             >
               {(account) => (
                 <div class="otk-provider-row otk-provider-account-row">
-                  <span class="otk-control-label" title={account().label}>
-                    {account().label}
-                  </span>
+                  <ProviderAccountLabel
+                    connection={account()}
+                    integrationName={row().integration.name}
+                  />
                   <span class="otk-provider-status">
                     {account().needsAuth ? "Sign-in needed" : "Saved account"}
                   </span>
@@ -420,6 +430,63 @@ function ProviderListSettings(props: {
   );
 }
 
+function ProviderAccountLabel(props: {
+  connection?: ProviderConnection;
+  integrationName: string;
+}) {
+  const parts = () =>
+    providerAccountParts(
+      props.connection?.label ?? "",
+      props.integrationName,
+      props.connection?.kind === "credential"
+        ? props.connection.account
+        : undefined,
+    );
+  return (
+    <div class="otk-provider-account-label" title={parts().title || undefined}>
+      <span class="otk-control-label">{parts().primary}</span>
+      <Show when={parts().secondary}>
+        {(text) => <ChromeMeta truncate>{text()}</ChromeMeta>}
+      </Show>
+    </div>
+  );
+}
+
+function ProviderAccountMeta(props: { account?: ProviderAccountIdentity }) {
+  return (
+    <Show when={formatProviderAccount(props.account)}>
+      {(text) => <ChromeMeta truncate title={text()}>{text()}</ChromeMeta>}
+    </Show>
+  );
+}
+
+export function ProgramAccountsSummary(props: {
+  accounts: ReturnType<typeof projectProgramAccounts>;
+}) {
+  const statusText = {
+    loading: "Loading accounts...",
+    ready: "No accounts connected",
+    failed: "Could not load accounts",
+    unavailable: "Accounts unavailable",
+  };
+  return (
+    <For
+      each={props.accounts.items}
+      keyed={(item) => item.key}
+      fallback={<ChromeMeta>{statusText[props.accounts.tag]}</ChromeMeta>}
+    >
+      {(item) => (
+        <ChromeMeta truncate title={item().account}>
+          {metaList([
+            item().name,
+            item().account !== item().name && item().account,
+          ])}
+        </ChromeMeta>
+      )}
+    </For>
+  );
+}
+
 function ToolRow(
   props: {
     tool: ExternalToolRow;
@@ -453,6 +520,11 @@ function ToolRow(
         <h3 class="otk-control-label" title={props.tool.name}>
           {props.tool.name}
         </h3>
+        <Show when={formatProviderAccount(props.tool.source.account)}>
+          {(text) => (
+            <span class="otk-control-label" title={text()}>{text()}</span>
+          )}
+        </Show>
         <span class="otk-provider-status" role="status">
           {externalStatusLabel(props.tool.source)}
         </span>
@@ -617,6 +689,7 @@ function SignInTool(props: DialogProps<ToolInput>) {
       <FeedbackStatus
         feedback={{ kind: "info", text: externalStatusLabel(latest()) }}
       />
+      <ProviderAccountMeta account={latest().account} />
       <div class="otk-provider-actions">
         <Show when={signIn.state.phase === "failed"}>
           <ActionButton class="otk-pill" action={retryCommand}>
@@ -933,6 +1006,15 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
   );
   const complete = () =>
     signIn.state.phase === "complete" || external()?.complete;
+  const activeAccount = () => {
+    const connection = input.list.snapshot()?.choices.find((row) =>
+      row.integration.id === input.integration.id
+    )?.active;
+    return newlyConnectedProviderAccount(
+      input.integration.connections,
+      connection,
+    );
+  };
   const close = ownedAction(
     "providers.close-connect",
     () => complete() ? props.close() : props.requestDismiss(),
@@ -1007,6 +1089,7 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
             <FeedbackStatus
               feedback={{ kind: "info", text: status().label }}
             />
+            <ProviderAccountMeta account={status().source?.account} />
             <Show when={status().reason}>
               {(reason) => <p>{reason()}</p>}
             </Show>
@@ -1124,6 +1207,7 @@ function ConnectProvider(props: DialogProps<ConnectInput>) {
       </Show>
       <Show when={signIn.state.phase === "complete" && !external()}>
         <FeedbackStatus feedback={{ kind: "info", text: "Connected" }} />
+        <ProviderAccountMeta account={activeAccount()} />
       </Show>
       <ActionButton class="otk-pill" action={closeControl}>
         {complete() ? "Done" : "Cancel"}

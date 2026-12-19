@@ -6,7 +6,9 @@ import {
   type FailureTarget,
   isCancellation,
   type ProviderAccountAction,
+  type ProviderAccountIdentity,
   type ProviderAttemptInfo,
+  type ProviderConnection,
   type ProviderDialogTarget,
   type ProviderInstanceSelector,
   type ProviderIntegration,
@@ -60,6 +62,86 @@ export interface ProviderRow {
   otherAccounts: ProviderIntegration["connections"];
   connected: boolean;
   connectionLabel: string;
+}
+
+export function formatProviderAccount(
+  account?: ProviderAccountIdentity,
+): string | undefined {
+  if (!account) return;
+  const { email, plan, org } = account;
+  return email && plan ? `${email} (${plan})` : email ?? org;
+}
+
+export function providerAccountParts(
+  label: string,
+  integrationName: string,
+  account?: ProviderAccountIdentity,
+): { primary: string; secondary?: string; title: string } {
+  const identity = formatProviderAccount(account);
+  if (!identity) return { primary: label, title: label };
+  if (!label || label === integrationName) {
+    return {
+      primary: identity,
+      title: account?.org ? `${identity} (${account.org})` : identity,
+    };
+  }
+  return {
+    primary: label,
+    secondary: identity,
+    title: `${label} - ${identity}`,
+  };
+}
+
+/** The sign-in result cannot use identity from the dialog's opening inventory. */
+export function newlyConnectedProviderAccount(
+  before: readonly ProviderConnection[],
+  active: ProviderConnection | undefined,
+): ProviderAccountIdentity | undefined {
+  if (active?.kind !== "credential" || active.needsAuth || !active.account) {
+    return;
+  }
+  const prior = before.find((row) =>
+    row.kind === "credential" && row.id === active.id
+  );
+  if (prior?.kind !== "credential" || prior.needsAuth) return active.account;
+  const { email, plan, org } = active.account;
+  if (
+    email !== prior.account?.email || plan !== prior.account?.plan ||
+    org !== prior.account?.org
+  ) return active.account;
+}
+
+export function projectProgramAccounts(
+  list: ProviderListState,
+  tools: ProviderTools["state"],
+): {
+  tag: "loading" | "ready" | "failed" | "unavailable";
+  items: Array<{ key: string; name: string; account: string }>;
+} {
+  if (list.tag === "unsupported") return { tag: "unavailable", items: [] };
+  if (list.tag === "failed") return { tag: "failed", items: [] };
+  if (list.tag !== "ready") return { tag: "loading", items: [] };
+
+  const items = list.value.visible.flatMap(({ integration, active }) =>
+    active && !active.needsAuth
+      ? [{
+        key: `provider:${integration.id}`,
+        name: integration.name,
+        account: formatProviderAccount(
+          active.kind === "credential" ? active.account : undefined,
+        ) ?? active.label,
+      }]
+      : []
+  );
+  for (const tool of tools.rows) {
+    if (tool.source.state !== "signed-in") continue;
+    items.push({
+      key: `tool:${tool.id}`,
+      name: tool.name,
+      account: formatProviderAccount(tool.source.account) ?? "Signed in",
+    });
+  }
+  return { tag: "ready", items };
 }
 
 function providerRow(integration: ProviderIntegration): ProviderRow {
