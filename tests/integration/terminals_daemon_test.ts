@@ -15,6 +15,7 @@ import { terminalOwner } from "../../core/terminals/ownership.ts";
 import { shellEnvironment } from "../../core/terminals/env.ts";
 import {
   TerminalHost,
+  TerminalRejected,
   TerminalUnavailable,
 } from "../../core/terminals/host.ts";
 import { resources, tempDir, test } from "../support/resources.ts";
@@ -410,6 +411,101 @@ test("terminal host is lazy, checkout scoped, restartable and reports unavailabl
     TerminalUnavailable,
   );
   assertEquals(error.code, "terminal-unavailable");
+});
+
+test("real daemon: guided sign-in input reaches the child and preserves the shown PTY size", async () => {
+  const root = await tempDir("pty-signin-");
+  const host = await TerminalHost.start({
+    statePath: join(root, "state"),
+    dataDir: join(root, "data"),
+    environment: {
+      ...Deno.env.toObject(),
+      OTK_PTY_BIN: fromFileUrl(embeddedPtyBinary()),
+      INVOCATION_ID: "",
+    },
+    signal: new AbortController().signal,
+  });
+  resources().defer("stop sign-in terminal host", () => host.stop());
+  const daemon = await host.daemon();
+  resources().defer("stop sign-in daemon", () => daemon.shutdown());
+
+  const resized = join(root, "resized");
+  const spawn = await host.prepareSignIn("host", {
+    argv: [
+      "/bin/sh",
+      "-c",
+      `printf "If the browser didn't open, visit: https://login.example.test/oauth/authorize?code=1\\nPaste code here if prompted > "
+       while [ ! -f "$1" ]; do sleep 0.01; done
+       printf '\\nDISPLAY-RESIZED\\n'
+       IFS= read -r code
+       printf 'RECEIVED:%s\\n' "$code"
+       stty size
+       test "$code" = "abc#state123"`,
+      "sign-in",
+      resized,
+    ],
+    cwd: "/home/tester/otk",
+  }, () => true);
+  const session = await spawn();
+  resources().defer("close sign-in terminal", session.close);
+  await assertRejects(() => session.write("too soon\r"), TerminalRejected);
+
+  const observer = new AbortController();
+  const signal = AbortSignal.any([
+    observer.signal,
+    AbortSignal.timeout(10_000),
+  ]);
+  const prompt = Promise.withResolvers<void>();
+  const displayResized = Promise.withResolvers<void>();
+  const decoder = new TextDecoder();
+  let output = "";
+  const exit = session.observe(signal, function recordOutput(bytes) {
+    output += decoder.decode(bytes, { stream: true });
+    if (output.includes("Paste code here if prompted > ")) prompt.resolve();
+    if (output.includes("DISPLAY-RESIZED")) displayResized.resolve();
+  });
+  resources().defer("join sign-in observer", async () => {
+    observer.abort();
+    await exit;
+  });
+  const exitedBeforeInput = exit.then(({ reason }) => {
+    throw new Error(`Sign-in terminal ${reason} before input was ready`);
+  });
+  await Promise.race([prompt.promise, exitedBeforeInput]);
+  assertEquals(await session.observe(signal), {
+    reason: "disconnected",
+    exitCode: null,
+  });
+
+  const id = Number(session.terminal.id);
+  const attachmentID = "sign-in-display";
+  const display = await daemon.subscribe({
+    op: "subscribe",
+    id,
+    offset: 0n,
+    attachment_id: attachmentID,
+    role: "controller",
+    takeover: true,
+  }, signal);
+  resources().defer("release sign-in display", () => daemon.release(display));
+  assertEquals((await display.response()).type, "attached");
+  const resize = await daemon.request({
+    op: "resize",
+    id,
+    attachment_id: attachmentID,
+    cols: 100,
+    rows: 30,
+  }, signal);
+  assertEquals(resize.type, "ok");
+  // Release the child only after resize is acknowledged; its marker follows
+  // the resize on the sign-in session's subscription stream.
+  await Deno.writeTextFile(resized, "");
+  await Promise.race([displayResized.promise, exitedBeforeInput]);
+  await session.write("abc#state123\r", signal);
+  assertEquals(await exit, { reason: "exited", exitCode: 0 });
+  assert(output.includes("RECEIVED:abc#state123"), output);
+  assert(output.includes("30 100"), output);
+  await assertRejects(() => session.write("too late\r"), TerminalRejected);
 });
 
 test("detached daemon has its own SID and survives a signal to its owner's process group", async () => {
