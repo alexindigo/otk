@@ -302,18 +302,42 @@ Deno.test("Item #7e: targets and signing revision waiters settle across server w
     scopes: () => [],
     upsert: () => upsertDeferred.promise,
   });
+  const providers = [
+    {
+      kind: "libvirt-local",
+      label: "Libvirt",
+      description: "Test libvirt provider",
+      modes: ["static" as const],
+      fields: [
+        {
+          key: "domain",
+          title: "Domain",
+          type: "string" as const,
+          required: true,
+        },
+        {
+          key: "workspace",
+          title: "Workspace",
+          type: "string" as const,
+          required: true,
+        },
+      ],
+      supportedCapabilities: {},
+    },
+  ];
   targets.receive({
     t: "targets",
     revision: 50,
+    providers,
     targets: [],
     grants: [],
   });
   targets.editDraft({
     id: "vm-1",
     label: "VM 1",
-    domain: "vm1",
-    workspace: "/w",
   });
+  targets.setFieldText("domain", "vm1");
+  targets.setFieldText("workspace", "/w");
   let targetsSettled = false;
   const saveWork = targets.save().then(() => {
     targetsSettled = true;
@@ -327,6 +351,7 @@ Deno.test("Item #7e: targets and signing revision waiters settle across server w
   targets.receive({
     t: "targets",
     revision: 1,
+    providers,
     targets: [],
     grants: [],
   });
