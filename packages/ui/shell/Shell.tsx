@@ -150,7 +150,10 @@ import { SessionProvider } from "../registries/session.tsx";
 import { useUiRegistries } from "../registries/context.tsx";
 import type { ComposerDockHost } from "../registries/shell.ts";
 import { createConversationPorts } from "./draft-ports.ts";
-import { bindSessionPresentation } from "../state/session-presentation.ts";
+import {
+  bindSessionPresentation,
+  scopedBranchHistoryState,
+} from "../state/session-presentation.ts";
 import { ShellProvider } from "./context.tsx";
 import ContextMenu from "../components/ContextMenu.tsx";
 import type { SessionContextTarget } from "../features/session-context.ts";
@@ -1528,6 +1531,12 @@ export default function Shell(
                           >
                             {(scopeKey) => {
                               const liveTarget = () => sessionPane();
+                              const rollbackTarget = () => {
+                                const target = liveTarget();
+                                return target && revert.matches(target)
+                                  ? target
+                                  : undefined;
+                              };
                               const liveWaiting = () => waitingPane();
                               const activeKey = () => {
                                 const t = liveTarget();
@@ -1611,6 +1620,7 @@ export default function Shell(
                               });
                               const ports = conversation.ports;
                               const presentation = bindSessionPresentation({
+                                target: liveTarget,
                                 rollback: revert,
                                 history: branchHistory,
                                 get feedback() {
@@ -1920,17 +1930,20 @@ export default function Shell(
                                       work={work}
                                       sidecarId={liveTarget()?.sidecarId ??
                                         liveWaiting()?.target.sidecarId}
-                                      revert={liveTarget()
+                                      revert={rollbackTarget()
                                         ? session.state.content.revert
                                         : null}
-                                      rollback={liveTarget()
+                                      rollback={rollbackTarget()
                                         ? revert
                                         : undefined}
                                       presentation={presentation}
-                                      branchHistory={liveTarget()
+                                      branchHistory={scopedBranchHistoryState(
+                                          liveTarget(),
+                                          branchHistory,
+                                        )
                                         ? branchHistory
                                         : undefined}
-                                      strip={liveTarget()
+                                      strip={rollbackTarget()
                                         ? revert.strip(session.state.content)
                                         : undefined}
                                       busy={(() => {
@@ -2448,11 +2461,12 @@ export default function Shell(
                     sidecars.state.list.find((entry) => entry.id === id)}
                   entities={resources.entities}
                   detail={permissionNotificationDetail}
-                  onMore={() => void saveLayout({
-                    rightCollapsed: false,
-                    rightView: "sessions",
-                  })
-                    .catch(fail)}
+                  onMore={() =>
+                    void saveLayout({
+                      rightCollapsed: false,
+                      rightView: "sessions",
+                    })
+                      .catch(fail)}
                 />
               </Portal>
             </Show>

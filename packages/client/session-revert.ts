@@ -16,7 +16,11 @@ import {
 } from "./failure-features.ts";
 import { type Feedback, RequestFailure } from "./failures.ts";
 import type { SessionActions } from "./session-actions.ts";
-import type { ClientSession, Selection } from "./session.ts";
+import {
+  type ClientSession,
+  sameSessionIdentity,
+  type Selection,
+} from "./session.ts";
 import type { ContentState } from "./reduce.ts";
 import type { TranscriptOwner } from "./transcript.ts";
 import { createState, type StateFactory } from "./state.ts";
@@ -54,6 +58,7 @@ interface RevertRecord {
   failure?: PublicFailure;
 }
 export interface SessionRevertState {
+  target?: Selection;
   phase?: RevertPhase;
   record?: RevertInfo;
   messages?: Message[];
@@ -239,15 +244,14 @@ export function createSessionRevert(options: {
   };
   factory?: StateFactory;
 }): SessionRevert {
+  const identity = (target?: Selection) =>
+    target ? `${target.sidecarId}/${target.sessionID}` : "";
+  let publishedTarget: Selection | undefined;
+  let key = "", generation = 0, pending = false, alive = true;
   const store = (options.factory ?? createState)<SessionRevertState>({
     phase: "idle",
   });
   const flows = new Map<string, RevertFlow>();
-  const identity = () => {
-    const t = options.session.state.selection;
-    return t ? `${t.sidecarId}/${t.sessionID}` : "";
-  };
-  let key = identity(), generation = 0, pending = false, alive = true;
   let observedCommit: import("@otk/protocol").RevertCommit | undefined;
   let closedStage = false;
   let operation: AbortController | undefined;
@@ -266,7 +270,10 @@ export function createSessionRevert(options: {
       }
       const { staged, intent } = flow();
       const recordState = staged && { ...staged };
-      Object.assign(state, recordState, { recordState });
+      Object.assign(state, recordState, {
+        recordState,
+        target: publishedTarget,
+      });
       state.phase = recordState?.phase ?? "idle";
       if (!intent) return;
       const { preview, ...operation } = intent;
@@ -498,16 +505,20 @@ export function createSessionRevert(options: {
     }
   };
   const observe = () => {
-    const next = identity();
+    const target = options.session.state.selection;
+    const next = identity(target);
     if (next !== key) {
       reset();
       key = next;
+      publishedTarget = target && {
+        sidecarId: target.sidecarId,
+        sessionID: target.sessionID,
+      };
       observedCommit = undefined;
       closedStage = false;
       publish();
     }
     if (!alive) return;
-    const target = options.session.state.selection;
     if (!target) return;
     const { revert: record, revertCommitted: fact } =
       options.session.state.content;
@@ -801,11 +812,9 @@ export function createSessionRevert(options: {
     state: store.state,
     ready: (target) =>
       settlements.get(`${target.sidecarId}/${target.sessionID}`),
-    matches: (target) => {
-      const selected = options.session.state.selection;
-      return !!selected && selected.sidecarId === target.sidecarId &&
-        selected.sessionID === target.sessionID;
-    },
+    matches: (target) =>
+      sameSessionIdentity(store.state.target, target) &&
+      sameSessionIdentity(options.session.state.selection, target),
     revertTo: (id, code) => request(code ? "code" : "revert", id),
     async confirm() {
       const intent = flow().intent;
