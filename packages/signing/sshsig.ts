@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { SshReader, sshText } from "./wire.ts";
-import { signingKeyType } from "./keys.ts";
+import { signingKeyType, validateSshHostKey } from "./keys.ts";
 
 export class SshsigError extends Error {
   override name = "SshsigError";
@@ -97,7 +97,7 @@ export function parseSshUserauthPreimage(
     ) {
       throw new Error("Wrong public key");
     }
-    if (method === hostboundMethod) signingKeyType(reader.string());
+    if (method === hostboundMethod) validateSshHostKey(reader.string());
     reader.finish();
     return { username, algorithm };
   } catch (cause) {

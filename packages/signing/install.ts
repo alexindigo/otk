@@ -159,31 +159,51 @@ export async function installSigning(
   home: string,
   target: "host" | "container",
   uid: number,
+  onWarning?: (message: string) => void,
 ): Promise<SigningDirectory> {
   const directory = await prepareSigningDirectory(home, target, uid);
-  const bin = await checkedPath(
-    components(home, ".local/bin"),
-    uid,
-    true,
-    false,
-  );
   const signingWrapper = renderGitSigningWrapper(target);
   // Existing host Git config points at the signer beside the broker socket.
-  const signingDirectories = target === "host" ? [directory.path, bin] : [bin];
-  for (const location of signingDirectories) {
+  if (target === "host") {
     await installSigningWrapper(
-      join(location, "git-ssh-sign"),
+      join(directory.path, "git-ssh-sign"),
       uid,
       signingWrapper,
       signingWrapperMarker,
     );
   }
-  await installSigningWrapper(
-    join(bin, "git-ssh-auth"),
-    uid,
-    renderGitSshAuthWrapper(target),
-    sshAuthWrapperMarker,
-  );
+
+  function handleBinError(error: unknown): void {
+    if (target === "container") throw error;
+    onWarning?.(error instanceof Error ? error.message : String(error));
+  }
+  let bin: string;
+  try {
+    bin = await checkedPath(components(home, ".local/bin"), uid, true, false);
+  } catch (error) {
+    handleBinError(error);
+    return directory;
+  }
+  try {
+    await installSigningWrapper(
+      join(bin, "git-ssh-sign"),
+      uid,
+      signingWrapper,
+      signingWrapperMarker,
+    );
+  } catch (error) {
+    handleBinError(error);
+  }
+  try {
+    await installSigningWrapper(
+      join(bin, "git-ssh-auth"),
+      uid,
+      renderGitSshAuthWrapper(target),
+      sshAuthWrapperMarker,
+    );
+  } catch (error) {
+    handleBinError(error);
+  }
   return directory;
 }
 
