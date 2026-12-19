@@ -108,7 +108,12 @@ async function startHostSigning(
   if (!home || !isAbsolute(home)) return;
   try {
     await broker.open({
-      directory: await installSigning(home, "host", uid),
+      directory: await installSigning(
+        home,
+        "host",
+        uid,
+        (warning) => console.warn(`Host signing wrapper warning: ${warning}`),
+      ),
       scope: defaultSigningScope,
     });
   } catch (cause) {

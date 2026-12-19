@@ -6,7 +6,7 @@ import {
   parseSshUserauthPreimage,
   SshsigError,
 } from "../sshsig.ts";
-import { concat, sshString } from "../wire.ts";
+import { concat, sshString, uint32 } from "../wire.ts";
 import { hostboundPublickey, preimage, userauth } from "./test-data.ts";
 
 Deno.test("parseSshsigPreimage accepts only complete git SHA-2 preimages", () => {
@@ -60,6 +60,139 @@ const ecdsa = concat(
   sshString(text.encode("nistp256")),
   sshString(concat(Uint8Array.of(4), new Uint8Array(64))),
 );
+
+const ed25519Fields = sshString(new Uint8Array(32));
+const securityKeyApplication = sshString(text.encode("ssh:"));
+const securityKeys = [
+  ["sk-ssh-ed25519", concat(ed25519Fields, securityKeyApplication)],
+  [
+    "sk-ecdsa-sha2-nistp256",
+    concat(
+      sshString(text.encode("nistp256")),
+      sshString(concat(Uint8Array.of(4), new Uint8Array(64))),
+      securityKeyApplication,
+    ),
+  ],
+] as const;
+
+function certificate(
+  type: number,
+  keyName = "ssh-ed25519",
+  keyFields = ed25519Fields,
+): Uint8Array {
+  const empty = sshString(new Uint8Array());
+  return concat(
+    sshString(text.encode(`${keyName}-cert-v01@openssh.com`)),
+    sshString(new Uint8Array(32).fill(1)),
+    keyFields,
+    new Uint8Array(8), // Serial.
+    uint32(type),
+    sshString(text.encode("fixture host")),
+    sshString(sshString(text.encode("host.example"))),
+    new Uint8Array(8), // Valid after.
+    new Uint8Array(8).fill(255), // Valid before.
+    empty, // Critical options.
+    empty, // Extensions.
+    empty, // Reserved.
+    sshString(ed25519),
+    sshString(concat(
+      sshString(text.encode("ssh-ed25519")),
+      sshString(new Uint8Array(64)),
+    )),
+  );
+}
+
+Deno.test("hostbound userauth accepts a host certificate and retains the exact user key check", () => {
+  const hostKey = certificate(2);
+  assertEquals(
+    parseSshUserauthPreimage(
+      userauth(ed25519, { method: hostboundPublickey, hostKey }),
+      ed25519,
+    ),
+    { username: "git", algorithm: "ssh-ed25519" },
+  );
+  const differentUserKey = ed25519.slice();
+  differentUserKey[differentUserKey.length - 1] = 1;
+  assertThrows(
+    () =>
+      parseSshUserauthPreimage(
+        userauth(differentUserKey, { method: hostboundPublickey, hostKey }),
+        ed25519,
+      ),
+    Error,
+    "Wrong public key",
+  );
+});
+
+Deno.test("hostbound userauth accepts both plain security-key host key types", () => {
+  for (const [keyName, fields] of securityKeys) {
+    const hostKey = concat(
+      sshString(text.encode(`${keyName}@openssh.com`)),
+      fields,
+    );
+    assertEquals(
+      parseSshUserauthPreimage(
+        userauth(ed25519, { method: hostboundPublickey, hostKey }),
+        ed25519,
+      ),
+      { username: "git", algorithm: "ssh-ed25519" },
+    );
+  }
+});
+
+Deno.test("hostbound userauth accepts the OpenSSH security-key certificate names", () => {
+  for (const [keyName, fields] of securityKeys) {
+    const hostKey = certificate(2, keyName, fields);
+    assertEquals(
+      parseSshUserauthPreimage(
+        userauth(ed25519, { method: hostboundPublickey, hostKey }),
+        ed25519,
+      ),
+      { username: "git", algorithm: "ssh-ed25519" },
+    );
+    assertThrows(
+      () =>
+        parseSshUserauthPreimage(
+          userauth(ed25519, {
+            method: hostboundPublickey,
+            hostKey: certificate(2, `${keyName}@openssh.com`, fields),
+          }),
+          ed25519,
+        ),
+      Error,
+      "Unsupported SSH host certificate",
+    );
+  }
+});
+
+Deno.test("hostbound userauth rejects user certificates and truncated host certificates", () => {
+  const userCertificate = certificate(1);
+  const hostCertificate = certificate(2);
+  assertThrows(
+    () =>
+      parseSshUserauthPreimage(
+        userauth(ed25519, {
+          method: hostboundPublickey,
+          hostKey: userCertificate,
+        }),
+        ed25519,
+      ),
+    Error,
+    "Expected SSH host certificate",
+  );
+  assertThrows(
+    () =>
+      parseSshUserauthPreimage(
+        userauth(ed25519, {
+          method: hostboundPublickey,
+          hostKey: hostCertificate.subarray(0, -1),
+        }),
+        ed25519,
+      ),
+    Error,
+    "Truncated SSH field",
+  );
+});
 
 Deno.test("parseSshUserauthPreimage accepts standard and OpenSSH hostbound publickey requests", () => {
   for (
