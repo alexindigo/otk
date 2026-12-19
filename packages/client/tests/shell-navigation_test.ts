@@ -21,6 +21,7 @@ import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import { hashFor, route, sameSessionIdentity } from "../session.ts";
 import {
+  pendingSelectionChangesPane,
   resolveAssignedTask,
   shouldSkipRedundantExplicitRevisit,
 } from "../shell-navigation.ts";
@@ -1871,6 +1872,74 @@ Deno.test("2.332 clicking the current assigned-task crumb keeps the explicit adm
     f.stop();
   }
 });
+
+Deno.test("2.340 pendingSelectionChangesPane uses the server and session identity", () => {
+  const current = { sidecarId: "local", sessionID: "tstv1-selected" };
+  assertEquals(pendingSelectionChangesPane(undefined, undefined), false);
+  assertEquals(pendingSelectionChangesPane(undefined, current), false);
+  assertEquals(pendingSelectionChangesPane(current, undefined), true);
+  assertEquals(
+    pendingSelectionChangesPane({ ...current, rootID: "tstv1-root" }, current),
+    false,
+  );
+  assertEquals(
+    pendingSelectionChangesPane(
+      { ...current, sessionID: "tstv1-other" },
+      current,
+    ),
+    true,
+  );
+  assertEquals(
+    pendingSelectionChangesPane({ ...current, sidecarId: "remote" }, current),
+    true,
+  );
+});
+
+for (const sameSession of [true, false]) {
+  const destination = sameSession ? "same" : "different";
+  Deno.test(`2.340 createOffer during ${destination}-session pending admission`, async () => {
+    const f = fixture("");
+    const row = shellEntry("tstv1-selected");
+    const shown = { sidecarId: "local", sessionID: row.id };
+    const target = sameSession ? shown : { ...shown, sessionID: "tstv1-other" };
+    const task = shellTask("crumb-task", [row.id]);
+    const held = Promise.withResolvers<TaskDestination>();
+    try {
+      f.resources.receive("local", {
+        t: "inbox.snapshot",
+        generation: "crumb-create-offer",
+        revision: 0,
+        inbox: { ...f.resources.inbox("local").state.inbox, tasks: [task] },
+      });
+      f.entries("local", [row]);
+      assert(await f.navigation.viewSession(shown));
+      f.navigation.observePane(f.navigation.pane().session);
+      const offer = f.navigation.createOffer();
+      assert(offer, "The previewed session offers creation before admission");
+
+      const rpc = f.resources.sidecars.connection("local").rpc;
+      const call = rpc.call.bind(rpc);
+      rpc.call = (method, params, options) =>
+        method === "tasks.destination"
+          ? held.promise as never
+          : call(method, params, options);
+      assert(f.navigation.requestOpen(target));
+      assertEquals(f.navigation.state.pendingSelection, target);
+      assertEquals(
+        sameSessionIdentity(f.navigation.pane().session, target),
+        sameSession,
+      );
+      assertEquals(f.navigation.createOffer(), sameSession ? offer : undefined);
+    } finally {
+      f.stop();
+      held.resolve({
+        directory: row.directory,
+        hierarchy: projectSessionHierarchy([row], [task]).get(row.id)!,
+        task,
+      });
+    }
+  });
+}
 
 Deno.test("2.332 assigned task lookup follows destination and cache precedence", () => {
   const answer = shellTask("crumb-task", ["tstv1-selected"]);

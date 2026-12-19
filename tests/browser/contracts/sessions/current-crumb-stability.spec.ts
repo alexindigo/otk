@@ -10,6 +10,7 @@ import {
   seedSessionTask,
   taskCrumb,
 } from "../../pages/crumbs.ts";
+import { activity } from "../../pages/sessions.ts";
 
 // The one call site for visibleCrumbs is OverflowRow's presented callback.
 // Coverage counts the real callback without changing the application bundle.
@@ -248,6 +249,103 @@ test.describe("assigned-session breadcrumb", () => {
     } finally {
       await cdp.send("Profiler.stopPreciseCoverage");
       await cdp.detach();
+    }
+  });
+
+  test("sessions.2-340-current-previewed-crumb-keeps-creation-control", {
+    tag: ["@sessions", "@contracts", "@isolated"],
+  }, async ({ isolatedState: state, page }, info) => {
+    const root = "tstv1-otk";
+    await seedSessionTask(state, root, "Previewed breadcrumb");
+    await state.product("layout.patch", { leftCollapsed: false });
+    await activity(state, root, "hold");
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const frames = await wire(page);
+    await page.goto(state.url);
+    // Project attention can preview an assigned session before it is opened.
+    const project = page.locator(
+      `.otk-project-row[data-project=${JSON.stringify(state.directory)}]`,
+    );
+    await project.getByRole("button", { name: /open session in/i }).click();
+    const crumb = taskCrumb(page, root);
+    await expect(crumb).toHaveAttribute("aria-current", "page");
+    await expect(crumb).toHaveAttribute("aria-busy", "false");
+    await expect(crumbRow(page)).toHaveAttribute("data-trail-kind", "task");
+    await expect(newSessionInTask(page)).toBeVisible();
+    expect(
+      frames.sent.some(({ frame }) =>
+        frame.method === "sessions.opened" && frame.params?.sessionID === root
+      ),
+    ).toBe(false);
+    await crumb.hover();
+    await page.evaluate(async () => {
+      await document.fonts.ready;
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+      );
+    });
+
+    const witness = await crumbRow(page).evaluateHandle((row, root) => {
+      const current = row.querySelector(`[data-crumb="${root}"]`)!;
+      const newSession = row.querySelector(".otk-new-session")!;
+      const crumbX = current.getBoundingClientRect().x;
+      const buttonX = newSession.getBoundingClientRect().x;
+      let maxDxPx = 0;
+      let newSessionRemoved = false;
+      function sample() {
+        maxDxPx = Math.max(
+          maxDxPx,
+          Math.abs(current.getBoundingClientRect().x - crumbX),
+          newSession.isConnected
+            ? Math.abs(newSession.getBoundingClientRect().x - buttonX)
+            : 0,
+        );
+      }
+      const observer = new MutationObserver((records) => {
+        newSessionRemoved ||= records.some(({ removedNodes }) =>
+          Array.from(removedNodes).some((node) => node.contains(newSession))
+        );
+        sample();
+      });
+      observer.observe(row, { childList: true, subtree: true });
+      return {
+        observer,
+        proof() {
+          sample();
+          return {
+            maxDxPx,
+            newSessionSameInstance: !newSessionRemoved &&
+              newSession.isConnected &&
+              row.querySelector(".otk-new-session") === newSession,
+          };
+        },
+      };
+    }, root);
+    frames.hold((frame, request) =>
+      frame.t === "request.result" && request?.method === "tasks.destination" &&
+      request.params?.sessionID === root
+    );
+    try {
+      await crumb.click();
+      await expect.poll(() => frames.held.length).toBe(1);
+      const pending = await witness.evaluate((w) => w.proof());
+      frames.release();
+      await expect(crumb).toHaveAttribute("aria-current", "page");
+      await expect(crumb).toHaveAttribute("aria-busy", "false");
+      await expect(newSessionInTask(page)).toBeVisible();
+      const settled = await witness.evaluate((w) => w.proof());
+      await info.attach("same-session-pending-create-offer", {
+        body: JSON.stringify({ pending, settled }),
+        contentType: "application/json",
+      });
+      for (const [phase, proof] of Object.entries({ pending, settled })) {
+        expect.soft(proof.newSessionSameInstance, phase).toBe(true);
+        expect.soft(proof.maxDxPx, phase).toBe(0);
+      }
+    } finally {
+      frames.release();
+      await witness.evaluate(({ observer }) => observer.disconnect());
+      await witness.dispose();
     }
   });
 });
