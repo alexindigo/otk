@@ -68,6 +68,16 @@ export type SignInExitOutcome =
   | { reason: "exited"; exitCode: number | null }
   | { reason: "disconnected" | "closed"; exitCode: null };
 
+export interface SignInSession {
+  readonly terminal: SignInTerminal;
+  observe(
+    signal: AbortSignal,
+    onOutput?: (bytes: Uint8Array) => void,
+  ): Promise<SignInExitOutcome>;
+  write(text: string, signal?: AbortSignal): Promise<void>;
+  close(): Promise<void>;
+}
+
 interface SignInLease {
   terminal: SignInTerminal;
   daemon: PtyDaemon;
@@ -243,7 +253,7 @@ export class TerminalHost {
     instance: string,
     launch: SignInTerminalLaunch,
     current: () => boolean,
-  ): Promise<() => Promise<SignInTerminal>> {
+  ): Promise<() => Promise<SignInSession>> {
     const daemon = await this.daemon();
     const token = crypto.randomUUID();
     const [program, ...args] = launch.argv;
@@ -273,17 +283,18 @@ export class TerminalHost {
         throw cause;
       }
       const terminal = { id: String(process.id), instance, token };
-      this.#signIns.set(token, {
+      const lease = {
         terminal,
         daemon,
         current,
         close: launch.close,
-      });
+      };
+      this.#signIns.set(token, lease);
       if (!current() || this.#stopped) {
         await this.closeSignIn(terminal);
         throw new TerminalRejected("terminal-unavailable");
       }
-      return terminal;
+      return this.signInSession(lease);
     }.bind(this);
   }
   signInGroup(terminal: SignInTerminal, daemon: unknown): string | undefined {
@@ -293,116 +304,103 @@ export class TerminalHost {
       lease.terminal.instance === terminal.instance && lease.current()
     ) return signInTerminalGroup(terminal.instance, terminal.token);
   }
-  async waitSignInExit(
-    terminal: SignInTerminal,
-    signal: AbortSignal,
-    onOutput?: (bytes: Uint8Array) => void,
-  ): Promise<SignInExitOutcome> {
-    const lease = this.#signIns.get(terminal.token);
-    if (!lease || lease.terminal !== terminal || !lease.daemon.alive) {
-      return { reason: "disconnected", exitCode: null };
-    }
-    if (signal.aborted) return { reason: "closed", exitCode: null };
-    let conn: DaemonConnection;
-    try {
-      conn = await lease.daemon.subscribe({
-        op: "subscribe",
-        id: Number(terminal.id),
-        offset: 0n,
-        attachment_id: `signin-exit-${crypto.randomUUID()}`,
-        role: "observer",
-        takeover: false,
-      }, signal);
-    } catch {
-      return signal.aborted
-        ? { reason: "closed", exitCode: null }
-        : { reason: "disconnected", exitCode: null };
-    }
-    const release = () => lease.daemon.release(conn);
-    signal.addEventListener("abort", release, { once: true });
-    try {
-      if (signal.aborted) return { reason: "closed", exitCode: null };
-      const first = await conn.next();
-      if (first === null) {
-        return signal.aborted
-          ? { reason: "closed", exitCode: null }
-          : { reason: "disconnected", exitCode: null };
-      }
-      if (first.kind === "output") {
-        onOutput?.(first.bytes);
-      } else if (first.kind === "json") {
-        if (first.value.type === "error") {
-          return { reason: "disconnected", exitCode: null };
-        }
-        if (first.value.type === "attached") {
+  private signInSession(lease: SignInLease): SignInSession {
+    const { terminal, daemon, current } = lease;
+    const live = () =>
+      this.#signIns.get(terminal.token) === lease && daemon.alive && current();
+    let observed = false;
+    let attachmentID: string | undefined;
+    let cols = 80;
+    let rows = 24;
+    return {
+      terminal,
+      async observe(signal, onOutput) {
+        if (observed) return { reason: "disconnected", exitCode: null };
+        observed = true;
+        if (signal.aborted) return { reason: "closed", exitCode: null };
+        if (!live()) return { reason: "disconnected", exitCode: null };
+
+        const observerID = `signin-exit-${crypto.randomUUID()}`;
+        let conn: DaemonConnection | undefined;
+        const release = () => {
+          attachmentID = undefined;
+          if (conn) daemon.release(conn);
+        };
+        try {
+          conn = await daemon.subscribe({
+            op: "subscribe",
+            id: Number(terminal.id),
+            offset: 0n,
+            attachment_id: observerID,
+            role: "observer",
+            takeover: false,
+          }, signal);
+          signal.addEventListener("abort", release, { once: true });
+          if (signal.aborted) return { reason: "closed", exitCode: null };
+          const first = await conn.next();
+          if (signal.aborted) return { reason: "closed", exitCode: null };
+          if (first?.kind !== "json" || first.value.type !== "attached") {
+            return { reason: "disconnected", exitCode: null };
+          }
+          const { lifecycle, pty } = first.value.process;
+          if (pty) ({ cols, rows } = pty);
+          if (lifecycle.status === "running") attachmentID = observerID;
           if (onOutput && first.value.replay_base64) {
             onOutput(decodeBase64(first.value.replay_base64));
           }
-          if (first.value.process.lifecycle.status === "exited") {
-            return {
-              reason: "exited",
-              exitCode: first.value.process.lifecycle.exit_code,
-            };
+          if (lifecycle.status === "exited") {
+            return { reason: "exited", exitCode: lifecycle.exit_code };
           }
-        }
-        if (first.value.type === "exited") {
-          return { reason: "exited", exitCode: first.value.exit_code };
-        }
-      }
-      while (!signal.aborted) {
-        const frame = await conn.next();
-        if (frame === null) {
-          return signal.aborted
-            ? { reason: "closed", exitCode: null }
-            : { reason: "disconnected", exitCode: null };
-        }
-        if (frame.kind === "output") {
-          onOutput?.(frame.bytes);
-          continue;
-        }
-        if (frame.kind === "json" && frame.value.type === "exited") {
-          return { reason: "exited", exitCode: frame.value.exit_code };
-        }
-        if (frame.kind === "json" && frame.value.type === "error") {
+          if (lifecycle.status === "failed") {
+            return { reason: "disconnected", exitCode: null };
+          }
+
+          while (!signal.aborted) {
+            const frame = await conn.next();
+            if (signal.aborted) break;
+            if (frame === null) {
+              return { reason: "disconnected", exitCode: null };
+            }
+            if (frame.kind === "output") {
+              onOutput?.(frame.bytes);
+              continue;
+            }
+            switch (frame.value.type) {
+              case "resized":
+                ({ cols, rows } = frame.value);
+                break;
+              case "exited":
+                return { reason: "exited", exitCode: frame.value.exit_code };
+              case "error":
+                return { reason: "disconnected", exitCode: null };
+            }
+          }
+          return { reason: "closed", exitCode: null };
+        } catch {
+          if (signal.aborted) return { reason: "closed", exitCode: null };
           return { reason: "disconnected", exitCode: null };
+        } finally {
+          signal.removeEventListener("abort", release);
+          release();
         }
-      }
-      return { reason: "closed", exitCode: null };
-    } catch {
-      return signal.aborted
-        ? { reason: "closed", exitCode: null }
-        : { reason: "disconnected", exitCode: null };
-    } finally {
-      signal.removeEventListener("abort", release);
-      lease.daemon.release(conn);
-    }
-  }
-  async writeSignInInput(
-    terminal: SignInTerminal,
-    text: string,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    const lease = this.#signIns.get(terminal.token);
-    if (
-      !lease || lease.terminal !== terminal || !lease.daemon.alive ||
-      !lease.current()
-    ) {
-      throw new TerminalRejected("terminal-unavailable");
-    }
-    await sendRequest(
-      lease.daemon,
-      {
-        op: "input",
-        id: Number(terminal.id),
-        attachment_id: `signin-input-${terminal.token}`,
-        cols: 80,
-        rows: 24,
-        data_base64: encodeBase64(new TextEncoder().encode(text)),
       },
-      signal,
-    );
+      async write(text, signal) {
+        if (!attachmentID || !live()) {
+          throw new TerminalRejected("terminal-unavailable");
+        }
+        await sendRequest(daemon, {
+          op: "input",
+          id: Number(terminal.id),
+          attachment_id: attachmentID,
+          cols,
+          rows,
+          data_base64: encodeBase64(text),
+        }, signal);
+      },
+      close: () => this.closeSignIn(terminal),
+    };
   }
-  async closeSignIn(terminal: SignInTerminal): Promise<void> {
+  private async closeSignIn(terminal: SignInTerminal): Promise<void> {
     const lease = this.#signIns.get(terminal.token);
     if (lease?.terminal !== terminal) return;
     this.#signIns.delete(terminal.token);

@@ -426,15 +426,22 @@ test("container provider sign-in starts guided and verifies the selected tool be
   terminals.prepareSignIn = (instance, spec) => {
     assertEquals(instance, terminal.instance);
     assertEquals(spec, launch);
-    return Promise.resolve(() => Promise.resolve(terminal));
-  };
-  terminals.waitSignInExit = (_terminal, _signal, onOutput) => {
-    onOutput?.(new TextEncoder().encode(`Visit: ${url}\nPaste code here >`));
-    return exit.promise;
-  };
-  terminals.closeSignIn = () => {
-    events.push("close");
-    return Promise.resolve();
+    return Promise.resolve(() =>
+      Promise.resolve({
+        terminal,
+        observe(_signal, onOutput) {
+          onOutput?.(
+            new TextEncoder().encode(`Visit: ${url}\nPaste code here >`),
+          );
+          return exit.promise;
+        },
+        write: () => Promise.resolve(),
+        close() {
+          events.push("close");
+          return Promise.resolve();
+        },
+      })
+    );
   };
 
   const place = createDockerPlace({
@@ -615,6 +622,7 @@ Deno.test("createTerminalSignInAttempt: guided writeInput error and starting tim
   const exit1 = Promise.withResolvers<SignInExitOutcome>();
   let push1: ((bytes: Uint8Array) => void) | undefined;
   const url = "https://auth.example.test/oauth/authorize?code=true&state=err";
+  const writeError = new Error("pty closed");
   const handle1 = createTerminalSignInAttempt({
     terminal: terminalFixture,
     lifetime: new AbortController(),
@@ -626,12 +634,16 @@ Deno.test("createTerminalSignInAttempt: guided writeInput error and starting tim
     closeTerminal: () => Promise.resolve(),
     verifyTool: () => Promise.resolve("signed-out"),
     recognize: recognizeCodePromptSignIn,
-    writeInput: () => Promise.reject(new Error("pty closed")),
+    writeInput: () => Promise.reject(writeError),
     startingTimeoutMs: 60_000,
   });
   push1!(enc(`${url}\nPaste code here > `));
   assertEquals(handle1.guided?.(), { kind: "ready", url, inputKind: "code" });
-  await assertRejects(() => handle1.complete("abc"), OperationFailure);
+  const failure = await assertRejects(
+    () => handle1.complete("abc"),
+    OperationFailure,
+  );
+  assertEquals(failure.cause, writeError);
   assertEquals(handle1.guided?.(), { kind: "interactive" });
   await handle1.cancel();
   exit1.resolve({ reason: "closed", exitCode: null });

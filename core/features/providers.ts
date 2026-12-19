@@ -280,9 +280,9 @@ export function createTerminalSignInAttempt(
       tracker.markSubmitting(currentState.url, currentState.inputKind);
       try {
         await writeInput(`${trimmed}\r`, operation?.signal);
-      } catch {
+      } catch (cause) {
         tracker.markInteractive();
-        throw new OperationFailure("rejected", "providers.code", undefined, {
+        throw new OperationFailure("rejected", "providers.code", cause, {
           reason:
             "Could not send the code to the sign-in terminal. Use the terminal below.",
         });
@@ -339,27 +339,23 @@ async function prepareSignInTerminal(
   const spawn = await (ctx.execution?.wait?.(prepared) ?? prepared);
   return async function startSignInTerminal(): Promise<ProviderAttemptHandle> {
     try {
-      const terminal = await spawn();
+      const session = await spawn();
       const lifetime = new AbortController();
-      const closeTerminal = () => host.closeSignIn(terminal);
       if (!live()) {
         lifetime.abort();
-        await closeTerminal();
+        await session.close();
         unavailable();
       }
       return createTerminalSignInAttempt({
-        terminal,
+        terminal: session.terminal,
         lifetime,
         current: live,
-        waitExit: (signal, onOutput) =>
-          host.waitSignInExit(terminal, signal, onOutput),
-        closeTerminal,
+        waitExit: session.observe,
+        closeTerminal: session.close,
         verifyTool,
         bindProvider,
         recognize,
-        writeInput: recognize
-          ? (text, signal) => host.writeSignInInput(terminal, text, signal)
-          : undefined,
+        writeInput: recognize ? session.write : undefined,
       });
     } catch (cause) {
       if (
