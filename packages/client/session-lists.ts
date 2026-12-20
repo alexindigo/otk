@@ -9,6 +9,7 @@ import type { Rpc } from "./rpc.ts";
 import type { ClientIntent } from "./requests.ts";
 import {
   projectSessionHierarchy,
+  randomID,
   SESSION_LIST_SIZE,
   sessionListKey,
 } from "@otk/protocol";
@@ -17,7 +18,7 @@ import { createProgress } from "./progress.ts";
 import type { ReadState } from "./collection-state.ts";
 import { actionFeedback, errorFeedback } from "./failure-features.ts";
 import type { CachedProject } from "./local-cache.ts";
-import { isNonRetryableAuthFailure } from "./failures.ts";
+import { isNonRetryableAuthFailure, RequestFailure } from "./failures.ts";
 import { reconcileKeyed } from "./reconcile-keyed.ts";
 
 export interface SessionListsCachePort {
@@ -79,6 +80,11 @@ export function isSessionListBackgroundRefresh(list: {
   return !!list.covered || (!!list.seeded && list.items.length > 0);
 }
 
+function isSessionListAuthUnavailable(readout: ReadState<SessionStructure[]>) {
+  return readout.tag === "failed" &&
+    readout.cause.failure?.value.code === "provider-auth";
+}
+
 export function createSessionLists(
   rpc: Rpc,
   epoch: () => number,
@@ -132,6 +138,35 @@ export function createSessionLists(
     store.update((draft) => {
       draft.revision++;
     });
+  const failRead = (
+    list: List,
+    pending: NonNullable<List["pending"]>,
+    error: unknown,
+  ) => {
+    if (isNonRetryableAuthFailure(error)) {
+      list.terminalAuthFailure = true;
+      list.dirty = false;
+    }
+    const failure = {
+      tag: "failed" as const,
+      value: list.readout.value,
+      cause: {
+        ...(actionFeedback(error) ?? errorFeedback("Sessions unavailable")!),
+        action: {
+          label: "Retry",
+          run: () => {
+            if (list.active && list.readout === failure) {
+              read(list, false, { before: pending.before });
+            }
+          },
+        },
+      },
+    };
+    list.pending = undefined;
+    list.readout = failure;
+    progress.reset(sessionListKey(list.input));
+    changed();
+  };
   const apply = (list: List, page: SessionListPage) => {
     const pending = list.pending;
     if (
@@ -145,6 +180,20 @@ export function createSessionLists(
       (page.load.scope.query ?? "") !== (list.input.query ?? "") ||
       page.load.scope.parentID !== list.input.parentID
     ) return;
+    // An auth refusal identifies the request, not a source generation.
+    if (page.incomplete === "provider-auth") {
+      failRead(
+        list,
+        pending,
+        new RequestFailure({
+          code: page.incomplete,
+          retry: "none",
+          diagnosticID: randomID(),
+          facts: { reason: "Sign in to provider in Settings > Providers" },
+        }),
+      );
+      return;
+    }
     const expected = list.replacement?.generation ??
       (pending.before ? list.generation : undefined);
     if (
@@ -152,6 +201,10 @@ export function createSessionLists(
       page.load.generation !== "pending"
     ) return;
     pending.revision = page.load.revision;
+    if (
+      page.load.state === "loading" &&
+      isSessionListAuthUnavailable(list.readout)
+    ) return;
     progress.receive(sessionListKey(list.input), {
       generation: pending.intent.key,
       phase: page.load.state === "complete" ? "ready" : "reading",
@@ -209,6 +262,7 @@ export function createSessionLists(
       value: list.items,
     };
     if (page.load.state === "complete") {
+      list.terminalAuthFailure = false;
       list.covered = true;
       list.seeded = false;
       if (
@@ -341,41 +395,20 @@ export function createSessionLists(
       advanced: list.started,
       wait: "waiting for native data",
     });
-    list.readout = { tag: "loading", value: list.readout.value };
+    if (!isSessionListAuthUnavailable(list.readout)) {
+      list.readout = { tag: "loading", value: list.readout.value };
+    }
     changed();
     void rpc.call("sessions.list", { ...list.input, before: pending.before }, {
       intent,
       signal: abort.signal,
     }).then((page) => {
       if (list.pending === pending && !abort.signal.aborted) {
-        list.terminalAuthFailure = false;
         apply(list, page);
       }
     }).catch((error: unknown) => {
       if (list.pending !== pending || abort.signal.aborted) return;
-      if (isNonRetryableAuthFailure(error)) {
-        list.terminalAuthFailure = true;
-        list.dirty = false;
-      }
-      const failure = {
-        tag: "failed" as const,
-        value: list.readout.value,
-        cause: {
-          ...(actionFeedback(error) ?? errorFeedback("Sessions unavailable")!),
-          action: {
-            label: "Retry",
-            run: () => {
-              if (list.active && list.readout === failure) {
-                read(list, more, { before: pending.before });
-              }
-            },
-          },
-        },
-      };
-      list.pending = undefined;
-      list.readout = failure;
-      progress.reset(sessionListKey(list.input));
-      changed();
+      failRead(list, pending, error);
     }).finally(() => {
       if (list.pending === pending) {
         list.pending = undefined;
@@ -445,7 +478,11 @@ export function createSessionLists(
         read(list);
       } else if (!list.active) {
         list.active = true;
-        if ((list.loading || list.dirty) && !list.terminalAuthFailure) {
+        if (
+          !list.terminalAuthFailure &&
+          (list.loading || list.dirty ||
+            isSessionListAuthUnavailable(list.readout))
+        ) {
           list.dirty = false;
           read(list);
         }

@@ -58,6 +58,101 @@ Deno.test("session ancestry failure retains visible rows and retries the failed 
   }
 });
 
+Deno.test("incomplete provider-auth pages preserve inventory and wait for complete recovery", async () => {
+  const rpc = new Rpc(() => {});
+  const input = { directory: "/otk" };
+  const reads: {
+    directory: string;
+    intent: IntentIdentity;
+    resolve(page: SessionListPage): void;
+  }[] = [];
+  rpc.call = (_method, input, options) =>
+    new Promise((resolve) => {
+      reads.push({
+        directory: (input as SessionListInput).directory,
+        intent: (options as { intent: IntentIdentity }).intent,
+        resolve: resolve as never,
+      });
+    }) as never;
+  const saved: string[][] = [];
+  const owner = createSessionLists(rpc, () => 1, undefined, {
+    cached: () => undefined,
+    save: (_directory, items) => saved.push(items.map(({ id }) => id)),
+  });
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+  async function finish(
+    at: number,
+    id?: string,
+    incomplete?: SessionListPage["incomplete"],
+    state: SessionListPage["load"]["state"] = "complete",
+  ) {
+    const { directory, intent, resolve } = reads[at];
+    resolve({
+      items: id ? [{ id, directory, title: id, timeCreated: 1 }] : [],
+      older: null,
+      incomplete,
+      load: {
+        id: intent.key,
+        scope: { kind: "project-sessions", directory },
+        boundary: { kind: "page", limit: 20 },
+        generation: incomplete ?? "source",
+        revision: 1,
+        state,
+      },
+    });
+    await tick();
+  }
+  try {
+    const list = owner.get(input);
+    await finish(0, "prior");
+    assert(owner.confirmed(list));
+    const prior = list.items;
+
+    owner.refresh();
+    await finish(1, undefined, "provider-auth");
+    assertStrictEquals(list.items, prior);
+    assertStrictEquals(list.structures, prior);
+    assert(!owner.confirmed(list));
+    const failure = list.readout;
+    assert(failure.tag === "failed");
+    assertStrictEquals(failure.value, prior);
+    assertEquals(failure.cause.failure?.value.code, "provider-auth");
+    assertEquals(failure.cause.failure?.value.retry, "none");
+    assertEquals(saved, [["prior"]]);
+
+    owner.receive({ t: "sessions.changed", directory: input.directory });
+    owner.refresh(false);
+    await tick();
+    assertEquals(reads.length, 2);
+
+    owner.clearAuthBlock();
+    assertStrictEquals(list.readout, failure);
+    await finish(2, "retained", undefined, "loading");
+    assertStrictEquals(list.readout, failure);
+    assertStrictEquals(list.items, prior);
+    assert(!owner.confirmed(list));
+
+    owner.refresh(false);
+    assertEquals(reads.length, 4);
+    owner.activate({ directory: "/elsewhere" });
+    assertStrictEquals(owner.get(input), list);
+    await finish(3, "obsolete");
+    assertStrictEquals(list.readout, failure);
+    await finish(4, "recovered");
+    assert(owner.confirmed(list));
+    assertEquals(list.items.map(({ id }) => id), ["recovered"]);
+
+    const cold = owner.get({ directory: "/other" });
+    await finish(5, undefined, "provider-auth");
+    assert(!cold.covered);
+    assertEquals(cold.readout.tag, "failed");
+    assertEquals(saved, [["prior"], ["recovered"]]);
+  } finally {
+    owner.stop();
+    rpc.close();
+  }
+});
+
 Deno.test("@sessions paging demand follows projected order, not native activity order", async () => {
   const rpc = new Rpc(() => {});
   const reads: {
