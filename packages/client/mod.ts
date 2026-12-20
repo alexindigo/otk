@@ -162,6 +162,7 @@ export {
 } from "./browser-storage.ts";
 export * from "./text-size.ts";
 export * from "./server-resources.ts";
+export * from "./knowledge-search.ts";
 export { acquireProviderInventory } from "./server-providers.ts";
 export type { ProjectProjectionRow } from "./project-projection.ts";
 export * from "./messages.ts";

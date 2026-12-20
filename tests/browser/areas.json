@@ -96,6 +96,7 @@
       "picker-scale_test.ts",
       "v2-catalogs_test.ts"
     ],
+    "rag": ["request-contract_test.ts"],
     "visual": ["prefs_test.ts", "compiled-static_test.ts"],
     "transport": [
       "approval-startup_test.ts",
@@ -167,12 +168,23 @@
     "revert",
     "attention",
     "menus",
+    "rag",
     "visual",
     "transport",
     "harness",
     "terminal"
   ],
   "browserOwners": [
+    {
+      "area": "rag",
+      "owners": [
+        "core/features/rag.ts",
+        "packages/client/knowledge-search.ts",
+        "packages/ui/features/knowledge-search.tsx",
+        "packages/ui/features/knowledge-search.css"
+      ],
+      "specs": ["tests/browser/behavior/rag/knowledge-search.spec.ts"]
+    },
     {
       "area": "composer",
       "owners": ["packages/client/prompt-ledger-view.ts"],

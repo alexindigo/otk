@@ -654,6 +654,14 @@ export default function Shell(
         dialog: "keys",
       },
       {
+        id: "search.open",
+        title: "Search sessions & knowledge",
+        description:
+          "Search indexed sessions, notes, added documents and logs.",
+        category: "Search",
+        dialog: "knowledge-search",
+      },
+      {
         id: "display.open",
         title: "Display preferences",
         description:
@@ -1166,6 +1174,7 @@ export default function Shell(
             },
             inbox,
             visibleCommands: resources.visibleCommands,
+            knowledgeSearch: resources.knowledgeSearch,
             approvals,
             reportFailure: fail,
             taskNavigation: navigation.taskNavigation.current,
