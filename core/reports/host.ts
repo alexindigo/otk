@@ -405,6 +405,23 @@ function providerModels(result: ProviderModelsResult) {
   };
 }
 
+/** Host an adapter alongside an existing harness in the same place. */
+export function hostContractAdapterInPlace(
+  place: Pick<Harness, "capabilities"> & {
+    environmentView(instance: string): EnvironmentView | undefined;
+  },
+  instance: string,
+  options: Omit<ContractHostOptions, "environment" | "externalTools">,
+): ReturnType<typeof hostContractAdapter> {
+  return hostContractAdapter({
+    ...options,
+    environment: function environment() {
+      return place.environmentView(instance);
+    },
+    externalTools: place.capabilities.externalTools,
+  });
+}
+
 /** Present one contract instance to the current harness consumer. */
 export function hostContractAdapter(
   options: ContractHostOptions,

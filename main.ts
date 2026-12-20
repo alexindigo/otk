@@ -20,7 +20,10 @@ import {
 } from "@otk/harness-antigravity-acp";
 import type { BackgroundIndexCapability, InstanceID } from "@otk/contract";
 import { hostEnvironmentFiles } from "./core/files/environment.ts";
-import { hostContractAdapter } from "./core/reports/host.ts";
+import {
+  hostContractAdapter,
+  hostContractAdapterInPlace,
+} from "./core/reports/host.ts";
 import { hostedAdmission } from "./core/reports/admission.ts";
 import { legacyReportBinding } from "./core/reports/legacy-binding.ts";
 import {
@@ -335,11 +338,8 @@ export async function start(
         containerAdapter.kind,
       );
       const publication = new TranscriptPublication(cfg.messages);
-      hosted = hostContractAdapter({
+      hosted = hostContractAdapterInPlace(lifecycle, id, {
         registration: containerAdapter,
-        environment: function environment() {
-          return lifecycle.environmentView(id);
-        },
         settings: {},
         publication,
         adapter(report) {

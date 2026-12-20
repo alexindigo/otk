@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStrictEquals,
+} from "@std/assert";
 import type {
   Adapter,
   AdapterCapabilities,
@@ -12,7 +17,12 @@ import type {
   SessionID,
   SessionIdentitiesResult,
 } from "@otk/contract";
-import type { DigestPort, Harness, HarnessSink } from "@otk/harness";
+import {
+  type DigestPort,
+  ExternalToolSignIns,
+  type Harness,
+  type HarnessSink,
+} from "@otk/harness";
 import {
   type ContentOp,
   derivedValue,
@@ -31,7 +41,11 @@ import { DigestBridge } from "../../../../core/digest/bridge.ts";
 import type { ReaderReadResult } from "../../../../core/digest/reader-generations.ts";
 import { decideDelivery } from "../../../../core/features/prompt-ledger/scheduler.ts";
 import { IndexStore } from "../../../../core/index/store.ts";
-import { hostContractAdapter } from "../../../../core/reports/host.ts";
+import {
+  type ContractHostOptions,
+  hostContractAdapter,
+  hostContractAdapterInPlace,
+} from "../../../../core/reports/host.ts";
 import { reportedReads } from "../../../../core/reports/reads.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
 import { cfg } from "../../../support/config.ts";
@@ -154,7 +168,12 @@ Deno.test("live and queried session failures have the same presentation", async 
   }
 });
 
-function fixture(
+function fixture(...args: Parameters<typeof hostFixture>) {
+  const host = hostFixture(...args);
+  return Object.assign(host, { harness: hostContractAdapter(host.options) });
+}
+
+function hostFixture(
   check?: CheckResult,
   includeCapabilities = true,
   place = environment as
@@ -403,7 +422,7 @@ function fixture(
         : undefined,
     };
   }
-  const harness = hostContractAdapter({
+  const options: ContractHostOptions = {
     adapter,
     registration: {
       kind: "test",
@@ -432,12 +451,12 @@ function fixture(
         calls.push(["diagnostic", value]);
       },
     },
-  });
+  };
   function liveStream() {
     return stream;
   }
   return {
-    harness,
+    options,
     calls,
     sink,
     setSend,
@@ -1290,6 +1309,88 @@ for (const snapshot of [true, false]) {
     }
   });
 }
+
+Deno.test("contract hosting: providers use the place's shared sign-in registry", async function testHostedSignIn() {
+  const launch = {
+    argv: ["fixture-cli", "login"] as const,
+    cwd: workspace.path,
+  };
+  const tools = new ExternalToolSignIns(
+    [{
+      id: "fixture-tool",
+      name: "Fixture CLI",
+      description: "Uses Fixture CLI",
+      probe: () => Promise.resolve("signed-out"),
+      launch: () => launch,
+    }],
+    () => environment.epoch,
+    () => {},
+  );
+  const { options, sink, declare } = hostFixture(undefined, true, environment, {
+    providers: {
+      list: () =>
+        Promise.resolve({
+          items: [{
+            id: "provider",
+            name: "Provider",
+            methods: [{
+              kind: "external",
+              id: "cli",
+              label: "Fixture CLI",
+              source: tools.snapshot("fixture-tool"),
+            }],
+            connections: [],
+          }],
+        }),
+      start: () => Promise.resolve({}),
+      attempt: () => Promise.resolve({ state: "complete" }),
+      complete: () => Promise.resolve({}),
+      cancel: () => Promise.resolve({}),
+      account: () => Promise.resolve({}),
+    },
+  });
+  const harness = hostContractAdapterInPlace(
+    {
+      capabilities: { externalTools: tools },
+      environmentView: () => environment,
+    },
+    environment.id,
+    options,
+  );
+  await tools.refresh("fixture-tool");
+  await harness.core.start(sink);
+  try {
+    declare([
+      "providers.list",
+      "providers.start",
+      "providers.attempt",
+      "providers.complete",
+      "providers.cancel",
+      "providers.account",
+    ]);
+    const providers = harness.capabilities.providers;
+    assert(providers);
+    const [provider] = await providers.list({ directory: workspace.path });
+    const [method] = provider.methods;
+    assert(method.kind === "external");
+    assertEquals(method.source?.signIn, true);
+    assertStrictEquals(harness.capabilities.externalTools, tools);
+    const request = {
+      kind: "external",
+      integrationID: provider.id,
+      methodID: method.id,
+      directory: workspace.path,
+      signIn: true,
+    } as const;
+    assertEquals(await providers.signInToolID?.(request), "fixture-tool");
+    const terminal = providers.signIn?.(request);
+    assertEquals(terminal?.argv, launch.argv);
+    assertEquals(terminal?.cwd, launch.cwd);
+  } finally {
+    await harness.core.stop();
+    tools.retire();
+  }
+});
 
 Deno.test("contract hosting: deferred providers make a start-bound attempt and observe changes", async function testHostedProviders() {
   const observed: unknown[] = [];
