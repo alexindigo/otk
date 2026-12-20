@@ -59,14 +59,13 @@ test("visual.tooltips-cover-visible-actions", {
   tag: ["@visual", "@isolated", "@contracts"],
 }, async ({ isolatedState: state, page }, info) => {
   await page.goto(state.url);
-  const search = page.getByRole("button", {
-    name: "Search commands",
-    includeHidden: true,
-  });
+  const search = page.locator(".otk-inbox-search");
   await expect(search).toBeVisible();
   const popup = page.locator(".otk-popover-tooltip:popover-open");
   const palette = page.getByRole("dialog", { name: "Commands" });
   const searchHelp =
+    "Search indexed sessions, notes, added documents and logs.";
+  const paletteHelp =
     "Command search - open the searchable list of actions and navigation.";
   const assertPaletteShortcut = async (key: string) => {
     await expect(palette).toBeVisible();
@@ -74,15 +73,11 @@ test("visual.tooltips-cover-visible-actions", {
     const kbd = row.locator("kbd");
     await expect(kbd).toBeVisible();
     await expect(kbd).toHaveText(key);
-    const description = `${searchHelp} (${await kbd.innerText()})`;
-    await expect(search).toHaveAttribute("aria-description", description);
-    await expect(row).toHaveAccessibleDescription(description);
+    await expect(row).toHaveAccessibleDescription(`${paletteHelp} (${key})`);
   };
-  await expect(search).toHaveAccessibleDescription(`${searchHelp} (Ctrl+K)`);
+  await expect(search).toHaveAccessibleDescription(searchHelp);
   await search.hover();
-  await expect(popup).toHaveText(
-    await search.getAttribute("aria-description") ?? "",
-  );
+  await expect(popup).toHaveText(searchHelp);
   const [tip, button] = await Promise.all([
     popup.boundingBox(),
     search.boundingBox(),
@@ -97,7 +92,7 @@ test("visual.tooltips-cover-visible-actions", {
   await page.mouse.move(2, 2);
   await page.keyboard.press("Tab");
   await search.focus();
-  await expect(popup).toHaveText(/Command search - open the searchable list/);
+  await expect(popup).toHaveText(searchHelp);
   await page.keyboard.press("Escape");
   await expect(popup).toHaveCount(0);
   await expect(search).toBeFocused();
@@ -129,7 +124,7 @@ test("visual.tooltips-cover-visible-actions", {
     key: "keymap",
     value: { "palette.open": "Ctrl+j" },
   });
-  await expect(search).toHaveAccessibleDescription(`${searchHelp} (Ctrl+J)`);
+  await expect(search).toHaveAccessibleDescription(searchHelp);
   await page.keyboard.press("Control+j");
   await assertPaletteShortcut("Ctrl+J");
   await assertHelp(page, "remapped palette");

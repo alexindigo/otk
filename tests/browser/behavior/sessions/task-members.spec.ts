@@ -349,8 +349,7 @@ test(
       "aria-current",
       "page",
     );
-    await page.getByRole("button", { name: "Search commands", exact: true })
-      .click();
+    await page.keyboard.press("Control+k");
     await page.locator("input[name=command-search]").fill("New session");
     await page.locator('[data-command="session.new"]').click();
     await expect(page).toHaveURL(/#project\/.+\/new\/.+/);

@@ -78,6 +78,32 @@ async function openKnowledge(page: Page) {
   return dialog;
 }
 
+test("rag.sidebar-search-focuses-its-field-and-ctrl-k-opens-commands", {
+  tag: ["@rag", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  await page.goto(state.url);
+  const sidebarSearch = page.locator(".otk-inbox-search");
+  await expect(sidebarSearch)
+    .toHaveAccessibleName("Search sessions & knowledge");
+  await sidebarSearch.click();
+
+  const search = page.getByRole("dialog", {
+    name: "Search sessions & knowledge",
+    exact: true,
+  });
+  await expect(search).toBeVisible();
+  await expect(search.getByRole("searchbox", {
+    name: "Search sessions and knowledge",
+    exact: true,
+  })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(search).toBeHidden();
+
+  await page.keyboard.press("Control+k");
+  await expect(page.getByRole("dialog", { name: "Commands", exact: true }))
+    .toBeVisible();
+});
+
 test("rag.search-groups-pages-reads-and-opens-verified-session", {
   tag: ["@rag", "@isolated"],
 }, async ({ isolatedState: state, page }) => {

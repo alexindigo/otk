@@ -48,8 +48,7 @@ export function ctaControl(page: Page, scene: CtaScene) {
 }
 
 async function openCommand(page: Page, command: string) {
-  await page.getByRole("button", { name: "Search commands", exact: true })
-    .click();
+  await page.keyboard.press("Control+k");
   await page.locator("input[name=command-search]").fill(command);
   await paletteCommand(page, command).click();
 }
@@ -210,8 +209,7 @@ export async function openCtaScene(
           .click();
         break;
       case "cta-save-theme":
-        await page.getByRole("button", { name: "Search commands", exact: true })
-          .click();
+        await page.keyboard.press("Control+k");
         await page.locator("input[name=command-search]").fill("Choose theme");
         await page.locator('[data-command="theme.open"]').click();
         break;

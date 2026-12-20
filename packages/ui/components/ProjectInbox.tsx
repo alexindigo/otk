@@ -1621,9 +1621,9 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
             <button
               type="button"
               class="otk-inbox-search"
-              aria-label="Search commands"
-              {...tooltip(hints.tooltip("palette.open"))}
-              onClick={() => void commands.run("palette.open")}
+              aria-label="Search sessions & knowledge"
+              {...tooltip(hints.tooltip("search.open"))}
+              onClick={() => void commands.run("search.open")}
             >
               <ControlIcon>
                 <SearchIcon class="otk-inbox-search-icon" />

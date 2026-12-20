@@ -97,10 +97,7 @@ for (
           );
           break;
         case "palette":
-          await page.getByRole("button", {
-            name: "Search commands",
-            exact: true,
-          }).click();
+          await page.keyboard.press("Control+k");
           await page.locator("input[name=command-search]").fill("Fork session");
           await page.locator('[data-command="session.fork"]').click();
           break;
