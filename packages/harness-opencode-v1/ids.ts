@@ -2,16 +2,19 @@
 import { isSessionID } from "@otk/protocol";
 import { HarnessError } from "@otk/harness";
 
-const owns = (id: string): boolean =>
-  isSessionID(id) && id.startsWith("opcv1-");
+const code = "opcv1";
+const prefix = `${code}-`;
+const owns = (id: string): boolean => isSessionID(id) && id.startsWith(prefix);
 
 /** The only opencode-v1 session codec. Legacy conversion is upgrade-only. */
 export const opencodeV1SessionID: {
+  readonly code: string;
   owns(otk: string): boolean;
   encode(native: string): string;
   decode(otk: string): string;
   legacy(value: string): string;
 } = {
+  code,
   owns,
   encode(native: string): string {
     if (
@@ -23,13 +26,13 @@ export const opencodeV1SessionID: {
         "Expected a native opencode-v1 session ID",
       );
     }
-    return `opcv1-${native}`;
+    return `${prefix}${native}`;
   },
   decode(otk: string): string {
     if (!owns(otk)) {
       throw new HarnessError("params", "Expected an opencode-v1 session ID");
     }
-    return otk.slice(6);
+    return otk.slice(prefix.length);
   },
   legacy(value: string): string {
     if (isSessionID(value)) return value;

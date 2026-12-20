@@ -16,7 +16,7 @@ import {
   startApplication,
 } from "./application.ts";
 import { registration as containerAdapter } from "@otk/harness-antigravity-acp";
-import type { EnvironmentView, InstanceID } from "@otk/contract";
+import type { EnvironmentView, InstanceID, SessionCodes } from "@otk/contract";
 import { hostEnvironmentFiles } from "./core/files/environment.ts";
 import { hostContractAdapter } from "./core/reports/host.ts";
 import { hostedAdmission } from "./core/reports/admission.ts";
@@ -81,6 +81,8 @@ import {
   signingProcessOwner,
   signingWrapperVersion,
 } from "@otk/signing";
+import { AgoraRagAdapter } from "@otk/rag-agora";
+import { resolveRagSession } from "./core/features/rag.ts";
 import {
   describeContainer,
   describeInstance,
@@ -121,6 +123,21 @@ export function config(): ServiceConfig {
     overlayPath: fromFileUrl(new URL("./config/otk.toml", import.meta.url)),
     env: Deno.env.toObject(),
   });
+}
+
+export function configuredRag(
+  url: string,
+  diagnostic: DiagnosticSink,
+): AgoraRagAdapter | undefined {
+  if (!url.trim()) return;
+  try {
+    return new AgoraRagAdapter({ baseUrl: url.trim() });
+  } catch {
+    diagnostic(
+      "warn",
+      "Knowledge search is unconfigured: [rag] url (OTK_RAG_URL) must be an HTTP(S) base URL without credentials, query or fragment.",
+    );
+  }
 }
 
 function programTemplate(entry: LoadedContainerTemplate): ProgramTemplate {
@@ -239,6 +256,12 @@ export async function start(
     },
   };
   phase?.("templates-loaded");
+  const ragSessionCodes = new Set<string>();
+  function collectSessionCodes({ mint, accept }: SessionCodes): void {
+    ragSessionCodes.add(mint);
+    for (const code of accept) ragSessionCodes.add(code);
+  }
+  collectSessionCodes(containerAdapter.sessionCodes);
   const selected = await selectHarness(cfg.harness, env, signal);
   phase?.("harness-selected");
   const instance = describeInstance(cfg, selected, env);
@@ -508,6 +531,7 @@ export async function start(
         },
         descriptorPhase(instance.id),
       );
+      collectSessionCodes(registration.sessionCodes);
       // This path is the native instance's registered host-side database,
       // including for a container whose data directory is mounted here.
       function nativeEnvironment(): EnvironmentView | undefined {
@@ -592,6 +616,8 @@ export async function start(
   }
   const upgrades = instance.kind === "opencode-v1"
     ? (() => {
+      const { code, legacy } = opencodeV1SessionID;
+      ragSessionCodes.add(code);
       const digest = new InstanceDigest(
         instance,
         {
@@ -628,7 +654,7 @@ export async function start(
         true,
         transcript,
       );
-      return [createOpencodeV1Upgrade(opencodeV1SessionID.legacy)];
+      return [createOpencodeV1Upgrade(legacy)];
     })()
     : (() => {
       const { digest, attach, transcript } = v2(instance);
@@ -742,6 +768,9 @@ export async function start(
       diagnostic,
       signal,
       phase,
+      ragAdapter: configuredRag(cfg.rag.url, diagnostic),
+      ragSessionResolver: (owners) => (nativeID) =>
+        resolveRagSession(nativeID, ragSessionCodes, owners),
       async signingBroker(broker) {
         signing = broker;
         signingUid = await signingProcessOwner(cfg.state.path);

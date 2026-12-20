@@ -1034,6 +1034,7 @@ Deno.test("final application entries compose public kit modules and keep reflect
       "@otk/containers",
       "@otk/protocol",
       "@otk/signing", // Main injects the signing port; Docker has no signing-package edge.
+      "@otk/rag-agora",
     ],
   );
   assertEquals(imports(await read("web/src/features.ts")), ["@otk/ui"]);

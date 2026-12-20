@@ -63,6 +63,7 @@ import { cfg, fixture } from "./support.ts";
 import { registerTerminals } from "../../../core/features/terminals.ts";
 import { TerminalHost } from "../../../core/terminals/host.ts";
 import { registerTaskImages } from "../../../core/features/task-images.ts";
+import { registerRag } from "../../../core/features/rag.ts";
 import { SigningPeers } from "../../../core/peers/pool.ts";
 import { WebSocketPeerTransport } from "../../../core/peers/websocket.ts";
 import {
@@ -458,6 +459,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     }),
   );
   registerTaskImages(rpc);
+  registerRag(rpc, undefined);
   const rows = [
     "storage.reconcile",
     "tasks.create",
@@ -591,6 +593,10 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "file.stat",
     "file.preview",
     "file.images",
+    "rag.status",
+    "rag.search",
+    "rag.read",
+    "rag.ask",
   ];
   // These are speculative/acquisition-only, not the result of a user control.
   const background = new Set([
@@ -648,9 +654,14 @@ test("the shipped registry inventory matches all feature conformance rows and ev
           : policy.kind,
         method,
       );
+      if (method.startsWith("rag.")) {
+        assertEquals(descriptions.get(method)?.presentation, "feature-owned");
+        assertEquals(descriptions.get(method)?.privatePayload, true);
+        assertEquals(policy.receipt(undefined), undefined);
+      }
     }
     assertEquals(counts, {
-      read: 55,
+      read: 59,
       native: 33,
       local: 39,
       "prepared-local": 13,

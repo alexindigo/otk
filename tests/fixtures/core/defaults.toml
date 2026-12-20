@@ -21,6 +21,9 @@ busyms = 5000
 [adapters]
 disabled = []
 
+[rag]
+url = ""
+
 [harness]
 type = "test"
 url = "http://127.0.0.1:4097"

@@ -76,6 +76,7 @@ import { registerDigests } from "./core/features/digests.ts";
 import { NavigationDefault } from "./core/features/navigation-default.ts";
 import { registerProjectEdit } from "./core/features/project-edit.ts";
 import { registerProviders } from "./core/features/providers.ts";
+import { registerRag } from "./core/features/rag.ts";
 import { registerSavedBranches } from "./core/features/saved-branches.ts";
 import {
   createCatalogCodecs,
@@ -159,6 +160,10 @@ export async function startApplication(
     bindPlaceEpochs?: (epochs: PlaceEpochsStore) => void;
     phase?: StartupPhase;
     signingBroker?: (broker: SigningBroker) => Promise<void>;
+    ragAdapter?: Parameters<typeof registerRag>[1];
+    ragSessionResolver?: (
+      owners: Pick<OwnershipMap, "get">,
+    ) => Parameters<typeof registerRag>[2];
   } = {},
 ): Promise<CoreServer> {
   const diagnostic = options.diagnostic ?? diagnosticsLog(cfg.log.level);
@@ -265,6 +270,11 @@ export async function startApplication(
       store,
       digests.interactive,
       (id) => index.getMetadata(id),
+    );
+    registerRag(
+      rpc,
+      options.ragAdapter,
+      options.ragSessionResolver?.(ownership),
     );
     const principal = () => cfg.auth.username.toLowerCase() || "local";
     const tasks = new Tasks(store);
