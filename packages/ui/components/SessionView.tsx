@@ -37,15 +37,13 @@ import {
   intervalRecordCategory,
   projectIntervalStops,
   turnPathRowConnectionsByKey,
-  type TurnPathStop,
 } from "./turn-path.ts";
 import {
-  isFoldableIntervalRow,
-  projectSilentTurnFolds,
+  overlayTurnPathCollapse,
   resolveTranscriptAnchor,
   silentTurnFoldRowKeys,
-  silentTurnOwnUsage,
-} from "./turn-path-collapse.ts";
+  visibleTurnPathKeys,
+} from "@otk/client";
 import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
 import {
@@ -82,7 +80,6 @@ import { reportAction } from "../features/content-target.ts";
 import type { WorkSessionActions } from "../features/work-ports.ts";
 import SessionError from "./SessionError.tsx";
 import {
-  type ActivityGroup as RecordGroup,
   createRevertRecordProjection,
   createTranscriptInteraction,
   createTranscriptProjection,
@@ -98,7 +95,6 @@ import {
   type TranscriptOwner,
   type TranscriptPresence,
   type TranscriptReply,
-  unseenSessionFinish,
 } from "@otk/client";
 import {
   followViewport,
@@ -409,42 +405,30 @@ export default function SessionView(props: {
     };
   };
   const gapKey = (key: string) => gaps().has(key);
-  function sessionUnseen() {
-    const entities = sessionPorts.entities?.();
-    return !!(entities &&
-      unseenSessionFinish(entities, sessionPorts.sessionID()));
-  }
-  const silentTurns = createMemo(() =>
-    projectSilentTurnFolds({
-      keys: renderableRows().keys,
-      groups: recordGroups().groups,
-      replies: projection().repliesByID,
-      work: replyWork,
-      usage: silentTurnOwnUsage,
-      recovery: (reply) => !!recovery(reply),
+  const turnPathCollapse = createMemo(() => {
+    const state = liveState();
+    const staged = revertKey();
+    return overlayTurnPathCollapse(projection().turnPathCollapse, {
+      recovery: state?.content.recovering?.length || state?.recovering.length
+        ? (reply) => !!recovery(reply)
+        : undefined,
       confirmationID: props.rollback
         ? props.presentation.confirmationMessageID()
         : undefined,
       progressID: progressRecord(),
-      revertKey: revertKey(),
-      sessionUnseen: sessionUnseen(),
-    })
-  );
+      revertKey: staged,
+      revertKeys: staged ? recordGroups().keys : undefined,
+    });
+  });
   const displayKeys = createMemo((before?: readonly string[]) =>
-    reconcileKeyed(before, silentTurns().keys, (key) => key)
+    reconcileKeyed(
+      before,
+      visibleTurnPathKeys(turnPathCollapse(), renderableRows().keys),
+      (key) => key,
+    )
   );
-  function compactInterval(
-    key: string,
-    group: RecordGroup,
-    stops: readonly TurnPathStop[],
-  ) {
-    return stops.filter((stop) => !stop.completion).length >= 2 &&
-      !sessionUnseen() &&
-      !silentTurns().members.has(key) &&
-      isFoldableIntervalRow(group, projection().repliesByID, stops);
-  }
   function rowConnections(key: string) {
-    const member = silentTurns().members.get(key);
+    const member = turnPathCollapse().members.get(key);
     const links = turnPathRowConnectionsByKey({
       keys: member ? renderableRows().keys : displayKeys(),
       rowKey: key,
@@ -470,7 +454,7 @@ export default function SessionView(props: {
     // Rebind the native pins before releasing the previous membership.
     function messageIDs() {
       return keys.flatMap((key) => {
-        const fold = silentTurns().folds.get(key);
+        const fold = turnPathCollapse().folds.get(key);
         return (fold ? silentTurnFoldRowKeys(fold) : [key])
           .flatMap(rowMessageIDs);
       });
@@ -641,7 +625,7 @@ export default function SessionView(props: {
                     spineActive={stops().length > 0}
                     spine={() => (
                       <Show
-                        when={compactInterval(key, group(), stops())}
+                        when={turnPathCollapse().compactedIntervals.has(key)}
                         fallback={intervalRows(() => links().connectAbove)}
                       >
                         <TurnPathStepFold
@@ -716,10 +700,11 @@ export default function SessionView(props: {
       return renderGroup(rowKey, renderReply);
     }
     return (
-      <Show when={silentTurns().folds.get(key)} fallback={renderRow(key)}>
+      <Show when={turnPathCollapse().folds.get(key)} fallback={renderRow(key)}>
         {(fold) => {
           onCleanup(pinRows([key]));
-          const links = createMemo(() => rowConnections(key), {
+          const links = createMemo(() =>
+            rowConnections(key), {
             equals: equalTurnPathConnections,
           });
           return (
@@ -889,9 +874,10 @@ export default function SessionView(props: {
   };
   const { commands } = commandPorts;
   function workTarget(turn: string, run?: string) {
-    return props.sidecarId && props.info?.id
+    const sessionID = sessionPorts.sessionID() || props.info?.id;
+    return props.sidecarId && sessionID
       ? workOpenTarget(
-        { sidecarId: props.sidecarId, sessionID: props.info.id },
+        { sidecarId: props.sidecarId, sessionID },
         turn,
         run,
       )
@@ -950,7 +936,7 @@ export default function SessionView(props: {
           footerCompletion(interval.completionOf)?.key === recordOwner
         ? interval.completionOf
         : undefined;
-      const folded = silentTurns().members.get(
+      const folded = turnPathCollapse().members.get(
         completionOf ?? recordOwner ?? key,
       );
       if (folded) {
@@ -977,14 +963,16 @@ export default function SessionView(props: {
       }
       let intervalStop: string | undefined;
       if (interval && !completionOf) {
-        const stops = projectIntervalStops(
+        projectIntervalStops(
           interval,
           projection().repliesByID,
           (member, stop) => {
             if (member === key) intervalStop = stop;
           },
         );
-        if (intervalStop && compactInterval(recordOwner, interval, stops)) {
+        if (
+          intervalStop && turnPathCollapse().compactedIntervals.has(recordOwner)
+        ) {
           interaction.disclosures.reveal("turnPathTurn", [
             interaction.identify(interval.key),
           ]);
@@ -1132,7 +1120,7 @@ export default function SessionView(props: {
       const storedAnchor = props.transcript?.interaction.anchor();
       const anchor = storedAnchor && {
         ...storedAnchor,
-        key: silentTurns().members.get(storedAnchor.key)?.fold.key ??
+        key: turnPathCollapse().members.get(storedAnchor.key)?.fold.key ??
           storedAnchor.key,
       };
       const retained = anchor && !gapKey(anchor.key) &&
@@ -1422,7 +1410,7 @@ export default function SessionView(props: {
                                           props.transcript?.interaction.anchor(
                                             resolveTranscriptAnchor(
                                               position.anchor,
-                                              silentTurns().folds.get(
+                                              turnPathCollapse().folds.get(
                                                 position.anchor.key,
                                               ),
                                               rowMessageIDs,
@@ -1609,10 +1597,10 @@ export default function SessionView(props: {
                                                               .lastID}
                                                             pending={reply()
                                                               .pending}
-                                                            unseen={silentTurns()
-                                                              .unseenReplyKey ===
-                                                              reply().key}
-                                                            inSilentFold={silentTurns()
+                                                            settledSteps={turnPathCollapse()
+                                                              .settledReplies
+                                                              .has(reply().key)}
+                                                            inSilentFold={turnPathCollapse()
                                                               .members.has(key)}
                                                             completion={completionPort(
                                                               key,

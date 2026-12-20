@@ -105,6 +105,7 @@ export {
 } from "./preference-choices.ts";
 export { countLabel } from "./count.ts";
 export * from "./format.ts";
+export * from "./blocks-text.ts";
 export * from "./progress.ts";
 export * from "./paths.ts";
 export * from "./project-navigation.ts";
@@ -141,6 +142,8 @@ export {
 } from "./transcript.ts";
 export * from "./transcripts.ts";
 export * from "./transcript-projection.ts";
+export * from "./turn-path.ts";
+export * from "./turn-path-collapse.ts";
 export * from "./question-transcript.ts";
 export * from "./activity-spans.ts";
 export * from "./boundaries.ts";

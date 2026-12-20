@@ -1,0 +1,925 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import type {
+  Activity,
+  ExternalPart,
+  NativeSource,
+  Part,
+  SkillCall,
+} from "@otk/protocol";
+import type { ActionControl } from "./commands.ts";
+import type { ActivityGroup } from "./activity-spans.ts";
+import { elapsed, metaList } from "./format.ts";
+import { passiveRecord, workLogBookkeeping } from "./record-folds.ts";
+import type { TranscriptReply } from "./transcript-projection.ts";
+import { blocksText } from "./blocks-text.ts";
+
+interface WorkRun {
+  key: string;
+  lane: "thinking" | "action" | "delegation";
+  label: string;
+  partIDs: readonly string[];
+  start?: number;
+  end?: number;
+  failed: boolean;
+  failureReason?: string;
+  repeatedFailure?: { readonly caption: string };
+  child?: string;
+  agent?: string;
+}
+
+export type TurnPathKind =
+  | "reply"
+  | "tool"
+  | "skill"
+  | "permission-allowed"
+  | "permission-rejected"
+  | "permission-pending"
+  | "error"
+  | "finish"
+  | "event"
+  | "end";
+
+export interface TurnPathSkill {
+  name: string;
+  text: string;
+  directory?: string;
+  paths?: string[];
+  status: SkillCall["status"];
+}
+
+export interface TurnPathStop {
+  id: string;
+  kind: TurnPathKind;
+  /** Short human-readable label rendered on chips or accessible names. */
+  label: string;
+  /** Hover / focus preview text shown through OTK's shared TooltipHost. */
+  preview: string;
+  /** Optional detail unfolded inline below a chip. */
+  detail?: string;
+  /** Native facts for the existing record detail and source renderers. */
+  records?: readonly TurnPathRecord[];
+  memberIDs?: readonly string[];
+  /** Mixed intervals retain footer evidence without counting it as a step. */
+  completion?: boolean;
+  /** Underlying WorkRun key for action/delegation stops. */
+  runKey?: string;
+  /** Child session link for milestone stops when available. */
+  childSessionID?: string;
+  /** Skill payload for dedicated `"skill"` stops. */
+  skill?: TurnPathSkill;
+  /** Skill payloads in chronological order for a coalesced `"skill"` stop. */
+  skills?: readonly TurnPathSkill[];
+  /** Real start timestamp (epoch ms) when known. */
+  startedAt?: number;
+  /** Real elapsed duration in ms when known. */
+  durationMs?: number;
+}
+
+export interface TurnPathRecord {
+  messageID: string;
+  time: number;
+  part: Part;
+}
+
+export interface ReplyTurnPath {
+  before: TurnPathStop[];
+  reply: TurnPathStop;
+  after: TurnPathStop[];
+  end?: TurnPathStop;
+}
+
+function capitalize(value: string): string {
+  return value ? value[0].toUpperCase() + value.slice(1) : value;
+}
+
+function runDuration(run: Pick<WorkRun, "start" | "end">): number | undefined {
+  return run.start !== undefined && run.end !== undefined
+    ? Math.max(0, run.end - run.start)
+    : undefined;
+}
+
+function timingFields(
+  startedAt?: number,
+  durationMs?: number,
+): Pick<TurnPathStop, "startedAt" | "durationMs"> {
+  return {
+    ...(startedAt !== undefined && Number.isFinite(startedAt)
+      ? { startedAt }
+      : {}),
+    ...(durationMs !== undefined && Number.isFinite(durationMs) &&
+        durationMs >= 0
+      ? { durationMs }
+      : {}),
+  };
+}
+
+/** Format plain left-of-dot hover timing readout (`<start time> · <duration>`)
+ * using OTK's shared Clock formatter, elapsed duration owner, and metaList. */
+export function formatTurnPathTiming(
+  startedAt: number | undefined,
+  durationMs: number | undefined,
+  formatClock?: (at: number) => string,
+): string | undefined {
+  const start = startedAt !== undefined && Number.isFinite(startedAt) &&
+      formatClock
+    ? formatClock(startedAt)
+    : undefined;
+  const duration = durationMs !== undefined && Number.isFinite(durationMs) &&
+      durationMs >= 0
+    ? elapsed(durationMs).text
+    : undefined;
+  const text = metaList([start, duration]);
+  return text || undefined;
+}
+
+function partOrdinals(
+  segments: readonly TranscriptReply["segments"][number][],
+): {
+  ordinals: Map<string, number>;
+  partsByID: Map<string, Part>;
+  firstProse: number;
+} {
+  const ordinals = new Map<string, number>();
+  const partsByID = new Map<string, Part>();
+  let index = 0;
+  let firstProse = Infinity;
+  for (const segment of segments) {
+    for (const part of segment.parts) {
+      ordinals.set(part.id, index);
+      partsByID.set(part.id, part);
+      if (part.kind === "text" && firstProse === Infinity) {
+        firstProse = index;
+      }
+      index++;
+    }
+  }
+  return { ordinals, partsByID, firstProse };
+}
+
+function runPosition(
+  run: WorkRun,
+  ordinals: ReadonlyMap<string, number>,
+): number {
+  let first = Infinity;
+  for (const id of run.partIDs) {
+    const pos = ordinals.get(id);
+    if (pos !== undefined && pos < first) first = pos;
+  }
+  return first;
+}
+
+/** Quiet fallback message when a skill call has not returned text yet or is empty. */
+export function skillEmptyMessage(status: TurnPathSkill["status"]): string {
+  return status === "pending" || status === "running"
+    ? "Skill content is still loading."
+    : "No skill content returned.";
+}
+
+/** Extract the skill payload when a non-failed single-part WorkRun is a `skill` tool call. */
+export function skillStopPayload(
+  run: WorkRun,
+  partsByID?: ReadonlyMap<string, Part>,
+): TurnPathSkill | undefined {
+  if (run.failed || run.partIDs.length !== 1 || !partsByID) return undefined;
+  const part = partsByID.get(run.partIDs[0]);
+  if (part?.kind !== "tool" || part.call.tool !== "skill") return undefined;
+  const call = part.call;
+  const name = call.name.trim() || run.label.trim() || "skill";
+  const content = call.outputContent;
+  if (content?.kind === "skill") {
+    return {
+      name,
+      text: content.text || call.output || "",
+      ...(content.directory ? { directory: content.directory } : {}),
+      ...(content.paths.length ? { paths: content.paths } : {}),
+      status: call.status,
+    };
+  }
+  const text = content?.kind === "text"
+    ? (content.text || call.output || "")
+    : (call.output ?? "");
+  return {
+    name,
+    text,
+    status: call.status,
+  };
+}
+
+/** Convert non-thinking WorkRuns into concise Variant C tool/delegation/skill stops. */
+export function turnPathRunStop(
+  ownerID: string,
+  run: WorkRun,
+  partsByID?: ReadonlyMap<string, Part>,
+): TurnPathStop {
+  const skill = skillStopPayload(run, partsByID);
+  if (skill) {
+    return {
+      id: `${ownerID}:run:${run.key}`,
+      kind: "skill",
+      label: skill.name,
+      preview: `Load skill ${skill.name}`,
+      runKey: run.key,
+      skill,
+      ...timingFields(run.start, runDuration(run)),
+    };
+  }
+  const agent = run.agent ? capitalize(run.agent) : undefined;
+  const label = run.label.trim() || (agent ?? "Action");
+  const detail = agent && !label.toLowerCase().startsWith(agent.toLowerCase())
+    ? `${agent} - ${label}`
+    : label;
+  const countSuffix = run.partIDs.length > 1 ? ` (${run.partIDs.length})` : "";
+  const chipLabel = `${label}${countSuffix}`;
+  return {
+    id: `${ownerID}:run:${run.key}`,
+    kind: "tool",
+    label: chipLabel,
+    preview: `${detail}${countSuffix}`,
+    detail: run.failureReason
+      ? `${detail} - ${run.failureReason}`
+      : `${detail}${countSuffix}`,
+    runKey: run.key,
+    childSessionID: run.child,
+    ...timingFields(run.start, runDuration(run)),
+  };
+}
+
+/** Convert a failed WorkRun into a red error stop aligned onto the spine. */
+export function turnPathErrorStop(
+  ownerID: string,
+  run: WorkRun,
+): TurnPathStop {
+  const label = run.repeatedFailure?.caption ?? (run.label.trim() || "Action");
+  const detail = run.failureReason ? `${label} - ${run.failureReason}` : label;
+  return {
+    id: `${ownerID}:error:${run.key}`,
+    kind: "error",
+    label,
+    preview: detail,
+    detail,
+    runKey: run.key,
+    childSessionID: run.child,
+    ...timingFields(run.start, runDuration(run)),
+  };
+}
+
+/** Coalesce a run of skill loads without crossing any other spine stop. */
+export function coalesceSkillStops(
+  stops: readonly TurnPathStop[],
+): TurnPathStop[] {
+  const result: TurnPathStop[] = [];
+  for (let start = 0; start < stops.length;) {
+    const first = stops[start];
+    let end = start + 1;
+    if (first.kind === "skill") {
+      while (stops[end]?.kind === "skill") end++;
+    }
+    if (end === start + 1) result.push(first);
+    else {
+      const run = stops.slice(start, end);
+      const skills = run.flatMap((stop) =>
+        stop.skills ?? (stop.skill ? [stop.skill] : [])
+      );
+      const label = skills.map(({ name }) => name).join(", ");
+      const startedAt = run.reduce(
+        (earliest, stop) => Math.min(earliest, stop.startedAt ?? Infinity),
+        Infinity,
+      );
+      const durationMs = run.every((stop) => stop.durationMs !== undefined)
+        ? run.reduce((total, stop) => total + (stop.durationMs ?? 0), 0)
+        : undefined;
+      result.push({
+        id: first.id,
+        kind: "skill",
+        skills,
+        label,
+        preview: `Load skills ${label}`,
+        ...timingFields(startedAt, durationMs),
+      });
+    }
+    start = end;
+  }
+  return result;
+}
+
+/** Project one assistant reply's chronological Variant C spine stops from its
+ * segments and prepared WorkRuns (single source of truth). */
+export function projectReplyTurnPath(input: {
+  ownerID: string;
+  segments: readonly TranscriptReply["segments"][number][];
+  runs?: readonly WorkRun[];
+  showWorkStrip?: boolean;
+  workSummary?: string;
+  workActionText?: string;
+  replyPreview?: string;
+  replyStartedAt?: number;
+  replyDurationMs?: number;
+}): ReplyTurnPath {
+  const { ordinals, partsByID, firstProse } = partOrdinals(input.segments);
+  const before: TurnPathStop[] = [];
+  const after: TurnPathStop[] = [];
+  for (const run of input.runs ?? []) {
+    if (run.lane === "thinking" || run.failed) continue;
+    const stop = turnPathRunStop(input.ownerID, run, partsByID);
+    if (runPosition(run, ordinals) < firstProse) before.push(stop);
+    else after.push(stop);
+  }
+  const snippet = input.replyPreview?.trim().split(/\r?\n/)[0]?.slice(0, 120);
+  const replyTiming = timingFields(input.replyStartedAt, input.replyDurationMs);
+  const reply: TurnPathStop = {
+    id: `${input.ownerID}:reply`,
+    kind: "reply",
+    label: "Reply",
+    preview: snippet ? `Reply - ${snippet}` : "Assistant reply",
+    ...replyTiming,
+  };
+  const workDetail = input.workSummary?.trim() ||
+    (input.workActionText
+      ? `Work log - ${input.workActionText}`
+      : "Open turn work log");
+  const end: TurnPathStop | undefined = input.showWorkStrip
+    ? {
+      id: `${input.ownerID}:end`,
+      kind: "end",
+      label: "Work log",
+      preview: `Turn path - ${workDetail}`,
+      ...replyTiming,
+    }
+    : undefined;
+  return {
+    before: coalesceSkillStops(before),
+    reply,
+    after: coalesceSkillStops(after),
+    end,
+  };
+}
+
+function singleExternalPart(
+  reply: TranscriptReply | undefined,
+): ExternalPart | undefined {
+  const part: Part | undefined = reply?.message.parts[0];
+  return reply?.message.parts.length === 1 && part?.kind === "external"
+    ? part
+    : undefined;
+}
+
+export interface PermissionStopEntry {
+  activity: Activity;
+  source?: NativeSource;
+  created?: number;
+}
+
+function objectRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function collectStringList(value: unknown, into: string[]): void {
+  if (!Array.isArray(value)) return;
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (trimmed && !into.includes(trimmed)) into.push(trimmed);
+  }
+}
+
+function collectParamTargets(value: string, into: string[]): void {
+  const trimmed = value.trim();
+  if (!trimmed) return;
+  if (trimmed.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        collectStringList(parsed, into);
+        return;
+      }
+    } catch {
+      // Fall through to comma-separated target parsing.
+    }
+  }
+  for (const item of trimmed.split(/,\s*/)) {
+    const clean = item.trim();
+    if (clean && !into.includes(clean)) into.push(clean);
+  }
+}
+
+function parseSourceRecord(
+  source: NativeSource | undefined,
+): Record<string, unknown> | undefined {
+  for (const raw of [source?.payload, source?.preview]) {
+    if (!raw) continue;
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{")) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Ignore non-JSON or truncated previews.
+    }
+  }
+  return undefined;
+}
+
+/** Extract unique granted target/pattern strings from a permission activity's
+ * parameters or, for historical records, its retained native source payload. */
+export function permissionStopTargets(
+  activity: Activity,
+  source?: NativeSource,
+): string[] {
+  const targets: string[] = [];
+  for (const param of activity.parameters ?? []) {
+    const key = param.key.toLowerCase();
+    if (key === "patterns" || key === "resources") {
+      collectParamTargets(param.value, targets);
+    }
+  }
+  if (targets.length) return targets;
+  const parsed = parseSourceRecord(source);
+  if (!parsed) return targets;
+  const request = objectRecord(parsed.request);
+  const eventData = objectRecord(objectRecord(parsed.event)?.data);
+  for (const holder of [request, parsed, eventData]) {
+    if (!holder) continue;
+    collectStringList(holder.patterns, targets);
+    collectStringList(holder.resources, targets);
+  }
+  return targets;
+}
+
+/** Build the unfolded inline detail text for one or more consecutive identical
+ * permission stops, preferring real granted targets/patterns plus actor/outcome
+ * metadata over repeating the pill's bare detail label. */
+export function permissionStopDetail(
+  entries: readonly PermissionStopEntry[],
+): string {
+  if (!entries.length) return "";
+  const first = entries[0].activity;
+  const kind = permissionStopKind(first);
+  const title = first.title.trim() || "Permission";
+  const detailText = first.detail?.trim();
+  const baseLabel = detailText ? metaList([title, detailText]) : title;
+
+  const targets: string[] = [];
+  const actors: string[] = [];
+  const outcomes: string[] = [];
+  const extraParams: string[] = [];
+  const pushUnique = (list: string[], value: string | undefined) => {
+    const clean = value?.trim();
+    if (clean && !list.includes(clean)) list.push(clean);
+  };
+
+  for (const entry of entries) {
+    for (const target of permissionStopTargets(entry.activity, entry.source)) {
+      pushUnique(targets, target);
+    }
+    let sawActor = false;
+    let sawOutcome = false;
+    for (const param of entry.activity.parameters ?? []) {
+      const key = param.key.toLowerCase();
+      if (key === "patterns" || key === "resources" || key === "requestid") {
+        continue;
+      }
+      if (key === "actor") {
+        sawActor = true;
+        pushUnique(actors, param.value);
+      } else if (key === "outcome") {
+        sawOutcome = true;
+        pushUnique(outcomes, param.value);
+      } else {
+        const clean = param.value.trim();
+        if (clean) pushUnique(extraParams, `${param.label}: ${clean}`);
+      }
+    }
+    if (!sawActor || !sawOutcome) {
+      const parsed = parseSourceRecord(entry.source);
+      const event = objectRecord(parsed?.event);
+      const eventData = objectRecord(event?.data);
+      const eventMeta = objectRecord(event?.metadata);
+      if (!sawActor) {
+        const actor = typeof eventData?.actor === "string"
+          ? eventData.actor
+          : typeof eventMeta?.actor === "string"
+          ? eventMeta.actor
+          : undefined;
+        pushUnique(actors, actor);
+      }
+      if (!sawOutcome) {
+        const reply = typeof eventData?.reply === "string"
+          ? eventData.reply
+          : undefined;
+        pushUnique(outcomes, reply);
+      }
+    }
+  }
+
+  const countNoun = kind === "permission-rejected"
+    ? "rejections"
+    : kind === "permission-pending"
+    ? "pending"
+    : "grants";
+  const countPrefix = entries.length > 1
+    ? `${entries.length} ${countNoun}`
+    : undefined;
+
+  const facts: string[] = [];
+  if (targets.length) facts.push(targets.join(", "));
+  if (extraParams.length) facts.push(extraParams.join(", "));
+  if (actors.length) facts.push(`actor: ${actors.join(", ")}`);
+  if (outcomes.length) facts.push(`outcome: ${outcomes.join(", ")}`);
+
+  if (facts.length) {
+    return metaList([countPrefix, ...facts]);
+  }
+
+  const paramSummary = first.parameters?.length
+    ? first.parameters.map((p) => `${p.label}: ${p.value}`).join(", ")
+    : undefined;
+  const fallback = detailText || paramSummary || baseLabel;
+  return metaList([countPrefix, fallback]);
+}
+
+function permissionRunTiming(
+  entries: readonly PermissionStopEntry[],
+): Pick<TurnPathStop, "startedAt" | "durationMs"> {
+  const times = entries
+    .map((entry) => entry.created)
+    .filter((at): at is number => at !== undefined && Number.isFinite(at));
+  if (!times.length) return {};
+  const startedAt = times[0];
+  const last = times[times.length - 1];
+  const span = last - startedAt;
+  return timingFields(startedAt, span > 0 ? span : undefined);
+}
+
+/** Classify a permission Activity record into green allowed or red rejected/pending. */
+export function permissionStopKind(
+  activity: Activity,
+): "permission-allowed" | "permission-rejected" | "permission-pending" {
+  const key = (activity.state?.key ?? "").toLowerCase();
+  const title = activity.title.toLowerCase();
+  const outcome = activity.parameters?.find((p) => p.key === "outcome")?.value
+    ?.toLowerCase() ?? "";
+  if (
+    activity.tone === "error" ||
+    /reject|den(?:y|ied)|cancel/.test(key) ||
+    /reject|den(?:y|ied)|cancel/.test(title) ||
+    /reject|den(?:y|ied)|cancel/.test(outcome)
+  ) {
+    return "permission-rejected";
+  }
+  if (
+    activity.state?.facts && !activity.state.facts.terminal ||
+    /pend|wait|queue|ask/.test(key)
+  ) {
+    return "permission-pending";
+  }
+  return "permission-allowed";
+}
+
+function milestoneStop(
+  id: string,
+  activity: Activity,
+  created: number,
+  fallbackDetail?: string,
+): TurnPathStop {
+  const entity = activity.entity?.label?.trim();
+  const label = entity ? `${entity} ${activity.title}` : activity.title;
+  const detail = activity.detail?.trim() || fallbackDetail?.trim() || label;
+  return {
+    id,
+    kind: "finish",
+    label,
+    preview: detail !== label ? `${label} - ${detail}` : label,
+    detail,
+    childSessionID: activity.child?.sessionID ?? activity.entity?.sessionID,
+    ...timingFields(created),
+  };
+}
+
+/** Preserve group-supplied detail for a standalone completion milestone. */
+export function projectMilestoneStop(
+  group: ActivityGroup,
+  replies: Readonly<Record<string, TranscriptReply>>,
+): TurnPathStop | undefined {
+  if (!group.interval || group.silent || group.breakouts?.length) {
+    return undefined;
+  }
+  const visible = group.members.filter((id) => {
+    const part = replies[id]?.message.parts[0];
+    return !part || workLogBookkeeping(part) !== "completion";
+  });
+  if (visible.length !== 1) return undefined;
+  const reply = replies[visible[0]];
+  const activity = singleExternalPart(reply)?.activity;
+  const kind = activity?.summary?.kind;
+  if (
+    !activity || activity.tone === "error" ||
+    (kind !== "subagent" && kind !== "shell")
+  ) return undefined;
+  return milestoneStop(
+    group.key,
+    activity,
+    reply.message.time.created,
+    group.detail,
+  );
+}
+
+function contextPermissionEntry(
+  reply: TranscriptReply,
+): PermissionStopEntry | undefined {
+  for (const part of reply.message.parts) {
+    if (
+      part.kind !== "external" || part.activity?.summary?.kind !== "permission"
+    ) {
+      continue;
+    }
+    return {
+      activity: part.activity,
+      source: part.source ?? reply.message.source,
+      created: reply.message.time.created,
+    };
+  }
+}
+
+/** Project one admitted context member; unknown native content is still a stop. */
+export function projectContextRecordStop(
+  id: string,
+  reply: TranscriptReply,
+  groupKey: string,
+): TurnPathStop {
+  const { parts, time } = reply.message;
+  const external = parts.filter((part) => part.kind === "external");
+  const part = external.find((part) => part.failure) ??
+    external.find((part) => part.activity) ?? external[0];
+  const activity = part?.activity;
+  const kind = activity?.summary?.kind;
+  const timing = timingFields(time.created);
+  const stopID = `${groupKey}:${id}`;
+  const records = parts.map((part) => ({
+    messageID: id,
+    time: time.created,
+    part,
+  }));
+  if (kind === "permission" && !part?.failure && activity) {
+    const label = metaList([
+      activity.title.trim() || "Permission",
+      activity.detail?.trim(),
+    ]);
+    const decision = permissionStopKind(activity);
+    const detail = permissionStopDetail([{
+      activity,
+      source: part?.source ?? reply.message.source,
+      created: time.created,
+    }]);
+    return {
+      id: stopID,
+      kind: decision === "permission-allowed" && reply.pending
+        ? "permission-pending"
+        : decision,
+      label,
+      preview: detail !== label ? `${label} - ${detail}` : label,
+      detail,
+      records,
+      ...timing,
+    };
+  }
+  const error = !!(part?.failure || activity?.tone === "error" ||
+    kind === "subagent-failure" || kind === "error");
+  const active = reply.pending || activity?.state?.facts.active ||
+    activity?.state && activity.state.facts.terminal !== true;
+  if (
+    !error && !active && activity &&
+    (kind === "subagent" || kind === "shell" ||
+      activity.category === "delegation" && !!activity.child)
+  ) {
+    return { ...milestoneStop(stopID, activity, time.created), records };
+  }
+  if (!error && activity && kind === "skill") {
+    const name = activity.parameters?.find(({ key }) => key === "name")
+      ?.value.trim() ||
+      activity.title.replace(/^Skill\s+/i, "").trim() || "skill";
+    const skill: TurnPathSkill = {
+      name,
+      text: part?.source?.payload || blocksText(activity.body ?? []),
+      status: active ? "pending" : "completed",
+    };
+    return {
+      id: stopID,
+      kind: "skill",
+      label: name,
+      preview: `Load skill ${name}`,
+      skill,
+      ...timing,
+    };
+  }
+  const childSessionID = activity?.child?.sessionID ??
+    activity?.entity?.sessionID;
+  const first = parts[0];
+  const title = activity?.title.trim() || activity?.kindLabel.trim() ||
+    (first?.kind === "unknown" ? first.label : part?.name) || "Context";
+  const detail = part?.failure?.facts?.reason?.trim() ||
+    activity?.detail?.trim() ||
+    (first?.kind === "text" ? blocksText(first.blocks).trim() : undefined);
+  const firstLine = (detail || blocksText(activity?.body ?? []))
+    .split(/\r?\n/).find((line) => line.trim())?.trim();
+  const label = metaList([
+    activity?.entity?.label && error
+      ? `${activity.entity.label} ${title}`
+      : title,
+    firstLine !== title ? firstLine : undefined,
+  ]);
+  return {
+    id: stopID,
+    kind: error ? "error" : "event",
+    label,
+    preview: label,
+    detail,
+    records,
+    childSessionID,
+    ...timing,
+  };
+}
+
+function sameIntervalStop(previous: TurnPathStop, next: TurnPathStop): boolean {
+  if (previous.kind !== next.kind || previous.completion !== next.completion) {
+    return false;
+  }
+  return next.kind === "skill" ||
+    ((next.kind === "event" || next.kind.startsWith("permission-")) &&
+      previous.label === next.label &&
+      intervalRecordCategory(previous) === intervalRecordCategory(next));
+}
+
+export function intervalRecordCategory(
+  stop: TurnPathStop,
+): "stepMarkers" | "snapshots" | undefined {
+  const part = stop.records?.[0]?.part;
+  const activity = part?.kind === "external" ? part.activity : undefined;
+  return passiveRecord(activity) &&
+      (activity.category === "stepMarkers" || activity.category === "snapshots")
+    ? activity.category
+    : undefined;
+}
+
+/** Project all visible interval members in source order, including breakouts. */
+export function projectIntervalStops(
+  group: ActivityGroup,
+  replies: Readonly<Record<string, TranscriptReply>>,
+  onMember?: (key: string, stopID: string) => void,
+): TurnPathStop[] {
+  if (!group.interval || group.silent) return [];
+  const runs: { members: string[]; stops: TurnPathStop[] }[] = [];
+  for (const id of group.members) {
+    const reply = replies[id];
+    if (!reply) continue;
+    const part = reply.message.parts[0];
+    const stop = {
+      ...projectContextRecordStop(id, reply, group.key),
+      completion: !!part && workLogBookkeeping(part) === "completion",
+    };
+    const previous = runs.at(-1);
+    if (previous && sameIntervalStop(previous.stops[0], stop)) {
+      previous.members.push(id);
+      previous.stops.push(stop);
+    } else {
+      runs.push({ members: [id], stops: [stop] });
+    }
+  }
+  return runs.map(({ members, stops }) => {
+    const first = stops[0];
+    const id = runs.length === 1 ? group.key : first.id;
+    const identity = { id, memberIDs: members };
+    for (const member of members) onMember?.(member, id);
+    if (first.kind === "skill") {
+      return { ...coalesceSkillStops(stops)[0], ...identity };
+    }
+    if (stops.length === 1) {
+      const milestone = group.detail && first.kind === "finish"
+        ? projectMilestoneStop(group, replies)
+        : undefined;
+      return { ...first, ...milestone, ...identity };
+    }
+    const label = `${first.label} (${stops.length})`;
+    const records = stops.flatMap((stop) => stop.records ?? []);
+    if (first.kind === "event") {
+      const detail = [
+        ...new Set(stops.map((stop) => stop.detail).filter(Boolean)),
+      ]
+        .join("\n\n");
+      return {
+        ...first,
+        ...identity,
+        label,
+        preview: label,
+        detail,
+        records,
+      };
+    }
+    const entries = members.map((member) =>
+      contextPermissionEntry(replies[member])
+    )
+      .filter((entry) => entry !== undefined);
+    const detail = permissionStopDetail(entries);
+    return {
+      ...first,
+      ...identity,
+      label,
+      preview: detail !== label ? `${label} - ${detail}` : label,
+      detail,
+      records,
+      ...permissionRunTiming(entries),
+    };
+  });
+}
+
+/** Whether a top-level transcript row participates in the continuous spine rail. */
+export function isTurnPathChainRow(input: {
+  key: string;
+  isGap?: boolean;
+  isRevert?: boolean;
+  isBoundary?: boolean;
+  group?: ActivityGroup;
+  reply?: TranscriptReply;
+  replies: Readonly<Record<string, TranscriptReply>>;
+}): boolean {
+  if (input.isGap || input.isRevert || input.isBoundary) return false;
+  if (input.key.startsWith("silent-turns:")) return true;
+  if (input.group) {
+    return projectIntervalStops(input.group, input.replies).length > 0;
+  }
+  if (!input.reply) return false;
+  return input.reply.message.role === "assistant";
+}
+
+export interface TurnPathRowConnections {
+  connectAbove: boolean;
+  connectBelow: boolean;
+}
+
+/** Value equality for memoized row spine connections so unchanged booleans stay quiet. */
+export function equalTurnPathConnections(
+  a: TurnPathRowConnections,
+  b: TurnPathRowConnections,
+): boolean {
+  return a.connectAbove === b.connectAbove &&
+    a.connectBelow === b.connectBelow;
+}
+
+/** Stable ActionControl identity for TurnPath bead/link buttons. */
+export function turnPathStopAction(run: () => void): ActionControl {
+  return {
+    availability: () => ({ available: true }),
+    subscribe: () => () => {},
+    run: () => {
+      run();
+      return Promise.resolve({ kind: "shown" });
+    },
+  };
+}
+
+/** Compute whether a row connects to the continuous spine above and/or below. */
+export function turnPathRowConnections(
+  keys: readonly string[],
+  index: number,
+  isChainRow: (key: string) => boolean,
+): TurnPathRowConnections {
+  if (index < 0 || index >= keys.length || !isChainRow(keys[index])) {
+    return { connectAbove: false, connectBelow: false };
+  }
+  return {
+    connectAbove: index > 0 && isChainRow(keys[index - 1]),
+    connectBelow: index + 1 < keys.length && isChainRow(keys[index + 1]),
+  };
+}
+
+/** Compute whether a transcript row (identified by its row key in `keys`,
+ * distinct from `group.key` when they differ) connects to the continuous spine
+ * above and/or below. */
+export function turnPathRowConnectionsByKey(input: {
+  keys: readonly string[];
+  rowKey: string;
+  isGap?(key: string): boolean;
+  revertKey?: string;
+  boundaries?: { has(key: string): boolean };
+  groups: Readonly<Record<string, ActivityGroup>>;
+  replies: Readonly<Record<string, TranscriptReply>>;
+}): TurnPathRowConnections {
+  const index = input.keys.indexOf(input.rowKey);
+  return turnPathRowConnections(
+    input.keys,
+    index,
+    (candidate) =>
+      isTurnPathChainRow({
+        key: candidate,
+        isGap: input.isGap?.(candidate),
+        isRevert: candidate === input.revertKey,
+        isBoundary: input.boundaries?.has(candidate),
+        group: input.groups[candidate],
+        reply: input.replies[candidate],
+        replies: input.replies,
+      }),
+  );
+}

@@ -1,0 +1,15 @@
+{
+  "issue": "2.347",
+  "frames": {
+    "recovered-retry@600": {
+      "reply-footer": {
+        "expect": "The context fold shows the footsteps icon and the count 2 in place of the visible 2 steps label."
+      }
+    },
+    "recovered-retry@1280": {
+      "reply-footer": {
+        "expect": "The context fold shows the footsteps icon and the count 2 in place of the visible 2 steps label."
+      }
+    }
+  }
+}
