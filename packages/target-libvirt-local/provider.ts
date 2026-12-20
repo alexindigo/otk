@@ -45,6 +45,10 @@ import {
   validateStorageDir,
 } from "./config.ts";
 import {
+  discoverLibvirtPresets,
+  type LibvirtDiscoveryPorts,
+} from "./discover.ts";
+import {
   createHypervisorCommandRunner,
   createHypervisorVirshRunner,
   defaultLocalCommandRunner,
@@ -69,7 +73,7 @@ import {
   virshUndefineDomain,
 } from "./virsh.ts";
 
-export interface LibvirtProviderPorts {
+export interface LibvirtProviderPorts extends LibvirtDiscoveryPorts {
   readonly virsh?: VirshRunner;
   readonly ssh?: SshSpawner;
   readonly hypervisorSsh?: SshSpawner;
@@ -248,6 +252,7 @@ function parseDestroyMeta(
 export class LibvirtLocalProvider implements TargetProvider {
   readonly kind = "libvirt-local";
   readonly descriptor = LIBVIRT_LOCAL_DESCRIPTOR;
+  readonly discover: NonNullable<TargetProvider["discover"]>;
   readonly #localVirsh: VirshRunner;
   readonly #ssh: SshSpawner;
   readonly #hypervisorSsh: SshSpawner;
@@ -264,6 +269,7 @@ export class LibvirtLocalProvider implements TargetProvider {
   readonly #pinnedUuids = new Map<string, string>();
 
   constructor(ports: LibvirtProviderPorts = {}) {
+    this.discover = (options) => discoverLibvirtPresets(ports, options);
     this.#localVirsh = ports.virsh ?? defaultVirshRunner;
     this.#ssh = ports.ssh ?? defaultSshSpawner;
     this.#hypervisorSsh = ports.hypervisorSsh ?? this.#ssh;

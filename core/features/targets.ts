@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { HarnessError } from "@otk/harness";
-import type {
-  ComputeTargetSummary,
-  FormField,
-  ServerFrame,
-  TargetCapabilitiesView,
-  TargetForkSummary,
-  TargetGrantInput,
-  TargetMode,
-  TargetProviderDescriptor as ProtocolTargetProviderDescriptor,
-  TargetScope,
-  TargetsFrame,
-  TargetsSnapshot,
-  TargetUpsertInput,
+import {
+  type ComputeTargetSummary,
+  type FormField,
+  OperationFailure,
+  type ServerFrame,
+  type TargetCapabilitiesView,
+  type TargetForkSummary,
+  type TargetGrantInput,
+  type TargetMode,
+  type TargetPresetView,
+  type TargetProviderDescriptor as ProtocolTargetProviderDescriptor,
+  type TargetScope,
+  type TargetsFrame,
+  type TargetsSnapshot,
+  type TargetUpsertInput,
 } from "@otk/protocol";
 import type {
   ComputeTargetsStore,
@@ -23,6 +25,7 @@ import type {
 import {
   type TargetCapabilities,
   TargetError,
+  type TargetPreset,
   type TargetProvider,
   type TargetProviderDescriptor,
   type TargetProviderField,
@@ -146,12 +149,15 @@ export function validateTargetCapabilities(
 export function intersectProviderCapabilities(
   requested: TargetCapabilitiesView | undefined,
   provider: TargetProvider,
+  advertised?: TargetCapabilitiesView,
 ): TargetCapabilitiesView {
   const out: TargetCapabilitiesView = {};
   if (requested?.lifecycle) {
     const start = requested.lifecycle.start === true &&
+      (!advertised || advertised.lifecycle?.start === true) &&
       typeof provider.start === "function";
     const stop = requested.lifecycle.stop === true &&
+      (!advertised || advertised.lifecycle?.stop === true) &&
       typeof provider.stop === "function";
     if (start || stop) {
       out.lifecycle = {
@@ -162,12 +168,16 @@ export function intersectProviderCapabilities(
   }
   if (requested?.snapshots) {
     const list = requested.snapshots.list === true &&
+      (!advertised || advertised.snapshots?.list === true) &&
       typeof provider.snapshots?.list === "function";
     const create = requested.snapshots.create === true &&
+      (!advertised || advertised.snapshots?.create === true) &&
       typeof provider.snapshots?.create === "function";
     const revert = requested.snapshots.revert === true &&
+      (!advertised || advertised.snapshots?.revert === true) &&
       typeof provider.snapshots?.revert === "function";
     const del = requested.snapshots.delete === true &&
+      (!advertised || advertised.snapshots?.delete === true) &&
       typeof provider.snapshots?.delete === "function";
     if (list || create || revert || del) {
       out.snapshots = {
@@ -325,20 +335,62 @@ export function toProtocolProviderDescriptor(
   };
 }
 
+function targetProviderParams(
+  raw: Record<string, unknown>,
+): { provider: string } {
+  const provider = text(raw, "provider")!.trim();
+  if (!provider) {
+    throw new HarnessError("params", "Target provider must not be empty");
+  }
+  return { provider };
+}
+
+function publicPresets(
+  provider: TargetProvider,
+  presets: readonly TargetPreset[],
+): TargetPresetView[] {
+  return presets.filter((preset) => TARGET_ID_PATTERN.test(preset.id)).map(
+    (preset) => ({
+      id: preset.id,
+      label: preset.label,
+      ...(preset.detail !== undefined ? { detail: preset.detail } : {}),
+      mode: preset.mode,
+      config: provider.publicConfig(preset.config),
+      capabilities: intersectProviderCapabilities(
+        preset.capabilities,
+        provider,
+        provider.descriptor.supportedCapabilities,
+      ),
+    }),
+  );
+}
+
 function upsertParams(raw: Record<string, unknown>): TargetUpsertInput {
   const id = validateTargetID(text(raw, "id")!);
   const label = text(raw, "label")!.trim();
   if (!label) {
     throw new HarnessError("params", "Target label must not be empty");
   }
-  const provider = text(raw, "provider")!.trim();
-  if (!provider) {
-    throw new HarnessError("params", "Target provider must not be empty");
-  }
+  const { provider } = targetProviderParams(raw);
   const mode = validateTargetMode(raw.mode);
   const config = object(raw.config);
   const capabilities = validateTargetCapabilities(raw.capabilities);
-  return { id, label, provider, mode, config, capabilities };
+  const createOnly = raw.createOnly;
+  if (createOnly !== undefined && typeof createOnly !== "boolean") {
+    throw new HarnessError("params", "Expected createOnly boolean");
+  }
+  return { id, label, provider, mode, config, capabilities, createOnly };
+}
+
+function rejectTargetConflict(
+  existing: StoredComputeTarget | undefined,
+  input: TargetUpsertInput,
+): void {
+  if (existing && input.createOnly) {
+    throw new OperationFailure("rejected", "targets.exists", undefined, {
+      reason: `A compute target with ID "${input.id}" is already configured.`,
+    });
+  }
 }
 
 function grantParams(raw: Record<string, unknown>): TargetGrantInput {
@@ -1219,6 +1271,24 @@ export class TargetsFeature implements FrameSource {
       }),
     });
 
+    rpc.register("targets.discover", {
+      execution: readExecution(targetsResource),
+      params: targetProviderParams,
+      handler: async (ctx, { provider: kind }) => {
+        const provider = this.#providers.get(kind);
+        if (!provider) {
+          throw new HarnessError("params", `Unknown target provider: ${kind}`);
+        }
+        if (!provider.discover) return { provider: kind, presets: [] };
+        const signal = ctx.execution?.signal ?? ctx.request?.signal;
+        signal?.throwIfAborted();
+        const work = provider.discover({ signal });
+        const presets = await (ctx.execution?.wait?.(work) ?? work);
+        signal?.throwIfAborted();
+        return { provider: kind, presets: publicPresets(provider, presets) };
+      },
+    });
+
     rpc.register("targets.upsert", {
       execution: localResultExecution(
         targetsResource,
@@ -1238,6 +1308,7 @@ export class TargetsFeature implements FrameSource {
           );
         }
         const existing = this.store.get(input.id);
+        rejectTargetConflict(existing, input);
         if (existing && existing.provider !== input.provider) {
           throw new HarnessError(
             "params",
@@ -1282,6 +1353,7 @@ export class TargetsFeature implements FrameSource {
         let previousConfig: Readonly<Record<string, unknown>> | undefined;
         const target = localWrite(ctx, (tx) => {
           const current = this.store.get(input.id);
+          rejectTargetConflict(current, input);
           if (current && current.provider !== input.provider) {
             throw new HarnessError(
               "params",
