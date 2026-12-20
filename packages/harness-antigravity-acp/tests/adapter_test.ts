@@ -753,6 +753,7 @@ Deno.test("ACP CLI model merge preserves native controls and only retains a sele
     },
     mode: previous.mode,
     variantsByModel: { "fixture-base": [] },
+    observedVariantsByModel: { "fixture-base": [] },
   });
   const replacement = parseCliModels("new\tNew model\n")!;
   assertEquals(mergeCliModels(previous, replacement), {
@@ -761,6 +762,7 @@ Deno.test("ACP CLI model merge preserves native controls and only retains a sele
       values: replacement.model!.values,
     },
     mode: previous.mode,
+    observedVariantsByModel: { "fixture-base": [] },
   });
 });
 
@@ -939,6 +941,85 @@ Deno.test("ACP consumer demand discovers models without a watch", async () => {
     });
     assertEquals(peer.methods, ["initialize", "session/list"]);
   } finally {
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("stopping the ACP adapter cancels both open CLI catalog streams", async () => {
+  const opened = Promise.withResolvers<void>();
+  const reading = new Set<string>();
+  const cancelled: string[] = [];
+  const controllers: ReadableStreamDefaultController<Uint8Array>[] = [];
+  function outputStream(name: string) {
+    return new ReadableStream<Uint8Array>({
+      start(controller) {
+        controllers.push(controller);
+      },
+      pull() {
+        reading.add(name);
+        if (reading.size === 2) opened.resolve();
+      },
+      cancel() {
+        cancelled.push(name);
+      },
+    }, { highWaterMark: 0 });
+  }
+  const f = fixture(fake(), memoryStorage().storage, {
+    run: () => Promise.resolve({ handle: "models" }),
+    output() {
+      const stdout = outputStream("stdout");
+      const stderr = outputStream("stderr");
+      return Promise.resolve({ stdout, stderr });
+    },
+  });
+  await f.adapter.core.start(f.sink);
+  const controller = new AbortController();
+  const refresh = f.adapter.capabilities.catalogs!.refresh(
+    directory,
+    controller.signal,
+    ["models"],
+  ).catch(() => {}); // Stopping also retires the refresh caller.
+  await opened.promise;
+  const stop = f.adapter.core.stop();
+  const watchdog = setTimeout(() => {
+    if (!cancelled.includes("stdout")) controllers[0].close();
+    if (!cancelled.includes("stderr")) controllers[1].close();
+  }, 1000);
+  try {
+    await stop;
+    assertEquals(cancelled.sort(), ["stderr", "stdout"]);
+  } finally {
+    clearTimeout(watchdog);
+    controller.abort();
+    await refresh;
+  }
+});
+
+Deno.test("ACP refresh removes retired CLI variant hints from the directory catalog and cache", async () => {
+  const store = memoryStorage();
+  let listing = "neon-high\tNeon (High)\n";
+  const f = fixture(fake(), store.storage, cliProcess(() => listing).process);
+  const controller = new AbortController();
+  await f.adapter.core.start(f.sink);
+  try {
+    const catalogs = f.adapter.capabilities.catalogs!;
+    const variants = async () => {
+      await catalogs.refresh(directory, controller.signal, ["models"]);
+      const page = await catalogs.watch(directory, () => {}, controller.signal);
+      return page.values.models?.value?.providers[0]?.models[0]?.variants ?? [];
+    };
+    assertEquals(await variants(), ["high"]);
+    listing = "neon-low\tNeon (Low)\n";
+    assertEquals(await variants(), ["low"]);
+    listing = "neon\tNeon\n";
+    assertEquals(await variants(), []);
+    assertEquals(
+      "variantsByModel" in
+        (store.entries.get("catalogs.directory.config") as object),
+      false,
+    );
+  } finally {
+    controller.abort();
     await f.adapter.core.stop();
   }
 });

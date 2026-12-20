@@ -191,8 +191,14 @@ else:
   });
 }
 
-for (const action of ["probe", "models"] as const) {
-  Deno.test(`Antigravity ${action} has no artificial timeout and cleans up child and scratch dir on SIGTERM`, async function testSigtermCleanup() {
+for (
+  const [action, interrupt] of [
+    ["probe", "SIGTERM"],
+    ["models", "SIGTERM"],
+    ["probe", "timeout"],
+  ] as const
+) {
+  Deno.test(`Antigravity ${action} cleans up child and scratch dir on ${interrupt}`, async function testCaptureCleanup() {
     const home = await Deno.makeTempDir({
       dir: Deno.env.get("TMPDIR"),
       prefix: "agy-sigterm-",
@@ -202,18 +208,21 @@ for (const action of ["probe", "models"] as const) {
         ? agyArgv(action, home)
         : modelsArgv(home);
       assertEquals([command, flag, ...rest], ["python3", "-c", action, home]);
-      assertEquals(script.includes("timeout="), false);
 
       const marker = `${home}/child.pid`;
       await Deno.writeTextFile(
         `${home}/agy`,
         `#!/usr/bin/python3
-import os, signal
+import os, signal, time
 tmp = ${JSON.stringify(`${marker}.tmp`)}
 with open(tmp, 'w') as fh:
     fh.write(str(os.getpid()))
 os.replace(tmp, ${JSON.stringify(marker)})
-signal.pause()
+if ${JSON.stringify(interrupt)} == 'timeout':
+    time.sleep(17)
+    print('{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}')
+else:
+    signal.pause()
 `,
         { mode: 0o700 },
       );
@@ -243,9 +252,14 @@ signal.pause()
       }
       assert(childPid !== undefined && Number.isInteger(childPid));
 
-      child.kill("SIGTERM");
+      if (interrupt === "SIGTERM") child.kill("SIGTERM");
       const output = await child.output();
-      assertEquals(output.code, 143);
+      if (interrupt === "SIGTERM") {
+        assertEquals(output.code, 143);
+      } else {
+        assertEquals(output.code, 0);
+        assertEquals(new TextDecoder().decode(output.stdout), "unavailable\n");
+      }
 
       const remaining: string[] = [];
       for await (const entry of Deno.readDir(`${home}/.otk-antigravity`)) {

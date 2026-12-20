@@ -325,6 +325,7 @@ export class MetadataHydrator {
   #attemptedSessions = new Map<string, string>();
   #attemptedTasks = new Map<string, string>();
   #authBlockedSessions = false;
+  #recoveryGeneration = 0;
   #deliveredTasks = new Map<string, number>();
   #inFlight: { key: string; promise: Promise<void> } | undefined;
   #controller = new AbortController();
@@ -382,6 +383,7 @@ export class MetadataHydrator {
   }
 
   reset(): void {
+    this.#recoveryGeneration++;
     this.#attemptedTaskSessions.clear();
     this.#attemptedSessions.clear();
     this.#attemptedTasks.clear();
@@ -391,6 +393,7 @@ export class MetadataHydrator {
   }
 
   clearAuthBlock(): void {
+    this.#recoveryGeneration++;
     if (!this.#authBlockedSessions) return;
     this.#authBlockedSessions = false;
     this.#attemptedSessions.clear();
@@ -487,6 +490,7 @@ export class MetadataHydrator {
   async #run(step: HydrationStep): Promise<void> {
     const signal = this.#controller.signal;
     if (signal.aborted) return;
+    let recoveryGeneration: number | undefined;
     try {
       const existing = await this.#ensureLoaded(step.directory);
       const summary = this.#summaries[step.directory];
@@ -523,12 +527,17 @@ export class MetadataHydrator {
           this.#historyPending,
         );
         this.#attemptedSessions.set(step.directory, stamp);
+        recoveryGeneration = this.#recoveryGeneration;
         const page = await this.#rpc.projectSessions(
           step.directory,
           step.limit,
           signal,
         );
         if (signal.aborted) return;
+        if (page.incomplete === "provider-auth") {
+          this.#blockSessionsUntilRecovery(step.directory, recoveryGeneration);
+          return;
+        }
         await this.#savePatch(step.directory, summary, existing, {
           recentSessions: page.items,
           lastActivity: summary.lastActivity,
@@ -580,11 +589,21 @@ export class MetadataHydrator {
       }
     } catch (error) {
       if (
-        step.kind === "project-sessions" && isNonRetryableAuthFailure(error)
+        recoveryGeneration !== undefined && !signal.aborted &&
+        isNonRetryableAuthFailure(error)
       ) {
-        this.#authBlockedSessions = true;
+        this.#blockSessionsUntilRecovery(step.directory, recoveryGeneration);
       }
       // Background metadata hydration is best-effort and never surfaces notices.
+    }
+  }
+
+  #blockSessionsUntilRecovery(directory: string, generation: number): void {
+    if (generation === this.#recoveryGeneration) {
+      this.#authBlockedSessions = true;
+    } else {
+      // The attempt predates recovery. Let the scheduler retry its stamp.
+      this.#attemptedSessions.delete(directory);
     }
   }
 

@@ -19,8 +19,10 @@ export interface ConfigCatalog {
   model?: Select;
   mode?: Select;
   thoughtLevel?: Select;
-  /** Observed variant IDs per base model ID. Empty array = observed absence (model has no thought_level). */
+  /** Effective variants for these models, including CLI hints. */
   variantsByModel?: Record<string, string[]>;
+  /** ACP observations override hints. An empty array means no thought_level. */
+  observedVariantsByModel?: Record<string, string[]>;
 }
 
 export interface SplitCliModelEntry {
@@ -173,7 +175,9 @@ export function configCatalog(raw: unknown): ConfigCatalog {
     model,
     mode,
     ...(thoughtLevel ? { thoughtLevel } : {}),
-    ...(variantsByModel ? { variantsByModel } : {}),
+    ...(variantsByModel
+      ? { variantsByModel, observedVariantsByModel: variantsByModel }
+      : {}),
   };
 }
 
@@ -207,11 +211,16 @@ export function mergeConfigCatalog(
     previous?.variantsByModel,
     next?.variantsByModel,
   );
+  const observedVariantsByModel = mergeVariantsByModel(
+    previous?.observedVariantsByModel,
+    next?.observedVariantsByModel,
+  );
   return {
     model: next?.model ?? previous?.model,
     mode: next?.mode ?? previous?.mode,
     ...(thoughtLevel ? { thoughtLevel } : {}),
     ...(variantsByModel ? { variantsByModel } : {}),
+    ...(observedVariantsByModel ? { observedVariantsByModel } : {}),
   };
 }
 
@@ -308,21 +317,15 @@ export function mergeCliModels(
     }
   }
 
-  const preservedPreviousVariants: Record<string, string[]> = {};
-  if (previous.variantsByModel) {
-    for (
-      const [modelId, variants] of Object.entries(previous.variantsByModel)
-    ) {
-      if (offeredIds.has(modelId)) {
-        preservedPreviousVariants[modelId] = [...variants];
-      }
-    }
-  }
+  const observedVariantsByModel = previous.observedVariantsByModel;
+  const offeredObservations = Object.fromEntries(
+    Object.entries(observedVariantsByModel ?? {}).filter(([modelId]) =>
+      offeredIds.has(modelId)
+    ),
+  );
   const variantsByModel = mergeVariantsByModel(
     cli.variantsByModel,
-    Object.keys(preservedPreviousVariants).length
-      ? preservedPreviousVariants
-      : undefined,
+    offeredObservations,
   );
 
   const activeModelId = selected ?? values[0]?.id;
@@ -349,6 +352,7 @@ export function mergeCliModels(
     mode: previous.mode,
     ...(thoughtLevel ? { thoughtLevel } : {}),
     ...(variantsByModel ? { variantsByModel } : {}),
+    ...(observedVariantsByModel ? { observedVariantsByModel } : {}),
   };
 }
 
@@ -426,25 +430,28 @@ export function normalizeLegacyFlatCatalog(
   };
 }
 
-export function serializeConfigCatalog(config: ConfigCatalog): {
-  model?: Select;
-  mode?: Select;
-  thoughtLevel?: Select;
-  variantsByModel?: Record<string, string[]>;
-} {
-  const variantKeys = config.variantsByModel
-    ? Object.keys(config.variantsByModel).sort()
-    : [];
-  const variantsByModel = variantKeys.length
+function orderedVariantMap(
+  variants: Record<string, string[]> | undefined,
+): Record<string, string[]> | undefined {
+  const keys = Object.keys(variants ?? {}).sort();
+  return variants && keys.length
     ? Object.fromEntries(
-      variantKeys.map((key) => [key, [...config.variantsByModel![key]]]),
+      keys.map((key) => [key, [...variants[key]]]),
     )
     : undefined;
+}
+
+export function serializeConfigCatalog(config: ConfigCatalog): ConfigCatalog {
+  const variantsByModel = orderedVariantMap(config.variantsByModel);
+  const observedVariantsByModel = orderedVariantMap(
+    config.observedVariantsByModel,
+  );
   return {
     ...(config.model ? { model: config.model } : {}),
     ...(config.mode ? { mode: config.mode } : {}),
     ...(config.thoughtLevel ? { thoughtLevel: config.thoughtLevel } : {}),
     ...(variantsByModel ? { variantsByModel } : {}),
+    ...(observedVariantsByModel ? { observedVariantsByModel } : {}),
   };
 }
 
@@ -455,12 +462,16 @@ export function parseConfigCatalog(raw: unknown): ConfigCatalog | undefined {
   const mode = parseSelect(row.mode);
   const thoughtLevel = parseSelect(row.thoughtLevel);
   const variantsByModel = parseVariantsByModel(row.variantsByModel);
+  const observedVariantsByModel = parseVariantsByModel(
+    row.observedVariantsByModel,
+  );
   if (!model && !mode && !thoughtLevel) return undefined;
   return normalizeLegacyFlatCatalog({
     model,
     mode,
     ...(thoughtLevel ? { thoughtLevel } : {}),
     ...(variantsByModel ? { variantsByModel } : {}),
+    ...(observedVariantsByModel ? { observedVariantsByModel } : {}),
   });
 }
 

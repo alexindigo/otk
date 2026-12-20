@@ -138,7 +138,7 @@ function ignoreClosed(): void {
   // An exec that already exited has no stdin or process group to close.
 }
 
-/** Close stdin, then give the attached process five seconds after TERM. */
+/** Close stdin, then give the attached process five seconds if TERM was sent. */
 export async function abortAttachedProcess(
   close: () => Promise<void>,
   send: (signal: "TERM" | "KILL") => Promise<void>,
@@ -147,8 +147,8 @@ export async function abortAttachedProcess(
 ): Promise<void> {
   // A queued write can block close until the child has been terminated.
   void close().catch(ignoreClosed);
-  await send("TERM");
-  if (!await wait(exited, 5_000)) await send("KILL");
+  const termSent = await send("TERM").then(() => true, () => false);
+  if (!termSent || !await wait(exited, 5_000)) await send("KILL");
 }
 
 function waitForExecExit(

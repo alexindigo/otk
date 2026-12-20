@@ -348,6 +348,21 @@ Deno.test("abort initiates stdin closure before requesting process-group termina
   assertEquals(f.input.slice(1), ["closed", "TERM"]);
 });
 
+Deno.test("attached process abort still sends KILL when TERM fails", async () => {
+  const signals: string[] = [];
+  await abortAttachedProcess(
+    () => Promise.resolve(),
+    (signal) => {
+      signals.push(signal);
+      return signal === "TERM"
+        ? Promise.reject(new Error("TERM failed"))
+        : Promise.resolve();
+    },
+    new Promise(() => {}),
+  );
+  assertEquals(signals, ["TERM", "KILL"]);
+});
+
 Deno.test("missing and malformed PID lines report launch-failed", async function rejectInvalidPidLine() {
   for (
     const line of [

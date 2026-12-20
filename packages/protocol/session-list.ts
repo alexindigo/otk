@@ -50,6 +50,8 @@ export interface SessionListPage {
   items: SessionStructure[];
   older: string | null;
   load: LoadCoverage;
+  /** The request settled, but the source could not establish inventory. */
+  incomplete?: "provider-auth";
 }
 export interface LoadChunk {
   t: "load.chunk";

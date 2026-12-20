@@ -27,6 +27,7 @@ export class ExternalToolSignIns {
   #lifetime = new AbortController();
   #generation: unknown;
   #tools: ReadonlyMap<string, ExternalToolRegistration>;
+  readonly probeTimeoutMs = 15_000;
 
   constructor(
     tools: readonly ExternalToolRegistration[],
@@ -87,6 +88,27 @@ export class ExternalToolSignIns {
     return tool.launch();
   }
 
+  async #probe(
+    tool: ExternalToolRegistration,
+    signal: AbortSignal,
+  ): Promise<ToolEvidence> {
+    const cancelled = Promise.withResolvers<ToolEvidence>();
+    function onAbort() {
+      cancelled.resolve("unavailable");
+    }
+    signal.addEventListener("abort", onAbort, { once: true });
+    try {
+      signal.throwIfAborted();
+      const state = await Promise.race([tool.probe(signal), cancelled.promise]);
+      return signal.aborted ? "unavailable" : state;
+    } catch {
+      // Status is unknown; raw diagnostics may contain credentials.
+      return "unavailable";
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
   refresh(id: string): Promise<void> | undefined {
     const tool = this.#tools.get(id);
     if (!tool) return;
@@ -97,12 +119,11 @@ export class ExternalToolSignIns {
     const publishChecking = entry.state !== "checking";
     entry.state = "checking";
     const settle = async () => {
-      let state: ToolEvidence = "unavailable";
-      try {
-        state = await tool.probe(lifetime);
-      } catch {
-        /* Status is unknown; raw diagnostics may contain credentials. */
-      }
+      const signal = AbortSignal.any([
+        lifetime,
+        AbortSignal.timeout(this.probeTimeoutMs),
+      ]);
+      const state = await this.#probe(tool, signal);
       if (lifetime.aborted || generation !== this.generation()) return;
       entry.state = state;
       if (entry.state === "signed-in" || entry.state === "signed-out") {

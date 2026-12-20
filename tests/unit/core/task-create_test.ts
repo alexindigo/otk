@@ -10,7 +10,9 @@ import {
   Tasks,
   tasksMigrations,
 } from "@otk/store";
-import { OperationFailure } from "@otk/protocol";
+import { OperationFailure, OTHER_CONTAINER_PROGRAM } from "@otk/protocol";
+import { startApplication } from "../../../application.ts";
+import { ProgramContainerRuntime } from "../../../core/features/program-container-runtime.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
@@ -20,7 +22,7 @@ import {
   parseCreateCorrelationKey,
   taskCreate,
 } from "../../../core/features/task-create.ts";
-import { fixture } from "./support.ts";
+import { cfg, fixture } from "./support.ts";
 import { test } from "../../support/resources.ts";
 import { stub } from "./rpc_test.ts";
 
@@ -32,6 +34,85 @@ Deno.test("parseCreateCorrelationKey validates UUID markers and normalizes casin
     () => parseCreateCorrelationKey("not-a-uuid"),
     HarnessError,
   );
+});
+
+test("tasks.createSession waits for the requested container slot even while the primary is disconnected", async () => {
+  const config = cfg();
+  config.state.path = await fixture();
+  config.server.port = 0;
+  config.auth.type = "none";
+  const secondaryCalls: unknown[] = [];
+  const secondary = stub({}, secondaryCalls);
+  secondary.core.start = (sink) => {
+    sink.connection("connected");
+    return Promise.resolve();
+  };
+  const instances = new InstanceRegistry({ id: "host", kind: "stub" }, stub());
+  const primary = instances.add({ id: "primary", kind: "stub" }, stub());
+  const extra = instances.add(
+    { id: "extra", kind: "secondary-slot" },
+    secondary,
+  );
+  const primaryWait = Promise.withResolvers<void>();
+  const subscribe = primary.onServingChange.bind(primary);
+  primary.onServingChange = (listener) => {
+    primaryWait.resolve();
+    return subscribe(listener);
+  };
+  const scope = { kind: "other", id: OTHER_CONTAINER_PROGRAM } as const;
+  let starts = 0;
+  const runtime = new ProgramContainerRuntime(
+    "debian",
+    [],
+    undefined,
+    () => Promise.reject(new Error("Profile already exists")),
+  );
+  runtime.add({
+    instance: primary,
+    additional: [extra],
+    scope,
+    template: "debian",
+    generation: 1,
+    lifecycle: {
+      startContainer() {
+        starts++;
+        runtime.publishStatus("primary", "running");
+        return Promise.resolve();
+      },
+      stopContainer: () => Promise.resolve(),
+    },
+  });
+  const app = await startApplication(config, instances, config.state.path, {
+    programContainers: runtime,
+  });
+  try {
+    const rpc = app.connections.rpc;
+    await rpc.dispatch("execution.set", {
+      scope,
+      mode: "container",
+      template: "debian",
+    });
+    const creation = rpc.dispatch("tasks.createSession", {
+      directory: "/workspace/project",
+      name: "Secondary",
+      slot: "secondary-slot",
+    });
+    const outcome = await Promise.race([
+      creation.then(() => "created"),
+      primaryWait.promise.then(() => "waiting on primary"),
+    ]);
+    assertEquals(outcome, "created");
+    assertEquals(primary.serving, false);
+    assertEquals(starts, 1);
+    assertEquals(
+      secondaryCalls.filter((call) =>
+        Array.isArray(call) && call[0] === "create"
+      ).length,
+      1,
+    );
+  } finally {
+    await app.stop();
+  }
 });
 
 test("tasks.createSession reuses marker-correlated sessions idempotently and forwards slot without host fallback", async () => {

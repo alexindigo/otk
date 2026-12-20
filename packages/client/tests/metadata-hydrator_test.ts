@@ -993,3 +993,104 @@ Deno.test("MetadataHydrator stops project-sessions hydration on non-retryable pr
   ]);
   hydrator.stop();
 });
+
+for (const recover of ["clearAuthBlock", "reset"] as const) {
+  Deno.test(`MetadataHydrator ignores an auth refusal from before ${recover}`, async () => {
+    const cache = new LocalCache("http://localhost:1507", {
+      storage: createMemoryCacheStorage(),
+      principalStore: fakePrincipalStore(),
+    });
+    cache.setPrincipal("alice");
+    const started = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<SessionListPage>();
+    const calls: string[] = [];
+    const hydrator = new MetadataHydrator({
+      cache,
+      rpc: {
+        taskSessions: () => Promise.resolve([]),
+        projectTasks: () => Promise.resolve([]),
+        projectSessions(directory) {
+          calls.push(directory);
+          if (calls.length > 1) return Promise.resolve(listPage([]));
+          started.resolve();
+          return pending.promise;
+        },
+      },
+    });
+    const summaries = { "/p": summary("/p") };
+    try {
+      hydrator.sync({ summaries });
+      await started.promise;
+      hydrator[recover]();
+      pending.reject(
+        new RequestFailure({
+          code: "provider-auth",
+          retry: "none",
+          diagnosticID: "old-auth",
+        }),
+      );
+      await hydrator.drain();
+      assertEquals(calls, ["/p", "/p"]);
+    } finally {
+      hydrator.stop();
+    }
+  });
+}
+
+Deno.test("MetadataHydrator retains recent rows and freshness until a complete page arrives", async () => {
+  const directory = "/p";
+  const cache = new LocalCache("http://localhost:1507", {
+    storage: createMemoryCacheStorage(),
+    principalStore: fakePrincipalStore(),
+  });
+  cache.setPrincipal("alice");
+  const retained: SessionStructure = {
+    id: "old",
+    directory,
+    title: "Retained",
+    timeCreated: 10,
+  };
+  const previous = cachedProject(directory, { recentSessions: [retained] });
+  await cache.saveProject(previous);
+  const next = summary(directory, { lastActivity: 2000, sessionCount: 0 });
+  let complete = false;
+  let calls = 0;
+  const deliveries: (readonly SessionStructure[])[] = [];
+  const fallback = { ...listPage([]), incomplete: "provider-auth" as const };
+  const hydrator = new MetadataHydrator({
+    cache,
+    settings: defaultSettings,
+    rpc: {
+      taskSessions: () => Promise.resolve([]),
+      projectTasks: () => Promise.resolve([]),
+      projectSessions() {
+        calls++;
+        return Promise.resolve(complete ? listPage([]) : fallback);
+      },
+    },
+    onProjectSessions: (_directory, sessions) => deliveries.push(sessions),
+  });
+  try {
+    hydrator.sync({ summaries: { [directory]: next } });
+    await hydrator.drain();
+    assertEquals(cache.project(directory)?.recentSessions, [retained]);
+    assertEquals(
+      isProjectSessionsFresh(cache.project(directory), next, defaultSettings),
+      false,
+    );
+    assertEquals(deliveries, []);
+
+    complete = true;
+    hydrator.clearAuthBlock();
+    await hydrator.drain();
+    assertEquals(calls, 2);
+    assertEquals(cache.project(directory)?.recentSessions, []);
+    assertEquals(
+      isProjectSessionsFresh(cache.project(directory), next, defaultSettings),
+      true,
+    );
+    assertEquals(deliveries, [[]]);
+  } finally {
+    hydrator.stop();
+  }
+});

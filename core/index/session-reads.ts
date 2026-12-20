@@ -18,6 +18,7 @@ import {
   SESSION_LIST_SIZE,
   type SessionListInput,
   sessionListKey,
+  type SessionListPage,
   sessionMissingReason,
 } from "@otk/protocol";
 import {
@@ -45,6 +46,7 @@ type Source = {
   readonly historyPending?: boolean;
   readonly providerGeneration?: string;
 };
+type ListedSessions = SessionListResult & Pick<SessionListPage, "incomplete">;
 function readSource<T>(source: Source, run: () => Promise<T>): Promise<T> {
   return withHarnessFailure(source.admission?.instanceID, run);
 }
@@ -635,14 +637,14 @@ export class SessionReads {
       : qualified;
   };
 
-  listSessions: HarnessCore["listSessions"] = (input, signal) =>
+  listSessions = (input: SessionListInput, signal?: AbortSignal) =>
     this.list(input).read(signal);
 
   /** A startup preview is a bounded read of the existing owner, never native I/O. */
   async retainedList(
     input: SessionListInput,
     signal: AbortSignal,
-  ): Promise<SessionListResult | undefined> {
+  ): Promise<ListedSessions | undefined> {
     const instances = this.instances;
     if (!instances || input.before) return;
     const primary = instances.default;
@@ -685,7 +687,7 @@ export class SessionReads {
 
   list(input: SessionListInput): {
     key: string;
-    read(signal?: AbortSignal): Promise<SessionListResult>;
+    read(signal?: AbortSignal): Promise<ListedSessions>;
   } {
     const owner = typeof input.parentID === "string"
       ? this.#require(input.parentID)
@@ -772,7 +774,12 @@ export class SessionReads {
               isProviderAuthFailure(error)
             ) {
               this.#recordListFailure(sources[0], error);
-              return { items: [], older: null, generation: "provider-auth" };
+              return {
+                items: [],
+                older: null,
+                generation: "provider-auth",
+                incomplete: "provider-auth",
+              };
             }
             throw error;
           }
@@ -803,7 +810,7 @@ export class SessionReads {
       signal?: AbortSignal,
     ) => Promise<SessionListResult>,
     signal?: AbortSignal,
-  ): Promise<SessionListResult> {
+  ): Promise<ListedSessions> {
     const prior = input.before
       ? this.#continuations.get(input.before)
       : undefined;
@@ -860,6 +867,7 @@ export class SessionReads {
           generation: JSON.stringify(
             shards.map(({ position }) => position.generation),
           ),
+          incomplete: "provider-auth",
         };
       }
       throw shards[0].failed;

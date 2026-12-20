@@ -21,6 +21,7 @@ import type {
   ContainerPathTarget,
 } from "@otk/store";
 import type { InstanceRegistry, InstanceRuntime } from "../instances.ts";
+import { selectCreateSlot } from "../placement.ts";
 import { operationDiagnostic, publicFailure } from "../requests/failures.ts";
 
 interface ContainerLifecycle {
@@ -69,6 +70,7 @@ type LifecyclePort = {
   attach(instance: InstanceRuntime): Promise<void>;
   publish(instance: InstanceRuntime): void;
 };
+type Launch = { done: Promise<string>; profileID?: string };
 const scopeKey = ({ kind, id }: ExecutionScope) => `${kind}:${id}`;
 export const unavailableContainer = (cause: unknown) =>
   new OperationFailure(
@@ -118,7 +120,9 @@ export class ProgramContainerRuntime {
   #profiles = new Map<string, Managed>();
   #selected?: (scope: ExecutionScope) => DesiredExecution;
   #legacyFailure?: ReturnType<typeof publicFailure>;
-  #launches = new Map<string, Promise<string>>();
+  #launches = new Map<string, Launch>();
+  #creating = new Map<string, Promise<Managed | undefined>>();
+  #activating = new Map<Managed, Promise<void>>();
   #life?: LifecyclePort;
   #abort = new AbortController();
   lifecycle?: ContainerLifecycle;
@@ -561,6 +565,7 @@ export class ProgramContainerRuntime {
   start(
     desired: ContainerTarget | string,
     pin?: (id: string) => void,
+    slot?: string,
   ): Promise<string> {
     this.#abort.signal.throwIfAborted();
     if (
@@ -582,59 +587,107 @@ export class ProgramContainerRuntime {
     const id = typeof desired === "string"
       ? desired
       : this.instanceFor(desired);
-    const key = id ?? JSON.stringify([desired]);
+    const key = JSON.stringify([id ?? desired, slot]);
     const previous = this.#launches.get(key);
     if (previous) {
-      return previous.then((id) => {
+      return previous.done.then((id) => {
         pin?.(id);
         return id;
       });
     }
-    const launch = Promise.resolve().then(async () => {
+    const done = Promise.resolve().then(async () => {
       const profile = id
         ? prior ?? this.#profiles.get(id)
         : typeof desired === "string"
         ? undefined
-        : await this.createProfile(desired);
+        : await this.#createProfileOnce(desired);
       if (!profile) {
         throw unavailableContainer(
           new Error(`Unknown container instance: ${id}`),
         );
       }
-      const adapter = typeof desired === "string"
-        ? this.#instances(profile).find(function selects(owner) {
-          return owner.descriptor.id === desired;
-        }) ?? profile.instance
-        : profile.instance;
-      const key = typeof desired === "string"
-        ? desired
-        : profile.instance.descriptor.id;
-      this.#launches.set(key, launch);
-      pin?.(key);
-      this.#abort.signal.throwIfAborted();
-      await this.#life!.attach(profile.instance);
-      for (const extra of profile.additional ?? []) {
-        void this.#life!.attach(extra);
+      const primary = profile.instance.descriptor.id;
+      launch.profileID = primary;
+      let selected = typeof desired === "string" ? desired : primary;
+      if (slot === undefined) pin?.(selected);
+      await this.#activateProfile(profile);
+      const adapters = this.#instances(profile);
+      if (slot !== undefined) {
+        selected = selectCreateSlot(
+          slot,
+          primary,
+          adapters.map((adapter) => adapter.descriptor),
+          (id) => {
+            const status = adapters.find((adapter) =>
+              adapter.descriptor.id === id
+            )
+              ?.container?.status;
+            return status !== "error" && status !== "needs-recovery";
+          },
+        );
+        pin?.(selected);
       }
-      this.#abort.signal.throwIfAborted();
-      if (!profile.instance.serving) await profile.lifecycle.startContainer();
+      const adapter = adapters.find((owner) =>
+        owner.descriptor.id === selected
+      ) ??
+        profile.instance;
       await awaitServing(adapter, {
         signal: this.#abort.signal,
         timeoutMs: startServingTimeoutMs,
       });
-      return key;
+      return selected;
     }).catch((cause) => {
       if (isCancellation(cause)) throw cause;
       throw cause instanceof OperationFailure
         ? cause
         : unavailableContainer(cause);
     }).finally(() => {
-      for (const [id, current] of this.#launches) {
-        if (current === launch) this.#launches.delete(id);
-      }
+      this.#launches.delete(key);
     });
+    const launch: Launch = {
+      done,
+      profileID: prior?.instance.descriptor.id ?? id,
+    };
     this.#launches.set(key, launch);
-    return launch;
+    return done;
+  }
+
+  #createProfileOnce(desired: ContainerTarget): Promise<Managed | undefined> {
+    const key = JSON.stringify([scopeKey(desired.scope), desired.template]);
+    const current = this.#creating.get(key);
+    if (current) return current;
+    const creating = Promise.resolve().then(() => this.createProfile(desired))
+      .finally(() => this.#creating.delete(key));
+    this.#creating.set(key, creating);
+    return creating;
+  }
+
+  #activateProfile(profile: Managed): Promise<void> {
+    const current = this.#activating.get(profile);
+    if (current) return current;
+    function running() {
+      return profile.instance.container?.status === "running";
+    }
+    const activation = Promise.resolve().then(async () => {
+      this.#abort.signal.throwIfAborted();
+      const primary = this.#life!.attach(profile.instance);
+      for (const extra of profile.additional ?? []) {
+        void this.#life!.attach(extra);
+      }
+      // A running container can serve a secondary independently of the
+      // primary's native bootstrap. A stopped container still needs its controller.
+      if (running()) {
+        void primary.catch(() => {}); // Instance attachment reports its own failure.
+        return;
+      }
+      await primary;
+      this.#abort.signal.throwIfAborted();
+      if (!running()) {
+        await profile.lifecycle.startContainer();
+      }
+    }).finally(() => this.#activating.delete(profile));
+    this.#activating.set(profile, activation);
+    return activation;
   }
 
   private createProfile(desired: ContainerTarget) {
@@ -653,7 +706,10 @@ export class ProgramContainerRuntime {
   }
 
   async stopInstance(id: string): Promise<void> {
-    await this.#launches.get(id);
+    await Promise.all(
+      [...this.#launches.values()].filter((launch) => launch.profileID === id)
+        .map((launch) => launch.done),
+    );
     const profile = this.#profiles.get(id);
     if (!profile) {
       throw unavailableContainer(
@@ -709,7 +765,9 @@ export class ProgramContainerRuntime {
     const closing = await Promise.allSettled(
       [...this.#profiles.values()].map(({ instance }) => instance.stop()),
     );
-    await Promise.allSettled(this.#launches.values());
+    await Promise.allSettled(
+      [...this.#launches.values()].map((launch) => launch.done),
+    );
     const failures = closing.flatMap((value) =>
       value.status === "rejected" ? [value.reason] : []
     );

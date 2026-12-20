@@ -276,13 +276,25 @@ Deno.test("mergeVariantsByModel, mergeConfigCatalog, and mergeCliModels preserve
       "gemini-4-carbon-medium\tGemini 4 Carbon (Medium)",
     ].join("\n"),
   )!;
-  const mergedCli = mergeCliModels(switched, cli);
+  const restored = parseConfigCatalog(serializeConfigCatalog(switched))!;
+  const mergedCli = mergeCliModels(restored, cli);
   assertEquals(mergedCli.model?.selected, "gemini-pro-orchestrator");
   assertEquals(mergedCli.thoughtLevel, undefined);
   assertEquals(mergedCli.variantsByModel, {
     "gemini-pro-orchestrator": [],
     "gemini-4-carbon": ["low", "medium"],
   });
+});
+
+Deno.test("a new CLI model listing replaces older CLI variants, including removed variants", () => {
+  const high = parseCliModels("neon-high\tNeon (High)\n")!;
+  const low = parseCliModels("neon-low\tNeon (Low)\n")!;
+  const flat = parseCliModels("neon\tNeon\n")!;
+  const refreshed = mergeCliModels(high, low);
+  assertEquals(refreshed.variantsByModel, { neon: ["low"] });
+  const removed = mergeCliModels(refreshed, flat);
+  assertEquals(removed.variantsByModel, undefined);
+  assertEquals(removed.thoughtLevel, undefined);
 });
 
 Deno.test("normalizeLegacyFlatCatalog and parseConfigCatalog heal stale cached flat combined IDs", () => {

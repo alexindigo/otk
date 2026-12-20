@@ -65,7 +65,7 @@ def launch(executable, action, root, private_home):
     if action == 'login': args.append('--login')
     os.execve(executable, args, environment(private_home, private_home))
 
-def capture(executable, args, action, root, fd, relative_path):
+def capture(executable, args, action, root, fd, relative_path, timeout=None):
     with tempfile.TemporaryDirectory(prefix=action + '-', dir=root) as scratch:
         home = pathlib.Path(scratch)
         copy_credential(fd, relative_path, home / CREDENTIAL)
@@ -75,7 +75,7 @@ def capture(executable, args, action, root, fd, relative_path):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         ) as child:
             try:
-                stdout, stderr = child.communicate()
+                stdout, stderr = child.communicate(timeout=timeout)
             except BaseException:
                 if child.poll() is None:
                     child.kill()
@@ -84,7 +84,12 @@ def capture(executable, args, action, root, fd, relative_path):
         return child.returncode, stdout, stderr
 
 def probe(executable, root, fd, relative_path):
-    code, stdout, stderr = capture(executable, ['usage', '--json'], 'probe', root, fd, relative_path)
+    try:
+        # Leave time for the child and scratch directory to be cleaned up
+        # before the sign-in manager's 15-second deadline.
+        code, stdout, stderr = capture(executable, ['usage', '--json'], 'probe', root, fd, relative_path, timeout=14)
+    except subprocess.TimeoutExpired:
+        return 'unavailable'
     negative = b'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.'
     if code == 1 and not stdout and stderr.strip() == negative:
         return 'signed-out'

@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertObjectMatch,
+  assertRejects,
+} from "@std/assert";
 import { OperationFailure } from "@otk/protocol";
 import {
   heldTranscriptsMigrations,
@@ -23,7 +28,10 @@ import {
   isUnavailableListFailure,
   SessionReads,
 } from "../../../core/index/session-reads.ts";
-import { ExecutionFailure } from "../../../core/requests/failures.ts";
+import {
+  ExecutionFailure,
+  publicFailure,
+} from "../../../core/requests/failures.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import { fixturePage } from "../../support/message-pages.ts";
 import { test } from "../../support/resources.ts";
@@ -937,6 +945,7 @@ test("multi-instance session listing isolates per-source provider-auth and unava
     const singleEmpty = await reads.listSessions({ directory, limit: 5 });
     assertEquals(singleEmpty.items, []);
     assertEquals(singleEmpty.older, null);
+    assertObjectMatch(singleEmpty, { incomplete: "provider-auth" });
     // Repeated project reads deduplicate the per-instance diagnostic.
     await reads.listSessions({ directory: "/project-2", limit: 5 });
     assertEquals(diagnostics.length, 1);
@@ -949,10 +958,54 @@ test("multi-instance session listing isolates per-source provider-auth and unava
     const multiEmpty = await reads.listSessions({ directory, limit: 5 });
     assertEquals(multiEmpty.items, []);
     assertEquals(multiEmpty.older, null);
+    assertObjectMatch(multiEmpty, { incomplete: "provider-auth" });
     assertEquals(diagnostics.length, 2);
     await extra.stop();
     await solo.default.stop();
   } finally {
     db.close();
   }
+});
+
+test("session list wire replies distinguish auth fallback from native empty inventory", async () => {
+  const config = await settings();
+  const host = backend("host", []);
+  const list = host.harness.core.listSessions;
+  host.harness.core.listSessions = () =>
+    Promise.reject(
+      new OperationFailure("rejected", "provider-auth", undefined),
+    );
+  const instances = new InstanceRegistry(
+    { id: "host", kind: "fixture" },
+    host.harness,
+  );
+  const app = await startApplication(config, instances, config.state.path);
+  try {
+    const rpc = app.connections.rpc;
+    const fallback = await rpc.dispatch("sessions.list", {
+      directory,
+    }) as SessionListPage;
+    assertEquals(fallback.items, []);
+    assertEquals(fallback.older, null);
+    assertObjectMatch(fallback, { incomplete: "provider-auth" });
+    host.harness.core.listSessions = list;
+    const empty = await rpc.dispatch("sessions.list", {
+      directory,
+    }) as SessionListPage;
+    assertEquals(empty.items, []);
+    assertEquals("incomplete" in empty, false);
+  } finally {
+    await app.stop();
+  }
+});
+
+test("provider-auth reaches the client without an automatic retry", () => {
+  function received(code: string) {
+    return new RequestFailure(publicFailure(
+      new OperationFailure("rejected", code, undefined),
+      () => {},
+    ));
+  }
+  assertEquals(received("provider-auth").failure.retry, "none");
+  assertEquals(received("native.rejected").failure.retry, "new-intent");
 });

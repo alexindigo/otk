@@ -562,7 +562,7 @@ export class AntigravityAdapter implements Adapter {
       persisted: false,
     };
     this.#records.set(value.id, record);
-    this.#observeConfig(config);
+    this.#publishConfig(mergeConfigCatalog(this.#cachedConfig, config));
     this.#publish(record, "idle");
     return { session: { ...value, selection: selection(config) } };
   }
@@ -602,16 +602,15 @@ export class AntigravityAdapter implements Adapter {
     signal?.throwIfAborted();
   }
 
-  #observeConfig(catalog: ConfigCatalog) {
+  #publishConfig(catalog: ConfigCatalog) {
     this.#catalogs(catalog);
     if (!catalog.model && !catalog.mode && !catalog.thoughtLevel) return;
-    const merged = mergeConfigCatalog(this.#cachedConfig, catalog);
-    if (configCatalogEqual(this.#cachedConfig, merged)) return;
-    this.#cachedConfig = merged;
+    if (configCatalogEqual(this.#cachedConfig, catalog)) return;
+    this.#cachedConfig = catalog;
     const storage = this.context.storage;
     if (storage) {
       void storage.put(
-        { key: CATALOG_STORAGE_KEY, value: serializeConfigCatalog(merged) },
+        { key: CATALOG_STORAGE_KEY, value: serializeConfigCatalog(catalog) },
         { signal: this.#signal(undefined) },
       ).catch((error) => {
         this.context.log({
@@ -640,15 +639,19 @@ export class AntigravityAdapter implements Adapter {
           call,
         );
         const { stdout, stderr } = await process.output({ handle }, call);
+        const options = { signal: call.signal };
         const [output] = await Promise.all([
-          new Response(stdout).text(),
-          stderr.pipeTo(new WritableStream()),
+          new Response(stdout.pipeThrough(
+            new TransformStream<Uint8Array, Uint8Array>(),
+            options,
+          )).text(),
+          stderr.pipeTo(new WritableStream(), options),
         ]);
         call.signal.throwIfAborted();
         // The process facet has no exit code. The helper writes only on success.
         const catalog = parseCliModels(output);
         if (catalog) {
-          this.#observeConfig(mergeCliModels(this.#cachedConfig, catalog));
+          this.#publishConfig(mergeCliModels(this.#cachedConfig, catalog));
         }
       }).catch(() => {
         if (!call.signal.aborted) {
@@ -794,7 +797,7 @@ export class AntigravityAdapter implements Adapter {
       ...(variantsByModel ? { variantsByModel } : {}),
     };
     record.config = next;
-    this.#observeConfig(next);
+    this.#publishConfig(mergeConfigCatalog(this.#cachedConfig, parsed));
     if (this.#stream) {
       this.context.report.transcript({
         stream: this.#stream,

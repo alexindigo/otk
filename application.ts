@@ -383,44 +383,11 @@ export async function startApplication(
               return id;
             }
             if (desired?.mode === "container") {
-              const startedID = await containers.start(
+              return await containers.start(
                 desired,
-                scope.slot === undefined
-                  ? (id) => execution?.pinInstance?.(id)
-                  : undefined,
+                (id) => execution?.pinInstance?.(id),
+                scope.slot,
               );
-              if (scope.slot !== undefined) {
-                const candidates = containers.instancesFor(desired).flatMap(
-                  function describe(id) {
-                    const runtime = instances.get(id);
-                    return runtime
-                      ? [{
-                        id,
-                        kind: runtime.descriptor.kind,
-                        adapterKind: runtime.descriptor.adapterKind,
-                      }]
-                      : [];
-                  },
-                );
-                const chosen = selectCreateSlot(
-                  scope.slot,
-                  startedID,
-                  candidates,
-                  function usable(id) {
-                    const status = instances.get(id)?.container?.status;
-                    return status !== "error" && status !== "needs-recovery";
-                  },
-                );
-                if (chosen !== startedID) {
-                  return await containers.start(
-                    chosen,
-                    (id) => execution?.pinInstance?.(id),
-                  );
-                }
-                await execution?.pinInstance?.(chosen);
-                return chosen;
-              }
-              return startedID;
             }
             if (scope.slot !== undefined && !pinned) {
               const chosen = selectCreateSlot(

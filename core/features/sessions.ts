@@ -250,6 +250,7 @@ export function register(
           : {}),
       })),
       older: value.older,
+      ...(value.incomplete ? { incomplete: value.incomplete } : {}),
       load: {
         ...load,
         generation: value.generation,
@@ -257,7 +258,7 @@ export function register(
         state: retained ? "loading" : "complete",
       },
     };
-    if (!retained) lists.set(key, result);
+    if (!retained && !value.incomplete) lists.set(key, result);
     return result;
   };
   rpc.register("sessions.list", {

@@ -118,7 +118,7 @@ export function publicFailure(
       : cause instanceof OperationFailure
       ? {
         code: cause.code,
-        retry: cause.outcome === "unknown"
+        retry: cause.code === "provider-auth" || cause.outcome === "unknown"
           ? "none" as const
           : cause.outcome === "unavailable"
           ? "same-intent" as const
