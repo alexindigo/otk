@@ -41,6 +41,15 @@ export interface TargetProviderDescriptor {
   readonly supportedCapabilities: TargetCapabilitiesView;
 }
 
+export interface TargetPresetView {
+  id: string;
+  label: string;
+  detail?: string;
+  mode: TargetMode;
+  config: Record<string, unknown>;
+  capabilities: TargetCapabilitiesView;
+}
+
 export interface ComputeTargetSummary {
   id: string;
   label: string;
@@ -94,6 +103,7 @@ export interface TargetUpsertInput {
   mode?: TargetMode;
   config: Record<string, unknown>;
   capabilities?: TargetCapabilitiesView;
+  createOnly?: boolean;
 }
 
 export interface TargetGrantInput {
@@ -105,6 +115,10 @@ export interface TargetsRpcMethods {
   "targets.list": {
     params: Record<string, never>;
     result: TargetsSnapshot;
+  };
+  "targets.discover": {
+    params: { provider: string };
+    result: { provider: string; presets: TargetPresetView[] };
   };
   "targets.upsert": {
     params: TargetUpsertInput;
@@ -137,6 +151,7 @@ export const targetsRequestMetadata: Readonly<
   Record<keyof TargetsRpcMethods, RequestMetadata>
 > = {
   "targets.list": { kind: "read", pending: "Loading compute targets" },
+  "targets.discover": { kind: "read", pending: "Discovering compute targets" },
   "targets.upsert": { kind: "mutation", pending: "Saving compute target" },
   "targets.remove": { kind: "mutation", pending: "Removing compute target" },
   "targets.grant": { kind: "mutation", pending: "Granting target access" },

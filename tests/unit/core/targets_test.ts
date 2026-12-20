@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type { Harness } from "@otk/harness";
-import type { RequestEvent, ServerFrame } from "@otk/protocol";
+import {
+  OperationFailure,
+  type RequestEvent,
+  type ServerFrame,
+} from "@otk/protocol";
 import {
   computeTargetsMigrations,
   ComputeTargetsStore,
@@ -422,6 +426,130 @@ test("TargetsFeature RPCs handle live upsert, provider-change rejection, addHook
       })
     );
   } finally {
+    feature.close();
+    db.close();
+  }
+});
+
+test("targets.discover filters preset IDs and exposes only provider public config and capabilities", async () => {
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const provider = fakeProvider("fake-vm", { start: true });
+  const signal = new AbortController().signal;
+  const preset = {
+    id: "vm-1",
+    label: "Build VM",
+    detail: "running",
+    mode: "static" as const,
+    config: { workspace: "/work", privateKey: "secret" },
+    capabilities: { lifecycle: { start: true, stop: true } },
+  };
+  const feature = new TargetsFeature(new ComputeTargetsStore(db), [
+    {
+      ...provider,
+      stop: () => Promise.resolve(),
+      discover(options) {
+        assertEquals(options?.signal, signal);
+        return Promise.resolve([
+          preset,
+          { ...preset, id: "f-12345678" },
+          { ...preset, id: "Invalid" },
+        ]);
+      },
+    },
+    fakeProvider("manual"),
+  ]);
+  const rpc = new RpcRegistry({ core: {}, capabilities: {} } as Harness, db);
+  feature.register(rpc);
+  try {
+    assertEquals(
+      await rpc.dispatch(
+        "targets.discover",
+        { provider: "fake-vm" },
+        undefined,
+        { signal },
+      ),
+      {
+        provider: "fake-vm",
+        presets: [{
+          ...preset,
+          config: { workspace: "/work" },
+          capabilities: { lifecycle: { start: true } },
+        }],
+      },
+    );
+    assertEquals(
+      await rpc.dispatch("targets.discover", { provider: "manual" }),
+      {
+        provider: "manual",
+        presets: [],
+      },
+    );
+    await assertRejects(
+      () => rpc.dispatch("targets.discover", { provider: "unknown" }),
+      Error,
+      "Unknown target provider",
+    );
+  } finally {
+    feature.close();
+    db.close();
+  }
+});
+
+test("create-only upsert rejects a competing creation during provider validation", async () => {
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const store = new ComputeTargetsStore(db);
+  const validated = Promise.withResolvers<void>();
+  const enteredValidation = Promise.withResolvers<void>();
+  const provider = fakeProvider();
+  const feature = new TargetsFeature(store, [{
+    ...provider,
+    async validateConfig(config) {
+      if (config.workspace === "/preset") {
+        enteredValidation.resolve();
+        await validated.promise;
+      }
+      return await provider.validateConfig(config);
+    },
+  }]);
+  const rpc = new RpcRegistry({ core: {}, capabilities: {} } as Harness, db);
+  feature.register(rpc);
+  const original = {
+    id: "vm-1",
+    provider: provider.kind,
+    label: "Original VM",
+    config: { workspace: "/original" },
+  };
+  const preset = {
+    ...original,
+    label: "Preset VM",
+    createOnly: true,
+    config: { workspace: "/preset" },
+  };
+  try {
+    const conflict = assertRejects(
+      () => rpc.dispatch("targets.upsert", preset),
+      OperationFailure,
+    );
+    await enteredValidation.promise;
+    await rpc.dispatch("targets.upsert", original);
+    const existing = store.get(original.id);
+    validated.resolve();
+    const failure = await conflict;
+    assertEquals(failure.outcome, "rejected");
+    assertEquals(failure.code, "targets.exists");
+    assertEquals(store.get(original.id), existing);
+    await assertRejects(
+      () => rpc.dispatch("targets.upsert", preset),
+      OperationFailure,
+    );
+    await rpc.dispatch("targets.upsert", { ...original, label: "Updated VM" });
+    assertEquals(store.get(original.id)?.label, "Updated VM");
+  } finally {
+    validated.resolve();
     feature.close();
     db.close();
   }

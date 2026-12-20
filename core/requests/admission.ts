@@ -62,6 +62,7 @@ const interactiveReads: ReadonlySet<string> = new Set<RpcMethod>([
   "file.images",
   "terminal.list",
   "targets.list",
+  "targets.discover",
   "rag.status",
   "rag.search",
   "rag.read",

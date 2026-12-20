@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { Locator, Page } from "@playwright/test";
 import { join } from "node:path";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -6,6 +7,14 @@ import { openSession } from "../../fixtures/wire.ts";
 import { seed } from "../../pages/attention.ts";
 
 test.use({ profile: "project-settings" });
+
+async function selectLibvirtProvider(page: Page, form: Locator) {
+  const provider = form.getByRole("button", { name: /^Provider:/ });
+  await expect(provider).toBeVisible();
+  await provider.click();
+  await page.getByRole("option", { name: /^Libvirt VM \(Local \/ LAN\)/ })
+    .click();
+}
 
 test("settings.targets-live-management", {
   tag: ["@menus", "@isolated"],
@@ -30,8 +39,7 @@ test("settings.targets-live-management", {
     name: "Add target",
     exact: true,
   });
-  await expect(formSection.getByRole("button", { name: /^Provider:/ }))
-    .toBeVisible();
+  await selectLibvirtProvider(page, formSection);
   await formSection.getByLabel("Target ID").fill("iput");
   await formSection.getByLabel("Label").fill("iput VM");
   await formSection.getByLabel("VM domain").fill("arch-iput");
