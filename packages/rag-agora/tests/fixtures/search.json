@@ -1,0 +1,28 @@
+{
+  "results": [
+    {
+      "id": "passage-1",
+      "group_id": "dev:sample-1",
+      "source": "dev",
+      "title": "Synthetic session",
+      "snippet": "<em>literal text</em>",
+      "path": "/projects/sample",
+      "created": "2026-10-01T12:00:00Z",
+      "session_id": "sample-1",
+      "read_call": {
+        "tool": "read_session",
+        "args": {
+          "session_id": "sample-1",
+          "around": "passage-1",
+          "account": "dev",
+          "layers": ["conversation", "command"],
+          "before": 0
+        }
+      },
+      "passages": [{ "id": "passage-1" }, { "id": "passage-2" }]
+    }
+  ],
+  "errors": [{ "source": "notes", "message": "Notes unavailable" }],
+  "total": 2,
+  "next_offset": 1
+}

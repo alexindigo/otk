@@ -26,6 +26,8 @@ const allowed: Record<string, readonly string[]> = {
   "target-libvirt-local": ["target-contract", "target-ssh-core"],
   "target-proxmox-lxc": ["target-contract", "target-ssh-core"],
   "target-digitalocean": ["target-contract", "target-ssh-core"],
+  "rag-contract": [],
+  "rag-agora": ["rag-contract"],
   protocol: [],
   content: ["protocol"],
   harness: ["protocol"],
