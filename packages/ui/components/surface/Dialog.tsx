@@ -49,6 +49,7 @@ export default function Dialog(props: {
   id: string;
   title: string;
   size?: "form" | "standard" | "editor";
+  contentScroll?: boolean;
   focusReturn?: "origin";
   origin?: HTMLElement;
   initialFocus?(): HTMLElement | undefined;
@@ -251,7 +252,10 @@ export default function Dialog(props: {
               }]}
               inert={reviewing()}
             >
-              <SurfaceResponse actions={props.actions}>
+              <SurfaceResponse
+                actions={props.actions}
+                contentScroll={props.contentScroll}
+              >
                 {props.children}
               </SurfaceResponse>
             </div>

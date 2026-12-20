@@ -82,6 +82,10 @@ import {
 import { createState, type StateFactory } from "./state.ts";
 import type { ProviderControls } from "./providers.ts";
 import { createServerProviders } from "./server-providers.ts";
+import {
+  createKnowledgeSearch,
+  type KnowledgeSearch,
+} from "./knowledge-search.ts";
 import type { ProviderDialogTarget } from "@otk/protocol";
 import { createProgress, type ProgressDisplay } from "./progress.ts";
 import { type ClientTabs, createTabs, type TabInput } from "./tabs.ts";
@@ -162,6 +166,7 @@ export interface ProjectSettingsSession {
   dispose(): void;
 }
 export interface ServerResources {
+  knowledgeSearch(sidecarId: string): KnowledgeSearch;
   providerControls(
     id: string,
     scope?: ProviderDialogTarget,
@@ -2492,6 +2497,13 @@ export function createServerResources(o: {
       };
     },
     ...providerPorts,
+    knowledgeSearch(sidecarId) {
+      return createKnowledgeSearch(
+        sidecars.connection(sidecarId).rpc,
+        factory,
+        sidecarId,
+      );
+    },
     entries,
     metadataEntries: () =>
       sidecars.state.list.flatMap((s) => projectOwner(s.id).metadata()),

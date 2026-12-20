@@ -70,6 +70,7 @@ export interface ShellPorts {
   connection(id: string): SidecarConnection;
   inbox(id: string): InboxModel;
   visibleCommands?: import("@otk/client").ServerResources["visibleCommands"];
+  knowledgeSearch: import("@otk/client").ServerResources["knowledgeSearch"];
   approvals(id: string): ApprovalModel;
   reportFailure?(cause: unknown): void;
   openProject(project: ProjectSelection): void;

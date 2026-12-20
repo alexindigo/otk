@@ -100,6 +100,7 @@ export default function DialogHost(
     <Dialog
       occurrence={active()}
       size={active()?.definition.size}
+      contentScroll={active()?.definition.contentScroll}
       focusReturn={active()?.definition.focusReturn}
       id={active()?.definition.commandId ?? active()?.definition.id ?? ""}
       origin={active()?.owner.origin}

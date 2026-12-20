@@ -23,6 +23,7 @@ import {
   registerHistoryPrompt,
   registerImageDialog,
   registerImagesPanel,
+  registerKnowledgeSearchDialog,
   registerMentionsPrompt,
   registerMetadataParts,
   registerOtkThemes,
@@ -105,6 +106,7 @@ export function applicationUi(): UiRegistries {
   registerFormTakeover(ui.takeovers);
   registerGlobalForms(ui.global);
   registerCommandDialogs(ui.dialogs);
+  registerKnowledgeSearchDialog(ui.dialogs);
   registerProjectDialogs(ui.dialogs);
   registerProviderDialogs(ui.dialogs);
   registerTaskDialogs(ui.dialogs);
