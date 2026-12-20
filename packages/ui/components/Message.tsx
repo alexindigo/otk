@@ -4,8 +4,11 @@ import { useOptionalSessionPorts } from "../registries/session.tsx";
 import { scopedEntityFacts } from "../entity-facts.ts";
 import "./Message.css" with { type: "text" };
 import {
+  isReplyTurnSettled,
   messageOutcomeAt,
   messageTimeValue,
+  shouldCompactTurnSteps,
+  summarizeReplyCollapseFacts,
   workFailureFeedback,
 } from "@otk/client";
 import FeedbackStatus from "./FeedbackStatus.tsx";
@@ -65,7 +68,6 @@ import TurnPath, {
   TurnPathSkillStop,
 } from "./TurnPath.tsx";
 import { TurnPathStepFold } from "./TurnPathFold.tsx";
-import { shouldCompactTurnSteps } from "./turn-path-collapse.ts";
 import {
   projectReplyTurnPath,
   turnPathErrorStop,
@@ -121,8 +123,7 @@ export default function Message(
     openRunWork?(): void;
     lastID?: string;
     pending?: boolean;
-    /** The session's latest terminal reply awaiting acknowledgement. */
-    unseen?: boolean;
+    settledSteps?: boolean;
     /** Level 2 already discloses this turn's steps. */
     inSilentFold?: boolean;
     send?: import("@otk/client").TranscriptReply["send"];
@@ -416,16 +417,14 @@ export default function Message(
       },
     });
   };
+  const settledSteps = createMemo(() =>
+    props.settledSteps ?? isReplyTurnSettled(
+      props,
+      summarizeReplyCollapseFacts(segments()).live,
+    )
+  );
   function canCompactSteps(stops: readonly TurnPathStop[]): boolean {
-    return !props.inSilentFold && shouldCompactTurnSteps({
-      stops,
-      terminal: isAssistantTerminal(props.message),
-      pending: !!props.pending,
-      live: streaming() || progress() || !!props.work?.runs.live ||
-        props.runStatus?.state === "running" ||
-        props.runStatus?.state === "retrying",
-      seen: props.unseen === false,
-    });
+    return !props.inSilentFold && shouldCompactTurnSteps(settledSteps(), stops);
   }
   function StepRun(run: {
     position: "before" | "after";

@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./TurnPathFold.css" with { type: "text" };
 import { createMemo, type Element, For, Show } from "solid-js";
-import { countLabel, elapsed, UNKNOWN_TIME, usageCost } from "@otk/client";
+import {
+  countLabel,
+  elapsed,
+  type SilentTurnFold,
+  silentTurnFoldLabel,
+  stepFoldLabel,
+  type TurnPathBadge,
+  UNKNOWN_TIME,
+  usageCost,
+} from "@otk/client";
 import {
   sourceRegion,
   transcriptDisclosureIdentity,
@@ -11,12 +20,7 @@ import Clock from "./Clock.tsx";
 import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
 import TimeText from "./TimeText.tsx";
 import { TurnPathFoldPin, TurnPathMark } from "./TurnPath.tsx";
-import {
-  type SilentTurnFold,
-  silentTurnFoldLabel,
-  summarizeTurnStepStops,
-  type TurnPathBadge,
-} from "./turn-path-collapse.ts";
+import { summarizeTurnStepStops } from "./turn-path-collapse.ts";
 import type { TurnPathStop } from "./turn-path.ts";
 
 function TurnPathFoldDisclosure(props: {
@@ -175,7 +179,13 @@ export function TurnPathStepFold(props: {
     <TurnPathFoldDisclosure
       kind="turnPathTurn"
       owner={props.owner}
-      title={countLabel(summary().count, "step")}
+      title={stepFoldLabel(summary().count)}
+      titleContent={() => (
+        <>
+          <FootstepsIcon class="otk-turn-path-fold-icon" />
+          <span>{summary().count}</span>
+        </>
+      )}
       durationMs={summary().durationMs}
       badges={summary().badges}
       connectAbove={props.connectAbove}

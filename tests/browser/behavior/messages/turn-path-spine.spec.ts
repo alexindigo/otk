@@ -2368,13 +2368,16 @@ test(
   },
 );
 
-test("messages.turn-path-prose-steps-compact-only-after-seen-and-settled", {
+test("messages.turn-path-prose-steps-compact-on-first-frame-before-seen", {
   tag: ["@messages"],
 }, async ({ state, page }) => {
   await page.setViewportSize({ width: 1440, height: 960 });
   const socket = await wire(page);
   const session = await state.native<{ id: string }>("/session", "POST", {
     title: "Prose step folds",
+  });
+  const other = await state.native<{ id: string }>("/session", "POST", {
+    title: "Switch away from prose step folds",
   });
   await openSession(state, page, session.id, {
     leftCollapsed: false,
@@ -2514,13 +2517,69 @@ test("messages.turn-path-prose-steps-compact-only-after-seen-and-settled", {
     '[data-turn-path-kind="skill"], [data-turn-path-kind="tool"]',
   );
   await expect(reply.getByText(answer)).toBeVisible();
-  await expect(rows).toHaveCount(4);
-  await expect(fold).toHaveCount(0);
-
+  await openSession(state, page, other.id);
+  const seenResult = (frame: Frame, request?: Frame) =>
+    frame.t === "request.result" && request?.method === "sessions.seen" &&
+    request.params?.sessionID === session.id;
+  socket.hold((frame, request) =>
+    seenResult(frame, request) ||
+    frame.t === "inbox.patch" || frame.t === "inbox.snapshot"
+  );
   await setHidden(false);
+  await page.evaluate(() => {
+    const selector = '[data-message="steps-before"]';
+    const firstFrame = new Promise((resolve) => {
+      function sample() {
+        const reply = document.querySelector(selector);
+        if (!reply?.getClientRects().length) {
+          requestAnimationFrame(sample);
+          return;
+        }
+        resolve({
+          expanded: reply.querySelectorAll(
+            '[data-turn-path-kind="skill"], [data-turn-path-kind="tool"]',
+          ).length,
+          fold: reply.querySelector(".otk-turn-path-fold-toggle")?.getAttribute(
+            "aria-expanded",
+          ) ?? null,
+        });
+      }
+      requestAnimationFrame(sample);
+    });
+    Object.assign(window, { firstTurnPathFrame: firstFrame });
+  });
+  await openSession(state, page, session.id);
+  await expect(reply.getByText(answer)).toBeVisible();
+  expect.soft(
+    await page.evaluate(() =>
+      (window as Window & { firstTurnPathFrame?: Promise<unknown> })
+        .firstTurnPathFrame
+    ),
+  ).toEqual({ expanded: 0, fold: "false" });
+  await expect.poll(() =>
+    socket.held.some(({ frame, request }) => seenResult(frame, request))
+  ).toBe(true);
+  const replyTop = () =>
+    reply.locator('[data-turn-path-kind="reply"]').evaluate((element) =>
+      element.getBoundingClientRect().top
+    );
+  const beforeSeen = await replyTop();
+  socket.release();
   await expect.poll(status).toBe(0);
   await expect(fold).toBeVisible();
+  await page.evaluate(() =>
+    new Promise((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))
+    )
+  );
+  const drift = Math.abs(await replyTop() - beforeSeen).toFixed(1);
+  console.log(`Turn-path drift after sessions.seen: ${drift} px`);
+  expect.soft(drift).toBe("0.0");
   await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await expect(fold).toHaveAttribute("aria-label", "4 steps");
+  await expect(fold.locator(".otk-turn-path-fold-icon")).toBeVisible();
+  await expect(fold.locator(".otk-turn-path-fold-fact").first())
+    .toHaveAttribute("title", "4 steps");
   await expect(fold.locator(".otk-turn-path-fold-sign")).toHaveCSS(
     "width",
     "16px",
@@ -2528,7 +2587,7 @@ test("messages.turn-path-prose-steps-compact-only-after-seen-and-settled", {
   await expect(fold.locator(".otk-turn-path-fold-plus"))
     .not.toHaveCSS("display", "none");
   await expect(fold.locator(".otk-turn-path-fold-fact")).toHaveText([
-    "4 steps",
+    "4",
     "2s",
   ]);
   const badges = fold.locator(".otk-turn-path-fold-badge");
@@ -2868,7 +2927,7 @@ test("messages.turn-path-single-silent-turn-compacts-without-double-folding", {
   await expect(fold).toBeVisible();
   await expect(fold).toHaveAttribute("aria-expanded", "false");
   await expect(fold.locator(".otk-turn-path-fold-fact")).toHaveText([
-    "7 steps",
+    "7",
     "1.4s",
   ]);
   const skills = fold.getByRole("img", { name: "4 skill loads" });
