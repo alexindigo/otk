@@ -22,6 +22,9 @@ busyms = 5000
 override = false
 enabled = []
 
+[rag]
+url = ""
+
 [harness]
 type = "test"
 url = "http://127.0.0.1:4097"

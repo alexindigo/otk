@@ -1046,6 +1046,7 @@ Deno.test("final application entries compose public kit modules and keep reflect
       "@otk/target-ssh",
       "@otk/target-proxmox-lxc",
       "@otk/target-digitalocean",
+      "@otk/rag-agora",
     ],
   );
   assertEquals(imports(await read("web/src/features.ts")), ["@otk/ui"]);

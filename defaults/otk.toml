@@ -33,6 +33,10 @@ busyms = 5000 # OTK_STORAGE_BUSYMS — user-data SQLite lock wait in millisecond
 override = false # OTK_ADAPTERS_OVERRIDE - when true, use enabled instead of Settings
 enabled = [] # OTK_ADAPTERS_ENABLED - registered kinds; an empty override forces all off
 
+[rag]
+# Optional knowledge index base URL (OTK_RAG_URL). Empty leaves search unconfigured.
+url = ""
+
 [harness]
 type = "auto" # OTK_HARNESS_TYPE - local V2 service first; V1 URL only without a registration
 url = "http://127.0.0.1:4097" # OTK_HARNESS_URL — opencode server base URL

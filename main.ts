@@ -32,6 +32,7 @@ import type {
   BackgroundIndexCapability,
   EnvironmentView,
   InstanceID,
+  SessionCodes,
 } from "@otk/contract";
 import { hostEnvironmentFiles } from "./core/files/environment.ts";
 import { hostContractAdapter } from "./core/reports/host.ts";
@@ -116,6 +117,8 @@ import { createLibvirtLocalProvider } from "@otk/target-libvirt-local";
 import { createSshTargetProvider } from "@otk/target-ssh";
 import { createProxmoxLxcProvider } from "@otk/target-proxmox-lxc";
 import { createDigitalOceanProvider } from "@otk/target-digitalocean";
+import { AgoraRagAdapter } from "@otk/rag-agora";
+import { resolveRagSession } from "./core/features/rag.ts";
 import {
   describeContainer,
   describeInstance,
@@ -199,6 +202,21 @@ export function config(): ServiceConfig {
     overlayPath: fromFileUrl(new URL("./config/otk.toml", import.meta.url)),
     env: Deno.env.toObject(),
   });
+}
+
+export function configuredRag(
+  url: string,
+  diagnostic: DiagnosticSink,
+): AgoraRagAdapter | undefined {
+  if (!url.trim()) return;
+  try {
+    return new AgoraRagAdapter({ baseUrl: url.trim() });
+  } catch {
+    diagnostic(
+      "warn",
+      "Knowledge search is unconfigured: [rag] url (OTK_RAG_URL) must be an HTTP(S) base URL without credentials, query or fragment.",
+    );
+  }
 }
 
 function programTemplate(entry: LoadedContainerTemplate): ProgramTemplate {
@@ -349,6 +367,12 @@ async function compose(
       runtimeKinds: [containerAdapter.kind],
     },
   ];
+  const ragSessionCodes = new Set<string>();
+  function collectSessionCodes({ mint, accept }: SessionCodes): void {
+    ragSessionCodes.add(mint);
+    for (const code of accept) ragSessionCodes.add(code);
+  }
+  collectSessionCodes(containerAdapter.sessionCodes);
   const settings = new AdapterSettingsStore(store);
   const profiles = new ProfileInstancesStore(store);
   async function upgradeEvidence() {
@@ -734,6 +758,7 @@ async function compose(
         },
         descriptorPhase(instance.id),
       );
+      collectSessionCodes(registration.sessionCodes);
       // This path is the native instance's registered host-side database,
       // including for a container whose data directory is mounted here.
       function nativeEnvironment(): EnvironmentView | undefined {
@@ -855,6 +880,7 @@ async function compose(
         fetch,
         diagnostic,
       );
+      collectSessionCodes(registration.sessionCodes);
       const hosted = hostContractAdapter({
         registration,
         environment: {
@@ -1113,6 +1139,9 @@ async function compose(
       diagnostic,
       signal,
       phase,
+      ragAdapter: configuredRag(cfg.rag.url, diagnostic),
+      ragSessionResolver: (owners) => (nativeID) =>
+        resolveRagSession(nativeID, ragSessionCodes, owners),
       async signingBroker(broker) {
         signing = broker;
         signingUid = await signingProcessOwner(cfg.state.path);
