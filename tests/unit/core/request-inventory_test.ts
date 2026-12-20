@@ -608,6 +608,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "file.preview",
     "file.images",
     "targets.list",
+    "targets.discover",
     "targets.upsert",
     "targets.remove",
     "targets.grant",
@@ -681,7 +682,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       }
     }
     assertEquals(counts, {
-      read: 62,
+      read: 63,
       native: 34,
       local: 49,
       "prepared-local": 13,

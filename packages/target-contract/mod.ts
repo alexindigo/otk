@@ -263,9 +263,23 @@ export interface TargetPoolCapability {
   ): Promise<readonly TargetManagedInstance[]>;
 }
 
+export interface TargetPreset {
+  readonly id: string;
+  readonly label: string;
+  readonly detail?: string;
+  readonly mode: TargetMode;
+  readonly config: Readonly<Record<string, unknown>>;
+  readonly capabilities?: TargetCapabilities;
+}
+
+export interface TargetDiscoverOptions {
+  readonly signal?: AbortSignal;
+}
+
 export interface TargetProvider {
   readonly kind: string;
   readonly descriptor: TargetProviderDescriptor;
+  discover?(options?: TargetDiscoverOptions): Promise<readonly TargetPreset[]>;
   validateConfig(
     config: Readonly<Record<string, unknown>>,
     options?: {

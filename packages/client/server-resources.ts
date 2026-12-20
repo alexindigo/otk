@@ -1179,6 +1179,8 @@ export function createServerResources(o: {
       connected: () => attached(id),
       scopes: () => targetScopeChoices(programs(id).programs),
       read: () => rpc().call("targets.list", {}),
+      discover: (provider, signal) =>
+        rpc().call("targets.discover", { provider }, { signal }),
       upsert: (input) => rpc().call("targets.upsert", input),
       remove: (input) => rpc().call("targets.remove", input),
       grant: (input) => rpc().call("targets.grant", input),

@@ -18,6 +18,10 @@ export {
   validateStorageDir,
 } from "./config.ts";
 export {
+  discoverLibvirtPresets,
+  type LibvirtDiscoveryPorts,
+} from "./discover.ts";
+export {
   createLibvirtLocalProvider,
   ensureLocalUvmEvidence,
   LibvirtLocalProvider,

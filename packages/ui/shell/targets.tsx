@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { createEffect } from "solid-js";
 import type { Targets } from "@otk/client";
 import TargetSettings from "../features/target-settings.tsx";
 import { ownedAction, useCommandPorts } from "../keyboard/context.tsx";
@@ -8,12 +9,17 @@ type Failure = (cause: unknown) => void;
 export function TargetSettingsPort(props: { owner: Targets; fail: Failure }) {
   const owner = props.owner;
   const { commands } = useCommandPorts();
+  createEffect(() => props.owner, (current) => current.refreshDiscovery());
   const edit = ownedAction("Edit compute target", owner.startEdit, {
     arguments: { type: "string" },
   });
   const cancelEdit = ownedAction(
     "Cancel compute target edit",
     owner.cancelEdit,
+  );
+  const customize = ownedAction(
+    "Customize compute target",
+    owner.customize,
   );
   const remove = ownedAction("Remove compute target", owner.remove, {
     arguments: { type: "string" },
@@ -30,6 +36,7 @@ export function TargetSettingsPort(props: { owner: Targets; fail: Failure }) {
       settings={owner.settings}
       onEditDraft={owner.editDraft}
       onSelectProvider={owner.selectProvider}
+      onSelectPreset={owner.selectPreset}
       onFieldText={owner.setFieldText}
       onFieldValue={owner.setFieldValue}
       onFieldChoice={owner.pickFieldChoice}
@@ -50,6 +57,12 @@ export function TargetSettingsPort(props: { owner: Targets; fail: Failure }) {
         target: { label: owner.settings?.draft.editingID ?? "target" },
         shown: () => owner.settings?.draft.editingID === undefined,
         unshown: "Could not cancel editing.",
+        recovery: "Try again.",
+      })}
+      customizeAction={commands.control(customize.commandId, undefined, {
+        target: { label: owner.settings?.draft.label || "target" },
+        shown: () => owner.settings?.draft.custom === true,
+        unshown: "Could not show manual target fields.",
         recovery: "Try again.",
       })}
       onSave={async () => {
