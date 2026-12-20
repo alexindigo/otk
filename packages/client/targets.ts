@@ -10,6 +10,7 @@ import {
   type TargetForkState,
   type TargetGrantInput,
   type TargetMode,
+  type TargetPresetView,
   type TargetProviderDescriptor,
   type TargetScope,
   type TargetsFrame,
@@ -55,6 +56,8 @@ export interface TargetFormDraft {
   readonly fieldDrafts: Readonly<Record<string, FormDraft>>;
   readonly capabilities: TargetCapabilitiesDraft;
   readonly attempted: boolean;
+  readonly presetID: string;
+  readonly custom: boolean;
 }
 
 export interface TargetGrantView extends TargetScopeChoice {
@@ -122,13 +125,36 @@ export interface TargetSettingsView {
   readonly capabilityControls: readonly TargetCapabilityControlView[];
   readonly draft: TargetFormDraft;
   readonly saving: boolean;
+  readonly discovering: boolean;
+  readonly discoveryFailed: boolean;
+  readonly presetOptions: readonly TargetOptionView[];
+  readonly selectedPresetID: string;
+  readonly showFields: boolean;
 }
+
+interface TargetDiscoveryState {
+  readonly phase: "idle" | "loading" | "ready" | "failed";
+  readonly presets: readonly TargetPresetView[];
+}
+
+interface TargetDiscoveryRequest {
+  readonly provider: string;
+  readonly epoch: number;
+  readonly seq: number;
+  readonly abort: AbortController;
+}
+
+const idleDiscovery: TargetDiscoveryState = { phase: "idle", presets: [] };
 
 export interface TargetsPorts {
   factory?: StateFactory;
   connected(): boolean;
   scopes(): readonly TargetScopeChoice[];
   read?(): Promise<TargetsSnapshot>;
+  discover?(
+    provider: string,
+    signal?: AbortSignal,
+  ): Promise<{ provider: string; presets: readonly TargetPresetView[] }>;
   upsert?(input: TargetUpsertInput): Promise<Receipt>;
   remove?(input: { id: string }): Promise<Receipt>;
   grant?(input: TargetGrantInput): Promise<Receipt>;
@@ -145,6 +171,9 @@ export interface Targets {
     patch: Partial<Pick<TargetFormDraft, "id" | "label" | "mode">>,
   ): void;
   selectProvider(kind: string): void;
+  selectPreset(id: string): void;
+  customize(): void;
+  refreshDiscovery(): void;
   setFieldText(key: string, text: string): void;
   setFieldValue(key: string, value?: FormValue): void;
   pickFieldChoice(key: string, value: string): void;
@@ -209,6 +238,8 @@ export function emptyTargetDraft(
     fieldDrafts: defaultFieldDrafts(descriptor),
     capabilities: defaultCapabilities(descriptor),
     attempted: false,
+    presetID: "",
+    custom: false,
   };
 }
 
@@ -307,15 +338,16 @@ function toFormValue(value: unknown): FormValue | undefined {
   return undefined;
 }
 
-export function draftFromTarget(
-  target: ComputeTargetSummary,
-  descriptor?: TargetProviderDescriptor,
-): TargetFormDraft {
+function fieldDraftsFromConfig(
+  descriptor: TargetProviderDescriptor | undefined,
+  mode: TargetMode,
+  config: Readonly<Record<string, unknown>>,
+): Pick<TargetFormDraft, "mode" | "fieldDrafts"> {
   const fieldDrafts: Record<string, FormDraft> = {};
   const knownKeys = new Set<string>();
   for (const field of descriptor?.fields ?? []) {
     knownKeys.add(field.key);
-    const raw = target.config[field.key];
+    const raw = config[field.key];
     const value = toFormValue(raw);
     if (value !== undefined) {
       fieldDrafts[field.key] = {
@@ -326,7 +358,7 @@ export function draftFromTarget(
       fieldDrafts[field.key] = {};
     }
   }
-  for (const [key, raw] of Object.entries(target.config)) {
+  for (const [key, raw] of Object.entries(config)) {
     if (knownKeys.has(key)) continue;
     const value = toFormValue(raw);
     if (value !== undefined) {
@@ -336,25 +368,76 @@ export function draftFromTarget(
       };
     }
   }
-  const lc = target.capabilities.lifecycle;
-  const snaps = target.capabilities.snapshots;
+  return { mode, fieldDrafts };
+}
+
+function capabilityDraftsFromConfig(
+  capabilities: TargetCapabilitiesView,
+): TargetCapabilitiesDraft {
+  const lc = capabilities.lifecycle;
+  const snaps = capabilities.snapshots;
+  return {
+    lifecycleStart: lc?.start === true,
+    lifecycleStop: lc?.stop === true,
+    snapshotsList: snaps?.list === true,
+    snapshotsCreate: snaps?.create === true,
+    snapshotsRevert: snaps?.revert === true,
+    snapshotsDelete: snaps?.delete === true,
+  };
+}
+
+export function draftFromTarget(
+  target: ComputeTargetSummary,
+  descriptor?: TargetProviderDescriptor,
+): TargetFormDraft {
   return {
     editingID: target.id,
     id: target.id,
     label: target.label,
     provider: target.provider,
-    mode: target.mode === "pool" ? "pool" : "static",
-    fieldDrafts,
-    capabilities: {
-      lifecycleStart: lc?.start === true,
-      lifecycleStop: lc?.stop === true,
-      snapshotsList: snaps?.list === true,
-      snapshotsCreate: snaps?.create === true,
-      snapshotsRevert: snaps?.revert === true,
-      snapshotsDelete: snaps?.delete === true,
-    },
+    ...fieldDraftsFromConfig(
+      descriptor,
+      target.mode === "pool" ? "pool" : "static",
+      target.config,
+    ),
+    capabilities: capabilityDraftsFromConfig(target.capabilities),
     attempted: false,
+    presetID: "",
+    custom: false,
   };
+}
+
+function applyPreset(
+  descriptor: TargetProviderDescriptor,
+  preset: TargetPresetView,
+): TargetFormDraft {
+  return {
+    id: preset.id,
+    label: preset.label,
+    provider: descriptor.kind,
+    ...fieldDraftsFromConfig(descriptor, preset.mode, preset.config),
+    capabilities: capabilityDraftsFromConfig(preset.capabilities),
+    attempted: false,
+    presetID: preset.id,
+    custom: false,
+  };
+}
+
+function availablePresets(
+  discovery: TargetDiscoveryState,
+  targets: readonly ComputeTargetSummary[],
+): readonly TargetPresetView[] {
+  const existingIDs = new Set(targets.map((target) => target.id));
+  return discovery.presets.filter((preset) => !existingIDs.has(preset.id));
+}
+
+function showsManualFields(
+  draft: TargetFormDraft,
+  discovering: boolean,
+  presets: readonly TargetPresetView[],
+): boolean {
+  return Boolean(draft.editingID) || draft.custom ||
+    (!discovering && presets.length === 0);
 }
 
 function buildCapabilityControls(
@@ -510,6 +593,9 @@ export function buildUpsertInput(
     mode: draft.mode,
     config,
     capabilities,
+    ...(!draft.editingID && !draft.custom && draft.presetID
+      ? { createOnly: true }
+      : {}),
   };
 }
 
@@ -524,13 +610,17 @@ function modeOptionsFor(
 
 /** One per serving OTK. Owns live compute target state, grants, and generic form draft. */
 export function createTargets(ports: TargetsPorts): Targets {
-  const { state, update } = (ports.factory ?? createState)({
+  const { state, update, subscribe } = (ports.factory ?? createState)({
     frame: undefined as TargetsFrame | undefined,
     changes: {} as Record<string, boolean | undefined>,
     draft: emptyTargetDraft(),
     loading: false,
+    discovery: {} as Record<string, TargetDiscoveryState | undefined>,
   });
   const waiters = createWelcomeEpochWaiters();
+  let discoveryEnabled = false;
+  let discoverySeq = 0;
+  let discoveryRequest: TargetDiscoveryRequest | undefined;
 
   function providersList(): readonly TargetProviderDescriptor[] {
     return state.frame?.providers ?? [];
@@ -544,12 +634,117 @@ export function createTargets(ports: TargetsPorts): Targets {
     return list.find((item) => item.kind === kind);
   }
 
+  function abortDiscovery(): TargetDiscoveryRequest | undefined {
+    const request = discoveryRequest;
+    discoveryRequest = undefined;
+    request?.abort.abort();
+    return request;
+  }
+
+  function cancelDiscovery(): void {
+    const request = abortDiscovery();
+    if (request) {
+      update(function clearCancelledDiscovery(draft) {
+        delete draft.discovery[request.provider];
+      });
+    }
+  }
+
+  function discoveryIsCurrent(request: TargetDiscoveryRequest): boolean {
+    return discoveryRequest?.seq === request.seq &&
+      waiters.epoch() === request.epoch &&
+      state.draft.provider === request.provider;
+  }
+
+  function suggestPreset(draft: typeof state): void {
+    const form = draft.draft;
+    if (
+      form.editingID || form.custom || form.id || form.label ||
+      Object.values(form.fieldDrafts).some((field) => field.touched)
+    ) return;
+    const provider = findProvider(form.provider, draft.frame?.providers ?? []);
+    if (!provider) return;
+    const first = availablePresets(
+      draft.discovery[provider.kind] ?? idleDiscovery,
+      draft.frame?.targets ?? [],
+    )[0];
+    if (first) draft.draft = applyPreset(provider, first);
+  }
+
+  function publishDiscovery(
+    request: TargetDiscoveryRequest,
+    discovery: TargetDiscoveryState,
+  ): void {
+    if (!discoveryIsCurrent(request)) return;
+    discoveryRequest = undefined;
+    update(function publishPresets(draft) {
+      if (draft.draft.provider !== request.provider || draft.draft.editingID) {
+        return;
+      }
+      draft.discovery[request.provider] = discovery;
+      suggestPreset(draft);
+    });
+  }
+
+  async function discoverTargets(
+    discover: NonNullable<TargetsPorts["discover"]>,
+    request: TargetDiscoveryRequest,
+  ): Promise<void> {
+    const kind = request.provider;
+    try {
+      const result = await discover(kind, request.abort.signal);
+      publishDiscovery(
+        request,
+        result.provider === kind
+          ? { phase: "ready", presets: result.presets }
+          : { phase: "failed", presets: [] },
+      );
+    } catch {
+      publishDiscovery(request, { phase: "failed", presets: [] });
+    }
+  }
+
+  function reconcileDiscovery(): void {
+    const kind = state.draft.provider;
+    const active = discoveryEnabled && ports.connected() &&
+      !state.draft.editingID && Boolean(findProvider(kind));
+    if (discoveryRequest) {
+      if (!active || discoveryRequest.provider !== kind) cancelDiscovery();
+      return;
+    }
+    if (!active || !ports.discover || state.discovery[kind]) return;
+    const request: TargetDiscoveryRequest = {
+      provider: kind,
+      epoch: waiters.epoch(),
+      seq: ++discoverySeq,
+      abort: new AbortController(),
+    };
+    discoveryRequest = request;
+    update(function markDiscovering(draft) {
+      draft.discovery[kind] = { phase: "loading", presets: [] };
+    });
+    void discoverTargets(ports.discover, request);
+  }
+
+  function refreshDiscovery(): void {
+    discoveryEnabled = true;
+    if (discoveryRequest?.provider === state.draft.provider) return;
+    update(function invalidateDiscovery(draft) {
+      delete draft.discovery[draft.draft.provider];
+    });
+  }
+
   function receive(frame: ServerFrame): void {
     if (frame.t === "welcome") {
+      waiters.onWelcome();
+      abortDiscovery();
       update(function reset(draft) {
         delete draft.frame;
+        draft.discovery = {};
+        if (draft.draft.presetID && !draft.draft.custom) {
+          draft.draft = emptyTargetDraft();
+        }
       });
-      waiters.onWelcome();
       return;
     }
     if (
@@ -566,11 +761,16 @@ export function createTargets(ports: TargetsPorts): Targets {
           const next = emptyTargetDraft(providers[0]);
           draft.draft = {
             ...next,
-            id: draft.draft.id,
-            label: draft.draft.label,
+            id: draft.draft.presetID && !draft.draft.custom
+              ? ""
+              : draft.draft.id,
+            label: draft.draft.presetID && !draft.draft.custom
+              ? ""
+              : draft.draft.label,
           };
         }
       }
+      suggestPreset(draft);
     });
     waiters.notify(frame.revision);
   }
@@ -626,13 +826,42 @@ export function createTargets(ports: TargetsPorts): Targets {
     if (state.draft.editingID) return;
     const descriptor = findProvider(kind);
     if (!descriptor) return;
+    discoveryEnabled = true;
+    if (state.draft.provider === kind) {
+      reconcileDiscovery();
+      return;
+    }
     update(function chooseProvider(draft) {
       const next = emptyTargetDraft(descriptor);
+      const preserveInput = !draft.draft.presetID || draft.draft.custom;
       draft.draft = {
         ...next,
-        id: draft.draft.id,
-        label: draft.draft.label,
+        id: preserveInput ? draft.draft.id : "",
+        label: preserveInput ? draft.draft.label : "",
+        custom: draft.draft.custom,
       };
+      suggestPreset(draft);
+    });
+  }
+
+  function selectPreset(id: string): void {
+    if (state.draft.editingID) return;
+    const provider = findProvider(state.draft.provider);
+    if (!provider) return;
+    const preset = availablePresets(
+      state.discovery[provider.kind] ?? idleDiscovery,
+      state.frame?.targets ?? [],
+    ).find((item) => item.id === id);
+    if (!preset) return;
+    update(function usePreset(draft) {
+      draft.draft = applyPreset(provider, preset);
+    });
+  }
+
+  function customize(): void {
+    if (state.draft.editingID) return;
+    update(function showManualDraft(draft) {
+      draft.draft = { ...draft.draft, custom: true };
     });
   }
 
@@ -743,11 +972,15 @@ export function createTargets(ports: TargetsPorts): Targets {
     });
   }
 
-  function cancelEdit(): void {
-    const firstProvider = providersList()[0];
+  function resetDraft(provider = providersList()[0]): void {
     update(function reset(draft) {
-      draft.draft = emptyTargetDraft(firstProvider);
+      draft.draft = emptyTargetDraft(provider);
+      suggestPreset(draft);
     });
+  }
+
+  function cancelEdit(): void {
+    resetDraft();
   }
 
   async function save(): Promise<boolean> {
@@ -757,14 +990,21 @@ export function createTargets(ports: TargetsPorts): Targets {
     const descriptor = findProvider(state.draft.provider);
     const derived = deriveFieldProjection(state.draft, descriptor);
     const input = buildUpsertInput(state.draft, descriptor);
+    const discovery = state.discovery[state.draft.provider] ?? idleDiscovery;
+    const presets = availablePresets(discovery, state.frame?.targets ?? []);
     if (
       !input.id || !input.label || !input.provider ||
       Object.keys(derived.issues).length > 0
     ) {
+      if (
+        !showsManualFields(state.draft, discovery.phase === "loading", presets)
+      ) {
+        customize();
+      }
       return false;
     }
     const ok = await mutate("save", true, ports.upsert, input);
-    if (ok) cancelEdit();
+    if (ok) resetDraft(input.createOnly ? descriptor : undefined);
     return ok;
   }
 
@@ -794,6 +1034,9 @@ export function createTargets(ports: TargetsPorts): Targets {
     const providers = frame.providers ?? [];
     const providerMap = new Map(providers.map((p) => [p.kind, p]));
     const activeProvider = providerMap.get(state.draft.provider);
+    const discovery = state.discovery[state.draft.provider] ?? idleDiscovery;
+    const presets = availablePresets(discovery, frame.targets);
+    const discovering = discovery.phase === "loading";
     const derived = deriveFieldProjection(state.draft, activeProvider);
     const scopes = ports.scopes();
     const scopeLabels = new Map(
@@ -808,6 +1051,17 @@ export function createTargets(ports: TargetsPorts): Targets {
     return {
       connected: ports.connected(),
       saving: state.changes.save === true,
+      discovering,
+      discoveryFailed: discovery.phase === "failed",
+      presetOptions: presets.map((preset) => ({
+        value: preset.id,
+        label: preset.label,
+        detail: preset.detail,
+      })),
+      selectedPresetID: presets.some((p) => p.id === state.draft.presetID)
+        ? state.draft.presetID
+        : "",
+      showFields: showsManualFields(state.draft, discovering, presets),
       providers,
       providerOptions: providers.map((provider) => ({
         value: provider.kind,
@@ -886,9 +1140,13 @@ export function createTargets(ports: TargetsPorts): Targets {
   }
 
   function stop(): void {
+    discoveryEnabled = false;
+    unsubscribeDiscovery();
+    cancelDiscovery();
     waiters.stop();
   }
 
+  const unsubscribeDiscovery = subscribe(reconcileDiscovery);
   return {
     get settings() {
       return settings();
@@ -900,6 +1158,9 @@ export function createTargets(ports: TargetsPorts): Targets {
     refresh,
     editDraft,
     selectProvider,
+    selectPreset,
+    customize,
+    refreshDiscovery,
     setFieldText,
     setFieldValue,
     pickFieldChoice,

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import type {
   ComputeTargetSummary,
   TargetGrantInput,
+  TargetPresetView,
   TargetProviderDescriptor,
   TargetsFrame,
   TargetUpsertInput,
@@ -82,6 +83,203 @@ const providerB: TargetProviderDescriptor = {
     lifecycle: { start: true },
   },
 };
+
+function machinePreset(id: string): TargetPresetView {
+  return {
+    id,
+    label: `${id} VM`,
+    detail: "stopped",
+    mode: "static",
+    config: {
+      endpoint: "local://system",
+      name: id,
+      workspace: "/home/tester/work",
+      port: 2222,
+    },
+    capabilities: { lifecycle: { start: true }, snapshots: { list: true } },
+  };
+}
+
+function configuredPreset(preset: TargetPresetView): ComputeTargetSummary {
+  return {
+    ...preset,
+    provider: providerA.kind,
+    revision: 1,
+    createdAt: 1,
+    updatedAt: 1,
+  };
+}
+
+Deno.test("target presets omit configured IDs and a compact add is create-only even across a conflicting save", async () => {
+  const configured = machinePreset("existing");
+  const available = machinePreset("available");
+  const next = machinePreset("next");
+  const frame: TargetsFrame = {
+    t: "targets",
+    revision: 1,
+    providers: [providerB, providerA],
+    targets: [configuredPreset(configured)],
+    grants: [],
+  };
+  const reply = Promise.withResolvers<{
+    provider: string;
+    presets: readonly TargetPresetView[];
+  }>();
+  const upserts: TargetUpsertInput[] = [];
+  const conflict = new Error("Target already exists");
+  const owner = createTargets({
+    connected: () => true,
+    scopes: () => [],
+    discover: () => reply.promise,
+    upsert(input) {
+      upserts.push(input);
+      if (upserts.length === 1) return Promise.reject(conflict);
+      owner.receive({
+        ...frame,
+        revision: upserts.length,
+        targets: [
+          ...frame.targets,
+          configuredPreset({ ...available, id: input.id }),
+        ],
+      });
+      return Promise.resolve({ revision: upserts.length });
+    },
+  });
+  owner.receive(frame);
+  owner.selectProvider(providerA.kind);
+  assertEquals(owner.settings?.discovering, true);
+  reply.resolve({
+    provider: providerA.kind,
+    presets: [configured, available, next],
+  });
+  await reply.promise;
+  assertEquals(owner.settings?.selectedPresetID, available.id);
+  assertEquals(owner.settings?.presetOptions.map((option) => option.value), [
+    available.id,
+    next.id,
+  ]);
+  owner.selectPreset(configured.id);
+  assertEquals(owner.settings?.draft.id, available.id);
+  assertEquals(owner.settings?.showFields, false);
+  owner.customize();
+  assertEquals(owner.settings?.showFields, true);
+  assertEquals(owner.settings?.fieldValues, available.config);
+  assertEquals(owner.settings?.draft.capabilities.snapshotsList, true);
+  owner.selectPreset(available.id);
+  assertEquals(owner.settings?.draft.custom, false);
+  await assertRejects(() => owner.save(), Error, conflict.message);
+  assertEquals(upserts[0].createOnly, true);
+  assertEquals(owner.settings?.selectedPresetID, available.id);
+  assertEquals(owner.settings?.saving, false);
+  assertEquals(await owner.save(), true);
+  assertEquals(upserts[1].createOnly, true);
+  assertEquals(owner.settings?.draft.provider, providerA.kind);
+  assertEquals(owner.settings?.selectedPresetID, next.id);
+  assertEquals(owner.settings?.presetOptions.map((option) => option.value), [
+    next.id,
+  ]);
+
+  owner.customize();
+  owner.editDraft({ id: "manual" });
+  assertEquals(await owner.save(), true);
+  assertEquals(upserts[2].createOnly, undefined);
+  owner.stop();
+});
+
+Deno.test("target discovery is lazy, aborts outdated reads, and ignores their replies", async () => {
+  const calls: Array<{
+    provider: string;
+    signal?: AbortSignal;
+    reply: PromiseWithResolvers<{
+      provider: string;
+      presets: readonly TargetPresetView[];
+    }>;
+  }> = [];
+  const owner = createTargets({
+    connected: () => true,
+    scopes: () => [],
+    discover(provider, signal) {
+      const reply = Promise.withResolvers<{
+        provider: string;
+        presets: readonly TargetPresetView[];
+      }>();
+      calls.push({ provider, signal, reply });
+      return reply.promise;
+    },
+  });
+  const frame: TargetsFrame = {
+    t: "targets",
+    revision: 1,
+    targets: [],
+    grants: [],
+  };
+  owner.receive(frame);
+  owner.refreshDiscovery();
+  assertEquals(calls.length, 0);
+  owner.receive({ ...frame, revision: 2, providers: [providerA, providerB] });
+  assertEquals(calls[0].provider, providerA.kind);
+  owner.selectProvider(providerB.kind);
+  assert(calls[0].signal?.aborted);
+  assertEquals(calls[1].provider, providerB.kind);
+  calls[0].reply.resolve({
+    provider: providerA.kind,
+    presets: [machinePreset("old")],
+  });
+  await calls[0].reply.promise;
+  assertEquals(owner.settings?.discovering, true);
+  assertEquals(owner.settings?.draft.id, "");
+  owner.receive({ t: "welcome" } as unknown as TargetsFrame);
+  assert(calls[1].signal?.aborted);
+  owner.receive({ ...frame, providers: [providerA, providerB] });
+  assertEquals(calls[2].provider, providerB.kind);
+  calls[1].reply.resolve({
+    provider: providerB.kind,
+    presets: [machinePreset("stale")],
+  });
+  await calls[1].reply.promise;
+  assertEquals(owner.settings?.draft.id, "");
+  assertEquals(owner.settings?.presetOptions, []);
+  calls[2].reply.reject(new Error("Provider unavailable"));
+  await assertRejects(() => calls[2].reply.promise);
+  assertEquals(owner.settings?.discoveryFailed, true);
+  assertEquals(owner.settings?.discovering, false);
+  assertEquals(owner.settings?.showFields, true);
+  owner.refreshDiscovery();
+  assertEquals(calls[3].provider, providerB.kind);
+  owner.stop();
+  assert(calls[3].signal?.aborted);
+  calls[3].reply.resolve({
+    provider: providerB.kind,
+    presets: [machinePreset("disposed")],
+  });
+  await calls[3].reply.promise;
+  assertEquals(owner.settings?.presetOptions, []);
+});
+
+Deno.test("compact preset validation opens the manual fields and retains the preset draft", async () => {
+  const preset = { ...machinePreset("incomplete"), config: {} };
+  const owner = createTargets({
+    connected: () => true,
+    scopes: () => [],
+    discover: (provider) => Promise.resolve({ provider, presets: [preset] }),
+  });
+  owner.receive({
+    t: "targets",
+    revision: 1,
+    providers: [providerA],
+    targets: [],
+    grants: [],
+  });
+  owner.refreshDiscovery();
+  await Promise.resolve();
+  assertEquals(owner.settings?.showFields, false);
+  assertEquals(await owner.save(), false);
+  assertEquals(owner.settings?.showFields, true);
+  assertEquals(owner.settings?.draft.id, preset.id);
+  assertEquals(owner.settings?.draft.custom, true);
+  assert(owner.settings?.fieldIssues.name);
+  owner.stop();
+});
 
 Deno.test("createTargets drives form state dynamically from provider descriptors, handles grants, and resets on welcome", async () => {
   const upserts: TargetUpsertInput[] = [];
