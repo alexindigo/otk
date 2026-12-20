@@ -42,18 +42,12 @@ test.describe("live hints", () => {
       await expect(page.locator('[data-binding="prompt.submit"] kbd'))
         .toHaveText("Ctrl+Enter");
       await expect(button).toHaveAttribute("aria-description", reboundTitle);
-      // Style7 ProjectInbox owns navigation (style7fix note; decision 54).
-      await expect(
-        page.getByRole("button", {
-          name: "Search commands",
-          exact: true,
-          includeHidden: true,
-        }),
-      )
-        .toHaveAttribute(
-          "aria-description",
-          "Command search - open the searchable list of actions and navigation. (Ctrl+J)",
-        );
+      await expect(page.locator('[data-binding="palette.open"] kbd'))
+        .toHaveText("Ctrl+J");
+      await expect(page.locator(".otk-inbox-search")).toHaveAttribute(
+        "aria-description",
+        "Search indexed sessions, notes, added documents and logs.",
+      );
       await page.keyboard.press("Escape");
       await page.reload();
       await prompt(page).fill("Inspect saved shortcut hints");

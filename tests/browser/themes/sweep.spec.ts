@@ -654,7 +654,7 @@ test(
                     }),
                   ).toEqual([0, 0]);
                   await expect(page.locator(".otk-inbox-search"))
-                    .toHaveAttribute("aria-label", "Search commands");
+                    .toHaveAccessibleName("Search sessions & knowledge");
                   expect(
                     await page.locator(
                       '[data-crumb="tstv1-otk"] .otk-status-light',
@@ -925,7 +925,7 @@ test(
         for (const theme of manifest.themes) {
           await test.step(theme.id, async () => {
             await paint(theme);
-            await page.locator(".otk-inbox-search").click();
+            await page.keyboard.press("Control+k");
             await page.locator("input[name=command-search]").fill(
               "Choose theme",
             );

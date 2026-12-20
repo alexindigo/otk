@@ -84,9 +84,13 @@ test(
     await page.locator(".otk-corner-right").click();
     await expect(page.locator(".otk-right-panel")).toBeHidden();
     const search = page.locator(".otk-inbox-search");
-    await expect(search).toHaveAttribute("aria-label", "Search commands");
+    await expect(search).toHaveAccessibleName("Search sessions & knowledge");
     await search.click();
-    await expect(page.locator("input[name=command-search]")).toBeVisible();
+    const dialog = page.getByRole("dialog", {
+      name: "Search sessions & knowledge",
+      exact: true,
+    });
+    await expect(dialog.getByRole("searchbox")).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(search).toBeFocused();
     await page.locator(".otk-right-rail [data-panel-view=sessions]").click();
@@ -212,8 +216,10 @@ test(
     await expect(page.locator(":popover-open")).toBeVisible();
     await page.locator(".otk-inbox-search").click();
     await expect(page.locator(":popover-open")).toHaveCount(0);
-    await expect(page.getByRole("dialog", { name: "Commands", exact: true }))
-      .toBeVisible();
+    await expect(page.getByRole("dialog", {
+      name: "Search sessions & knowledge",
+      exact: true,
+    })).toBeVisible();
     await page.keyboard.press("Escape");
   },
 );
