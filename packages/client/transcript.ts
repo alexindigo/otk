@@ -144,6 +144,7 @@ export function olderJoinsNewestRead(input: {
 interface TranscriptEdge {
   scrollTop: number;
   viewportHeight: number;
+  following?: boolean;
 }
 
 export function shouldPrefetchOlderEdge(
@@ -158,6 +159,18 @@ export function shouldPrefetchOlderEdge(
     !input.paging &&
     input.viewportHeight > 0 &&
     input.scrollTop <= Math.max(input.viewportHeight, 400);
+}
+
+/** A reader at the top boundary has explicit demand for older history. */
+export function shouldShowTopEdgePaging(
+  input: TranscriptEdge & {
+    hasOlder: boolean;
+    exhausted: boolean;
+    loading: boolean;
+  },
+): boolean {
+  return input.hasOlder && !input.exhausted && !input.loading &&
+    !input.following && input.viewportHeight > 0 && input.scrollTop <= 1;
 }
 
 /** Show visible paging status only for explicit user paging, explicit gap
@@ -632,6 +645,16 @@ export function createTranscript(
         : undefined,
     };
     readProgress.receive("page", readFacts);
+  };
+  const promotePaging = () => {
+    if (state.paging) return;
+    readLabel = "Loading earlier messages";
+    if (!readProgress.display("page", readLabel).busy) {
+      readStage("reading", `${generation}:${load}:older:top`);
+    }
+    setState((draft) => {
+      draft.paging = true;
+    });
   };
   const finishCoverage = () => {
     const pending = boundaryRead, page = pending?.complete;
@@ -2134,14 +2157,14 @@ export function createTranscript(
       if (removed.size && retainedWindow) publishGaps(draft);
     });
   };
+  const canPromoteTopEdge = () =>
+    !!selected && !repairingHead && !state.loading && !state.exhausted &&
+    !state.pageError && !pendingRecovery && !state.gaps.length &&
+    state.continuity === "ready";
+  const canReserve = () =>
+    canPromoteTopEdge() && state.load?.state !== "loading";
   const reserve = () => {
-    if (
-      !selected || repairingHead || state.loading || state.paging || inFlight ||
-      state.exhausted ||
-      state.pageError || pendingRecovery || state.gaps.length ||
-      state.continuity !== "ready" ||
-      state.load?.state === "loading"
-    ) return;
+    if (!canReserve() || state.paging || inFlight) return;
     const ids = state.messageIDs;
     const first = range ? ids.indexOf(range.first) : -1;
     const nearTop = state.temperature === "screen" && readingEdge &&
@@ -2152,18 +2175,20 @@ export function createTranscript(
         loading: state.loading,
         paging: state.paging,
       });
-    const normal = ids.length < MESSAGE_ADMISSION_WATERMARK ||
+    const watermark = ids.length < MESSAGE_ADMISSION_WATERMARK ||
       (acquired.next === undefined && state.temperature === "screen") ||
       (state.temperature === "screen" && first >= 0 &&
-        first <= MESSAGE_ADMISSION_WATERMARK) ||
-      nearTop;
+        first <= MESSAGE_ADMISSION_WATERMARK);
     // Selected newest-page admission has its own path. Do not grow the
     // resident tail on the first layout before source has intersected it.
     const fill = retainedWindow && ids.length < MESSAGE_WINDOW_SIZE &&
       (state.temperature !== "screen" || range !== undefined);
-    if (normal || fill) {
+    if (watermark || nearTop || fill) {
+      // Edge geometry is valid for one dispatch. The viewport reports a new
+      // sample after anchoring the prepended page.
+      if (nearTop) readingEdge = undefined;
       automatic = true;
-      const work = normal
+      const work = watermark || nearTop
         ? owner.older()
         : paginate(undefined, undefined, undefined, 1);
       automatic = false;
@@ -2424,7 +2449,28 @@ export function createTranscript(
     },
     prefetchOlder(edge) {
       readingEdge = edge;
-      if (edge) reserve();
+      if (!edge) return;
+      if (
+        state.temperature === "screen" &&
+        shouldShowTopEdgePaging({
+          ...edge,
+          hasOlder: state.olderCursor !== null,
+          exhausted: state.exhausted,
+          loading: state.loading,
+        })
+      ) {
+        if (inFlight && canPromoteTopEdge()) {
+          readingEdge = undefined;
+          promotePaging();
+          return;
+        }
+        if (!inFlight && !state.paging && canReserve()) {
+          readingEdge = undefined;
+          void owner.older();
+          return;
+        }
+      }
+      reserve();
     },
     async ensure(messageID, signal) {
       const lifetime = generation;
@@ -2898,11 +2944,7 @@ export function createTranscript(
     },
     older(): Promise<void> {
       if (inFlight) {
-        if (!automatic && !state.paging && current(generation, load)) {
-          setState((draft) => {
-            draft.paging = true;
-          });
-        }
+        if (!automatic) promotePaging();
         return inFlight;
       }
       if (repairingHead) return repairingHead;
@@ -3221,8 +3263,18 @@ export function createTranscript(
     };
     const work = read().finally(() => {
       lease?.release();
-      if (inFlight === work) inFlight = undefined;
+      if (inFlight === work) {
+        inFlight = undefined;
+        // Scrolls during the read measured the pre-prepend layout.
+        readingEdge = undefined;
+      }
       if (current(id, request)) {
+        if (
+          readFacts?.generation === `${id}:${request}:older:top` &&
+          state.load?.state !== "loading"
+        ) {
+          readStage("ready", readFacts.generation);
+        }
         if (state.paging) {
           setState((draft) => {
             draft.paging = false;

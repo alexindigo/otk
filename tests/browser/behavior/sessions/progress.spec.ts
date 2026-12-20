@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { expect } from "../../fixtures/evidence.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
+import { wheelViewport } from "../../pages/transcript.ts";
 test.use({ profile: "contract-sessions-progress" });
 test("progress.count-rate-eta-and-stalled-wait", {
   tag: ["@load", "@sessions", "@messages", "@transport", "@visual"],
@@ -265,3 +267,53 @@ test(
     ).toBe(bodyBefore?.y);
   },
 );
+
+test.describe("top-edge transcript progress", () => {
+  test.use({ profile: "contract-messages-window" });
+  test("progress.top-edge-page-takes-precedence-over-indexing", {
+    tag: ["@load", "@sessions", "@messages", "@transport"],
+  }, async ({ isolatedState: state, page }) => {
+    const socket = await wire(page);
+    const id = "tstv1-otk";
+    await openSession(state, page, id);
+    const viewport = page.locator(".otk-messages");
+    await expect.poll(() => viewport.evaluate((el) => el.scrollTop))
+      .toBeGreaterThan(400);
+    const status = page.locator(".otk-shell-progress");
+    const now = await page.evaluate(() => Date.now());
+    socket.fault({
+      t: "digest.progress",
+      values: [{
+        generation: "paging-index-progress",
+        phase: "summaries",
+        eligible: 251,
+        completed: 80,
+        queued: 171,
+        chunks: 1,
+        messages: 80,
+        activeMs: 0,
+        started: now,
+        advanced: now,
+      }],
+    });
+    await expect(status).toHaveText("Indexing sessions: 80 of 251");
+
+    socket.hold((frame, request) =>
+      request?.method === "session.messages" &&
+      request.params?.sessionID === id && !!request.params.before &&
+      (frame.t === "load.chunk" || frame.t === "request.result")
+    );
+    await wheelViewport(viewport, -100000, undefined, "top");
+    await expect.poll(() => viewport.evaluate((el) => el.scrollTop))
+      .toBeLessThanOrEqual(1);
+    await expect.poll(() =>
+      socket.held.some(({ frame }) => frame.t === "request.result")
+    ).toBe(true);
+    await expect(status).toHaveText("Loading earlier messages...");
+
+    socket.release();
+    await expect.poll(() => viewport.evaluate((el) => el.scrollTop))
+      .toBeGreaterThan(1);
+    await expect(status).toHaveText("Indexing sessions: 80 of 251");
+  });
+});

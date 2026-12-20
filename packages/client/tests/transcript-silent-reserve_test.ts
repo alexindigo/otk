@@ -62,6 +62,33 @@ function fixture() {
   };
 }
 
+async function admitReserve(f: ReturnType<typeof fixture>, count: number) {
+  await flush();
+  const all = Array.from(
+    { length: count },
+    (_, i) => msg(`m${String(i).padStart(2, "0")}`, i),
+  );
+  for (
+    const [index, before] of [
+      undefined,
+      `fixture:${count - 10}`,
+      `fixture:${count - 20}`,
+    ].entries()
+  ) {
+    replyRequest(
+      f.connection.rpc,
+      f.requests[index],
+      fixturePage(target.sessionID, all, before),
+    );
+    await flush();
+    f.transcript.viewport({ first: all[count - 3].id, last: all.at(-1)!.id });
+    await flush();
+  }
+  assertEquals(f.requests.length, 3);
+  assertEquals(f.transcript.state.olderCursor, `fixture:${count - 30}`);
+  return all;
+}
+
 Deno.test("shouldShowPagingStatus hides automatic background reserve over painted messages only", () => {
   assertEquals(
     shouldShowPagingStatus({
@@ -109,6 +136,9 @@ Deno.test("shouldPrefetchOlderEdge requires a usable viewport and an available o
   const edge = transcriptModel.shouldPrefetchOlderEdge;
   assertEquals(typeof edge, "function");
   assert(edge(input));
+  assert(edge({ ...input, scrollTop: 0 }));
+  assert(edge({ ...input, scrollTop: 1 }));
+  assert(edge({ ...input, scrollTop: 2 }));
   assert(!edge({ ...input, scrollTop: 401 }));
   assert(edge({ ...input, scrollTop: 700, viewportHeight: 700 }));
   assert(!edge({ ...input, scrollTop: 701, viewportHeight: 700 }));
@@ -119,37 +149,80 @@ Deno.test("shouldPrefetchOlderEdge requires a usable viewport and an available o
   assert(!edge({ ...input, paging: true }));
 });
 
-Deno.test("near-edge reserve admits a page outside the source watermark", async () => {
+Deno.test("shouldShowTopEdgePaging distinguishes explicit demand from proactive prefetch", () => {
+  const input = {
+    scrollTop: 0,
+    viewportHeight: 300,
+    hasOlder: true,
+    exhausted: false,
+    loading: false,
+  };
+  const edge = transcriptModel.shouldShowTopEdgePaging;
+  assert(edge(input));
+  assert(!edge({ ...input, following: true }));
+  assert(edge({ ...input, following: false }));
+  assert(edge({ ...input, scrollTop: 1 }));
+  assert(!edge({ ...input, scrollTop: 2 }));
+  assert(!edge({ ...input, viewportHeight: 0 }));
+  assert(!edge({ ...input, hasOlder: false }));
+  assert(!edge({ ...input, exhausted: true }));
+  assert(!edge({ ...input, loading: true }));
+});
+
+Deno.test("a following viewport at the top keeps reserve silent until the reader takes over", async () => {
   const f = fixture();
   try {
-    await flush();
-    const all = Array.from(
-      { length: 35 },
-      (_, i) => msg(`m${String(i).padStart(2, "0")}`, i),
-    );
-    for (
-      const [index, before] of [undefined, "fixture:25", "fixture:15"].entries()
-    ) {
-      replyRequest(
-        f.connection.rpc,
-        f.requests[index],
-        fixturePage(target.sessionID, all, before),
-      );
-      await flush();
-      f.transcript.viewport({ first: "m32", last: "m34" });
-      await flush();
-    }
+    await admitReserve(f, 35);
+    const edge = { scrollTop: 0, viewportHeight: 300 };
+    f.transcript.prefetchOlder?.({ ...edge, following: true });
+    assertEquals(f.requests.length, 4);
+    assertEquals(f.transcript.state.paging, false);
+    assertEquals(f.transcript.progress?.().text, "");
+
+    f.transcript.prefetchOlder?.({ ...edge, following: false });
+    assertEquals(f.requests.length, 4);
+    assertEquals(f.transcript.state.paging, true);
+    assertEquals(f.transcript.progress?.().text, "Loading earlier messages...");
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("top-edge demand promotes a silent reserve page after pending coverage arrives", async () => {
+  const f = fixture();
+  try {
+    const all = await admitReserve(f, 35);
     f.transcript.prefetchOlder?.({ scrollTop: 401, viewportHeight: 300 });
     assertEquals(f.requests.length, 3);
 
     f.transcript.prefetchOlder?.({ scrollTop: 400, viewportHeight: 300 });
+    assertEquals(f.requests.length, 4);
+    assertEquals(f.transcript.state.paging, false);
+    // The server announces admission before it returns any older bodies.
+    const { ref } = f.requests[3];
+    f.owner.receive(target.sidecarId, {
+      t: "load.chunk",
+      request: ref,
+      epoch: f.connection.viewEpoch,
+      load: {
+        id: ref.key,
+        scope: { kind: "session-messages", sessionID: target.sessionID },
+        boundary: { kind: "page", before: "fixture:5", limit: 10 },
+        generation: "pending",
+        revision: 0,
+        state: "loading",
+      },
+      data: { kind: "message-page", page: null },
+    }, true);
+    assertEquals(f.transcript.state.load?.state, "loading");
     f.transcript.prefetchOlder?.({ scrollTop: 0, viewportHeight: 300 });
     assertEquals(f.requests.length, 4);
     assertEquals(f.requests[3].params, {
       sessionID: target.sessionID,
       before: "fixture:5",
     });
-    assertEquals(f.transcript.state.paging, false);
+    assertEquals(f.transcript.state.paging, true);
+    assertEquals(f.transcript.progress?.().text, "Loading earlier messages...");
     replyRequest(
       f.connection.rpc,
       f.requests[3],
@@ -159,6 +232,70 @@ Deno.test("near-edge reserve admits a page outside the source watermark", async 
     assertEquals(f.transcript.state.messageIDs, all.map(({ id }) => id));
     assertEquals(f.transcript.state.olderCursor, null);
     assertEquals(f.requests.length, 4);
+    assertEquals(f.transcript.state.paging, false);
+    assertEquals(f.transcript.progress?.().text, "");
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("top-edge scroll starts explicit paging and does not spin on a stale readingEdge", async () => {
+  const f = fixture();
+  try {
+    // Leave a cursor after the first edge-driven prepend.
+    const all = await admitReserve(f, 45);
+    const edge = { scrollTop: 0, viewportHeight: 300 };
+    f.transcript.prefetchOlder?.(edge);
+    assertEquals(f.requests.length, 4);
+    assertEquals(f.transcript.state.paging, true);
+    assertEquals(f.transcript.progress?.().text, "Loading earlier messages...");
+    replyRequest(
+      f.connection.rpc,
+      f.requests[3],
+      fixturePage(target.sessionID, all, "fixture:15"),
+    );
+    await flush();
+    assertEquals(f.transcript.state.olderCursor, "fixture:5");
+    assertEquals(f.transcript.state.paging, false);
+    assertEquals(f.requests.length, 4);
+
+    f.transcript.prefetchOlder?.(edge);
+    assertEquals(f.requests.length, 5);
+    assertEquals(f.requests[4].params, {
+      sessionID: target.sessionID,
+      before: "fixture:5",
+    });
+    assertEquals(f.transcript.state.paging, true);
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("mid-scroll near-top prefetch consumes readingEdge and fetches one page until layout updates", async () => {
+  const f = fixture();
+  try {
+    const all = await admitReserve(f, 45);
+    f.transcript.prefetchOlder?.({ scrollTop: 200, viewportHeight: 300 });
+    assertEquals(f.requests.length, 4);
+    assertEquals(f.transcript.state.paging, false);
+    // More scroll events may arrive against the same layout during the read.
+    f.transcript.prefetchOlder?.({ scrollTop: 150, viewportHeight: 300 });
+    replyRequest(
+      f.connection.rpc,
+      f.requests[3],
+      fixturePage(target.sessionID, all, "fixture:15"),
+    );
+    await flush();
+    assertEquals(f.transcript.state.olderCursor, "fixture:5");
+    assertEquals(f.requests.length, 4);
+
+    f.transcript.prefetchOlder?.({ scrollTop: 200, viewportHeight: 300 });
+    assertEquals(f.requests.length, 5);
+    assertEquals(f.requests[4].params, {
+      sessionID: target.sessionID,
+      before: "fixture:5",
+    });
+    assertEquals(f.transcript.state.paging, false);
   } finally {
     f.stop();
   }

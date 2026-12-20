@@ -1097,15 +1097,36 @@ export default function SessionView(props: {
   const mountViewport = () => {
     // The branch owner chooses a single viewport. The live geometry and its
     // diagnostics only exist while that viewport owns the transcript slot.
+    let settledCursor = props.transcript?.state.olderCursor;
     createEffect(() => {
       const snapshot = geometry(), transcript = props.transcript;
       const state = transcript?.state;
-      const edge = snapshot?.revision && state?.olderCursor != null &&
-          state.continuity === "ready" && !state.loading && !state.paging
-        ? snapshot
-        : undefined;
-      return { transcript, edge };
-    }, ({ transcript, edge }) => transcript?.prefetchOlder?.(edge));
+      return {
+        transcript,
+        snapshot,
+        olderCursor: state?.olderCursor,
+        ready: state?.continuity === "ready" && !state.loading && !state.paging,
+      };
+    }, ({ transcript, snapshot, olderCursor, ready }) => {
+      if (olderCursor == null) settledCursor = olderCursor;
+      if (!ready || olderCursor == null) {
+        transcript?.prefetchOlder?.(undefined);
+        return;
+      }
+      if (!snapshot?.revision) return;
+      if (olderCursor === settledCursor) {
+        transcript?.prefetchOlder?.(snapshot);
+        return;
+      }
+      // The cursor advances with the page; sample only after layout has
+      // compensated for the prepend, including pages hidden inside a fold.
+      const frame = requestAnimationFrame(() => {
+        settledCursor = olderCursor;
+        const fresh = following?.snapshot();
+        if (fresh?.revision) transcript?.prefetchOlder?.(fresh);
+      });
+      return () => cancelAnimationFrame(frame);
+    });
     createEffect(() => ({
       sessionID: props.info?.id,
       keys: renderableRows().keys,
