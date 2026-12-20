@@ -22,6 +22,7 @@ export default function TargetSettings(props: {
     patch: Partial<Pick<TargetFormDraft, "id" | "label" | "mode">>,
   ): void;
   onSelectProvider(kind: string): void;
+  onSelectPreset(id: string): void;
   onFieldText(key: string, text: string): void;
   onFieldValue(key: string, value?: FormValue): void;
   onFieldChoice(key: string, value: string): void;
@@ -30,6 +31,7 @@ export default function TargetSettings(props: {
   onSetCapability(key: TargetCapabilityKey, value: boolean): void;
   editAction(id: string): ActionControl;
   cancelEditAction: ActionControl;
+  customizeAction: ActionControl;
   onSave(): Promise<void>;
   removeAction(id: string): ActionControl;
   destroyForkAction(id: string): ActionControl;
@@ -210,33 +212,12 @@ export default function TargetSettings(props: {
                   pending={settings().saving}
                   editableWhilePending
                   submitDisabled={!settings().connected ||
-                    !settings().activeProvider}
+                    !settings().activeProvider ||
+                    (!settings().showFields && !settings().selectedPresetID)}
                   onSubmit={async () => {
                     await props.onSave();
                   }}
                 >
-                  <label>
-                    Target ID<FormInput
-                      name="targetId"
-                      value={settings().draft.id}
-                      readonly={Boolean(settings().draft.editingID)}
-                      onInput={(event) =>
-                        props.onEditDraft({ id: event.currentTarget.value })}
-                      spellcheck={false}
-                      placeholder="build-target"
-                      required
-                    />
-                  </label>
-                  <label>
-                    Label<FormInput
-                      name="targetLabel"
-                      value={settings().draft.label}
-                      onInput={(event) =>
-                        props.onEditDraft({ label: event.currentTarget.value })}
-                      placeholder="Build target"
-                      required
-                    />
-                  </label>
                   <label>
                     Provider<FormSelect
                       name="targetProvider"
@@ -248,86 +229,149 @@ export default function TargetSettings(props: {
                       onValue={props.onSelectProvider}
                     />
                   </label>
-                  <Show when={settings().modeOptions.length > 1}>
+                  <Show
+                    when={!settings().draft.editingID &&
+                      (settings().discovering ||
+                        settings().presetOptions.length > 0)}
+                  >
                     <label>
-                      Mode<FormSelect
-                        name="targetMode"
-                        label="Mode"
-                        tooltip="Choose whether containers attach to a static target or fork ephemeral instances from a pool."
-                        value={settings().draft.mode}
-                        options={settings().modeOptions}
-                        readonly={Boolean(settings().draft.editingID)}
-                        onValue={(value) =>
-                          props.onEditDraft({
-                            mode: value === "pool" ? "pool" : "static",
-                          })}
+                      Available target<FormSelect
+                        name="targetPreset"
+                        label="Available target"
+                        value={settings().selectedPresetID}
+                        options={settings().presetOptions}
+                        pending={settings().discovering}
+                        triggerText={settings().discovering
+                          ? "Discovering available targets..."
+                          : settings().selectedPresetID
+                          ? undefined
+                          : "Choose an available target"}
+                        onValue={props.onSelectPreset}
                       />
                     </label>
-                  </Show>
-                  <For each={settings().fields} keyed={(field) => field.key}>
-                    {(field) => (
-                      <div>
-                        <span
-                          class="otk-control-label"
-                          title={field().title || field().key}
+                    <Show when={!settings().showFields}>
+                      <div class="otk-control-row">
+                        <ActionButton
+                          action={props.customizeAction}
+                          tooltip="Show all manual target configuration fields."
                         >
-                          {field().title || field().key}
-                        </span>
-                        <Show when={field().description}>
-                          {(description) => (
-                            <p class="otk-muted">
-                              {description()}
-                            </p>
-                          )}
-                        </Show>
-                        <FormField
-                          field={field()}
-                          draft={settings().draft.fieldDrafts[field().key] ??
-                            {}}
-                          value={settings().fieldValues[field().key]}
-                          onText={(value) =>
-                            props.onFieldText(field().key, value)}
-                          onValue={(value) =>
-                            props.onFieldValue(field().key, value)}
-                          onChoice={(value) =>
-                            props.onFieldChoice(field().key, value)}
-                          onCustomText={(value) =>
-                            props.onFieldCustomText(field().key, value)}
-                          onAddCustom={() =>
-                            props.onFieldAddCustom(field().key)}
-                        />
-                        <Show
-                          when={settings().draft.attempted &&
-                            settings().fieldIssues[field().key]}
-                        >
-                          {(issue) => <FeedbackStatus validation={issue()} />}
-                        </Show>
+                          Custom
+                        </ActionButton>
                       </div>
-                    )}
-                  </For>
-                  <Show when={settings().capabilityControls.length > 0}>
-                    <div
-                      role="group"
-                      aria-label="Capabilities"
-                    >
-                      <For
-                        each={settings().capabilityControls}
-                        keyed={(capability) => capability.key}
-                      >
-                        {(capability) => (
-                          <SettingsToggle
-                            label={capability().label}
-                            role="switch"
-                            tooltip={capability().tooltip}
-                            checked={capability().checked}
-                            disabled={!settings().connected ||
-                              settings().saving}
-                            onChange={(value) =>
-                              props.onSetCapability(capability().key, value)}
+                    </Show>
+                  </Show>
+                  <FeedbackStatus
+                    error={!settings().draft.editingID &&
+                        settings().discoveryFailed
+                      ? "Could not discover available targets."
+                      : undefined}
+                  />
+                  <Show when={settings().showFields}>
+                    <label>
+                      Target ID<FormInput
+                        name="targetId"
+                        value={settings().draft.id}
+                        readonly={Boolean(settings().draft.editingID)}
+                        onInput={(event) =>
+                          props.onEditDraft({ id: event.currentTarget.value })}
+                        spellcheck={false}
+                        placeholder="build-target"
+                        required
+                      />
+                    </label>
+                    <label>
+                      Label<FormInput
+                        name="targetLabel"
+                        value={settings().draft.label}
+                        onInput={(event) =>
+                          props.onEditDraft({
+                            label: event.currentTarget.value,
+                          })}
+                        placeholder="Build target"
+                        required
+                      />
+                    </label>
+                    <Show when={settings().modeOptions.length > 1}>
+                      <label>
+                        Mode<FormSelect
+                          name="targetMode"
+                          label="Mode"
+                          tooltip="Choose whether containers attach to a static target or fork ephemeral instances from a pool."
+                          value={settings().draft.mode}
+                          options={settings().modeOptions}
+                          readonly={Boolean(settings().draft.editingID)}
+                          onValue={(value) =>
+                            props.onEditDraft({
+                              mode: value === "pool" ? "pool" : "static",
+                            })}
+                        />
+                      </label>
+                    </Show>
+                    <For each={settings().fields} keyed={(field) => field.key}>
+                      {(field) => (
+                        <div>
+                          <span
+                            class="otk-control-label"
+                            title={field().title || field().key}
+                          >
+                            {field().title || field().key}
+                          </span>
+                          <Show when={field().description}>
+                            {(description) => (
+                              <p class="otk-muted">
+                                {description()}
+                              </p>
+                            )}
+                          </Show>
+                          <FormField
+                            field={field()}
+                            draft={settings().draft.fieldDrafts[field().key] ??
+                              {}}
+                            value={settings().fieldValues[field().key]}
+                            onText={(value) =>
+                              props.onFieldText(field().key, value)}
+                            onValue={(value) =>
+                              props.onFieldValue(field().key, value)}
+                            onChoice={(value) =>
+                              props.onFieldChoice(field().key, value)}
+                            onCustomText={(value) =>
+                              props.onFieldCustomText(field().key, value)}
+                            onAddCustom={() =>
+                              props.onFieldAddCustom(field().key)}
                           />
-                        )}
-                      </For>
-                    </div>
+                          <Show
+                            when={settings().draft.attempted &&
+                              settings().fieldIssues[field().key]}
+                          >
+                            {(issue) => <FeedbackStatus validation={issue()} />}
+                          </Show>
+                        </div>
+                      )}
+                    </For>
+                    <Show when={settings().capabilityControls.length > 0}>
+                      <div
+                        role="group"
+                        aria-label="Capabilities"
+                      >
+                        <For
+                          each={settings().capabilityControls}
+                          keyed={(capability) => capability.key}
+                        >
+                          {(capability) => (
+                            <SettingsToggle
+                              label={capability().label}
+                              role="switch"
+                              tooltip={capability().tooltip}
+                              checked={capability().checked}
+                              disabled={!settings().connected ||
+                                settings().saving}
+                              onChange={(value) =>
+                                props.onSetCapability(capability().key, value)}
+                            />
+                          )}
+                        </For>
+                      </div>
+                    </Show>
                   </Show>
                 </Form>
               </Show>

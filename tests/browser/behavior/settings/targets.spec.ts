@@ -3,7 +3,7 @@ import type { Locator, Page } from "@playwright/test";
 import { join } from "node:path";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import { seed } from "../../pages/attention.ts";
 
 test.use({ profile: "project-settings" });
@@ -138,4 +138,95 @@ test("settings.targets-live-management", {
   await expect(targets.getByText("No compute targets configured."))
     .toBeVisible();
   await expect(page.locator('[data-note][data-kind="error"]')).toHaveCount(0);
+});
+
+test.describe("discovered targets", () => {
+  test.use({ profile: "messages-private-home" });
+
+  test("settings.targets-discovered-presets", {
+    tag: ["@menus", "@isolated"],
+  }, async ({ isolatedState: state, page }) => {
+    const files: Record<string, string> = {};
+    for (const name of ["demo-base", "other-base"]) {
+      const path = `vms/demo/bases/${name}`;
+      files[`${path}/base-manifest.json`] = Buffer.from(
+        JSON.stringify({ schema: 1, kind: "ark-directory-base", name }),
+      ).toString("base64");
+      files[`${path}/domain.xml`] = Buffer.from("<domain/>").toString("base64");
+    }
+    const { home } = await state.controller.call<{ home: string }>(
+      "writeHomeFiles",
+      { lease: state.lease.lease, files },
+    );
+    const discovered = await state.product("targets.discover", {
+      provider: "libvirt-local",
+    });
+    expect(discovered.presets.map((preset) => preset.id)).toEqual([
+      "ark-demo-base-pool",
+      "ark-other-base-pool",
+    ]);
+    const session = await seed(state, "Discovered compute targets");
+    const stream = await wire(page);
+    await openSession(state, page, session.id, {
+      leftCollapsed: false,
+      rightCollapsed: true,
+    });
+    await page.getByRole("button", { name: "Settings", exact: true }).click();
+    const targets = page.getByRole("region", { name: "Targets", exact: true });
+    const add = targets.getByRole("region", {
+      name: "Add target",
+      exact: true,
+    });
+    await selectLibvirtProvider(page, add);
+    await expect.poll(() =>
+      stream.sent.find(({ frame }) =>
+        frame.method === "targets.discover" &&
+        frame.params?.provider === "libvirt-local"
+      )?.frame.params
+    ).toEqual({ provider: "libvirt-local" });
+
+    const available = add.getByRole("button", { name: /^Available target:/ });
+    await expect(available).toHaveAccessibleName(
+      /^Available target: demo-base \(Pool\)/,
+    );
+    await expect(add.getByLabel("Target ID")).toHaveCount(0);
+    await expect(add.getByLabel("Guest workspace")).toHaveCount(0);
+    await expect(add.getByRole("group", { name: "Capabilities" })).toHaveCount(
+      0,
+    );
+    await add.getByRole("button", { name: "Custom", exact: true }).click();
+    await expect(add.getByLabel("Target ID")).toHaveValue("ark-demo-base-pool");
+    await expect(add.getByLabel("Label", { exact: true })).toHaveValue(
+      "demo-base (Pool)",
+    );
+    await expect(add.getByLabel("Guest workspace")).toHaveValue(
+      "/home/tester/work",
+    );
+    await expect(add.getByLabel("Base VM domain")).toHaveValue(
+      `${home}/vms/demo/bases/demo-base`,
+    );
+    await expect(add.getByRole("group", { name: "Capabilities" }))
+      .toBeVisible();
+
+    await available.click();
+    await page.getByRole("option", { name: /^demo-base \(Pool\)/ }).click();
+    await expect(add.getByLabel("Target ID")).toHaveCount(0);
+    await add.getByRole("button", { name: "Add target", exact: true }).click();
+    await expect(targets.locator('[data-target-row="ark-demo-base-pool"]'))
+      .toContainText("demo-base (Pool)");
+    await expect(available).toHaveAccessibleName(
+      /^Available target: other-base \(Pool\)/,
+    );
+    await available.click();
+    await expect(page.getByRole("option", { name: /^other-base \(Pool\)/ }))
+      .toBeVisible();
+    await expect(page.getByRole("option", { name: /^demo-base \(Pool\)/ }))
+      .toHaveCount(0);
+    expect(
+      stream.sent.filter(({ frame }) =>
+        frame.method === "targets.discover" &&
+        frame.params?.provider === "libvirt-local"
+      ),
+    ).toHaveLength(1);
+  });
 });
