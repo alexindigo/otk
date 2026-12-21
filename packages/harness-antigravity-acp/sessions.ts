@@ -36,6 +36,9 @@ export async function* nativeList(
     if (!Array.isArray(result.sessions)) {
       throw new Error("Invalid ACP session list");
     }
+    if (result.nextCursor != null && typeof result.nextCursor !== "string") {
+      throw new Error("Invalid ACP session cursor");
+    }
     for (const value of result.sessions) yield session(value);
     cursor = text(result.nextCursor) || undefined;
     if (cursor) {

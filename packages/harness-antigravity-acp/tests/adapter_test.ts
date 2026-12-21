@@ -71,6 +71,7 @@ function fake(
   signedOut = false,
   options: {
     persistOnPrompt?: boolean;
+    nextCursor?: unknown;
     extraModels?: string[];
     extraModes?: string[];
     initialModel?: string;
@@ -174,6 +175,7 @@ function fake(
               sessions: (options.persistOnPrompt ? saved : created)
                 ? [{ sessionId, cwd: directory, title: "Fixture" }]
                 : [],
+              nextCursor: options.nextCursor,
             };
           case "session/load":
             if (options.persistOnPrompt && !saved) throw new AcpError(-32002);
@@ -870,6 +872,71 @@ Deno.test("ACP live history merge preserves replay order and skips duplicate liv
   ]);
 });
 
+Deno.test("ACP preserves completed history on the first read during turn two", async function testFirstHistoryReadDuringSecondTurn() {
+  const peer = fake(false, { persistOnPrompt: true }), f = fixture(peer);
+  const { core } = f.adapter;
+  const prompt = f.adapter.capabilities.prompt!;
+  await core.start(f.sink);
+  try {
+    await core.createSession({ directory });
+    const afterCreate = peer.methods.length;
+    core.subscriptions(id, 1);
+    const first = prompt.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "first-turn",
+      parts: [{ kind: "text", text: "Use the fixture tool" }],
+    });
+    await f.observe((event) => event.op === "permission.upsert");
+    const permissions = f.adapter.capabilities.permissions!;
+    const [request] = await permissions.listPermissions(id);
+    await permissions.replyPermission({
+      sessionID: id,
+      requestID: request.id,
+      optionId: "one",
+    });
+    await first;
+
+    const second = prompt.prompt({
+      sessionID: id,
+      mode: "normal",
+      messageID: "second-turn",
+      parts: [{ kind: "text", text: "Wait for cancel" }],
+    });
+    await f.observe((event) =>
+      event.op === "message.upsert" &&
+      event.message.id === "second-turn:assistant"
+    );
+    const beforeRead = peer.methods.slice(afterCreate);
+    const live = await core.listMessages(id, {});
+    await prompt.abort(id);
+    await second;
+
+    assertEquals(
+      beforeRead.filter((method) =>
+        method === "session/list" || method === "session/load"
+      ),
+      [],
+    );
+    assertEquals(live.items.map(({ role }) => role), [
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+    ]);
+    const [completedUser, completedReply, liveUser, liveReply] = live.items;
+    const [completedInput] = completedUser.parts;
+    assert(completedInput.kind === "text");
+    assertEquals(completedInput.blocks, literalBlocks("Use the fixture tool"));
+    assert(completedReply.role === "assistant" && completedReply.terminal);
+    assertEquals(liveUser.id, "second-turn");
+    assert(liveReply.role === "assistant" && !liveReply.terminal);
+    assertEquals(liveReply.replyTo, liveUser.id);
+  } finally {
+    await core.stop();
+  }
+});
+
 Deno.test("ACP reports exact absence and continues a hydration batch", async function testAbsentHydration() {
   const f = fixture(fake()), { core } = f.adapter;
   const missing = ids.encode("missing-session");
@@ -892,6 +959,23 @@ Deno.test("ACP reports exact absence and continues a hydration batch", async fun
     assertEquals(f.diagnostics, []);
   } finally {
     await core.stop();
+  }
+});
+
+Deno.test("ACP rejects a numeric session cursor instead of reporting absence", async function testInvalidNativeCursor() {
+  const f = fixture(fake(false, { nextCursor: 123 }));
+  await f.adapter.core.start(f.sink);
+  try {
+    await assertRejects(
+      () =>
+        f.native.sessions.get({ id, purpose: "hydrate" }, {
+          signal: new AbortController().signal,
+        }),
+      Error,
+      "Invalid ACP session cursor",
+    );
+  } finally {
+    await f.adapter.core.stop();
   }
 });
 
