@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import type { Message, ProjectSummary } from "@otk/protocol";
 import {
   createMemoryCacheStorage,
+  estimateTranscriptBytes,
   LocalCache,
   MAX_CACHED_TRANSCRIPT_ITEMS,
   mergeUpsertOnlyProject,
@@ -248,6 +249,241 @@ Deno.test("LocalCache enforces upsert-only writes while historyPending is true a
   assertEquals(cache.roster?.projects.map((p) => p.directory), ["/a"]);
   await cache.deleteProject("/a");
   assertEquals(await cache.loadProject("/a"), undefined);
+});
+
+Deno.test("LocalCache saves compact transcript previews without changing the live messages", async () => {
+  const cache = new LocalCache("http://example.test", {
+    storage: createMemoryCacheStorage(),
+    principalStore: fakePrincipalStore(),
+  });
+  cache.setPrincipal("alice");
+  const huge = "x".repeat(2 * 1024 * 1024);
+  const source = { kind: "native", payload: huge };
+  const time = { start: 1, end: 2 };
+  const input = "🙂".repeat(2_000);
+  const outputContent = { kind: "text", text: "small result" } as const;
+  const fileSummary = {
+    path: "/edited",
+    oldPath: "/original",
+    status: "moved",
+    additions: 1,
+    deletions: 1,
+  } as const;
+  const file = {
+    ...fileSummary,
+    patch: huge,
+    oldText: huge,
+    newText: huge,
+    hunks: [{
+      oldStart: 1,
+      oldLines: 1,
+      newStart: 1,
+      newLines: 1,
+      lines: [{ kind: "add" as const, text: huge }],
+    }],
+  };
+  const read = {
+    tool: "read",
+    callID: "read",
+    path: "/read",
+    loaded: ["/read"],
+    status: "completed",
+    time,
+    source,
+    output: "read preview",
+    outputContent: { kind: "blocks", blocks: [{ b: "code", text: huge }] },
+  } satisfies Extract<
+    import("@otk/protocol").ToolCall,
+    { tool: "read" }
+  >;
+  const external = {
+    tool: "external",
+    callID: "external",
+    name: "test",
+    summary: "Test target",
+    status: "completed",
+    time,
+    input,
+    output: huge,
+    outputContent,
+    outputItems: [huge],
+  } as const;
+  const attachment = {
+    kind: "file",
+    id: "attachment",
+    name: "file.png",
+    mime: "image/png",
+    dataBase64: huge,
+    url: `data:image/png;base64,${huge}`,
+  } as const;
+  const message: Message = {
+    role: "assistant",
+    id: "message",
+    sessionID: "session",
+    time: { created: 1, completed: 2 },
+    source,
+    agent: "build",
+    model: { provider: "test", model: "test" },
+    tokens: { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } },
+    cost: 0.05,
+    interrupted: false,
+    parts: [
+      {
+        kind: "text",
+        id: "body",
+        source,
+        synthetic: false,
+        blocks: [{ b: "paragraph", inline: [{ i: "text", text: "answer" }] }],
+      },
+      { kind: "tool", id: "read", source, call: read },
+      { kind: "tool", id: "external", call: external },
+      {
+        kind: "tool",
+        id: "patch",
+        call: {
+          tool: "patch",
+          callID: "patch",
+          status: "completed",
+          time,
+          files: [file],
+        },
+      },
+      {
+        kind: "tool",
+        id: "write",
+        call: {
+          tool: "write",
+          callID: "write",
+          status: "completed",
+          time,
+          path: "/written",
+          content: huge,
+          diagnostics: [],
+        },
+      },
+      attachment,
+    ],
+  };
+  await cache.saveTranscript("session", [message]);
+  const entry = cache.transcript("session");
+  assert(entry);
+  const [preview] = entry.items;
+  assert(preview.role === "assistant");
+  assertEquals(preview.source, undefined);
+  assertEquals(preview.time, message.time);
+  assertEquals(preview.cost, message.cost);
+  const [body, readPart, externalPart, patchPart, writePart, filePart] =
+    preview.parts;
+  assert(body.kind === "text" && message.parts[0].kind === "text");
+  assertEquals(body.source, undefined);
+  assertEquals(body.blocks, message.parts[0].blocks);
+  assert(readPart.kind === "tool" && readPart.call.tool === "read");
+  assertEquals(readPart.source, undefined);
+  assertEquals(readPart.call.source, undefined);
+  assertEquals(readPart.call.outputContent, undefined);
+  assertEquals(readPart.call.path, "/read");
+  assertEquals(readPart.call.time, time);
+  assertEquals(readPart.call.output, "read preview");
+  assert(externalPart.kind === "tool" && externalPart.call.tool === "external");
+  assertEquals(externalPart.call.summary, "Test target");
+  assertEquals(externalPart.call.outputContent, outputContent);
+  assertEquals("outputItems" in externalPart.call, false);
+  assertEquals(externalPart.call.outputTruncated, true);
+  assertEquals(externalPart.call.input, `${"🙂".repeat(1023)}...`);
+  assertEquals(externalPart.call.output, `${"x".repeat(4093)}...`);
+  assert(patchPart.kind === "tool" && patchPart.call.tool === "patch");
+  assertEquals(patchPart.call.files, [{ ...fileSummary, hunks: [] }]);
+  assert(writePart.kind === "tool" && writePart.call.tool === "write");
+  assertEquals(writePart.call.path, "/written");
+  assertEquals(writePart.call.content, `${"x".repeat(4093)}...`);
+  assertEquals(filePart, {
+    kind: "file",
+    id: "attachment",
+    name: "file.png",
+    mime: "image/png",
+  });
+  assertEquals(entry.bytes, estimateTranscriptBytes(entry.items));
+  assertEquals(message.source, source);
+  assertEquals(read.outputContent.blocks[0].text, huge);
+  assertEquals(external.input, input);
+  assertEquals(file.hunks[0].lines[0].text, huge);
+});
+
+Deno.test("transcript eviction retains the newest entry over budget unless caching is disabled", () => {
+  const entries = [
+    { key: "new", bytes: 200, viewedAt: 2 },
+    { key: "old", bytes: 50, viewedAt: 1 },
+  ];
+  assertEquals(selectTranscriptEvictions(entries, 10, 100), ["old"]);
+  assertEquals(selectTranscriptEvictions(entries, 0, 100), ["old", "new"]);
+});
+
+Deno.test("preload restores the newest transcripts synchronously within the active namespace", async () => {
+  const origin = "http://example.test";
+  const storage = createMemoryCacheStorage();
+  const principalStore = fakePrincipalStore();
+  let now = 0;
+  const options = { storage, principalStore, now: () => ++now };
+  const writer = new LocalCache(origin, options);
+  const otherServer = new LocalCache("http://other.test", options);
+  otherServer.setPrincipal("alice");
+  await otherServer.saveTranscript("foreign-server", [msg("foreign-server")]);
+  writer.setPrincipal("bob");
+  await writer.saveTranscript("foreign-principal", [msg("foreign-principal")]);
+  writer.setPrincipal("alice");
+  for (const id of ["old", "newer", "newest"]) {
+    await writer.saveTranscript(id, [msg(id)]);
+  }
+
+  const reloaded = new LocalCache(origin, {
+    ...options,
+    maxTranscriptSessions: 2,
+  });
+  assertEquals(reloaded.transcript("newer"), undefined);
+  assertEquals(await reloaded.preloadTranscripts(), 2);
+  assertEquals(reloaded.transcript("newer")?.items, [msg("newer")]);
+  assertEquals(reloaded.transcript("newest")?.items, [msg("newest")]);
+  assertEquals(reloaded.transcript("old"), undefined);
+  assertEquals(reloaded.transcript("foreign-principal"), undefined);
+  assertEquals(reloaded.transcript("foreign-server"), undefined);
+  assertEquals(await reloaded.preloadTranscripts(), 0);
+});
+
+Deno.test("a preload cannot replace live saves or restore a previous principal's transcripts", async () => {
+  const storage = createMemoryCacheStorage();
+  const origin = "http://example.test";
+  const principalStore = fakePrincipalStore();
+  const writer = new LocalCache(origin, { storage, principalStore });
+  writer.setPrincipal("alice");
+  await writer.saveTranscript("shared", [msg("before")]);
+  await writer.saveTranscript("other", [msg("other")]);
+  let release = Promise.withResolvers<void>();
+  const cache = new LocalCache(origin, {
+    principalStore,
+    storage: {
+      ...storage,
+      async listTranscripts(server, principal) {
+        const entries = await storage.listTranscripts!(server, principal);
+        await release.promise;
+        return entries;
+      },
+    },
+  });
+  const preloading = cache.preloadTranscripts();
+  await cache.saveTranscript("shared", [msg("live")]);
+  release.resolve();
+  assertEquals(await preloading, 1);
+  assertEquals(cache.transcript("shared")?.items, [msg("live")]);
+  assertEquals(cache.transcript("other")?.items, [msg("other")]);
+
+  release = Promise.withResolvers<void>();
+  const stale = cache.preloadTranscripts();
+  cache.setPrincipal("bob");
+  cache.setPrincipal("alice");
+  release.resolve();
+  assertEquals(await stale, 0);
+  assertEquals(cache.transcript("shared"), undefined);
+  assertEquals(cache.transcript("other"), undefined);
 });
 
 Deno.test("LocalCache falls back gracefully to no-op when indexedDB is unavailable", async () => {

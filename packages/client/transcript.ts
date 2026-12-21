@@ -42,7 +42,11 @@ import {
   operationFailure,
 } from "./failure-features.ts";
 import type { ContentOp, ContentSession, Message, Part } from "@otk/protocol";
-import { isAttentionOp, isCancellation } from "@otk/protocol";
+import {
+  isAssistantTerminal,
+  isAttentionOp,
+  isCancellation,
+} from "@otk/protocol";
 import {
   createNativeSources,
   type NativeSourceOwner,
@@ -1123,6 +1127,34 @@ export function createTranscript(
   let retryAttempt = 0;
   let pendingRecovery: (() => void) | undefined;
   let hasBaseline = false;
+  let cacheSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  const persistCachedWindow = () => {
+    if (
+      !cache || !hasBaseline || view === "deleted" ||
+      entry(target.sidecarId, target.sessionID)?.deleted
+    ) return;
+    const snapshot = newestCommittedWindow(projection, MESSAGE_WINDOW_SIZE);
+    if (snapshot.length) void cache.saveTranscript(target.sessionID, snapshot);
+  };
+  const cancelCacheSave = () => {
+    clearTimeout(cacheSaveTimer);
+    cacheSaveTimer = undefined;
+  };
+  const scheduleCacheSave = (message: Message) => {
+    if (
+      !cache?.principal || !hasBaseline || view === "deleted" ||
+      !projection.materialized(message.id) ||
+      !projection.committed(message.id) ||
+      !(message.role === "user" && !message.inbox ||
+        isAssistantTerminal(message))
+    ) return;
+    const principal = cache.principal;
+    cancelCacheSave();
+    cacheSaveTimer = setTimeout(() => {
+      cacheSaveTimer = undefined;
+      if (cache.principal === principal) persistCachedWindow();
+    }, 500);
+  };
   // A raw head restores the boundary; replay can restore content, not proof.
   let uninterruptedLive = false;
   // A create receipt proves emptiness until the first authoritative page.
@@ -1678,15 +1710,7 @@ export function createTranscript(
       draft.syncState = "live";
       if (clearLoad) draft.load = undefined;
     });
-    if (
-      cache && view !== "deleted" &&
-      !entry(target.sidecarId, target.sessionID)?.deleted
-    ) {
-      const snapshot = newestCommittedWindow(projection, MESSAGE_WINDOW_SIZE);
-      if (snapshot.length) {
-        void cache.saveTranscript(target.sessionID, snapshot);
-      }
-    }
+    persistCachedWindow();
     if (info) reportNotices(info);
     // Head repair's caller will run the batch. Otherwise only an on-screen
     // transcript bridges automatically, after newest waiters can settle.
@@ -1921,6 +1945,7 @@ export function createTranscript(
         event.message,
         (id) => projection.state.messagesByID[id],
       );
+      scheduleCacheSave(event.message);
     }
   };
   const resume = (delta: TranscriptDelta | undefined): boolean => {
@@ -1968,6 +1993,7 @@ export function createTranscript(
       selection?.sidecarId === selected?.sidecarId &&
       selection?.sessionID === selected?.sessionID
     ) { if (!force) return; }
+    cancelCacheSave();
     generation++;
     stopReading();
     load++;
@@ -2390,20 +2416,8 @@ export function createTranscript(
         draft.temperature = value;
       });
       if (value === "cold") {
-        // Only on transition to cold (never while warm + retained) persist the
-        // newest window into LocalCache's in-memory LRU + IndexedDB store.
-        if (
-          cache && hasBaseline && view !== "deleted" &&
-          !entry(target.sidecarId, target.sessionID)?.deleted
-        ) {
-          const snapshot = newestCommittedWindow(
-            projection,
-            MESSAGE_WINDOW_SIZE,
-          );
-          if (snapshot.length) {
-            void cache.saveTranscript(target.sessionID, snapshot);
-          }
-        }
+        // Persist the last committed window before releasing the live projection.
+        persistCachedWindow();
         readProgress.stop();
         projection.releaseCommittedSends();
         open();
@@ -2986,6 +3000,7 @@ export function createTranscript(
       return paginate(state.gaps[0]?.key, key);
     },
     stop(): void {
+      cancelCacheSave();
       stopEntities?.();
       releaseRequests();
       snapshotLifetime.abort();
