@@ -7,7 +7,11 @@ import {
   type ProviderReadPort,
 } from "@otk/harness";
 import { createDirectoryCatalogs, modelGroups } from "@otk/client";
-import { createCatalogCodecs, type DirectoryCatalog } from "@otk/protocol";
+import {
+  type CatalogPublication,
+  createCatalogCodecs,
+  type DirectoryCatalog,
+} from "@otk/protocol";
 import {
   CatalogExecutor,
   mapModels,
@@ -175,6 +179,7 @@ Deno.test("catalog demand: client warm breadth, lazy files, reconnect and releas
   assertEquals(calls.at(-1)?.intent, "consumer");
   owner.receive({
     t: "catalog.chunk",
+    instance: "host",
     directory: "/p",
     generation: "g1",
     revision: 1,
@@ -226,6 +231,52 @@ Deno.test("catalog demand: final release rejects a pending native kind and canno
   await rejected;
   await owner.stop();
   assertEquals(owner.size, 0);
+});
+
+Deno.test("catalog demand: the owner cancels and diagnoses a stuck read, and retry reacquires", async () => {
+  const entered = Promise.withResolvers<AbortSignal>();
+  const held = Promise.withResolvers<never>();
+  let calls = 0;
+  const owner = new DirectoryCatalogs({
+    read<K extends keyof ProviderReadKinds>(
+      _kind: K,
+      _input: ProviderReadKinds[K]["input"],
+      options: ProviderReadOptions,
+    ): Promise<ProviderReadKinds[K]["result"]> {
+      if (++calls === 1) {
+        const signal = options.signal!;
+        entered.resolve(signal);
+        signal.addEventListener("abort", () => held.reject(signal.reason), {
+          once: true,
+        });
+        return held.promise;
+      }
+      return Promise.resolve([] as unknown as ProviderReadKinds[K]["result"]);
+    },
+    release() {},
+  }, { pending: 100, requestms: 20 });
+  const lease = owner.acquire("/p", true);
+  let guard: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const work = lease.get("agents");
+    const nativeSignal = await entered.promise;
+    await Promise.race([
+      assertRejects(() => work, Error, "reading agents"),
+      new Promise<never>((_, reject) => {
+        guard = setTimeout(() => reject(new Error("read never settled")), 500);
+      }),
+    ]);
+    assertEquals(nativeSignal.aborted, true);
+    const failure = lease.snapshot().values.agents;
+    assertEquals(failure?.state, "unavailable");
+    assertEquals(failure?.failure?.retry, "same-intent");
+    await lease.refresh(undefined, ["agents"]);
+    assertEquals(lease.snapshot().values.agents?.state, "ready");
+  } finally {
+    clearTimeout(guard);
+    lease.release();
+    await owner.stop();
+  }
 });
 
 Deno.test("catalog demand: real admission yields warm native I/O to an essential read without idle delay", async () => {
@@ -318,6 +369,7 @@ Deno.test("catalog demand: a complete kind does not wait for another kind's warm
     await Promise.resolve();
     owner.receive({
       t: "catalog.chunk",
+      instance: "host",
       directory: "/p",
       generation: "g",
       revision: 1,
@@ -339,7 +391,7 @@ Deno.test("catalog demand: a complete kind does not wait for another kind's warm
   }
 });
 
-Deno.test("catalog demand: files leave with the last subscription even while a standalone choice borrower remains", async () => {
+Deno.test("catalog demand: only explicit file borrowers keep files behind passive subscriptions", async () => {
   let files = 0;
   const owner = new DirectoryCatalogs({
     read<K extends keyof ProviderReadKinds>(
@@ -355,19 +407,24 @@ Deno.test("catalog demand: files leave with the last subscription even while a s
     release() {},
   }, { pending: 100 });
   const standalone = owner.acquire("/p");
-  let watch = owner.acquire("/p", true);
+  const watch = owner.acquire("/p", true);
+  let filesLifetime = new AbortController();
   try {
     await standalone.get("agents");
+    owner.retainFiles("/p", filesLifetime.signal);
     await owner.demand("/p", { kinds: ["files"], intent: "consumer" });
     assertEquals(watch.snapshot().values.files?.state, "ready");
-    watch.release();
+    filesLifetime.abort();
     assertEquals(owner.size, 1);
+    assertEquals(watch.snapshot().values.files?.value, undefined);
     assertEquals(standalone.snapshot().values.files?.value, undefined);
     assertEquals(standalone.snapshot().values.agents?.state, "ready");
-    watch = owner.acquire("/p", true);
+    filesLifetime = new AbortController();
+    owner.retainFiles("/p", filesLifetime.signal);
     await owner.demand("/p", { kinds: ["files"], intent: "consumer" });
     assertEquals(files, 2);
   } finally {
+    filesLifetime.abort();
     watch.release();
     standalone.release();
     await owner.stop();
@@ -377,7 +434,8 @@ Deno.test("catalog demand: files leave with the last subscription even while a s
 Deno.test("catalog demand: readiness follows an accepted native generation instead of its retired request failure", async () => {
   const pending = Promise.withResolvers<void>(),
     started = Promise.withResolvers<void>();
-  const initial = (generation: string): DirectoryCatalog => ({
+  const initial = (generation: string): CatalogPublication => ({
+    instance: "host",
     directory: "/p",
     generation,
     revision: 0,
@@ -410,6 +468,7 @@ Deno.test("catalog demand: readiness follows an accepted native generation inste
     assertEquals(settled, false);
     owner.receive({
       t: "catalog.chunk",
+      instance: "host",
       directory: "/p",
       generation: "new",
       revision: 1,
@@ -465,6 +524,7 @@ Deno.test("catalog demand: published kind failure remains the readiness authorit
       t: "catalog.snapshot",
       catalog: {
         ...catalog,
+        instance: "host",
         revision: 1,
         values: {
           agents: {
@@ -482,8 +542,9 @@ Deno.test("catalog demand: published kind failure remains the readiness authorit
     pending.reject(new Error("Already published through the kind owner"));
     await work;
     assertEquals(failure, undefined);
+    const state = lease.view("agents").state;
     assertEquals(
-      (lease.view("agents").state.error || undefined)?.failure?.reason,
+      state.tag === "failed" && state.cause.failure?.reason,
       "OTK has no further details",
     );
     assertEquals(lease.view("agents").state.value?.[0].name, "kept");

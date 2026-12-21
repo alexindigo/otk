@@ -12,11 +12,14 @@ export class OtkDb extends SqliteDb {
   #scope?: StoreWrite;
   #publish: (() => void)[] = [];
   constructor(
-    statePath: string,
+    readonly statePath: string,
     migrations: readonly FeatureMigrations[],
     options: SqliteOptions,
   ) {
-    super(statePath, "otk.db", migrations, options);
+    super(statePath, "otk.db", migrations, {
+      ...options,
+      backgroundCheckpoint: options.backgroundCheckpoint ?? true,
+    });
   }
   /** Join only an explicitly supplied scope; an omitted scope always starts a write. */
   write<T>(run: (tx: StoreWrite) => T, tx?: StoreWrite): T {

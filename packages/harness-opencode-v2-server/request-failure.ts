@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  type ContextMessage,
-  type FailureFacts,
-  type PublicFailure,
-  publicFailureReason,
-} from "@otk/protocol";
+import type { PublicFailureFact as PublicFailure } from "@otk/contract";
+import { outcomeTime } from "./native-outcome-time.ts";
+import { type FailureFacts, publicFailureReason } from "./native-failures.ts";
+import { helperResultFailure } from "./helper-failure.ts";
 
 /** V2 owns both tagged HTTP errors and legacy named errors from config. Raw
  * response/config bodies remain diagnostic, not Source or public record data. */
@@ -14,8 +12,8 @@ export function requestFailureFacts(
   credentials: readonly string[] = [],
 ): FailureFacts {
   const body = object(raw), data = object(body.data ?? body);
-  const kind = text(body._tag) ?? text(body.name) ?? "";
-  const lines = [text(data.message)];
+  const kind = text(body.type) ?? text(body._tag) ?? text(body.name) ?? "";
+  const lines = [text(raw) ?? text(data.message)];
   if (/ModelNotFound/.test(kind)) {
     lines.push(
       `Model not found: ${text(data.providerID) ?? ""}/${
@@ -54,15 +52,61 @@ export function requestFailureFacts(
     ? data.status
     : undefined;
   const httpStatus = status ?? nativeStatus;
+  const reason = publicFailureReason(
+    lines.filter(Boolean).join("\n") ||
+      (status === undefined
+        ? "Native operation failed"
+        : `Opencode request failed (${status}).`),
+    credentials,
+  );
   return {
-    reason: publicFailureReason(
-      lines.filter(Boolean).join("\n") ||
-        (status === undefined
-          ? "Native operation failed"
-          : `Opencode request failed (${status}).`),
-      credentials,
-    ),
+    reason,
     ...(httpStatus === undefined ? {} : { status: httpStatus }),
+    ...(kind === "provider.quota" ||
+        /usage limit|quota|insufficient.*(credit|balance)|credit.*(exhaust|limit)|billing/i
+          .test(reason)
+      ? {
+        recovery: kind === "provider.quota"
+          ? "Check your provider quota or choose another available model, then send a new prompt."
+          : "Check your provider credits or usage limits, then retry the task.",
+      }
+      : {}),
+  };
+}
+/** The producer's error envelope is the cause, not arbitrary result prose. */
+export function helperFailure(
+  cause: unknown,
+  sessionID: string | undefined,
+  label: string | undefined,
+  recordID: string,
+  agent?: string,
+): PublicFailure {
+  return helperResultFailure(
+    requestFailureFacts(cause),
+    recordID,
+    sessionID,
+    label,
+    cause,
+    agent,
+  );
+}
+/** Scalar terminal acquisition uses the same public native-cause codec as events. */
+export function terminalFailure(
+  raw: unknown,
+  sessionID: string,
+  terminal: number,
+  label?: string,
+): PublicFailure | undefined {
+  if (!raw || !terminal) return;
+  return {
+    code: "session.failure",
+    retry: "none",
+    diagnosticID: `execution/${sessionID}/${terminal}`,
+    facts: {
+      actionLabel: "Running session",
+      target: { sessionID, label },
+      ...requestFailureFacts(raw),
+    },
   };
 }
 const object = (value: unknown): Record<string, unknown> =>
@@ -76,14 +120,16 @@ const text = (value: unknown): string | undefined =>
 export function requestFailureRecord(
   sessionID: string,
   failure: PublicFailure,
-  created = Date.now(),
+  created?: number,
   replyTo?: string,
-): ContextMessage {
+) {
   const id = `request:failure:${failure.diagnosticID}`;
+  const terminal = failure.code === "native.execution";
   failure = {
     ...failure,
     facts: {
       ...failure.facts,
+      ...(terminal ? { runVerdict: true as const } : {}),
       record: {
         messageID: id,
         label: failure.facts?.action === "session.prompt" &&
@@ -96,11 +142,23 @@ export function requestFailureRecord(
   return {
     id,
     sessionID,
-    role: "context",
+    role: "context" as const,
+    outcomeTime: outcomeTime({ error: created }),
     ...(replyTo ? { replyTo } : {}),
-    time: { created },
+    ...(terminal
+      ? {
+        runStatus: {
+          state: "failed" as const,
+          turnID: replyTo ?? id,
+          at: created ?? Date.now(),
+          cause: failure.facts?.reason ?? "Native execution failed",
+          failure,
+        },
+      }
+      : {}),
+    time: { created: created ?? Date.now() },
     parts: [{
-      kind: "external",
+      kind: "external" as const,
       id: `${id}:failure`,
       name: "opencode-v2/request-failure",
       failure,

@@ -2,9 +2,16 @@
 import { fixturePage } from "../../support/message-pages.ts";
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type { Harness } from "@otk/harness";
-import { OtkDb, Prefs, prefsMigrations, requestsMigrations } from "@otk/store";
+import {
+  OtkDb,
+  Prefs,
+  prefsMigrations,
+  requestsMigrations,
+  sessionOwnersMigrations,
+} from "@otk/store";
 import {
   IndexStore,
+  InstanceRegistry,
   prefsOptions,
   RpcRegistry,
   startCore,
@@ -13,6 +20,293 @@ import { test } from "../../support/resources.ts";
 import { bounded } from "../../support/resources.ts";
 import { StoppedError } from "@otk/protocol";
 import { cfg, fixture } from "./support.ts";
+import { startApplication } from "../../../application.ts";
+// @deno-types="npm:@types/ws@8.18.1"
+import WebSocket from "ws";
+import { ownSocket } from "../../support/ws-client.ts";
+import {
+  PROTOCOL_VERSION,
+  type ServerFrame,
+  SIDECAR_VERSION,
+} from "@otk/protocol";
+import { clientRequestPolicy } from "../../../core/config/schema.ts";
+import { MAX_UPLOAD_BYTES } from "../../../core/features/prompt-parts.ts";
+
+function harness(overrides: Partial<Harness["core"]> = {}): Harness {
+  return {
+    capabilities: {},
+    core: {
+      kind: "test",
+      version: "1",
+      start: () => Promise.resolve(),
+      stop: () => Promise.resolve(),
+      subscriptions() {},
+      getSession: () => Promise.reject(new Error("unused")),
+      identities: () => Promise.resolve([]),
+      listChildren: () => Promise.resolve([]),
+      listSessions: () =>
+        Promise.resolve({ items: [], older: null, generation: "fixture" }),
+      listMessages: (id) => Promise.resolve(fixturePage(id)),
+      createSession: () => Promise.reject(new Error("unused")),
+      ...overrides,
+    },
+  };
+}
+
+test("current plugin schema reopens in the legacy scope and isolates new same-kind instances", async () => {
+  const root = await fixture(), settings = cfg();
+  settings.state.path = root;
+  settings.server.port = 0;
+  settings.auth.type = "none";
+  const kind = "opencode-v2-server";
+  // Frozen schema and namespace from before instance scoping.
+  const previous = new OtkDb(root, [{
+    feature: "plugin-storage",
+    migrations: [{
+      version: 1,
+      sql: `CREATE TABLE plugin_storage (
+        namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+        PRIMARY KEY (namespace, key)
+      ) WITHOUT ROWID;`,
+    }],
+  }], settings.storage);
+  try {
+    previous.connection.prepare("INSERT INTO plugin_storage VALUES(?,?,?)")
+      .run(kind, "same/key", "legacy");
+  } finally {
+    previous.close();
+  }
+
+  for (
+    const [id, legacy, expected, write] of [
+      ["host", true, "legacy", undefined],
+      ["one", false, undefined, "first"],
+      ["two", false, undefined, "second"],
+      ["one", false, "first", undefined],
+      ["host", true, "legacy", undefined],
+    ] as const
+  ) {
+    const backend = harness({ kind });
+    backend.storage = (storage) => {
+      assertEquals(storage.get("same/key"), expected, id);
+      assertEquals(
+        storage.scan({ prefix: "", limit: 10 }),
+        expected === undefined ? [] : [{ key: "same/key", value: expected }],
+      );
+      if (write !== undefined) {
+        storage.transaction(() => storage.set("same/key", write));
+      }
+    };
+    const app = await startApplication(
+      settings,
+      new InstanceRegistry({
+        id,
+        kind,
+        ...(legacy ? { pluginNamespace: kind } : {}),
+      }, backend),
+      root,
+    );
+    await app.stop();
+  }
+});
+
+test("normal startup records the harness resource as attempted then started", async () => {
+  const root = await fixture(), settings = cfg();
+  settings.state.path = root;
+  settings.server.port = 0;
+  settings.auth.type = "none";
+  const instances = InstanceRegistry.standalone(harness({
+    start(): Promise<void> {
+      assertEquals(instances.default.resourceStatus("harness"), "attempted");
+      return Promise.resolve();
+    },
+  }));
+  assertEquals(instances.default.resourceStatus("harness"), undefined);
+  const app = await startApplication(settings, instances, root);
+  try {
+    assertEquals(instances.default.resourceStatus("harness"), "started");
+  } finally {
+    await app.stop();
+  }
+});
+
+test("single harness application RPC methods and welcome wire", async () => {
+  const root = await fixture(), settings = cfg();
+  settings.state.path = root;
+  settings.server.port = 0;
+  settings.auth.type = "none";
+  const backend: Harness = {
+    ...harness(),
+    capabilities: {
+      models: { listModels: () => Promise.reject(new Error("unused")) },
+    },
+  };
+  const app = await startApplication(
+    settings,
+    InstanceRegistry.standalone(backend),
+    root,
+  );
+  try {
+    const host = `127.0.0.1:${app.server.addr.port}`;
+    const ws = new WebSocket(`ws://${host}/api/ws`, {
+      headers: { Origin: `http://${host}` },
+    });
+    ownSocket(ws);
+    const first = Promise.withResolvers<ServerFrame>();
+    const firstStatus = Promise.withResolvers<ServerFrame>();
+    ws.on("message", (body) => {
+      const status = JSON.parse(body.toString());
+      if (status.t === "harness") firstStatus.resolve(status);
+    });
+    ws.once("error", first.reject);
+    ws.once("open", () => {
+      ws.send(JSON.stringify({ t: "hello", protocol: PROTOCOL_VERSION }));
+    });
+    ws.once("message", (body) => first.resolve(JSON.parse(body.toString())));
+    const frame = await bounded("welcome", first.promise);
+    assert(frame.t === "welcome");
+    // The shipped method surface includes execution and signing policy.
+    assertEquals(app.connections.rpc.methods().sort(), [
+      "execution.get",
+      "execution.set",
+      "file.images",
+      "file.preview",
+      "file.stat",
+      "frecency.bump",
+      "frecency.list",
+      "history.messages",
+      "images.list",
+      "inbox.get",
+      "layout.location",
+      "layout.patch",
+      "layout.project",
+      "layout.tree",
+      "models.list",
+      "navigation.default",
+      "prefs.get",
+      "prefs.set",
+      "programs.assign",
+      "programs.auto",
+      "programs.create",
+      "programs.delete",
+      "programs.move",
+      "programs.rename",
+      "projects.add",
+      "projects.inactive",
+      "projects.list",
+      "projects.move",
+      "projects.scan",
+      "projects.templates",
+      "projects.visit",
+      "rag.ask",
+      "rag.read",
+      "rag.search",
+      "rag.status",
+      "session.children",
+      "session.create",
+      "session.get",
+      "session.messages",
+      "sessions.acknowledge",
+      "sessions.acknowledgeMissing",
+      "sessions.finishes",
+      "sessions.identities",
+      "sessions.list",
+      "sessions.opened",
+      "sessions.seen",
+      "signing.peers.accept",
+      "signing.peers.add",
+      "signing.peers.remove",
+      "signing.set",
+      "signing.sshHosts.remove",
+      "signing.sshHosts.upsert",
+      "signing.state",
+      "signing.volunteer",
+      "storage.reconcile",
+      "targets.discover",
+      "targets.fork.destroy",
+      "targets.grant",
+      "targets.list",
+      "targets.remove",
+      "targets.revoke",
+      "targets.upsert",
+      "tasks.addSession",
+      "tasks.close",
+      "tasks.create",
+      "tasks.createSession",
+      "tasks.destination",
+      "tasks.list",
+      "tasks.moveSession",
+      "tasks.open",
+      "tasks.promote",
+      "tasks.removeSession",
+      "tasks.rename",
+      "tasks.reorder",
+      "tasks.select",
+      "tasks.sessions",
+      "tasks.sessionsList",
+      "terminal.close",
+      "terminal.create",
+      "terminal.list",
+    ]);
+    const { roster, ...legacy } = frame as typeof frame & {
+      roster?: unknown;
+    };
+    assertEquals(legacy, {
+      t: "welcome",
+      protocol: PROTOCOL_VERSION,
+      viewAcknowledgements: true,
+      transcriptReadOutcomes: true,
+      messages: settings.messages,
+      hydrationSettings: settings.hydration,
+      attachments: { ...settings.attachments, uploadbytes: MAX_UPLOAD_BYTES },
+      requests: {
+        policy: clientRequestPolicy(settings),
+        principal:
+          "f5d827006b657bc309fbf8e10f30b45c9ecb51701eb77545e051dca78b72f6cf",
+        window: {
+          id: frame.requests.window.id,
+          expiresAt: frame.requests.window.expiresAt,
+        },
+      },
+      sidecar: {
+        version: SIDECAR_VERSION,
+        build: "unbundled",
+        instance: frame.sidecar.instance,
+        harness: {
+          kind: "test",
+          version: "1",
+          url: "http://127.0.0.1:4097",
+          capabilities: ["models"],
+        },
+      },
+    });
+    const standalone = {
+      id: "standalone",
+      kind: "test",
+      version: "1",
+      label: "Agent service",
+      status: "connecting",
+      capabilities: ["models"],
+    } as const;
+    assertEquals(roster, {
+      default: standalone.id,
+      instances: [standalone],
+    });
+    assertEquals<unknown>(
+      await bounded("harness status", firstStatus.promise),
+      {
+        t: "harness",
+        state: "connecting",
+        target: standalone,
+      },
+    );
+    assert(/^[0-9a-f-]{36}$/.test(frame.sidecar.instance));
+    assert(frame.requests.window.id.length > 0);
+    assert(Number.isSafeInteger(frame.requests.window.expiresAt));
+  } finally {
+    await app.stop();
+  }
+});
 
 for (
   const failure of [
@@ -34,41 +328,33 @@ for (
     let starts = 0;
     const lifetime = new AbortController();
     const opening = Promise.withResolvers<void>();
-    const backend: Harness = {
-      capabilities: {},
-      core: {
-        kind: "test",
-        version: "1",
-        start: () => {
-          starts++;
-          if (failure === "signal") {
-            queueMicrotask(() => lifetime.abort());
-            return opening.promise;
-          }
-          return failure === "backend"
-            ? Promise.reject(new Error("start failed"))
-            : Promise.resolve();
-        },
-        stop() {
-          stops.push("backend");
-          if (failure === "signal") {
-            opening.reject(new StoppedError("Startup stopped"));
-          }
-          return failure === "stop"
-            ? Promise.reject(new Error("stop failed"))
-            : Promise.resolve();
-        },
-        subscriptions() {},
-        getSession: () => Promise.reject(new Error("unused")),
-        identities: () => Promise.resolve([]),
-        listChildren: () => Promise.resolve([]),
-        listSessions: () =>
-          Promise.resolve({ items: [], older: null, generation: "fixture" }),
-        listMessages: (id) => Promise.resolve(fixturePage(id)),
-        createSession: () => Promise.reject(new Error("unused")),
+    const backend = harness({
+      start: () => {
+        starts++;
+        if (failure === "signal") {
+          queueMicrotask(() => lifetime.abort());
+          return opening.promise;
+        }
+        return failure === "backend"
+          ? Promise.reject(new Error("start failed"))
+          : Promise.resolve();
       },
-    };
-    const store = new OtkDb(root, [prefsMigrations, requestsMigrations], {
+      stop() {
+        stops.push("backend");
+        if (failure === "signal") {
+          opening.reject(new StoppedError("Startup stopped"));
+        }
+        return failure === "stop"
+          ? Promise.reject(new Error("stop failed"))
+          : Promise.resolve();
+      },
+    });
+    const instances = InstanceRegistry.standalone(backend);
+    const store = new OtkDb(root, [
+        prefsMigrations,
+        requestsMigrations,
+        sessionOwnersMigrations,
+      ], {
         busyms: 5000,
       }),
       prefs = new Prefs(store, prefsOptions),
@@ -101,7 +387,7 @@ for (
     try {
       const starting = startCore({
         cfg: settings,
-        backend,
+        instances,
         store,
         prefs,
         rpc: new RpcRegistry(backend, store),
@@ -131,7 +417,13 @@ for (
         );
       }
       assert(stops.includes("source"), "Feature lifetime was not released");
-      if (failure === "listen") assertEquals(starts, 0);
+      const attempted = failure !== "auth" && failure !== "listen";
+      assertEquals(starts, attempted ? 1 : 0);
+      assertEquals(
+        stops.filter((value) => value === "backend").length,
+        attempted ? 1 : 0,
+      );
+      assertEquals(instances.default.status, "stopped");
       assertEquals(listeners, 0, "Index subscription survived teardown");
       assertThrows(() => prefs.get(), Error);
     } finally {

@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ProgressFacts } from "@otk/protocol";
+import { nativePermitWait, type ProgressFacts } from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
-import { humanDuration } from "./format.ts";
+import { elapsed, remaining } from "./format.ts";
+import { equalRecordContent } from "./reconcile-keyed.ts";
 
 export interface ProgressDisplay {
   busy: boolean;
   text: string;
+  stalled?: boolean;
   rate?: number;
   eta?: [number, number];
 }
-const remaining = (seconds: number) =>
-  humanDuration(Math.max(1, Math.ceil(seconds / 60)) * 60_000);
 function waiting(reason: string | undefined, page: boolean): string {
+  if (reason === nativePermitWait) return nativePermitWait;
   if (reason === "queued behind current work") {
     return page
       ? "waiting for another session to load"
@@ -46,6 +47,9 @@ export class ProgressEstimate {
   #last?: ProgressFacts;
   #rate?: number;
   #variance = 0;
+  get phase(): ProgressFacts["phase"] | undefined {
+    return this.#last?.phase;
+  }
   update(facts: ProgressFacts): void {
     const last = this.#last;
     if (
@@ -75,7 +79,7 @@ export class ProgressEstimate {
     const busy = facts.phase !== "ready";
     if (!busy) return { busy: false, text: "" };
     const elapsedMs = Math.max(0, now - facts.started),
-      elapsed = humanDuration(elapsedMs);
+      elapsedText = elapsed(elapsedMs).text;
     const page = facts.phase === "reading" || facts.phase === "queued";
     const stalled = now - facts.advanced >= 45000;
     const count = facts.eligible === null
@@ -84,8 +88,11 @@ export class ProgressEstimate {
     if (stalled) {
       return {
         busy,
+        stalled,
         text: page
-          ? `Still loading ${label.replace(/^Loading /, "")} (${elapsed}): ${
+          ? `Still loading ${
+            label.replace(/^Loading /, "")
+          } (${elapsedText}): ${
             waiting(
               facts.wait ?? (facts.phase === "queued"
                 ? "queued behind current work"
@@ -94,7 +101,7 @@ export class ProgressEstimate {
             )
           }`
           : `${label}: ${count}. No progress for ${
-            humanDuration(now - facts.advanced)
+            elapsed(now - facts.advanced).text
           }, ${waiting(facts.wait, false)}`,
       };
     }
@@ -107,17 +114,15 @@ export class ProgressEstimate {
         ? [left / (rate + spread), left / Math.max(rate * 0.2, rate - spread)]
         : [left / rate, left / rate];
     }
+    const low = eta && remaining(eta[0] * 1000, "minute").text;
+    const high = eta && remaining(eta[1] * 1000, "minute").text;
     const estimate = eta
-      ? eta[0] === eta[1]
-        ? `, about ${remaining(eta[0])} left`
-        : remaining(eta[0]) === remaining(eta[1])
-        ? `, about ${remaining(eta[0])} left`
-        : `, about ${remaining(eta[0])}-${remaining(eta[1])} left`
+      ? low === high ? `, about ${low} left` : `, about ${low}-${high} left`
       : "";
     return {
       busy,
       text: page
-        ? `${label}...${elapsedMs >= 10000 ? ` ${elapsed}` : ""}`
+        ? `${label}...${elapsedMs >= 10000 ? ` ${elapsedText}` : ""}`
         : `${label}: ${count}${estimate}`,
       rate,
       eta,
@@ -130,30 +135,74 @@ export interface ProgressOwner {
   subscribe(listener: () => void): () => void;
   reset(key: string): void;
   receive(key: string, facts: ProgressFacts): void;
-  display(key: string, label: string): ProgressDisplay;
+  has(directory: string): boolean;
+  phase(directory: string): ProgressFacts["phase"] | undefined;
+  display(key: string, label: string, at?: number): ProgressDisplay;
   stop(): void;
 }
+
+export function scopedProgressDisplay(
+  owner: ProgressOwner,
+  directory: string | undefined,
+  label: string,
+  at?: number,
+): ProgressDisplay {
+  if (!directory) return owner.display("", label, at);
+  if (owner.has(directory)) return owner.display(directory, label, at);
+  if (owner.phase("") === "enumerating") return owner.display("", label, at);
+  return { busy: false, text: "" };
+}
+
 export function createProgress(
   factory: StateFactory = createState,
 ): ProgressOwner {
-  const state = factory({ revision: 0 });
+  const state = factory({ keys: {} as Record<string, number> });
   const estimates = new Map<string, ProgressEstimate>();
+  const published = new Map<
+    string,
+    ProgressDisplay & { phase: ProgressFacts["phase"] | undefined }
+  >();
   const active = new Set<string>();
   let timer: ReturnType<typeof setInterval> | undefined;
   const tick = () => {
-    state.update((draft) => {
-      draft.revision++;
-    });
+    const changed: string[] = [];
+    const now = Date.now();
+    for (const [key, estimate] of estimates) {
+      // The caller supplies its own label. Compare the changing presentation
+      // with a fixed label so that clock time alone is never an invalidation.
+      const next = {
+        ...estimate.display("Loading progress", now),
+        phase: estimate.phase,
+      };
+      if (equalRecordContent(published.get(key), next)) continue;
+      published.set(key, next);
+      changed.push(key);
+    }
+    for (const key of published.keys()) {
+      if (estimates.has(key)) continue;
+      published.delete(key);
+      changed.push(key);
+    }
+    if (changed.length) {
+      state.update((draft) => {
+        for (const key of changed) draft.keys[key] = (draft.keys[key] ?? 0) + 1;
+      });
+    }
     if (!active.size) {
       clearInterval(timer);
       timer = undefined;
     }
   };
+  function phase(directory: string): ProgressFacts["phase"] | undefined {
+    void state.state.keys[directory];
+    return estimates.get(directory)?.phase;
+  }
   return {
     subscribe: state.subscribe,
     reset(key: string) {
       estimates.delete(key);
       active.delete(key);
+      if (published.has(key)) timer ??= setInterval(tick, 1000);
     },
     receive(key: string, facts: ProgressFacts) {
       let estimate = estimates.get(key);
@@ -163,15 +212,18 @@ export function createProgress(
       else active.add(key);
       timer ??= setInterval(tick, 1000);
     },
-    display(key: string, label: string): ProgressDisplay {
-      state.state.revision;
-      return estimates.get(key)?.display(label, Date.now()) ??
+    has: (directory) => phase(directory) !== undefined,
+    phase,
+    display(key: string, label: string, at = Date.now()): ProgressDisplay {
+      void state.state.keys[key];
+      return estimates.get(key)?.display(label, at) ??
         { busy: false, text: "" };
     },
     stop() {
       clearInterval(timer);
       timer = undefined;
       estimates.clear();
+      published.clear();
       active.clear();
     },
   };

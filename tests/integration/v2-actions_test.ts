@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import {
-  OpencodeV2ServerAdapter,
   opencodeV2SessionID as ids,
+  registration,
 } from "@otk/harness-opencode-v2-server";
 import type { FormAnswer, SessionMetadata } from "@otk/protocol";
 import { cfg } from "../support/config.ts";
@@ -23,11 +25,16 @@ Deno.test({
       const native = await OpencodeV2Test.start(new FakeLlm()),
         target = await native.createSession(),
         settings = cfg();
-      const adapter = new OpencodeV2ServerAdapter({
-        serviceFile: native.serviceFile,
-        harness: settings.harness,
-        messages: settings.messages,
-      });
+      const adapter = hostedFixture(
+        registration,
+        {
+          serviceFile: native.serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+        },
+        {},
+        testPublication(settings.messages),
+      );
       resources().defer("actions adapter", () => adapter.core.stop());
       const entries = new Map<string, SessionMetadata>();
       let boots = 0;
@@ -101,7 +108,10 @@ Deno.test({
         () => forms.list({ sessionID: target.id }),
         (rows) => rows.length === 1,
       );
-      assertEquals(entries.get(target.id)?.attention.questions, 1);
+      await waitFor(
+        () => entries.get(target.id)?.attention.questions,
+        (count) => count === 1,
+      );
       await assertRejects(() => forms.reply(form.id, { name: "fixture" }));
       assertEquals((await forms.list())[0].id, form.id);
       const answer: FormAnswer = {
@@ -263,7 +273,7 @@ Deno.test({
       await user.rpc("permission.reply", {
         sessionID: rows[0].sessionID,
         requestID: rows[0].id,
-        reply: "once",
+        optionId: "once",
       });
       assertEquals("value" in await outcome, true);
       await waitFor(() =>
@@ -283,12 +293,17 @@ Deno.test({
         native = await OpencodeV2Test.start(fake),
         target = await native.createSession(),
         settings = cfg();
-      const adapter = new OpencodeV2ServerAdapter({
-        serviceFile: native.serviceFile,
-        harness: settings.harness,
-        messages: settings.messages,
-        attachments: settings.attachments,
-      });
+      const adapter = hostedFixture(
+        registration,
+        {
+          serviceFile: native.serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+          attachments: settings.attachments,
+        },
+        {},
+        testPublication(settings.messages),
+      );
       resources().defer("prompt adapter", () => adapter.core.stop());
       const entries = new Map<string, SessionMetadata>();
       await adapter.core.start({

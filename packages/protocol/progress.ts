@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+export const nativePermitWait = "waiting for a native read slot";
+
 /** Source facts, never an invented percentage or deadline. Null total is unknown. */
 export interface ProgressFacts {
   generation: string;

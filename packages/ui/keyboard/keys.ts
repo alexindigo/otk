@@ -12,7 +12,21 @@ export interface KeyEvent {
   repeat?: boolean;
   defaultPrevented?: boolean;
   target?: EventTarget | null;
+  getModifierState?(key: string): boolean;
   preventDefault?(): void;
+}
+
+/** Option is Alt on the wire; AltGr is text input, never an alternate action. */
+export function optionHeld(
+  event: Pick<KeyEvent, "altKey" | "getModifierState">,
+): boolean {
+  return !!event.altKey && !event.getModifierState?.("AltGraph");
+}
+
+export function menuKeyAllowed(event: KeyEvent, allowOption = false): boolean {
+  if (event.isComposing || event.ctrlKey || event.metaKey) return false;
+  if (!event.altKey) return true;
+  return allowOption && optionHeld(event) && ["Enter", " "].includes(event.key);
 }
 export function comboFromEvent(e: KeyEvent): string {
   return [
@@ -27,6 +41,26 @@ function effective(key: string, mac: boolean): string {
   return key.split("+").map((part) =>
     part === "Mod" ? mac ? "Meta" : "Ctrl" : part
   ).join("+");
+}
+export function isMacKeyboard(): boolean {
+  return typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad/.test(navigator.platform);
+}
+/** Display only; bindings, capture and dispatch keep their canonical strings. */
+export function formatShortcut(
+  key: string,
+  mac: boolean = isMacKeyboard(),
+): string {
+  const parts = effective(key, mac).split("+");
+  const last = parts.pop()!;
+  const label = /^Escape$/i.test(last)
+    ? "Esc"
+    : /^[a-z]$/i.test(last)
+    ? last.toUpperCase()
+    : last;
+  // Keep empty parts: the final '+' can itself be the bound key.
+  return parts.map((part) => mac && /^Meta$/i.test(part) ? "⌘" : `${part}+`)
+    .join("") + label;
 }
 export function bindingMatches(
   binding: string,
@@ -109,6 +143,9 @@ export interface Keymap {
   resetKey(id: string): KeyChange;
   resetAll(): void;
   list(): KeyRow[];
+  keys(command: string): readonly string[];
+  shortcut(command: string): string;
+  formatShortcut(key: string): string;
   dispatch(event: KeyEvent): boolean;
 }
 export function makeKeymap(adapter: {
@@ -118,8 +155,27 @@ export function makeKeymap(adapter: {
   const actions: (KeyBinding & { defaultKey: string })[] = [];
   const conditions = new Map<string, () => boolean>();
   const listeners = new Set<() => void>();
+  const noKeys: readonly string[] = Object.freeze([]);
+  const byCommand = new Map<string, {
+    keys: readonly string[];
+    shortcut: string;
+  }>();
   let overrides: Record<string, string> = {};
   const changed = () => {
+    const keys = new Map<string, string[]>();
+    for (const action of actions) {
+      let list = keys.get(action.command);
+      if (!list) keys.set(action.command, list = []);
+      list.push(action.key);
+    }
+    byCommand.clear();
+    for (const [command, list] of keys) {
+      byCommand.set(command, {
+        keys: Object.freeze(list),
+        shortcut: [...new Set(list.filter(Boolean))]
+          .map((key) => formatShortcut(key, mac)).join(" or "),
+      });
+    }
     for (const listener of listeners) listener();
   };
   const km: Keymap = {
@@ -173,6 +229,13 @@ export function makeKeymap(adapter: {
       };
     },
     setKeymap(value: Record<string, string>) {
+      const ids = Object.keys(value);
+      if (
+        ids.length === Object.keys(overrides).length &&
+        ids.every((id) =>
+          Object.hasOwn(overrides, id) && overrides[id] === value[id]
+        )
+      ) return;
       overrides = { ...value };
       for (const a of actions) a.key = overrides[a.id] ?? a.defaultKey;
       changed();
@@ -222,15 +285,24 @@ export function makeKeymap(adapter: {
     list(): KeyRow[] {
       return actions.map((a) => ({ ...a, overridden: a.key !== a.defaultKey }));
     },
+    keys: (command) => byCommand.get(command)?.keys ?? noKeys,
+    shortcut: (command) => byCommand.get(command)?.shortcut ?? "",
+    formatShortcut: (key) => formatShortcut(key, mac),
     dispatch(e: KeyEvent): boolean {
       if (
         e.isComposing || e.repeat || e.defaultPrevented ||
+        e.getModifierState?.("AltGraph") ||
         localKeyboard(e.target)
       ) return false;
+      // Remapping a command allowed in the prompt must not take typed spaces.
+      const typing = textField(e.target);
+      if (typing && e.key === " " && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        return false;
+      }
       for (const a of actions) {
         if (
           !a.key || !bindingMatches(a.key, e, mac) ||
-          (textField(e.target) && !a.inPrompt) ||
+          (typing && !a.inPrompt) ||
           conditions.get(a.id)?.() === false
         ) continue;
         if (adapter.request(a) === false) continue;

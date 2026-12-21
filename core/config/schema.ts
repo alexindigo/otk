@@ -3,6 +3,7 @@ import type { DigestPolicy } from "@otk/harness";
 import type {
   AttachmentPolicy,
   ClientRequestPolicy,
+  HydrationSettings,
   LogLevel,
   MessagePolicy,
   RequestPolicy,
@@ -24,9 +25,12 @@ export const SERVICE_SCHEMA: Schema = {
   },
   state: { path: "string" },
   storage: { busyms: "int" },
+  adapters: { override: "bool", enabled: "list" },
+  rag: { url: "string" },
   harness: {
     type: "string",
     url: "string",
+    modelcatalogurl: "string",
     username: "string",
     password: "string",
     db: "string",
@@ -56,7 +60,14 @@ export const SERVICE_SCHEMA: Schema = {
   index: { days: "int" },
   catalogs: { concurrency: "int", statconcurrency: "int", pending: "int" },
   attachments: { concurrency: "int", maxrefs: "int", maxbytes: "int" },
+  images: {
+    roots: "list",
+    maxbytes: "int",
+    maxpixels: "int",
+    concurrency: "int",
+  },
   messages: {
+    bridgepages: "int",
     prefetchms: "int",
     prefetchbytes: "int",
     coolms: "int",
@@ -81,6 +92,10 @@ export const SERVICE_SCHEMA: Schema = {
     retryms: "int",
     busyms: "int",
   },
+  hydration: {
+    recentSessionsPerProject: "int",
+    tasksPageSize: "int",
+  },
 };
 export interface ServiceConfig {
   log: { level: LogLevel };
@@ -97,9 +112,12 @@ export interface ServiceConfig {
   };
   state: { path: string };
   storage: { busyms: number };
+  adapters: { override: boolean; enabled: string[] };
+  rag: { url: string };
   harness: {
     type: string;
     url: string;
+    modelcatalogurl: string;
     username: string;
     password: string;
     db: string;
@@ -119,8 +137,15 @@ export interface ServiceConfig {
   index: { days: number };
   catalogs: { concurrency: number; statconcurrency: number; pending: number };
   attachments: AttachmentPolicy;
+  images: {
+    roots: string[];
+    maxbytes: number;
+    maxpixels: number;
+    concurrency: number;
+  };
   digest: DigestPolicy;
   messages: MessagePolicy;
+  hydration: HydrationSettings;
 }
 /** Explicit safe subset; never serialize the service config into welcome/HTTP. */
 export function clientRequestPolicy(

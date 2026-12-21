@@ -4,10 +4,13 @@ import type {
   CatalogConfig,
   CatalogFile,
   CatalogModelItem,
+  CatalogProject,
+  CatalogRepository,
   CommandOption,
   ModelCatalog,
   PermissionRequest,
   QuestionRequest,
+  ReplyToolSource,
   ResourceOption,
   ResourceTemplateOption,
   SessionMetadata,
@@ -60,6 +63,18 @@ export interface ConfigReadKinds {
     chunk: CatalogConfig[];
   };
 }
+export interface ProjectReadKinds {
+  "catalog.project": {
+    input: { directory: string };
+    result: CatalogProject[];
+    chunk: CatalogProject[];
+  };
+  "catalog.repository": {
+    input: { directory: string };
+    result: CatalogRepository[];
+    chunk: CatalogRepository[];
+  };
+}
 export interface QuestionReadKinds {
   "activity.status": {
     input: { directory: string };
@@ -68,8 +83,8 @@ export interface QuestionReadKinds {
   };
   "activity.permissions": {
     input: { directory: string };
-    result: PermissionRequest[];
-    chunk: PermissionRequest[];
+    result: (PermissionRequest & { tool?: ReplyToolSource })[];
+    chunk: (PermissionRequest & { tool?: ReplyToolSource })[];
   };
   "catalog.questions": {
     input: { directory: string };

@@ -2,6 +2,40 @@
 /** SQLite storage and caller-composed feature migrations, without app policy. */
 export { OtkDb, type StoreWrite } from "./db.ts";
 export {
+  type CheckpointConfig,
+  type CheckpointDrainResult,
+  type CheckpointReadyInfo,
+  type CheckpointResult,
+  type CheckpointStats,
+  type CheckpointWorkerError,
+  WalCheckpointController,
+} from "./wal-checkpoint.ts";
+export {
+  adapterSettingsMigrations,
+  AdapterSettingsStore,
+} from "./features/adapter-settings.ts";
+export {
+  type LedgerInput,
+  type LedgerRow,
+  promptLedgerMigrations,
+  PromptLedgerStore,
+  type StoredLedgerState,
+} from "./features/prompt-ledger.ts";
+export { PromptLedgerFiles } from "./features/prompt-ledger-files.ts";
+export {
+  type BranchScope,
+  type BranchSummary,
+  SavedBranches,
+  savedBranchesMigrations,
+} from "./features/saved-branches.ts";
+export {
+  processStorage,
+  StorageAvailability,
+  StorageFailure,
+  storageProblem,
+} from "./availability.ts";
+export type { StorageProblem, StorageStatus } from "./availability.ts";
+export {
   pluginStorageMigrations,
   PluginStore,
 } from "./features/plugin-storage.ts";
@@ -17,7 +51,12 @@ export {
   requestsMigrations,
 } from "./features/requests.ts";
 export { digestMigrations } from "./features/digest.ts";
-export { DigestDb, DigestStore, digestTurnCursor } from "./digest.ts";
+export {
+  DigestDb,
+  DigestStore,
+  digestTurnCursor,
+  digestWorkerDbOptions,
+} from "./digest.ts";
 export type {
   DigestBookkeepingRecord,
   DigestCommit,
@@ -29,8 +68,14 @@ export type {
 } from "./digest.ts";
 export { sessionReferenceMigrations } from "./features/session-references.ts";
 export {
+  SessionOwners,
+  sessionOwnersMigrations,
+} from "./features/session-owners.ts";
+export {
   type CheckoutAuthority,
   type CheckoutRecord,
+  type CheckoutRemote,
+  type CheckoutRemoteAnchor,
   Checkouts,
   checkoutsMigrations,
 } from "./features/checkouts.ts";
@@ -42,6 +87,8 @@ export {
   projectsMigrations,
 } from "./features/projects.ts";
 export {
+  bumpTaskVersion,
+  readTaskVersions,
   type TaskChange,
   type TaskRecord,
   Tasks,
@@ -64,7 +111,12 @@ export {
   projectTemplatesMigrations,
   type TemplateChange,
 } from "./features/project-templates.ts";
-export { Prefs, prefsMigrations, type PrefsOptions } from "./features/prefs.ts";
+export {
+  Prefs,
+  prefsMigrations,
+  type PrefsOptions,
+  readRetiredPreference,
+} from "./features/prefs.ts";
 export {
   Frecency,
   FRECENCY_RETENTION,
@@ -72,3 +124,46 @@ export {
   frecencyMigrations,
   type FrecencyOptions,
 } from "./features/frecency.ts";
+export { ProjectOrderStore } from "./features/project-order.ts";
+export {
+  profileInstancesMigrations,
+  ProfileInstancesStore,
+} from "./features/profile-instances.ts";
+export {
+  placeEpochsMigrations,
+  PlaceEpochsStore,
+} from "./features/place-epochs.ts";
+export {
+  type ContainerPathOverride,
+  ContainerPathsStore,
+  type ContainerPathTarget,
+  programsMigrations,
+  ProgramStore,
+} from "./features/programs.ts";
+export {
+  type SigningKeyRecord,
+  signingMigrations,
+  type SigningSourceRecord,
+  type SigningSshHostRecord,
+  SigningStore,
+} from "./features/signing.ts";
+export * from "./features/catalog-snapshots.ts";
+export * from "./features/container-drains.ts";
+export * from "./features/held-transcripts.ts";
+export * from "./features/session-directory.ts";
+export * from "./features/provider-signins.ts";
+export {
+  computeTargetsMigrations,
+  ComputeTargetsStore,
+  type ListForksFilter,
+  type ReserveForkIntentInput,
+  type ReserveForkIntentResult,
+  type StoredComputeTarget,
+  type StoredForkState,
+  type StoredTargetFork,
+  type StoredTargetMode,
+  type StoredTargetScope,
+  type StoredTargetScopeGrant,
+  type StoredTargetScopeKind,
+  type StoredTargetUpsertInput,
+} from "./features/compute-targets.ts";

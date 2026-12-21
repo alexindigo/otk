@@ -1,0 +1,25 @@
+{
+  "schema": 2,
+  "issue": "2.220",
+  "reason": "Use the same title, lamp and separator treatment for every session crumb.",
+  "changes": [
+    {
+      "scene": "task-crumbs",
+      "width": 600,
+      "region": "task-crumbs",
+      "expect": "The parent and current child use one title fit rule in the narrow row."
+    },
+    {
+      "scene": "task-crumbs-opened",
+      "width": 1280,
+      "region": "task-crumbs",
+      "expect": "A chevron connects the selected parent and its opened child; both titles use the same inset and label treatment."
+    },
+    {
+      "scene": "task-crumbs-opened",
+      "width": 600,
+      "region": "task-crumbs",
+      "expect": "A chevron connects the selected parent and its opened child in the narrow row."
+    }
+  ]
+}

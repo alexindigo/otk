@@ -3,6 +3,21 @@ import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 
 test.use({ profile: "contract-messages-public-ui" });
+test("attention.toast-text-actions-only-show-owner-help", {
+  tag: ["@attention", "@isolated"],
+}, async ({ isolatedState: state, page }) => {
+  await page.goto(`${state.url}/?shared-controls`);
+  await page.getByRole("button", { name: "Show action descriptions" }).click();
+  const toast = page.locator('[data-note="fixture-action-help"]');
+  const keep = toast.getByRole("button", { name: "Keep", exact: true });
+  const archive = toast.getByRole("button", { name: "Archive", exact: true });
+  await expect(keep).toBeVisible();
+  await expect(keep).not.toHaveAttribute("aria-description", /.+/);
+  await expect(archive).toHaveAttribute(
+    "aria-description",
+    "Keep a read-only copy.",
+  );
+});
 test("attention.public-own-answer-resizes-after-collapse-remount-and-shrinks", {
   tag: ["@attention", "@isolated"],
 }, async ({ isolatedState: state, page }) => {

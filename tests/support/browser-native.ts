@@ -11,7 +11,8 @@ import { OpencodeV2Test } from "./opencode-v2.ts";
 import { nativeKind } from "./native.ts";
 
 export type BrowserNative =
-  & Omit<Pick<OpencodeTest, keyof OpencodeTest>, "kind">
+  & Omit<Pick<OpencodeTest, keyof OpencodeTest>, "kind" | "modelCatalog">
+  & Partial<Pick<OpencodeTest, "modelCatalog">>
   & { readonly kind: "opencode-v1" | "opencode-v2-server" };
 export type BrowserNativeOptions =
   & Omit<NonNullable<Parameters<typeof OpencodeTest.start>[2]>, "prepare">
@@ -90,6 +91,9 @@ class BrowserLlm extends FakeLlm {
   }
   override queueHeld(script: Script) {
     return super.queueHeld(browserScript(script));
+  }
+  override queueHeldStart(script: Script) {
+    return super.queueHeldStart(browserScript(script));
   }
   override queueStepped(script: Script) {
     return super.queueStepped(browserScript(script));
@@ -232,6 +236,10 @@ export class BrowserV2Native implements BrowserNative {
     return this.native.discoveryEnv;
   }
   constructor(readonly native: OpencodeV2Test) {}
+  holdModelCatalog(hold: boolean): void {
+    if (hold) this.native.proxy.freeze();
+    else this.native.proxy.thaw();
+  }
   static async start(
     fake: FakeLlm,
     permission: Record<string, "ask" | "allow" | "deny"> = { bash: "ask" },
@@ -393,8 +401,24 @@ export class BrowserV2Native implements BrowserNative {
           },
         ]
     );
+    // Native import stores session info and transcript separately. Keep the
+    // current pair coherent with the fixture's last explicit model switch.
+    const last = data.findLast((row) => object(row).type === "model-switched");
+    const selected = object((last && object(last).model) ?? {});
     const raw = await this.native.api.experimental.session.import({
-      info,
+      info: typeof selected.providerID === "string" &&
+          typeof selected.id === "string"
+        ? {
+          ...info,
+          model: {
+            providerID: selected.providerID,
+            id: selected.id,
+            ...(typeof selected.variant === "string"
+              ? { variant: selected.variant }
+              : {}),
+          },
+        }
+        : info,
       messages: JSON.parse(JSON.stringify(data)),
       location: { directory },
     });
@@ -488,6 +512,8 @@ export class BrowserV2Native implements BrowserNative {
       }
     } else if (path === "/session/status") {
       result = await api.session.active();
+    } else if (path === "/shell" && method === "GET") {
+      result = await api.shell.list({ location: { directory } });
     } else if (parts[0] === "session" && parts[2] === "children") {
       result =
         (await api.session.list({ parentID: sessionID, limit: 200 })).data;
@@ -499,6 +525,12 @@ export class BrowserV2Native implements BrowserNative {
         await api.session.update({ sessionID, ...b });
         result = await api.session.get({ sessionID });
       } else result = await api.session.get({ sessionID });
+    } else if (
+      parts[0] === "session" && parts[2] === "summarize" && method === "POST"
+    ) {
+      // Another client's compaction. V2 keeps the applied model natively.
+      await api.session.compact({ sessionID });
+      result = true;
     } else if (
       parts[0] === "session" &&
       ["message", "prompt_async"].includes(parts[2]) && method === "POST"
@@ -690,6 +722,9 @@ export class BrowserV2Native implements BrowserNative {
   }
   listSessions(limit = 20) {
     return this.sessionList<{ id: string }>(`/session?limit=${limit}`);
+  }
+  readyDirectory(directory: string): Promise<void> {
+    return this.native.readyDirectory(directory);
   }
   readSession(id: string) {
     return this.request(`/session/${id}`);

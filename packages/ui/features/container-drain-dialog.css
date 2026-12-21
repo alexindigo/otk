@@ -1,0 +1,121 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-drain-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.otk-drain-dialog-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--otk-border);
+  border-radius: var(--radius-card);
+  background: var(--otk-bg-side);
+}
+
+.otk-drain-dialog-identity {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.otk-drain-dialog-gen {
+  flex: none;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--otk-border);
+  border-radius: var(--radius-pill);
+  background: var(--otk-surface);
+  color: var(--otk-fg-2);
+  font-size: var(--text-meta);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.otk-drain-dialog-copy {
+  margin: 0;
+  color: var(--otk-fg-2);
+  line-height: var(--line-ui);
+}
+
+.otk-drain-dialog-counts {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--otk-border);
+  border-radius: var(--radius-control);
+  background: var(--otk-surface);
+}
+
+.otk-drain-dialog-counts-label {
+  color: var(--otk-fg-3);
+  font-size: var(--text-meta);
+  font-weight: 500;
+}
+
+.otk-drain-dialog-counts-value {
+  color: var(--otk-fg);
+  font-weight: 500;
+}
+
+.otk-drain-dialog-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.otk-drain-dialog-heading {
+  margin: 0;
+  color: var(--otk-fg-2);
+  font: 600 var(--text-ui)/var(--line-ui) var(--font-ui);
+}
+
+.otk-drain-dialog-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  list-style: none;
+  border: 1px solid var(--otk-border);
+  border-radius: var(--radius-control);
+  background: var(--otk-bg-side);
+}
+
+.otk-drain-dialog-item {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.otk-drain-dialog-note {
+  margin: 0;
+  color: var(--otk-fg-2);
+  overflow-wrap: anywhere;
+}
+
+.otk-drain-dialog-error {
+  margin: 0;
+  color: var(--otk-danger);
+  overflow-wrap: anywhere;
+}
+
+.otk-drain-dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.otk-drain-dialog-actions-lead {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}

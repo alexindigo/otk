@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { SessionIdentity } from "./types.ts";
+import type { SessionMetadata } from "@otk/protocol";
 import type { HistoryReadKinds } from "./history-reads.ts";
+import type { ImageReadKinds } from "./image-reads.ts";
 import type { ClockReadKinds } from "./clock-reads.ts";
 import type { SessionListReadKinds } from "./session-lists.ts";
 import type {
@@ -9,15 +11,18 @@ import type {
   ConfigReadKinds,
   FileReadKinds,
   ModelReadKinds,
+  ProjectReadKinds,
   QuestionReadKinds,
   ResourceReadKinds,
   SkillReadKinds,
 } from "./catalog-reads.ts";
+type IdentityWitness = SessionIdentity & { metadata?: SessionMetadata };
+
 export interface IdentityReadKinds {
   "identity.batch": {
-    input: { ids: string[] };
-    result: SessionIdentity[];
-    chunk: SessionIdentity[];
+    input: { ids: string[]; persistedFirst?: true; destination?: boolean };
+    result: IdentityWitness[];
+    chunk: IdentityWitness[];
   };
 }
 /** Feature contributions share the digest sink's executor and volatile transport. */
@@ -26,6 +31,7 @@ export interface ProviderReadKinds
     IdentityReadKinds,
     SessionListReadKinds,
     HistoryReadKinds,
+    ImageReadKinds,
     ClockReadKinds,
     AgentReadKinds,
     CommandReadKinds,
@@ -34,21 +40,98 @@ export interface ProviderReadKinds
     ResourceReadKinds,
     FileReadKinds,
     QuestionReadKinds,
-    ConfigReadKinds {
+    ConfigReadKinds,
+    ProjectReadKinds {
   /** Bounded native terminal metadata, independent of body/list/digest demand. */
   "supervision.terminals": {
     input: { after: string };
     result: import("@otk/protocol").SessionMetadata[];
     chunk: import("@otk/protocol").SessionMetadata[];
   };
+  /** Exact keys, same positive terminal evidence and source proof as the scan. */
+  "supervision.terminalsByID": {
+    input: { ids: string[] };
+    result: import("@otk/protocol").SessionMetadata[];
+    chunk: import("@otk/protocol").SessionMetadata[];
+  };
+  "supervision.deliveries": {
+    input: {
+      parentID: string;
+      after?: string;
+      refresh?: boolean;
+      witness?: DeliveryWitness;
+    };
+    result: DeliveryPage;
+    chunk: DeliveryPage;
+  };
+  /** Durable child/run facts only; never scans parent history or native I/O. */
+  "supervision.delivered": {
+    input: {
+      ids: string[];
+      targets?: Record<string, { parentID: string; runID: string }>;
+    };
+    result: DeliveryScalar[];
+    chunk: DeliveryScalar[];
+  };
 }
+/** Exact native record named by a committed delivery event. The adapter owns
+ * its interpretation (a V1 part, V2 message, or V2 tool within a message). */
+export interface DeliveryWitness {
+  id: string;
+  call?: string;
+}
+export interface DeliveryPage {
+  updates: {
+    id: string;
+    delivered: import("@otk/protocol").DeliveredEvidence;
+  }[];
+  reset?: boolean;
+  /** Children whose indexed coverage was withdrawn by native revalidation. */
+  invalidated?: string[];
+  /** Opaque, source-fenced continuation; absent means this bounded pass ended. */
+  after?: string;
+}
+export interface DeliveryScalar {
+  id: string;
+  delivered: import("@otk/protocol").DeliveredEvidence;
+}
+export interface DeliveryScan {
+  cursor: string;
+  complete: boolean;
+  updates: DeliveryScalar[];
+  /** Receipt identities whose durable native bound supersedes an older join. */
+  revalidated?: readonly string[];
+}
+export const deliveryReadCodec: ProviderReadCodec<"supervision.deliveries"> = {
+  *chunks(value) {
+    yield value;
+  },
+  create() {
+    let value: DeliveryPage = { updates: [] };
+    return {
+      append(chunk) {
+        value = chunk;
+      },
+      finish() {
+        return value;
+      },
+    };
+  },
+};
 export interface ProviderReadOptions {
+  /** A demanded catalog reserves native capacity independent of background reads. */
+  catalog?: true;
+  onAdmitted?(): void;
   optional?: boolean;
+  /** The V1 warm-up latch signals consumer demand, not cancellation. */
+  warm?: AbortSignal;
   owner: string;
   priority: "user" | "attention" | "visible" | "background";
   signal?: AbortSignal;
 }
 export interface ProviderReadPort {
+  /** This port signals the first acquired native permit, not just queue entry. */
+  readonly reportsAdmission?: true;
   read<K extends keyof ProviderReadKinds>(
     kind: K,
     input: ProviderReadKinds[K]["input"],
@@ -63,6 +146,8 @@ export type ProviderReaders = {
   ) => Promise<ProviderReadKinds[K]["result"]>;
 };
 export interface ProviderReadCodec<K extends keyof ProviderReadKinds> {
+  /** Transcript facts reply to a read; they do not queue behind digest output. */
+  readonly replyCredit?: true;
   chunks(
     value: ProviderReadKinds[K]["result"],
     rows: number,
@@ -109,7 +194,7 @@ export const identityReadCodec: ProviderReadCodec<"identity.batch"> = {
     ) yield value.slice(offset, offset + rows);
   },
   create() {
-    const values: SessionIdentity[] = [];
+    const values: IdentityWitness[] = [];
     return { append: (chunk) => values.push(...chunk), finish: () => values };
   },
 };

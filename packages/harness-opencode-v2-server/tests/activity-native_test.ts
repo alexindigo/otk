@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertGreater } from "@std/assert";
-import { discoverV2 } from "@otk/harness-opencode-v2-server";
+import { discoverV2 } from "../discovery.ts";
 import { V2Client } from "../client.ts";
 import { V2NativeDb } from "../native-db.ts";
 import { V2SessionLists } from "../session-lists.ts";
@@ -80,7 +80,14 @@ Deno.test({
         });
         assertEquals(await read(), initial);
         assertEquals(
-          metadata(await readSessionActivity(client, old.nativeID)).timeUpdated,
+          metadata(
+            await readSessionActivity(
+              client,
+              old.nativeID,
+              undefined,
+              "interactive",
+            ),
+          ).timeUpdated,
           initial[1][1],
         );
         assertEquals(db.lookup([old.id])[0].timeUpdated, initial[1][1]);
@@ -96,7 +103,14 @@ Deno.test({
       assertEquals(final.map(([id]) => id), [old.id, recent.id]);
       assertGreater(Number(final[0][1]), Number(initial[0][1]));
       assertEquals(
-        metadata(await readSessionActivity(client, old.nativeID)).timeUpdated,
+        metadata(
+          await readSessionActivity(
+            client,
+            old.nativeID,
+            undefined,
+            "interactive",
+          ),
+        ).timeUpdated,
         final[0][1],
       );
     }),

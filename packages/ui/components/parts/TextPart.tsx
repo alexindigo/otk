@@ -10,9 +10,11 @@ export function registerTextPart(parts: PartRegistry): void {
       <Show when={!props.user || !props.part.synthetic}>
         <Blocks
           blocks={props.part.blocks}
+          pending={props.part.pending}
+          settledMarkdown
           streaming={props.streaming}
           conceal={props.prefs.conceal}
-          compact={props.user}
+          prompt={props.user}
         />
       </Show>
     ),

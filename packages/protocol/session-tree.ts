@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export type SessionLookup = (id: string) => {
+  owner?: string;
   parentID?: string;
   hierarchy?: import("./session-hierarchy.ts").SessionHierarchyNode;
 } | undefined;

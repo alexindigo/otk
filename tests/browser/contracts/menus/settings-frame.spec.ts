@@ -17,14 +17,16 @@ test("settings.default-port-and-config-hints", {
   for (const theme of ["otk-dark", "otk-light", "otk-light-stone"]) {
     await state.product("prefs.set", { key: "theme", value: theme });
     await expect(page.locator("html")).toHaveAttribute("data-otk-theme", theme);
-    await settings.locator(":scope > .otk-scroll").evaluate((node) => {
-      node.scrollTop = 0;
-    });
+    await settings.locator(":scope > .otk-scroll-frame > .otk-scroll").evaluate(
+      (node) => {
+        node.scrollTop = 0;
+      },
+    );
     await info.attach(`${theme}-settings-top`, {
       body: await page.screenshot(),
       contentType: "image/png",
     });
-    await settings.getByLabel("Label", { exact: true })
+    await settings.getByLabel("Name (optional)", { exact: true })
       .scrollIntoViewIfNeeded();
     await info.attach(`${theme}-settings-servers`, {
       body: await page.screenshot(),
@@ -38,6 +40,10 @@ test("settings.default-port-and-config-hints", {
   expect(Object.keys(defaults)).toEqual(["defaultPort"]);
   await expect(settings.getByLabel("Base URL", { exact: true }))
     .toHaveAttribute("placeholder", `http://computer:${defaults.defaultPort}`);
+  const name = settings.getByLabel("Name (optional)", { exact: true });
+  await expect(name).not.toHaveAttribute("placeholder", /.+/);
+  await name.fill("Lab");
+  await expect(name).toHaveValue("Lab");
   const hint = settings.locator(".otk-settings-server-help");
   await expect(hint).toContainText("not its opencode address");
   await expect(hint).toContainText(new URL(state.url).origin);
@@ -79,14 +85,18 @@ test("settings.header-and-scrollport-share-one-frame", {
     ) {
       await page.setViewportSize(viewport);
       const frame = page.locator(".otk-settings");
-      const scrollport = frame.locator(":scope > .otk-scroll");
+      const scrollport = frame.locator(
+        ":scope > .otk-scroll-frame > .otk-scroll",
+      );
       await scrollport.evaluate((node) => {
         node.scrollTop = 0;
       });
       const geometry = () =>
         frame.evaluate((node) => {
           const header = node.querySelector(":scope > header")!;
-          const body = node.querySelector(":scope > .otk-scroll")!;
+          const body = node.querySelector(
+            ":scope > .otk-scroll-frame > .otk-scroll",
+          )!;
           const rect = node.getBoundingClientRect();
           const h = header.getBoundingClientRect();
           const b = body.getBoundingClientRect();
@@ -118,15 +128,16 @@ test("settings.header-and-scrollport-share-one-frame", {
       expect(Math.abs(before.bodyBottom - before.frameBottom))
         .toBeLessThanOrEqual(.5);
       expect(before.scrollHeight).toBeGreaterThan(before.height);
-      await frame.getByLabel("Label", { exact: true }).scrollIntoViewIfNeeded();
+      await frame.getByLabel("Name (optional)", { exact: true })
+        .scrollIntoViewIfNeeded();
       const after = await geometry();
       expect(after.scrollTop).toBeGreaterThan(0);
       expect(after.headerTop).toBe(before.headerTop);
       expect(after.headerBottom).toBe(before.headerBottom);
       expect(after.documentScroll).toBe(0);
       expect(after.documentHeight).toBe(after.viewportHeight);
-      const last =
-        (await frame.getByLabel("Label", { exact: true }).boundingBox())!;
+      const last = (await frame.getByLabel("Name (optional)", { exact: true })
+        .boundingBox())!;
       expect(last.y).toBeGreaterThanOrEqual(after.bodyTop);
       expect(last.y + last.height).toBeLessThanOrEqual(after.bodyBottom);
       await expect(frame.getByRole("button", { name: "Close settings" }))

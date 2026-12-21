@@ -29,9 +29,19 @@ path = "" # OTK_STATE_PATH — empty means XDG state home/otk/<port>
 [storage]
 busyms = 5000 # OTK_STORAGE_BUSYMS — user-data SQLite lock wait in milliseconds; nonnegative safe integer
 
+[adapters]
+override = false # OTK_ADAPTERS_OVERRIDE - when true, use enabled instead of Settings
+enabled = [] # OTK_ADAPTERS_ENABLED - registered kinds; an empty override forces all off
+
+[rag]
+# Optional knowledge index base URL (OTK_RAG_URL). Empty leaves search unconfigured.
+url = ""
+
 [harness]
 type = "auto" # OTK_HARNESS_TYPE - local V2 service first; V1 URL only without a registration
 url = "http://127.0.0.1:4097" # OTK_HARNESS_URL — opencode server base URL
+# OTK_HARNESS_MODELCATALOGURL - distinct loopback V1 model server origin; empty means models unavailable
+modelcatalogurl = ""
 username = "opencode" # OTK_HARNESS_USERNAME — Basic auth username
 password = "" # OTK_HARNESS_PASSWORD — empty disables Basic auth
 db = "" # OTK_HARNESS_DB — empty means XDG data home/opencode/opencode.db
@@ -52,6 +62,16 @@ concurrency = 4 # OTK_ATTACHMENTS_CONCURRENCY — aggregate origin/path preparat
 maxrefs = 64 # OTK_ATTACHMENTS_MAXREFS — maximum attachment references per send, positive count
 maxbytes = 33554432 # OTK_ATTACHMENTS_MAXBYTES — combined decoded upload bytes per send
 
+[images]
+# OTK_IMAGES_ROOTS: comma-separated. {checkouts} expands to this session's checkout,
+# canonical root and known worktrees. {project} is the canonical folder's basename.
+# These roots also govern file previews. ~/ is the sidecar HOME.
+# Absolute paths are supported; an empty list disables local images and file previews.
+roots = ["{checkouts}", "~/Documents/{project}", "~/TemporaryFiles/{project}"]
+maxbytes = 10485760 # OTK_IMAGES_MAXBYTES: maximum size of one served image
+maxpixels = 40000000 # OTK_IMAGES_MAXPIXELS: maximum width times height
+concurrency = 4 # OTK_IMAGES_CONCURRENCY: simultaneous image byte reads
+
 [index]
 days = 30 # OTK_INDEX_DAYS — recent-background priority horizon in days; older sessions remain indexed
 
@@ -71,6 +91,7 @@ busyms = 100 # OTK_DIGEST_BUSYMS — cooperative derived SQLite lock-readiness w
 
 # Memory-only transcript snapshot/replay policy (server and browser).
 [messages]
+bridgepages = 4 # OTK_MESSAGES_BRIDGEPAGES - pages per transcript gap bridge or revalidation batch
 prefetchms = 300000 # OTK_MESSAGES_PREFETCHMS - insertion lifetime of memory-only older pages
 prefetchbytes = 67108864 # OTK_MESSAGES_PREFETCHBYTES - aggregate encoded cache bytes; oldest evicted first
 coolms = 300000 # OTK_MESSAGES_COOLMS — milliseconds after an inactive scope's last interaction before unloading bodies
@@ -86,8 +107,8 @@ retryms = 1000 # OTK_MESSAGES_RETRYMS — minimum failed-baseline retry backoff 
 [requests]
 windowms = 86400000 # OTK_REQUESTS_WINDOWMS — admission window for new intents
 retentionms = 86400000 # OTK_REQUESTS_RETENTIONMS — terminal receipt retention after window expiry
-maxpending = 512 # OTK_REQUESTS_MAXPENDING — active intent keys per principal
-inputbytes = 67108864 # OTK_REQUESTS_INPUTBYTES — retained pending UTF-8 input bytes per principal
+maxpending = 512 # OTK_REQUESTS_MAXPENDING — active background intent keys per principal
+inputbytes = 67108864 # OTK_REQUESTS_INPUTBYTES — retained background UTF-8 input bytes per principal
 resultbytes = 16777216 # OTK_REQUESTS_RESULTBYTES — aggregate volatile replay-result bytes
 resumebatch = 64 # OTK_REQUESTS_RESUMEBATCH — refs per control/recovery batch
 sweepbatch = 64 # OTK_REQUESTS_SWEEPBATCH — terminal rows/windows per cleanup turn
@@ -101,3 +122,7 @@ silencems = 60000 # OTK_CONNECTION_SILENCEMS — transport silence before reconn
 httpms = 15000 # OTK_CONNECTION_HTTPMS — HTTP no-response liveness interval, never aborts work
 retrybase = 1000 # OTK_CONNECTION_RETRYBASE — initial reconnect/reattach delay
 retrymax = 30000 # OTK_CONNECTION_RETRYMAX — reconnect/reattach delay ceiling
+
+[hydration]
+recentSessionsPerProject = 10 # OTK_HYDRATION_RECENTSESSIONSPERPROJECT - recent sessions cached per project (1-500)
+tasksPageSize = 50 # OTK_HYDRATION_TASKSPAGESIZE - tasks fetched per background page (1-500)

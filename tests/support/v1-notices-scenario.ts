@@ -11,6 +11,7 @@ import { WsClient } from "./ws-client.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
 import type { ControlRequest, Json, TestLease } from "./fixture-control.ts";
 import type { Message } from "@otk/protocol";
+import { hostedMessage } from "./hosted-registration.ts";
 
 export async function v1NoticesScenario() {
   const root = await fixture(), sessionID = "tstv1-otk";
@@ -100,10 +101,9 @@ export async function v1NoticesScenario() {
       ],
     },
   ];
-  const messages = raw.map(({ info, parts }) => ({
-    ...mapMessage(info, parts),
-    sessionID,
-  }));
+  const messages = raw.map(({ info, parts }) =>
+    hostedMessage(mapMessage(info, parts), sessionID)
+  );
   messages.push(...[
     eventRecord("fixture", "permission:retained", 6500, "permission.replied", {
       requestID: "retained",
@@ -121,20 +121,28 @@ export async function v1NoticesScenario() {
         question: "Run the focused checks?",
       }],
     }),
-    eventRecord("fixture", "retry:retained", 7500, "session.retry", {
-      attempt: 1,
-      message: "Free usage exceeded, subscribe to Go",
-      next: 8000,
-      action: {
-        reason: "free_tier_limit",
-        provider: "fixture",
-        title: "Free limit reached",
-        message: "Subscribe to continue",
-        label: "subscribe",
-        link: "https://opencode.ai/go",
+    eventRecord(
+      "fixture",
+      "retry:retained",
+      7500,
+      "session.retry",
+      {
+        attempt: 1,
+        message: "Free usage exceeded, subscribe to Go",
+        next: 8000,
+        action: {
+          reason: "free_tier_limit",
+          provider: "fixture",
+          title: "Free limit reached",
+          message: "Subscribe to continue",
+          label: "subscribe",
+          link: "https://opencode.ai/go",
+        },
       },
-    }),
-  ].map((message) => ({ ...message, sessionID })));
+      undefined,
+      "prompt",
+    ),
+  ].map((message) => hostedMessage(message, sessionID)));
   const progressID = "tstv1-atmosphera";
   const progress: Message[] = [
     {

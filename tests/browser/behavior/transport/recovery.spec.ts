@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
+import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 import { openSession, throughDuration, wire } from "../../fixtures/wire.ts";
@@ -22,14 +24,16 @@ test(
       { length: 32 },
       (_, i) => `chunk${String(i).padStart(2, "0")} `,
     );
+    chunks[3] = "chunk03\n";
+    chunks[8] = "chunk08\n";
     const gate = await state.controller.call<{ gate: string }>("queueScript", {
       lease: state.lease.lease,
       chunks,
       delay: 700,
       gate: "held",
     });
-    await page.locator("textarea[name=prompt]").fill("Keep this live reply");
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).fill("Keep this live reply");
+    await promptBox(page).press("Enter");
     const text = page.locator("[data-role=assistant] .otk-text");
     await expect(text).toContainText("chunk03");
     const prefix = (await text.textContent())!.trim();
@@ -65,6 +69,7 @@ test(
       { length: 12 },
       (_, i) => `unwatched${String(i).padStart(2, "0")} `,
     );
+    unwatched[3] = "unwatched03\n";
     await state.controller.call("queueScript", {
       lease: state.lease.lease,
       chunks: unwatched,
@@ -98,11 +103,11 @@ test(
     const frames = await wire(page);
     await page.goto(state.url);
     await expect(page.locator(".otk-server-status[data-connection=local]"))
-      .toHaveAttribute("title", /: connected;/);
+      .toHaveAttribute("aria-label", /: connected;/);
     const initial = frames.connections();
     const elapsed = await throughDuration(75_000, async () => {
       await expect(page.locator(".otk-server-status[data-connection=local]"))
-        .toHaveAttribute("title", /: connected;/);
+        .toHaveAttribute("aria-label", /: connected;/);
       expect(frames.connections()).toEqual(initial);
     });
     const pongs = frames.sent.filter(({ frame }) => frame.t === "pong");
@@ -142,36 +147,51 @@ test(
     });
     await openSession(state, page, a.id);
     await openSession(state, page, b.id);
-    const input = page.locator("textarea[name=prompt]");
+    const input = promptBox(page);
     await input.fill("Unsent work");
-    await expect(page.locator(".otk-prompt button[type=submit]")).toBeEnabled();
+    await expect(send(page)).toBeEnabled();
     await page.goBack();
     await expect(page).toHaveURL(new RegExp(`${a.id}$`));
     await expect(
       page.locator(".otk-session-crumb[aria-current] .otk-crumb-title"),
     ).toHaveText("Draft A");
-    await expect(input).toHaveValue("");
+    await expectPrompt(input, "");
     await page.goForward();
     await expect(page).toHaveURL(new RegExp(`${b.id}$`));
     await expect(
       page.locator(".otk-session-crumb[aria-current] .otk-crumb-title"),
     ).toHaveText("Draft B");
-    await expect(input).toHaveValue("Unsent work");
+    await expectPrompt(input, "Unsent work");
     await page.getByRole("button", { name: "Edit prompt", exact: true })
       .click();
     const editor = page.locator("textarea[name=editor]");
     await editor.fill("Unsaved editor bytes");
-    page.once("dialog", (dialog) => dialog.dismiss());
-    await page.goBack();
-    await expect(page).toHaveURL(new RegExp(`${b.id}$`));
-    await expect(editor).toHaveValue("Unsaved editor bytes");
-    await page.locator(".otk-editor footer button").last().click();
+    // 2.159 (D54): history keeps the session's editor without a native prompt.
+    const dialogs: string[] = [];
+    page.on("dialog", async (dialog) => {
+      dialogs.push(dialog.message());
+      await dialog.dismiss();
+    });
     await page.goBack();
     await expect(page).toHaveURL(new RegExp(`${a.id}$`));
-    await expect(input).toHaveValue("");
+    await expect(editor).toHaveCount(0);
+    await expectPrompt(input, "");
     await page.goForward();
     await expect(page).toHaveURL(new RegExp(`${b.id}$`));
-    await expect(input).toHaveValue("Unsaved editor bytes");
+    await expect(editor).toHaveValue("Unsaved editor bytes");
+    await page.locator(".otk-editor").getByRole("button", {
+      name: "Save",
+      exact: true,
+    }).click();
+    await expect(editor).toHaveCount(0);
+    await expectPrompt(input, "Unsaved editor bytes");
+    await page.goBack();
+    await expect(page).toHaveURL(new RegExp(`${a.id}$`));
+    await expectPrompt(input, "");
+    await page.goForward();
+    await expect(page).toHaveURL(new RegExp(`${b.id}$`));
+    await expectPrompt(input, "Unsaved editor bytes");
+    expect(dialogs).toEqual([]);
   },
 );
 
@@ -194,10 +214,10 @@ isolatedTest.describe("missed terminal recovery", () => {
       "```ts\nconst otk = 1;\n```\n",
     ];
     const gate = await state.queue(chunks, "stepped");
-    await page.locator("textarea[name=prompt]").fill(
+    await promptBox(page).fill(
       "Keep the session across reconnection",
     );
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).press("Enter");
     await state.release(gate.gate);
     await expect(page.locator("[data-role=assistant] .otk-text")).toContainText(
       "Streaming",
@@ -220,7 +240,7 @@ isolatedTest.describe("missed terminal recovery", () => {
       )
     ).toBe(true);
     await expect(page.locator(".otk-server-status[data-connection=local]"))
-      .toHaveAttribute("title", /: connected;/);
+      .toHaveAttribute("aria-label", /: connected;/);
     await expect(page.locator(".otk-text pre")).toContainText("const otk = 1;");
     await expect(page.locator(`[data-session="${session.id}"]`))
       .toHaveAttribute(

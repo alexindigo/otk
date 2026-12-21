@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt } from "../../support/prompt.ts";
+import { send } from "../../pages/primary-action.ts";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import {
@@ -36,7 +38,7 @@ test(
     )
       .toBe(1);
     await prompt(page).pressSequentially(" surrounding edits ");
-    await expect(prompt(page)).toHaveValue(/surrounding edits/);
+    await expectPrompt(prompt(page), /surrounding edits/);
     await page.getByRole("button", { name: "Remove [File 1]", exact: true })
       .click();
     await completeUpload(page, 0);
@@ -59,7 +61,7 @@ test(
     await expect(chips(page)).toHaveCount(2);
     await expect(pendingChips(page)).toHaveCount(0);
     await state.queue(["All retained file bytes received."]);
-    await page.locator(".otk-prompt button[type=submit]").click();
+    await send(page).click();
     await expect.poll(async () =>
       (await messages(state, session.id)).find((row) =>
         row.info.role === "user"
@@ -93,13 +95,13 @@ test(
     await expect(chips(page)).toHaveCount(0);
     await prompt(page).fill("replacement draft");
     await completeUpload(page, 3);
-    await expect(prompt(page)).toHaveValue("replacement draft");
+    await expectPrompt(prompt(page), "replacement draft");
     await expect(chips(page)).toHaveCount(0);
     await openSession(state, page, session.id);
     await expect(chips(page)).toContainText("[File 1]");
     await expect(pendingChips(page)).toHaveCount(0);
     await state.queue(["Retained upload received."]);
-    await page.locator(".otk-prompt button[type=submit]").click();
+    await send(page).click();
     await expect.poll(async () =>
       (await messages(state, session.id)).flatMap((row) => row.parts).find(
         (p) => p.filename === "old-session.txt",
@@ -130,7 +132,7 @@ test("composer.drop-paste-reference-and-exact-native-file", {
   await openSession(state, page, session.id);
   await expect(chips(page)).toHaveCount(1);
   await state.queue(["attachment received"]);
-  await page.locator(".otk-prompt button[type=submit]").click();
+  await send(page).click();
   await expect(page.locator("[data-role=user] .otk-chip")).toContainText(
     "client.txt",
   );
@@ -148,10 +150,10 @@ test("composer.drop-paste-reference-and-exact-native-file", {
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aF9sAAAAASUVORK5CYII=",
   }], "paste");
   await expect(chips(page)).toHaveCount(2);
-  await expect(readyChips(page).filter({ hasText: "[Image 1]" })).toHaveCount(
+  await expect(readyChips(page).filter({ hasText: "Image 1" })).toHaveCount(
     1,
   );
-  await expect(page.locator(".otk-prompt button[type=submit]")).toBeEnabled();
+  await expect(send(page)).toBeEnabled();
 });
 
 test("composer.oversize-combined-files-retain-draft-without-send", {
@@ -175,9 +177,19 @@ test("composer.oversize-combined-files-retain-draft-without-send", {
   });
   await expect(chips(page)).toHaveCount(3);
   await expect(pendingChips(page)).toHaveCount(0);
-  await page.locator(".otk-prompt button[type=submit]").click();
-  await expect(page.locator(".otk-composer-notice [role=alert]")).toBeVisible();
-  expect(frames.sent.filter(({ frame }) => frame.method === "session.prompt"))
+  await send(page).click();
+  const toast = page.locator(".otk-toast");
+  await expect(toast).toHaveCount(1);
+  await expect(toast.getByRole("button", { name: "Dismiss notification" }))
+    .toBeVisible();
+  await expect(page.locator(".otk-composer-notice [role=alert]")).toHaveCount(
+    0,
+  );
+  expect(
+    frames.sent.filter(({ frame }) =>
+      frame.method === "session.outbox.enqueue"
+    ),
+  )
     .toHaveLength(0);
   await expect(chips(page)).toHaveCount(3);
   expect((await state.observe<{ requests: unknown[] }>()).requests)

@@ -10,7 +10,10 @@ import {
 export function registerPreferenceCommands(commands: CommandHub, actions: {
   ready(): boolean;
   prefs(): Preferences;
-  set(key: PreferenceKey, value: Preferences[PreferenceKey]): Promise<void>;
+  set(
+    key: PreferenceKey,
+    value: Preferences[PreferenceKey],
+  ): void | Promise<void>;
 }, registry: PreferenceRegistry = preferences): () => void {
   const releases = [commands.register({
     id: "prefs.set",
@@ -37,6 +40,7 @@ export function registerPreferenceCommands(commands: CommandHub, actions: {
         title: `${
           action === "toggle" ? "Toggle" : "Cycle"
         } ${label.toLowerCase()}`,
+        description: definition.description,
         category: "Display",
         enabled: actions.ready,
         run: () => {

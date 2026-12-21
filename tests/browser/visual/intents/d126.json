@@ -1,0 +1,265 @@
+{
+  "schema": 2,
+  "issue": "D126",
+  "reason": "Show the Tabler credits icon instead of the written token unit.",
+  "changes": [
+    {
+      "scene": "image-dialog",
+      "width": 1280,
+      "region": "image-dialog",
+      "expect": "Only the visible header token unit behind the image dialog backdrop changes from text to the credits icon."
+    },
+    {
+      "scene": "composer-agent",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "composer-agent",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "composer-draft",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "composer-draft",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "composer-model",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "composer-model",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "composer-variant",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "composer-variant",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "discovered-working",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "discovered-working",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "discovered-working",
+      "width": 600,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "form-dock",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "form-dock",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "panel-activity",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "panel-activity",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "panel-images-agent",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "panel-images-agent",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "panel-images-yours",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "panel-images-yours",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "panel-sessions",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "panel-sessions",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "panel-timeline",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "panel-timeline",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "panel-work-collapsed",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "panel-work-collapsed",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "panel-work-expanded",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "panel-work-expanded",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "permission-dock",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "permission-dock",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "permission-hidden",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "permission-hidden",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "permission-hidden",
+      "width": 600,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "terminal-dock",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "terminal-dock",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "transcript-compaction",
+      "width": 1280,
+      "region": "compaction-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "transcript-compaction",
+      "width": 600,
+      "region": "compaction-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "transcript-error",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "transcript-error",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "transcript-reply",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "transcript-reply",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "transcript-running",
+      "width": 1280,
+      "region": "header-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    },
+    {
+      "scene": "transcript-running",
+      "width": 1280,
+      "region": "reply-token-count",
+      "expect": "The Tabler credits icon replaces the written token unit; the number and neighbouring readouts stay in place."
+    }
+  ]
+}

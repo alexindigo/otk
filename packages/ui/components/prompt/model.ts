@@ -4,6 +4,7 @@ export {
   type Chip,
   type Draft,
   type DraftChange,
+  draftImageSource,
   editDraft,
   editorSave,
   emptyDraft,

@@ -1,29 +1,60 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type Harness, HarnessError } from "@otk/harness";
+import { type Harness, HarnessError, TranscriptReadRace } from "@otk/harness";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { sessionID, text } from "../ws/params.ts";
 import {
+  isDiscoveredRoot,
   isSessionID,
   type LoadCoverage,
   MAX_MESSAGE_CURSOR_LENGTH,
   MAX_SESSION_LIST_SIZE,
   MESSAGE_PAGE_SIZE,
+  type MessagePage,
   SESSION_LIST_SIZE,
   type SessionListInput,
-  sessionListKey,
   type SessionListPage,
+  type SessionMetadata,
+  supersededTranscript,
 } from "@otk/protocol";
 import { projectPath } from "./project-scan.ts";
 import {
+  localExecution,
+  localWrite,
+  metadataReceipt,
   nativeEffect,
   nativeExecution,
   readExecution,
 } from "../requests/policies.ts";
-import { createdReceipt } from "./session-receipts.ts";
+import {
+  admitCreated,
+  createdReceipt,
+  requireSessionSource,
+} from "./session-receipts.ts";
 import type { ContentSession } from "@otk/protocol";
 import type { StoreWrite } from "@otk/store";
 import type { RpcContext } from "../ws/registry.ts";
 import type { SessionHierarchy } from "../index/session-hierarchy.ts";
+import { pinTarget, receiptTarget } from "./placed-target.ts";
+import type { HeldTranscriptWindow } from "./held-transcripts.ts";
+import { rawHeldPage } from "../held-transcript-input.ts";
+import { sessionMissing } from "../index/session-reads.ts";
+import type { HelperStartLabels } from "./helper-start-labels.ts";
+
+declare module "@otk/protocol" {
+  interface RequestReceipts {
+    "session-missing-acknowledged": boolean;
+  }
+}
+
+const missingAcknowledgedReceipt = metadataReceipt(
+  "session-missing-acknowledged",
+  (value) => {
+    if (typeof value !== "boolean") {
+      throw new TypeError("Invalid acknowledgement receipt");
+    }
+    return value;
+  },
+);
 
 export function register(
   rpc: RpcRegistry,
@@ -31,6 +62,9 @@ export function register(
   created?: (directory: string, tx?: StoreWrite) => void,
   publishrows = SESSION_LIST_SIZE,
   hierarchy?: SessionHierarchy,
+  admitDiscovered?: (roots: readonly SessionMetadata[]) => void,
+  held?: HeldTranscriptWindow,
+  helperStartLabels?: HelperStartLabels,
 ): void {
   const generation = crypto.randomUUID();
   const begin = (
@@ -104,23 +138,20 @@ export function register(
       }
       return [...new Set(p.ids)] as string[];
     },
-    handler: async (ctx, ids) => {
-      const rows = await ctx.harness.core.identities(
-        ids,
-        ctx.execution?.signal,
-      );
+    handler: async function readIdentities(ctx, ids) {
+      const signal = ctx.execution?.signal ?? ctx.request?.signal;
+      const priority = ctx.execution?.admission === "background"
+        ? "background"
+        : "user";
+      function read(keys: readonly string[]) {
+        return ctx.sessionReads.identities(keys, signal, priority);
+      }
+      const rows = await read(ids);
       if (!hierarchy) return rows;
-      await hierarchy.prepare(
-        rows,
-        (keys, signal) => ctx.harness.core.identities(keys, signal),
-        ctx.execution?.signal,
-      );
+      await hierarchy.prepare(rows, read, signal);
       return rows.map((row) => ({
         ...row,
-        hierarchy: hierarchy.node(
-          row.id,
-          ctx.request?.view?.().tasksFollowParent,
-        ),
+        hierarchy: hierarchy.node(row.id),
       }));
     },
   });
@@ -130,7 +161,8 @@ export function register(
   ): Promise<SessionListPage> => {
     const signal = ctx.execution?.signal ?? ctx.request?.signal ??
       new AbortController().signal;
-    const key = sessionListKey(input), cached = lists.get(key);
+    const acquired = ctx.sessionReads.list(input);
+    const { key } = acquired, cached = lists.get(key);
     const epoch = ctx.request?.view?.().epoch ?? 0;
     const identity = ctx.execution?.key;
     const load: LoadCoverage = {
@@ -158,10 +190,7 @@ export function register(
       hierarchy
         ? {
           ...item,
-          hierarchy: hierarchy.node(
-            item.id,
-            ctx.request?.view?.().tasksFollowParent,
-          ),
+          hierarchy: hierarchy.node(item.id),
         }
         : item
     ) ?? [];
@@ -186,25 +215,37 @@ export function register(
         });
       }
     }
-    const value = await ctx.harness.core.listSessions(input, signal);
-    await hierarchy?.prepare(
-      value.items,
-      (ids, signal) => ctx.harness.core.identities(ids, signal),
-      signal,
-    );
+    const retained = await ctx.sessionReads.retainedList(input, signal);
+    const value = retained ?? await acquired.read(signal);
+    if (!retained) {
+      await hierarchy?.prepare(
+        value.items,
+        ctx.sessionReads.identities,
+        signal,
+      );
+    }
     signal.throwIfAborted();
+    // A bounded native page can prove a root before background indexing finds
+    // it. Admit it to the same roster rather than publishing a list-only root.
+    if (!retained && hierarchy && admitDiscovered) {
+      admitDiscovered(
+        value.items.filter((row) =>
+          isDiscoveredRoot(hierarchy.node(row.id), row.id)
+        ),
+      );
+    }
     const result: SessionListPage = {
-      items: value.items.map(({ id, directory, parentID, title }) => ({
+      items: value.items.map((
+        { id, directory, parentID, title, timeCreated },
+      ) => ({
         id,
         directory,
         parentID,
         title,
+        timeCreated,
         ...(hierarchy
           ? {
-            hierarchy: hierarchy.node(
-              id,
-              ctx.request?.view?.().tasksFollowParent,
-            ),
+            hierarchy: hierarchy.node(id),
           }
           : {}),
       })),
@@ -213,10 +254,10 @@ export function register(
         ...load,
         generation: value.generation,
         revision: revision + 1,
-        state: "complete",
+        state: retained ? "loading" : "complete",
       },
     };
-    lists.set(key, result);
+    if (!retained) lists.set(key, result);
     return result;
   };
   rpc.register("sessions.list", {
@@ -226,38 +267,51 @@ export function register(
     params: parseList,
     handler: serveList,
   });
-  const finish = (ctx: RpcContext, value: ContentSession): ContentSession =>
-    ctx.execution
+  function finish(
+    ctx: RpcContext,
+    value: ContentSession,
+  ): ContentSession {
+    return !created ? value : ctx.execution
       ? ctx.execution.local((tx) => {
-        created?.(value.directory, tx);
+        created(value.directory, tx);
         return value;
       }, createdReceipt.encode)
-      : (created?.(value.directory), value);
+      : (created(value.directory), value);
+  }
   rpc.register("session.get", {
-    execution: readExecution((id: string) => ({ sessionID: id })),
-    params: (p) => sessionID(p)!,
-    handler: async (ctx, id) => {
+    execution: readExecution((p: { id: string }) => ({ sessionID: p.id })),
+    params: (p) => {
+      if (p.purpose !== undefined && p.purpose !== "send") {
+        throw new HarnessError("params", "Invalid session read purpose");
+      }
+      return {
+        id: sessionID(p)!,
+        purpose: p.purpose === "send" ? "send" as const : undefined,
+      };
+    },
+    handler: async (ctx, { id, purpose }) => {
       const load = begin(ctx, { kind: "session-metadata", sessionID: id }, {
         kind: "metadata",
       }, { kind: "session-metadata", session: null });
-      const session = await ctx.harness.core.getSession(
+      const signal = ctx.execution?.signal ?? ctx.request?.signal;
+      const session = await ctx.sessionReads.getSession(
         id,
-        ctx.execution?.signal,
+        signal,
+        purpose,
       );
-      await hierarchy?.prepare(
-        [session],
-        (ids, signal) => ctx.harness.core.identities(ids, signal),
-        ctx.execution?.signal,
-      );
-      ctx.execution?.signal.throwIfAborted();
+      if (!purpose) {
+        await hierarchy?.prepare(
+          [session],
+          ctx.sessionReads.identities,
+          signal,
+        );
+      }
+      signal?.throwIfAborted();
       return {
         ...session,
-        ...(hierarchy
+        ...(hierarchy && !purpose
           ? {
-            hierarchy: hierarchy.node(
-              id,
-              ctx.request?.view?.().tasksFollowParent,
-            ),
+            hierarchy: hierarchy.node(id),
           }
           : {}),
         load: { ...load, revision: 1, state: "complete" as const },
@@ -282,15 +336,58 @@ export function register(
         }),
       ),
   });
+  // A notice dismissal is stored on its cause: this Directory verdict.
+  rpc.register("sessions.acknowledgeMissing", {
+    execution: localExecution(
+      (p: { sessionID: string }) => ({ sessionID: p.sessionID }),
+      missingAcknowledgedReceipt,
+    ),
+    params: (p) => {
+      const revision = text(p, "revision");
+      if (!revision || !/^\d+$/.test(revision)) {
+        throw new HarnessError("params", "Invalid notice revision");
+      }
+      return { sessionID: sessionID(p)!, revision };
+    },
+    handler: (ctx, { sessionID, revision }) => {
+      const instanceID = held &&
+        ctx.sessionTarget(sessionID).sessionAdmission?.instanceID;
+      return localWrite(
+        ctx,
+        (tx) =>
+          !!instanceID &&
+          held!.directory.acknowledge(
+            { instanceID, sessionID },
+            Number(revision),
+            tx,
+          ),
+        missingAcknowledgedReceipt,
+      );
+    },
+  });
   rpc.register("session.messages", {
     execution: readExecution((p: { sessionID: string }) => ({
       sessionID: p.sessionID,
     })),
     params(p) {
       if (
-        Object.keys(p).some((key) => key !== "sessionID" && key !== "before")
+        Object.keys(p).some((key) =>
+          key !== "sessionID" && key !== "before" && key !== "retryRecovery" &&
+          key !== "readOutcome"
+        )
       ) throw new HarnessError("params", "Unknown message page parameter");
+      if (
+        p.retryRecovery !== undefined && typeof p.retryRecovery !== "boolean"
+      ) {
+        throw new HarnessError("params", "Invalid response retry intent");
+      }
       const before = text(p, "before", true);
+      if (p.readOutcome !== undefined && p.readOutcome !== true) {
+        throw new HarnessError(
+          "params",
+          "Invalid transcript read outcome capability",
+        );
+      }
       if (
         before !== undefined &&
         (!before.length || before.length > MAX_MESSAGE_CURSOR_LENGTH)
@@ -298,6 +395,8 @@ export function register(
       return {
         sessionID: sessionID(p)!,
         before,
+        retryRecovery: p.retryRecovery as boolean | undefined,
+        readOutcome: p.readOutcome as true | undefined,
       };
     },
     cancelled: (p, request) =>
@@ -306,39 +405,118 @@ export function register(
       const settle = p.before === undefined
         ? ctx.request?.firstPage?.(p.sessionID)
         : undefined;
-      const signal = ctx.execution?.signal;
+      const signal = ctx.execution?.signal ?? ctx.request?.signal;
       const epoch = ctx.request?.view?.().epoch ?? 0;
       if (settle) signal?.addEventListener("abort", settle, { once: true });
       try {
         signal?.throwIfAborted();
+        const target = (held || p.readOutcome)
+          ? ctx.sessionTarget(p.sessionID)
+          : undefined;
+        const instanceID = target?.sessionAdmission?.instanceID;
+        const key = instanceID && held
+          ? { instanceID, sessionID: p.sessionID }
+          : undefined;
+        const generation = key ? held?.directory.generation(key) : undefined;
+        const newest = p.before === undefined;
+        const requireCurrent = () => {
+          signal?.throwIfAborted();
+          if (
+            key &&
+            (generation === undefined ||
+              !held!.directory.current(key, generation))
+          ) {
+            // The Directory closed this lifetime: one terminal refusal.
+            throw sessionMissing(held!.directory.verdict(key));
+          }
+        };
+        requireCurrent();
+        const retainNewest = (page: MessagePage) => {
+          if (key && newest && generation !== undefined) {
+            return held?.newest(
+              key,
+              target?.transcript?.rawPage(page) ?? rawHeldPage(page),
+              generation,
+            );
+          }
+        };
+        const items = key && newest ? held?.messages(key) : undefined;
+        const preview = items &&
+          (target?.transcript
+            ? items.map((row) => target.transcript!.heldPreview(row))
+            : items);
         const load = begin(
           ctx,
           { kind: "session-messages", sessionID: p.sessionID },
           { kind: "page", before: p.before, limit: MESSAGE_PAGE_SIZE },
-          { kind: "message-page", page: null },
-        );
-        const page = await ctx.harness.core.listMessages(p.sessionID, {
-          before: p.before,
-          publish(page) {
-            signal?.throwIfAborted();
-            if (!ctx.execution?.key) return;
-            ctx.request?.publish?.({
-              t: "load.chunk",
-              request: ctx.execution.key,
-              epoch,
-              load: {
-                ...load,
-                revision: 1,
-                generation:
-                  `${page.version.generation}:${page.version.revision}:${page.clock.epoch}`,
-              },
-              data: { kind: "message-page", page },
-            });
+          {
+            kind: "message-page",
+            page: null,
+            ...(preview?.length && generation !== undefined
+              ? {
+                held: {
+                  generation,
+                  items: helperStartLabels?.messages({
+                    instance: instanceID,
+                    directory: ctx.sessionMetadata?.(p.sessionID)?.directory,
+                  }, preview) ?? preview,
+                },
+              }
+              : {}),
           },
-        }, signal);
-        signal?.throwIfAborted();
+        );
+        let published = false;
+        const page = await ctx.sessionReads.listMessages(p.sessionID, {
+          before: p.before,
+          foreground: ctx.execution?.admission === undefined
+            ? undefined
+            : ctx.execution.admission === "interactive",
+          retryRecovery: p.retryRecovery,
+          publish: function publishNewestPage(page) {
+            requireCurrent();
+            published = true;
+            function sendAcknowledgedPage() {
+              requireCurrent();
+              if (!ctx.execution?.key) return;
+              ctx.request?.publish?.({
+                t: "load.chunk",
+                request: ctx.execution.key,
+                epoch,
+                load: {
+                  ...load,
+                  revision: 1,
+                  generation:
+                    `${page.version.generation}:${page.version.revision}:${page.clock.epoch}`,
+                },
+                data: {
+                  kind: "message-page",
+                  page: helperStartLabels?.page(page) ?? page,
+                },
+              });
+            }
+            retainNewest(page);
+            sendAcknowledgedPage();
+          },
+        }, signal).catch((reason) => {
+          if (!(reason instanceof TranscriptReadRace) || !p.readOutcome) {
+            throw reason;
+          }
+          requireCurrent();
+          return supersededTranscript({
+            ...reason.witness,
+            owner: { sessionID: p.sessionID, instanceID },
+          });
+        });
+        requireCurrent();
+        if ("kind" in page) {
+          return {
+            ...page,
+            load: { ...load, revision: 2, state: "complete" as const },
+          };
+        }
+        if (!published) retainNewest(page);
         return {
-          ...page,
+          ...(helperStartLabels?.page(page) ?? page),
           load: {
             ...load,
             generation:
@@ -361,7 +539,9 @@ export function register(
     })),
     params(p) {
       if (
-        Object.keys(p).some((key) => key !== "sessionID" && key !== "before")
+        Object.keys(p).some((key) =>
+          key !== "sessionID" && key !== "before" && key !== "scope"
+        )
       ) {
         throw new HarnessError("params", "Unknown history page parameter");
       }
@@ -372,21 +552,35 @@ export function register(
       ) {
         throw new HarnessError("params", "Invalid history cursor length");
       }
-      return { sessionID: sessionID(p)!, before };
+      const scope = p.scope;
+      if (
+        scope !== undefined && (!scope || typeof scope !== "object" ||
+          !Array.isArray(Reflect.get(scope, "messageIDs")) ||
+          !Reflect.get(scope, "messageIDs").every((id: unknown) =>
+            typeof id === "string" && id.length > 0
+          ) ||
+          (Reflect.get(scope, "validate") !== undefined &&
+            typeof Reflect.get(scope, "validate") !== "boolean") ||
+          (Reflect.get(scope, "bodyOnly") !== undefined &&
+            (Reflect.get(scope, "bodyOnly") !== true || before !== undefined ||
+              Reflect.get(scope, "validate") === true ||
+              Reflect.get(scope, "messageIDs").length !== 1)))
+      ) {
+        throw new HarnessError("params", "Expected archive message identities");
+      }
+      return {
+        sessionID: sessionID(p)!,
+        before,
+        scope: scope as
+          | import("@otk/protocol").MessageSnapshotScope
+          | undefined,
+      };
     },
     handler(ctx, p) {
-      const read = ctx.harness.core.snapshotMessages;
-      if (!read) {
-        throw new HarnessError(
-          "unsupported",
-          "Retained history is unavailable",
-        );
-      }
-      return read.call(
-        ctx.harness.core,
+      return ctx.sessionReads.snapshotMessages(
         p.sessionID,
-        { before: p.before },
-        ctx.execution?.signal,
+        { before: p.before, ...(p.scope ? { scope: p.scope } : {}) },
+        ctx.execution?.signal ?? ctx.request?.signal,
       );
     },
   });
@@ -404,6 +598,11 @@ export function register(
           });
         }
         const value = createdReceipt.restore(record);
+        requireSessionSource(
+          receiptTarget(ctx, record),
+          value.id,
+          value.parentID,
+        );
         return Promise.resolve({
           state: "complete",
           result: record.state === "succeeded"
@@ -416,11 +615,25 @@ export function register(
       directory: text(p, "directory")!,
       title: text(p, "title", true),
       parentID: sessionID(p, "parentID", true),
+      instance: text(p, "instance", true),
     }),
     async handler(ctx, p) {
+      const scope = { directory: p.directory, instance: p.instance };
+      const target = p.parentID
+        ? ctx.prepareSessionTarget
+          ? await ctx.prepareSessionTarget(p.parentID, ctx.execution)
+          : await pinTarget(ctx, () => ctx.sessionTarget(p.parentID!))
+        : ctx.preparePlacedTarget
+        ? await ctx.preparePlacedTarget(scope, ctx.execution)
+        : ctx.placedTarget(scope, ctx.execution);
+      requireSessionSource(target, p.parentID);
+      const { instance: _instance, ...input } = p;
       const session = await nativeEffect(
         ctx,
-        (operation) => ctx.harness.core.createSession(p, operation),
+        (operation) =>
+          target.harness.core.createSession(input, operation).then((value) =>
+            admitCreated(target, value)
+          ),
         createdReceipt,
       );
       return finish(ctx, session);

@@ -1,42 +1,49 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { SidecarState } from "@otk/client";
+import {
+  type ConnectionInput,
+  LOCAL_SIDECAR,
+  SERVER_RELOAD_LABEL,
+  serverProblem,
+  unavailableHarnesses,
+} from "@otk/client";
 
-export type ConnectionInput = Pick<
-  SidecarState,
-  "label" | "status" | "harness" | "error"
->;
+export {
+  type ConnectionInput,
+  type ConnectionLightState,
+  connectionState,
+} from "@otk/client";
 export const CONNECTION_STATES = {
-  connected: { label: "Connected", shape: "✓" },
-  connecting: { label: "Connecting", shape: "◌" },
-  reconnecting: { label: "Reconnecting", shape: "↻" },
-  disconnected: { label: "Disconnected", shape: "○" },
-  error: { label: "Connection error", shape: "×" },
+  updated: { label: "OTK was updated", shape: "retry" },
+  connected: { label: "Connected", shape: "check" },
+  reachable: { label: "Server reachable", shape: "half-disc" },
+  connecting: { label: "Connecting", shape: "loading" },
+  reconnecting: { label: "Reconnecting", shape: "retry" },
+  disconnected: { label: "Disconnected", shape: "circle" },
+  error: { label: "Connection error", shape: "cross" },
 } as const;
-export type ConnectionLightState = keyof typeof CONNECTION_STATES;
-
-/** Both links must be healthy. Session work/attention never enters this owner. */
-export function connectionState(
-  connection?: ConnectionInput,
-): ConnectionLightState {
-  if (!connection) return "disconnected";
-  if (
-    connection.error || connection.status === "login required" ||
-    connection.status === "setup required" ||
-    connection.status === "protocol mismatch"
-  ) return "error";
-  if (
-    connection.status === "reconnecting" ||
-    connection.harness === "reconnecting"
-  ) return "reconnecting";
-  if (connection.status === "connected" && connection.harness === "connected") {
-    return "connected";
-  }
-  return "connecting";
-}
 export function connectionLabel(connection?: ConnectionInput): string {
   return connection
-    ? `${connection.label}: ${connection.status}; agent service ${connection.harness}${
-      connection.error ? `; ${connection.error}` : ""
+    ? `${connection.label}: ${connection.status}; ${
+      unavailableHarnesses(connection) || `agent service ${connection.harness}`
     }`
     : CONNECTION_STATES.disconnected.label;
+}
+/** Present the connection owner's offer, not an independent reload verdict. */
+export function serverReload(connection: ConnectionInput & { id?: string }) {
+  const problem = serverProblem(
+    connection.continuity,
+    connection.id === LOCAL_SIDECAR || !connection.id
+      ? "OTK"
+      : connection.label,
+  );
+  if (!problem) return;
+  const check = problem.outage?.check;
+  const ready = !check || check.kind === "back";
+  return {
+    ready,
+    label: ready ? SERVER_RELOAD_LABEL : "Check now",
+    tooltip: ready
+      ? `${problem.title} - reload this page. Your drafts stay.`
+      : `${problem.title} - check now.`,
+  };
 }

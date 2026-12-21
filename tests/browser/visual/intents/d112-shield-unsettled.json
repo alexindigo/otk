@@ -1,0 +1,19 @@
+{
+  "schema": 2,
+  "issue": "2.224 / D112",
+  "reason": "Show the requested auto-approve appearance while the server has not confirmed it. Canonical reduced motion renders the requested color as a static outline.",
+  "changes": [
+    {
+      "scene": "composer-shield-held",
+      "width": 1280,
+      "region": "composer-toolbar",
+      "expect": "The shield keeps its off glyph and shows an orange outline while Auto-accept is held."
+    },
+    {
+      "scene": "composer-shield-held",
+      "width": 600,
+      "region": "composer-toolbar",
+      "expect": "The same shield outline appears in its narrow footer slot without moving any controls."
+    }
+  ]
+}

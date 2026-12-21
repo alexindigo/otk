@@ -29,9 +29,11 @@ Deno.test("A12 orientation accepts permanently unselected metadata but not arbit
 });
 
 const continuousMotionOwners = new Set([
+  "components/DotRail.css",
   "components/StatusLight.css",
   "components/ActivityIndicator.css",
   "components/ResponseProgress.css",
+  "components/Unsettled.css",
 ]);
 
 /** Both shared rules cover elements and their pseudo-elements, with priority. */

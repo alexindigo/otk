@@ -5,7 +5,7 @@ import {
   type PartPresentation,
   PartRegistry,
 } from "../registries/renderers.ts";
-import * as framing from "../components/work-log.ts";
+import * as framing from "../components/message-layout.ts";
 
 Deno.test("shared message framing owns prompt visibility for markers, hidden parts, mixed content and empty messages", () => {
   const project = Reflect.get(framing, "messageFrames") as

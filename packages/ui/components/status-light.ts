@@ -1,26 +1,59 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { InboxSnapshot, IndexEntry } from "@otk/protocol";
-import { inboxStatus } from "@otk/client";
+import type { IndexEntry } from "@otk/protocol";
+import { entityKey } from "@otk/protocol";
+import {
+  createEntityStateStore,
+  ENTITY_LABELS,
+  type EntityStateStore,
+  lamp,
+} from "@otk/client";
 export const LIGHT_STATES = {
-  blocked: { label: "Needs you", shape: "×" },
-  working: { label: "Working", shape: "◐" },
-  finished: { label: "Finished, not seen", shape: "✓" },
-  dependencies: { label: "Running in terminal", shape: "diamond" },
-  none: { label: "No known activity", shape: "○" },
+  blocked: { label: ENTITY_LABELS.blocked, shape: "cross" },
+  working: { label: ENTITY_LABELS.working, shape: "half-disc" },
+  finished: { label: ENTITY_LABELS.finished, shape: "check" },
+  dependencies: { label: ENTITY_LABELS.dependencies, shape: "diamond" },
+  none: { label: ENTITY_LABELS.none, shape: "circle" },
 } as const;
 export type LightState = keyof typeof LIGHT_STATES;
-export function lightDescription(state: LightState, dependencies = 0): string {
-  return state === "dependencies"
+export type LightBlinkInput = readonly [
+  event: string | number | undefined,
+  state: LightState,
+];
+const absent = createEntityStateStore({ read: () => undefined });
+/** Suppress the blink on initial mount or neutral ("none") staleness recovery,
+ * while keeping explicit standalone event pulses and live verdict transitions. */
+export function shouldBlinkLightTransition(
+  previous: LightBlinkInput | undefined,
+  next: LightBlinkInput,
+): boolean {
+  if (!previous) return false;
+  const [prevEvent, prevState] = previous;
+  const [nextEvent, nextState] = next;
+  if (prevEvent !== nextEvent) return true;
+  if (prevState === nextState) return false;
+  return prevState !== "none" && nextState !== "none";
+}
+/** Non-green lamps render a spinning activity ring while work runs underneath. */
+export function showRunningRing(
+  state: LightState,
+  running?: boolean,
+): boolean {
+  return Boolean(running) && state !== "working";
+}
+export function lightDescription(
+  state: LightState,
+  dependencies = 0,
+  running = false,
+): string {
+  const base = state === "dependencies"
     ? `${LIGHT_STATES.dependencies.label} (${dependencies})`
     : LIGHT_STATES[state].label;
+  return showRunningRing(state, running) ? `${base}, work running` : base;
 }
-/** Lamps render the server supervision projection; status is never a fallback. */
+/** Lamps render the entity owner; metadata is never a fallback. */
 export function sessionLight(
   entry: IndexEntry,
-  inbox: Pick<InboxSnapshot, "seen" | "finishes" | "supervision"> = {
-    seen: {},
-    finishes: {},
-  },
+  entities: EntityStateStore = absent,
 ): LightState {
-  return inboxStatus(entry, inbox);
+  return lamp(entities, entityKey("session", entry.id));
 }

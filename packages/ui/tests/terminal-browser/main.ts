@@ -21,6 +21,8 @@ for (const mount of mounts) {
     width: "1000px",
     height: "600px",
     position: "relative",
+    fontSize: "12px",
+    lineHeight: "16px",
   });
   surfaces.push(
     await GhosttyTerminalSurface.create(mount, {
@@ -67,6 +69,15 @@ Object.assign(globalThis, {
     },
     selectionResize() {
       sinks[0].resize(90, 25);
+    },
+    wrappedReadout() {
+      // The wide glyph starts in the next row, and the later space lands
+      // exactly at a wrap boundary. Neither can add or remove a character.
+      sinks[0].reset(
+        12,
+        8,
+        encode("1234567890A東123456789 hard\r\n\x1b[8msecret\x1b[28mshown"),
+      );
     },
     show() {
       mounts[0].style.display = "block";

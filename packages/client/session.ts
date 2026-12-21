@@ -38,6 +38,10 @@ export interface Selection {
   sidecarId: string;
   sessionID: string;
   rootID?: string;
+  /** An authoritative tombstone admits orientation metadata, never bodies. */
+  metadataOnly?: true;
+  /** The accepted route already has task ownership proof, even before the replica. */
+  taskMember?: true;
 }
 export function route(hash: string): Selection | undefined {
   const parts = hash.match(/^#\/([^/]+)\/([^/]+)(?:\/([^/]+))?$/);
@@ -62,23 +66,53 @@ export function hashFor(selection: Selection): string {
     selection.rootID ? encodeURIComponent(selection.rootID) + "/" : ""
   }${encodeURIComponent(selection.sessionID)}`;
 }
-export type SessionState = Pick<
-  TranscriptState,
-  | "view"
-  | "catalogReady"
-  | "deleted"
-  | "selection"
-  | "info"
-  | "clock"
-  | "latestPrompt"
-  | "siblings"
-  | "content"
-  | "loading"
-  | "paging"
-  | "exhausted"
-  | "continuity"
-  | "error"
->;
+
+/** Ancestry can change the route; only the server and session name the pane. */
+export function sameSessionIdentity(
+  shown: Selection | undefined,
+  requested: Selection,
+): boolean {
+  return shown?.sidecarId === requested.sidecarId &&
+    shown.sessionID === requested.sessionID;
+}
+
+/** Key a session's directory catalog lease by both owner instance and directory. */
+export function sessionCatalogLeaseKey(
+  entry: Pick<IndexEntry, "directory" | "owner"> | undefined,
+): string | undefined {
+  if (!entry?.directory) return undefined;
+  return JSON.stringify([entry.owner ?? "", entry.directory]);
+}
+
+/** Key a session's catalog binding by acquisition state, owner instance, and
+ * directory so an unacquired pre-welcome fallback never locks out post-welcome
+ * directory catalog binding. */
+export function sessionCatalogBindingKey(
+  acquired: boolean,
+  entry: Pick<IndexEntry, "directory" | "owner"> | undefined,
+): string | undefined {
+  const lease = sessionCatalogLeaseKey(entry);
+  return lease === undefined ? undefined : JSON.stringify([acquired, lease]);
+}
+
+export type SessionState =
+  & Pick<
+    TranscriptState,
+    | "view"
+    | "catalogReady"
+    | "deleted"
+    | "selection"
+    | "info"
+    | "clock"
+    | "latestPrompt"
+    | "content"
+    | "loading"
+    | "paging"
+    | "exhausted"
+    | "continuity"
+    | "error"
+  >
+  & { presence?: TranscriptState["presence"] };
 export interface ClientSession {
   state: SessionState;
   readonly models: ModelCatalogOwner | undefined;
@@ -93,6 +127,7 @@ export interface ClientSession {
     listener: (part: ToolPart) => void,
   ): () => void;
   open(selection?: Selection): void;
+  created(sidecarId: string, receipt: ContentSession): void;
   demand(value: TranscriptDemand): void;
   refetch(): Promise<void>;
   receive(sidecarId: string, frame: ServerFrame): void;
@@ -115,10 +150,17 @@ export function createSession(
   ) =>
     | { directory: DirectoryCatalogLease; frecency: FrecencyCatalogLease }
     | undefined,
+  entities?: (server: string) => import("./entity-state.ts").EntityStateStore,
+  disclosures?: import("./disclosure.ts").Disclosures,
+  retireTranscriptScope?: (scope: string) => void,
+  reportOperation?: import("./failure-features.ts").OperationReportPort,
+  localCache?: (
+    server: string,
+  ) => import("./local-cache.ts").LocalCache | undefined,
 ): ClientSession {
   const store = factory<SessionState>({
     content: emptyContent(),
-    siblings: [],
+    presence: "unknown",
     loading: false,
     paging: false,
     exhausted: false,
@@ -129,36 +171,51 @@ export function createSession(
     connection,
     factory,
     (t) => entry(t.sidecarId, t.sessionID),
+    reportOperation,
   );
   const transcripts = createTranscripts({
     connection,
     entry,
     factory,
     changes: metadataChanges,
+    entities,
+    disclosures,
+    retireScope: retireTranscriptScope,
+    reportOperation,
+    localCache,
   });
   let selected: Selection | undefined, resource: TranscriptOwner | undefined;
   let release: (() => void) | undefined,
     models: CatalogBinding<ModelCatalog> | undefined;
   let catalog: ReturnType<NonNullable<typeof catalogs>>,
-    catalogPath: string | undefined;
+    catalogKey: string | undefined;
+  const catalogClock = factory({ revision: 0 });
+  const bumpCatalog = () =>
+    catalogClock.update((draft) => {
+      draft.revision++;
+    });
   const releaseCatalog = () => {
     catalog?.directory.release();
     catalog?.frecency.release();
     catalog = undefined;
-    catalogPath = undefined;
+    catalogKey = undefined;
   };
   let external: TranscriptDemand | undefined, version = 0, stopped = false;
   const indexed = new Set<string>();
   const sync = () => {
     const data = selected && entry(selected.sidecarId, selected.sessionID);
     const deleted = data?.deleted;
+    const ready = !!selected && !selected.metadataOnly && !deleted &&
+      (!waitForIndex || indexed.has(selected.sidecarId) || !!data);
+    const hasCachedPreview = !deleted && resource?.state.syncState === "cached";
     store.update((draft) => {
       draft.selection = selected;
-      draft.catalogReady = !selected || !waitForIndex ||
-        indexed.has(selected.sidecarId) || !!data;
+      draft.catalogReady = !selected || (!selected.metadataOnly &&
+        (ready || hasCachedPreview));
       draft.view = deleted ? "deleted" : "content";
       draft.deleted = deleted ? data : undefined;
       if (deleted) {
+        draft.presence = "unknown";
         draft.info = {
           id: data.id,
           directory: data.directory,
@@ -176,25 +233,24 @@ export function createSession(
         draft.clock = undefined;
         draft.latestPrompt = undefined;
         draft.error = undefined;
-        draft.siblings = [];
-      } else if (resource) {
+      } else if (resource && (ready || resource.state.syncState === "cached")) {
         const value = resource.state;
+        draft.presence = value.presence;
         draft.info = value.info;
         draft.clock = value.clock;
         draft.latestPrompt = value.latestPrompt;
         draft.content = value.content;
-        draft.siblings = value.siblings;
         draft.loading = value.loading;
         draft.paging = value.paging;
         draft.exhausted = value.exhausted;
         draft.continuity = value.continuity;
         draft.error = value.error;
       } else {
+        draft.presence = "unknown";
         draft.info = undefined;
         draft.clock = undefined;
         draft.latestPrompt = undefined;
         draft.content = emptyContent();
-        draft.siblings = [];
         draft.loading = !!selected;
         draft.paging = false;
         draft.exhausted = false;
@@ -209,15 +265,29 @@ export function createSession(
   const bind = () => {
     if (stopped) return;
     const data = selected && entry(selected.sidecarId, selected.sessionID);
-    const ready = selected && !data?.deleted &&
+    const ready = selected && !selected.metadataOnly && !data?.deleted &&
       (!waitForIndex || indexed.has(selected.sidecarId) || data);
-    if (!ready) {
+    // A new index baseline can temporarily hide data for the same selected
+    // session. Keep its borrowed ports alive; their own generation fences
+    // handle the reconnect. Retire them only when this selection actually ends.
+    if (!selected || selected.metadataOnly || data?.deleted) {
+      const hadModels = !!models || !!catalog;
       models?.dispose();
       models = undefined;
       releaseCatalog();
+      if (hadModels) bumpCatalog();
     }
+    const preview = !ready && selected && !selected.metadataOnly &&
+        !data?.deleted
+      ? (external ? external.selected : selected)
+      : undefined;
     const value = external
-      ? { ...external, selected: ready ? external.selected : undefined }
+      ? {
+        ...external,
+        sessions: selected?.metadataOnly ? [] : external.sessions,
+        selected: ready ? external.selected : undefined,
+        previewSelected: preview,
+      }
       : {
         scope: selected
           ? {
@@ -227,6 +297,7 @@ export function createSession(
           : undefined,
         sessions: ready ? [selected!] : [],
         selected: ready ? selected : undefined,
+        previewSelected: preview,
       };
     transcripts.setDemand(value);
     const next = selected ? transcripts.get(selected) : undefined;
@@ -238,11 +309,24 @@ export function createSession(
     }
     resource?.selected(!!ready);
     let folderChanged = false;
-    if (ready && data?.directory && data.directory !== catalogPath) {
-      releaseCatalog();
-      catalog = catalogs?.(selected!, data.directory);
-      catalogPath = data.directory;
-      folderChanged = true;
+    if (ready && data?.directory) {
+      const desiredKey = sessionCatalogBindingKey(!!catalogs, data);
+      if (desiredKey !== catalogKey) {
+        if (catalog) {
+          releaseCatalog();
+          catalog = catalogs?.(selected!, data.directory);
+          catalogKey = sessionCatalogBindingKey(!!catalog, data);
+          folderChanged = true;
+        } else {
+          const nextCatalog = catalogs?.(selected!, data.directory);
+          const nextKey = sessionCatalogBindingKey(!!nextCatalog, data);
+          if (nextKey !== catalogKey) {
+            catalog = nextCatalog;
+            catalogKey = nextKey;
+            folderChanged = true;
+          }
+        }
+      }
     }
     if (ready && (!models || folderChanged)) {
       const target = selected!, sidecar = connection(target.sidecarId);
@@ -295,6 +379,10 @@ export function createSession(
         }),
       );
       models.connect();
+      if (catalog) {
+        void catalog.directory.warm(["models"]).catch(() => {});
+      }
+      bumpCatalog();
     }
     sync();
   };
@@ -307,7 +395,14 @@ export function createSession(
       // Route orientation can change after hierarchy acquisition without a new
       // transcript identity. Keep navigation's accepted selection authoritative,
       // but do not release/reacquire the same session's bodies or catalogs.
-      if (value?.rootID !== selected?.rootID) {
+      if (value?.metadataOnly !== selected?.metadataOnly) {
+        selected = value;
+        if (external) external = { ...external, selected: value };
+        bind();
+      } else if (
+        value?.rootID !== selected?.rootID ||
+        value?.taskMember !== selected?.taskMember
+      ) {
         selected = value;
         if (external) external = { ...external, selected: value };
         sync();
@@ -318,9 +413,11 @@ export function createSession(
     resource?.selected(false);
     release = undefined;
     resource = undefined;
+    const hadModels = !!models || !!catalog;
     models?.dispose();
     models = undefined;
     releaseCatalog();
+    if (hadModels) bumpCatalog();
     selected = value;
     // The shell replaces scope demand through its binding; standalone consumers use a selected scope.
     if (external) external = { ...external, selected: value };
@@ -328,6 +425,7 @@ export function createSession(
   };
   return {
     state: store.state,
+    created: transcripts.created,
     usage,
     transcripts,
     get transcript() {
@@ -335,14 +433,17 @@ export function createSession(
     },
     get models() {
       void store.state.selection;
+      void catalogClock.state.revision;
       return models;
     },
     get directoryCatalog() {
       void store.state.selection;
+      void catalogClock.state.revision;
       return catalog?.directory;
     },
     get frecencyCatalog() {
       void store.state.selection;
+      void catalogClock.state.revision;
       return catalog?.frecency;
     },
     subscribe: store.subscribe,
@@ -369,7 +470,13 @@ export function createSession(
       if (frame.t === "index.snapshot" || frame.t === "index.patch") {
         const reduced = metadataChanges?.(server);
         const changes = reduced?.revision === frame.rev ? reduced : undefined;
-        if (!changes || changes.structural) bind();
+        const catalogChanged = selected?.sidecarId === server &&
+          sessionCatalogBindingKey(
+              !!catalogs,
+              entry(selected.sidecarId, selected.sessionID),
+            ) !==
+            catalogKey;
+        if (!changes || changes.structural || catalogChanged) bind();
         else if (
           selected?.sidecarId === server &&
           changes.ids.includes(selected.sessionID)

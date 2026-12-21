@@ -2,6 +2,7 @@
 import { assertEquals, assertStrictEquals } from "@std/assert";
 import type { ModelCatalog, ModelRef } from "@otk/protocol";
 import {
+  appliedSessionSelection,
   chooseAgent,
   chooseModel,
   chooseVariant,
@@ -9,10 +10,58 @@ import {
   createDrafts,
   effectiveSelection,
   emptyDraft,
+  mergeRehomedSelection,
   type PromptSelectionContext,
+  resolveSessionSelectionContext,
 } from "../mod.ts";
 
 const first: ModelRef = { provider: "one", model: "shared" };
+
+Deno.test("promotion merges captured choices and their edit mask as one input", () => {
+  const captured = {
+    model: { provider: "default", model: "mistral" },
+    variant: "high",
+    selectionEdits: ["variant"] as const,
+  };
+  const agent = "review";
+  assertEquals(
+    mergeRehomedSelection(captured, {
+      agent,
+      model: first,
+      variant: undefined,
+    }),
+    {
+      agent,
+      model: first,
+      variant: undefined,
+      selectionEdits: ["variant", "agent", "model"],
+    },
+  );
+  assertEquals(mergeRehomedSelection(captured, {}), captured);
+  assertEquals(
+    mergeRehomedSelection({ model: first }, { variant: "high" }),
+    { model: first, variant: "high" },
+  );
+  assertEquals(captured.selectionEdits, ["variant"]);
+});
+
+Deno.test("empty history restores the native selection and the live selection takes precedence over prompt facts", () => {
+  const native = { agent: "build", model: first, variant: "high" };
+  assertEquals(resolveSessionSelectionContext(undefined, native), native);
+  assertEquals(
+    resolveSessionSelectionContext({ agent: "review" }, native),
+    native,
+  );
+  assertEquals(
+    resolveSessionSelectionContext({ agent: "review" }, {
+      model: first,
+      variant: "high",
+    }),
+    { ...native, agent: "review" },
+  );
+  assertEquals(resolveSessionSelectionContext(undefined, undefined), undefined);
+});
+
 Deno.test("agent display names never replace native selection identities", () => {
   const context: PromptSelectionContext = {
     agents: [{ id: "build", name: "Build" }, {
@@ -105,6 +154,34 @@ const context: PromptSelectionContext = {
   ],
   catalog,
 };
+
+Deno.test("a pending session selection keeps catalog defaults out of the composer and submission", () => {
+  const waiting = {
+    ...context,
+    context: resolveSessionSelectionContext(undefined, undefined, true),
+  };
+  const unresolved = effectiveSelection(emptyDraft(), waiting);
+  assertEquals(unresolved.model.name, "Loading session model");
+  assertEquals(unresolved.input.model, undefined);
+  assertEquals(
+    effectiveSelection(emptyDraft(), { ...waiting, agents: [] }).model.value,
+    undefined,
+  );
+  const explicit = effectiveSelection(
+    { ...emptyDraft(), model: second, variant: "high" },
+    waiting,
+  );
+  assertEquals(explicit.model.name, "Second model");
+  assertEquals(explicit.input.model, second);
+  assertEquals(explicit.input.variant, "high");
+
+  const settled = effectiveSelection(emptyDraft(), {
+    agents: [],
+    catalog,
+    context: resolveSessionSelectionContext(undefined, {}),
+  });
+  assertEquals(settled.input.model, plain);
+});
 
 Deno.test("provider display identity comes from one catalog projection across every selection source", () => {
   const cases = [
@@ -562,4 +639,53 @@ Deno.test("draft choices stay server/session keyed across content clearing, reop
   assertStrictEquals(drafts.get("one/session"), newer);
   assertEquals(drafts.get("two/session").input, "Other server");
   assertEquals(drafts.get("one/another-session"), emptyDraft());
+});
+
+Deno.test("2.345: the live session selection outranks a historical prompt annotation", () => {
+  const opus = { provider: "history-provider", model: "historical" };
+  const neon = { provider: "live-provider", model: "live" };
+  // The promoted prompt carries the only surviving switch row's model; the
+  // native session already runs Neon with its Default variant.
+  const history = { id: "msg_b", agent: "plan", model: opus, variant: "max" };
+  const live = { agent: undefined, model: neon, variant: undefined };
+  assertEquals(appliedSessionSelection(history, live), {
+    agent: "plan",
+    model: neon,
+    variant: undefined,
+  });
+  assertEquals(resolveSessionSelectionContext(history, live)?.model, neon);
+  // A live agent is the agent native applies next.
+  assertEquals(
+    appliedSessionSelection(history, { ...live, agent: "build" })?.agent,
+    "build",
+  );
+  // Model and variant share one source: an old variant never joins a new
+  // model, and the same model may keep a variant the session did not report.
+  assertEquals(
+    appliedSessionSelection({ ...history, model: neon }, live)?.variant,
+    "max",
+  );
+  assertEquals(
+    appliedSessionSelection(history, { model: neon, variant: "low" }),
+    { agent: "plan", model: neon, variant: "low" },
+  );
+  // Without a live model (V1 reports none) history supplies the tuple.
+  assertEquals(appliedSessionSelection(history, {}), {
+    agent: "plan",
+    model: opus,
+    variant: "max",
+  });
+  assertStrictEquals(appliedSessionSelection(history, undefined), history);
+  assertEquals(appliedSessionSelection(undefined, undefined), undefined);
+  // The admitted overlay still rides on the live selection.
+  const admitted = { model: opus };
+  assertEquals(
+    resolveSessionSelectionContext(history, live, false, admitted),
+    {
+      agent: "plan",
+      model: neon,
+      variant: undefined,
+      admittedSelection: admitted,
+    },
+  );
 });

@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "reason": "Restore the reference contrast between the provider and model in the composer picker (2.209).",
+  "changes": [
+    { "scene": "composer-idle", "width": 1280, "region": "composer-toolbar" },
+    { "scene": "composer-idle", "width": 600, "region": "composer-toolbar" },
+    { "scene": "composer-steer", "width": 1280, "region": "composer-toolbar" },
+    { "scene": "toast-update", "width": 1280, "region": "composer-toolbar" },
+    { "scene": "model-picker", "width": 1280, "region": "composer-toolbar" },
+    { "scene": "model-picker", "width": 1280, "region": "model-menu" },
+    { "scene": "model-picker", "width": 600, "region": "composer-toolbar" },
+    { "scene": "model-picker", "width": 600, "region": "model-menu" }
+  ]
+}

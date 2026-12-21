@@ -11,7 +11,12 @@ import { digestsRequestMetadata } from "./capabilities/digests.ts";
 import { approvalsRequestMetadata } from "./approvals.ts";
 import { layoutRequestMetadata } from "./preferences/layout.ts";
 import { catalogRequestMetadata } from "./catalogs.ts";
+import { projectEditRequestMetadata } from "./project-edit.ts";
+import { providerRequestMetadata } from "./providers.ts";
 import { terminalRequestMetadata } from "./terminals.ts";
+import { localFileRequestMetadata } from "./local-files.ts";
+import { ragRequestMetadata } from "./rag.ts";
+import { targetsRequestMetadata } from "./targets.ts";
 /** Shipped composition; the registry itself imports no features. */
 export function createRequestMetadata(): RequestMetadataRegistry {
   const registry = new RequestMetadataRegistry();
@@ -28,7 +33,12 @@ export function createRequestMetadata(): RequestMetadataRegistry {
       approvalsRequestMetadata,
       layoutRequestMetadata,
       catalogRequestMetadata,
+      projectEditRequestMetadata,
+      providerRequestMetadata,
       terminalRequestMetadata,
+      localFileRequestMetadata,
+      ragRequestMetadata,
+      targetsRequestMetadata,
     ]
   ) {
     for (const [method, metadata] of Object.entries(feature)) {

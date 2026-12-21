@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { runningDirectories } from "./db-hints.ts";
+import { parseJson } from "@otk/json";
+import { DigestImages } from "./digest-images.ts";
 import {
-  emptyProjectSeed,
-  projectFileMatches,
-  projectSeeds,
-} from "./project-seeds.ts";
-import { messageOutput, readMessageClock } from "./message-clock.ts";
+  readV1ImageAttachment,
+  v1ImageFacts,
+  v1SqlImageAttachment,
+  v1SqlImageFacts,
+} from "./task-images.ts";
+import { projectFileMatches, readProvenProjectSeeds } from "./project-seeds.ts";
+import type { ProjectSeed } from "./project-facts.ts";
 import { catalogReaders } from "./catalog-reads.ts";
+import type { DigestReaders } from "./native-reads.ts";
 import { HistoryReader } from "./history.ts";
-import { sessionDirectory } from "./directory.ts";
+import { sessionDirectory, type SessionIdentity } from "./directory.ts";
+import { newest, readNativeScalars } from "./native-scalars.ts";
 import type { DatabaseSync } from "node:sqlite";
 import {
   type Derived,
@@ -16,23 +21,37 @@ import {
   type DigestDelta,
   type HelperSummary,
   knownDerived,
-  type SessionMetadata,
-  type TurnUsageSnapshot,
-  UsageLedger,
-  type UsageMessage,
   type UsageSummary,
-} from "@otk/protocol";
+} from "./digest-values.ts";
+import type { NativeSessionMetadata as SessionMetadata } from "./session-metadata.ts";
+import { type DigestPolicy, digestRowFloor } from "./native-policies.ts";
+import { TurnTimingAccumulator } from "./native-turn-timing.ts";
 import type {
-  DigestBudget,
-  DigestExecution,
-  DigestJob,
-  DigestPolicy,
-  DigestPublication,
-  DigestSink,
-} from "@otk/harness";
-import { digestRowFloor, TurnTimingAccumulator } from "@otk/harness";
+  DigestBoundary,
+  TranscriptMetadata,
+} from "./transcript-metadata.ts";
 import { partClocks, timingEvidence } from "./turn-timing.ts";
 import type { OpencodeV1Config } from "./config.ts";
+import type {
+  BackgroundIndexCapability,
+  Files,
+  ReaderReadInput,
+  ReaderReportInput,
+  SessionFact,
+  SessionID,
+  SessionIdentitiesInput,
+  SessionIdentitiesResult,
+  SessionsListInput,
+  SessionsLiveInput,
+  SessionsLiveOutcomesResult,
+  UsageCallFact,
+  UsageReadInput,
+  UsageReadResult,
+} from "@otk/contract";
+import { readSessionListFacts } from "./sessions.ts";
+import { sessionFact, terminalFact } from "./report-facts.ts";
+import { TerminalInventory } from "./terminal-inventory.ts";
+import { DeliveryObservations } from "./delivery-observations.ts";
 import { harnessDb } from "./config.ts";
 import { Client, HttpFailure, NativeRequestFailure } from "./client.ts";
 import { Messages } from "./messages.ts";
@@ -41,10 +60,49 @@ import type { Info, RawPart, Session } from "./types.ts";
 import { type DigestHeader, DigestNativeDb } from "./digest-db.ts";
 import type { HelperToolRow } from "./digest-db.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
-import { isPrompt } from "./records.ts";
 import { reportedNumber } from "./usage-values.ts";
-import { NativeReadiness } from "./readiness.ts";
-import { SessionLists } from "./session-lists.ts";
+import {
+  type NativeReadAdmission,
+  NativeReadiness,
+  type WaitForNativeRead,
+} from "./readiness.ts";
+import { type SessionListInput, SessionLists } from "./session-lists.ts";
+import { hydratedFacts } from "./hydrated-facts.ts";
+import {
+  DeliveryIndex,
+  type DeliveryPage,
+  type DeliveryScalar,
+} from "./delivery-index.ts";
+import { type DeliveryWitness, scanDeliveries } from "./delivery.ts";
+
+/** One native work identity and its bounded scan allowance. */
+interface DigestJob {
+  provider: string;
+  sessionID: string;
+  updated: number;
+  revision: number;
+  directory?: string;
+  backfill?: "high";
+  projection?: "helper";
+  interruptible?: boolean;
+  boundary?: DigestBoundary;
+  cursor?: string;
+  messages?: string[];
+}
+interface DigestBudget {
+  rows: number;
+  until: number;
+}
+interface DigestExecution {
+  rows?(examined: number): void;
+}
+export interface DigestPublication {
+  sessionID: string;
+  revision: number;
+  delta: DigestDelta;
+  metadata?: SessionMetadata;
+  replay?: boolean;
+}
 
 export interface DigestSnapshot {
   helper?: HelperSummary;
@@ -58,9 +116,34 @@ export interface DigestCheckpoint {
   generation: number;
   dirty: boolean;
 }
+export function indexBackground(
+  config: OpencodeV1Config,
+): BackgroundIndexCapability {
+  return {
+    setup(_input, { signal }) {
+      signal.throwIfAborted();
+      return Promise.resolve({ setup: config });
+    },
+    reads: [
+      "sessions.identities",
+      "sessions.list",
+      "sessions.live.outcomes",
+      "history.list",
+      "history.entry",
+      "history.attachment",
+      "history.attachments",
+      "images.list",
+      "images.attachment",
+      "usage.get",
+    ],
+  };
+}
+
 /** Injected derived-file port. SQL is used only for this sink's private tables. */
 export interface OpencodeV1DigestStorage {
   sql: Pick<DatabaseSync, "prepare">;
+  /** The host digest's saved placements (`digest_sessions`), read-only. */
+  placements?: Pick<DatabaseSync, "prepare">;
   transaction<T>(run: () => T): T;
   read(id: string): DigestSnapshot | undefined;
   turn(id: string, turn: string): Derived<UsageSummary> | undefined;
@@ -76,17 +159,19 @@ export interface OpencodeV1DigestStorage {
   diagnostic(id: string | undefined, error: unknown): void;
 }
 export interface OpencodeV1DigestReadiness {
+  records?: import("@otk/contract").Storage;
+  requestTranscript?(id: string): void;
   wait?<T>(readiness: Promise<T>, join?: boolean): Promise<T>;
-  ioWait?<T>(readiness: Promise<T>, join?: boolean): Promise<T>;
+  ioWait?: WaitForNativeRead;
   retryable?(error: unknown): boolean;
-  admission?(signal: AbortSignal): Promise<() => void>;
+  admission?: NativeReadAdmission;
   work?(elapsedMs: number): void;
   listed?(
     entries: readonly SessionMetadata[],
     signal: AbortSignal,
   ): Promise<void>;
   prefetchList?(
-    input: import("@otk/protocol").SessionListInput,
+    input: SessionListInput,
     read: (signal: AbortSignal) => Promise<void>,
   ): void;
   demanded?(metadata: SessionMetadata): void;
@@ -101,15 +186,6 @@ const categories = [
 ] as const;
 type Category = typeof categories[number];
 type Baseline = DigestHeader & { hash: string; scan_generation: number };
-/** Match SQLite's collection tuple order, not locale-sensitive text order. */
-function newest(
-  createdA: number,
-  idA: string,
-  createdB: number,
-  idB: string,
-): number {
-  return createdB - createdA || (idA < idB ? 1 : idA > idB ? -1 : 0);
-}
 interface Replacement {
   previous?: Baseline;
   value?: Baseline;
@@ -208,9 +284,20 @@ function emptyDelta(revision = 0): DigestDelta {
   };
 }
 
+type DeliveryWork = {
+  observations: string[];
+  witnesses: Map<string, DeliveryWitness>;
+  refresh: boolean;
+  after?: string;
+  preferHistory?: boolean;
+  retired?: true;
+};
+
 /** Provider-owned, restartable scalar sink; never parses Markdown or stores bodies. */
-export class OpencodeV1DigestSink implements DigestSink {
-  readonly readers: import("@otk/harness").ProviderReaders;
+export class OpencodeV1DigestSink {
+  readonly #hydratedFacts: ReturnType<typeof hydratedFacts>;
+  readonly readers: DigestReaders;
+  readonly #images: DigestImages;
   readonly identity = "opencode-v1";
   #client: Client;
   #messages: Messages;
@@ -222,6 +309,19 @@ export class OpencodeV1DigestSink implements DigestSink {
   #connected = false;
   #nativeVerified = false;
   #projectVerified = false;
+  readonly #deliveryObservations: DeliveryObservations;
+  #deliveryWork = new Map<string, DeliveryWork>();
+  #terminalScan?: {
+    connection: number;
+    native: DigestNativeDb;
+    inventory: TerminalInventory;
+    parents: Set<string>;
+    complete?: ReaderReportInput;
+    deliveryAfter?: string;
+    indexedAfter?: string;
+    revokedAfter?: string;
+    preferLiveDelivery?: boolean;
+  };
   #observation = 0;
   #observed = new Map<string, number>();
   #deletions = new Map<string, number>();
@@ -270,10 +370,16 @@ export class OpencodeV1DigestSink implements DigestSink {
     readonly openNative: (file: string) => DigestNativeDb = (file) =>
       new DigestNativeDb(file),
     readiness: OpencodeV1DigestReadiness = {},
+    files?: Pick<Files, "ignored">,
   ) {
+    this.#hydratedFacts = hydratedFacts(readiness.records);
+    this.#deliveryObservations = new DeliveryObservations(() =>
+      readiness.records
+    );
     this.wait = readiness.wait ?? ((value) => value);
     this.retryable = readiness.retryable ?? (() => false);
     this.#demanded = readiness.demanded;
+    this.#images = new DigestImages(storage.sql, "opcv1_transcript_image");
     this.#client = new Client(
       cfg.harness,
       fetcher,
@@ -286,47 +392,44 @@ export class OpencodeV1DigestSink implements DigestSink {
       this.wait,
     );
     this.readers = {
-      "supervision.terminals": ({ after }, signal) => {
+      "images.list": (input, signal) => {
         signal.throwIfAborted();
-        const native = this.#native;
-        if (
-          !native || !(this.#nativeVerified || this.#projectVerified) ||
-          native.fileIdentity() !== native.identity
-        ) return Promise.resolve([]);
-        return Promise.resolve(native.terminals(after, policy.publishrows));
+        ids.decode(input.id);
+        const complete = !!this.storage.read(input.id)?.deleted ||
+          this.storage.sql.prepare(
+              "SELECT 1 AS ready FROM opcv1_scan WHERE session_id=? AND dirty=0 AND complete_revision IS NOT NULL",
+            ).get(input.id)?.ready === 1;
+        if (!complete) readiness.requestTranscript?.(input.id);
+        return Promise.resolve(this.#images.page(input, complete));
       },
-      "opcv1.message.prefetch": async (input, signal) => {
-        const page = await this.#messages.page(
-          input.sessionID,
-          input.limit,
-          input.before,
-          input.directory,
-          signal,
-        );
-        const turns = [
-          ...new Set(
-            page.items.filter((m) => m.info.role === "assistant").map((m) =>
-              m.info.role === "assistant"
-                ? m.info.parentID ?? m.info.id
-                : m.info.id
-            ),
-          ),
-        ];
-        const oldest = page.items[0];
-        const metadata = await this.transcriptMetadata(
-          input.sessionID,
-          turns,
-          signal,
-          input.cutoff,
-          oldest &&
-            { messageID: oldest.info.id, created: oldest.info.time.created },
-        );
-        return { page, metadata };
+      "images.attachment": async (input, signal) => {
+        const connection = this.#connection;
+        const check = () => {
+          signal.throwIfAborted();
+          if (this.#closed || connection !== this.#connection) {
+            throw new Error("Image read authority changed");
+          }
+        };
+        const native = await this.#metadataSource(signal);
+        check();
+        if (native && native.fileIdentity() === native.identity) {
+          return v1SqlImageAttachment(native.db, input);
+        }
+        try {
+          return await readV1ImageAttachment(
+            this.#messages,
+            input,
+            this.cfg.attachments.maxbytes,
+            signal,
+          );
+        } finally {
+          check();
+        }
       },
       "sessions.list": async (input, signal) => {
         const health = await this.#client.json<{ healthy: boolean }>(
           "/global/health",
-          { signal },
+          { lane: "background", signal },
         );
         if (!health.healthy) {
           throw new NativeRequestFailure(
@@ -378,22 +481,7 @@ export class OpencodeV1DigestSink implements DigestSink {
         }
         return result;
       },
-      ...catalogReaders(this.#client),
-      "message.clock": async (input, signal) => {
-        const connection = this.#connection;
-        const native = await this.#metadataSource(signal);
-        signal.throwIfAborted();
-        if (this.#closed || connection !== this.#connection) {
-          throw new Error("Clock authority changed");
-        }
-        if (native && native.fileIdentity() === native.identity) {
-          return readMessageClock(native.db, input.sessionID, input.messageID);
-        }
-        return messageOutput(
-          (await this.#messages.get(input.sessionID, input.messageID, signal))
-            .parts,
-        );
-      },
+      ...catalogReaders(this.#client, readiness.admission, undefined, files),
       "identity.batch": (input, signal) => this.identities(input.ids, signal),
       "history.list": (input, signal) =>
         this.#historyRead(
@@ -431,6 +519,117 @@ export class OpencodeV1DigestSink implements DigestSink {
       this.storage.diagnostic(undefined, error);
     }
   }
+  delivered(
+    keys: readonly string[],
+    targets?: Record<string, { parentID: string; runID: string }>,
+  ): DeliveryScalar[] {
+    return this.#deliveryIndex(this.policy.publishrows).facts(keys, targets);
+  }
+  #deliveryIndex(limit: number): DeliveryIndex {
+    return new DeliveryIndex(
+      this.storage.sql,
+      "opcv1_delivery",
+      (run) => this.storage.transaction(run),
+      limit,
+      (keys) => {
+        const save = this.storage.sql.prepare(
+          "INSERT OR IGNORE INTO opcv1_delivery_revoked(child_id) VALUES(?)",
+        );
+        for (const id of keys) save.run(id);
+      },
+    );
+  }
+  #deliveryPage(
+    native: DigestNativeDb,
+    input: {
+      parentID: string;
+      after?: string;
+      refresh?: boolean;
+      witness?: DeliveryWitness;
+      retired?: true;
+    },
+    limit: number,
+  ): DeliveryPage {
+    const index = this.#deliveryIndex(limit);
+    if (input.retired) {
+      const { invalidated, done } = index.retireParent(input.parentID);
+      return { updates: [], invalidated, ...(!done && { after: "retire" }) };
+    }
+    const parent = native.db.prepare(
+      "SELECT time_updated FROM session WHERE id=?",
+    )
+      .get(ids.decode(input.parentID));
+    const previous = this.storage.sql.prepare(
+      "SELECT source FROM opcv1_delivery_scan WHERE parent_id=?",
+    ).get(input.parentID);
+    if (previous && (!parent || previous.source !== native.identity)) {
+      const { invalidated, done } = index.retireParent(input.parentID);
+      return {
+        updates: [],
+        invalidated,
+        ...(!done || parent ? { after: "retire" } : {}),
+      };
+    }
+    if (!parent) return { updates: [] };
+    return input.witness
+      ? index.record(
+        input.parentID,
+        native.identity,
+        Number(parent.time_updated),
+        scanDeliveries(native.db, input.parentID, "", 1, input.witness),
+      )
+      : index.step(
+        input,
+        native.identity,
+        Number(parent.time_updated),
+        (cursor) => scanDeliveries(native.db, input.parentID, cursor, limit),
+      );
+  }
+  #publishDeliveryFacts(
+    native: DigestNativeDb,
+    facts: SessionFact[],
+    withdrawn = new Set<string>(),
+  ): SessionFact[] {
+    const targets = Object.fromEntries(
+      facts.flatMap(({ id, parentID, activity }) =>
+        parentID && activity?.terminal?.runID
+          ? [[id, { parentID, runID: activity.terminal.runID }] as const]
+          : []
+      ),
+    );
+    const delivered = new Map(
+      this.#deliveryIndex(this.policy.publishrows)
+        .facts(Object.keys(targets), targets, native.identity)
+        .map(({ id, delivered }) => [id, delivered]),
+    );
+    const result = facts.map((fact): SessionFact => {
+      const receipt = delivered.get(fact.id);
+      const remove = withdrawn.delete(fact.id);
+      if (receipt?.terminal === fact.activity?.terminal?.terminal && receipt) {
+        return {
+          ...fact,
+          activity: {
+            ...fact.activity!,
+            delivered: { ...receipt, parentID: receipt.parentID as SessionID },
+          },
+        };
+      }
+      return remove && fact.activity
+        ? { ...fact, activity: { ...fact.activity, withdrawn: ["delivered"] } }
+        : fact;
+    });
+    for (const id of withdrawn) {
+      result.push({
+        id: id as SessionID,
+        activity: {
+          session: id as SessionID,
+          state: "idle",
+          withdrawn: ["delivered"],
+        },
+      });
+    }
+    return result;
+  }
   connection(value: number): void {
     if (value < this.#connection) return;
     if (!this.#connected || value !== this.#connection) {
@@ -441,6 +640,7 @@ export class OpencodeV1DigestSink implements DigestSink {
       this.#discoveryAPIComplete = false;
       this.#nativeVerified = false;
       this.#projectVerified = false;
+      this.#deliveryWork.clear();
       this.#observed.clear();
       this.#observation = 0;
       this.storage.sql.prepare(
@@ -451,153 +651,113 @@ export class OpencodeV1DigestSink implements DigestSink {
     this.#connected = true;
     this.#connection = value;
   }
+  readContract(
+    { member, input }: ReaderReadInput,
+    signal: AbortSignal,
+  ): Promise<unknown> | undefined {
+    if (member === "sessions.identities") {
+      const { ids } = input as SessionIdentitiesInput;
+      return this.identities(ids, signal).then(
+        function identitiesResult(rows): SessionIdentitiesResult {
+          return {
+            items: rows.map(function identity({ id, directory, parentID }) {
+              return {
+                id: id as SessionID,
+                workspace: { kind: "directory", path: directory },
+                ...(parentID !== undefined &&
+                  { parentID: parentID as SessionID }),
+              };
+            }),
+          };
+        },
+      );
+    }
+    if (member === "sessions.live.outcomes") {
+      return this.readTerminalOutcomes(input as SessionsLiveInput, signal);
+    }
+    if (member === "usage.get") {
+      const { id, turnID } = input as UsageReadInput;
+      return this.usageDetail(id, turnID, signal).then(function result(detail) {
+        return detail.value;
+      });
+    }
+    if (member !== "sessions.list") return;
+    return readSessionListFacts(
+      input as SessionsListInput,
+      signal,
+      this.readers["sessions.list"]!,
+    );
+  }
+
   async transcriptMetadata(
     sessionID: string,
     turns: readonly string[],
     signal: AbortSignal,
     cutoff?: string,
-    boundary?: import("@otk/harness").DigestBoundary,
-  ): Promise<import("@otk/harness").TranscriptMetadata> {
+    boundary?: DigestBoundary,
+    _foreground?: boolean,
+  ): Promise<TranscriptMetadata> {
     signal.throwIfAborted();
     const native = await this.#metadataSource(signal);
-    if (boundary) {
-      if (!this.storage.read(sessionID)) {
-        await this.hydrate([sessionID], signal);
-      }
-      const saved = this.storage.read(sessionID);
-      if (saved && !saved.deleted) {
-        this.#invalidateMissingScan(sessionID, saved.summary.revision);
-        this.storage.sql.prepare(
-          "UPDATE opcv1_scan SET requested_created=?,requested_message=? WHERE session_id=? AND (requested_created IS NULL OR (requested_created,requested_message)>(?,?))",
-        ).run(
-          boundary.created,
-          boundary.messageID,
-          sessionID,
-          boundary.created,
-          boundary.messageID,
-        );
-        while (!this.covered(sessionID, boundary)) {
-          await this.step({
-            provider: this.identity,
-            sessionID,
-            updated: saved.metadata.timeUpdated,
-            revision: saved.summary.revision,
-            boundary,
-          }, {
-            rows: this.policy.batch,
-            until: performance.now() + this.policy.slicems,
-          }, signal);
-          if (this.storage.read(sessionID)?.summary.state === "unavailable") {
-            throw new Error("Session metadata is unavailable");
-          }
-          await this.wait(new Promise((resolve) => setTimeout(resolve, 0)));
-        }
-        this.#demanded?.(saved.metadata);
-      }
-    }
+    if (boundary) await this.#coverThrough(sessionID, boundary, signal);
     if (native && native === this.#native) {
       return native.transcriptMetadata(sessionID, turns, cutoff);
     }
-    const boundaries = new Map<string, import("@otk/protocol").ReplyBoundary>();
-    const wanted = new Set(turns);
-    let prompt: import("@otk/protocol").LatestPrompt | undefined,
-      created = -Infinity,
-      cutoffCreated: number | undefined,
-      // Native selection authority: the newest user-role message of any kind.
-      selection: Info | undefined;
-    let before: string | undefined;
-    let satisfied = false;
-    do {
-      const page = await this.#messages.page(
+    return await readNativeScalars(
+      this.#messages,
+      sessionID,
+      turns,
+      signal,
+      this.policy.batch,
+      cutoff,
+    );
+  }
+  coverTranscript(
+    sessionID: string,
+    boundary: DigestBoundary,
+    signal: AbortSignal,
+  ): Promise<void> {
+    return this.#coverThrough(sessionID, boundary, signal);
+  }
+  async #coverThrough(
+    sessionID: string,
+    boundary: DigestBoundary,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!this.storage.read(sessionID)) await this.hydrate([sessionID], signal);
+    const saved = this.storage.read(sessionID);
+    if (!saved || saved.deleted) return;
+    this.#invalidateMissingScan(sessionID, saved.summary.revision);
+    this.storage.sql.prepare(
+      "UPDATE opcv1_scan SET requested_created=?,requested_message=? WHERE session_id=? AND (requested_created IS NULL OR (requested_created,requested_message)>(?,?))",
+    ).run(
+      boundary.created,
+      boundary.messageID,
+      sessionID,
+      boundary.created,
+      boundary.messageID,
+    );
+    while (!this.covered(sessionID, boundary)) {
+      await this.step({
+        provider: this.identity,
         sessionID,
-        this.policy.batch,
-        before,
-        undefined,
-        signal,
-      );
-      const records = page.items.sort((a, b) =>
-        newest(a.info.time.created, a.info.id, b.info.time.created, b.info.id)
-      );
-      for (const { info, parts } of records) {
-        if (info.id === cutoff) cutoffCreated = info.time.created;
-        if (cutoff && info.id >= cutoff) continue;
-        if (
-          info.role === "user" &&
-          (!selection || info.time.created > selection.time.created ||
-            (info.time.created === selection.time.created &&
-              info.id > selection.id))
-        ) selection = info;
-        if (
-          isPrompt(info, parts) &&
-          (info.time.created > created ||
-            (info.time.created === created && info.id > (prompt?.id ?? "")))
-        ) {
-          created = info.time.created;
-          prompt = {
-            id: info.id,
-            ...(typeof info.agent === "string" ? { agent: info.agent } : {}),
-            ...(info.model
-              ? {
-                model: {
-                  provider: info.model.providerID,
-                  model: info.model.modelID,
-                },
-                ...(typeof info.model.variant === "string"
-                  ? { variant: info.model.variant }
-                  : {}),
-              }
-              : {}),
-          };
-        }
-        const turnID = info.parentID ?? info.id;
-        if (info.role === "user") wanted.delete(info.id);
-        if (
-          prompt && !wanted.size && (!cutoff || cutoffCreated !== undefined)
-        ) {
-          satisfied = true;
-          break;
-        }
-        if (info.role !== "assistant" || !wanted.has(turnID)) continue;
-        const previous = boundaries.get(turnID);
-        boundaries.set(turnID, {
-          turnID,
-          firstID: previous?.firstID && previous.firstID < info.id
-            ? previous.firstID
-            : info.id,
-          lastID: previous?.lastID && previous.lastID > info.id
-            ? previous.lastID
-            : info.id,
-          complete: info.time.completed !== undefined &&
-            previous?.complete !== false,
-        });
+        updated: saved.metadata.timeUpdated,
+        revision: saved.summary.revision,
+        boundary,
+      }, {
+        rows: this.policy.batch,
+        until: performance.now() + this.policy.slicems,
+      }, signal);
+      if (this.storage.read(sessionID)?.summary.state === "unavailable") {
+        throw new Error("Session metadata is unavailable");
       }
-      before = page.next;
-    } while (before && !satisfied);
-    if (prompt && selection) {
-      const { id } = prompt;
-      prompt = {
-        id,
-        ...(typeof selection.agent === "string"
-          ? { agent: selection.agent }
-          : {}),
-        ...(selection.model
-          ? {
-            model: {
-              provider: selection.model.providerID,
-              model: selection.model.modelID,
-            },
-            ...(typeof selection.model.variant === "string"
-              ? { variant: selection.model.variant }
-              : {}),
-          }
-          : {}),
-      };
+      await this.wait(new Promise((resolve) => setTimeout(resolve, 0)));
     }
-    return { prompt, boundaries: [...boundaries.values()], cutoffCreated };
+    this.#demanded?.(saved.metadata);
   }
   covered(
     id: string,
-    boundary: import("@otk/harness").DigestBoundary,
+    boundary: DigestBoundary,
   ): boolean {
     const scan = this.storage.sql.prepare(
       "SELECT * FROM opcv1_scan WHERE session_id=?",
@@ -662,7 +822,7 @@ export class OpencodeV1DigestSink implements DigestSink {
   async identities(
     wanted: readonly string[],
     signal: AbortSignal,
-  ): Promise<import("@otk/harness").SessionIdentity[]> {
+  ): Promise<SessionIdentity[]> {
     signal.throwIfAborted();
     const unique = [...new Set(wanted)];
     unique.forEach(ids.decode);
@@ -670,7 +830,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     const connection = this.#connection;
     const health = await this.#client.json<{ healthy: boolean }>(
       "/global/health",
-      { signal },
+      { lane: "background", signal },
     );
     if (!health.healthy) {
       throw new NativeRequestFailure(
@@ -696,7 +856,7 @@ export class OpencodeV1DigestSink implements DigestSink {
       throw new Error("Native identity generation changed");
     }
     if (native) {
-      const result: import("@otk/harness").SessionIdentity[] = [];
+      const result: SessionIdentity[] = [];
       for (
         let offset = 0;
         offset < unique.length;
@@ -722,17 +882,27 @@ export class OpencodeV1DigestSink implements DigestSink {
     }
     const result = await sessionDirectory(
       (id) => this.storage.read(id)?.metadata.directory,
-      (id, signal) =>
-        this.#client.json<Session>(
-          `/session/${encodeURIComponent(ids.decode(id))}`,
-          { signal },
-        ),
+      this.#readNativeSession.bind(this),
     ).validate(unique, signal);
     signal.throwIfAborted();
     if (this.#closed || connection !== this.#connection) {
       throw new Error("Native identity generation changed");
     }
     return result;
+  }
+  async #readNativeSession(
+    id: string,
+    signal?: AbortSignal,
+  ): Promise<Session> {
+    const rawID = ids.decode(id);
+    const row = await this.#client.json<Session>(
+      `/session/${encodeURIComponent(rawID)}`,
+      { lane: "background", signal },
+    );
+    if (row.id !== rawID || typeof row.directory !== "string") {
+      throw new Error("Native session identity mismatch");
+    }
+    return row;
   }
   async hydrate(
     wanted: readonly string[],
@@ -748,10 +918,7 @@ export class OpencodeV1DigestSink implements DigestSink {
       if (!native) {
         for (const id of keys) {
           try {
-            const raw = await this.#client.json<Session>(
-              `/session/${encodeURIComponent(ids.decode(id))}`,
-              { signal },
-            );
+            const raw = await this.#readNativeSession(id, signal);
             rows.push(mapIndex(raw));
           } catch (error) {
             if (
@@ -780,6 +947,7 @@ export class OpencodeV1DigestSink implements DigestSink {
         }
       }
       const added: DigestPublication[] = [];
+      const first = entries.length;
       this.storage.transaction(() => {
         for (const metadata of rows) {
           const previous = this.storage.read(metadata.id);
@@ -821,6 +989,7 @@ export class OpencodeV1DigestSink implements DigestSink {
           this.#deletions.delete(metadata.id);
         }
       });
+      await this.#hydratedFacts.remember(entries.slice(first), signal);
       await this.#publishAll(added);
       await this.wait(new Promise((resolve) => setTimeout(resolve, 0)));
     }
@@ -828,79 +997,52 @@ export class OpencodeV1DigestSink implements DigestSink {
   }
   async projects(
     signal: AbortSignal,
-    publish?: (projects: import("@otk/harness").ProjectSeed[]) => Promise<void>,
+    publish?: (projects: ProjectSeed[]) => Promise<void>,
     directory?: string,
   ): Promise<
-    { projects: import("@otk/harness").ProjectSeed[]; hints?: string[] }
+    { projects: ProjectSeed[]; hints?: string[] }
   > {
     const connection = this.#connection;
     const native = this.#native;
-    const projects: import("@otk/harness").ProjectSeed[] = [];
-    if (!native) return { projects };
+    if (!native) return { projects: [] };
     try {
       const reported = await this.#client.json<
         import("./project-seeds.ts").NativeProjectRoot[]
-      >("/project", { signal });
-      if (!projectFileMatches(native.db, reported)) return { projects };
-      this.#projectVerified = true;
-      let after = "";
-      for (;;) {
+      >("/project", { lane: "background", signal });
+      const assertCurrent = () => {
         signal.throwIfAborted();
         if (
-          connection !== this.#connection ||
+          connection !== this.#connection || native !== this.#native ||
           native.fileIdentity() !== native.identity
         ) throw new Error("Project authority changed");
-        const page = projectSeeds(
-          native.db,
-          after,
-          this.policy.batch,
-          directory,
-          reported,
-          "opencode-v1:" + native.file,
-        );
-        if (!page.length) break;
-        projects.push(...page);
-        for (const project of page) {
-          if (project.hasSessions) {
-            this.#activeDirectories.add(project.directory);
-          } else this.#activeDirectories.delete(project.directory);
-        }
-        await publish?.(page);
-        after = page.at(-1)!.directory;
-        await this.wait(new Promise((resolve) => setTimeout(resolve, 0)));
-      }
-      if (directory === undefined) {
-        const known = new Set(projects.map((seed) => seed.directory));
-        for (const project of reported) {
-          if (project.id === "global" || project.worktree === "/") continue;
-          for (const root of [project.worktree, ...project.sandboxes ?? []]) {
-            if (known.has(root)) continue;
-            known.add(root);
-            const empty = emptyProjectSeed(
-              root,
-              reported,
-              "opencode-v1:" + native.file,
-            );
-            projects.push(empty);
-            await publish?.([empty]);
-          }
-        }
-      }
-      if (directory !== undefined && !projects.length) {
-        const empty = emptyProjectSeed(
-          directory,
-          reported,
-          "opencode-v1:" + native.file,
-        );
-        projects.push(empty);
-        await publish?.([empty]);
-      }
-      return {
-        projects,
-        hints: directory === undefined
-          ? runningDirectories(native.db, 0)
-          : undefined,
       };
+      assertCurrent();
+      if (!projectFileMatches(native.db, reported)) return { projects: [] };
+      const inventory = await readProvenProjectSeeds(
+        function readWorkerProject<T>(select: (db: DatabaseSync) => T): T {
+          return select(native.db);
+        },
+        "opencode-v1:" + native.file,
+        reported,
+        {
+          directory,
+          batch: this.policy.batch,
+          assertCurrent,
+          yieldTurn: () =>
+            this.wait(new Promise((resolve) => setTimeout(resolve, 0))),
+          publish: async (rows) => {
+            for (const project of rows) {
+              if (project.hasSessions) {
+                this.#activeDirectories.add(project.directory);
+              }
+            }
+            await publish?.(rows);
+          },
+        },
+      );
+      assertCurrent();
+      this.#projectVerified = true;
+      return inventory;
     } catch (error) {
       signal.throwIfAborted();
       this.storage.diagnostic(undefined, error);
@@ -912,9 +1054,391 @@ export class OpencodeV1DigestSink implements DigestSink {
     if (this.storage.publishAll) await this.storage.publishAll(values);
     else for (const value of values) await this.storage.publish(value);
   }
+  async readerInitialScan(
+    limit: number,
+    signal: AbortSignal,
+    sourceChanged: () => void,
+  ): Promise<{ done: boolean; report?: ReaderReportInput }> {
+    signal.throwIfAborted();
+    const connection = this.#connection;
+    let scan = this.#terminalScan;
+    if (!scan || scan.connection !== connection) {
+      if (!this.#projectVerified) {
+        await this.projects(signal);
+        this.#assertConnection(signal, connection);
+      }
+      const native = await this.#terminalSource(signal, connection);
+      if (!native) return { done: true };
+      scan = this.#terminalScan = {
+        connection,
+        native,
+        inventory: new TerminalInventory(native),
+        parents: new Set(),
+        indexedAfter: "",
+        revokedAfter: "",
+      };
+    }
+    const { native } = scan;
+    try {
+      this.#assertTerminalSource(signal, connection, native);
+    } catch (error) {
+      signal.throwIfAborted();
+      this.#terminalScan = undefined;
+      sourceChanged();
+      throw error;
+    }
+    if (!scan.complete) {
+      const page = scan.inventory.scan(limit);
+      for (const row of page.report?.sessions ?? []) {
+        if (row.activity?.terminal && row.parentID) {
+          scan.parents.add(row.parentID);
+        }
+      }
+      if (!page.done) {
+        return page.report?.sessions
+          ? {
+            ...page,
+            report: {
+              ...page.report,
+              sessions: this.#publishDeliveryFacts(
+                native,
+                page.report.sessions,
+              ),
+            },
+          }
+          : page;
+      }
+      scan.complete = page.report;
+    }
+    if (scan.preferLiveDelivery) {
+      await this.#loadDeliveryWork(limit, signal, connection);
+      this.#assertTerminalSource(signal, connection, native, sourceChanged);
+      if (this.#deliveryWork.size) {
+        scan.preferLiveDelivery = false;
+        return await this.#scanDeliveryWork(
+          native,
+          limit,
+          signal,
+          connection,
+          sourceChanged,
+        );
+      }
+    }
+    scan.preferLiveDelivery = true;
+    const parentID = scan.parents.values().next().value;
+    if (!parentID) {
+      if (scan.indexedAfter !== undefined) {
+        const indexed = this.#outdatedDeliveryParents(
+          native,
+          scan.indexedAfter,
+          limit,
+        );
+        scan.indexedAfter = indexed.after;
+        for (const id of indexed.parents) scan.parents.add(id);
+        if (indexed.after !== undefined || scan.parents.size) {
+          return { done: false };
+        }
+      }
+      if (scan.revokedAfter !== undefined) {
+        const revoked = this.storage.sql.prepare(
+          "SELECT child_id FROM opcv1_delivery_revoked WHERE child_id>? ORDER BY child_id LIMIT ?",
+        ).all(scan.revokedAfter, limit).map((row) => String(row.child_id));
+        scan.revokedAfter = revoked.length === limit
+          ? revoked.at(-1)
+          : undefined;
+        if (revoked.length) {
+          return {
+            done: false,
+            report: {
+              sessions: this.#publishDeliveryFacts(
+                native,
+                native.terminalsFor(revoked).map(sessionFact),
+                new Set(revoked),
+              ),
+            },
+          };
+        }
+      }
+      this.#terminalScan = undefined;
+      return { done: true, report: scan.complete };
+    }
+    const result = this.#deliveryPage(native, {
+      parentID,
+      after: scan.deliveryAfter,
+    }, limit);
+    this.#assertTerminalSource(signal, connection, native);
+    scan.deliveryAfter = result.after;
+    if (result.after === undefined) scan.parents.delete(parentID);
+    return {
+      done: false,
+      report: this.#deliveryReport(native, result),
+    };
+  }
+
+  #outdatedDeliveryParents(
+    native: DigestNativeDb,
+    after: string,
+    limit: number,
+  ): { parents: string[]; after?: string } {
+    const rows = this.storage.sql.prepare(
+      "SELECT parent_id,source FROM opcv1_delivery_scan WHERE parent_id>? ORDER BY parent_id LIMIT ?",
+    ).all(after, limit);
+    const exists = native.db.prepare("SELECT 1 FROM session WHERE id=?");
+    return {
+      parents: rows.flatMap(({ parent_id, source }) => {
+        const id = String(parent_id);
+        return source !== native.identity || !exists.get(ids.decode(id))
+          ? [id]
+          : [];
+      }),
+      after: rows.length === limit ? String(rows.at(-1)!.parent_id) : undefined,
+    };
+  }
+
+  #deliveryReport(
+    native: DigestNativeDb,
+    result: DeliveryPage,
+  ): ReaderReportInput {
+    const withdrawn = new Set(result.invalidated);
+    const keys = new Set([...result.updates.map(({ id }) => id), ...withdrawn]);
+    return {
+      sessions: this.#publishDeliveryFacts(
+        native,
+        native.terminalsFor([...keys]).map(sessionFact),
+        withdrawn,
+      ),
+    };
+  }
+
+  async readerDeliveryScan(
+    limit: number,
+    signal: AbortSignal,
+    sourceChanged: () => void,
+  ): Promise<{ done: boolean; report?: ReaderReportInput }> {
+    signal.throwIfAborted();
+    const connection = this.#connection;
+    const loaded = await this.#loadDeliveryWork(limit, signal, connection);
+    if (!this.#deliveryWork.size) return { done: !loaded };
+    const native = await this.#terminalSource(
+      signal,
+      connection,
+      sourceChanged,
+    );
+    if (!native) return { done: true };
+    return await this.#scanDeliveryWork(
+      native,
+      limit,
+      signal,
+      connection,
+      sourceChanged,
+    );
+  }
+
+  async #loadDeliveryWork(
+    limit: number,
+    signal: AbortSignal,
+    connection: number,
+  ): Promise<boolean> {
+    if (this.#deliveryWork.size) return false;
+    const records = await this.#deliveryObservations.pending(limit, signal);
+    this.#assertConnection(signal, connection);
+    const malformed: string[] = [];
+    for (const { key, observation } of records) {
+      if (!observation) {
+        malformed.push(key);
+        continue;
+      }
+      const { parentID, refresh, witness } = observation;
+      const work: DeliveryWork = this.#deliveryWork.get(parentID) ??
+        {
+          observations: [],
+          witnesses: new Map<string, DeliveryWitness>(),
+          refresh: false,
+        };
+      work.observations.push(key);
+      work.refresh ||= refresh === true;
+      if (witness) {
+        work.witnesses.set(JSON.stringify([witness.id, witness.call]), witness);
+      }
+      this.#deliveryWork.set(parentID, work);
+    }
+    await this.#deliveryObservations.retire(malformed, signal);
+    this.#assertConnection(signal, connection);
+    return records.length > 0;
+  }
+
+  async #scanDeliveryWork(
+    native: DigestNativeDb,
+    limit: number,
+    signal: AbortSignal,
+    connection: number,
+    sourceChanged: () => void,
+  ): Promise<{ done: false; report?: ReaderReportInput }> {
+    const [parentID, work] = this.#deliveryWork.entries().next().value!;
+    const witness =
+      !work.preferHistory || (!work.refresh && work.after === undefined)
+        ? work.witnesses.entries().next().value
+        : undefined;
+    const refresh = !witness && work.after === undefined && work.refresh;
+    const result = this.#deliveryPage(native, {
+      parentID,
+      retired: work.retired,
+      ...(witness ? { witness: witness[1] } : { after: work.after, refresh }),
+    }, limit);
+    this.#assertTerminalSource(signal, connection, native, sourceChanged);
+    this.#deliveryWork.delete(parentID);
+    work.preferHistory = !!witness;
+    if (witness) {
+      if (result.after === undefined) work.witnesses.delete(witness[0]);
+      if (!result.updates.length && !result.invalidated?.length) {
+        work.refresh = true;
+      }
+    } else {
+      if (refresh && (result.reset || result.after === undefined)) {
+        work.refresh = false;
+      }
+      work.after = result.after;
+    }
+    if (work.witnesses.size || work.after !== undefined || work.refresh) {
+      this.#deliveryWork.set(parentID, work);
+    } else {
+      await this.#deliveryObservations.retire(work.observations, signal);
+    }
+    if (!work.retired && this.#deliveryWork.get(parentID)?.retired) {
+      return { done: false };
+    }
+    const report = this.#deliveryReport(native, result);
+    this.#assertTerminalSource(signal, connection, native, sourceChanged);
+    return { done: false, report };
+  }
+
+  async readTerminalOutcomes(
+    { ids: wanted }: SessionsLiveInput,
+    signal: AbortSignal,
+  ): Promise<SessionsLiveOutcomesResult> {
+    signal.throwIfAborted();
+    const keys = [...new Set(wanted.filter(ids.owns))];
+    if (!keys.length) return { items: [] };
+    const connection = this.#connection;
+    const native = await this.#terminalOutcomeSource(keys, signal, connection);
+    if (!native) return { items: [] };
+    const items: SessionsLiveOutcomesResult["items"][number][] = [];
+    for (let offset = 0; offset < keys.length; offset += this.policy.batch) {
+      this.#assertTerminalSource(signal, connection, native);
+      for (
+        const row of native.terminalsFor(
+          keys.slice(offset, offset + this.policy.batch),
+        )
+      ) {
+        if (this.storage.read(row.id)?.deleted) continue;
+        items.push({
+          id: row.id as SessionID,
+          parentID: row.parentID as SessionID | undefined,
+          terminal: terminalFact(row.activity),
+        });
+      }
+      if (offset + this.policy.batch < keys.length) {
+        await this.wait(new Promise((resolve) => setTimeout(resolve, 0)));
+      }
+    }
+    return { items };
+  }
+
+  /** A request for terminal outcomes never opens the native session catalog. */
+  async #terminalOutcomeSource(
+    keys: readonly string[],
+    signal: AbortSignal,
+    connection: number,
+  ): Promise<DigestNativeDb | undefined> {
+    if (this.#projectVerified || this.#nativeVerified) {
+      return await this.#terminalSource(signal, connection);
+    }
+    const native = this.#native;
+    if (!native) return;
+    const nativeDirectory = sessionDirectory(
+      () => undefined,
+      this.#readNativeSession.bind(this),
+    );
+    for (const id of keys) {
+      const [sample] = await nativeDirectory.validate([id], signal);
+      this.#assertTerminalSource(signal, connection, native);
+      if (
+        sample && native.identities([id])[0]?.directory === sample.directory
+      ) {
+        this.#nativeVerified = true;
+        return native;
+      }
+    }
+  }
+
+  async #terminalSource(
+    signal: AbortSignal,
+    connection: number,
+    sourceChanged?: () => void,
+  ): Promise<DigestNativeDb | undefined> {
+    const native = this.#projectVerified
+      ? this.#native
+      : await this.#metadataSource(signal);
+    if (!native) {
+      signal.throwIfAborted();
+      return;
+    }
+    this.#assertTerminalSource(signal, connection, native, sourceChanged);
+    return native;
+  }
+
+  #assertConnection(signal: AbortSignal, connection: number): void {
+    signal.throwIfAborted();
+    if (this.#closed || connection !== this.#connection) {
+      throw new Error("Native connection changed");
+    }
+  }
+
+  #assertTerminalSource(
+    signal: AbortSignal,
+    connection: number,
+    native: DigestNativeDb,
+    sourceChanged?: () => void,
+  ): void {
+    this.#assertConnection(signal, connection);
+    try {
+      if (
+        native !== this.#native || native.fileIdentity() !== native.identity
+      ) {
+        throw new Error("Native terminal source was replaced");
+      }
+    } catch (error) {
+      sourceChanged?.();
+      throw error;
+    }
+  }
+
   /** Called only after requested high/normal work has drained. */
+  async readerInventory(
+    after: string | undefined,
+    limit: number,
+    signal: AbortSignal,
+  ): Promise<{ ids: string[]; cursor?: string } | undefined> {
+    const connection = this.#connection;
+    const native = await this.#metadataSource(signal);
+    signal.throwIfAborted();
+    if (
+      !native || connection !== this.#connection ||
+      native.fileIdentity() !== native.identity
+    ) return undefined;
+    const rows = native.catalog(after ?? "", limit);
+    return {
+      ids: rows.map(function identity(row) {
+        return row.id;
+      }),
+      cursor: rows.length === limit ? ids.decode(rows.at(-1)!.id) : undefined,
+    };
+  }
+
   async discover(
     signal: AbortSignal,
+    limit = this.policy.batch,
+    sourceChanged?: () => void,
   ): Promise<{ entries: SessionMetadata[]; complete: boolean }> {
     signal.throwIfAborted();
     if (!this.#activeDirectories.size) {
@@ -941,18 +1465,20 @@ export class OpencodeV1DigestSink implements DigestSink {
     const sql = this.#projectVerified && !!this.#native;
     if (this.#projectVerified && this.#native) {
       if (this.#native.fileIdentity() !== this.#native.identity) {
+        sourceChanged?.();
         throw new Error("Discovery source generation changed");
       }
       rows = this.#native.recent(
         directories,
         this.#discoveryPosition,
-        this.policy.batch,
+        limit,
       );
       complete = !rows.length;
     } else {
       if (this.#discoveryAPIComplete) return { entries: [], complete: true };
       const response = await this.#client.request("/experimental/session", {
-        query: { limit: this.policy.batch, cursor: this.#discoveryAPICursor },
+        lane: "background",
+        query: { limit, cursor: this.#discoveryAPICursor },
         signal,
       });
       const page: Session[] = await this.wait(response.json());
@@ -988,6 +1514,15 @@ export class OpencodeV1DigestSink implements DigestSink {
         });
       }
     });
+    const admittedIDs = new Set(discovered.map(function discoveredID(item) {
+      return item.sessionID;
+    }));
+    await this.#hydratedFacts.remember(
+      rows.filter(function currentRow(row) {
+        return admittedIDs.has(row.id);
+      }),
+      signal,
+    );
     await this.#publishAll(discovered);
     current();
     if (!sql) {
@@ -1013,6 +1548,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     if (this.#nativeVerified) return native;
     const connection = this.#connection;
     const response = await this.#client.request("/experimental/session", {
+      lane: "background",
       query: { limit: 1 },
       signal,
     });
@@ -1042,6 +1578,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     do {
       signal.throwIfAborted();
       const response = await this.#client.request("/experimental/session", {
+        lane: "background",
         query: { limit: 200, cursor },
         signal,
       });
@@ -1118,7 +1655,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     };
     const health = await this.#client.json<{ healthy: boolean }>(
       "/global/health",
-      { signal },
+      { lane: "background", signal },
     );
     current();
     if (!health.healthy) throw new Error("Native provider is unavailable");
@@ -1148,6 +1685,7 @@ export class OpencodeV1DigestSink implements DigestSink {
         }
         // Health plus an API identity sample binds this configured file to the service.
         const response = await this.#client.request("/experimental/session", {
+          lane: "background",
           query: { limit: 1 },
           signal,
         });
@@ -1219,6 +1757,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     };
     for (let offset = 0; offset < entries.length; offset += this.policy.batch) {
       current();
+      const nativeFacts: SessionMetadata[] = [];
       this.storage.transaction(() => {
         for (
           const metadata of entries!.slice(offset, offset + this.policy.batch)
@@ -1230,6 +1769,7 @@ export class OpencodeV1DigestSink implements DigestSink {
             previous?.deleted &&
             (this.#observed.get(metadata.id) ?? 0) > admitted
           ) continue;
+          nativeFacts.push(metadata);
           const changed = previous &&
             [
               "title",
@@ -1295,6 +1835,7 @@ export class OpencodeV1DigestSink implements DigestSink {
           });
         }
       });
+      await this.#hydratedFacts.remember(nativeFacts, signal);
       await yieldChunk();
     }
     const retire = (batch: DigestSnapshot[]) =>
@@ -1352,6 +1893,9 @@ export class OpencodeV1DigestSink implements DigestSink {
     );
     for (const publication of publications) {
       current();
+      if (publication.delta.deleted) {
+        await this.#hydratedFacts.forget(publication.sessionID, signal);
+      }
       await this.storage.publish(publication);
     }
     let hints: string[] | undefined;
@@ -1412,6 +1956,22 @@ export class OpencodeV1DigestSink implements DigestSink {
     if (metadata && metadata.id !== id) {
       throw new Error("Deletion metadata identity mismatch");
     }
+    await this.#hydratedFacts.forget(id, new AbortController().signal);
+    if (connection !== this.#connection) return;
+    const previousWork = this.#deliveryWork.get(id);
+    this.#deliveryWork.set(id, {
+      observations: previousWork?.observations ?? [],
+      witnesses: new Map(),
+      refresh: false,
+      retired: true,
+    });
+    this.storage.transaction(() => {
+      this.storage.sql.prepare("DELETE FROM opcv1_delivery WHERE child_id=?")
+        .run(id);
+      this.storage.sql.prepare(
+        "DELETE FROM opcv1_delivery_revoked WHERE child_id=?",
+      ).run(id);
+    });
     const saved = this.storage.read(id);
     const previous = saved ??
       (metadata
@@ -1442,6 +2002,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     };
     this.storage.transaction(() => {
       this.invalidate(id, revision);
+      this.#images.remove(id);
       if (intent) {
         this.storage.sql.prepare(
           "UPDATE opcv1_delete_intents SET confirmed=1 WHERE session_id=? AND connection_generation=?",
@@ -1589,6 +2150,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     this.storage.sql.prepare(
       "DELETE FROM opcv1_messages WHERE session_id=? AND message_id=?",
     ).run(id, messageID);
+    if (!value) this.#images.remove(id, [messageID]);
     if (value) {
       const columns = [
         "session_id",
@@ -1706,7 +2268,7 @@ export class OpencodeV1DigestSink implements DigestSink {
                 : Number(row.time_completed),
             },
           },
-          row.timing_json ? JSON.parse(String(row.timing_json)) : [],
+          row.timing_json ? parseJson(String(row.timing_json)) : [],
           settled || !!row.terminal || row.time_completed != null,
         ));
       }
@@ -1832,6 +2394,7 @@ export class OpencodeV1DigestSink implements DigestSink {
     const generation = scan.scan_generation;
     const observed = scan.observed_revision;
     let raw: DigestHeader[];
+    const apiImages = new Map<string, ReturnType<typeof v1ImageFacts>>();
     let next: string | undefined;
     try {
       if (
@@ -1864,7 +2427,13 @@ export class OpencodeV1DigestSink implements DigestSink {
           snapshot.metadata.directory,
           signal,
         );
-        raw = page.items.map((message) => fromInfo(message.info, message.parts))
+        raw = page.items.map((message) => {
+          apiImages.set(
+            message.info.id,
+            v1ImageFacts(message.info, message.parts),
+          );
+          return fromInfo(message.info, message.parts);
+        })
           .sort((a, b) =>
             newest(a.time_created, a.message_id, b.time_created, b.message_id)
           );
@@ -1969,7 +2538,7 @@ export class OpencodeV1DigestSink implements DigestSink {
           this.#work?.(performance.now() - started);
           return hashes;
         });
-      });
+      }, "background");
       rows = values.map((value, i) => baseline(value, generation, hashes[i]));
     } catch (error) {
       signal.throwIfAborted();
@@ -2017,6 +2586,9 @@ export class OpencodeV1DigestSink implements DigestSink {
             oldest.time_created === job.boundary!.created &&
               oldest.message_id <= job.boundary!.messageID));
     if (bounded) next = next ?? (native ? "boundary" : "sweep");
+    const images = native
+      ? v1SqlImageFacts(native.db, id, rows.map((row) => row.message_id))
+      : apiImages;
     let delta!: DigestDelta;
     this.storage.transaction(() => {
       // Scan admission and its first baseline/checkpoint share the commit. A
@@ -2033,6 +2605,16 @@ export class OpencodeV1DigestSink implements DigestSink {
       }
       const affected = new Set<string>();
       const changes: Replacement[] = [];
+      this.#images.replace(
+        id,
+        generation,
+        rows.map((row) => ({
+          id: row.message_id,
+          seq: row.time_created,
+          created: row.time_created,
+          images: images.get(row.message_id),
+        })),
+      );
       for (const row of rows) {
         this.#replace(id, row, row.message_id, affected, changes, source);
       }
@@ -2568,11 +3150,11 @@ export class OpencodeV1DigestSink implements DigestSink {
       ? `target-tools:${next}`
       : next;
   }
-  async detail(
+  async usageDetail(
     id: string,
     turnID: string,
     signal: AbortSignal,
-  ): Promise<TurnUsageSnapshot> {
+  ): Promise<{ revision: number; value: UsageReadResult }> {
     ids.decode(id);
     let saved = this.storage.read(id);
     if (!saved) throw new Error("Session usage is unavailable");
@@ -2614,9 +3196,30 @@ export class OpencodeV1DigestSink implements DigestSink {
     }
     const metadata = saved.metadata;
     const settled = this.#turnTerminal(id, turnID);
-    const ledger = new UsageLedger(id);
+    const calls = new Map<string, UsageCallFact>();
+    const tools = new Map<
+      string,
+      Map<string, NonNullable<UsageCallFact["tools"]>[number]>
+    >();
+    function recordCall(call: UsageCallFact) {
+      const previous = calls.get(call.id);
+      // A repeated native row cannot reopen a completed observation. Tool
+      // labels belong to the same timed call, not a restarted call with its ID.
+      if (previous?.completed && !call.completed) return;
+      if (previous?.time?.start !== call.time?.start) tools.delete(call.id);
+      calls.set(call.id, call);
+    }
+    function recordTool(
+      message: string,
+      tool: NonNullable<UsageCallFact["tools"]>[number],
+    ) {
+      if (!calls.has(message)) return;
+      let items = tools.get(message);
+      if (!items) tools.set(message, items = new Map());
+      items.set(tool.id, tool);
+    }
     const detailTiming = new TurnTimingAccumulator();
-    const consume = (row: DigestHeader): UsageMessage | undefined => {
+    const consume = (row: DigestHeader): UsageCallFact | undefined => {
       row = header(row);
       if (
         row.role !== "assistant" || (row.turn_id ?? row.message_id) !== turnID
@@ -2632,14 +3235,13 @@ export class OpencodeV1DigestSink implements DigestSink {
             completed: row.time_completed ?? undefined,
           },
         },
-        row.timing_json ? JSON.parse(row.timing_json) : [],
+        row.timing_json ? parseJson(row.timing_json) : [],
         settled || !!row.terminal || row.time_completed !== null,
       );
       timing.add(evidence);
       detailTiming.add(evidence);
       return {
         id: row.message_id,
-        turnID: row.turn_id ?? row.message_id,
         model: { provider: row.provider_id, model: row.model_id },
         tokens: {
           input: row.input,
@@ -2647,7 +3249,7 @@ export class OpencodeV1DigestSink implements DigestSink {
           reasoning: row.reasoning,
           cache: { read: row.cache_read, write: row.cache_write },
         },
-        cost: row.cost,
+        ...(row.cost === null ? {} : { cost: row.cost }),
         completed: row.time_completed !== null || !!row.terminal || settled,
         timing: timing.result(),
         time: {
@@ -2671,7 +3273,7 @@ export class OpencodeV1DigestSink implements DigestSink {
         if (!rows.length) break;
         for (const row of rows) {
           const usage = consume(row);
-          if (usage) ledger.upsert(usage);
+          if (usage) recordCall(usage);
         }
         let part = "";
         while (true) {
@@ -2683,7 +3285,7 @@ export class OpencodeV1DigestSink implements DigestSink {
           );
           if (!tools.length) break;
           for (const tool of tools) {
-            ledger.tool(tool.message_id, {
+            recordTool(tool.message_id, {
               id: tool.id,
               name: tool.name,
               ...(tool.summary === null ? {} : { summary: tool.summary }),
@@ -2700,11 +3302,11 @@ export class OpencodeV1DigestSink implements DigestSink {
         const message of this.#messages.scan(id, metadata.directory, signal)
       ) {
         const usage = consume(fromInfo(message.info, message.parts));
-        if (usage) ledger.upsert(usage);
+        if (usage) recordCall(usage);
         // Only existing tool labels leave the fallback page; bodies are released.
         for (const part of usage ? message.parts : []) {
           if (part.type === "tool" && part.tool) {
-            ledger.tool(message.info.id, {
+            recordTool(message.info.id, {
               id: part.id,
               name: part.tool,
               ...(part.state?.title ? { summary: part.state.title } : {}),
@@ -2712,9 +3314,24 @@ export class OpencodeV1DigestSink implements DigestSink {
           }
         }
       }}
-    const detail = ledger.detail(turnID, saved.summary.revision);
-    detail.summary.timing = detailTiming.result();
-    return detail;
+    for (const call of calls.values()) {
+      const items = tools.get(call.id);
+      if (items) {
+        call.tools = Array.from(items.values()).sort((a, b) =>
+          a.id.localeCompare(b.id)
+        );
+      }
+    }
+    return {
+      revision: saved.summary.revision,
+      value: {
+        calls: Array.from(calls.values()).sort((a, b) =>
+          (a.time?.start ?? 0) - (b.time?.start ?? 0) ||
+          a.id.localeCompare(b.id)
+        ),
+        timing: detailTiming.result(),
+      },
+    };
   }
   close(): void {
     if (!this.#closed) {

@@ -1,7 +1,24 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ProjectSeed } from "@otk/harness";
-import type { ProjectTopology } from "@otk/protocol";
-import type { CheckoutAuthority, CheckoutRecord } from "@otk/store";
+import { parseJson } from "@otk/json";
+import {
+  type ProjectEvidence,
+  type ProjectEvidenceRequest,
+  type ProjectIdentityFact,
+  type ProjectSeed,
+  runServingTurn,
+} from "@otk/harness";
+import { basename, dirname } from "@std/path";
+import {
+  type ProjectTopology,
+  remoteProjectGroup,
+  UNKNOWN_REPOSITORY,
+} from "@otk/protocol";
+import type {
+  CheckoutAuthority,
+  CheckoutRecord,
+  CheckoutRemote,
+  CheckoutRemoteAnchor,
+} from "@otk/store";
 
 const key = (r: Pick<CheckoutRecord, "source" | "repoID" | "scope">) =>
   JSON.stringify([r.source, r.repoID, r.scope]);
@@ -17,32 +34,267 @@ const unchanged = (): IdentityChange => ({
   repos: new Set(),
   directories: new Set(),
 });
-const sameSet = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
-  a.size === b.size && [...a].every((v) => b.has(v));
+interface IdentityRecord extends CheckoutRecord {
+  /** Live coverage cannot survive restart as authority for absence. */
+  inventory: "current" | "unknown";
+}
+export const nativeProjectKey = (instance: string, id: string): string =>
+  JSON.stringify([instance, id]);
+const instanceSourcePrefix = "instance:";
+const gitSource = "otk:git-checkout";
+const gitID = (directory: string) => `git:${directory}`;
+type RemoteGroup = {
+  key: string;
+  anchor: string;
+  members: ReadonlySet<string>;
+};
+const pathOrder = (a: string, b: string) =>
+  a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
+function availability(
+  record: Pick<CheckoutRecord, "leafDirectory" | "kind" | "proven">,
+  inventory: ReadonlyMap<string, CheckoutRecord["kind"]> | undefined,
+): CheckoutRecord["availability"] {
+  if (inventory === undefined || !record.proven) return "unknown";
+  if (inventory.has(record.leafDirectory)) return "present";
+  return record.kind === "worktree" ? "removed" : "unknown";
+}
+
+type PreparationPhase =
+  | "snapshot"
+  | "authority"
+  | "native-facts"
+  | "git-evidence"
+  | "changed-records"
+  | "projection";
+type Preparation<T> = Generator<PreparationPhase, T, void>;
+const preparationRows = 128;
+export const seedPreparationBudgetMs = 4;
+export type PreparedProjectTopology = Pick<
+  ProjectIdentity,
+  | "leaf"
+  | "topology"
+  | "retired"
+  | "grouped"
+  | "successor"
+  | "separates"
+  | "compatibleRemote"
+>;
+
+export type ProjectRankEvidence = {
+  readonly directory: string;
+  readonly topology?: Pick<
+    ProjectTopology,
+    "canonicalRoot" | "nativeGroup" | "repoID"
+  >;
+  readonly grouped: boolean;
+  readonly successor?: string;
+  readonly retired: boolean;
+  readonly present: boolean;
+  readonly remote?: string | null;
+};
+function finishPreparation<T>(work: Preparation<T>): T {
+  let step = work.next();
+  while (!step.done) step = work.next();
+  return step.value;
+}
+
+const learnPlan = Symbol("project identity learn plan");
+export interface PreparedProjectIdentityLearn {
+  readonly [learnPlan]: true;
+}
+type IdentityIndex = Map<string, IdentityRecord[]>;
+type Acceptance = {
+  generation: number;
+  records: Map<string, IdentityRecord>;
+  sources: Set<string>;
+  current: Map<string, ReadonlySet<string>>;
+  authoritative: boolean;
+  remotes: Map<string, CheckoutRemote>;
+  groups: Map<string, RemoteGroup>;
+  anchors: Map<string, string>;
+  activeAnchors: Map<string, string>;
+  departures: Map<string, string>;
+  successors: Map<string, string>;
+  index: { scopes: IdentityIndex; leaves: IdentityIndex };
+  change: IdentityChange;
+  save: Parameters<NonNullable<ProjectIdentity["history"]>["save"]>;
+  repoInventories?: Map<
+    string,
+    { canonicalRoot: string; inventory: InventoryRows | undefined }
+  >;
+};
+type LearnCandidate = {
+  generation: number;
+  acceptance: Acceptance | undefined;
+};
+
+function append<K, V>(index: Map<K, V[]>, key: K, row: V): void {
+  const rows = index.get(key);
+  if (rows) rows.push(row);
+  else index.set(key, [row]);
+}
+
+type InventoryRows = NonNullable<ProjectIdentityFact["inventory"]>;
+
+/** Structural equality check for two inventory lists without allocating a Map. */
+export function sameInventoryRows(
+  a: InventoryRows,
+  b: InventoryRows,
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].directory !== b[i].directory || a[i].kind !== b[i].kind) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Longest matching root for a directory in O(path depth + historicalRoots). */
+export function longestMatchingRoot(
+  directory: string,
+  exactOnly: boolean,
+  inventory: ReadonlyMap<string, CheckoutRecord["kind"]> | undefined,
+  provenRoots: ReadonlySet<string>,
+  historicalRoots: readonly string[] | undefined,
+  canonicalRoot: string,
+): string | undefined {
+  let longest: string | undefined;
+  const consider = (root: string) => {
+    if (
+      (longest === undefined || root.length > longest.length) &&
+      (exactOnly ? root === directory : within(directory, root))
+    ) {
+      longest = root;
+    }
+  };
+  if (exactOnly) {
+    if (inventory?.has(directory)) consider(directory);
+    if (provenRoots.has(directory)) consider(directory);
+  } else {
+    const checkPrefix = (prefix: string) => {
+      if (inventory?.has(prefix)) consider(prefix);
+      if (provenRoots.has(prefix)) consider(prefix);
+    };
+    checkPrefix(directory);
+    for (let i = directory.length - 1; i >= 0; i--) {
+      if (directory[i] === "/") {
+        checkPrefix(directory.slice(0, i + 1));
+        checkPrefix(directory.slice(0, i));
+      }
+    }
+  }
+  for (const root of historicalRoots ?? []) consider(root);
+  if (canonicalRoot) consider(canonicalRoot);
+  return longest;
+}
+
+function hasAcceptanceEffect(
+  candidate: Acceptance,
+  current: {
+    authoritative: boolean;
+    sources: ReadonlySet<string>;
+  },
+): boolean {
+  const { repos, directories } = candidate.change;
+  if (repos.size > 0 || directories.size > 0) return true;
+  const [changed, authority, remotes, anchors, departures] = candidate.save;
+  if (
+    changed.length > 0 || (remotes?.length ?? 0) > 0 ||
+    (anchors?.length ?? 0) > 0 || departures !== undefined
+  ) return true;
+  if (candidate.authoritative !== current.authoritative) return true;
+  if (authority && authority.scopes.length > 0) return true;
+  if (candidate.sources.size !== current.sources.size) return true;
+  for (const source of candidate.sources) {
+    if (!current.sources.has(source)) return true;
+  }
+  return false;
+}
+
+type RepoBatchState = {
+  same: string[];
+  canonicalRoot: string;
+  hasInventory: boolean;
+  inventory: ReadonlyMap<string, CheckoutRecord["kind"]> | undefined;
+  lastRawInventory: InventoryRows | undefined;
+  leafKinds: Map<
+    string,
+    { k: string; kind: CheckoutRecord["kind"]; seq: number; locked: boolean }
+  >;
+  inventoryKinds: Map<string, { kind: CheckoutRecord["kind"]; seq: number }>;
+  provenRoots: Set<string>;
+  seq: number;
+  recordSeq: Map<string, number>;
+  dirty: boolean;
+};
+
+function* sameSet(
+  a: ReadonlySet<string>,
+  b: ReadonlySet<string>,
+  phase: PreparationPhase,
+): Preparation<boolean> {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const value of a) {
+    yield phase;
+    if (!b.has(value)) return false;
+  }
+  return true;
+}
+
 /** Sole owner of native repository membership and historical checkout boundaries. */
 export class ProjectIdentity {
   #revision = 0;
+  // Covers every accepted change, even one without an observable projection.
+  #generation = 0;
   get revision(): number {
     return this.#revision;
   }
-  #records = new Map<string, CheckoutRecord>();
-  #scopes = new Map<string, CheckoutRecord[]>();
-  #leaves = new Map<string, CheckoutRecord[]>();
+  #records = new Map<string, IdentityRecord>();
+  #scopes = new Map<string, IdentityRecord[]>();
+  #leaves = new Map<string, IdentityRecord[]>();
   #sources = new Set<string>();
   #current = new Map<string, ReadonlySet<string>>();
   #authoritative = false;
+  #remotes = new Map<string, CheckoutRemote>();
+  #anchors = new Map<string, string>();
+  #groups = new Map<string, RemoteGroup>();
+  #activeAnchors = new Map<string, string>();
+  #departures = new Map<string, string>();
+  #successors = new Map<string, string>();
+  #listeners = new Set<(directories: ReadonlySet<string>) => void>();
+  #pendingChanges?: Set<string>;
+  #preparedLearn = new WeakMap<PreparedProjectIdentityLearn, LearnCandidate>();
+  #repoInventories = new Map<
+    string,
+    { canonicalRoot: string; inventory: InventoryRows | undefined }
+  >();
   constructor(
     readonly history?: {
       list(): CheckoutRecord[];
       authority?(): CheckoutAuthority | undefined;
+      remotes?(): CheckoutRemote[];
+      anchors?(): CheckoutRemoteAnchor[];
+      departures?(): CheckoutRemoteAnchor[];
       save(
         rows: readonly CheckoutRecord[],
         authority?: CheckoutAuthority,
+        remotes?: readonly CheckoutRemote[],
+        anchors?: readonly CheckoutRemoteAnchor[],
+        departures?: readonly CheckoutRemoteAnchor[],
       ): void;
     },
+    /** Only this instance can supply the unqualified, pre-registry history. */
+    readonly legacyInstance = "",
   ) {
     for (const r of history?.list() ?? []) {
-      this.#records.set(key(r), { ...r, availability: "unknown" });
+      this.#records.set(key(r), {
+        ...r,
+        availability: "unknown",
+        inventory: "unknown",
+      });
       this.#sources.add(r.source);
     }
     const authority = history?.authority?.();
@@ -55,78 +307,560 @@ export class ProjectIdentity {
       );
       this.#authoritative = true;
     }
-    this.#index();
+    this.#remotes = new Map(history?.remotes?.().map((r) => [r.repository, r]));
+    this.#anchors = new Map(
+      history?.anchors?.().map((a) => [a.remote, a.repository]),
+    );
+    const { groups, anchors } = finishPreparation(this.#prepareRemoteGroups(
+      this.#records,
+      this.#sources,
+      this.#current,
+      this.#remotes,
+    ));
+    this.#groups = groups;
+    this.#activeAnchors = anchors;
+    this.#departures = new Map(
+      history?.departures?.().map((r) => [r.repository, r.remote]),
+    );
+    this.#successors = finishPreparation(
+      this.#resolveSuccessors(this.#departures, anchors),
+    );
+    const { scopes, leaves } = finishPreparation(this.#prepareIndex(
+      this.#records,
+      this.#sources,
+      this.#current,
+    ));
+    this.#scopes = scopes;
+    this.#leaves = leaves;
+  }
+  #source(instance: string, source: string): string {
+    return instance === this.legacyInstance &&
+        !source.startsWith(instanceSourcePrefix)
+      ? source
+      : instanceSourcePrefix + nativeProjectKey(instance, source);
+  }
+  #contributor(source: string): [instance: string, native: string] {
+    if (source.startsWith(instanceSourcePrefix)) {
+      try {
+        const parts = parseJson(source.slice(instanceSourcePrefix.length));
+        if (
+          Array.isArray(parts) && parts.length === 2 &&
+          parts.every((v) => typeof v === "string")
+        ) {
+          return [parts[0], parts[1]];
+        }
+      } catch {
+        // Old sources are opaque strings, not necessarily qualified keys.
+      }
+    }
+    return [this.legacyInstance, source];
   }
   records(): CheckoutRecord[] {
     return structuredClone([...this.#records.values()]);
+  }
+  listen(listener: (directories: ReadonlySet<string>) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+  #publish(directories: ReadonlySet<string>): void {
+    if (!directories.size || !this.#listeners.size) return;
+    if (this.#pendingChanges) {
+      for (const directory of directories) this.#pendingChanges.add(directory);
+      return;
+    }
+    const pending = this.#pendingChanges = new Set(directories);
+    // Order and checkout projections consume the committed change first.
+    queueMicrotask(() => {
+      this.#pendingChanges = undefined;
+      for (const listener of this.#listeners) listener(pending);
+    });
   }
   remember(
     directory: string,
     repoID: string,
     recordedRoot?: string,
+    instance = this.legacyInstance,
   ): IdentityChange {
+    return this.finishPreparedLearn(
+      this.prepareRemember(directory, repoID, recordedRoot, instance),
+    );
+  }
+  prepareRemember(
+    directory: string,
+    repoID: string,
+    recordedRoot?: string,
+    instance = this.legacyInstance,
+  ): PreparedProjectIdentityLearn {
     const rows = [...this.#records.values()].filter((r) =>
-      this.#sources.has(r.source) && r.repoID === repoID
+      this.#sources.has(r.source) && r.repoID === repoID &&
+      this.#contributor(r.source)[0] === instance
     );
     if (!rows.length || new Set(rows.map((r) => r.source)).size !== 1) {
-      return unchanged();
+      return this.prepareCurrent();
     }
     const previous = rows.find((r) => r.scope === directory);
     if (
       previous &&
       (recordedRoot === undefined || previous.leafDirectory === recordedRoot)
-    ) return unchanged();
-    const leafDirectory = recordedRoot ?? this.leaf(directory, repoID);
+    ) return this.prepareCurrent();
+    const leafDirectory = recordedRoot ??
+      this.leaf(directory, repoID, instance);
     const known = rows.find((r) => r.leafDirectory === leafDirectory);
-    const record: CheckoutRecord = {
-      ...rows[0],
+    const { repository: _, ...base } = rows[0];
+    const record: IdentityRecord = {
+      ...base,
       scope: directory,
       leafDirectory,
       proven: recordedRoot !== undefined || known?.proven === true,
       kind: known?.kind ?? "unknown",
       availability: known?.availability ?? "unknown",
+      inventory: known?.inventory ?? "unknown",
+      ...(known?.repository ? { repository: known.repository } : {}),
     };
     const records = new Map(this.#records);
     records.set(key(record), record);
-    return this.#accept(
+    return this.#prepareCurrentAcceptance(
       records,
       this.#sources,
       this.#current,
       this.#authoritative,
     );
   }
-  learn(seeds: readonly ProjectSeed[]): IdentityChange {
-    const records = new Map(this.#records);
-    const current = new Map(this.#current);
+
+  prepareCurrent(): PreparedProjectIdentityLearn {
+    return this.#prepared(undefined);
+  }
+
+  #prepared(acceptance: Acceptance | undefined): PreparedProjectIdentityLearn {
+    const token: PreparedProjectIdentityLearn = Object.freeze({
+      [learnPlan]: true as const,
+    });
+    this.#preparedLearn.set(token, {
+      generation: this.#generation,
+      acceptance,
+    });
+    return token;
+  }
+  learn(
+    seeds: readonly ProjectSeed[],
+    instance = this.legacyInstance,
+  ): IdentityChange {
+    return this.#saveAcceptance(
+      finishPreparation(this.#prepareLearn(seeds, instance)),
+    );
+  }
+
+  /** Prepare only; seeds must remain immutable while this computation is suspended. */
+  prepareLearn(
+    seeds: readonly ProjectSeed[],
+    instance = this.legacyInstance,
+    options: {
+      signal?: AbortSignal;
+      current?: () => boolean;
+      startSlice?: () => (rows?: number) => void;
+      yieldToIO?: (phase: PreparationPhase) => Promise<void>;
+    } = {},
+  ): Promise<PreparedProjectIdentityLearn | undefined> {
+    return this.#runPreparation(this.#prepareLearn(seeds, instance), options);
+  }
+
+  /** Slice Git evidence reconciliation through the shared 4 ms serving turn. */
+  prepareEvidence(
+    facts: ProjectEvidence,
+    options: {
+      signal?: AbortSignal;
+      current?: () => boolean;
+      startSlice?: () => (rows?: number) => void;
+      yieldToIO?: (phase: PreparationPhase) => Promise<void>;
+    } = {},
+  ): Promise<PreparedProjectIdentityLearn | undefined> {
+    return this.#runPreparation(this.#prepareReconcileEvidence(facts), options);
+  }
+
+  async #runPreparation(
+    work: Preparation<Acceptance | undefined>,
+    options: {
+      signal?: AbortSignal;
+      current?: () => boolean;
+      startSlice?: () => (rows?: number) => void;
+      yieldToIO?: (phase: PreparationPhase) => Promise<void>;
+    } = {},
+  ): Promise<PreparedProjectIdentityLearn | undefined> {
+    const generation = this.#generation;
+    const current = () =>
+      !options.signal?.aborted && (options.current?.() ?? true) &&
+      generation === this.#generation;
+    while (current()) {
+      const prepareSlice = () => {
+        if (!current()) return;
+        const endSlice = options.startSlice?.();
+        const deadline = performance.now() + seedPreparationBudgetMs;
+        let phase: PreparationPhase = "snapshot";
+        let processed = 0;
+        try {
+          for (let rows = 0; rows < preparationRows; rows++) {
+            const step = work.next();
+            processed++;
+            if (step.done) {
+              const token = this.#prepared(step.value);
+              return { token };
+            }
+            phase = step.value;
+            if (performance.now() >= deadline) break;
+          }
+          return { phase };
+        } finally {
+          endSlice?.(processed);
+        }
+      };
+      const slice = await runServingTurn(prepareSlice);
+      if (!slice) return;
+      if (slice.token) return slice.token;
+      await options.yieldToIO?.(slice.phase);
+    }
+    return undefined;
+  }
+
+  isPreparedLearnCurrent(plan: PreparedProjectIdentityLearn): boolean {
+    const candidate = this.#preparedLearn.get(plan);
+    return candidate?.generation === this.#generation;
+  }
+
+  /** Direct composition uses the same candidate as the prepared path, without
+   * opening a second owner or separating its transaction from publication. */
+  finishPreparedLearn(plan: PreparedProjectIdentityLearn): IdentityChange {
+    const prepared = this.#preparedLearn.get(plan);
+    this.#preparedLearn.delete(plan);
+    return this.#saveAcceptance(prepared?.acceptance);
+  }
+
+  /** A private topology view lets dependent projections prepare without
+   * changing the acknowledged identity or starting the checkout write. */
+  previewPreparedLearn(plan: PreparedProjectIdentityLearn): {
+    readonly topology: PreparedProjectTopology;
+    readonly change: IdentityChange;
+    current(): boolean;
+    rankEvidence(): Generator<void, ProjectRankEvidence[], void>;
+  } | undefined {
+    const prepared = this.#preparedLearn.get(plan);
+    if (!prepared || prepared.generation !== this.#generation) return;
+    const candidate = prepared.acceptance;
+    const identity = candidate
+      ? new ProjectIdentity(undefined, this.legacyInstance)
+      : this;
+    if (candidate) identity.#installAcceptance(candidate);
+    return {
+      topology: {
+        leaf: (directory, repo, instance) =>
+          identity.leaf(directory, repo, instance),
+        topology: (directory) => identity.topology(directory),
+        retired: (directory) => identity.retired(directory),
+        grouped: (directory) => identity.grouped(directory),
+        successor: (directory) => identity.successor(directory),
+        separates: (directory, previousRoot) =>
+          identity.separates(directory, previousRoot),
+        compatibleRemote: (directory, previousRoot) =>
+          identity.compatibleRemote(directory, previousRoot),
+      },
+      change: candidate?.change ?? unchanged(),
+      current: () => this.isPreparedLearnCurrent(plan),
+      rankEvidence: () => identity.#prepareRankEvidence(),
+    };
+  }
+
+  /** Complete facts for the prepared identity view. An absent key provides
+   * no positive topology, retention or remote evidence. */
+  *#prepareRankEvidence(): Generator<void, ProjectRankEvidence[], void> {
+    const keys = new Set<string>();
+    for (
+      const paths of [
+        this.#leaves.keys(),
+        this.#remotes.keys(),
+        this.#successors.keys(),
+      ]
+    ) {
+      for (const path of paths) {
+        keys.add(path);
+        yield;
+      }
+    }
+    const facts: ProjectRankEvidence[] = [];
+    for (const directory of keys) {
+      const work = this.#prepareTopology(directory);
+      let step = work.next();
+      while (!step.done) {
+        yield;
+        step = work.next();
+      }
+      const topology = step.value;
+      let present = false;
+      const rows = this.#leaves.get(directory);
+      let retired = !!rows?.length;
+      for (const row of rows ?? []) {
+        if (row.availability === "present") present = true;
+        if (row.inventory !== "current" || row.availability !== "removed") {
+          retired = false;
+        }
+        yield;
+      }
+      facts.push({
+        directory,
+        topology,
+        grouped: remoteProjectGroup(topology) !== undefined,
+        successor: this.#successors.get(directory),
+        retired,
+        present,
+        remote: this.#remotes.get(directory)?.remote,
+      });
+      yield;
+    }
+    return facts;
+  }
+
+  *#isUnchangedLearn(
+    seeds: readonly ProjectSeed[],
+    instance: string,
+  ): Preparation<boolean> {
+    if (!seeds.length || !this.#records.size) return false;
     const reported = new Map<string, Set<string>>();
+    const sources = new Set<string>();
+    const verifiedInventories = new Map<
+      string,
+      Set<InventoryRows | undefined>
+    >();
     for (const seed of seeds) {
+      yield "snapshot";
+      if (seed.topology === null && !seed.identities) return false;
+      if (!seed.identities && seed.topology) return false;
       for (const fact of seed.identities ?? []) {
-        const scope = JSON.stringify([fact.source, seed.directory]);
+        if (fact.repository || fact.historicalRoots?.length) return false;
+        const source = this.#source(instance, fact.source);
+        sources.add(source);
+        const scopeKey = nativeProjectKey(source, seed.directory);
+        let owners = reported.get(scopeKey);
+        if (!owners) reported.set(scopeKey, owners = new Set());
+        owners.add(fact.repoID);
+        const existing = this.#records.get(
+          key({ source, repoID: fact.repoID, scope: seed.directory }),
+        );
+        if (!existing) return false;
+        const repoKey = nativeProjectKey(source, fact.repoID);
+        const repoMeta = this.#repoInventories.get(repoKey);
+        if (!repoMeta) return false;
+        const canonicalRoot = fact.canonicalRoot ?? repoMeta.canonicalRoot;
+        if (
+          canonicalRoot !== repoMeta.canonicalRoot ||
+          existing.canonicalRoot !== canonicalRoot
+        ) return false;
+        if (
+          fact.recordedRoot !== undefined && fact.recordedRoot !== null &&
+          existing.leafDirectory !== fact.recordedRoot
+        ) return false;
+        if (fact.recordedRoot === null && existing.proven) return false;
+        const expectInv = fact.inventory === undefined ? "unknown" : "current";
+        if (existing.inventory !== expectInv) return false;
+        let seenInv = verifiedInventories.get(repoKey);
+        if (!seenInv?.has(fact.inventory)) {
+          const sameInv = fact.inventory === repoMeta.inventory ||
+            (fact.inventory !== undefined && repoMeta.inventory !== undefined &&
+              sameInventoryRows(fact.inventory, repoMeta.inventory));
+          if (!sameInv) return false;
+          if (!seenInv) verifiedInventories.set(repoKey, seenInv = new Set());
+          seenInv.add(fact.inventory);
+        }
+      }
+    }
+    if (reported.size > 0 && !this.#authoritative) return false;
+    for (const source of sources) {
+      if (!this.#sources.has(source)) return false;
+    }
+    if (sources.size > 0) {
+      for (const source of this.#sources) {
+        if (
+          source !== gitSource && this.#contributor(source)[0] === instance &&
+          !sources.has(source)
+        ) return false;
+      }
+    }
+    for (const [scopeKey, owners] of reported) {
+      const existing = this.#current.get(scopeKey);
+      if (!existing || existing.size !== owners.size) return false;
+      for (const owner of owners) {
+        if (!existing.has(owner)) return false;
+      }
+    }
+    return true;
+  }
+
+  *#prepareLearn(
+    seeds: readonly ProjectSeed[],
+    instance: string,
+  ): Preparation<Acceptance | undefined> {
+    if (yield* this.#isUnchangedLearn(seeds, instance)) return undefined;
+    const records = new Map<string, IdentityRecord>();
+    const current = new Map<string, ReadonlySet<string>>();
+    const repositories = new Map<string, string[]>();
+    const scopes = new Map<string, string[]>();
+    const nativeScopes = new Set<string>();
+    const injected = this.#source(instance, "injected");
+    const contributors = new Map<string, string>();
+    const contributor = (source: string) => {
+      let owner = contributors.get(source);
+      if (owner === undefined) {
+        owner = this.#contributor(source)[0];
+        contributors.set(source, owner);
+      }
+      return owner;
+    };
+    const sourceRepo = (source: string, repoID: string) =>
+      nativeProjectKey(source, repoID);
+    const index = (k: string, r: IdentityRecord) => {
+      append(repositories, sourceRepo(r.source, r.repoID), k);
+      if (contributor(r.source) === instance) {
+        append(scopes, r.scope, k);
+        if (r.source !== injected) nativeScopes.add(r.scope);
+      }
+    };
+    for (const [k, row] of this.#records) {
+      records.set(k, row);
+      index(k, row);
+      yield "snapshot";
+    }
+    for (const [scope, owners] of this.#current) {
+      current.set(scope, owners);
+      yield "snapshot";
+    }
+    const reported = new Map<string, Set<string>>();
+    const sources = new Set<string>();
+    for (const seed of seeds) {
+      yield "authority";
+      for (const fact of seed.identities ?? []) {
+        const source = this.#source(instance, fact.source);
+        sources.add(source);
+        const scope = nativeProjectKey(source, seed.directory);
         const owners = reported.get(scope) ?? new Set<string>();
         owners.add(fact.repoID);
         reported.set(scope, owners);
+        yield "authority";
       }
     }
     // A positive grouped native population can prove an ownership revision.
     // Mere inventory disappearance cannot: empty/unavailable facts retain history.
-    for (const [scope, owners] of reported) current.set(scope, owners);
-    const sources = new Set(
-      seeds.flatMap((seed) =>
-        seed.identities?.map((fact) => fact.source) ?? []
-      ),
-    );
-    const selected = sources.size ? sources : new Set(this.#sources);
-    const put = (r: CheckoutRecord) => {
+    for (const [scope, owners] of reported) {
+      current.set(scope, owners);
+      yield "authority";
+    }
+    const selected = new Set<string>();
+    for (const source of this.#sources) {
+      if (
+        source === gitSource || !sources.size ||
+        contributor(source) !== instance
+      ) {
+        selected.add(source);
+      }
+      yield "authority";
+    }
+    for (const source of sources) {
+      selected.add(source);
+      yield "authority";
+    }
+    const put = (r: IdentityRecord) => {
       const k = key(r);
-      if (JSON.stringify(records.get(k)) === JSON.stringify(r)) return;
+      const before = records.get(k);
+      // Git evidence describes the leaf, not the native scope that reports it.
+      if (
+        before?.leafDirectory === r.leafDirectory &&
+        before.repository !== undefined
+      ) {
+        r = {
+          ...r,
+          repository: before.repository,
+          kind: before.kind,
+          availability: before.availability,
+          inventory: before.inventory,
+        };
+      }
+      if (JSON.stringify(before) === JSON.stringify(r)) return;
       records.set(k, r);
+      if (!before) index(k, r);
     };
+    const evidence = new Map<
+      string,
+      NonNullable<ProjectIdentityFact["repository"]>
+    >();
+    const inventoryCache = new Map<
+      InventoryRows,
+      ReadonlyMap<string, CheckoutRecord["kind"]>
+    >();
+    const repoStates = new Map<string, RepoBatchState>();
+    function* initRepoState(repoKey: string): Preparation<RepoBatchState> {
+      const existing = repoStates.get(repoKey);
+      if (existing) return existing;
+      const same = repositories.get(repoKey) ?? [];
+      const leafKinds = new Map<
+        string,
+        {
+          k: string;
+          kind: CheckoutRecord["kind"];
+          seq: number;
+          locked: boolean;
+        }
+      >();
+      const provenRoots = new Set<string>();
+      for (const k of same) {
+        const r = records.get(k)!;
+        if (!leafKinds.has(r.leafDirectory)) {
+          leafKinds.set(r.leafDirectory, {
+            k,
+            kind: r.kind,
+            seq: 0,
+            locked: r.repository !== undefined,
+          });
+        }
+        if (r.proven) provenRoots.add(r.leafDirectory);
+        yield "native-facts";
+      }
+      const state: RepoBatchState = {
+        same,
+        canonicalRoot: same.length
+          ? records.get(same[0])?.canonicalRoot ?? ""
+          : "",
+        hasInventory: false,
+        inventory: undefined,
+        lastRawInventory: undefined,
+        leafKinds,
+        inventoryKinds: new Map(),
+        provenRoots,
+        seq: 0,
+        recordSeq: new Map(),
+        dirty: false,
+      };
+      repoStates.set(repoKey, state);
+      return state;
+    }
+    function* flushRepo(state: RepoBatchState): Preparation<void> {
+      if (!state.dirty) return;
+      state.dirty = false;
+      // Canonical relocation and pruning update facts once per repo, never discard affiliation.
+      for (const k of state.same) {
+        const r = records.get(k)!;
+        const rSeq = state.recordSeq.get(k) ?? 0;
+        const invKind = state.inventoryKinds.get(r.leafDirectory);
+        const kind = invKind && invKind.seq > rSeq ? invKind.kind : r.kind;
+        put({
+          ...r,
+          canonicalRoot: state.canonicalRoot,
+          kind,
+          inventory: state.hasInventory ? "current" : "unknown",
+          availability: availability({ ...r, kind }, state.inventory),
+        });
+        yield "native-facts";
+      }
+    }
     for (const seed of seeds) {
+      yield "native-facts";
       const facts = seed.identities ??
-        (seed.topology &&
-            ![...records.values()].some((r) =>
-              r.scope === seed.directory && r.source !== "injected"
-            )
+        (seed.topology && !nativeScopes.has(seed.directory)
           ? [{
             source: "injected",
             repoID: seed.topology.repoID,
@@ -135,157 +869,790 @@ export class ProjectIdentity {
           }]
           : []);
       for (const fact of facts) {
-        selected.add(fact.source);
-        const same = [...records.values()].filter((r) =>
-          r.source === fact.source && r.repoID === fact.repoID
-        );
-        const canonicalRoot = fact.canonicalRoot ?? same[0]?.canonicalRoot ??
-          "";
-        // Canonical relocation and pruning update facts, never discard affiliation.
-        for (const r of same) {
-          put({
-            ...r,
-            canonicalRoot,
-            availability: fact.inventory === undefined
-              ? "unknown"
-              : r.proven
-              ? fact.inventory.some((i) => i.directory === r.leafDirectory)
-                ? "present"
-                : "removed"
-              : "unknown",
-          });
+        yield "native-facts";
+        const source = this.#source(instance, fact.source);
+        selected.add(source);
+        const repoKey = sourceRepo(source, fact.repoID);
+        const state = yield* initRepoState(repoKey);
+        const factSeq = ++state.seq;
+        const canonicalRoot = fact.canonicalRoot ?? state.canonicalRoot;
+        state.canonicalRoot = canonicalRoot;
+        let inventory: ReadonlyMap<string, CheckoutRecord["kind"]> | undefined;
+        let inventoryChanged = false;
+        if (fact.inventory !== undefined) {
+          if (fact.inventory === state.lastRawInventory && state.inventory) {
+            inventory = state.inventory;
+          } else {
+            const cached = inventoryCache.get(fact.inventory);
+            if (cached) {
+              inventory = cached;
+              inventoryChanged = cached !== state.inventory;
+            } else if (
+              state.lastRawInventory && state.inventory &&
+              sameInventoryRows(fact.inventory, state.lastRawInventory)
+            ) {
+              inventory = state.inventory;
+              inventoryCache.set(fact.inventory, inventory);
+            } else {
+              const built = new Map<string, CheckoutRecord["kind"]>();
+              for (const row of fact.inventory) {
+                // Match Array.find: the first kind for a directory wins.
+                if (!built.has(row.directory)) {
+                  built.set(row.directory, row.kind);
+                }
+                yield "native-facts";
+              }
+              inventory = built;
+              inventoryCache.set(fact.inventory, built);
+              inventoryChanged = true;
+            }
+          }
         }
-        const previous = records.get(
-          key({
-            source: fact.source,
-            repoID: fact.repoID,
-            scope: seed.directory,
-          }),
-        );
-        const roots = [
-          ...fact.inventory?.map((r) => r.directory) ?? [],
-          ...fact.historicalRoots ?? [],
-          ...same.filter((r) => r.proven).map((r) => r.leafDirectory),
-          ...(canonicalRoot ? [canonicalRoot] : []),
-        ];
-        const root = fact.recordedRoot ??
-          (previous?.proven ? previous.leafDirectory : undefined) ??
-          roots.filter((r) =>
-            fact.recordedRoot === null
-              ? r === seed.directory
-              : within(seed.directory, r)
-          ).sort((a, b) => b.length - a.length)[0];
+        const recordKey = key({
+          source,
+          repoID: fact.repoID,
+          scope: seed.directory,
+        });
+        const previous = records.get(recordKey);
+        const recorded = fact.recordedRoot ??
+          (previous?.proven ? previous.leafDirectory : undefined);
+        const longest = recorded === undefined
+          ? longestMatchingRoot(
+            seed.directory,
+            fact.recordedRoot === null,
+            inventory,
+            state.provenRoots,
+            fact.historicalRoots,
+            canonicalRoot,
+          )
+          : undefined;
+        const root = recorded ?? longest ??
+          ((fact.repository?.evidence === "worktree-metadata" ||
+              fact.repository?.evidence === "name") &&
+              within(seed.directory, fact.repository.checkout)
+            ? fact.repository.checkout
+            : undefined);
         const leafDirectory = root ?? seed.directory;
-        const registered = fact.inventory?.find((r) =>
-          r.directory === leafDirectory
-        );
         const proven = root !== undefined;
+        // Old kind is read from the original same-repo snapshot, in insertion order.
+        const firstEntry = state.leafKinds.get(leafDirectory);
+        const prevInv = firstEntry && !firstEntry.locked
+          ? state.inventoryKinds.get(leafDirectory)
+          : undefined;
+        const previousKind = firstEntry
+          ? (prevInv && prevInv.seq > firstEntry.seq
+            ? prevInv.kind
+            : firstEntry.kind)
+          : undefined;
+        const kind = inventory?.get(leafDirectory) ??
+          previousKind ??
+          (leafDirectory === canonicalRoot ? "checkout" : "unknown");
+        if (
+          inventory !== undefined && (inventoryChanged || !state.hasInventory)
+        ) {
+          for (const [dir, invKind] of inventory) {
+            state.inventoryKinds.set(dir, { kind: invKind, seq: factSeq });
+          }
+        }
+        state.hasInventory = fact.inventory !== undefined;
+        state.inventory = inventory;
+        state.lastRawInventory = fact.inventory;
+        state.dirty = true;
+        const beforeLeaf = previous?.leafDirectory;
+        const beforeProven = previous?.proven;
         put({
-          source: fact.source,
+          source,
           repoID: fact.repoID,
           scope: seed.directory,
           canonicalRoot,
           leafDirectory,
           proven,
-          kind: registered?.kind ??
-            (leafDirectory === canonicalRoot
-              ? "checkout"
-              : previous?.kind ?? "unknown"),
-          availability: fact.inventory === undefined || !proven
-            ? "unknown"
-            : registered
-            ? "present"
-            : "removed",
+          kind,
+          inventory: fact.inventory === undefined ? "unknown" : "current",
+          availability: availability(
+            { leafDirectory, kind, proven },
+            inventory,
+          ),
         });
+        if (!state.same.length) {
+          state.same = repositories.get(repoKey) ?? state.same;
+        }
+        const stored = records.get(recordKey)!;
+        state.recordSeq.set(recordKey, factSeq);
+        if (beforeLeaf !== undefined && beforeLeaf !== stored.leafDirectory) {
+          if (state.leafKinds.get(beforeLeaf)?.k === recordKey) {
+            state.leafKinds.delete(beforeLeaf);
+            for (const other of state.same) {
+              const row = records.get(other)!;
+              if (row.leafDirectory === beforeLeaf) {
+                state.leafKinds.set(beforeLeaf, {
+                  k: other,
+                  kind: row.kind,
+                  seq: state.recordSeq.get(other) ?? 0,
+                  locked: row.repository !== undefined,
+                });
+                break;
+              }
+            }
+          }
+          if (beforeProven) {
+            let stillProven = false;
+            for (const other of state.same) {
+              const row = records.get(other)!;
+              if (row.proven && row.leafDirectory === beforeLeaf) {
+                stillProven = true;
+                break;
+              }
+            }
+            if (!stillProven) state.provenRoots.delete(beforeLeaf);
+          }
+        }
+        const leafSlot = state.leafKinds.get(stored.leafDirectory);
+        if (!leafSlot || leafSlot.k === recordKey) {
+          state.leafKinds.set(stored.leafDirectory, {
+            k: recordKey,
+            kind: stored.kind,
+            seq: factSeq,
+            locked: stored.repository !== undefined,
+          });
+        }
+        if (stored.proven) state.provenRoots.add(stored.leafDirectory);
+        if (fact.repository?.checkout === leafDirectory) {
+          evidence.set(leafDirectory, fact.repository);
+        }
       }
       // Legacy null means loss of inventory, not loss of a durable native edge.
       if (seed.topology === null && !seed.identities) {
-        for (const r of records.values()) {
-          if (r.scope === seed.directory) {
-            put({ ...r, availability: "removed" });
+        const scopeKeys = scopes.get(seed.directory) ?? [];
+        for (const k of scopeKeys) {
+          const r = records.get(k)!;
+          const repoState = repoStates.get(sourceRepo(r.source, r.repoID));
+          if (repoState?.dirty) yield* flushRepo(repoState);
+        }
+        for (const k of scopeKeys) {
+          const r = records.get(k)!;
+          put({
+            ...r,
+            availability: "unknown",
+            inventory: "unknown",
+          });
+          const repoState = repoStates.get(sourceRepo(r.source, r.repoID));
+          if (repoState) {
+            repoState.recordSeq.set(k, ++repoState.seq);
           }
+          yield "native-facts";
         }
       }
     }
-    return this.#accept(
+    for (const state of repoStates.values()) {
+      yield* flushRepo(state);
+    }
+    const repoInventories = new Map<
+      string,
+      { canonicalRoot: string; inventory: InventoryRows | undefined }
+    >();
+    for (const [repoKey, state] of repoStates) {
+      repoInventories.set(repoKey, {
+        canonicalRoot: state.canonicalRoot,
+        inventory: state.lastRawInventory,
+      });
+    }
+    const owner = (r: IdentityRecord) =>
+      r.source !== gitSource && contributor(r.source) === instance;
+    const remotes = yield* this.#prepareEvidence(records, evidence, owner);
+    return yield* this.#prepareAcceptance(
       records,
       selected,
       current,
       this.#authoritative || reported.size > 0,
+      remotes,
+      repoInventories,
     );
   }
-  #accept(
-    records: Map<string, CheckoutRecord>,
-    sources: ReadonlySet<string>,
-    current: Map<string, ReadonlySet<string>>,
-    authoritative: boolean,
+  evidenceRequest(
+    directory: string,
+    roster: readonly string[],
+  ): ProjectEvidenceRequest {
+    const rows = this.#leaves.get(directory) ?? this.#scopes.get(directory) ??
+      [];
+    const canonicals = new Set(
+      rows.flatMap((r) =>
+        r.source !== gitSource && r.canonicalRoot ? [r.canonicalRoot] : []
+      ),
+    );
+    const candidates = new Set([
+      ...canonicals,
+      ...rows.flatMap((r) =>
+        r.repository && r.repository !== UNKNOWN_REPOSITORY
+          ? [r.repository]
+          : []
+      ),
+      ...roster.filter((root) =>
+        dirname(root) === dirname(directory) &&
+        basename(directory).startsWith(basename(root) + ".")
+      ),
+    ]);
+    candidates.delete(directory);
+    return {
+      directory,
+      candidates: [...candidates],
+      canonical: canonicals.size === 1 && rows.some((r) => !r.proven)
+        ? [...canonicals][0]
+        : undefined,
+    };
+  }
+  /** Git observations name checkouts, not native session owners. */
+  reconcileEvidence(
+    facts: ProjectEvidence,
   ): IdentityChange {
-    const repos = new Set<string>(), directories = new Set<string>();
-    const changed = [...records].filter(([k, r]) =>
-      JSON.stringify(this.#records.get(k)) !== JSON.stringify(r)
+    return this.finishPreparedLearn(this.prepareReconcileEvidence(facts));
+  }
+  prepareReconcileEvidence(
+    facts: ProjectEvidence,
+  ): PreparedProjectIdentityLearn {
+    return this.#prepared(
+      finishPreparation(this.#prepareReconcileEvidence(facts)),
     );
-    const sourceChanged = !sameSet(this.#sources, sources);
-    const scopeChanges = [...current].filter(([scope, owners]) =>
-      !this.#current.has(scope) || !sameSet(this.#current.get(scope)!, owners)
-    );
-    const affectedScopes = new Set(scopeChanges.map(([scope]) => scope));
-    const affectedRecords = new Set(changed.map(([k]) => k));
-    for (const r of [...this.#records.values(), ...records.values()]) {
-      if (
-        !sourceChanged && !affectedRecords.has(key(r)) &&
-        !affectedScopes.has(JSON.stringify([r.source, r.scope]))
-      ) continue;
-      repos.add(r.repoID);
-      for (const directory of [r.scope, r.leafDirectory, r.canonicalRoot]) {
-        if (directory) directories.add(directory);
+  }
+  *#prepareReconcileEvidence(
+    { directory, repository }: ProjectEvidence,
+  ): Preparation<Acceptance | undefined> {
+    if (repository === undefined) return undefined;
+    if (repository === null) {
+      const previous = this.#remotes.get(directory);
+      if (!previous || previous.remote === null) return undefined;
+      const records = new Map<string, IdentityRecord>();
+      for (const [k, row] of this.#records) {
+        records.set(k, row);
+        yield "snapshot";
+      }
+      const sources = new Set(this.#sources);
+      const remotes = new Map<string, CheckoutRemote>();
+      for (const [k, row] of this.#remotes) {
+        remotes.set(k, row);
+        yield "git-evidence";
+      }
+      remotes.set(directory, {
+        repository: directory,
+        remote: null,
+        firstSeen: previous.firstSeen,
+        readAt: Date.now(),
+      });
+      return yield* this.#prepareAcceptance(
+        records,
+        sources,
+        this.#current,
+        this.#authoritative,
+        remotes,
+      );
+    }
+    const records = new Map<string, IdentityRecord>();
+    for (const [k, row] of this.#records) {
+      records.set(k, row);
+      yield "snapshot";
+    }
+    const sources = new Set(this.#sources);
+    const current = (r: IdentityRecord) => {
+      const owners = this.#current.get(nativeProjectKey(r.source, r.scope));
+      return sources.has(r.source) && (!owners || owners.has(r.repoID));
+    };
+    const { checkout } = repository;
+    if (repository.present) {
+      let hasCheckout = false;
+      for (const r of records.values()) {
+        yield "git-evidence";
+        if (current(r) && r.leafDirectory === checkout) {
+          hasCheckout = true;
+          break;
+        }
+      }
+      if (!hasCheckout) {
+        const record: IdentityRecord = {
+          source: gitSource,
+          repoID: gitID(checkout),
+          scope: checkout,
+          canonicalRoot: checkout,
+          leafDirectory: checkout,
+          kind: "checkout",
+          availability: "present",
+          proven: true,
+          inventory: "current",
+        };
+        sources.add(gitSource);
+        records.set(key(record), record);
       }
     }
     if (
-      !changed.length && !scopeChanges.length && !sourceChanged &&
-      authoritative === this.#authoritative
-    ) return unchanged();
-    this.history?.save(
-      changed.map(([, row]) => row),
-      authoritative
-        ? {
-          sources: [...sources],
-          scopes: scopeChanges.map(([k, owners]) => {
-            const [source, scope] = JSON.parse(k);
-            return { source, scope, owners: [...owners] };
-          }),
+      checkout !== directory && (repository.evidence === "worktree-metadata" ||
+        repository.evidence === "name")
+    ) {
+      for (const [k, r] of records) {
+        yield "git-evidence";
+        if (current(r) && !r.proven && r.scope === directory) {
+          records.set(k, { ...r, leafDirectory: checkout, proven: true });
         }
-        : undefined,
-    );
-    this.#records = records;
-    this.#sources = new Set(sources);
-    this.#current = current;
-    this.#authoritative = authoritative;
-    this.#revision++;
-    this.#index();
-    return { repos, directories };
-  }
-  #index(): void {
-    this.#scopes.clear();
-    this.#leaves.clear();
-    for (const r of this.#records.values()) {
-      if (!this.#sources.has(r.source)) continue;
-      const owners = this.#current.get(JSON.stringify([r.source, r.scope]));
-      if (owners && !owners.has(r.repoID)) continue;
-      for (
-        const [map, id] of [[this.#scopes, r.scope], [
-          this.#leaves,
-          r.leafDirectory,
-        ]] as const
-      ) {
-        const rows = map.get(id) ?? [];
-        rows.push(r);
-        map.set(id, rows);
       }
     }
+    const remotes = yield* this.#prepareEvidence(
+      records,
+      new Map([[checkout, repository]]),
+      current,
+    );
+    return yield* this.#prepareAcceptance(
+      records,
+      sources,
+      this.#current,
+      this.#authoritative,
+      remotes,
+    );
   }
-  leaf(directory: string, repoID?: string): string {
+  *#prepareEvidence(
+    records: Map<string, IdentityRecord>,
+    evidence: ReadonlyMap<
+      string,
+      NonNullable<ProjectIdentityFact["repository"]>
+    >,
+    accept: (row: IdentityRecord) => boolean,
+  ): Preparation<Map<string, CheckoutRemote>> {
+    if (!evidence.size) return this.#remotes;
+    const leaves: IdentityIndex = new Map();
+    // For each potential root, retain its one witness leaf, or null if several
+    // different leaves claim it. This preserves the distinct-leaf test below.
+    const witnesses = new Map<string, string | null>();
+    for (const r of records.values()) {
+      yield "git-evidence";
+      if (!accept(r)) continue;
+      if (evidence.has(r.leafDirectory)) append(leaves, r.leafDirectory, r);
+      for (const root of [r.canonicalRoot, r.repository]) {
+        if (root === undefined || !evidence.has(root)) continue;
+        const before = witnesses.get(root);
+        if (before === undefined) witnesses.set(root, r.leafDirectory);
+        else if (before !== r.leafDirectory) witnesses.set(root, null);
+      }
+    }
+    for (const fact of evidence.values()) {
+      const { checkout } = fact;
+      const own = leaves.get(checkout) ?? [];
+      const witness = witnesses.get(checkout);
+      const repository = yield* recordedRepository(
+        own,
+        witness !== undefined && witness !== checkout,
+        fact,
+      );
+      for (const r of own) {
+        const next: IdentityRecord = {
+          ...r,
+          repository,
+          kind: repository === UNKNOWN_REPOSITORY
+            ? r.kind
+            : repository === checkout
+            ? "checkout"
+            : "worktree",
+          availability: fact.present ? "present" : "removed",
+          inventory: "current",
+        };
+        if (JSON.stringify(r) !== JSON.stringify(next)) {
+          records.set(key(r), next);
+        }
+        yield "git-evidence";
+      }
+      yield "git-evidence";
+    }
+    const remotes = new Map<string, CheckoutRemote>();
+    for (const [root, remote] of this.#remotes) {
+      remotes.set(root, remote);
+      yield "git-evidence";
+    }
+    const now = Date.now();
+    for (const { present, root, remote } of evidence.values()) {
+      yield "git-evidence";
+      if (!present || !root || remote === undefined) continue;
+      const previous = remotes.get(root);
+      if (
+        previous && previous.remote === (remote?.key ?? null) &&
+        previous.owner === remote?.owner
+      ) continue;
+      remotes.set(root, {
+        repository: root,
+        remote: remote?.key ?? null,
+        ...(remote?.owner ? { owner: remote.owner } : {}),
+        firstSeen: previous?.firstSeen ?? now,
+        readAt: now,
+      });
+    }
+    return remotes;
+  }
+  #prepareCurrentAcceptance(
+    records: Map<string, IdentityRecord>,
+    sources: Set<string>,
+    current: Map<string, ReadonlySet<string>>,
+    authoritative: boolean,
+    remotes = this.#remotes,
+  ): PreparedProjectIdentityLearn {
+    return this.#prepared(finishPreparation(this.#prepareAcceptance(
+      records,
+      sources,
+      current,
+      authoritative,
+      remotes,
+    )));
+  }
+
+  *#prepareAcceptance(
+    records: Map<string, IdentityRecord>,
+    sources: Set<string>,
+    current: Map<string, ReadonlySet<string>>,
+    authoritative: boolean,
+    remotes: Map<string, CheckoutRemote>,
+    repoInventories?: Map<
+      string,
+      { canonicalRoot: string; inventory: InventoryRows | undefined }
+    >,
+  ): Preparation<Acceptance | undefined> {
+    const generation = this.#generation;
+    const repos = new Set<string>(), directories = new Set<string>();
+    const changed: IdentityRecord[] = [];
+    const affectedRecords = new Set<string>();
+    for (const [k, row] of records) {
+      const before = this.#records.get(k);
+      if (before !== row && JSON.stringify(before) !== JSON.stringify(row)) {
+        changed.push(row);
+        affectedRecords.add(k);
+      }
+      yield "changed-records";
+    }
+    const sourceChanged =
+      !(yield* sameSet(this.#sources, sources, "changed-records"));
+    const affectedScopes = new Set<string>();
+    const scopeChanges: CheckoutAuthority["scopes"][number][] = [];
+    for (const [k, owners] of current) {
+      yield "changed-records";
+      const before = this.#current.get(k);
+      if (before && (yield* sameSet(before, owners, "changed-records"))) {
+        continue;
+      }
+      affectedScopes.add(k);
+      const [source, scope] = parseJson<[source: string, scope: string]>(k);
+      const ownerIDs: string[] = [];
+      for (const id of owners) {
+        ownerIDs.push(id);
+        yield "changed-records";
+      }
+      scopeChanges.push({ source, scope, owners: ownerIDs });
+    }
+    const remoteUpdates: CheckoutRemote[] = [];
+    for (const remote of remotes.values()) {
+      const before = this.#remotes.get(remote.repository);
+      if (
+        !before || before.remote !== remote.remote ||
+        before.owner !== remote.owner || before.readAt !== remote.readAt
+      ) {
+        remoteUpdates.push(remote);
+      }
+      yield "changed-records";
+    }
+    if (
+      !changed.length && !scopeChanges.length && !sourceChanged &&
+      authoritative === this.#authoritative && !remoteUpdates.length
+    ) return undefined;
+    const { groups, anchors: activeAnchors } = yield* this.#prepareRemoteGroups(
+      records,
+      sources,
+      current,
+      remotes,
+    );
+    const departures = new Map<string, string>();
+    for (const [repository, remote] of this.#departures) {
+      departures.set(repository, remote);
+      yield "projection";
+    }
+    for (const [remote, previous] of this.#activeAnchors) {
+      const anchor = activeAnchors.get(remote);
+      if (anchor && anchor !== previous) departures.set(previous, remote);
+      yield "projection";
+    }
+    for (const [repository, remote] of departures) {
+      if (activeAnchors.get(remote) === repository) {
+        departures.delete(repository);
+      }
+      yield "projection";
+    }
+    const successors = yield* this.#resolveSuccessors(
+      departures,
+      activeAnchors,
+    );
+    const targetChanges = new Set<string>();
+    for (const repository of successors.keys()) {
+      if (successors.get(repository) !== this.#successors.get(repository)) {
+        targetChanges.add(repository);
+      }
+      yield "projection";
+    }
+    for (const repository of this.#successors.keys()) {
+      if (!successors.has(repository)) targetChanges.add(repository);
+      yield "projection";
+    }
+    const sameGroups = new Map<RemoteGroup, boolean>();
+    for (const [repository, group] of this.#groups) {
+      yield "projection";
+      const next = groups.get(repository);
+      if (!next || next.key !== group.key || next.anchor !== group.anchor) {
+        targetChanges.add(repository);
+        continue;
+      }
+      // Every member shares the same RemoteGroup object. Compare a matching
+      // remote's membership only once, even for a group of thousands.
+      let same = sameGroups.get(group);
+      if (same === undefined) {
+        same = yield* sameSet(next.members, group.members, "projection");
+        sameGroups.set(group, same);
+      }
+      if (!same) targetChanges.add(repository);
+    }
+    for (const repository of groups.keys()) {
+      if (!this.#groups.has(repository)) targetChanges.add(repository);
+      yield "projection";
+    }
+    for (const remote of remoteUpdates) {
+      const previous = this.#remotes.get(remote.repository);
+      if (
+        previous?.remote !== remote.remote || previous?.owner !== remote.owner
+      ) {
+        targetChanges.add(remote.repository);
+      }
+      yield "projection";
+    }
+    const anchors = new Map<string, string>();
+    for (const [remote, repository] of this.#anchors) {
+      anchors.set(remote, repository);
+      yield "projection";
+    }
+    const anchorUpdates: CheckoutRemoteAnchor[] = [];
+    for (const [remote, repository] of activeAnchors) {
+      if (anchors.get(remote) !== repository) {
+        anchorUpdates.push({ remote, repository });
+        anchors.set(remote, repository);
+      }
+      yield "projection";
+    }
+    for (const directory of targetChanges) {
+      directories.add(directory);
+      yield "projection";
+    }
+    for (const rows of [this.#records, records]) {
+      for (const [k, r] of rows) {
+        yield "projection";
+        if (
+          !sourceChanged && !affectedRecords.has(k) &&
+          !(r.repository && targetChanges.has(r.repository)) &&
+          !affectedScopes.has(nativeProjectKey(r.source, r.scope))
+        ) continue;
+        repos.add(nativeProjectKey(this.#contributor(r.source)[0], r.repoID));
+        for (const directory of [r.scope, r.leafDirectory, r.canonicalRoot]) {
+          if (directory) directories.add(directory);
+        }
+      }
+    }
+    let departuresChanged = departures.size !== this.#departures.size;
+    const departureRows: CheckoutRemoteAnchor[] = [];
+    for (const [repository, remote] of departures) {
+      departuresChanged ||= this.#departures.get(repository) !== remote;
+      departureRows.push({ repository, remote });
+      yield "projection";
+    }
+    const authoritySources: string[] = [];
+    if (authoritative) {
+      for (const source of sources) {
+        authoritySources.push(source);
+        yield "projection";
+      }
+    }
+    const index = repos.size || directories.size
+      ? yield* this.#prepareIndex(records, sources, current)
+      : { scopes: this.#scopes, leaves: this.#leaves };
+    return {
+      generation,
+      records,
+      sources,
+      current,
+      authoritative,
+      remotes,
+      groups,
+      anchors,
+      activeAnchors,
+      departures,
+      successors,
+      index,
+      change: { repos, directories },
+      save: [
+        changed,
+        authoritative
+          ? { sources: authoritySources, scopes: scopeChanges }
+          : undefined,
+        remoteUpdates,
+        anchorUpdates,
+        departuresChanged ? departureRows : undefined,
+      ],
+      ...(repoInventories ? { repoInventories } : {}),
+    };
+  }
+
+  #saveAcceptance(candidate: Acceptance | undefined): IdentityChange {
+    if (!candidate || candidate.generation !== this.#generation) {
+      return unchanged();
+    }
+    if (
+      !hasAcceptanceEffect(candidate, {
+        authoritative: this.#authoritative,
+        sources: this.#sources,
+      })
+    ) {
+      return unchanged();
+    }
+    this.history?.save(...candidate.save);
+    return this.#publishAcceptance(candidate);
+  }
+
+  #publishAcceptance(candidate: Acceptance): IdentityChange {
+    if (candidate.generation !== this.#generation) return unchanged();
+    const effect = hasAcceptanceEffect(candidate, {
+      authoritative: this.#authoritative,
+      sources: this.#sources,
+    });
+    if (!effect) return unchanged();
+    this.#installAcceptance(candidate);
+    const { repos, directories } = candidate.change;
+    if (!repos.size && !directories.size) return unchanged();
+    this.#revision++;
+    this.#publish(directories);
+    return candidate.change;
+  }
+
+  #installAcceptance(candidate: Acceptance): void {
+    this.#generation++;
+    this.#records = candidate.records;
+    this.#sources = candidate.sources;
+    this.#current = candidate.current;
+    this.#authoritative = candidate.authoritative;
+    this.#remotes = candidate.remotes;
+    this.#groups = candidate.groups;
+    this.#anchors = candidate.anchors;
+    this.#activeAnchors = candidate.activeAnchors;
+    this.#departures = candidate.departures;
+    this.#successors = candidate.successors;
+    this.#scopes = candidate.index.scopes;
+    this.#leaves = candidate.index.leaves;
+    if (candidate.repoInventories) {
+      for (const [repoKey, value] of candidate.repoInventories) {
+        this.#repoInventories.set(repoKey, value);
+      }
+    } else {
+      this.#repoInventories.clear();
+    }
+  }
+  *#prepareIndex(
+    records: ReadonlyMap<string, IdentityRecord>,
+    sources: ReadonlySet<string>,
+    current: ReadonlyMap<string, ReadonlySet<string>>,
+  ): Preparation<{ scopes: IdentityIndex; leaves: IdentityIndex }> {
+    const scopes: IdentityIndex = new Map(), leaves: IdentityIndex = new Map();
+    for (const r of records.values()) {
+      yield "projection";
+      if (!sources.has(r.source)) continue;
+      const owners = current.get(nativeProjectKey(r.source, r.scope));
+      if (owners && !owners.has(r.repoID)) continue;
+      append(scopes, r.scope, r);
+      append(leaves, r.leafDirectory, r);
+    }
+    return { scopes, leaves };
+  }
+  /** Remote equivalence comes only from recorded Git evidence, never native IDs. */
+  *#prepareRemoteGroups(
+    records: ReadonlyMap<string, IdentityRecord>,
+    sources: ReadonlySet<string>,
+    current: ReadonlyMap<string, ReadonlySet<string>>,
+    remotes: ReadonlyMap<string, CheckoutRemote>,
+  ): Preparation<
+    { groups: Map<string, RemoteGroup>; anchors: Map<string, string> }
+  > {
+    const repositories = new Map<string, Set<string>>();
+    const canonicals = new Set<string>();
+    const presence = new Map<string, boolean>();
+    for (const r of records.values()) {
+      yield "projection";
+      if (!sources.has(r.source)) continue;
+      const owners = current.get(JSON.stringify([r.source, r.scope]));
+      if (owners && !owners.has(r.repoID)) continue;
+      const root = r.repository;
+      const remote = root && remotes.get(root);
+      if (!root || !remote || !remote.remote) continue;
+      const members = repositories.get(remote.remote) ?? new Set();
+      members.add(root);
+      repositories.set(remote.remote, members);
+      if (remotes.get(r.canonicalRoot)?.remote === remote.remote) {
+        canonicals.add(r.canonicalRoot);
+      }
+      if (r.leafDirectory === root) {
+        const removed = r.inventory === "current" &&
+          r.availability === "removed";
+        presence.set(root, (presence.get(root) ?? true) && removed);
+      }
+    }
+    const groups = new Map<string, RemoteGroup>();
+    const anchors = new Map<string, string>();
+    for (const [key, members] of repositories) {
+      yield "projection";
+      const previous = this.#anchors.get(key);
+      if (members.size < 2 && !previous) continue;
+      const order = (a: string, b: string) =>
+        remotes.get(a)!.firstSeen - remotes.get(b)!.firstSeen ||
+        pathOrder(a, b);
+      let first: string | undefined, firstLive: string | undefined;
+      let canonical: string | undefined, canonicalLive: string | undefined;
+      for (const root of members) {
+        const live = presence.get(root) !== true;
+        if (first === undefined || order(root, first) < 0) first = root;
+        if (live && (firstLive === undefined || order(root, firstLive) < 0)) {
+          firstLive = root;
+        }
+        if (canonicals.has(root)) {
+          if (canonical === undefined || order(root, canonical) < 0) {
+            canonical = root;
+          }
+          if (
+            live &&
+            (canonicalLive === undefined || order(root, canonicalLive) < 0)
+          ) canonicalLive = root;
+        }
+        yield "projection";
+      }
+      const anchor = previous && members.has(previous) &&
+          (presence.get(previous) !== true || firstLive === undefined)
+        ? previous
+        : (!previous
+          ? firstLive === undefined ? canonical : canonicalLive
+          : undefined) ?? firstLive ?? first!;
+      anchors.set(key, anchor);
+      if (members.size > 1) {
+        const group = { key, anchor, members };
+        for (const repository of members) {
+          groups.set(repository, group);
+          yield "projection";
+        }
+      }
+    }
+    return { groups, anchors };
+  }
+  /** Unqualified paths use only exact, unambiguous shared checkout evidence. */
+  leaf(
+    directory: string,
+    repoID?: string,
+    instance = repoID === undefined ? undefined : this.legacyInstance,
+  ): string {
+    const relevant = (r: IdentityRecord) =>
+      instance === undefined || this.#contributor(r.source)[0] === instance;
     const rows = (this.#scopes.get(directory) ?? []).filter((r) =>
-      repoID === undefined || r.repoID === repoID
+      relevant(r) && (repoID === undefined || r.repoID === repoID)
     );
     const roots = new Set(rows.map((r) => r.leafDirectory));
     if (roots.size === 1) return [...roots][0];
@@ -293,27 +1660,148 @@ export class ProjectIdentity {
     // A live metadata scope can arrive before its grouped seed. Only this owner
     // may use native-qualified learned boundaries; clients use exact projection.
     return [...this.#records.values()].filter((r) =>
-      this.#sources.has(r.source) && r.repoID === repoID && r.proven &&
+      relevant(r) && this.#sources.has(r.source) && r.repoID === repoID &&
+      r.proven &&
       within(directory, r.leafDirectory)
     ).sort((a, b) => b.leafDirectory.length - a.leafDirectory.length)[0]
       ?.leafDirectory ?? directory;
   }
   topology(directory: string): ProjectTopology | undefined {
+    return finishPreparation(this.#prepareTopology(directory));
+  }
+
+  *#prepareTopology(
+    directory: string,
+  ): Preparation<ProjectTopology | undefined> {
     const rows = this.#leaves.get(directory) ?? [];
-    const owners = new Set(
-      rows.map((r) => JSON.stringify([r.source, r.repoID, r.canonicalRoot])),
-    );
-    if (owners.size !== 1) return;
-    const r = rows[0];
+    const repositories = new Set<string>();
+    for (const row of rows) {
+      if (row.repository !== undefined) repositories.add(row.repository);
+      yield "projection";
+    }
+    if (repositories.size === 1) {
+      // A recorded repository outranks native project claims about this path.
+      const root = [...repositories][0];
+      const owners = root === UNKNOWN_REPOSITORY
+        ? rows
+        : this.#leaves.get(root)?.length
+        ? this.#leaves.get(root)!
+        : rows;
+      let owner = owners[0];
+      for (const candidate of owners) {
+        if (this.#recordedOwnerOrder(candidate, owner) < 0) owner = candidate;
+        yield "projection";
+      }
+      const repoID = owner.canonicalRoot ? owner.repoID : gitID(root);
+      return this.#topologyFor(directory, owner, root, repoID);
+    }
+    // Independent contributors may describe the same checkout, but an
+    // ambiguous native parent is not proof to merge physical directories.
+    if (!rows.length) return;
+    const canonical = rows[0].canonicalRoot;
+    const contributors = new Map<string, string>();
+    for (const row of rows) {
+      if (row.canonicalRoot !== canonical) return;
+      const instance = this.#contributor(row.source)[0];
+      const native = nativeProjectKey(row.source, row.repoID);
+      const before = contributors.get(instance);
+      if (before && before !== native) return;
+      contributors.set(instance, native);
+      yield "projection";
+    }
+    let preferred: IdentityRecord | undefined;
+    for (const row of this.#leaves.get(canonical) ?? []) {
+      if (
+        row.canonicalRoot === canonical &&
+        (!preferred || this.#recordedOwnerOrder(row, preferred) < 0)
+      ) preferred = row;
+      yield "projection";
+    }
+    for (const row of rows) {
+      if (!preferred || this.#recordedOwnerOrder(row, preferred) < 0) {
+        preferred = row;
+      }
+      yield "projection";
+    }
+    const r = preferred!;
     if (!r.canonicalRoot) return;
+    return this.#topologyFor(directory, r, r.canonicalRoot, r.repoID);
+  }
+
+  #topologyFor(
+    directory: string,
+    owner: IdentityRecord,
+    root: string,
+    repoID: string,
+  ): ProjectTopology {
+    const group = this.#groups.get(root);
+    const parent = group?.anchor ?? root;
     return {
-      repoID: r.repoID,
-      canonicalRoot: r.canonicalRoot,
+      repoID,
+      group: group?.key ?? `repo:${repoID}`,
+      ...this.#nativeTopology(owner),
+      canonicalRoot: parent,
       leafDirectory: directory,
-      ...(directory === r.canonicalRoot
+      ...(parent === directory || parent === UNKNOWN_REPOSITORY
         ? {}
-        : { parentDirectory: r.canonicalRoot }),
+        : { parentDirectory: parent }),
     };
+  }
+
+  #recordedOwnerOrder(a: IdentityRecord, b: IdentityRecord): number {
+    return Number(a.source === gitSource) - Number(b.source === gitSource) ||
+      Number(!a.canonicalRoot) - Number(!b.canonicalRoot) ||
+      (a.repoID < b.repoID ? -1 : a.repoID > b.repoID ? 1 : 0) ||
+      this.#ownerOrder(a, b);
+  }
+  #ownerOrder(a: IdentityRecord, b: IdentityRecord): number {
+    const [left] = this.#contributor(a.source),
+      [right] = this.#contributor(b.source);
+    return Number(right === this.legacyInstance) -
+        Number(left === this.legacyInstance) ||
+      left.localeCompare(right) || a.repoID.localeCompare(b.repoID) ||
+      a.source.localeCompare(b.source);
+  }
+  #nativeTopology(row: IdentityRecord): Pick<ProjectTopology, "nativeGroup"> {
+    const [instance] = this.#contributor(row.source);
+    return instance === this.legacyInstance ? {} : {
+      nativeGroup: `instance:${nativeProjectKey(instance, row.repoID)}`,
+    };
+  }
+  owner(directory: string): string | undefined {
+    const root = this.topology(directory)?.canonicalRoot ?? directory;
+    return this.#remotes.get(root)?.owner;
+  }
+  /** A persisted remote group may have been learned before its order write. */
+  grouped(directory: string): boolean {
+    return remoteProjectGroup(this.topology(directory)) !== undefined;
+  }
+  successor(directory: string): string | undefined {
+    return this.#successors.get(directory);
+  }
+  *#resolveSuccessors(
+    departures: ReadonlyMap<string, string>,
+    anchors: ReadonlyMap<string, string>,
+  ): Preparation<Map<string, string>> {
+    const successors = new Map<string, string>();
+    for (const [repository, remote] of departures) {
+      const anchor = anchors.get(remote);
+      if (anchor && anchor !== repository) successors.set(repository, anchor);
+      yield "projection";
+    }
+    return successors;
+  }
+  /** A standalone root needs positive Git evidence to leave an existing alias. */
+  separates(directory: string, previousRoot: string): boolean {
+    return this.availability(directory) === "present" &&
+      this.#remotes.has(directory) && this.#remotes.has(previousRoot) &&
+      (this.#remotes.get(directory)!.remote === null ||
+        !this.compatibleRemote(directory, previousRoot));
+  }
+  compatibleRemote(directory: string, previousRoot: string): boolean {
+    const current = this.#remotes.get(directory),
+      previous = this.#remotes.get(previousRoot);
+    return !current || !previous || current.remote === previous.remote;
   }
   availability(directory: string): CheckoutRecord["availability"] | undefined {
     const rows = this.#leaves.get(directory);
@@ -326,18 +1814,83 @@ export class ProjectIdentity {
       : undefined;
   }
   memberships(directory: string) {
-    return (this.#leaves.get(directory) ?? []).map((r) => ({
-      source: r.source,
+    return (this.#leaves.get(directory) ?? []).filter((r) =>
+      r.source !== gitSource
+    ).map((r) => ({
+      source: this.#contributor(r.source)[1],
       repoID: r.repoID,
       directory: r.scope,
       leafDirectory: r.leafDirectory,
       availability: r.availability,
       kind: r.kind,
+      inventory: r.inventory,
     }));
   }
+  /** Unknown, stale and missing membership never prove retirement. */
+  retired(directory: string): boolean {
+    const rows = this.#leaves.get(directory);
+    return !!rows?.length &&
+      rows.every((r) =>
+        r.inventory === "current" && r.availability === "removed"
+      );
+  }
+  archived(directory: string): boolean {
+    const rows = this.#leaves.get(directory);
+    return !!rows?.length &&
+      rows.every((r) =>
+        (r.kind === "worktree" || r.repository === UNKNOWN_REPOSITORY ||
+          this.topology(directory)?.parentDirectory !== undefined &&
+            this.#groups.has(directory)) &&
+        r.inventory === "current" && r.availability === "removed"
+      );
+  }
   topologies(): ProjectTopology[] {
-    return [...this.#leaves.keys()].flatMap((directory) =>
-      this.topology(directory) ?? []
+    return [...this.topologySteps()].filter((row): row is ProjectTopology =>
+      !!row
     );
   }
+  *topologySteps(): Generator<ProjectTopology | undefined, void, void> {
+    for (const directory of this.#leaves.keys()) {
+      const work = this.#prepareTopology(directory);
+      let step = work.next();
+      while (!step.done) {
+        yield;
+        step = work.next();
+      }
+      yield step.value;
+    }
+  }
+}
+
+/**
+ * A present checkout's own Git names its repository. A removed checkout keeps
+ * its recorded repository; else retained Git registration, then OTK's stored
+ * affiliation records, then `<repo>.<name>` naming of an existing repository.
+ */
+function* recordedRepository(
+  own: readonly CheckoutRecord[],
+  hasOtherLeaf: boolean,
+  fact: NonNullable<ProjectIdentityFact["repository"]>,
+): Preparation<string> {
+  if (fact.present && fact.root) return fact.root;
+  // Null denotes conflicting claims. Do not accidentally turn it back into a
+  // sole claim when a third row repeats one of the earlier values.
+  const sole = (before: string | null | undefined, value: string) =>
+    before === undefined || before === value ? value : null;
+  let recorded: string | null | undefined, claimed: string | null | undefined;
+  for (const r of own) {
+    if (r.repository && r.repository !== UNKNOWN_REPOSITORY) {
+      recorded = sole(recorded, r.repository);
+    }
+    if (r.canonicalRoot && r.canonicalRoot !== fact.checkout) {
+      claimed = sole(claimed, r.canonicalRoot);
+    }
+    yield "git-evidence";
+  }
+  if (recorded) return recorded;
+  if (fact.evidence === "worktree-metadata" && fact.root) return fact.root;
+  if (claimed) return claimed;
+  if (hasOtherLeaf) return fact.checkout;
+  if (fact.evidence === "name" && fact.root) return fact.root;
+  return UNKNOWN_REPOSITORY;
 }

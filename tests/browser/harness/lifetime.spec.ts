@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { expect, test } from "../fixtures/evidence.ts";
 import { Controller } from "../fixtures/protocol.ts";
 import type { TestLease } from "../../support/fixture-control.ts";
+import { releasedPort } from "../../support/listener-ownership.ts";
 
 for (const remote of [false, true]) {
   test(
@@ -58,9 +59,7 @@ for (const remote of [false, true]) {
           expect(() => process.kill(pid, 0)).toThrow();
         }
         for (const port of ownership.ports) {
-          await expect(fetch(`http://127.0.0.1:${port}`, {
-            signal: AbortSignal.timeout(1000),
-          })).rejects.toThrow();
+          await releasedPort(port, controller.unit);
         }
       } finally {
         await controller.stop();

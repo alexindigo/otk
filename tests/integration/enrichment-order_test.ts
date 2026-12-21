@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
-import { opencodeV1ReadCodecs } from "@otk/harness-opencode-v1";
-import { DigestBridge } from "../../core/digest/bridge.ts";
+import { BootstrapDb, CatalogExecutor } from "@otk/harness-opencode-v1";
 import { cfg } from "../support/config.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { OpencodeTest } from "../support/opencode.ts";
@@ -13,26 +12,20 @@ const test = v1NativeTests(
   ["tests/integration/v2-transcripts_test.ts#OC2T3"],
 );
 
-test("worker-native completion clocks cross only the transient scalar read channel", async () => {
+test("native completion clocks cross only the transient scalar read channel", async function testNativeCompletionClock() {
   const fake = new FakeLlm(), oc = await OpencodeTest.start(fake);
   const settings = cfg();
-  const bridge = new DigestBridge({
-    statePath: join(oc.root, "clock-digest"),
-    provider: "opencode-v1",
-    native: {
-      ...settings,
-      harness: { ...settings.harness, url: oc.url, db: oc.db },
-    },
-    policy: { ...settings.digest, cpu: 1 },
-    reads: opencodeV1ReadCodecs,
-    publish() {},
-  });
+  settings.harness = { ...settings.harness, url: oc.url, db: oc.db };
+  const native = new BootstrapDb(oc.db);
+  let executor: CatalogExecutor | undefined;
   try {
-    bridge.scope("viewer", { sessions: [] });
-    const session = await oc.session<{ id: string }>("/session", {
-      method: "POST",
-      body: { title: "Scalar clock" },
-    });
+    const session = await oc.session<{ id: string; directory: string }>(
+      "/session",
+      {
+        method: "POST",
+        body: { title: "Scalar clock" },
+      },
+    );
     fake.queue({ chunks: ["Exact clock source"] });
     const response = await oc.request<
       {
@@ -58,15 +51,28 @@ test("worker-native completion clocks cross only the transient scalar read chann
         : []
     ).filter((n) => n > 0);
     assert(ends.length > 0);
-    await bridge.start();
-    await bridge.catalog(1, new AbortController().signal);
-    const result = await bridge.read("message.clock", {
+    executor = new CatalogExecutor(
+      settings,
+      { ...settings.digest, cpu: 1 },
+      settings.catalogs.concurrency,
+      settings.catalogs.statconcurrency,
+      function unexpectedNativeRequest() {
+        return Promise.reject(
+          new Error("A proven native clock should use SQLite"),
+        );
+      },
+      function directory() {
+        return session.directory;
+      },
+      native.messageClock.bind(native),
+    );
+    const result = await executor.read("message.clock", {
       sessionID: session.id,
       messageID: response.info.id,
     }, { owner: "clock-test", priority: "visible" });
     assertEquals(result, { lastOutput: Math.max(...ends) });
     assertEquals(Object.keys(result), ["lastOutput"]);
-    const empty = await bridge.read("message.clock", {
+    const empty = await executor.read("message.clock", {
       sessionID: session.id,
       messageID: "missing",
     }, { owner: "clock-empty", priority: "visible" });
@@ -80,7 +86,8 @@ test("worker-native completion clocks cross only the transient scalar read chann
         ),
     );
   } finally {
-    await bridge.stop();
+    await executor?.stop();
+    native.close();
     await oc.stop();
     await fake.stop();
   }

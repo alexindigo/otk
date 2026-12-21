@@ -1,0 +1,7 @@
+{
+  "issue": "2.232",
+  "frames": {
+    "sidebar-worktrees@1280": "A project is expanded with three sibling worktree names whose shared prefix takes up the visible label space.",
+    "sidebar-worktrees@600": "The same three worktree rows remain visible in the narrow sidebar, with their labels clipped at the end."
+  }
+}

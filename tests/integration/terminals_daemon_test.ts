@@ -15,9 +15,11 @@ import { terminalOwner } from "../../core/terminals/ownership.ts";
 import { shellEnvironment } from "../../core/terminals/env.ts";
 import {
   TerminalHost,
+  TerminalRejected,
   TerminalUnavailable,
 } from "../../core/terminals/host.ts";
 import { resources, tempDir, test } from "../support/resources.ts";
+import { nativeFixtureEnv } from "../support/native-environment.ts";
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 async function options(systemd: boolean): Promise<DaemonOptions> {
@@ -26,7 +28,10 @@ async function options(systemd: boolean): Promise<DaemonOptions> {
     binary: fromFileUrl(embeddedPtyBinary()),
     runtimeDir: join(root, "pty"),
     handoffFile: join(root, "handoff.json"),
-    environment: Deno.env.toObject(),
+    environment: nativeFixtureEnv({
+      DBUS_SESSION_BUS_ADDRESS: Deno.env.get("DBUS_SESSION_BUS_ADDRESS"),
+      XDG_RUNTIME_DIR: Deno.env.get("XDG_RUNTIME_DIR"),
+    }),
     systemd,
     signal: new AbortController().signal,
   };
@@ -334,12 +339,11 @@ test("real daemon: 200 single-byte input round trips and ordered coalescing", as
 
 test("terminal host is lazy, checkout scoped, restartable and reports unavailable", async () => {
   const root = await tempDir("pty-host-");
-  const environment = {
-    ...Deno.env.toObject(),
+  const environment = nativeFixtureEnv({
     OTK_PTY_BIN: fromFileUrl(embeddedPtyBinary()),
     SHELL: "/bin/sh",
     INVOCATION_ID: "",
-  };
+  });
   const options = {
     statePath: join(root, "state"),
     dataDir: join(root, "data"),
@@ -349,30 +353,35 @@ test("terminal host is lazy, checkout scoped, restartable and reports unavailabl
   const host = await TerminalHost.start(options);
   resources().defer("stop terminal host", () => host.stop());
   assert(await missing(host.runtimeDir));
-  assertEquals(await host.list("/home/tester/otk"), []);
+  assertEquals(await host.list({ directory: "/home/tester/otk" }), []);
   const created = await host.create(
     "tstv1-session-a",
     "/home/tester/otk",
     80,
     24,
   );
-  assertEquals((await host.list("/home/tester/otk")).length, 1);
-  assertEquals(await host.list("/home/tester/other"), []);
+  assertEquals((await host.list({ directory: "/home/tester/otk" })).length, 1);
+  assertEquals(await host.list({ directory: "/home/tester/other" }), []);
   await assertRejects(
-    () => host.close("/home/tester/other", created.id),
+    () => host.close({ directory: "/home/tester/other" }, created.id),
     Error,
     "not found",
   );
   await host.stop();
   const next = await TerminalHost.start(options);
   resources().defer("stop replacement host", () => next.stop());
-  assertEquals((await next.list("/home/tester/otk"))[0].id, created.id);
   assertEquals(
-    terminalOwner((await next.list("/home/tester/otk"))[0].group_id),
-    { dir: "/home/tester/otk", session: "tstv1-session-a" },
+    (await next.list({ directory: "/home/tester/otk" }))[0].id,
+    created.id,
   );
-  await next.close("/home/tester/otk", created.id);
-  assertEquals(await next.list("/home/tester/otk"), []);
+  assertEquals(
+    terminalOwner(
+      (await next.list({ directory: "/home/tester/otk" }))[0].group_id,
+    ),
+    { dir: "/home/tester/otk", session: "tstv1-session-a", instance: "host" },
+  );
+  await next.close({ directory: "/home/tester/otk" }, created.id);
+  assertEquals(await next.list({ directory: "/home/tester/otk" }), []);
   const daemon = await next.daemon();
   let lost = 0;
   next.onGone(() => lost++);
@@ -388,6 +397,7 @@ test("terminal host is lazy, checkout scoped, restartable and reports unavailabl
   assertEquals(terminalOwner(fresh.group_id), {
     dir: "/home/tester/otk",
     session: "tstv1-session-b",
+    instance: "host",
   });
   await (await next.daemon()).shutdown();
   const bad = await TerminalHost.start({
@@ -399,8 +409,105 @@ test("terminal host is lazy, checkout scoped, restartable and reports unavailabl
     },
   });
   resources().defer("stop unavailable host", () => bad.stop());
-  const error = await assertRejects(() => bad.list("a"), TerminalUnavailable);
+  const error = await assertRejects(
+    () => bad.list({ directory: "a" }),
+    TerminalUnavailable,
+  );
   assertEquals(error.code, "terminal-unavailable");
+});
+
+test("real daemon: guided sign-in input reaches the child and preserves the shown PTY size", async () => {
+  const root = await tempDir("pty-signin-");
+  const host = await TerminalHost.start({
+    statePath: join(root, "state"),
+    dataDir: join(root, "data"),
+    environment: nativeFixtureEnv({
+      OTK_PTY_BIN: fromFileUrl(embeddedPtyBinary()),
+      INVOCATION_ID: "",
+    }),
+    signal: new AbortController().signal,
+  });
+  resources().defer("stop sign-in terminal host", () => host.stop());
+  const daemon = await host.daemon();
+  resources().defer("stop sign-in daemon", () => daemon.shutdown());
+
+  const resized = join(root, "resized");
+  const spawn = await host.prepareSignIn("host", {
+    argv: [
+      "/bin/sh",
+      "-c",
+      `printf "If the browser didn't open, visit: https://login.example.test/oauth/authorize?code=1\\nPaste code here if prompted > "
+       while [ ! -f "$1" ]; do sleep 0.01; done
+       printf '\\nDISPLAY-RESIZED\\n'
+       IFS= read -r code
+       printf 'RECEIVED:%s\\n' "$code"
+       stty size
+       test "$code" = "abc#state123"`,
+      "sign-in",
+      resized,
+    ],
+    cwd: "/home/tester/otk",
+  }, () => true);
+  const session = await spawn();
+  resources().defer("close sign-in terminal", session.close);
+  await assertRejects(() => session.write("too soon\r"), TerminalRejected);
+
+  const observer = new AbortController();
+  const signal = AbortSignal.any([
+    observer.signal,
+    AbortSignal.timeout(10_000),
+  ]);
+  const prompt = Promise.withResolvers<void>();
+  const displayResized = Promise.withResolvers<void>();
+  const decoder = new TextDecoder();
+  let output = "";
+  const exit = session.observe(signal, function recordOutput(bytes) {
+    output += decoder.decode(bytes, { stream: true });
+    if (output.includes("Paste code here if prompted > ")) prompt.resolve();
+    if (output.includes("DISPLAY-RESIZED")) displayResized.resolve();
+  });
+  resources().defer("join sign-in observer", async () => {
+    observer.abort();
+    await exit;
+  });
+  const exitedBeforeInput = exit.then(({ reason }) => {
+    throw new Error(`Sign-in terminal ${reason} before input was ready`);
+  });
+  await Promise.race([prompt.promise, exitedBeforeInput]);
+  assertEquals(await session.observe(signal), {
+    reason: "disconnected",
+    exitCode: null,
+  });
+
+  const id = Number(session.terminal.id);
+  const attachmentID = "sign-in-display";
+  const display = await daemon.subscribe({
+    op: "subscribe",
+    id,
+    offset: 0n,
+    attachment_id: attachmentID,
+    role: "controller",
+    takeover: true,
+  }, signal);
+  resources().defer("release sign-in display", () => daemon.release(display));
+  assertEquals((await display.response()).type, "attached");
+  const resize = await daemon.request({
+    op: "resize",
+    id,
+    attachment_id: attachmentID,
+    cols: 100,
+    rows: 30,
+  }, signal);
+  assertEquals(resize.type, "ok");
+  // Release the child only after resize is acknowledged; its marker follows
+  // the resize on the sign-in session's subscription stream.
+  await Deno.writeTextFile(resized, "");
+  await Promise.race([displayResized.promise, exitedBeforeInput]);
+  await session.write("abc#state123\r", signal);
+  assertEquals(await exit, { reason: "exited", exitCode: 0 });
+  assert(output.includes("RECEIVED:abc#state123"), output);
+  assert(output.includes("30 100"), output);
+  await assertRejects(() => session.write("too late\r"), TerminalRejected);
 });
 
 test("detached daemon has its own SID and survives a signal to its owner's process group", async () => {
@@ -428,7 +535,7 @@ test("detached daemon has its own SID and survives a signal to its owner's proce
     {
       detached: true,
       stdio: ["pipe", "ignore", "inherit"],
-      env: Deno.env.toObject(),
+      env: nativeFixtureEnv(),
     },
   );
   const completion = new Promise<number | null>((resolve, reject) => {

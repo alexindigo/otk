@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ContentSession } from "@otk/protocol";
-import type { SessionIdentity } from "@otk/harness";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { HttpFailure, NativeRequestFailure } from "./client.ts";
+import type { Session } from "./types.ts";
+
+export interface SessionIdentity {
+  id: string;
+  directory: string;
+  parentID?: string;
+}
 
 /** One directory resolution contract for every native capability. */
 export interface Directory {
@@ -19,12 +24,11 @@ export function sessionDirectory(
     id: string,
     signal?: AbortSignal,
   ) => Promise<
-    Pick<ContentSession, "directory"> & {
+    Pick<Session, "directory"> & {
       id?: string;
       parentID?: string | null;
     }
   >,
-  validate?: Directory["validate"],
 ): Directory {
   return {
     async validate(wanted, signal) {
@@ -32,7 +36,6 @@ export function sessionDirectory(
       const unique = [...new Set(wanted)];
       unique.forEach(ids.decode);
       if (!unique.length) return [];
-      if (validate) return await validate(unique, signal);
       const result: SessionIdentity[] = [];
       // Stock has no batch GET. Serial admission never trusts a cached route.
       for (const id of unique) {

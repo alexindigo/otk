@@ -1,8 +1,150 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertThrows } from "@std/assert";
+import { type ProjectSeed, runServingTurn } from "@otk/harness";
 import { ProjectSummaries } from "../../../core/index/project-summaries.ts";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
 import type { IndexMetadata, ProjectSummary } from "@otk/protocol";
+
+Deno.test("restored finishes count once without adding sessions or touching unrelated projects", function placeRestoredFinish() {
+  const published: string[] = [];
+  const summaries = new ProjectSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    (row) => published.push(row.directory),
+  );
+  summaries.seed(["/old", "/new", "/other"].map((directory) => ({
+    directory,
+    sessionCount: 5,
+    lastActivity: 20,
+    authority: "current" as const,
+  })));
+  const read = (directory: string) => {
+    const row = summaries.values.get(directory);
+    return {
+      status: row?.status,
+      unseen: row?.unseenCount,
+      count: row?.sessionCount,
+    };
+  };
+  published.length = 0;
+  summaries.restoreFinishes([["old-session", "/old"], ["old-session", "/old"]]);
+  assertEquals(read("/old"), { status: "finished", unseen: 1, count: 5 });
+  assertEquals([...new Set(published)], ["/old"]);
+  summaries.restoredFinish("old-session", "/new");
+  assertEquals(read("/old"), { status: "none", unseen: 0, count: 5 });
+  assertEquals(read("/new"), { status: "finished", unseen: 1, count: 5 });
+  summaries.restoredFinish("old-session");
+  assertEquals(read("/new"), { status: "none", unseen: 0, count: 5 });
+});
+
+Deno.test("native seed preparation does not install a retired inventory", async function retiresNativeSeedCandidate() {
+  const output: string[] = [];
+  const summaries = new ProjectSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    (summary) => output.push(summary.directory),
+  );
+  const seeds = Array.from({ length: 512 }, (_, i) => ({
+    directory: `/seed/${i}`,
+    hasSessions: true,
+    sessionCount: 1,
+    lastActivity: 10,
+    authority: "current" as const,
+  }));
+  let current = true;
+  const retired = summaries.seedNative(
+    seeds,
+    "",
+    () => current,
+    () => output.push("hierarchy"),
+  );
+  current = false;
+  await retired;
+  assertEquals(output, []);
+  assertEquals(summaries.values.size, 0);
+  await summaries.seedNative(
+    seeds,
+    "",
+    () => true,
+    () => output.push("hierarchy"),
+  );
+  assertEquals(summaries.values.size, seeds.length);
+  assertEquals(output.at(-1), "hierarchy");
+});
+
+Deno.test("a seed update in the same topology does not revisit retained roots", async function keepSeedRefreshProjectLocal() {
+  const ensured: string[] = [];
+  class ObservedSummaries extends ProjectSummaries {
+    override ensure(directory: string): void {
+      ensured.push(directory);
+      super.ensure(directory);
+    }
+  }
+  const summaries = new ObservedSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    () => {},
+  );
+  summaries.retain(["/other"]);
+  const seed = {
+    directory: "/seed",
+    sessionCount: 1,
+    hasSessions: true,
+    lastActivity: 10,
+    authority: "current" as const,
+  };
+  const publish = () => {};
+  await summaries.seedNative([seed], "", () => true, publish);
+  ensured.length = 0;
+  await summaries.seedNative(
+    [{ ...seed, lastActivity: 11 }],
+    "",
+    () => true,
+    publish,
+  );
+  assertEquals(ensured, []);
+  assertEquals(summaries.values.get("/other")?.directory, "/other");
+  assertEquals(summaries.values.get("/seed")?.lastActivity, 11);
+});
+
+Deno.test("project metadata publishes just the changed repo aliases and ignores stale duplicate replies", () => {
+  const published: string[] = [];
+  const owner = new ProjectSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    (row) => published.push(row.directory),
+  );
+  const seeds = ["/one", "/alias", "/two"].map((directory) => ({
+    directory,
+    sessionCount: 1,
+    lastActivity: 10,
+    hasSessions: true,
+    authority: "current" as const,
+    presentation: { id: directory === "/two" ? "two" : "one", name: "Before" },
+    nativeProject: {
+      topology: directory === "/two" ? "/two" : "/one",
+      updated: 1,
+    },
+  }));
+  owner.seed(seeds);
+  published.length = 0;
+  const update = (name: string, updated: number, topology = "/one") => ({
+    presentation: { id: "one", name },
+    updated,
+    topology,
+  });
+  assertEquals(owner.metadata(update("After", 2), "reply"), true);
+  assertEquals(owner.metadata(update("After", 2), "event"), true);
+  assertEquals(published.splice(0), ["/one", "/alias"]);
+  assertEquals(owner.metadata(update("External", 3), "event"), true);
+  assertEquals(owner.metadata(update("After", 2), "reply"), true);
+  assertEquals(
+    owner.metadata(update("Moved", 4, "/different"), "event"),
+    false,
+  );
+  assertEquals(published.splice(0), ["/one", "/alias"]);
+  owner.seed(seeds);
+  assertEquals(published, []);
+  assertEquals(owner.values.get("/one")?.presentation?.name, "External");
+  assertEquals(owner.values.get("/alias")?.presentation?.name, "External");
+  assertEquals(owner.values.get("/two")?.presentation?.name, "Before");
+});
 
 const entry = (id = "tstv1-a"): IndexMetadata => ({
   id,
@@ -20,6 +162,115 @@ const entry = (id = "tstv1-a"): IndexMetadata => ({
     childQuestions: 0,
   },
 });
+
+Deno.test("native topology staging preserves interleaved entry, metadata, and retention changes", async function restageNativeTopology() {
+  const obsolete = "/retain-old";
+  const required = "/retain-new";
+  const activity = { work: { keys: ["work"], fresh: true } };
+  const live = {
+    ...entry(),
+    directory: "/tree/src",
+    timeUpdated: 42,
+    activity,
+  };
+  const events: string[] = [];
+  const retired: string[] = [];
+  const known = Array.from({ length: 512 }, (_, i) => `/keep/${i}`);
+  let mutate: (() => void) | undefined;
+  let concurrent: Promise<void> | undefined;
+  class ObservedSummaries extends ProjectSummaries {
+    override leaf(directory: string, repoID?: string, instance?: string) {
+      if (directory === obsolete && mutate) {
+        concurrent = runServingTurn(mutate);
+        mutate = undefined;
+      }
+      return super.leaf(directory, repoID, instance);
+    }
+  }
+  const summaries = new ObservedSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    () => {},
+    (directory) => retired.push(directory),
+  );
+  const oldSeed: ProjectSeed = {
+    directory: live.directory,
+    hasSessions: true,
+    sessionCount: 1,
+    lastActivity: 10,
+    authority: "current",
+    presentation: { id: "p", name: "Before" },
+    nativeProject: { updated: 1, topology: "p" },
+    identities: [{
+      source: "native",
+      repoID: "p",
+      canonicalRoot: "/repo",
+      recordedRoot: "/tree",
+      inventory: [{ directory: "/tree", kind: "worktree" }],
+    }],
+  };
+  const empty: ProjectSeed = {
+    directory: required,
+    hasSessions: false,
+    sessionCount: 0,
+    lastActivity: null,
+    authority: "current",
+  };
+  const population: ProjectSeed = {
+    ...empty,
+    directory: "/concurrent-population",
+    hasSessions: true,
+    sessionCount: 1,
+  };
+  summaries.seed([oldSeed, empty, population]);
+  summaries.retain([obsolete, ...known]);
+  summaries.entry({ ...live, timeUpdated: 2, activity: undefined });
+
+  mutate = () => {
+    events.push("mutation");
+    summaries.seed([{ ...population, sessionCount: 7 }]);
+    summaries.entry(live);
+    assertEquals(
+      summaries.metadata({
+        presentation: { id: "p", name: "Renamed" },
+        updated: 3,
+        topology: "p",
+      }, "event"),
+      true,
+    );
+    summaries.retain([required, ...known]);
+  };
+  let hierarchy: readonly IndexMetadata[] | undefined;
+  await summaries.seedNative(
+    [
+      {
+        ...oldSeed,
+        identities: [{
+          ...oldSeed.identities![0],
+          canonicalRoot: "/moved",
+        }],
+      },
+      { ...population, sessionCount: 2 },
+    ],
+    summaries.identity.legacyInstance,
+    () => true,
+    (affected) => {
+      events.push("hierarchy");
+      hierarchy = affected;
+    },
+  );
+  await concurrent;
+  assertEquals(events, ["mutation", "hierarchy"]);
+  assertEquals(hierarchy, [live]);
+  assertEquals(summaries.values.get("/tree")?.presentation?.name, "Renamed");
+  assertEquals(summaries.values.get("/moved")?.status, "working");
+  assertEquals(summaries.values.get("/tree")?.lastActivity, 42);
+  assertEquals(summaries.values.has(obsolete), false);
+  assertEquals(summaries.values.get(required)?.sessionCount, 0);
+  assertEquals(retired.includes(required), false);
+  summaries.touch(population.directory);
+  assertEquals(summaries.values.get(population.directory)?.sessionCount, 7);
+});
+
 Deno.test("location forms retain empty worktree attention and roll it into the repository", () => {
   const owner = new ProjectSummaries(() => ({ seen: 0, finish: 0 }), () => {});
   owner.seed(["/repo", "/leaf"].map((directory) => ({
@@ -99,7 +350,41 @@ Deno.test("unknown population retains last-known discovery without inventing emp
   assertEquals(owner.values.get("/unknown")?.sessionCount, null);
   assertEquals(owner.values.get("/unknown")?.lastActivity, null);
 });
-Deno.test("project summaries own status priority, persisted marks, recency and unavailable authority without digest", () => {
+
+Deno.test("D78: repository lamp shows an unseen finished checkout over work but blocked still wins", () => {
+  const owner = new ProjectSummaries(
+    (id) => ({ seen: 0, finish: id === "tstv1-done" ? 10 : 0 }),
+    () => {},
+  );
+  owner.seed(["/repo", "/tree"].map((directory) => ({
+    directory,
+    hasSessions: true,
+    sessionCount: 1,
+    lastActivity: 2,
+    authority: "current" as const,
+    topology: {
+      repoID: "p",
+      canonicalRoot: "/repo",
+      leafDirectory: directory,
+      ...(directory === "/tree" ? { parentDirectory: "/repo" } : {}),
+    },
+  })));
+  owner.authority("current");
+  owner.entry({ ...entry("tstv1-done"), directory: "/repo" });
+  const running = {
+    ...entry("tstv1-running"),
+    directory: "/tree",
+    activity: { work: { keys: ["run"], fresh: true } },
+  };
+  owner.entry(running);
+  assertEquals(owner.values.get("/repo")?.direct?.status, "finished");
+  assertEquals(owner.values.get("/tree")?.status, "working");
+  assertEquals(owner.values.get("/repo")?.status, "finished");
+  assertEquals(owner.values.get("/repo")?.unseenCount, 1);
+  owner.locationForms({ "/tree": 1 });
+  assertEquals(owner.values.get("/repo")?.status, "blocked");
+});
+Deno.test("project summaries own D78 status priority, persisted marks, recency and unavailable authority without digest", () => {
   let seen = 0, finish = 0;
   const emitted: ProjectSummary[] = [];
   const owner = new ProjectSummaries(
@@ -290,6 +575,7 @@ Deno.test("topology outlives population-only seeds and inventory removal; empty 
   const owner = new ProjectSummaries(() => ({ seen: 0, finish: 0 }), () => {});
   const topology = {
     repoID: "p",
+    group: "repo:p",
     canonicalRoot: "/repo",
     leafDirectory: "/tree",
     parentDirectory: "/repo",
@@ -321,7 +607,7 @@ Deno.test("topology outlives population-only seeds and inventory removal; empty 
     topology: null,
   }]);
   assertEquals(owner.values.get("/tree")?.topology, topology);
-  assertEquals(owner.values.get("/tree")?.availability, "removed");
+  assertEquals(owner.values.get("/tree")?.availability, "unknown");
   owner.seed([{
     directory: "/empty",
     hasSessions: false,
@@ -491,7 +777,7 @@ Deno.test("late recorded roots migrate all retained contributions and exact seed
     false,
     "resolved stored policy is not an obsolete flat row",
   );
-  assertEquals(owner.values.get("/tree")?.status, "finished");
+  assertEquals(owner.values.get("/tree")?.status, "finished", "D78");
   assertEquals(owner.values.get("/tree")?.unseenCount, 2);
   assertEquals(owner.values.get("/tree")?.sessionCount, 2);
   assertEquals(owner.values.get("/tree")?.scopes, ["/tree", "/tree/sub"]);
@@ -543,4 +829,43 @@ Deno.test("recorded root migration retains deleted routing metadata without a ph
   assertEquals(owner.values.has("/tree/sub"), false);
   owner.remove("deleted");
   assertEquals(owner.values.get("/repo")?.unseenCount, 0);
+});
+Deno.test("a removed self-claimed checkout is summarized under its repository's archive, and an unknown one fabricates no project", () => {
+  const owner = new ProjectSummaries(() => ({ seen: 0, finish: 0 }), () => {});
+  const claim = (
+    directory: string,
+    repository: {
+      root: string | null;
+      present: boolean;
+      evidence: "git" | "name" | "none";
+    },
+  ) => ({
+    directory,
+    hasSessions: true,
+    sessionCount: 2,
+    lastActivity: 1,
+    authority: "current" as const,
+    identities: [{
+      source: "native",
+      repoID: directory,
+      canonicalRoot: directory,
+      recordedRoot: directory,
+      inventory: [{ directory, kind: "checkout" as const }],
+      repository: { checkout: directory, ...repository },
+    }],
+  });
+  owner.seed([
+    claim("/repo", { root: "/repo", present: true, evidence: "git" }),
+    claim("/repo.review", { root: "/repo", present: false, evidence: "name" }),
+    claim("/lost", { root: null, present: false, evidence: "none" }),
+  ]);
+  const review = owner.values.get("/repo.review")!;
+  assertEquals(review.topology?.parentDirectory, "/repo");
+  assertEquals([review.availability, review.archived], ["removed", true]);
+  assertEquals(owner.values.get("/repo")?.sessionCount, 4);
+  assertEquals(
+    owner.values.get("/lost")?.topology?.canonicalRoot,
+    "otk:unknown-repository",
+  );
+  assertEquals(owner.values.has("otk:unknown-repository"), false);
 });

@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { basename, isAbsolute, relative, resolve } from "@std/path";
-import { ignoredFiles } from "./ignored-files.ts";
-import {
-  arrayReadCodec,
-  catalogFileCodec,
-  catalogModelCodec,
-  type ProviderReadCodecs,
-  type ProviderReaders,
-} from "@otk/harness";
+import type { Files } from "@otk/contract";
+import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
 import type {
   AgentColor,
   CatalogAgent,
@@ -17,10 +11,15 @@ import type {
   ModelCatalog,
   ModelCostTier,
   ModelRef,
+  NativeCatalogReaders,
   SkillOption,
-} from "@otk/protocol";
-import type { OpenCodeClient, V2Client } from "./client.ts";
+} from "./catalog-facts.ts";
+import { errorTag, type OpenCodeClient, type V2Client } from "./client.ts";
 import { nativeCommands } from "./command-vocabulary.ts";
+import { readProject, readRepository } from "./project-presentation.ts";
+
+// Model discovery can wait on providers; it must leave source proof runnable.
+export const modelCatalogLane = "isolated";
 
 export type NativeAgent = Awaited<
   ReturnType<OpenCodeClient["agent"]["list"]>
@@ -72,18 +71,39 @@ export function mapSkills(rows: readonly NativeSkill[]): SkillOption[] {
     path,
   }));
 }
-export function mapCommands(rows: readonly NativeCommand[]): CommandOption[] {
+export function mapCommands(rows?: readonly NativeCommand[]): CommandOption[] {
+  if (rows === undefined) return nativeCommands();
   // The native API does not report command origin. Do not infer it from names.
-  return [
-    ...rows.map(({ name, description }): CommandOption => ({
-      name,
-      description,
-      aliases: [],
-      source: "unknown",
-      priority: 20,
-    })),
-    ...nativeCommands(),
-  ];
+  return rows.map(({ name, description }) => ({
+    name,
+    description,
+    aliases: [],
+    source: "unknown",
+    priority: 20,
+  }));
+}
+
+export async function readCommands(
+  client: V2Client,
+  input: Parameters<OpenCodeClient["command"]["list"]>[0],
+  signal?: AbortSignal,
+): Promise<CommandOption[]> {
+  try {
+    return mapCommands(
+      (await client.read(
+        (api) => api.command.list(input, { signal }),
+        signal,
+        "interactive",
+      )).data,
+    );
+  } catch (cause) {
+    signal?.throwIfAborted();
+    if (
+      cause instanceof OperationFailure &&
+      [404, 405, 501].includes(cause.facts?.status ?? 0) && !errorTag(cause)
+    ) return mapCommands();
+    throw cause;
+  }
 }
 export function mergeCommands(
   commands: CommandOption[],
@@ -164,8 +184,13 @@ function costs(
   rows: NativeModel["cost"],
 ): { costs: ModelCostTier[]; free: boolean | null } {
   const result: ModelCostTier[] = [];
+  if (!Array.isArray(rows)) return { costs: result, free: null };
   let unknown = !rows.length, positive = false;
   for (const row of rows) {
+    if (!row || typeof row !== "object") {
+      unknown = true;
+      continue;
+    }
     const rates = [row.input, row.output, row.cache?.read, row.cache?.write];
     positive ||= rates.some((rate) =>
       typeof rate === "number" && Number.isFinite(rate) && rate > 0
@@ -190,6 +215,16 @@ function costs(
   }
   return { costs: result, free: positive ? false : unknown ? null : true };
 }
+function variants(model: NativeModel): string[] {
+  if (!Array.isArray(model.variants)) return [];
+  return [
+    ...new Set(
+      model.variants.flatMap((row) =>
+        typeof row?.id === "string" && row.id ? [row.id] : []
+      ),
+    ),
+  ];
+}
 export function mapModels(
   models: readonly NativeModel[],
   providers: readonly NativeProvider[],
@@ -197,45 +232,65 @@ export function mapModels(
   entries: NativeConfig,
 ): ModelCatalog {
   const catalog: ModelCatalog = { providers: [], defaultState: "unknown" };
+  const seen = new Set<string>();
   for (const provider of providers) {
+    if (
+      typeof provider?.id !== "string" || !provider.id || seen.has(provider.id)
+    ) continue;
+    seen.add(provider.id);
+    const modelsSeen = new Set<string>();
     catalog.providers.push({
       id: provider.id,
-      name: provider.name,
-      availability: provider.activation === "auto"
-        ? "automatic"
-        : provider.activation,
+      name: typeof provider.name === "string" && provider.name
+        ? provider.name
+        : provider.id,
+      ...(provider.activation === "auto"
+        ? { availability: "automatic" }
+        : provider.activation === "enabled" ||
+            provider.activation === "disabled"
+        ? { availability: provider.activation }
+        : {}),
       provenance: provenance(
         entries,
         (entry) => !!entry.info.providers?.[provider.id],
       ),
-      models: models.filter((model) =>
-        model.providerID === provider.id && model.enabled &&
-        (!model.type || model.type === "chat")
-      ).map((model) => {
+      models: models.flatMap((model) => {
+        if (
+          model?.providerID !== provider.id || model.enabled !== true ||
+          (model.type && model.type !== "chat") ||
+          typeof model.id !== "string" ||
+          !model.id || modelsSeen.has(model.id) ||
+          !["active", "alpha", "beta", "deprecated"].includes(model.status)
+        ) return [];
+        modelsSeen.add(model.id);
         const price = costs(model.cost);
-        return {
+        const limit = model.limit?.context;
+        const release = new Date(model.time?.released);
+        return [{
           id: model.id,
-          name: model.name,
+          name: typeof model.name === "string" && model.name
+            ? model.name
+            : model.id,
           status: model.status,
-          variants: model.variants.map((variant) => variant.id),
+          variants: variants(model),
           free: price.free,
           ...(price.costs.length ? { costs: price.costs } : {}),
           ...(price.costs.length === 1 && !price.costs[0].tier &&
               model.cost.length === 1
             ? { cost: price.costs[0] }
             : {}),
-          ...(Number.isFinite(model.limit.context) && model.limit.context > 0
-            ? { contextLimit: model.limit.context }
+          ...(Number.isFinite(limit) && limit > 0
+            ? { contextLimit: limit }
             : {}),
-          ...(Number.isFinite(model.time.released) && model.time.released > 0
-            ? { releaseDate: new Date(model.time.released).toISOString() }
+          ...(Number.isFinite(release.valueOf()) && release.valueOf() > 0
+            ? { releaseDate: release.toISOString() }
             : {}),
           provenance: provenance(
             entries,
             (entry) =>
               !!entry.info.providers?.[provider.id]?.models?.[model.id],
           ),
-        };
+        }];
       }),
     });
   }
@@ -253,7 +308,7 @@ export function mapModels(
     catalog.defaultState = matches ? "configured" : "applied";
     if (
       matches && configured.variant &&
-      applied.variants.some((variant) => variant.id === configured.variant)
+      variants(applied).includes(configured.variant)
     ) catalog.defaultVariant = configured.variant;
     catalog.provenance = provenance(
       entries,
@@ -267,29 +322,30 @@ export function mapModels(
 export function catalogReaders(
   client: () => V2Client,
   wait: <T>(value: Promise<T>) => Promise<T> = (value) => value,
-): ProviderReaders {
+  files?: Pick<Files, "ignored">,
+): NativeCatalogReaders {
   return {
+    "catalog.project": ({ directory }, signal) =>
+      readProject(client(), directory, signal),
+    "catalog.repository": ({ directory }, signal) =>
+      readRepository(client(), directory, signal),
     "catalog.agents": async ({ directory }, signal) =>
       mapAgents(
         (await client().read(
           (api) => api.agent.list({ location: { directory } }, { signal }),
           signal,
+          "interactive",
         ))
           .data,
       ),
-    "catalog.commands": async ({ directory }, signal) =>
-      mapCommands(
-        (await client().read(
-          (api) => api.command.list({ location: { directory } }, { signal }),
-          signal,
-        ))
-          .data,
-      ),
+    "catalog.commands": ({ directory }, signal) =>
+      readCommands(client(), { location: { directory } }, signal),
     "catalog.skills": async ({ directory }, signal) =>
       mapSkills(
         (await client().read(
           (api) => api.skill.list({ location: { directory } }, { signal }),
           signal,
+          "interactive",
         ))
           .data,
       ),
@@ -298,26 +354,19 @@ export function catalogReaders(
         await client().read(
           (api) => api.config.get({ location: { directory } }, { signal }),
           signal,
+          "interactive",
         ),
       ),
     "catalog.models": async ({ directory }, signal) => {
       const current = client(), input = { location: { directory } };
-      const models = await current.read(
-        (api) => api.model.list(input, { signal }),
-        signal,
+      const read = <T>(run: (api: OpenCodeClient) => Promise<T>) =>
+        current.read(run, signal, modelCatalogLane);
+      const models = await read((api) => api.model.list(input, { signal }));
+      const providers = await read((api) =>
+        api.provider.list(input, { signal })
       );
-      const providers = await current.read(
-        (api) => api.provider.list(input, { signal }),
-        signal,
-      );
-      const applied = await current.read(
-        (api) => api.model.default(input, { signal }),
-        signal,
-      );
-      const config = await current.read(
-        (api) => api.config.get(input, { signal }),
-        signal,
-      );
+      const applied = await read((api) => api.model.default(input, { signal }));
+      const config = await read((api) => api.config.get(input, { signal }));
       return mapModels(
         models.data,
         providers.data,
@@ -330,6 +379,7 @@ export function catalogReaders(
         (api) =>
           api.mcp.resource.catalog({ location: { directory } }, { signal }),
         signal,
+        "interactive",
       )).data.resources.map(({ name, description, mimeType, uri, server }) => ({
         name,
         description,
@@ -342,6 +392,7 @@ export function catalogReaders(
         (api) =>
           api.mcp.resource.catalog({ location: { directory } }, { signal }),
         signal,
+        "interactive",
       )).data.templates.map((
         { name, description, mimeType, uriTemplate, server },
       ) => ({ name, description, mime: mimeType, uriTemplate, server })),
@@ -356,6 +407,7 @@ export function catalogReaders(
       const entries = await client().read(
         (api) => api.file.list({ location: { directory }, path }, { signal }),
         signal,
+        "interactive",
       );
       const items = entries.data.filter((entry) =>
         basename(entry.path.replace(/\/$/, "")) !== ".git"
@@ -373,29 +425,19 @@ export function catalogReaders(
           directory: entry.type === "directory",
         };
       });
-      const ignored = await wait(
-        ignoredFiles(
-          directory,
-          items.map((entry) => entry.path + (entry.directory ? "/" : "")),
-          signal,
-        ),
-      );
+      if (!files?.ignored) return { physical, items };
+      const ignoreEntry = (entry: typeof items[number]) =>
+        entry.path + (entry.directory ? "/" : "");
+      const { ignored } = await wait(files.ignored({
+        path: directory,
+        entries: items.map(ignoreEntry),
+      }, { signal }));
+      signal.throwIfAborted();
+      const excluded = new Set(ignored);
       return {
         physical,
-        items: items.filter((entry) =>
-          !ignored.has(entry.path + (entry.directory ? "/" : ""))
-        ),
+        items: items.filter((entry) => !excluded.has(ignoreEntry(entry))),
       };
     },
   };
 }
-export const catalogReadCodecs: ProviderReadCodecs = {
-  "catalog.agents": arrayReadCodec(),
-  "catalog.commands": arrayReadCodec(),
-  "catalog.skills": arrayReadCodec(),
-  "catalog.models": catalogModelCodec,
-  "catalog.resources": arrayReadCodec(),
-  "catalog.resourceTemplates": arrayReadCodec(),
-  "catalog.config": arrayReadCodec(),
-  "catalog.files": catalogFileCodec,
-};

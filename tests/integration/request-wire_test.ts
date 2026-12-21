@@ -2,21 +2,24 @@
 import { assert, assertEquals } from "@std/assert";
 import type { RequestEvent, RequestRef } from "@otk/protocol";
 import { coreBackendFixture } from "../support/core-backend.ts";
+import { waitFor } from "../support/opencode.ts";
 import { WsClient } from "../support/ws-client.ts";
 import { tempDir, test } from "../support/resources.ts";
 
 test("selected wire acknowledges and resumes a held actual task intent after socket replacement", async () => {
   const root = await tempDir("selected-request-wire-"),
     f = await coreBackendFixture(root);
-  const held = Promise.withResolvers<void>(),
-    entered = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  // 2.139 reuses complete published ancestry. Exercise the real native
+  // validation wait with an identity that is not already in that projection.
+  const sessionID = "tstv1-held-task-root";
   const original = f.app.backend.core.identities;
   let reads = 0;
   f.app.backend.core.identities = async (ids) => {
+    if (!ids.includes(sessionID)) return original(ids);
     reads++;
-    entered.resolve();
     await held.promise;
-    return original(ids);
+    return [{ id: sessionID, directory: root }];
   };
   const first = new WsClient(f.url);
   await first.connect();
@@ -38,13 +41,26 @@ test("selected wire acknowledges and resumes a held actual task intent after soc
       t: "request",
       ref,
       method: "tasks.create",
-      params: { directory: root, name: "perf", sessions: [f.session.id] },
+      params: { directory: root, name: "perf", sessions: [sessionID] },
     });
     const accepted = await first.wait((frame) =>
       frame.t === "request.accepted" && frame.ref.key === ref.key
     );
     assertEquals(accepted.t, "request.accepted");
-    await entered.promise;
+    await waitFor(
+      () =>
+        reads ||
+        first.frames.some((frame) =>
+          (frame.t === "request.result" || frame.t === "request.rejected") &&
+          frame.ref.key === ref.key
+        ),
+      Boolean,
+    );
+    assertEquals(
+      reads,
+      1,
+      "The task must enter native validation before resume",
+    );
     first.send({ t: "request.resume", items: [{ ref, after: 0 }] });
     await first.close();
     second = new WsClient(f.url);
@@ -66,12 +82,17 @@ test("selected wire acknowledges and resumes a held actual task intent after soc
     ) as Extract<RequestEvent, { t: "request.result" }>;
     assert(result.outcome.ok);
     assertEquals(reads, 1);
-    const tasks = await second.rpc<{ id: string; name: string }[]>(
+    const tasks = await second.rpc<{
+      id: string;
+      name: string;
+      sessions: string[];
+    }[]>(
       "tasks.list",
       { directory: root },
     );
     assertEquals(tasks.length, 1);
     assertEquals(tasks[0].name, "perf");
+    assertEquals(tasks[0].sessions, [sessionID]);
     assertEquals(tasks[0].id, (result.outcome.result as { id: string }).id);
   } finally {
     held.resolve();

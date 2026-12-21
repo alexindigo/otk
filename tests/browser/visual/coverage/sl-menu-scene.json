@@ -1,0 +1,9 @@
+{
+  "issue": "2.228 / Snow Leopard P4 row 4",
+  "frames": {
+    "completion-mention@1280": "Bare @ opens the overflowing project-file list above the focused editor after ArrowUp wraps to the last result.",
+    "completion-mention@600": "The narrow editor shows the same overflowing project-file list after ArrowUp wraps to the last result.",
+    "completion-slash@1280": "Bare / opens the unfiltered command list above the focused editor after a catalog command is found by its name.",
+    "completion-slash@600": "The narrow editor shows the same unfiltered command list with the first row selected."
+  }
+}

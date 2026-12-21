@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
-import type { Harness } from "@otk/harness";
+import { DirectoryCatalogs, type Harness } from "@otk/harness";
 interface SocketEvent {
   method: string;
   params: Record<string, unknown>;
@@ -11,6 +9,7 @@ interface SocketEvent {
 export interface CatalogWatchObservation {
   id: number;
   directory: string;
+  files: boolean;
   acquired: number;
   subscriptions: number;
   releases: number;
@@ -23,21 +22,23 @@ export interface CatalogWatchObservation {
  * The synchronous watch acquisition is characterized in the adapter; no owner,
  * cache, response or cancellation behavior is substituted by this observer. */
 export function observeCatalogWatches(backend: Harness) {
-  assert(
-    backend instanceof OpencodeV1Adapter ||
-      backend instanceof OpencodeV2ServerAdapter,
-  );
   const port = backend.capabilities.catalogs;
   assert(port);
   const records: CatalogWatchObservation[] = [];
-  const catalogs = backend instanceof OpencodeV2ServerAdapter
-    ? backend.catalogs?.catalogs
-    : backend.catalogs;
-  assert(catalogs);
+  const catalogs = DirectoryCatalogs.prototype;
   const originalWatch = port.watch, originalAcquire = catalogs.acquire;
   let entering: CatalogWatchObservation | undefined;
-  catalogs.acquire = (directory, subscription) => {
-    const lease = originalAcquire.call(catalogs, directory, subscription),
+  catalogs.acquire = function observeAcquire(
+    directory,
+    subscription,
+    fileMode,
+  ) {
+    const lease = originalAcquire.call(
+        this,
+        directory,
+        subscription,
+        fileMode,
+      ),
       observation = entering;
     if (!observation) return lease;
     assertEquals(directory, observation.directory);
@@ -60,10 +61,11 @@ export function observeCatalogWatches(backend: Harness) {
     };
     return lease;
   };
-  port.watch = (directory, listener, signal) => {
+  port.watch = (directory, listener, signal, files) => {
     const observation: CatalogWatchObservation = {
       id: records.length + 1,
       directory,
+      files: files === true,
       acquired: 0,
       subscriptions: 0,
       releases: 0,
@@ -74,7 +76,13 @@ export function observeCatalogWatches(backend: Harness) {
     records.push(observation);
     entering = observation;
     try {
-      const result = originalWatch.call(port, directory, listener, signal);
+      const result = originalWatch.call(
+        port,
+        directory,
+        listener,
+        signal,
+        files,
+      );
       signal.addEventListener("abort", () => {
         observation.aborted = true;
       }, { once: true });

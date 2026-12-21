@@ -28,16 +28,20 @@ export default function NotificationSettings(
       aria-label="Notification settings"
     >
       <h2>Notifications</h2>
-      <PreferenceControls {...props} group="notifications" />
-      <p class="otk-notification-browser" role="status">
-        {status() === "granted"
-          ? "Browser permission granted"
-          : status() === "denied"
-          ? "Blocked by browser — in-page messages continue"
-          : status() === "unavailable"
-          ? "Browser notifications unavailable — in-page messages continue"
-          : "Browser permission not granted"}
-      </p>
+      <PreferenceControls
+        {...props}
+        group="notifications"
+        status={(key) =>
+          key !== "notify.os"
+            ? undefined
+            : status() === "granted"
+            ? "Browser permission granted"
+            : status() === "denied"
+            ? "Blocked by browser — in-page messages continue"
+            : status() === "unavailable"
+            ? "Browser notifications unavailable — in-page messages continue"
+            : "Browser permission not granted"}
+      />
       <p class="otk-muted">
         Sound unlocks after your first click or keypress. Preferences are saved
         on this host.

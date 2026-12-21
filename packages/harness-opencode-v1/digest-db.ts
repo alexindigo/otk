@@ -1,16 +1,29 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import { DatabaseSync } from "node:sqlite";
-import { cachedStatements } from "@otk/harness";
-import type { SessionMetadata } from "@otk/protocol";
-import type { SessionIdentity } from "@otk/harness";
+import type { ReplyRangeFact } from "@otk/contract";
+import { type QuestionStep, questionTurnBoundaries } from "./question-turns.ts";
+import type {
+  DigestBoundary,
+  TranscriptMetadata,
+} from "./transcript-metadata.ts";
+import { cachedStatements } from "./sqlite-statements.ts";
+import type { NativeSessionMetadata as SessionMetadata } from "./session-metadata.ts";
+import type { SessionIdentity } from "./directory.ts";
+import type { SessionListInput } from "./session-lists.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import {
+  lookupNativeMetadata,
   nativeMetadata as metadata,
   runningDirectories,
-  terminalProjection,
+  sessionProjection,
   terminalSessions,
+  terminalSessionsFor,
 } from "./db-hints.ts";
+import { nativeFileIdentity } from "./native-file-identity.ts";
 import { promptEvidenceSQL } from "./records.ts";
+import { inheritedVariant } from "./selection.ts";
+import { questionStep } from "./turn-timing.ts";
 
 /** Allowlisted message header projection. Native identities stay native here. */
 export interface DigestHeader {
@@ -54,7 +67,7 @@ const projection = [
     : `CASE WHEN json_valid(m.data) THEN json_extract(m.data,'$.${path}') END AS ${alias}`
 ).join(",") +
   ",CASE WHEN json_valid(m.data) AND (json_extract(m.data,'$.error') IS NOT NULL OR (json_extract(m.data,'$.finish') IS NOT NULL AND json_extract(m.data,'$.finish') NOT IN ('tool-calls','unknown'))) THEN 1 ELSE 0 END AS terminal" +
-  ",(SELECT json_group_array(json_object('type',json_extract(p.data,'$.type'),'name',json_extract(p.data,'$.tool'),'start',CASE WHEN json_extract(p.data,'$.type')='tool' THEN json_extract(p.data,'$.state.time.start') ELSE json_extract(p.data,'$.time.start') END,'end',CASE WHEN json_extract(p.data,'$.type')='tool' THEN json_extract(p.data,'$.state.time.end') ELSE json_extract(p.data,'$.time.end') END)) FROM part p WHERE p.session_id=m.session_id AND p.message_id=m.id AND json_valid(p.data) AND json_extract(p.data,'$.type') IN ('text','reasoning','tool','retry')) AS timing_json";
+  ",(SELECT json_group_array(json(clock)) FROM (SELECT json_object('callID',json_extract(p.data,'$.callID'),'type',json_extract(p.data,'$.type'),'name',json_extract(p.data,'$.tool'),'start',CASE WHEN json_extract(p.data,'$.type')='tool' THEN json_extract(p.data,'$.state.time.start') ELSE json_extract(p.data,'$.time.start') END,'end',CASE WHEN json_extract(p.data,'$.type')='tool' THEN json_extract(p.data,'$.state.time.end') ELSE json_extract(p.data,'$.time.end') END) AS clock FROM part p WHERE p.session_id=m.session_id AND p.message_id=m.id AND json_valid(p.data) AND json_extract(p.data,'$.type') IN ('text','reasoning','tool','retry') ORDER BY p.id)) AS timing_json";
 
 /** Read-only native connection. No full JSON or transcript parts escape its SQL. */
 export class DigestNativeDb {
@@ -103,8 +116,7 @@ export class DigestNativeDb {
     }
   }
   fileIdentity(): string {
-    const stat = Deno.statSync(this.file);
-    return `${stat.dev}:${stat.ino}:${stat.birthtime?.getTime() ?? ""}`;
+    return nativeFileIdentity(this.file);
   }
   hints(sessions: readonly string[]): string[] {
     this.observe?.("hints");
@@ -114,15 +126,21 @@ export class DigestNativeDb {
     this.observe?.("supervision-terminals");
     return terminalSessions(this.db, after, limit);
   }
+  terminalsFor(wanted: readonly string[]): SessionMetadata[] {
+    this.observe?.("supervision-terminal-keys");
+    return terminalSessionsFor(this.db, wanted);
+  }
   catalog(after: string, limit: number): SessionMetadata[] {
     this.observe?.("catalog");
     return this.db.prepare(
-      `SELECT id,parent_id,directory,project_id,title,time_created,time_updated,time_archived,${terminalProjection()} FROM session WHERE id>? ORDER BY id LIMIT ?`,
+      `SELECT ${
+        sessionProjection(this.db)
+      } FROM session s WHERE id>? ORDER BY id LIMIT ?`,
     ).all(after, limit).map(metadata);
   }
   /** Ownership proofs read the API's current identities, not an older paged list. */
   listSessions(
-    input: import("@otk/protocol").SessionListInput,
+    input: SessionListInput,
     before: { updated: number; id: string } | undefined,
     limit: number,
   ): SessionMetadata[] {
@@ -143,7 +161,7 @@ export class DigestNativeDb {
       values.push(before.updated, before.id);
     }
     const rows = this.db.prepare(
-      `SELECT id,parent_id,directory,project_id,title,time_created,time_updated,time_archived,${terminalProjection()} FROM session WHERE ${
+      `SELECT ${sessionProjection(this.db)} FROM session s WHERE ${
         filters.join(" AND ")
       } ORDER BY time_updated DESC,id DESC LIMIT ?`,
     ).all(...values, limit).map(metadata);
@@ -172,7 +190,9 @@ export class DigestNativeDb {
     limit: number,
   ): SessionMetadata[] {
     const rows = this.db.prepare(
-      `SELECT id,parent_id,directory,project_id,title,time_created,time_updated,time_archived,${terminalProjection()} FROM session WHERE directory IN (SELECT value FROM json_each(?)) AND (? IS NULL OR (time_updated,id)<(?,?)) ORDER BY time_updated DESC,id DESC LIMIT ?`,
+      `SELECT ${
+        sessionProjection(this.db)
+      } FROM session s WHERE directory IN (SELECT value FROM json_each(?)) AND (? IS NULL OR (time_updated,id)<(?,?)) ORDER BY time_updated DESC,id DESC LIMIT ?`,
     ).all(
       JSON.stringify(directories),
       before?.updated ?? null,
@@ -185,11 +205,7 @@ export class DigestNativeDb {
   }
   lookup(sessions: readonly string[]): SessionMetadata[] {
     this.observe?.("identity");
-    return this.db.prepare(
-      `SELECT s.id,s.parent_id,s.directory,s.project_id,s.title,s.time_created,s.time_updated,s.time_archived,${
-        terminalProjection("s")
-      } FROM session s JOIN json_each(?) wanted ON wanted.value=s.id ORDER BY s.id`,
-    ).all(JSON.stringify(sessions.map(ids.decode))).map(metadata);
+    return lookupNativeMetadata(this.db, sessions);
   }
   /** Bounded identity proof; malformed or unreported headers are never empty. */
   emptySessions(sessions: readonly string[]): string[] {
@@ -206,8 +222,8 @@ export class DigestNativeDb {
     _afterSession: string,
     afterMessage: string,
     limit: number,
-    position?: import("@otk/harness").DigestBoundary,
-    boundary?: import("@otk/harness").DigestBoundary,
+    position?: DigestBoundary,
+    boundary?: DigestBoundary,
   ): DigestHeader[] {
     const filters = [
       sessions.length === 1
@@ -316,23 +332,49 @@ export class DigestNativeDb {
     sessionID: string,
     turns: readonly string[],
     cutoff?: string,
-  ): import("@otk/harness").TranscriptMetadata {
+  ): TranscriptMetadata {
     this.observe?.("transcript");
+    return DigestNativeDb.readTranscriptMetadata(
+      this.db,
+      sessionID,
+      turns,
+      cutoff,
+    );
+  }
+  static readTranscriptMetadata(
+    db: DatabaseSync,
+    sessionID: string,
+    turns: readonly string[],
+    cutoff?: string,
+  ): TranscriptMetadata {
     const session = ids.decode(sessionID);
     // Prompt identity is content-proven; the next selection follows native's
     // own authority, the latest user-role message (e.g. plan_exit's synthetic
     // build handoff), which is never older than that prompt.
     const latest = (evidence: string) =>
-      this.db.prepare(
+      db.prepare(
         `SELECT m.id,json_extract(m.data,'$.agent') AS agent,json_extract(m.data,'$.model.providerID') AS provider,json_extract(m.data,'$.model.modelID') AS model,json_extract(m.data,'$.model.variant') AS variant FROM message m WHERE m.session_id=? AND (? IS NULL OR m.id<?) AND json_valid(m.data) AND json_extract(m.data,'$.role')='user' AND ${evidence} ORDER BY json_extract(m.data,'$.time.created') DESC,m.id DESC LIMIT 1`,
       ).get(session, cutoff ?? null, cutoff ?? null);
     const anchor = latest(promptEvidenceSQL());
-    const prompt: Record<string, unknown> | undefined = anchor &&
-      { ...latest("1"), id: anchor.id };
-    const rows = this.db.prepare(
+    const record = (row: Record<string, unknown>) => ({
+      id: String(row.id),
+      model: {
+        providerID: row.provider,
+        modelID: row.model,
+        variant: row.variant,
+      },
+    });
+    const authority = anchor && latest("1");
+    const prompt: Record<string, unknown> | undefined = anchor && authority &&
+      {
+        ...authority,
+        id: anchor.id,
+        variant: inheritedVariant(record(authority), record(anchor)),
+      };
+    const rows = db.prepare(
       "WITH headers AS (SELECT m.id,coalesce(json_extract(m.data,'$.parentID'),m.id) AS turn,json_extract(m.data,'$.time.created') AS created,json_extract(m.data,'$.time.completed') AS completed FROM message m JOIN json_each(?) wanted ON wanted.value=coalesce(json_extract(m.data,'$.parentID'),m.id) WHERE m.session_id=? AND (? IS NULL OR m.id<?) AND json_valid(m.data) AND json_extract(m.data,'$.role')='assistant'), ranked AS (SELECT *,row_number() OVER(PARTITION BY turn ORDER BY created,id) AS first_rank,row_number() OVER(PARTITION BY turn ORDER BY created DESC,id DESC) AS last_rank FROM headers) SELECT turn,max(CASE WHEN first_rank=1 THEN id END) AS first_id,max(CASE WHEN last_rank=1 THEN id END) AS last_id,min(completed IS NOT NULL) AS complete FROM ranked GROUP BY turn",
     ).all(JSON.stringify(turns), session, cutoff ?? null, cutoff ?? null);
-    const boundaries = new Map<string, import("@otk/protocol").ReplyBoundary>();
+    const boundaries = new Map<string, ReplyRangeFact>();
     for (const row of rows) {
       const turnID = String(row.turn);
       boundaries.set(turnID, {
@@ -343,9 +385,16 @@ export class DigestNativeDb {
       });
     }
     const boundary = cutoff &&
-      this.db.prepare(
+      db.prepare(
         "SELECT json_extract(data,'$.time.created') AS created FROM message WHERE session_id=? AND id=? AND json_valid(data)",
       ).get(session, cutoff);
+    const questionSteps = DigestNativeDb.#questionSteps(
+      db,
+      session,
+      turns,
+      cutoff,
+    );
+    const questionTurns = questionTurnBoundaries(questionSteps);
     return {
       ...(prompt
         ? {
@@ -365,10 +414,54 @@ export class DigestNativeDb {
         }
         : {}),
       boundaries: [...boundaries.values()],
+      ...(questionTurns.length ? { questionTurns } : {}),
+      ...(questionSteps.length ? { questionSteps } : {}),
       ...(boundary && typeof boundary.created === "number"
         ? { cutoffCreated: boundary.created }
         : {}),
     };
+  }
+  static #questionSteps(
+    db: DatabaseSync,
+    session: string,
+    turns: readonly string[],
+    cutoff?: string,
+  ) {
+    const rows = db.prepare(`WITH question_parents AS (
+      SELECT DISTINCT coalesce(json_extract(m.data,'$.parentID'),m.id) AS turn
+      FROM message m JOIN part p ON p.session_id=m.session_id AND p.message_id=m.id
+      WHERE m.session_id=$session AND ($cutoff IS NULL OR m.id<$cutoff) AND json_valid(m.data) AND json_valid(p.data)
+      AND coalesce(json_extract(m.data,'$.parentID'),m.id) IN (SELECT value FROM json_each($turns))
+      AND json_extract(p.data,'$.type')='tool' AND json_extract(p.data,'$.tool')='question'
+    ) SELECT m.id,${
+      projection.replace(
+        "m.time_created AS time_created",
+        "json_extract(m.data,'$.time.created') AS time_created",
+      )
+    } FROM message m
+    JOIN question_parents q ON q.turn=coalesce(json_extract(m.data,'$.parentID'),m.id)
+    WHERE m.session_id=$session AND ($cutoff IS NULL OR m.id<$cutoff) AND json_valid(m.data)
+    AND json_extract(m.data,'$.role')='assistant' AND NOT coalesce(json_extract(m.data,'$.summary'),0)
+    ORDER BY q.turn,time_created,m.id`).all({
+      session,
+      cutoff: cutoff ?? null,
+      turns: JSON.stringify(turns),
+    });
+    const steps: QuestionStep[] = rows.map(function decodeStep(row) {
+      const step = questionStep({
+        id: String(row.id),
+        parentID: typeof row.turn_id === "string" ? row.turn_id : undefined,
+        time: {
+          created: Number(row.time_created),
+          completed: row.time_completed == null
+            ? undefined
+            : Number(row.time_completed),
+        },
+      }, parseJson(String(row.timing_json)));
+      if (row.terminal === 1) step.timing.terminal = true;
+      return step;
+    });
+    return steps;
   }
 }
 export interface HelperToolRow {

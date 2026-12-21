@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { notificationFailure } from "./failure-features.ts";
 import { belongsToSession, type Preferences } from "@otk/protocol";
 import type { Note, NotificationPolicy } from "./notifications.ts";
 export interface NotificationContext {
@@ -46,7 +45,9 @@ export function notificationPolicy(
 ): NotificationPolicy {
   return (note, available, fresh, dismissed) => {
     const ctx = context(), prefs = ctx.prefs;
-    if (!note.sessionRef) return { channels: ["toast"] };
+    if (note.operation || !note.sessionRef || note.dismissAction) {
+      return { channels: dismissed ? [] : ["toast"] };
+    }
     if (presentedOnScreen(note, ctx)) return { channels: [] };
     const channels: string[] = [];
     const os = !dismissed && !(ctx.focused && ctx.visible) &&
@@ -55,10 +56,6 @@ export function notificationPolicy(
     if (os) channels.push("os");
     else if (!dismissed && prefs["notify.toast"]) channels.push("toast");
     if (!dismissed && fresh && prefs["notify.sound"]) channels.push("sound");
-    if (
-      prefs["notify.badge"] && note.kind !== "error" &&
-      !notificationFailure(note)
-    ) channels.push("badge");
     return {
       channels,
       fallback: prefs["notify.toast"] ? { from: "os", to: "toast" } : undefined,

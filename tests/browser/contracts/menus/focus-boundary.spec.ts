@@ -2,25 +2,61 @@
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { surface } from "../../themes/overlays.ts";
+import { assertCrumbCoverage } from "../../pages/crumbs.ts";
+import { createHeldCrumbTask } from "../../pages/held-crumb-task.ts";
+import { controlledRegion } from "../disclosure-contract.ts";
 
 test.use({ profile: "contract-themes" });
+test("menus.disclosure-publishes-dismissal-and-preserves-menu-keys", {
+  tag: ["@menus", "@contracts"],
+}, async ({ isolatedState: state, page }) => {
+  await state.controller.call("scenario", {
+    lease: state.lease.lease,
+    action: "hold",
+    sessionID: "tstv1-crumb-path",
+  });
+  await page.goto(state.url + "/#/local/tstv1-otk");
+  const trigger = page.locator(".otk-subagents > button");
+  const region = await controlledRegion(trigger);
+  await expect(trigger).toHaveAttribute("aria-expanded", "false");
+  await trigger.press("ArrowRight");
+  await expect(region).toBeHidden();
+  for (const key of ["Enter", "Space"]) {
+    await trigger.press(key);
+    await expect(region).toBeVisible();
+    await expect(trigger).toHaveAttribute("aria-expanded", "true");
+    await page.keyboard.press("ArrowLeft");
+    await expect(region).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(region).toBeHidden();
+    await expect(trigger).toHaveAttribute("aria-expanded", "false");
+    await expect(trigger).toBeFocused();
+  }
+  await trigger.evaluate((button) => {
+    if (!(button instanceof HTMLButtonElement)) {
+      throw new Error("Expected a button");
+    }
+    button.click();
+    button.click();
+  });
+  await expect(region).toBeHidden();
+  await expect(trigger).toHaveAttribute("aria-expanded", "false");
+  await trigger.click();
+  await expect(region).toBeVisible();
+  await page.locator(".otk-main").click({ position: { x: 8, y: 100 } });
+  await expect(region).toBeHidden();
+  await expect(trigger).toHaveAttribute("aria-expanded", "false");
+});
 test("menus.folded-menu-unpainted-focus-boundary", {
   tag: ["@menus", "@contracts"],
 }, async ({ isolatedState: state, page }, info) => {
-  await state.product("tasks.create", {
-    directory: state.directory,
-    name: "Geometry task",
-    sessions: Array.from(
-      { length: 12 },
-      (_, i) => i ? `tstv1-visual-${i}` : "tstv1-otk",
-    ),
-  });
+  await createHeldCrumbTask(state, "Geometry task");
   await page.setViewportSize({ width: 800, height: 900 });
   await page.goto(state.url + "/#/local/tstv1-otk");
   const observations: unknown[] = [];
   for (const reduced of [false, true]) {
     await state.product("prefs.set", { key: "reducedColors", value: reduced });
-    await page.locator(".otk-folded-crumbs > button").click();
+    await page.locator(".otk-subagents > button").click();
     const menu = page.locator(":popover-open [role=menu]");
     await expect(menu).toBeFocused();
     await expect(menu).toHaveCSS("outline-style", "none");
@@ -46,4 +82,21 @@ test("menus.folded-menu-unpainted-focus-boundary", {
     body: JSON.stringify(observations),
     contentType: "application/json",
   });
+});
+
+test("menus.crumb-coverage-rejects-an-omitted-ancestor", {
+  tag: ["@menus", "@contracts"],
+}, () => {
+  assertCrumbCoverage(
+    ["root", "selected"],
+    ["root", "selected"],
+    ["selected"],
+    ["selected"],
+  );
+  expect(() =>
+    assertCrumbCoverage(["root", "selected"], ["selected"], ["selected"], [
+      "selected",
+    ])
+  )
+    .toThrow();
 });

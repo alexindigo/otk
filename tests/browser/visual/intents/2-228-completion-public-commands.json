@@ -1,0 +1,19 @@
+{
+  "schema": 2,
+  "issue": "2.228",
+  "reason": "Hide internal popover commands from slash discovery.",
+  "changes": [
+    {
+      "scene": "completion-slash",
+      "width": 1280,
+      "region": "completion-menu",
+      "expect": "Public commands replace the internal popover close commands, with the first public row selected."
+    },
+    {
+      "scene": "completion-slash",
+      "width": 600,
+      "region": "completion-menu",
+      "expect": "The narrow menu likewise lists public commands and selects the first row."
+    }
+  ]
+}

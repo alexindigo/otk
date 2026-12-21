@@ -1,0 +1,19 @@
+{
+  "schema": 2,
+  "issue": "2.229",
+  "reason": "Keep a Work log entry point after recovery even when the turn ran no tools.",
+  "changes": [
+    {
+      "scene": "recovered-retry",
+      "width": 1280,
+      "region": "reply-footer",
+      "expect": "The Work log control opens the retained attempt history without an empty action track."
+    },
+    {
+      "scene": "recovered-retry",
+      "width": 600,
+      "region": "reply-footer",
+      "expect": "The Work log control opens the retained attempt history without an empty action track."
+    }
+  ]
+}

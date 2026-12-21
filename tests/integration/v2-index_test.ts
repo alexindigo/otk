@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
 import {
   assert,
   assertEquals,
@@ -6,14 +8,16 @@ import {
   assertRejects,
 } from "@std/assert";
 import { OperationFailure } from "@otk/protocol";
+import { hostedFailure } from "../../core/reports/contract-failure.ts";
 import { assertIdentityFields } from "../support/identity-assertions.ts";
 import {
   discoverV2,
-  opencodeV2ReadCodecs,
-  OpencodeV2ServerAdapter,
+  indexBackground,
   opencodeV2SessionID as ids,
+  registration,
 } from "@otk/harness-opencode-v2-server";
 import { DigestBridge } from "../../core/digest/bridge.ts";
+import { v2ReadCodecs } from "../../core/digest/providers.ts";
 import { IndexStore } from "../../core/index/store.ts";
 import type { HarnessSink, ProjectSeed } from "@otk/harness";
 import { FakeLlm } from "../support/fake-llm.ts";
@@ -38,14 +42,20 @@ Deno.test({
       const session = await native.createSession("Pending inventory race");
       const release = Promise.withResolvers<void>();
       resources().defer("pending inventory gate", () => release.resolve());
-      let armed = false, captured: string | undefined, inventories = 0;
+      let armed = false,
+        captured: string | undefined,
+        inventories = 0,
+        applied = 0;
       const settings = cfg(), counts: number[] = [];
-      const adapter = new OpencodeV2ServerAdapter(
+      const adapter = hostedFixture(
+        registration,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
         },
+        {},
+        testPublication(settings.messages),
         undefined,
         () => {},
         async (input, init) => {
@@ -68,6 +78,13 @@ Deno.test({
           return response;
         },
       );
+      const replacePermissions = adapter.native.pending.replacePermissions.bind(
+        adapter.native.pending,
+      );
+      adapter.native.pending.replacePermissions = (...args) => {
+        replacePermissions(...args);
+        if (captured) applied++;
+      };
       resources().defer("pending race adapter", () => {
         release.resolve();
         return adapter.core.stop();
@@ -92,24 +109,40 @@ Deno.test({
         },
       }, { chunks: ["Approved"] });
       await native.prompt(session.id, "Ask for approval");
+      await waitFor(() => counts.at(-1), (count) => count === 1);
+      // Pending events are keyed deltas, not inventory refresh requests. A real
+      // topology update requests the inventory while native reply stays usable.
+      const raw = await native.api.session.get({ sessionID: session.nativeID });
+      await native.api.project.update({
+        projectID: raw.projectID,
+        canonical: native.directory,
+      });
       await waitFor(() => captured, Boolean);
       const before = inventories;
-      await adapter.capabilities.permissions!.replyPermission({
-        sessionID: session.id,
+      const permissions = adapter.native.pending.contract.permissions;
+      const call = { signal: new AbortController().signal };
+      await permissions.reply({
         requestID: captured!,
-        reply: "once",
-      });
+        optionId: "once",
+      }, call);
       assertEquals(counts.at(-1), 0);
       const settled = counts.length;
       release.resolve();
-      await waitFor(() => inventories, (value) => value > before);
+      await waitFor(() => applied, (count) => count > 0);
+      console.info("Pending inventory race", {
+        before,
+        after: inventories,
+        applied,
+      });
       assertEquals(
         counts.slice(settled).filter(Boolean),
         [],
         "Captured pending metadata must never recreate attention after local settlement",
       );
       assertEquals(
-        await adapter.capabilities.permissions!.listPermissions(session.id),
+        (await permissions.list({
+          id: session.id as import("@otk/contract").SessionID,
+        }, call)).items,
         [],
       );
     }),
@@ -157,7 +190,7 @@ Deno.test({
         requests: string[] = [],
         seeds: ProjectSeed[] = [];
       const bridge = new DigestBridge({
-        reads: opencodeV2ReadCodecs,
+        reads: v2ReadCodecs,
         provider: "opencode-v2-server",
         statePath: native.root + "/topology-state",
         native: {
@@ -170,12 +203,16 @@ Deno.test({
         publish: () => {},
         diagnostic: () => {},
       });
-      const adapter = new OpencodeV2ServerAdapter(
+      const adapter = hostedFixture(
+        registration,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
+          nativeDbPath: native.db,
         },
+        { digest: bridge, ownDigest: true, nativeDbPath: native.db },
+        testPublication(settings.messages),
         undefined,
         () => {},
         (input, init) => {
@@ -185,10 +222,12 @@ Deno.test({
           );
           return fetch(input, init);
         },
-        bridge,
       );
       resources().defer("V2 topology adapter", () => adapter.core.stop());
-      await adapter.core.start({
+      const reachedSeeds = Promise.withResolvers<void>();
+      const allowSeeds = Promise.withResolvers<void>();
+      const projectOrder: string[] = [];
+      const starting = adapter.core.start({
         connection: () => {},
         indexReset: () => {},
         indexUpsert: () => {},
@@ -196,8 +235,27 @@ Deno.test({
         content: () => {},
         invalidate: () => {},
         bootstrapComplete: () => {},
-        projectSeeds: (rows) => seeds.push(...rows),
+        async projectSeeds(rows) {
+          reachedSeeds.resolve();
+          await allowSeeds.promise;
+          seeds.push(...rows);
+          projectOrder.push("seeded");
+        },
+        projectAuthority: () => projectOrder.push("authority"),
       });
+      try {
+        await Promise.race([
+          reachedSeeds.promise,
+          starting.then(() => {
+            throw new Error("V2 started before submitting project seeds");
+          }),
+        ]);
+        assertEquals(projectOrder, []);
+      } finally {
+        allowSeeds.resolve();
+      }
+      await starting;
+      assertEquals(projectOrder.slice(0, 2), ["seeded", "authority"]);
       assertObjectMatch(seeds.find((row) => row.directory === nested)!, {
         directory: nested,
         hasSessions: true,
@@ -248,7 +306,7 @@ Deno.test({
         before,
       );
       const fallback = new DigestBridge({
-        reads: opencodeV2ReadCodecs,
+        reads: v2ReadCodecs,
         provider: "opencode-v2-server",
         statePath: native.root + "/topology-fallback",
         native: {
@@ -334,16 +392,18 @@ Deno.test({
         seeds: ProjectSeed[] = [],
         requests: string[] = [];
       const errors: string[] = [];
+      const config = {
+        serviceFile: native.serviceFile,
+        db: native.db,
+        requestms: settings.harness.requestms,
+        attachments: settings.attachments,
+      };
       const bridge = new DigestBridge({
-        reads: opencodeV2ReadCodecs,
+        reads: v2ReadCodecs,
         provider: "opencode-v2-server",
         statePath: native.root + "/otk-state",
-        native: {
-          serviceFile: native.serviceFile,
-          db: native.db,
-          requestms: settings.harness.requestms,
-          attachments: settings.attachments,
-        },
+        native: config,
+        background: indexBackground(config),
         policy: settings.digest,
         metadata: (rows) => {
           for (const row of rows) index.upsertMetadata(row);
@@ -351,12 +411,16 @@ Deno.test({
         publish: () => {},
         diagnostic: (error) => errors.push(String(error)),
       });
-      const adapter = new OpencodeV2ServerAdapter(
+      const adapter = hostedFixture(
+        registration,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
+          nativeDbPath: native.db,
         },
+        { digest: bridge, ownDigest: true, nativeDbPath: native.db },
+        testPublication(settings.messages),
         await discoverV2(native.serviceFile),
         (error) => errors.push(String(error)),
         async (input, init) => {
@@ -366,7 +430,6 @@ Deno.test({
           );
           return await fetch(input, init);
         },
-        bridge,
       );
       resources().defer("V2 index adapter", () => adapter.core.stop());
       const sink: HarnessSink = {
@@ -378,7 +441,9 @@ Deno.test({
         content: () => {},
         invalidate: () => {},
         bootstrapComplete: () => {},
-        projectSeeds: (rows) => seeds.push(...rows),
+        projectSeeds: (rows) => {
+          seeds.push(...rows);
+        },
       };
       await adapter.core.start(sink);
       assertEquals(
@@ -405,6 +470,20 @@ Deno.test({
         directory: native.directory,
         parentID: ids.encode(child.id),
       }]);
+      assertIdentityFields(
+        await bridge.read("identity.batch", {
+          ids: [
+            ids.encode(grandchild.id),
+            ids.encode(grandchild.id),
+            ids.encode("ses_absent"),
+          ],
+        }, {
+          owner: "sql-identity",
+          priority: "user",
+          signal: new AbortController().signal,
+        }),
+        identity,
+      );
       await adapter.core.hydrate!([
         ids.encode(grandchild.id),
         "opcv1-ses_unproven",
@@ -457,11 +536,16 @@ Deno.test({
         "Error: Provider read: The operation has not completed",
       ]);
       // The same demand contract without a usable DB uses native cursor pages.
-      const apiOnly = new OpencodeV2ServerAdapter({
-        serviceFile: native.serviceFile,
-        harness: settings.harness,
-        messages: settings.messages,
-      });
+      const apiOnly = hostedFixture(
+        registration,
+        {
+          serviceFile: native.serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+        },
+        {},
+        testPublication(settings.messages),
+      );
       resources().defer("V2 API-only adapter", () => apiOnly.core.stop());
       await apiOnly.core.start({
         ...sink,
@@ -504,12 +588,22 @@ Deno.test({
         target = await native.createSession();
       const app = await SidecarTest.start(native), ws = new WsClient(app.url);
       await ws.connect();
-      const inbox = await ws.rpc<InboxBaseline>("inbox.get", {});
+      // D124: HTTP and welcome precede native inventory; this case starts with
+      // the authoritative summary, not the startup preview.
+      const inbox = await waitFor(
+        () => ws.rpc<InboxBaseline>("inbox.get", {}),
+        ({ inbox }) =>
+          inbox.summaries?.[native.directory]?.authority === "current",
+      );
       assertEquals(inbox.inbox.summaries?.[native.directory].sessionCount, 1);
-      const page = await ws.rpc<SessionListPage>("sessions.list", {
-        directory: native.directory,
-        parentID: null,
-      });
+      const page = await waitFor(
+        () =>
+          ws.rpc<SessionListPage>("sessions.list", {
+            directory: native.directory,
+            parentID: null,
+          }),
+        ({ load }) => load.state === "complete",
+      );
       assertEquals(page.load.state, "complete");
       assertEquals(page.items.map((row) => row.id), [target.id]);
       assertEquals(page.older, null);
@@ -562,11 +656,16 @@ Deno.test({
       });
       const index = new IndexStore();
       let bootstraps = 0;
-      const adapter = new OpencodeV2ServerAdapter({
-        serviceFile: native.serviceFile,
-        harness: settings.harness,
-        messages: settings.messages,
-      });
+      const adapter = hostedFixture(
+        registration,
+        {
+          serviceFile: native.serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+        },
+        {},
+        testPublication(settings.messages),
+      );
       resources().defer("V2 ancestry adapter", () => adapter.core.stop());
       await adapter.core.start({
         index,
@@ -617,7 +716,7 @@ Deno.test({
         target = await native.createSession(),
         settings = cfg();
       const bridge = new DigestBridge({
-        reads: opencodeV2ReadCodecs,
+        reads: v2ReadCodecs,
         provider: "opencode-v2-server",
         statePath: native.root + "/fallback-state",
         native: {
@@ -702,12 +801,15 @@ Deno.test({
           (entry.activity?.terminal ?? 0) > (previous?.activity?.terminal ?? 0)
         ) finishes++;
       });
-      const adapter = new OpencodeV2ServerAdapter(
+      const adapter = hostedFixture(
+        registration,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
         },
+        {},
+        testPublication(settings.messages),
         undefined,
         () => {},
         async (input, init) => {
@@ -719,9 +821,11 @@ Deno.test({
             await release.promise;
           }
           if (
-            terminalRead && url.pathname === `/api/session/${target.nativeID}`
+            terminalRead && failTerminal &&
+            url.pathname === `/api/session/${target.nativeID}`
           ) {
             failTerminal = false;
+            terminalRead = false;
             readFailures++;
             await response.body?.cancel();
             throw new TypeError("fixture terminal metadata read failed");
@@ -729,17 +833,15 @@ Deno.test({
           return response;
         },
       );
-      const apply = adapter.stream.ports.event;
-      adapter.stream.ports.event = async (...args) => {
-        terminalRead = failTerminal &&
+      const apply = adapter.native.stream.ports.event;
+      adapter.native.stream.ports.event = async (...args) => {
+        terminalRead ||= failTerminal &&
           /^session\.execution\.(succeeded|failed|interrupted)$/.test(
             args[0].type,
           );
-        try {
-          await apply(...args);
-        } finally {
-          terminalRead = false;
-        }
+        // Event dispatch queues metadata acquisition; the injection belongs to
+        // that read's lifetime, not the shorter dispatcher callback.
+        await apply(...args);
       };
       resources().defer("bootstrap finish adapter", () => adapter.core.stop());
       const starting = adapter.core.start({
@@ -824,15 +926,18 @@ Deno.test({
       const index = new IndexStore();
       let bootstraps = 0, unavailable = 0, staleReads = 0;
       let inventory: "native" | "fail" | "stale" = "native";
-      const adapter = new OpencodeV2ServerAdapter(
+      const adapter = hostedFixture(
+        registration,
         {
           serviceFile: native.serviceFile,
           harness: settings.harness,
           messages: settings.messages,
         },
+        {},
+        testPublication(settings.messages),
         undefined,
         (error) => {
-          if (error instanceof OperationFailure) unavailable++;
+          if (hostedFailure(error) instanceof OperationFailure) unavailable++;
         },
         (input, init) => {
           const url = new URL(
@@ -906,9 +1011,8 @@ Deno.test({
         () => index.getMetadata(target.id)?.attention.questions,
         (count) => count === 0,
       );
-      // Keyed settlement publishes before the inventory I/O diagnostic settles.
-      await waitFor(() => unavailable, (count) => count === 2);
-      assertEquals(unavailable, 2);
+      // Keyed settlement does not reacquire the failed location inventory.
+      assertEquals(unavailable, 1);
       inventory = "stale";
       native.proxy.disconnect();
       await waitFor(() => bootstraps, (count) => count === 3);
@@ -920,7 +1024,7 @@ Deno.test({
       assert(staleReads > 0);
       assertEquals(
         unavailable,
-        2,
+        1,
         "stale inventory must decode successfully, not masquerade as unavailable",
       );
     }),

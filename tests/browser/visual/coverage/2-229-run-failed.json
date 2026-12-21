@@ -1,0 +1,7 @@
+{
+  "issue": "2.229",
+  "frames": {
+    "run-failed@1280": "The transcript shows the partial reply and the retained cause of a genuinely failed native execution.",
+    "run-failed@600": "The narrow transcript shows the same partial reply and terminal failure cause."
+  }
+}

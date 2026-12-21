@@ -1,20 +1,52 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { fromFileUrl, join } from "@std/path";
-import { type Capabilities, ContentReplay, type Harness } from "@otk/harness";
+import {
+  type Capabilities,
+  ContentReplay,
+  type Harness,
+  type HarnessSink,
+} from "@otk/harness";
+import type { PermissionRequest, SessionMetadata } from "@otk/protocol";
 import { startApplication } from "../../application.ts";
+import { InstanceRegistry } from "../../core/instances.ts";
 import { cfg } from "./config.ts";
 import { resources } from "./resources.ts";
 import { fixturePage } from "./message-pages.ts";
+
+/** External backend scenes publish both their payloads and native input keys. */
+export function publishFixturePermissions(
+  app: Awaited<ReturnType<typeof startApplication>>,
+  sessionID: string,
+  pending: readonly PermissionRequest[],
+): void {
+  const entry = app.index.getMetadata(sessionID);
+  if (!entry) throw new Error(`Missing fixture session: ${sessionID}`);
+  app.index.upsertMetadata({
+    ...entry,
+    attention: { ...entry.attention, permissions: pending.length },
+    activity: {
+      ...entry.activity,
+      permissions: { keys: pending.map(({ id }) => id), fresh: true },
+    },
+  });
+}
 
 /** Real core composition with caller-supplied optional backend capabilities. */
 export async function coreBackendFixture(
   root: string,
   capabilities: Capabilities = {},
   identity = "tstv1-core",
-  options: Pick<
-    NonNullable<Parameters<typeof startApplication>[3]>,
-    "diagnostics" | "sources"
-  > = {},
+  options:
+    & Pick<
+      NonNullable<Parameters<typeof startApplication>[3]>,
+      "diagnostics" | "sources"
+    >
+    & Pick<Harness["core"], "snapshotMessages">
+    & {
+      emptyTranscript?: boolean;
+      instances?: (backend: Harness) => InstanceRegistry;
+      beforeStart?: (settings: ReturnType<typeof cfg>) => void;
+    } = {},
 ) {
   const scope = resources();
   const settings = cfg();
@@ -36,11 +68,20 @@ export async function coreBackendFixture(
   });
   const page = (messages: import("@otk/protocol").Message[], before?: string) =>
     fixturePage(identity, messages, before, session, replay.clock(identity));
+  const {
+    snapshotMessages,
+    emptyTranscript,
+    instances,
+    beforeStart,
+    ...applicationOptions
+  } = options;
+  let publisher: HarnessSink | undefined;
   const backend: Harness = {
     core: {
       kind: "external",
       version: "1",
       start(sink) {
+        publisher = sink;
         sink.connection("connected");
         sink.indexReset([{
           id: session.id,
@@ -92,29 +133,33 @@ export async function coreBackendFixture(
         });
       },
       listMessages: () =>
-        Promise.resolve(page([{
-          id: "message",
-          sessionID: identity,
-          role: "user",
-          time: { created: 1 },
-          parts: [{
-            id: "text",
-            kind: "text",
-            synthetic: false,
-            blocks: [{
-              b: "paragraph",
-              inline: [{ i: "text", text: "Core transcript" }],
+        Promise.resolve(page(
+          emptyTranscript ? [] : [{
+            id: "message",
+            sessionID: identity,
+            role: "user",
+            time: { created: 1 },
+            parts: [{
+              id: "text",
+              kind: "text",
+              synthetic: false,
+              blocks: [{
+                b: "paragraph",
+                inline: [{ i: "text", text: "Core transcript" }],
+              }],
             }],
           }],
-        }])),
+        )),
+      snapshotMessages,
     },
     capabilities,
   };
+  beforeStart?.(settings);
   const app = await startApplication(
     settings,
-    backend,
+    instances?.(backend) ?? InstanceRegistry.standalone(backend),
     fromFileUrl(new URL("../../web/dist/", import.meta.url)),
-    options,
+    applicationOptions,
   );
   const stop = app.stop.bind(app);
   const emit = app.connections.content.bind(app.connections);
@@ -127,6 +172,19 @@ export async function coreBackendFixture(
     app,
     session,
     page,
+    /** Publish native metadata synchronously through the fixture publisher. */
+    publishSessions(...rows: SessionMetadata[]) {
+      if (!publisher) {
+        throw new Error("Missing fixture session publisher");
+      }
+      for (const row of rows) publisher.indexUpsert(row);
+      for (const row of rows) {
+        if (!app.index.getMetadata(row.id)) {
+          throw new Error(`Unpublished fixture session: ${row.id}`);
+        }
+      }
+      return Promise.resolve();
+    },
     clock: (id = identity) => replay.clock(id),
     url: `http://127.0.0.1:${app.server.addr.port}`,
   };

@@ -2,7 +2,7 @@
 import { assertEquals } from "@std/assert";
 import type { AssistantMessage } from "@otk/protocol";
 import { projectReplies } from "../transcript-projection.ts";
-import { reduceMessage } from "../reduce.ts";
+import { reduceMessage } from "@otk/protocol";
 import { isAssistantTerminal, usageHeader } from "@otk/protocol";
 const call = (id: string, created: number): AssistantMessage => ({
   id,

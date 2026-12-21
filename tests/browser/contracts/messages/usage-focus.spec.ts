@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
@@ -14,7 +15,7 @@ test("messages.usage-preview-retains-loading-region-focus", {
     panel = page.locator(".otk-turn-usage :popover-open"),
     region = page.getByRole("region", { name: "Model calls", exact: true });
   await expect(trigger).toHaveText(/^3 model calls/);
-  await page.locator("textarea[name=prompt]").click();
+  await promptBox(page).click();
   await trigger.focus();
   await expect(panel).toBeVisible();
   await expect.poll(() => frames.held.length).toBeGreaterThan(0);

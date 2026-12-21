@@ -5,13 +5,37 @@ const eventKey = (key: PropertyKey): key is string =>
   typeof key === "string" && key.startsWith("on") && key.length > 2 &&
   !key.includes(":");
 
+/** Keep file chooser mechanics at the native input, not in the feature owner. */
+export function nativeFilePicker(onFile: (file: File | undefined) => void) {
+  let input: HTMLInputElement | undefined;
+  onCleanup(() => input = undefined);
+  return {
+    ref(element: HTMLInputElement) {
+      input = element;
+    },
+    open() {
+      input?.click();
+    },
+    change(event: Event & { currentTarget: HTMLInputElement }) {
+      const field = event.currentTarget;
+      onFile(field.files?.[0]);
+      // The selected File has been captured; allow the same file to be picked again.
+      field.value = "";
+    },
+  };
+}
+
 /** Native spreads/dynamic tags bypass compiler event policy. Own their listeners
  * at the DOM edge instead of installing source-retaining delegated event getters. */
-export function nativeAttributes<T extends object>(read: () => T) {
+export function nativeAttributes<T extends object>(
+  read: () => T,
+  omit: readonly PropertyKey[] = [],
+) {
   const [element, setElement] = createSignal<HTMLElement>();
   let release = () => {};
   const visible = (key: PropertyKey) =>
-    typeof key === "string" && key !== "ref" && !eventKey(key);
+    typeof key === "string" && key !== "ref" && !eventKey(key) &&
+    !omit.includes(key);
   const attributes = new Proxy({} as T, {
     ownKeys: () => Reflect.ownKeys(read()).filter(visible),
     has: (_, key) => visible(key) && Reflect.has(read(), key),

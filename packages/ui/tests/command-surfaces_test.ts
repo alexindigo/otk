@@ -1,9 +1,61 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { CommandHub } from "@otk/client";
+import { CommandHub, effectiveSelection, emptyDraft } from "@otk/client";
 import { registerCompactCommand } from "../features/prompt/compact.ts";
-import { registerSlashPrompt } from "../features/prompt/slash.ts";
-import { type PromptContext, PromptRegistry } from "../registries/prompt.ts";
+import {
+  registerSlashPrompt,
+  submitPromptCommand,
+} from "../features/prompt/slash.ts";
+import {
+  type ComposerBindings as PromptContext,
+  PromptRegistry,
+} from "../registries/prompt.ts";
+
+Deno.test("palette slash and explicit skill submissions preserve an empty edit mask", async () => {
+  const model = { provider: "native", model: "selected" };
+  const draft = emptyDraft();
+  const inputs: unknown[] = [];
+  const ctx: Parameters<typeof submitPromptCommand>[0] = {
+    ready: () => Promise.resolve(),
+    change: (change) => typeof change === "function" ? change(draft) : change,
+    nextSelection: () =>
+      effectiveSelection(draft, {
+        agents: [],
+        context: { model },
+      }),
+    send: (input) => {
+      inputs.push(input);
+      return Promise.resolve({ kind: "accepted", messageID: "msg_fixture" });
+    },
+  };
+  await submitPromptCommand(ctx, {
+    name: "probe",
+    aliases: [],
+    source: "server",
+  });
+  await submitPromptCommand(
+    ctx,
+    { name: "fixture-skill", aliases: [], source: "skill" },
+    { skill: { name: "fixture-skill", id: "skill-id" } },
+  );
+  const projected = {
+    kind: "command",
+    arguments: "",
+    model,
+    agent: undefined,
+    variant: undefined,
+    selectionEdits: [],
+    parts: [],
+  };
+  assertEquals(inputs, [
+    { ...projected, command: "probe" },
+    {
+      ...projected,
+      command: "fixture-skill",
+      skill: { name: "fixture-skill", id: "skill-id" },
+    },
+  ]);
+});
 
 Deno.test("an available compact action appears in the slash source", async () => {
   const commands = new CommandHub(() => ({ sidecar: "one", session: "root" }));
@@ -56,13 +108,15 @@ Deno.test("slash parses registered arguments and retains the command draft on re
     mode: "normal",
     chips: [],
   };
+  const writeDraft = (update: (value: typeof draft) => typeof draft) =>
+    draft = update(draft);
   const ctx = {
     commands,
     props: { connected: false },
     active: () => true,
     fail: (error: unknown) => errors.push(error),
-    change: (update: (value: typeof draft) => typeof draft) =>
-      draft = update(draft),
+    change: writeDraft,
+    settleDraft: writeDraft,
     own: (release: () => void) => releases.push(release),
     mount: (setup: () => void | (() => void)) => {
       const release = setup();
@@ -84,21 +138,15 @@ Deno.test("slash parses registered arguments and retains the command draft on re
   });
   try {
     assertEquals(feature.source!.revision!() !== before, true);
-    assertEquals(
-      await feature.beforeSubmit!(
-        draft as Parameters<NonNullable<typeof feature.beforeSubmit>>[0],
-      ),
-      true,
-    );
+    await feature.localCommand!(
+      draft as Parameters<NonNullable<typeof feature.localCommand>>[0],
+    )!();
     assertEquals(calls, ["a quoted phrase"]);
     draft = { ...draft, input: "/fixture.echo" };
     const original = draft;
-    assertEquals(
-      await feature.beforeSubmit!(
-        draft as Parameters<NonNullable<typeof feature.beforeSubmit>>[0],
-      ),
-      true,
-    );
+    await feature.localCommand!(
+      draft as Parameters<NonNullable<typeof feature.localCommand>>[0],
+    )!();
     assertEquals(draft, original);
     assertEquals(errors.length, 1);
     assertEquals(calls, ["a quoted phrase"]);

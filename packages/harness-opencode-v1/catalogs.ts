@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  DirectoryCatalogs as Catalogs,
-  type ProviderReadPort,
-} from "@otk/harness";
-import type { DirectoryCatalogKinds } from "@otk/protocol";
+import { DirectoryCatalogs as Catalogs } from "./directory-catalogs.ts";
+import type { DirectoryCatalogKinds } from "./catalog-facts.ts";
+import type { ScheduledCatalogReads } from "./catalog-executor.ts";
 import type { PendingQuestions } from "./pending-questions.ts";
 import type { Envelope } from "./types.ts";
-export type { CatalogContributions, CatalogLease } from "@otk/harness";
-import type { DirectoryCatalogOptions as CatalogOptions } from "@otk/harness";
+export type {
+  CatalogContributions,
+  CatalogLease,
+} from "./directory-catalogs.ts";
+import type { DirectoryCatalogOptions as CatalogOptions } from "./directory-catalogs.ts";
 
 const nativeCatalogEvents: Record<
   string,
@@ -16,6 +17,8 @@ const nativeCatalogEvents: Record<
   "catalog.updated": ["models"],
   "integration.updated": ["models", "resources", "commands"],
   "reference.updated": ["agents", "commands", "skills", "resources"],
+  "project.updated": ["project"],
+  "vcs.branch.updated": ["repository"],
 };
 export const catalogEventTypes: ReadonlySet<string> = new Set(
   Object.keys(nativeCatalogEvents),
@@ -25,10 +28,32 @@ export interface DirectoryCatalogOptions extends CatalogOptions {
 }
 /** Native invalidation and pending authority wrap the shared volatile owner. */
 export class DirectoryCatalogs extends Catalogs {
-  constructor(reads: ProviderReadPort, options: DirectoryCatalogOptions) {
+  constructor(reads: ScheduledCatalogReads, options: DirectoryCatalogOptions) {
     super(reads, {
       ...options,
       contributions: {
+        models: {
+          read: (directory, signal, owner, intent, warm) =>
+            reads.read("catalog.models", { directory }, {
+              owner,
+              signal,
+              priority: intent === "warm" ? "background" : "user",
+              ...(intent === "warm" ? { optional: true } : {}),
+              warm,
+            }),
+        },
+        project: (directory, signal, owner, intent) =>
+          reads.read("catalog.project", { directory }, {
+            owner,
+            signal,
+            priority: intent === "warm" ? "background" : "user",
+          }),
+        repository: (directory, signal, owner, intent) =>
+          reads.read("catalog.repository", { directory }, {
+            owner,
+            signal,
+            priority: intent === "warm" ? "background" : "user",
+          }),
         questions: async (directory, signal, owner) => {
           for (;;) {
             const capture = options.questions?.capture(directory);
@@ -56,10 +81,28 @@ export class DirectoryCatalogs extends Catalogs {
       },
     });
   }
+  /** Borrow only models; watch and demand can join or promote the same work. */
+  warmModels(directory: string): () => void {
+    const lease = this.acquire(directory, false, "read");
+    const controller = new AbortController();
+    void lease.get("models", controller.signal, "warm").catch(
+      () => {/* The catalog owner publishes acquisition failures. */},
+    );
+    return () => {
+      controller.abort();
+      lease.release();
+    };
+  }
   event(event: Envelope): readonly (keyof DirectoryCatalogKinds)[] | undefined {
     const kinds = nativeCatalogEvents[event.payload.type];
     if (!kinds) return;
-    if (event.directory === undefined) this.invalidateAll(kinds);
+    if (event.payload.type === "project.updated") {
+      const id = event.payload.properties?.id;
+      this.invalidateProject(
+        typeof id === "string" ? id : undefined,
+        event.directory,
+      );
+    } else if (event.directory === undefined) this.invalidateAll(kinds);
     else this.invalidate(event.directory, kinds);
     return kinds;
   }

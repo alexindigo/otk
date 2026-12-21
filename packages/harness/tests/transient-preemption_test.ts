@@ -63,11 +63,42 @@ test("spare native I/O capacity admits an urgent read without retiring its peer"
     preempted = true;
   }, 2);
   const signal = new AbortController().signal;
-  const optional = await admission.acquire(signal, false);
-  const urgent = await admission.acquire(signal, true);
+  const optional = await admission.acquire(
+    signal,
+    false,
+    undefined,
+    "interactive",
+  );
+  const urgent = await admission.acquire(
+    signal,
+    true,
+    undefined,
+    "interactive",
+  );
   assertEquals(preempted, false);
   urgent();
   optional();
+});
+
+test("the shared native scheduler admits identity while a history page holds its lane", async () => {
+  const admission = new ReadAdmission();
+  const bulk = new AbortController(), small = new AbortController();
+  const release = await admission.acquire(bulk.signal, true, undefined, "bulk");
+  try {
+    const queued = admission.acquire(bulk.signal, true, undefined, "bulk");
+    const settled = Promise.allSettled([queued]);
+    const read = await admission.acquire(
+      small.signal,
+      true,
+      undefined,
+      "interactive",
+    );
+    read();
+    bulk.abort();
+    assertEquals((await settled)[0].status, "rejected");
+  } finally {
+    release();
+  }
 });
 
 test("essential native admission preempts and retries a revocable transient read", async () => {
@@ -88,7 +119,12 @@ test("essential native admission preempts and retries a revocable transient read
     async (signal, turn) => {
       attempts++;
       const release = await turn.wait(
-        admission.acquire(signal, false, () => scheduler.interruptIO(signal)),
+        admission.acquire(
+          signal,
+          false,
+          () => scheduler.interruptIO(signal),
+          "interactive",
+        ),
       );
       entered = true;
       const body = Promise.withResolvers<void>();
@@ -123,7 +159,9 @@ test("essential native admission preempts and retries a revocable transient read
       await new Promise((resolve) => setTimeout(resolve, 0));
     }
     const urgent = scheduler.execute(async (signal, turn) => {
-      const release = await turn.wait(admission.acquire(signal, true));
+      const release = await turn.wait(
+        admission.acquire(signal, true, undefined, "interactive"),
+      );
       assertEquals(
         joined,
         true,

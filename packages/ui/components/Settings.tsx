@@ -1,18 +1,28 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { tooltip } from "./tooltip.ts";
 import { ViewHeader } from "./View.tsx";
 import "./Settings.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import { For, Show } from "solid-js";
 import {
   type DiscoveryState,
-  duration,
+  elapsed,
   LOCAL_SIDECAR,
   type SidecarState,
+  unavailableHarnesses,
 } from "@otk/client";
+import {
+  type HydrationSettings,
+  MAX_HYDRATION_LIMIT,
+  MIN_HYDRATION_LIMIT,
+  parseHydrationLimit,
+} from "@otk/protocol";
 import Form, { FormInput } from "./Form.tsx";
+import TimeText from "./TimeText.tsx";
 import Login from "./Login.tsx";
 import Setup from "./Setup.tsx";
 import ConnectionBadge from "./ConnectionBadge.tsx";
+import ServerIdentity from "./ServerIdentity.tsx";
 import { ownedAction } from "../keyboard/context.tsx";
 export default function Settings(props: {
   sidecars: SidecarState[];
@@ -32,7 +42,15 @@ export default function Settings(props: {
   onClose(): void;
   notifications?: import("solid-js").Element;
   appearance?: import("solid-js").Element;
+  composer?: import("solid-js").Element;
   transcript?: import("solid-js").Element;
+  hydration?: {
+    value: HydrationSettings;
+    onSave(next: HydrationSettings): Promise<void> | void;
+  };
+  signing?: import("solid-js").Element;
+  targets?: import("solid-js").Element;
+  adapters?: import("solid-js").Element;
 }): import("solid-js").Element {
   const defaults = () =>
     props.sidecars.find((item) => item.id === LOCAL_SIDECAR)?.defaults;
@@ -48,6 +66,7 @@ export default function Settings(props: {
         title="Settings / servers"
         actions={
           <button
+            {...tooltip("Settings - return to the session view.")}
             type="button"
             onClick={() => void close()}
           >
@@ -57,8 +76,74 @@ export default function Settings(props: {
       />
       <ScrollRegion class="otk-settings-body">
         <div class="otk-settings-content">
+          {props.adapters}
           {props.appearance}
+          <Show when={props.composer}>
+            <section
+              class="otk-composer-settings"
+              aria-label="Composer settings"
+            >
+              <h2>Composer</h2>
+              {props.composer}
+            </section>
+          </Show>
           {props.transcript}
+          <Show when={props.hydration}>
+            {(hydration) => (
+              <section
+                class="otk-hydration-settings"
+                aria-label="Hydration settings"
+              >
+                <h2>Background hydration</h2>
+                <Form
+                  title="Background hydration"
+                  submitLabel="Save hydration"
+                  tooltip="Hydration settings - save background cache limits."
+                  pendingLabel="Saving hydration settings..."
+                  onSubmit={async (data) => {
+                    const recent = parseHydrationLimit(
+                      String(data.get("recentSessionsPerProject") ?? ""),
+                    );
+                    const tasks = parseHydrationLimit(
+                      String(data.get("tasksPageSize") ?? ""),
+                    );
+                    if (recent === null || tasks === null) {
+                      throw new Error(
+                        `Enter whole numbers between ${MIN_HYDRATION_LIMIT} and ${MAX_HYDRATION_LIMIT}.`,
+                      );
+                    }
+                    await hydration().onSave({
+                      recentSessionsPerProject: recent,
+                      tasksPageSize: tasks,
+                    });
+                  }}
+                >
+                  <label>
+                    Recent sessions per project<FormInput
+                      name="recentSessionsPerProject"
+                      type="number"
+                      min={MIN_HYDRATION_LIMIT}
+                      max={MAX_HYDRATION_LIMIT}
+                      step={1}
+                      value={String(hydration().value.recentSessionsPerProject)}
+                      required
+                    />
+                  </label>
+                  <label>
+                    Tasks page size<FormInput
+                      name="tasksPageSize"
+                      type="number"
+                      min={MIN_HYDRATION_LIMIT}
+                      max={MAX_HYDRATION_LIMIT}
+                      step={1}
+                      value={String(hydration().value.tasksPageSize)}
+                      required
+                    />
+                  </label>
+                </Form>
+              </section>
+            )}
+          </Show>
           {props.notifications}
           <For each={props.sidecars} keyed={(item) => item.id}>
             {(sidecar) => (
@@ -66,21 +151,27 @@ export default function Settings(props: {
                 class="otk-sidecar-card"
                 data-settings-sidecar={sidecar().id}
               >
-                <header>
-                  <h2>{sidecar().label}</h2>
-                  <Show when={sidecar().id !== LOCAL_SIDECAR}>
-                    <button
-                      type="button"
-                      onClick={() => void remove(sidecar().id)}
-                    >
-                      Remove server
-                    </button>
-                  </Show>
-                </header>
+                <ServerIdentity
+                  variant="settings"
+                  label={sidecar().label}
+                  actions={
+                    <Show when={sidecar().id !== LOCAL_SIDECAR}>
+                      <button
+                        {...tooltip(
+                          `Server ${sidecar().label} - remove this connection from OTK.`,
+                        )}
+                        type="button"
+                        onClick={() => void remove(sidecar().id)}
+                      >
+                        Remove server
+                      </button>
+                    </Show>
+                  }
+                />
                 <p>{sidecar().baseUrl || "Serving server · relative /api/"}</p>
-                <ConnectionBadge sidecar={sidecar()} />
-                <Show when={sidecar().error}>
-                  <p class="otk-error" role="alert">{sidecar().error}</p>
+                <ConnectionBadge sidecar={sidecar()} label={false} />
+                <Show when={unavailableHarnesses(sidecar())}>
+                  {(notice) => <p>{notice()}</p>}
                 </Show>
                 <Show when={sidecar().status === "login required"}>
                   <div class="otk-sidecar-auth">
@@ -138,7 +229,9 @@ export default function Settings(props: {
           <Form
             title="Add server"
             submitLabel="Add server"
-            pendingLabel="Checking server…"
+            tooltip="Server connection - check and add the entered server."
+            cancelTooltip="Server check - cancel the connection attempt."
+            pendingLabel="Checking server..."
             pending={props.discovery?.pending}
             editableWhilePending
             feedback={props.discovery ? null : undefined}
@@ -164,9 +257,8 @@ export default function Settings(props: {
               />
             </label>
             <label>
-              Label<FormInput
+              Name (optional)<FormInput
                 name="label"
-                placeholder="Optional name"
                 value={props.addition?.label}
                 onInput={(event) =>
                   props.onEditAdd?.({ label: event.currentTarget.value })}
@@ -182,18 +274,14 @@ export default function Settings(props: {
                   {(step) => (
                     <li data-discovery-step={step().key}>
                       <strong>{step().label}</strong>{" "}
-                      <span>{duration(step().elapsedMs)}</span>
+                      <TimeText time={elapsed(step().elapsedMs)} />
                       <Show when={step().result}>
-                        <p
-                          class={step().result?.kind === "error"
-                            ? "otk-error"
-                            : undefined}
-                          role={step().result?.kind === "error"
-                            ? "alert"
-                            : undefined}
+                        <Show
+                          when={step().result?.kind === "error"}
+                          fallback={<p>{step().result?.text}</p>}
                         >
-                          {step().result?.text}
-                        </p>
+                          <p>Unsuccessful</p>
+                        </Show>
                       </Show>
                     </li>
                   )}
@@ -201,6 +289,8 @@ export default function Settings(props: {
               </ol>
             </Show>
           </Form>
+          {props.targets}
+          {props.signing}
         </div>
       </ScrollRegion>
     </section>

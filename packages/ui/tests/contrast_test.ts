@@ -45,6 +45,16 @@ const backgrounds = [
   "bg-code",
   "bg-inline-code",
 ] as const;
+
+Deno.test("shared CTA label and glyph stroke retain the reference colors in every built-in theme", () => {
+  const themes = new ThemeRegistry();
+  registerOtkThemes(themes);
+  for (const theme of themes.list()) {
+    const colors = themes.resolve(theme.id, theme.mode).colors;
+    assertEquals(colors["cta-label"], "#ffffff", theme.id);
+    assertEquals(colors["cta-stroke"], "#4b5563", theme.id);
+  }
+});
 Deno.test("every theme text, CTA and focus pair meets its contrast contract on every surface, hover and selection", () => {
   const themes = new ThemeRegistry();
   registerOtkThemes(themes);

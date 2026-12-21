@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ProjectTopology } from "@otk/protocol";
-import type { ProjectIdentityFact } from "@otk/harness";
+import type { ProjectIdentityFact, ProjectTopology } from "./project-facts.ts";
 
 /** Native NULL is unrecorded; empty path is positive exact-checkout evidence. */
 export function recordedCheckout(
@@ -22,6 +21,8 @@ export function recordedCheckout(
 export interface NativeProjectTopology {
   id: string;
   canonical: string;
+  name?: string;
+  icon?: { color?: string };
   /** Undefined means inventory failed, not a complete empty inventory. */
   worktrees?: readonly { directory: string; strategy?: string }[];
 }
@@ -29,8 +30,23 @@ export interface NativeProjectTopology {
 /** Native project identity bounds path matching; exact session scopes stay intact. */
 export class V2ProjectTopology {
   readonly #projects = new Map<string, NativeProjectTopology>();
+  readonly #inventories = new Map<
+    string,
+    readonly { directory: string; kind: "worktree" | "checkout" }[]
+  >();
   constructor(projects: readonly NativeProjectTopology[]) {
-    for (const project of projects) this.#projects.set(project.id, project);
+    for (const project of projects) {
+      this.#projects.set(project.id, project);
+      if (project.worktrees) {
+        this.#inventories.set(
+          project.id,
+          project.worktrees.map((row) => ({
+            directory: row.directory,
+            kind: row.strategy === "git" ? "worktree" : "checkout",
+          })),
+        );
+      }
+    }
   }
   facts(
     directory: string,
@@ -48,10 +64,7 @@ export class V2ProjectTopology {
       repoID: projectID,
       canonicalRoot: project?.canonical,
       recordedRoot: recordedCheckout(directory, subpath) ?? null,
-      inventory: project?.worktrees?.map((row) => ({
-        directory: row.directory,
-        kind: row.strategy === "git" ? "worktree" : "checkout",
-      })),
+      inventory: this.#inventories.get(projectID),
     }];
   }
   roots(): string[] {

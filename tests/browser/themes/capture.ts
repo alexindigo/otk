@@ -47,11 +47,17 @@ export async function capture(
     await sidebarWheelContained(page);
   }
   const scale = await page.evaluate(() => devicePixelRatio);
+  // A bounded shell already fills its viewport. Beyond-viewport capture
+  // temporarily relays out the page in Chromium and can reset nested readers.
+  // Only flowing component galleries need the full-document capture path.
+  const bounded = before.cssContentSize.width ===
+      before.cssLayoutViewport.clientWidth &&
+    before.cssContentSize.height === before.cssLayoutViewport.clientHeight;
   const { data } = await cdp.send("Page.captureScreenshot", {
     format: "png",
     fromSurface: true,
-    captureBeyondViewport: true,
-    clip: { ...before.cssContentSize, scale: 1 },
+    captureBeyondViewport: !bounded,
+    ...(bounded ? {} : { clip: { ...before.cssContentSize, scale: 1 } }),
   });
   const bytes = Buffer.from(data, "base64");
   expect(bytes.readUInt32BE(16)).toBe(

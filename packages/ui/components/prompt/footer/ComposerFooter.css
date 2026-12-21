@@ -1,0 +1,20 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-prompt-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  grid-template-rows: auto;
+  align-items: center;
+  gap: var(--space-1);
+  padding-top: var(--space-1);
+}
+.otk-prompt-actions.is-collapsed {
+  padding-block-start: 0;
+  min-block-size: var(--row-compact);
+}
+.otk-composer-extensions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-1);
+}

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { expect, test } from "../fixtures/evidence.ts";
 import { openSession } from "../fixtures/wire.ts";
-import { openWorkLogs } from "../pages/transcript.ts";
+import { openLatestWork, sessionStatus } from "../pages/transcript.ts";
 
 test.describe("fixture family retirement", {
   tag: ["@fixture-acceptance", "@harness"],
@@ -31,19 +32,18 @@ test.describe("fixture family retirement", {
       });
       await state.queue([name + " completed."]);
       await state.queue([name + " parent completed."]);
-      const input = page.locator("textarea[name=prompt]");
+      const input = promptBox(page);
       await input.fill(name);
       await input.press("Enter");
       await expect(page.locator("[data-role=assistant] .otk-text").last())
         .toHaveText(name + " parent completed.");
-      await openWorkLogs(page);
+      await openLatestWork(page);
       await expect(
         page.locator("[data-tool=task][data-tool-status=completed]").filter({
           hasText: name,
         }),
       ).toHaveCount(1);
-      await expect(page.locator(`[data-session="${parent.id}"]`))
-        .toHaveAttribute("data-status", "idle");
+      await sessionStatus(page, parent.id, "idle");
     }
     const children = await state.native<{ id: string }[]>(
       `/session/${parent.id}/children`,
@@ -81,8 +81,8 @@ test.describe("fixture family retirement", {
     });
     await state.queue(["Clean family observer reply."]);
     await openSession(state, page, session.id);
-    await page.locator("textarea[name=prompt]").fill("Clean family observer");
-    await page.locator("textarea[name=prompt]").press("Enter");
+    await promptBox(page).fill("Clean family observer");
+    await promptBox(page).press("Enter");
     await expect(page.locator("[data-role=assistant] .otk-text")).toHaveText(
       "Clean family observer reply.",
     );

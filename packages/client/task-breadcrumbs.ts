@@ -5,63 +5,124 @@ import type {
   SessionHierarchyNode,
   TaskRecord,
 } from "@otk/protocol";
-import { sessionAncestors } from "@otk/protocol";
-import { aggregateStatus, type OperationAttention } from "./inbox.ts";
+import { entityKey, sessionAncestors, taskEntityID } from "@otk/protocol";
+import type { InboxStatus, OperationAttention } from "./inbox.ts";
 import {
-  projectTabGroups,
-  resolveTabHierarchy,
-  type TabGroup,
-} from "./tab-groups.ts";
+  createEntityStateStore,
+  type EntityStateStore,
+} from "./entity-state.ts";
+import { publishedTaskGroups, type TabGroup } from "./tab-groups.ts";
 export interface TaskCrumb {
   id: string;
-  kind: "member" | "ancestor";
+  kind: "member" | "ancestor" | "helper";
   helper: boolean;
   depth: number;
   /** Compatibility flag for navigable orientation links, including local parents. */
   external?: boolean;
 }
+export interface TrailCrumb extends TaskCrumb {
+  status: InboxStatus;
+  dependencies?: number;
+  run?: { startedAt: number; endedAt?: number };
+}
+export interface TrailModel {
+  crumbs: TrailCrumb[];
+  path: TrailCrumb[];
+  task?: string;
+}
+/** D67: crumbs describe ancestry, not task membership. */
+export function createTrail() {
+  type Entry = IndexMetadata & OperationAttention;
+  type Link = Pick<Entry, "parentID" | "directory">;
+  let source: ReadonlyMap<string, Entry> | undefined;
+  let selected: string | undefined;
+  let links = new Map<string, Link | undefined>();
+  let ids: string[] = [];
+  let published: TrailModel = { path: [], crumbs: [] };
+  let previousOwners: ReadonlyMap<string, TabGroup> | undefined;
+  let replica: EntityStateStore | undefined, revision = -1, stale = false;
 
-/** Visibility borrows the complete partition; it cannot admit another group's
- * members. Quiet inherited members retire unless they are the viewed session. */
-export function groupBreadcrumbs(
-  group: TabGroup,
-  entries: ReadonlyMap<string, IndexMetadata & OperationAttention>,
-  mandatory: ReadonlySet<string>,
-  selected?: string,
-): TaskCrumb[] {
-  const roots = new Set(group.roots), members = new Set(group.members);
-  const result: TaskCrumb[] = [];
-  for (const id of group.members) {
-    if (!roots.has(id) && !mandatory.has(id) && id !== selected) continue;
-    const ancestors = sessionAncestors(id, (key) => entries.get(key));
-    const at = ancestors.findIndex((ancestor) => roots.has(ancestor));
-    result.push({
-      id,
-      kind: "member",
-      helper: !roots.has(id),
-      depth: roots.has(id) ? 0 : at < 0 ? 1 : at + 1,
+  return (
+    owners: ReadonlyMap<string, TabGroup>,
+    entries: ReadonlyMap<string, Entry>,
+    entities: EntityStateStore,
+    current: string | undefined,
+  ): TrailModel => {
+    const nextRevision = entities.revision, nextStale = entities.isStale;
+    if (
+      current === selected && source === entries && previousOwners === owners &&
+      replica === entities && revision === nextRevision && stale === nextStale
+    ) return published;
+    // Retain the terminal missing link too: its arrival can extend the trail.
+    // A metadata replacement only checks those borrowed links, not the chain.
+    if (
+      current !== selected || source !== entries &&
+        [...links].some(([id, before]) => {
+          const row = entries.get(id);
+          return !!before !== !!row || before?.parentID !== row?.parentID ||
+            before?.directory !== row?.directory;
+        })
+    ) {
+      links = new Map();
+      const lookup = (id: string) => {
+        const row = entries.get(id);
+        const link = row &&
+          { parentID: row.parentID, directory: row.directory };
+        links.set(id, link);
+        return link;
+      };
+      ids = current
+        ? [...sessionAncestors(current, lookup).toReversed(), current].filter(
+          (id) => links.get(id) !== undefined,
+        )
+        : [];
+    }
+    selected = current;
+    source = entries;
+    previousOwners = owners;
+    replica = entities;
+    revision = nextRevision;
+    stale = nextStale;
+
+    const group = current ? owners.get(current) : undefined;
+    const task = group && entityKey("task", taskEntityID(group.kind, group.id));
+    const directory = current ? links.get(current)?.directory : undefined;
+    const before = published.path;
+    let changed = before.length !== ids.length;
+    const path = ids.map((id, depth): TrailCrumb => {
+      const link = links.get(id)!;
+      const external = !group || owners.get(id) !== group ||
+        link.directory !== directory;
+      const helper = !!link.parentID;
+      const verdict = stale
+        ? undefined
+        : entities.get(entityKey("session", id));
+      const status = verdict?.state ?? "none";
+      const dependencies = verdict?.dependencies;
+      const previous = before[depth];
+      if (
+        previous?.id === id && previous.helper === helper &&
+        !!previous.external === external && previous.status === status &&
+        previous.dependencies === dependencies
+      ) return previous;
+      changed = true;
+      return {
+        id,
+        kind: external ? "ancestor" : "member",
+        helper,
+        depth,
+        status,
+        ...(dependencies === undefined ? {} : { dependencies }),
+        ...(external ? { external: true } : {}),
+      };
     });
-  }
-  for (const id of group.ancestorLinks) {
-    if (members.has(id)) continue;
-    const at = result.findIndex((crumb) =>
-      sessionAncestors(crumb.id, (key) => entries.get(key)).includes(id)
-    );
-    if (at < 0) continue;
-    result.splice(at, 0, {
-      id,
-      kind: "ancestor",
-      helper: false,
-      depth: 0,
-      external: true,
-    });
-  }
-  return result;
+    if (changed) published = { path, crumbs: path, task };
+    else if (published.task !== task) published = { ...published, task };
+    return published;
+  };
 }
 
-/** Standalone explicit-member projection uses the same group owner as tabs.
- * A task-like record not yet persisted still declares explicit membership; no
- * synthetic phantom/global-family exception exists. */
+/** Standalone task trail uses the same published root proof as tabs. */
 export function taskBreadcrumbs(
   task: Pick<TaskRecord, "id" | "directory" | "sessions">,
   entries: readonly (IndexMetadata & OperationAttention)[],
@@ -70,39 +131,28 @@ export function taskBreadcrumbs(
     string,
     readonly (IndexMetadata & OperationAttention)[]
   >,
-  inbox: Pick<InboxSnapshot, "seen" | "finishes" | "supervision"> = {
+  inbox: Pick<InboxSnapshot, "seen" | "finishes" | "entities"> = {
     seen: {},
     finishes: {},
   },
-  followParent = false,
+  _followParent = false,
   projection?: ReadonlyMap<string, SessionHierarchyNode>,
-): TaskCrumb[] {
+): TrailCrumb[] {
   const saved = tasks.some((candidate) => candidate.id === task.id)
     ? tasks
     : [{ ...task, name: "", order: 0 }, ...tasks];
-  const hierarchy = resolveTabHierarchy(entries, saved, {
-    followParent,
-    hierarchy: projection,
-  });
-  const mandatory = new Set(
-    entries.filter((entry) =>
-      aggregateStatus(entry, inbox) !== "none" ||
-      hierarchy?.get(entry.id)?.mandatory
-    ).map((
-      entry,
-    ) => entry.id),
-  );
-  const groups = projectTabGroups(entries, saved, {
-    followParent,
-    hierarchy,
-    mandatory,
-  });
+  const groups = publishedTaskGroups(entries, saved, projection);
   const group = groups.groups.find((group) =>
     group.kind === "task" && group.id === task.id
-  )!;
-  return groupBreadcrumbs(
-    group,
-    new Map(entries.map((entry) => [entry.id, entry])),
-    mandatory,
   );
+  if (!group) return [];
+  const entities = createEntityStateStore({ read: () => inbox.entities });
+  const trail = createTrail()(
+    groups.owners,
+    new Map(entries.map((entry) => [entry.id, entry])),
+    entities,
+    group.roots[0],
+  );
+  entities.stop();
+  return trail.crumbs;
 }

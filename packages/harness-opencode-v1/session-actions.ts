@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { SessionActionsCapability } from "@otk/protocol";
-import type { Client } from "./client.ts";
+import { nativeModel } from "./selection.ts";
+import type { ModelFact } from "@otk/contract";
+import type { Client, NativeOperation } from "./client.ts";
 import type { Directory } from "./directory.ts";
 import { mapSession } from "./map.ts";
 import type { Session } from "./types.ts";
@@ -17,25 +18,32 @@ export function sessionActions(
   messages: Messages,
   revertCutoff: (id: string) => Promise<string | undefined>,
   launch: Launch,
-): SessionActionsCapability {
+) {
   return {
-    async compact(id, model, operation) {
+    async compact(
+      id: string,
+      model: Required<ModelFact>,
+      operation?: NativeOperation,
+    ) {
       const dir = await directory.resolve(id);
       const launched = launch(
         id,
         "compact",
         `/session/${encodeURIComponent(ids.decode(id))}/summarize`,
         {
+          lane: "interactive",
           method: "POST",
           query: { directory: dir },
           classification: "effect",
           ...(operation ? { operation } : {}),
-          body: { providerID: model.provider, modelID: model.model },
+          // V1 summarize requires an identity and cannot carry a variant; the
+          // applied variant survives through the selection reader instead.
+          body: nativeModel(model),
         },
       );
       if (operation && launched) await launched.settled;
     },
-    async fork(id, through, operation) {
+    async fork(id: string, through?: string, operation?: NativeOperation) {
       const dir = await directory.resolve(id);
       let next: string | null | undefined;
       if (through !== undefined) {
@@ -63,6 +71,7 @@ export function sessionActions(
         await client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}/fork`,
           {
+            lane: "interactive",
             method: "POST",
             ...(operation
               ? { classification: "effect" as const, operation }
@@ -73,18 +82,20 @@ export function sessionActions(
         ),
       );
     },
-    async remove(id, operation) {
+    async remove(id: string, operation?: NativeOperation) {
       await client.json(`/session/${encodeURIComponent(ids.decode(id))}`, {
+        lane: "interactive",
         method: "DELETE",
         ...(operation ? { classification: "effect" as const, operation } : {}),
         query: { directory: await directory.resolve(id) },
       });
     },
-    async rename(id, title, operation) {
+    async rename(id: string, title: string, operation?: NativeOperation) {
       return mapSession(
         await client.json<Session>(
           `/session/${encodeURIComponent(ids.decode(id))}`,
           {
+            lane: "interactive",
             method: "PATCH",
             ...(operation
               ? { classification: "effect" as const, operation }

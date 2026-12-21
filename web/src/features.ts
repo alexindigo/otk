@@ -3,6 +3,7 @@ import {
   browserThemeEnvironment,
   createUiRegistries,
   registerActivityPanel,
+  registerAdapterDialogs,
   registerAgentPart,
   registerAttachmentsPrompt,
   registerAutoApprovePrompt,
@@ -16,11 +17,14 @@ import {
   registerEditTool,
   registerFetchTool,
   registerFilePart,
+  registerFilePreviewDialog,
   registerFormTakeover,
   registerGenericTool,
   registerGlobalForms,
   registerHistoryPrompt,
   registerImageDialog,
+  registerImagesPanel,
+  registerKnowledgeSearchDialog,
   registerMentionsPrompt,
   registerMetadataParts,
   registerOtkThemes,
@@ -28,6 +32,7 @@ import {
   registerPatchTool,
   registerPermissionTakeover,
   registerProjectDialogs,
+  registerProviderDialogs,
   registerQuestionTakeover,
   registerQuestionTool,
   registerReadTool,
@@ -35,6 +40,7 @@ import {
   registerSearchTool,
   registerSessionsPanel,
   registerShellPrompt,
+  registerSkillPreviewDialog,
   registerSkillsPrompt,
   registerSkillTool,
   registerSlashPrompt,
@@ -49,6 +55,7 @@ import {
   registerToolPart,
   registerUnknownPart,
   registerWebSearchTool,
+  registerWorkPanel,
   registerWriteTool,
   ThemeEngine,
   ThemeRegistry,
@@ -73,9 +80,11 @@ export function applicationUi(): UiRegistries {
   registerQuestionTool(ui.tools);
   registerTextPart(ui.parts);
   registerReasoningPart(ui.parts);
-  registerToolPart(ui.parts);
+  registerToolPart(ui.parts, ui.tools);
   registerFilePart(ui.parts);
   registerImageDialog(ui.dialogs);
+  registerFilePreviewDialog(ui.dialogs);
+  registerSkillPreviewDialog(ui.dialogs);
   registerAgentPart(ui.parts);
   registerCompactionPart(ui.parts);
   registerUnknownPart(ui.parts);
@@ -98,11 +107,16 @@ export function applicationUi(): UiRegistries {
   registerFormTakeover(ui.takeovers);
   registerGlobalForms(ui.global);
   registerCommandDialogs(ui.dialogs);
+  registerKnowledgeSearchDialog(ui.dialogs);
   registerProjectDialogs(ui.dialogs);
+  registerAdapterDialogs(ui.dialogs);
+  registerProviderDialogs(ui.dialogs);
   registerTaskDialogs(ui.dialogs);
   registerSessionsPanel(ui.panels);
   registerTimelinePanel(ui.panels);
   registerActivityPanel(ui.panels);
+  registerWorkPanel(ui.panels);
+  registerImagesPanel(ui.panels);
   registerTerminalDock(ui.composerDocks);
   registerTerminalDialog(ui.dialogs);
   return ui;

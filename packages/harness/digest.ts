@@ -4,8 +4,13 @@ import type {
   SessionMetadata,
   TurnUsageSnapshot,
 } from "@otk/protocol";
-import type { LatestPrompt, ReplyBoundary } from "@otk/protocol";
-import type { ProviderReadPort } from "./provider-reads.ts";
+import type {
+  LatestPrompt,
+  QuestionTurnBoundary,
+  ReplyBoundary,
+} from "@otk/protocol";
+import type { DeliveryWitness, ProviderReadPort } from "./provider-reads.ts";
+import type { QuestionStep } from "./question-turns.ts";
 /** Inclusive oldest message under the source's collection creation clock. */
 export interface DigestBoundary {
   messageID: string;
@@ -14,6 +19,8 @@ export interface DigestBoundary {
 export interface TranscriptMetadata {
   prompt?: LatestPrompt;
   boundaries: ReplyBoundary[];
+  questionTurns?: readonly QuestionTurnBoundary[];
+  questionSteps?: readonly QuestionStep[];
   cutoffCreated?: number;
 }
 export interface DigestPolicy {
@@ -45,12 +52,23 @@ export interface DirtySession {
     | "presence"
     | "attention"
     | "helper"
-    | "helper-hint";
+    | "helper-hint"
+    | "delivery";
   messages?: string[];
+  /** Native acquisition hints for this parent, never evidence. */
+  delivery?: { witnesses?: DeliveryWitness[]; refresh?: boolean };
+}
+export interface DigestScope {
+  directory?: string;
+  sessions: string[];
+  pendingPage?: boolean;
 }
 export interface DigestPort extends ProviderReadPort {
   /** Aggregate native permission shared with serving-isolate finite reads. */
-  admission?(signal: AbortSignal): Promise<() => void>;
+  admission?(
+    signal: AbortSignal,
+    lane: import("./read-admission.ts").NativeReadLane,
+  ): Promise<() => void>;
   /** Optional publication budget for a consumer's live metadata reconciliation. */
   readonly publishrows?: number;
   start(): Promise<void>;
@@ -62,7 +80,9 @@ export interface DigestPort extends ProviderReadPort {
   projects?(
     connection: number,
     signal: AbortSignal,
-    publish?: (projects: readonly import("./types.ts").ProjectSeed[]) => void,
+    publish?: (
+      projects: readonly import("./types.ts").ProjectSeed[],
+    ) => void | Promise<void>,
     directory?: string,
   ): Promise<
     { projects: import("./types.ts").ProjectSeed[]; hints?: string[] }
@@ -91,14 +111,21 @@ export interface DigestPort extends ProviderReadPort {
     signal: AbortSignal,
     cutoff?: string,
     boundary?: DigestBoundary,
+    foreground?: boolean,
   ): Promise<TranscriptMetadata>;
+  /** Submit rebuildable work; a read never owns or joins its completion. */
+  requestTranscriptCoverage?(
+    sessionID: string,
+    priority: "attention" | "background",
+    boundary?: DigestBoundary,
+  ): void;
   deleteIntent(
     sessionID: string,
     intent: string,
     phase: "begin" | "confirmed" | "failed",
     connection: number,
   ): Promise<void>;
-  scope(owner: string, value: { directory?: string; sessions: string[] }): void;
+  scope(owner: string, value: DigestScope): void;
   release(owner: string): void;
   stop(): Promise<void>;
 }
@@ -141,6 +168,11 @@ export interface DigestExecution {
   readonly examined?: number;
 }
 export interface DigestSink {
+  /** Plugin-private durable acknowledgement projection, no native I/O. */
+  delivered?(
+    ids: readonly string[],
+    targets?: Readonly<Record<string, { parentID: string; runID: string }>>,
+  ): import("./provider-reads.ts").DeliveryScalar[];
   identity: string;
   catalog(
     signal: AbortSignal,

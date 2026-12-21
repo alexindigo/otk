@@ -12,6 +12,7 @@ export * from "./requests/failures.ts";
 export * from "./http/requests.ts";
 export * from "./http/bootstrap.ts";
 export { type CoreOptions, type CoreServer, startCore } from "./service.ts";
+export { InstanceRegistry } from "./instances.ts";
 export {
   type RequestLifetime,
   type RpcContext,
@@ -37,10 +38,14 @@ export { MAX_UPLOAD_BYTES, promptParts } from "./features/prompt-parts.ts";
 export { register as registerSessions } from "./features/sessions.ts";
 export { register as registerSessionActions } from "./features/session-actions.ts";
 export { register as registerPrompt } from "./features/prompt.ts";
+export { PromptLedger } from "./features/prompt-ledger/ledger.ts";
+export { registerStorageReconciliation } from "./features/storage-reconciliation.ts";
 export { register as registerShell } from "./features/shell.ts";
 export { register as registerCommands } from "./features/commands.ts";
 export { register as registerHistory } from "./features/history.ts";
 export { register as registerFiles } from "./features/files.ts";
+export { registerLocalFiles } from "./features/local-files.ts";
+export { LocalFiles } from "./files/local-files.ts";
 export { register as registerAgents } from "./features/agents.ts";
 export { register as registerModels } from "./features/models.ts";
 export { register as registerUsage } from "./features/usage.ts";

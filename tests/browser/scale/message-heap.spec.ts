@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../support/prompt.ts";
 import { isolatedTest as test } from "../fixtures/isolated.ts";
 import { expect } from "../fixtures/evidence.ts";
 import { captureHeap, heapPort, workerHeapPort } from "../fixtures/heap.ts";
@@ -35,16 +36,14 @@ test(
     try {
       for (let cycle = 0; cycle < 10; cycle++) {
         await page.locator("#heap-open-a").click();
-        await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+        await expect(promptBox(page)).toBeVisible();
         await expect.poll(async () =>
           Number(await page.locator("#heap-state").getAttribute("data-a-count"))
         ).toBeGreaterThanOrEqual(20);
         if (cycle === 0) {
-          await page.locator("textarea[name=prompt]").fill("Unsent heap draft");
+          await promptBox(page).fill("Unsent heap draft");
           await page.locator("#heap-choice").click();
-        } else {await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-            "Unsent heap draft",
-          );}
+        } else await expectPrompt(promptBox(page), "Unsent heap draft");
         await page.locator("#heap-load-all").click();
         await expect(page.locator("#heap-state")).toHaveAttribute(
           "data-a-count",
@@ -77,7 +76,7 @@ test(
         await page.locator("#heap-open-b").click();
         await expect(page.locator(".heap-preview .otk-token").first())
           .toBeAttached();
-        await expect(page.locator("textarea[name=prompt]")).toBeVisible();
+        await expect(promptBox(page)).toBeVisible();
         await page.locator("#heap-cool").click();
         await expect.poll(() =>
           page.evaluate(

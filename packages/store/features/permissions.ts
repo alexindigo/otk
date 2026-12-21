@@ -11,6 +11,15 @@ export const permissionMigrations: FeatureMigrations = {
   }, {
     version: 2,
     sql: new URL("./migrations/permissions/002.sql", import.meta.url),
+  }, {
+    version: 3,
+    sql: new URL("./migrations/permissions/003.sql", import.meta.url),
+  }, {
+    version: 4,
+    sql: new URL("./migrations/permissions/004.sql", import.meta.url),
+  }, {
+    version: 5,
+    sql: new URL("./migrations/permissions/005.sql", import.meta.url),
   }],
 };
 /** Scalars/JSON are injected by the application; storage knows no wire schema. */
@@ -19,9 +28,11 @@ export interface PermissionRecord {
   session: string;
   requestID: string;
   request: string;
-  reply: "once" | "always" | "reject";
+  reply: "once" | "always" | "reject" | "option";
   source: "manual" | "auto";
   owner?: string;
+  /** Omitted when the journal did not capture a deciding rule. */
+  rule?: string;
   message?: string;
   time: number;
   outcome: "started" | "confirmed" | "failed";
@@ -31,7 +42,14 @@ export interface PermissionRecord {
 }
 export type PermissionChange = {
   kind: "policy";
-  session: string;
+  scope: "session";
+  id: string;
+  enabled: boolean | null;
+} | {
+  kind: "policy";
+  scope: "project";
+  instance: string;
+  id: string;
   enabled: boolean;
 } | {
   kind: "activity";
@@ -48,7 +66,12 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
   }
   protected override changeKey(change: PermissionChange): string {
     return change.kind === "policy"
-      ? JSON.stringify(["policy", change.session])
+      ? JSON.stringify([
+        "policy",
+        change.scope,
+        change.scope === "project" ? change.instance : null,
+        change.id,
+      ])
       : "activity";
   }
   protected override mergeChanges(
@@ -78,20 +101,125 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
       "SELECT session FROM permission_auto ORDER BY session",
     ).all().map((r) => String(r.session));
   }
-  setAuto(session: string, enabled: boolean, tx?: StoreWrite): void {
+  sessionPolicy(session: string): boolean | undefined {
+    const row = this.db.connection.prepare(
+      "SELECT 1 AS enabled FROM permission_auto WHERE session=? UNION ALL SELECT 0 AS enabled FROM permission_ask WHERE session=? LIMIT 1",
+    ).get(key(session), session);
+    return row === undefined ? undefined : !!row.enabled;
+  }
+  projectPolicy(instance: string, project: string): boolean {
+    return this.projectChoice(instance, project) === true;
+  }
+  projectChoice(instance: string, project: string): boolean | undefined {
+    const row = this.db.connection.prepare(
+      "SELECT enabled FROM permission_project WHERE instance=? AND project=?",
+    ).get(key(instance), key(project));
+    return row === undefined ? undefined : !!row.enabled;
+  }
+  policies(): {
+    session: Map<string, boolean>;
+    project: Map<string, Map<string, boolean>>;
+  } {
+    const project = new Map<string, Map<string, boolean>>();
+    for (
+      const row of this.db.connection.prepare(
+        "SELECT instance, project, enabled FROM permission_project",
+      ).all()
+    ) {
+      const instance = String(row.instance);
+      let choices = project.get(instance);
+      if (!choices) project.set(instance, choices = new Map());
+      choices.set(String(row.project), !!row.enabled);
+    }
+    return {
+      session: new Map(
+        this.db.connection.prepare(
+          "SELECT session, 1 AS enabled FROM permission_auto UNION ALL SELECT session, 0 AS enabled FROM permission_ask",
+        ).all().map((row) => [String(row.session), !!row.enabled]),
+      ),
+      project,
+    };
+  }
+  setAuto(session: string, enabled: boolean | null, tx?: StoreWrite): void {
     this.db.write((scope) => {
       key(session);
-      if (typeof enabled !== "boolean") {
-        throw new Error("Expected enabled boolean");
+      let changed = false;
+      for (
+        const [table, choice] of [["permission_auto", true], [
+          "permission_ask",
+          false,
+        ]] as const
+      ) {
+        const result = this.db.connection.prepare(
+          enabled === choice
+            ? `INSERT OR IGNORE INTO ${table} VALUES(?)`
+            : `DELETE FROM ${table} WHERE session=?`,
+        ).run(session);
+        changed ||= !!result.changes;
       }
+      if (changed) {
+        this.changed(
+          { kind: "policy", scope: "session", id: session, enabled },
+          scope,
+        );
+      }
+    }, tx);
+  }
+  setProject(
+    instance: string,
+    project: string,
+    enabled: boolean,
+    tx?: StoreWrite,
+  ): void {
+    this.db.write((scope) => {
       const result = this.db.connection.prepare(
-        enabled
-          ? "INSERT OR IGNORE INTO permission_auto VALUES(?)"
-          : "DELETE FROM permission_auto WHERE session=?",
-      ).run(session);
+        "INSERT INTO permission_project(instance,project,enabled) VALUES(?,?,?) ON CONFLICT(instance,project) DO UPDATE SET enabled=excluded.enabled WHERE enabled<>excluded.enabled",
+      ).run(key(instance), key(project), Number(enabled));
       if (result.changes) {
-        this.changed({ kind: "policy", session, enabled }, scope);
+        this.changed(
+          { kind: "policy", scope: "project", instance, id: project, enabled },
+          scope,
+        );
       }
+    }, tx);
+  }
+  /** Copy project auto-approval policies to a replacement instance, firing
+   * `MetadataChanges` notifications for each newly copied row. */
+  copyInstanceProjects(
+    fromInstance: string,
+    toInstance: string,
+    tx?: StoreWrite,
+  ): number {
+    const source = key(fromInstance);
+    const target = key(toInstance);
+    if (source === target) return 0;
+    return this.db.write((scope) => {
+      const rows = this.db.connection.prepare(
+        "SELECT project, enabled FROM permission_project WHERE instance=? ORDER BY project",
+      ).all(source);
+      const insert = this.db.connection.prepare(
+        "INSERT OR IGNORE INTO permission_project(instance,project,enabled) VALUES(?,?,?)",
+      );
+      let copied = 0;
+      for (const row of rows) {
+        const project = String(row.project);
+        const enabled = !!row.enabled;
+        const result = insert.run(target, project, Number(enabled));
+        if (result.changes) {
+          copied += 1;
+          this.changed(
+            {
+              kind: "policy",
+              scope: "project",
+              instance: target,
+              id: project,
+              enabled,
+            },
+            scope,
+          );
+        }
+      }
+      return copied;
     }, tx);
   }
   confirmed(session: string, requestID: string): boolean {
@@ -103,6 +231,22 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
     return !!this.db.connection.prepare(
       "SELECT 1 FROM permission_activity WHERE session=? AND request_id=? AND outcome='started' LIMIT 1",
     ).get(key(session), key(requestID));
+  }
+  /** An interrupted manual dispatch can only rejoin its own journal row. */
+  manualStart(
+    session: string,
+    requestID: string,
+    owner: string,
+    reply: PermissionRecord["reply"],
+  ): number | undefined {
+    const rows = this.db.connection.prepare(
+      "SELECT id,owner,source,reply FROM permission_activity WHERE session=? AND request_id=? AND outcome='started' ORDER BY id LIMIT 2",
+    ).all(key(session), key(requestID));
+    const [row] = rows;
+    return rows.length === 1 && row.owner === key(owner) &&
+        row.source === "manual" && row.reply === reply
+      ? Number(row.id)
+      : undefined;
   }
   /** One scalar set read for newly encountered requests; no request bodies. */
   states(
@@ -132,7 +276,7 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
     return this.db.write((scope) => {
       const family = [...new Set([key(input.session), ...ancestors.map(key)])];
       const result = this.db.connection.prepare(
-        "INSERT INTO permission_activity(session,request_id,request,reply,source,owner,message,time,outcome) VALUES(?,?,?,?,?,?,?,?,'started')",
+        "INSERT INTO permission_activity(session,request_id,request,reply,source,owner,message,time,outcome,rule) VALUES(?,?,?,?,?,?,?,?,'started',?)",
       ).run(
         key(input.session),
         key(input.requestID),
@@ -142,6 +286,7 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
         input.owner ?? null,
         input.message ?? null,
         this.now(),
+        input.rule ?? null,
       );
       const id = Number(result.lastInsertRowid);
       const link = this.db.connection.prepare(
@@ -162,7 +307,7 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
   }
   finish(
     id: number,
-    result: { outcome: "confirmed" } | {
+    result: { outcome: "confirmed"; message?: string } | {
       outcome: "failed";
       error: string;
       failure?: string;
@@ -171,11 +316,12 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
   ): void {
     this.db.write((scope) => {
       const update = this.db.connection.prepare(
-        "UPDATE permission_activity SET outcome=?,error=?,failure=? WHERE id=? AND outcome='started'",
+        "UPDATE permission_activity SET outcome=?,error=?,failure=?,message=COALESCE(?,message) WHERE id=? AND outcome='started'",
       ).run(
         result.outcome,
         result.outcome === "failed" ? result.error : null,
         result.outcome === "failed" ? result.failure ?? null : null,
+        result.outcome === "confirmed" ? result.message ?? null : null,
         id,
       );
       if (update.changes) {
@@ -217,6 +363,7 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
         reply: r.reply as PermissionRecord["reply"],
         source: r.source as PermissionRecord["source"],
         owner: r.owner === null ? undefined : String(r.owner),
+        ...(r.rule === null ? {} : { rule: String(r.rule) }),
         message: r.message === null ? undefined : String(r.message),
         time: Number(r.time),
         outcome: r.outcome as PermissionRecord["outcome"],

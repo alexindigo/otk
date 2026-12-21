@@ -14,7 +14,7 @@ export type PreferenceControl =
     readonly offValue?: boolean | string;
   }
   | {
-    readonly kind: "select";
+    readonly kind: "select" | "segmented";
     readonly options: readonly {
       readonly value: string;
       readonly label: string;
@@ -39,6 +39,8 @@ export type PreferenceDefinition<K extends PreferenceKey = PreferenceKey> = {
     readonly default: Preferences[P];
     readonly validate: (value: unknown) => value is Preferences[P];
     readonly label: string;
+    /** Effect of the setting, shared by preference controls and commands. */
+    readonly description?: string;
     readonly display?: PreferencePresentation;
     readonly settings?: PreferencePresentation & { readonly group: string };
   };
@@ -83,7 +85,7 @@ export class PreferenceRegistry {
       }
       return Object.freeze({
         ...value,
-        control: control.kind === "select"
+        control: control.kind !== "toggle"
           ? Object.freeze({
             ...control,
             options: Object.freeze(

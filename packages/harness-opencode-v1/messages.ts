@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError } from "@otk/harness";
+import { NativeError as HarnessError } from "./native-failures.ts";
+import { imageEncodedLimit } from "./image-reads.ts";
+import type { NativeReadLane } from "./readiness.ts";
 import type { Client } from "./client.ts";
 import type { Info, RawPart } from "./types.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
@@ -27,8 +29,9 @@ export class Messages {
     id: string,
     limit: number,
     before?: string,
-    directory = this.directory(id),
+    directory: string | undefined = this.directory(id),
     signal?: AbortSignal,
+    lane: NativeReadLane = "interactive",
   ): Promise<{
     items: NativeMessage[];
     next?: string;
@@ -39,7 +42,7 @@ export class Messages {
     }
     const response = await this.client.request(
       `/session/${encodeURIComponent(ids.decode(id))}/message`,
-      { query: { directory, limit, before }, signal },
+      { lane, query: { directory, limit, before }, signal },
     );
     const items: NativeMessage[] = await this.client.wait(response.json());
     const next = response.headers.get("x-next-cursor") ?? undefined;
@@ -50,7 +53,7 @@ export class Messages {
   }
   async *scan(
     id: string,
-    directory = this.directory(id),
+    directory: string | undefined = this.directory(id),
     signal?: AbortSignal,
   ): AsyncIterable<NativeMessage> {
     let before: string | undefined;
@@ -72,13 +75,21 @@ export class Messages {
     id: string,
     message: string,
     signal?: AbortSignal,
-    directory = this.directory(id),
+    directory: string | undefined = this.directory(id),
+    attachmentBudget?: number,
   ): Promise<NativeMessage> {
     return await this.client.json<NativeMessage>(
       `/session/${encodeURIComponent(ids.decode(id))}/message/${
         encodeURIComponent(message)
       }`,
-      { query: { directory }, signal },
+      {
+        lane: "interactive",
+        query: { directory },
+        signal,
+        maxResponseBytes: attachmentBudget === undefined
+          ? undefined
+          : imageEncodedLimit(attachmentBudget),
+      },
     );
   }
 }

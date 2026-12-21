@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assertEquals } from "@std/assert";
-import { SessionIndex } from "@otk/harness";
+import { hostedIndex } from "../../../tests/support/hosted-registration.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
-import { OpencodeV1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 
 test("@load @transport project activity reconciliation reads stay constant with 10 versus 130 discovered directories", async () => {
   const counts: number[] = [];
   for (const population of [10, 130]) {
     const root = await fixture(), settings = cfg();
     settings.harness.db = `${root}/unavailable.db`;
-    const index = new SessionIndex();
+    const index = hostedIndex();
     index.upsertMetadata({
       id: "opcv1-active",
       directory: "/active",
@@ -39,9 +40,8 @@ test("@load @transport project activity reconciliation reads stay constant with 
       time: { created: 1, updated: 2 },
     }));
     let ready = false, reads = 0;
-    const adapter = new OpencodeV1Adapter(
+    const declared = registration(
       settings,
-      undefined,
       (input, options) => {
         const url = new URL(String(input));
         if (url.pathname === "/global/health") {
@@ -88,6 +88,7 @@ test("@load @transport project activity reconciliation reads stay constant with 
         );
       },
     );
+    const adapter = hostedRegistration(declared, settings.messages);
     try {
       await adapter.core.start({
         index,

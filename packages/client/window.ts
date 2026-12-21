@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { createWindowMeasurements } from "./window-measurements.ts";
+
 export interface WindowAnchor {
   key: string;
   offset: number;
@@ -11,9 +13,15 @@ export interface WindowRange {
   visibleKeys: string[];
 }
 /** Prefix sums with O(log n) measurement and offset lookup. No browser state. */
-export function createWindow(measured: Map<string, number> = new Map()): {
+export function createWindow(
+  measured: Map<string, number> = new Map(),
+  measurementKey: (key: string) => string = (key) => key,
+  inlineMeasured: Map<string, number> = new Map(),
+): {
   update(keys: readonly string[], estimate: (key: string) => number): void;
-  measure(key: string, size: number): boolean;
+  measure(key: string, size: number, inlineSize?: number): boolean;
+  inlineSize(): number;
+  clearInline(): void;
   invalidate(key: string): boolean;
   offset(key: string): number | undefined;
   size(key: string): number;
@@ -33,6 +41,11 @@ export function createWindow(measured: Map<string, number> = new Map()): {
     sums: number[] = [0],
     sizes: number[] = [];
   let estimateSize: (key: string) => number = () => 1;
+  const geometry = createWindowMeasurements(
+    measured,
+    inlineMeasured,
+    measurementKey,
+  );
   const add = (i: number, delta: number) => {
     for (i++; i < sums.length; i += i & -i) sums[i] += delta;
   };
@@ -59,11 +72,9 @@ export function createWindow(measured: Map<string, number> = new Map()): {
       estimateSize = estimate;
       keys = [...next];
       positions = new Map(keys.map((key, i) => [key, i]));
-      for (const key of measured.keys()) {
-        if (!positions.has(key)) measured.delete(key);
-      }
+      geometry.update(keys);
       sizes = keys.map((key) =>
-        measured.get(key) ?? Math.max(1, estimate(key))
+        geometry.block(key) ?? Math.max(1, estimate(key))
       );
       sums = Array(keys.length + 1).fill(0);
       // Linear Fenwick construction.
@@ -73,28 +84,35 @@ export function createWindow(measured: Map<string, number> = new Map()): {
         if (parent < sums.length) sums[parent] += sums[i];
       }
     },
-    measure(key, size) {
+    measure(key, size, width) {
       const i = positions.get(key);
-      if (
-        i === undefined || !Number.isFinite(size) || size < 0 ||
-        (sizes[i] === size && measured.has(key))
-      ) return false;
-      measured.set(key, size);
+      if (i === undefined || !Number.isFinite(size) || size < 0) return false;
+      const changed = geometry.measure(
+        key,
+        size,
+        width !== undefined && Number.isFinite(width) && width >= 0
+          ? width
+          : undefined,
+      );
       add(i, size - sizes[i]);
       sizes[i] = size;
-      return true;
+      return changed;
     },
     invalidate(key) {
       const i = positions.get(key);
-      if (i === undefined || !measured.delete(key)) return false;
+      if (i === undefined || !geometry.invalidate(key)) {
+        return false;
+      }
       const size = Math.max(1, estimateSize(key));
       add(i, size - sizes[i]);
       sizes[i] = size;
       return true;
     },
     offset,
+    inlineSize: geometry.inlineSize,
+    clearInline: geometry.clearInline,
     size: (key) => sizes[positions.get(key) ?? -1] ?? 0,
-    measured: (key) => positions.has(key) && measured.has(key),
+    measured: (key) => positions.has(key) && geometry.measured(key),
     total: () => prefix(keys.length),
     anchor(top) {
       const i = Math.min(at(Math.max(0, top)), keys.length - 1);

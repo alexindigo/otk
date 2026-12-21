@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assert, assertEquals } from "@std/assert";
 import { cfg } from "../../../tests/support/config.ts";
 import { resources, tempDir, test } from "../../../tests/support/resources.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
-import { OpencodeV1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 
 test("native bootstrap completion is distinct from versioned connection invalidation", async () => {
   const config = cfg();
@@ -46,7 +47,10 @@ test("native bootstrap completion is distinct from versioned connection invalida
     assertEquals(path, "/experimental/session");
     return Promise.resolve(Response.json([]));
   };
-  const adapter = new OpencodeV1Adapter(config, undefined, fetcher);
+  const adapter = hostedRegistration(
+    registration(config, fetcher),
+    config.messages,
+  );
   resources().defer("authority adapter", () => adapter.core.stop());
   const events: { kind: string; value?: unknown }[] = [];
   const sink = {

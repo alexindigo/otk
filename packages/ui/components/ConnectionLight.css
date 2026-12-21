@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
-.otk-connection-light {
-  --connection-size: 10px;
+.otk-connection-color {
   --connection-color: var(--connection-light-disconnected);
+}
+.otk-connection-light {
+  --connection-size: calc(10 * var(--otk-unit));
   display: inline-grid;
   place-items: center;
   width: var(--connection-size);
@@ -10,15 +12,15 @@
   vertical-align: middle;
 }
 .otk-connection-light[data-small] {
-  --connection-size: 8px;
+  --connection-size: calc(8 * var(--otk-unit));
 }
-.otk-connection-light[data-connection-state=connected] {
+.otk-connection-color:is([data-connection-state=connected], [data-connection-state=reachable]) {
   --connection-color: var(--connection-light-connected);
 }
-.otk-connection-light:is([data-connection-state=connecting], [data-connection-state=reconnecting]) {
+.otk-connection-color:is([data-connection-state=connecting], [data-connection-state=reconnecting], [data-connection-state=updated]) {
   --connection-color: var(--connection-light-connecting);
 }
-.otk-connection-light[data-connection-state=error] {
+.otk-connection-color[data-connection-state=error] {
   --connection-color: var(--connection-light-error);
 }
 .otk-connection-dot {
@@ -33,11 +35,21 @@
 .otk-connection-shape {
   display: none;
 }
+.otk-connection-light[data-connection-state=reachable] .otk-connection-dot {
+  display: none;
+}
+.otk-connection-light[data-connection-state=reachable] .otk-connection-shape {
+  display: block;
+  color: var(--connection-color);
+}
 :root[data-otk-reduced-colors] .otk-connection-dot {
   display: none;
 }
-:root[data-otk-reduced-colors] .otk-connection-shape {
+:root[data-otk-reduced-colors] .otk-connection-light .otk-connection-shape {
   display: block;
   color: var(--otk-fg);
-  font: 600 var(--text-meta)/1 var(--font-ui);
+}
+.otk-connection-light[data-tiny] {
+  inline-size: 8px;
+  block-size: 8px;
 }

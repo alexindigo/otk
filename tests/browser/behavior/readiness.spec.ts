@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../support/prompt.ts";
 import { expect, test } from "../fixtures/evidence.ts";
 import { receivedPrompt } from "../fixtures/provider.ts";
 import type { Page } from "@playwright/test";
@@ -88,7 +89,7 @@ test("readiness.transcript-route", {
       name: /^Independent transcript B(?:,|$)/,
     }),
   ).toBeVisible();
-  await page.locator("textarea[name=prompt]").fill("Retained A draft");
+  await promptBox(page).fill("Retained A draft");
   await page.screenshot({
     path: info.outputPath("held-busy.png"),
     fullPage: true,
@@ -99,7 +100,7 @@ test("readiness.transcript-route", {
   await expect(page).toHaveURL(new RegExp(`${b.id}$`));
   await expect(transcript).toHaveAttribute("aria-busy", "false");
   await state.queue(["The independent route is current."]);
-  const input = page.locator("textarea[name=prompt]");
+  const input = promptBox(page);
   const prompt = "Trusted action while A initial page is held";
   await input.fill(prompt);
   await input.press("Enter");
@@ -122,7 +123,7 @@ test("readiness.transcript-route", {
   await sessions.getByRole("button", { name: /^Held transcript A(?:,|$)/ })
     .click();
   await expect(page).toHaveURL(new RegExp(`${a.id}$`));
-  await expect(input).toHaveValue("Retained A draft");
+  await expectPrompt(input, "Retained A draft");
   await expect(transcript).toHaveAttribute("aria-busy", "false");
 });
 
@@ -141,9 +142,9 @@ test("readiness.catalog-input", {
   await expect(composer).toHaveAttribute("aria-busy", "true");
   await expect(page.getByRole("region", { name: "Transcript", exact: true }))
     .toHaveAttribute("aria-busy", "false");
-  const input = page.locator("textarea[name=prompt]");
+  const input = promptBox(page);
   await input.fill("Editable while choices load");
-  await expect(input).toHaveValue("Editable while choices load");
+  await expectPrompt(input, "Editable while choices load");
   await page.getByRole("button", { name: "Display options", exact: true })
     .click();
   await expect(page.locator(":popover-open")).toBeVisible();

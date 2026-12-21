@@ -38,6 +38,7 @@ const guest = Deno.env.get("OTK_TEST_GUEST") ?? ({
   "1.18.35": "otk-tests-b",
   "1.19.3": "otk-tests-c",
   "2.2.6": "otk-tests-a",
+  "2.5.1": "otk-tests-a",
 } as Record<string, string>)[build.native.version];
 const run =
   `integration-${guest}-${build.native.version}-${group}-${Date.now()}-${crypto.randomUUID()}`;
@@ -85,7 +86,6 @@ try {
     env: {
       DENO_JOBS: jobs,
       OTK_TEST_TREE: tree,
-      OTK_TEST_PORTS_ROOT: join(root, "ports"),
       OTK_TEST_BINARY: build.binary,
       OTK_TEST_DIGEST_CONSUMER_BINARY: build.digestConsumer.path,
     },

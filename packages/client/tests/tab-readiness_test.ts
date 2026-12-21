@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
-import {
-  createInbox,
-  createTabs,
-  type InboxRpc,
-  type TabInput,
-} from "@otk/client";
+import { createInbox, type InboxRpc, type TabInput } from "@otk/client";
 import type { IndexEntry, TaskRecord } from "@otk/protocol";
+import { entityKey } from "@otk/protocol";
+import { presentedEntity } from "../entity-state.ts";
+import { createTabs } from "./supervision-fixture.ts";
 
 type Session = Pick<IndexEntry, "id" | "directory" | "title">;
 const session = (id: string): Session => ({ id, directory: "/p", title: id });
@@ -52,12 +50,12 @@ function model(
   return createTabs(promote, undefined, sources);
 }
 
-Deno.test("tab readiness: created-session send promotes and reaches the action before any index insertion", async () => {
+Deno.test("tab readiness: explicit pin resolves new identity before any index insertion", async () => {
   const calls: string[] = [], current = input();
   const rpc: InboxRpc = {
     call(method) {
       calls.push(method);
-      if (method === "tasks.create") {
+      if (method === "tasks.promote") {
         return Promise.resolve(task("new")) as never;
       }
       if (method === "session.get") {
@@ -72,12 +70,8 @@ Deno.test("tab readiness: created-session send promotes and reaches the action b
     session: (sessionID) => rpc.call("session.get", { sessionID }),
   });
   tabs.update(current);
-  const result = await tabs.send("new", () => {
-    calls.push("session.prompt");
-    return Promise.resolve("sent");
-  });
-  assertEquals(result, "sent");
-  assertEquals(calls, ["session.get", "tasks.create", "session.prompt"]);
+  assertEquals(await tabs.pin("new"), task("new"));
+  assertEquals(calls, ["session.get", "tasks.promote"]);
   assertEquals(current.entries, []);
   assertEquals(tabs.state.selected, { kind: "task", id: "task-new" });
   current.entries = [entry("new")];
@@ -95,20 +89,33 @@ Deno.test("tab readiness: preview and task selection read current sources before
   });
   tabs.update(current);
   current = { ...current, entries: [entry("new"), entry("other")] };
-  tabs.preview("new");
-  assertEquals(tabs.state.preview, "new");
-  current = { ...current, inbox: { ...current.inbox, tasks: [task("new")] } };
+  tabs.observeSelection("new");
+  assertEquals(tabs.state.selected, { kind: "discovered", sessionID: "new" });
+  // D103: "I need to be able to close them, and open them."
+  current = {
+    ...current,
+    inbox: {
+      ...current.inbox,
+      tasks: [task("new")],
+      entities: {
+        [entityKey("session", "new")]: {
+          ...presentedEntity("session", "new", "none"),
+          opened: true,
+        },
+      },
+    },
+  };
   tabs.select({ kind: "task", id: "task-new" });
   assertEquals(tabs.state.selected, { kind: "task", id: "task-new" });
   assertEquals(tabs.state.sessionID, "new");
-  tabs.preview("other");
-  assertEquals(tabs.state.preview, "other");
+  tabs.observeSelection("other");
+  assertEquals(tabs.state.selected, { kind: "discovered", sessionID: "other" });
 });
 
-Deno.test("tab readiness: concurrent pin and send share metadata resolution and cannot steal a newer preview", async () => {
+Deno.test("tab readiness: explicit pin and background persistence share resolution without stealing a newer preview", async () => {
   const current = input();
   current.entries = [entry("other")];
-  let resolve!: (value: Session) => void, lookups = 0, promotions = 0, sent = 0;
+  let resolve!: (value: Session) => void, lookups = 0, promotions = 0;
   const tabs = model((s) => {
     promotions++;
     return Promise.resolve(task(s.id));
@@ -121,18 +128,15 @@ Deno.test("tab readiness: concurrent pin and send share metadata resolution and 
   });
   tabs.update(current);
   const first = tabs.pin("new"),
-    second = tabs.send("new", () => {
-      sent++;
-      return Promise.resolve("sent");
-    });
+    second = tabs.ensureTask("new");
   await Promise.resolve();
-  tabs.preview("other");
+  tabs.observeSelection("other");
   assertEquals(lookups, 1);
   resolve(session("new"));
   await first;
-  assertEquals(await second, "sent");
-  assertEquals([promotions, sent], [1, 1]);
-  assertEquals(tabs.state.selected, { kind: "session", id: "other" });
+  assertEquals(await second, task("new"));
+  assertEquals(promotions, 1);
+  assertEquals(tabs.state.selected, { kind: "discovered", sessionID: "other" });
 });
 
 Deno.test("tab readiness: project changes during resolution cannot move selection or promotion to another project", async () => {
@@ -153,17 +157,17 @@ Deno.test("tab readiness: project changes during resolution cannot move selectio
     directory: "/q",
     entries: [{ ...entry("q"), directory: "/q" }],
   };
-  tabs.preview("q");
+  tabs.observeSelection("q");
   resolve(session("new"));
   await pending;
   assertEquals(promoted, [session("new")]);
-  assertEquals(tabs.state.selected, { kind: "session", id: "q" });
+  assertEquals(tabs.state.selected, { kind: "discovered", sessionID: "q" });
 });
 
-Deno.test("tab readiness: invalid or failed metadata resolution prevents promotion and send without poisoning a later action", async () => {
+Deno.test("tab readiness: failed or invalid metadata does not poison a later promotion", async () => {
   for (const invalid of ["id", "directory", "failure"]) {
     const current = input();
-    let bad = true, promoted = 0, sent = 0;
+    let bad = true, promoted = 0;
     const tabs = model((s) => {
       promoted++;
       return Promise.resolve(task(s.id));
@@ -181,19 +185,15 @@ Deno.test("tab readiness: invalid or failed metadata resolution prevents promoti
       },
     });
     tabs.update(current);
-    const send = () =>
-      tabs.send("new", () => {
-        sent++;
-        return Promise.resolve("sent");
-      });
+    const persist = () => tabs.ensureTask("new");
     await assertRejects(
-      send,
+      persist,
       Error,
       invalid === "failure" ? "offline" : "Unknown project session",
     );
-    assertEquals([promoted, sent], [0, 0]);
+    assertEquals(promoted, 0);
     bad = false;
-    assertEquals(await send(), "sent");
-    assertEquals([promoted, sent], [1, 1]);
+    assertEquals(await persist(), task("new"));
+    assertEquals(promoted, 1);
   }
 });

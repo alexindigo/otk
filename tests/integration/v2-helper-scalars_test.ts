@@ -130,13 +130,7 @@ Deno.test({
                 },
                 { rows: 2, until: performance.now() + 100 },
                 signal,
-                {
-                  priority: "background",
-                  workms: 0,
-                  wait: async (value) => await value,
-                  join: async (value) => await value,
-                  charge() {},
-                },
+                {},
               );
               if (!next) break;
             }

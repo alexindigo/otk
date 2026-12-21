@@ -6,6 +6,11 @@ buffers. No harness, sidecar, database, browser or UI is needed. OTK package
 dependencies point only to `@otk/protocol`; parsing uses Marked 17.0.6 and diff
 8.0.4.
 
+The tokenizer treats EOF as a line ending when a fence interrupts a paragraph,
+without inventing a newline in source coordinates. Complete and streaming parses
+share that CommonMark boundary. Missing opening fences are never inferred from
+intent; a genuinely empty fence pair remains empty.
+
 ## Public API
 
 Import only `@otk/content`; `mod.ts` is the single public entry point. Output
@@ -15,6 +20,7 @@ types such as `Block`, `FileDiff`, `Message` and `ContentOp` belong to
 | API                                                     | Purpose                                                                                     |
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | `markdown(text)`                                        | Convert GFM markdown into `Block[]`; HTML remains plain text                                |
+| `splitSettled(text, streaming)`                         | Return immutable settled blocks and one raw, nonsemantic pending tail                       |
 | `lex(text, links?)`, `blocks(tokens)`, `inline(tokens)` | Convert Marked tokens and retain reference definitions                                      |
 | `parseDiff(patch)`                                      | Convert unified patches to `FileDiff[]` with status, counts and numbered hunk lines         |
 | `StreamingMarkdown`                                     | Append or replace raw text and flush a `{ from, blocks }` suffix, retaining stable prefixes |
@@ -52,6 +58,13 @@ Treat returned blocks as borrowed immutable values. Buffers, page overlays,
 replay and completion consume that producer checkpoint rather than reparsing raw
 source. Long unstable paragraphs or fences can still require reparsing their
 growing suffix; the cache does not promise universal linear parsing.
+
+`StreamingMarkdown.splitSettled(streaming)` borrows that incremental parse. A
+streaming render can use only its settled top-level prefix; an unfinished table,
+setext candidate, or other open container stays in a plain-text suffix. A
+terminal render settles the full parse. Core publishes the suffix's source and
+its first unsettled block slot alongside the existing exact block projection.
+The display split does not rewrite native source, history, or copy data.
 
 ## Example
 

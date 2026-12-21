@@ -1,6 +1,7 @@
 {
   "version": "5",
   "specifiers": {
+    "jsr:@eemeli/yaml@2.8.3": "2.8.3",
     "jsr:@pathfinder/pathfinder@0.2.4": "0.2.4",
     "jsr:@std/assert@1.0.19": "1.0.19",
     "jsr:@std/collections@^1.1.3": "1.4.0",
@@ -14,7 +15,7 @@
     "npm:@babel/types@7.29.8": "7.29.8",
     "npm:@fontsource/ibm-plex-mono@5.3.0": "5.3.0",
     "npm:@fontsource/ibm-plex-sans@5.3.0": "5.3.0",
-    "npm:@opencode/client@2.2.6": "2.2.6_solid-js@2.0.0-rc.13",
+    "npm:@opencode/client@2.5.1": "2.5.1_solid-js@2.0.0-rc.13",
     "npm:@shikijs/stream@4.5.0": "4.5.0_solid-js@2.0.0-rc.13",
     "npm:@solidjs/compiler@2.0.0-rc.13": "2.0.0-rc.13",
     "npm:@solidjs/signals@2.0.0-rc.13": "2.0.0-rc.13",
@@ -30,10 +31,14 @@
     "npm:otplib@12.0.1": "12.0.1",
     "npm:shiki@4.5.0": "4.5.0",
     "npm:solid-js@2.0.0-rc.13": "2.0.0-rc.13",
+    "npm:typescript@5.9.3": "5.9.3",
     "npm:vite@8.2.0": "8.2.0",
     "npm:ws@8.21.0": "8.21.0"
   },
   "jsr": {
+    "@eemeli/yaml@2.8.3": {
+      "integrity": "838335bac4d404cd10fbebf15367849a1315eb1e247a662f27e0fd59831f8b36"
+    },
     "@pathfinder/pathfinder@0.2.4": {
       "integrity": "59ceba4a97b9703235a30199930115cf240ab4186919e7d37f3ab0b1c1b94d8a",
       "dependencies": [
@@ -272,8 +277,8 @@
         "@tybys/wasm-util"
       ]
     },
-    "@opencode/client@2.2.6_solid-js@2.0.0-rc.13": {
-      "integrity": "sha512-o90b8Z6tk62U3MiRK1g6r7WmNWLzHzIHme75/MCWa9/XmOREMzY4W1N01wAuHwU3J6UH/PlUDNKvLkeX5qCyeA==",
+    "@opencode/client@2.5.1_solid-js@2.0.0-rc.13": {
+      "integrity": "sha512-BjRH9kN2Tazqr0Vr/dJE4NWzkxJTWodoBaBwLdfUC7AOn3NyMocRaQggEFrDyWHdXBpwg/1Uywt0d6JSVFKZ1w==",
       "dependencies": [
         "@opencode/protocol",
         "@opencode/schema",
@@ -283,15 +288,15 @@
         "solid-js"
       ]
     },
-    "@opencode/protocol@2.2.6": {
-      "integrity": "sha512-XBAgz2qnhFS/EI4P3pgC9A6HJTHnFiaQXkqux3liXwE7hZh5wEzRZ551nQZD95rkrH00EnryUSaKI2y/O2Bt6w==",
+    "@opencode/protocol@2.5.1": {
+      "integrity": "sha512-r6DUVq/WBs4JgldGWiOBpjs1/cMrKzfXtUjkevtsDvYzG9XURJahYu7f4rDd1Tl4j+YE6x/H9EgQG35ZM2EcXw==",
       "dependencies": [
         "@opencode/schema",
         "effect"
       ]
     },
-    "@opencode/schema@2.2.6": {
-      "integrity": "sha512-TaLr30ktFFVsuReorFNbqYvybTVxV/4M44qm5XzRjUqq6deR0jH4h4Wt1gB0NTkXDFL0LMH+Ul1oVBnp5w9TRg==",
+    "@opencode/schema@2.5.1": {
+      "integrity": "sha512-kiyhL+hGlK6gH1Tq7hSgGo+CYibDKUPVEHAr6tsQOAuzWppLC5BNVlxbr2RsXO8lXD2EykgGrcWtAOCcz5HSfA==",
       "dependencies": [
         "@standard-schema/spec",
         "effect"
@@ -1058,6 +1063,10 @@
     "tslib@2.8.1": {
       "integrity": "sha512-oJFu94HQb+KVduSUQL7wnpmqnfmLsOA/nAh6b6EH0wCEoK0/mPeXU6c3wKDV83MkOuHPRHtSXKKU99IBazS/2w=="
     },
+    "typescript@5.9.3": {
+      "integrity": "sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==",
+      "bin": true
+    },
     "undici-types@8.9.0": {
       "integrity": "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="
     },
@@ -1161,7 +1170,7 @@
       "npm:@babel/types@7.29.8",
       "npm:@fontsource/ibm-plex-mono@5.3.0",
       "npm:@fontsource/ibm-plex-sans@5.3.0",
-      "npm:@opencode/client@2.2.6",
+      "npm:@opencode/client@2.5.1",
       "npm:@shikijs/stream@4.5.0",
       "npm:@solidjs/compiler@2.0.0-rc.13",
       "npm:@solidjs/signals@2.0.0-rc.13",
@@ -1174,10 +1183,17 @@
       "npm:otplib@12.0.1",
       "npm:shiki@4.5.0",
       "npm:solid-js@2.0.0-rc.13",
+      "npm:typescript@5.9.3",
       "npm:vite@8.2.0",
       "npm:ws@8.21.0"
     ],
     "members": {
+      "packages/containers": {
+        "dependencies": [
+          "jsr:@std/path@1.1.5",
+          "jsr:@std/toml@1.0.11"
+        ]
+      },
       "packages/content": {
         "dependencies": [
           "npm:diff@8.0.4",
@@ -1191,19 +1207,26 @@
       },
       "packages/harness-opencode-v1": {
         "dependencies": [
-          "jsr:@std/path@1.1.5"
+          "jsr:@std/path@1.1.5",
+          "npm:diff@8.0.4"
         ]
       },
       "packages/harness-opencode-v2-server": {
         "dependencies": [
           "jsr:@std/encoding@1.0.10",
           "jsr:@std/path@1.1.5",
-          "npm:@opencode/client@2.2.6"
+          "npm:@opencode/client@2.5.1",
+          "npm:diff@8.0.4"
         ]
       },
       "packages/store": {
         "dependencies": [
           "jsr:@std/path@1.1.5"
+        ]
+      },
+      "packages/target-digitalocean": {
+        "dependencies": [
+          "jsr:@eemeli/yaml@2.8.3"
         ]
       },
       "packages/ui": {

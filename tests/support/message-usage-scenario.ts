@@ -144,7 +144,7 @@ export async function messageUsageScenario(profile: Profile) {
       usageHeader,
     ),
   );
-  const calls: unknown[] = [],
+  const calls: { before?: string }[] = [],
     pageGates = new Map<number, PromiseWithResolvers<void>>();
   let hold: PromiseWithResolvers<SessionUsage> | undefined,
     held = false,
@@ -203,7 +203,8 @@ export async function messageUsageScenario(profile: Profile) {
     },
   });
   f.app.backend.core.listMessages = async (_id, opts) => {
-    calls.push(opts);
+    // Match the document's page inventory, not adapter-only dispatch options.
+    calls.push(opts.before === undefined ? {} : { before: opts.before });
     const page = f.page(messages, opts.before);
     if (paging) {
       const gate = Promise.withResolvers<void>(), key = calls.length;

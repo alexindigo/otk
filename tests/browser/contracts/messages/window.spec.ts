@@ -1,12 +1,90 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../../support/prompt.ts";
+import { openLatestWork } from "../../pages/transcript.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
-import { copySelection, wheelTranscript } from "../../pages/transcript.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
+import { expectOtkNotice } from "../../pages/otk-notice.ts";
+import {
+  copySelection,
+  wheelTranscript,
+  wheelViewport,
+} from "../../pages/transcript.ts";
 import { acquireOlderHistory } from "../../pages/history.ts";
 
 test.describe("acquired transcript", () => {
   test.use({ profile: "contract-messages-window" });
+  test("messages.earlier-page-operation-logs-the-browser-cause", {
+    tag: ["@messages", "@contracts"],
+  }, async ({ isolatedState: state, page }) => {
+    const socket = await wire(page);
+    const id = "tstv1-otk";
+    const older = () =>
+      socket.sent.find(({ frame }) =>
+        frame.method === "session.messages" && frame.params?.sessionID === id &&
+        !!frame.params.before
+      )?.frame.ref?.key;
+    socket.hold((frame) => {
+      const key = older();
+      return !!key && (frame.t === "load.chunk" &&
+          (frame.request as { key: string }).key === key ||
+        frame.t === "request.result" && frame.ref?.key === key);
+    });
+    // This read keeps the transcript busy, so do not wait for the usual
+    // openSession() readiness condition before returning the held result.
+    await page.goto(`${state.url}/#/local/${id}`);
+    await expect(promptBox(page)).toBeAttached();
+    await expect.poll(() =>
+      socket.held.some(({ frame }) => frame.t === "request.result")
+    ).toBe(true);
+    const result = socket.held.find(({ frame }) =>
+      frame.t === "request.result"
+    )!
+      .frame;
+    const outcome = result.outcome as {
+      ok: boolean;
+      result: { load: Record<string, unknown> };
+    };
+    expect(outcome.ok).toBe(true);
+    const diagnostic = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === "/api/operation-diagnostic" &&
+      response.request().headers()["x-otk-operation"] ===
+        "Loading-earlier-messages"
+    );
+    // Exercise a real local reducer refusal after successful server resolution.
+    // Do not deliver the unmodified streamed body before the refused result.
+    socket.held.splice(0);
+    socket.release();
+    socket.fault({
+      ...result,
+      outcome: {
+        ...outcome,
+        result: {
+          ...outcome.result,
+          load: { ...outcome.result.load, id: "wrong-coverage-owner" },
+        },
+      },
+    });
+    const response = await diagnostic;
+    expect(response.status()).toBe(204);
+    const headers = response.request().headers();
+    expect(decodeURIComponent(headers["x-otk-diagnostic-cause"])).toBe(
+      "Invalid message coverage",
+    );
+    const { card } = await expectOtkNotice(page, {
+      title: "Loading earlier messages failed",
+      kind: "error",
+      lifetime: "sticky",
+      inspectDetails: async (details) => {
+        await expect(details.locator("code")).toHaveText(
+          headers["x-otk-diagnostic-id"],
+        );
+        await expect(details).not.toContainText("Invalid message coverage");
+      },
+    });
+    await expect(card).not.toContainText("OTK has no further details");
+  });
+
   test("messages.timeline-window-native-selection", {
     tag: ["@messages", "@contracts"],
   }, async ({ isolatedState: state, page }) => {
@@ -115,7 +193,7 @@ test.describe("prepend anchor", () => {
       rightView: "sessions",
     });
     await page.goto(state.url + "/#/local/tstv1-otk");
-    await expect(page.locator("textarea[name=prompt]")).toBeAttached();
+    await expect(promptBox(page)).toBeAttached();
     await page.locator("[data-panel-view=timeline]").click();
     await page.locator(
       '[data-timeline-prompt="anchor-95"] .otk-timeline-reveal',
@@ -211,7 +289,7 @@ test.describe("prepend anchor", () => {
       rightView: "sessions",
     });
     await page.goto(state.url + "/#/local/tstv1-otk");
-    await expect(page.locator("textarea[name=prompt]")).toBeAttached();
+    await expect(promptBox(page)).toBeAttached();
     await page.locator("[data-panel-view=timeline]").click();
     await page.locator(
       '[data-timeline-prompt="anchor-95"] .otk-timeline-reveal',
@@ -305,13 +383,13 @@ test.describe("diff window", () => {
     tag: ["@messages", "@contracts"],
   }, async ({ isolatedState: state, page }) => {
     await openSession(state, page, "tstv1-otk");
-    await page.locator(".otk-work-fold").click();
+    const work = await openLatestWork(page);
     await page.context().grantPermissions([
       "clipboard-read",
       "clipboard-write",
     ]);
-    await page.locator(".otk-messages").hover();
-    await page.mouse.wheel(0, -100);
+    const list = work.locator(".otk-work-list");
+    await wheelViewport(list, -100);
     await page.locator(".otk-tool-toggle").click();
     await expect(page.locator(".otk-diff-text").first()).toHaveText(
       "source_line_0000 = 0;",
@@ -330,7 +408,7 @@ test.describe("diff window", () => {
         diffSource: selection.toString(),
       });
     });
-    await wheelTranscript(page, 900);
+    await wheelViewport(list, 900);
     await expect.poll(() =>
       page.evaluate(() => {
         const g = globalThis as typeof globalThis & {
@@ -355,7 +433,7 @@ test.describe("diff window", () => {
     });
     await expect.poll(() =>
       page.locator(".otk-diff-unified").evaluateAll((rows) => {
-        const v = document.querySelector(".otk-messages")!
+        const v = document.querySelector(".otk-work-list")!
           .getBoundingClientRect();
         return rows.length > 0 && rows.every((e) => {
           const r = e.getBoundingClientRect();
@@ -365,7 +443,7 @@ test.describe("diff window", () => {
     ).toBe(true);
     const anchor = await page.locator(".otk-diff-unified").evaluateAll(
       (rows) => {
-        const v = document.querySelector(".otk-messages")!
+        const v = document.querySelector(".otk-work-list")!
             .getBoundingClientRect(),
           r = rows.find((e) => e.getBoundingClientRect().bottom > v.top)!;
         return {
@@ -374,17 +452,16 @@ test.describe("diff window", () => {
         };
       },
     );
-    await page.setViewportSize({ width: 800, height: 700 });
-    for (const label of ["Collapse projects", "Collapse right panel"]) {
-      if (
-        await page.getByRole("button", { name: label, exact: true }).count()
-      ) await page.getByRole("button", { name: label, exact: true }).click();
-    }
+    const width = (await list.boundingBox())!.width;
+    await state.product("layout.patch", { rightWidth: 440 });
+    await expect.poll(async () => (await list.boundingBox())?.width).not.toBe(
+      width,
+    );
     await expect.poll(() =>
       page.evaluate(({ line, top }) => {
         // Query and measure in one task: resize can recycle a row between a
         // locator's handle acquisition and its evaluate callback.
-        const pane = document.querySelector(".otk-messages");
+        const pane = document.querySelector(".otk-work-list");
         const row = pane?.querySelector(
           `.otk-diff-unified[data-new-line="${line}"]`,
         );

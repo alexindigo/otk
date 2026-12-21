@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { FeatureMigrations } from "./migrations.ts";
 import { SqliteDb, type SqliteOptions } from "./sqlite.ts";
+import { DEFAULT_JOURNAL_SIZE_LIMIT_BYTES } from "./wal-checkpoint.ts";
+
+/** Worker/provider DigestDb options: enable off-thread WAL checkpointing. */
+export function digestWorkerDbOptions(options: SqliteOptions): SqliteOptions {
+  return {
+    ...options,
+    backgroundCheckpoint: options.backgroundCheckpoint ?? true,
+  };
+}
 
 /** A derived database; its selected migrations never touch the user-data file. */
 export class DigestDb extends SqliteDb {
@@ -10,6 +20,9 @@ export class DigestDb extends SqliteDb {
     options: SqliteOptions,
   ) {
     super(path, "digest.db", migrations, options);
+    const limit = options.checkpoint?.journalSizeLimitBytes ??
+      DEFAULT_JOURNAL_SIZE_LIMIT_BYTES;
+    this.connection.exec(`PRAGMA journal_size_limit=${limit}`);
   }
 }
 export interface DigestUsageRecord {
@@ -229,6 +242,34 @@ export class DigestStore implements DigestPersistence {
       "SELECT * FROM digest_sessions WHERE provider=? AND id>? ORDER BY id LIMIT ?",
     ).all(provider, after, limit) as unknown as DigestSessionRecord[];
   }
+  /** The persisted preview never asserts completeness of native inventory. */
+  retainedPage(
+    provider: string,
+    input: {
+      directory: string;
+      parentID?: string | null;
+      query?: string;
+      limit?: number;
+    },
+  ): DigestSessionRecord[] {
+    const limit = input.limit ?? 20;
+    limitRows(limit);
+    const parent = input.parentID;
+    const query = input.query?.trim() ?? "";
+    return this.db.connection.prepare(
+      `SELECT * FROM digest_sessions WHERE provider=? AND deleted_at IS NULL AND archived=0
+       AND ${typeof parent === "string" ? "parent_id=?" : "directory=?"}
+       ${parent === null ? "AND parent_id IS NULL" : ""}
+       AND (?='' OR instr(lower(title),lower(?))>0)
+       ORDER BY time_updated DESC,id DESC LIMIT ?`,
+    ).all(
+      provider,
+      parent ?? input.directory,
+      query,
+      query,
+      limit,
+    ) as unknown as DigestSessionRecord[];
+  }
   summary(ids: readonly string[]): DigestSessionRecord[] {
     return this.db.connection.prepare(
       "SELECT * FROM digest_sessions WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
@@ -245,7 +286,7 @@ export class DigestStore implements DigestPersistence {
     limit: number,
   ): DigestTurnRecord[] {
     limitRows(limit);
-    const cursor: unknown = after === "" ? ["", ""] : JSON.parse(after);
+    const cursor: unknown = after === "" ? ["", ""] : parseJson(after);
     if (
       !Array.isArray(cursor) || cursor.length !== 2 ||
       !cursor.every((value) => typeof value === "string")

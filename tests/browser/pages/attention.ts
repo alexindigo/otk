@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { expect, type Page } from "@playwright/test";
+import { sessionStatus } from "./transcript.ts";
 import type { TestState } from "../fixtures/test-state.ts";
 import type { Json } from "../../support/fixture-control.ts";
 
@@ -46,16 +48,13 @@ export async function tool(
   });
 }
 export async function prompt(page: Page, text: string) {
-  await page.locator("textarea[name=prompt]").fill(text);
+  await promptBox(page).fill(text);
   await page.getByRole("button", { name: "Send", exact: true }).click();
 }
 export async function reply(page: Page, id: string, text: string) {
   await expect(page.locator("[data-role=assistant] .otk-text").last())
     .toHaveText(text);
-  await expect(page.locator(`[data-session="${id}"]`)).toHaveAttribute(
-    "data-status",
-    "idle",
-  );
+  await sessionStatus(page, id, "idle");
 }
 export async function file(
   state: TestState,

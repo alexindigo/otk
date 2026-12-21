@@ -3,11 +3,12 @@ import type { Harness } from "@otk/harness";
 import type { RpcRegistry } from "../ws/registry.ts";
 import { sessionID, text } from "../ws/params.ts";
 import { readExecution } from "../requests/policies.ts";
+import { sessionCapability } from "./session-capability.ts";
 
-export function register(rpc: RpcRegistry, harness: Harness): void {
-  const capability = harness.capabilities.files;
-  if (!capability) return;
+export function register(rpc: RpcRegistry, standalone?: Harness): void {
+  if (standalone && !standalone.capabilities.files) return;
   rpc.register("find.files", {
+    legacyCapability: "files",
     execution: readExecution((p: { sessionID: string }) => ({
       sessionID: p.sessionID,
     })),
@@ -16,6 +17,10 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
       query: text(p, "query", true) ?? "",
     }),
     handler: (ctx, p) =>
-      capability.findFiles(p.sessionID, p.query, ctx.execution?.signal),
+      sessionCapability(ctx, p.sessionID, "files").findFiles(
+        p.sessionID,
+        p.query,
+        ctx.execution?.signal,
+      ),
   });
 }

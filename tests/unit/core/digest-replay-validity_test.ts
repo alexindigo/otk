@@ -229,7 +229,8 @@ test("multipart cached replay under held credit and worker restart preserve each
   const server = new SessionIndex(), client = createIndex();
   server.upsertMetadata(metadata);
   assertEquals(sessionSummary(server.get(metadata.id)), undefined);
-  assertEquals(summaryMeter(server.get(metadata.id)), {});
+  assertEquals(summaryMeter(server.get(metadata.id)).phase, "unknown");
+  assertEquals(summaryMeter(server.get(metadata.id)).tokens, undefined);
   let revision = 0;
   for (const restart of [false, true]) {
     const worker = new Worker(
@@ -344,7 +345,7 @@ test("multipart cached replay under held credit and worker restart preserve each
         assertEquals(entry?.digest.helper?.progress.state, "known");
       }
       // Credit waits yield the executing slot and native permission stays free.
-      send({ t: "native.acquire", run, id: 4 });
+      send({ t: "native.acquire", run, id: 4, lane: "interactive" });
       await waitFor(
         () =>
           frames.some((frame) =>

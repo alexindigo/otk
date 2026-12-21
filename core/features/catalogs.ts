@@ -1,29 +1,146 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { type Harness, HarnessError } from "@otk/harness";
-import type {
-  CatalogChunkKinds,
-  CatalogCodec,
-  CatalogCodecs,
-  CatalogDemand,
-  DirectoryCatalog,
-  DirectoryCatalogKinds,
-  ServerFrame,
+import {
+  type CatalogChunkKinds,
+  type CatalogCodec,
+  type CatalogCodecs,
+  type CatalogDemand,
+  type CatalogFilesRetainReceipt,
+  type CatalogPublication,
+  type DirectoryCatalog,
+  type DirectoryCatalogKinds,
+  type HarnessState,
+  LEGACY_CATALOG_INSTANCE,
+  type ServerFrame,
 } from "@otk/protocol";
-import type { RpcRegistry } from "../ws/registry.ts";
+import type { IndexStore } from "../index/store.ts";
+import type { FrameSource } from "../ws/connections.ts";
+import type { RpcContext, RpcRegistry } from "../ws/registry.ts";
 import { text } from "../ws/params.ts";
 import { projectPath } from "./project-scan.ts";
 import { readExecution } from "../requests/policies.ts";
+import { capability } from "./session-capability.ts";
 export { createCatalogCodecs } from "@otk/protocol";
 type Kind = keyof DirectoryCatalogKinds & keyof CatalogChunkKinds;
+export type CatalogPublicationAction = "publish" | "receipt-only" | "skip";
+
+function shouldEmitCatalogKind(
+  current: DirectoryCatalog | undefined,
+  catalog: DirectoryCatalog,
+  kind: Kind,
+): boolean {
+  const value = catalog.values[kind];
+  const before = current?.values[kind];
+  return value !== undefined &&
+    value.value !== undefined &&
+    (value.state === "ready" || value.transferState === "refreshing") &&
+    !(current?.generation === catalog.generation &&
+      before?.revision === value.revision &&
+      before.state === value.state &&
+      before.transferState === value.transferState);
+}
+
+function sameCatalogPublicationState(
+  current: DirectoryCatalog,
+  next: DirectoryCatalog,
+): boolean {
+  if (
+    current.generation !== next.generation ||
+    current.revision !== next.revision
+  ) return false;
+  const currentKeys = Object.keys(current.values) as Kind[];
+  const nextKeys = Object.keys(next.values) as Kind[];
+  if (currentKeys.length !== nextKeys.length) return false;
+  for (const kind of nextKeys) {
+    if (!Object.hasOwn(current.values, kind)) return false;
+    const before = current.values[kind];
+    const after = next.values[kind];
+    if (
+      before?.revision !== after?.revision ||
+      before?.state !== after?.state ||
+      before?.transferState !== after?.transferState ||
+      (before?.value !== undefined) !== (after?.value !== undefined) ||
+      before?.failure?.code !== after?.failure?.code ||
+      before?.failure?.diagnosticID !== after?.failure?.diagnosticID
+    ) return false;
+  }
+  return true;
+}
+
+/** Build an explicit retain acknowledgement for a files-only lease instead of fake digesting metadata. */
+export function buildFilesRetainAcknowledgement(
+  catalog: DirectoryCatalog,
+  instance: string,
+): CatalogFilesRetainReceipt {
+  return {
+    retained: "files",
+    directory: catalog.directory,
+    instance,
+    generation: catalog.generation,
+    revision: catalog.revision,
+  };
+}
+
+/** Decide whether a watched catalog snapshot should publish frames, return receipt only, or be skipped as stale or duplicate. */
+export function decideCatalogPublication(
+  current: DirectoryCatalog | undefined,
+  next: DirectoryCatalog,
+  source: "initial" | "listener",
+): CatalogPublicationAction {
+  const emittable = (Object.keys(next.values) as Kind[]).some((kind) =>
+    shouldEmitCatalogKind(current, next, kind)
+  );
+  if (current) {
+    if (current.generation !== next.generation) {
+      return source === "initial" ? "skip" : "publish";
+    }
+    if (next.revision < current.revision) return "skip";
+    if (next.revision === current.revision) {
+      if (sameCatalogPublicationState(current, next)) return "skip";
+      if (source === "initial" && !emittable) return "skip";
+    }
+  }
+  if (source === "listener") return "publish";
+  return emittable ? "publish" : "receipt-only";
+}
+
 /** Feature-owned wire projection; acquisition remains the harness's directory owner. */
 export function registerCatalogs(
   rpc: RpcRegistry,
   harness: Harness,
   codecs: CatalogCodecs,
   rows: number,
-): void {
-  const port = harness.capabilities.catalogs;
-  if (!port) return;
+  index?: IndexStore,
+): FrameSource | undefined {
+  // Legacy peers use the selected session or directory placement. A scoped
+  // lease keeps its captured target even if the socket changes selection.
+  const targetFor = (
+    ctx: RpcContext,
+    { directory, placement, instance }: ReturnType<typeof location>,
+  ) => {
+    if (instance !== undefined) return ctx.instanceTarget(instance);
+    const view = ctx.request?.view?.();
+    const id = view?.selected;
+    if (
+      !placement && id &&
+      (ctx.sessionMetadata?.(id)?.directory ?? view?.directory) === directory
+    ) return ctx.sessionTarget(id);
+    return ctx.placedTarget({ directory });
+  };
+  const location = (p: Record<string, unknown>) => {
+    const instance = text(p, "instance", true);
+    if (
+      p.placement !== undefined &&
+      (p.placement !== true || instance !== undefined)
+    ) {
+      throw new HarnessError("params", "Expected one catalog target selector");
+    }
+    return {
+      directory: projectPath(text(p, "directory")!),
+      instance,
+      placement: p.placement as true | undefined,
+    };
+  };
   const kinds = (value: unknown): (keyof DirectoryCatalogKinds)[] => {
     if (
       !Array.isArray(value) ||
@@ -36,15 +153,23 @@ export function registerCatalogs(
     return [...new Set(value)] as (keyof DirectoryCatalogKinds)[];
   };
   rpc.register("catalogs.watch", {
+    legacyCapability: "catalogs",
     execution: {
       kind: "lease",
+      foreground: true,
       lifetime: "request",
-      scope: (directory: string) => ({ directory }),
+      scope: (p: { directory: string }) => ({ directory: p.directory }),
       receipt: () => undefined,
       recover: () => Promise.resolve({ state: "reload" }),
     },
-    params: (p) => projectPath(text(p, "directory")!),
-    async handler(ctx, directory) {
+    params: (p) => ({
+      ...location(p),
+      files: (p as { files?: unknown }).files === true
+        ? true as const
+        : undefined,
+    }),
+    async handler(ctx, location) {
+      const { directory, files } = location;
       const request = ctx.request;
       if (!request || request.signal.aborted || !request.publish) {
         throw new HarnessError(
@@ -52,15 +177,20 @@ export function registerCatalogs(
           "Catalog watch requires a live connection",
         );
       }
+      const target = targetFor(ctx, location);
+      const port = capability(target, "catalogs");
+      // Each instance port owns its path-keyed acquisition; publish the same
+      // pair on metadata/chunks so equal paths cannot alias on the wire.
+      const instance = target.sessionAdmission?.instanceID ??
+        LEGACY_CATALOG_INSTANCE;
       const publish = request.publish;
       let current: DirectoryCatalog | undefined;
       const versions = new Map<Kind, number>();
       const emitKind = <K extends Kind>(catalog: DirectoryCatalog, kind: K) => {
-        const value = catalog.values[kind], before = current?.values[kind];
+        const value = catalog.values[kind];
         if (
-          value?.state !== "ready" || value.value === undefined ||
-          (current?.generation === catalog.generation &&
-            before?.revision === value.revision && before.state === value.state)
+          !value || value.value === undefined ||
+          !shouldEmitCatalogKind(current, catalog, kind)
         ) return;
         const codec = codecs[kind] as CatalogCodec<K> | undefined;
         if (!codec) throw new Error("Missing selected catalog codec");
@@ -73,9 +203,11 @@ export function registerCatalogs(
             {
               t: "catalog.chunk",
               directory,
+              instance,
               generation: catalog.generation,
               revision: catalog.revision,
               transfer,
+              ...(value.transferState ? { state: value.transferState } : {}),
               kind,
               part: part++,
               last: !!next.done,
@@ -85,15 +217,17 @@ export function registerCatalogs(
           chunk = next;
         }
       };
-      const metadata = (catalog: DirectoryCatalog): DirectoryCatalog => ({
+      const metadata = (catalog: DirectoryCatalog): CatalogPublication => ({
         ...catalog,
+        instance,
         values: Object.fromEntries(
           Object.entries(catalog.values).map(([kind, value]) => {
             const before = current?.values[kind as Kind];
             if (
               current?.generation !== catalog.generation ||
               before?.revision !== value.revision ||
-              before?.state !== value.state
+              before?.state !== value.state ||
+              before?.transferState !== value.transferState
             ) versions.set(kind as Kind, catalog.revision);
             return [kind, {
               state: value.state === "ready" &&
@@ -108,48 +242,216 @@ export function registerCatalogs(
           }),
         ),
       });
-      const value = await port.watch(directory, (catalog) => {
-        if (request.signal.aborted) return;
-        publish({ t: "catalog.snapshot", catalog: metadata(catalog) });
+      // A files-only lease retains observation; the ordinary subscription still
+      // owns publication, so borrowers never receive two copies of the catalog.
+      if (files) {
+        return buildFilesRetainAcknowledgement(
+          await port.watch(directory, () => {}, request.signal, files),
+          instance,
+        );
+      }
+      const publishCatalog = (
+        catalog: DirectoryCatalog,
+      ): CatalogPublication => {
+        const snapshot = metadata(catalog);
+        publish({ t: "catalog.snapshot", catalog: snapshot });
         for (const kind of Object.keys(catalog.values) as Kind[]) {
           emitKind(catalog, kind);
         }
         current = catalog;
+        return snapshot;
+      };
+      const value = await port.watch(directory, (catalog) => {
+        if (
+          request.signal.aborted || target.sessionAdmission?.active() === false
+        ) return;
+        if (decideCatalogPublication(current, catalog, "listener") === "skip") {
+          return;
+        }
+        publishCatalog(catalog);
       }, request.signal);
-      return metadata(value);
+      if (
+        request.signal.aborted || target.sessionAdmission?.active() === false
+      ) {
+        return metadata(current ?? value);
+      }
+      const action = decideCatalogPublication(current, value, "initial");
+      if (action === "publish") return publishCatalog(value);
+      if (action === "skip") return metadata(current!);
+      const receipt = metadata(value);
+      current = value;
+      return receipt;
     },
   });
   rpc.register("catalogs.demand", {
+    legacyCapability: "catalogs",
     execution: readExecution((p: { directory: string }) => ({
       directory: p.directory,
-    })),
-    params: (p): CatalogDemand & { directory: string } => {
+    }), true),
+    params: (p): CatalogDemand & ReturnType<typeof location> => {
       const intent = text(p, "intent");
       if (intent !== "warm" && intent !== "consumer") {
         throw new HarnessError("params", "Expected catalog demand intent");
       }
       return {
-        directory: projectPath(text(p, "directory")!),
+        ...location(p),
         kinds: kinds(p.kinds),
         intent,
       };
     },
     handler: async (ctx, p) => {
-      await port.demand(p.directory, p, ctx.execution?.signal);
+      await capability(targetFor(ctx, p), "catalogs")
+        .demand(
+          p.directory,
+          { kinds: p.kinds, intent: p.intent },
+          ctx.execution?.signal,
+        );
       return null;
     },
   });
   rpc.register("catalogs.refresh", {
+    legacyCapability: "catalogs",
     execution: readExecution((p: { directory: string }) => ({
       directory: p.directory,
-    })),
+    }), true),
     params: (p) => ({
-      directory: projectPath(text(p, "directory")!),
+      ...location(p),
       kinds: p.kinds === undefined ? undefined : kinds(p.kinds),
     }),
     handler: async (ctx, p) => {
-      await port.refresh(p.directory, ctx.execution?.signal, p.kinds);
+      await capability(targetFor(ctx, p), "catalogs")
+        .refresh(
+          p.directory,
+          ctx.execution?.signal,
+          p.kinds,
+        );
       return null;
     },
   });
+  const { instances, ownership } = rpc.context.sessionReads;
+  if (
+    index && instances && ownership &&
+    [...instances.values()].some(({ harness }) => harness.warmSelectedModels)
+  ) {
+    return selectedModelWarmSource(
+      index,
+      (id, directory) => {
+        const instance = instances.get(ownership.get(id) ?? "");
+        if (instance?.publication().active()) {
+          return instance.harness.warmSelectedModels?.(id, directory);
+        }
+      },
+      (id) => ownership.get(id),
+    );
+  }
+  if (
+    index && !instances && harness.capabilities.catalogs &&
+    harness.warmSelectedModels
+  ) {
+    return selectedModelWarmSource(
+      index,
+      (id, directory) => harness.warmSelectedModels!(id, directory),
+    );
+  }
+}
+
+/** Retain model acquisition without wire publication or first-page credit. */
+export function selectedModelWarmSource(
+  index: IndexStore,
+  warm: NonNullable<Harness["warmSelectedModels"]>,
+  owner?: (id: string) => string | undefined,
+): FrameSource {
+  type Update = () => void;
+  const selected = new Map<string, Set<Update>>();
+  let connected = false, closed = false;
+  const connectedOwners = new Set<string>();
+  const listen = () => () => {};
+  const refresh = (id: string) => {
+    for (const update of selected.get(id) ?? []) update();
+  };
+  const refreshAll = () => {
+    for (const id of selected.keys()) refresh(id);
+  };
+  const stops = [
+    index.observe((entry, previous) => {
+      if (
+        entry.directory !== previous?.directory ||
+        !!entry.deleted !== !!previous?.deleted
+      ) refresh(entry.id);
+    }),
+    index.observeDeparture(refresh),
+    index.listen((frame) => {
+      // Replacement snapshots may omit a selected row without explicit removal.
+      if (frame.t === "index.snapshot") refreshAll();
+    }),
+  ];
+  return {
+    listen,
+    connection(state: HarnessState) {
+      if (owner || closed || connected === (state === "connected")) return;
+      connected = state === "connected";
+      refreshAll();
+    },
+    instanceConnection(instance: string, state: HarnessState) {
+      if (
+        !owner || closed ||
+        connectedOwners.has(instance) === (state === "connected")
+      ) return;
+      if (state === "connected") connectedOwners.add(instance);
+      else connectedOwners.delete(instance);
+      for (const id of selected.keys()) {
+        if (owner(id) === instance) refresh(id);
+      }
+    },
+    close() {
+      closed = true;
+      refreshAll();
+      selected.clear();
+      for (const stop of stops) stop();
+    },
+    open(view) {
+      let id: string | undefined, directory: string | undefined;
+      let release: (() => void) | undefined, detached = false;
+      const update = () => {
+        const entry = !closed && id &&
+            (owner ? connectedOwners.has(owner(id) ?? "") : connected)
+          ? index.snapshotEntry(id)
+          : undefined;
+        const next = entry?.deleted ? undefined : entry?.directory;
+        if (directory === next) return;
+        release?.();
+        directory = next;
+        release = id && next ? warm(id, next) : undefined;
+      };
+      const unwatch = () => {
+        if (id === undefined) return;
+        const watchers = selected.get(id);
+        watchers?.delete(update);
+        if (watchers?.size === 0) selected.delete(id);
+        id = undefined;
+        update();
+      };
+      return {
+        listen,
+        viewChanged() {
+          if (closed || detached) return;
+          const next = view().selected;
+          if (id !== next) {
+            unwatch();
+            id = next;
+            if (id) {
+              let watchers = selected.get(id);
+              if (!watchers) selected.set(id, watchers = new Set());
+              watchers.add(update);
+            }
+          }
+          update();
+        },
+        close() {
+          detached = true;
+          unwatch();
+        },
+      };
+    },
+  };
 }

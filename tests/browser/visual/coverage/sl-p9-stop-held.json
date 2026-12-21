@@ -1,0 +1,7 @@
+{
+  "issue": "2.237",
+  "frames": {
+    "composer-stop-held@1280": "The selected session is still running with the real Stop request held; the one Stop glyph is dimmed in its existing desktop footer slot.",
+    "composer-stop-held@600": "The same pending Stop action remains in its existing narrow footer slot, with the running reply still visible."
+  }
+}

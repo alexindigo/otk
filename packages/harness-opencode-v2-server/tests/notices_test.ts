@@ -1,19 +1,53 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { nativeToolFact } from "../transcript-reports.ts";
+import {
+  observedToolResult,
+  type Part,
+} from "../../../tests/support/transcript-observation.ts";
+import {
+  testPublication,
+} from "../../../tests/support/transcript-publication.ts";
+import {
+  legacyTranscriptFixture,
+  presentedMessage,
+  presentedPart,
+} from "./legacy-transcript-fixture.ts";
 import { referenced } from "../native-source.ts";
 import { assert, assertEquals } from "@std/assert";
-import {
-  type ContentOp,
-  type ExternalPart,
-  isRealPrompt,
-  type MessagePolicy,
-} from "@otk/protocol";
+import { isRealPrompt } from "../native-message-state.ts";
+import type { MessagePolicy } from "../native-policies.ts";
 import { inboxMessage, mapMessage, mapTool } from "../map.ts";
+
+type ExternalPart = Extract<
+  Part,
+  { kind: "external" }
+>;
+type ContentOp = Parameters<
+  Parameters<typeof legacyTranscriptFixture>[0]["content"]
+>[1];
 import type { NativeMessage } from "../messages.ts";
-import { Transcript } from "../transcript.ts";
 import { subagentBody } from "../tool-results.ts";
 
 const sid = "opcv2-ses_fixture";
+Deno.test("successful idle supplies neutral footer completion without hiding failures", () => {
+  for (const outcome of ["succeeded", "failed", "interrupted"] as const) {
+    const message = mapMessage(
+      { id: `idle-${outcome}`, type: "idle", outcome, time: { created: 10 } },
+      sid,
+      { order: 1 },
+    );
+    assert(message);
+    const part = message.parts[0];
+    assert(part.kind === "external");
+    assertEquals(
+      part.activity?.completion,
+      outcome === "succeeded" ? { placement: "footer" } : undefined,
+    );
+    assert(part.source);
+  }
+});
 const policy: MessagePolicy = {
+  bridgepages: 4,
   prefetchms: 1000,
   prefetchbytes: 100000,
   coolms: 1000,
@@ -34,7 +68,7 @@ function notice(raw: NativeMessage): ExternalPart {
     message.source?.payload,
     "text" in raw ? raw.text : JSON.stringify(raw),
   );
-  const part = message.parts[0];
+  const part = presentedPart(message.parts[0], message.role);
   assert(part.kind === "external" && part.activity);
   return part;
 }
@@ -59,16 +93,16 @@ const synthetic = (
 // INV-A's V2 cases, retargeted to the binding visible context carrier.
 for (
   const [state, title, tone, facts] of [
-    ["completed", "Junior finished", "normal", {
+    ["completed", "finished", "normal", {
       active: false,
       terminal: true,
     }],
-    ["error", "Junior failed", "error", { active: false, terminal: true }],
-    ["cancelled", "Junior cancelled", "normal", {
+    ["error", "failed", "error", { active: false, terminal: true }],
+    ["cancelled", "cancelled", "normal", {
       active: false,
       terminal: true,
     }],
-    ["future-state", "Junior finished", "normal", {
+    ["future-state", "finished", "normal", {
       active: null,
       terminal: null,
     }],
@@ -77,6 +111,10 @@ for (
   Deno.test(`V2 subagent ${state} preserves native state, parameters, source and rendered response`, () => {
     const part = notice(synthetic(state)), activity = part.activity!;
     assertEquals(activity.title, title);
+    assertEquals(activity.entity, {
+      label: "Junior",
+      sessionID: "opcv2-ses_child",
+    });
     assertEquals(activity.tone, tone);
     assertEquals(activity.state?.facts, facts);
     assertEquals(activity.state?.key, state);
@@ -272,7 +310,8 @@ for (
 ) {
   Deno.test(`V2 ${type} snapshot and live have identical items and IDs`, async () => {
     const updates: ContentOp[] = [];
-    const transcript = new Transcript({
+    const transcript = legacyTranscriptFixture({
+      publication: testPublication(),
       client: () => {
         throw new Error("No native read expected");
       },
@@ -297,14 +336,14 @@ for (
       assert(upsert?.op === "message.upsert");
       assertEquals(
         upsert.message,
-        referenced(
+        presentedMessage(referenced(
           mapMessage(
             { ...raw, id: "msg_notice", time: { created: 1 } } as NativeMessage,
             sid,
             { order: 1 },
           ),
           "msg_notice",
-        ),
+        )),
       );
     } finally {
       await transcript.stop();
@@ -313,7 +352,8 @@ for (
 }
 Deno.test("V2 textless instructions remain metadata-only, matching native persistence", async () => {
   const updates: ContentOp[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
+    publication: testPublication(),
     client: () => {
       throw new Error("No native read expected");
     },
@@ -339,7 +379,8 @@ Deno.test("V2 textless instructions remain metadata-only, matching native persis
 });
 Deno.test("V2 every inbox payload uses the same classification for queued snapshot and live admission", async () => {
   const updates: ContentOp[] = [],
-    transcript = new Transcript({
+    transcript = legacyTranscriptFixture({
+      publication: testPublication(),
       client: () => {
         throw new Error("No native read expected");
       },
@@ -379,7 +420,7 @@ Deno.test("V2 every inbox payload uses the same classification for queued snapsh
       assert(op?.op === "message.upsert");
       assertEquals(
         op.message,
-        inboxMessage(id, item, 1, sid, { order: index + 1 }),
+        presentedMessage(inboxMessage(id, item, 1, sid, { order: index + 1 })),
       );
       assertEquals(isRealPrompt(op.message), item.type === "user");
     }
@@ -434,8 +475,9 @@ Deno.test("TL1b keeps raw streaming input, all residual fields and ordered text/
   };
   const call = mapTool(raw);
   assertEquals(JSON.parse(call.source!.payload!), raw);
-  assertEquals(call.outputContent?.kind, "blocks");
-  const rendered = JSON.stringify(call.outputContent);
+  const result = observedToolResult(nativeToolFact(call).outputContent);
+  assertEquals(result?.kind, "blocks");
+  const rendered = JSON.stringify(result);
   assert(rendered.indexOf("first") < rendered.indexOf("chart.png"));
   assert(rendered.indexOf("chart.png") < rendered.indexOf("last"));
   assert(rendered.indexOf("last") < rendered.indexOf("report.pdf"));
@@ -541,7 +583,8 @@ Deno.test("V2 completed result failure is independent of lifecycle and nested ca
 Deno.test("V2 settled and cancelled requests retain one distinct row through the injected seam", async () => {
   const { V2RequestRetention } = await import("../request-retention.ts");
   const requests = new V2RequestRetention(), updates: ContentOp[] = [];
-  const transcript = new Transcript({
+  const transcript = legacyTranscriptFixture({
+    publication: testPublication(),
     requests,
     client: () => {
       throw new Error("No native read expected");
@@ -669,8 +712,9 @@ Deno.test("V2 foreground subagent and migrated task decode prose to blocks witho
       },
     });
     assertEquals(call.output, output);
-    assertEquals(call.outputContent?.kind, "blocks");
-    const rendered = JSON.stringify(call.outputContent);
+    const result = observedToolResult(nativeToolFact(call).outputContent);
+    assertEquals(result?.kind, "blocks");
+    const rendered = JSON.stringify(result);
     assert(rendered.includes('"i":"strong"'));
     assert(rendered.includes('"b":"table"'));
     assert(!rendered.includes("<subagent"));

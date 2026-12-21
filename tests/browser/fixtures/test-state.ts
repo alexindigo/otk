@@ -4,7 +4,13 @@ import type { Json, TestLease } from "../../support/fixture-control.ts";
 import { test as workerTest } from "./stack.ts";
 import { Controller } from "./protocol.ts";
 import type { RpcMethod, RpcParams, RpcResult } from "@otk/protocol";
-import type { Browser, BrowserContext, TestInfo } from "@playwright/test";
+import type {
+  Browser,
+  BrowserContext,
+  BrowserContextOptions,
+  TestInfo,
+} from "@playwright/test";
+import { observeTranscript } from "./transcript-publication.ts";
 
 export class TestState {
   readonly #contexts: BrowserContext[] = [];
@@ -29,9 +35,13 @@ export class TestState {
       this.controller.info!.version.startsWith("2.") ? "2" : "1"
     }-${nativeID}`;
   }
-  async newContext(browser: Browser): Promise<BrowserContext> {
-    const context = await browser.newContext();
+  async newContext(
+    browser: Browser,
+    options?: BrowserContextOptions,
+  ): Promise<BrowserContext> {
+    const context = await browser.newContext(options);
     this.#contexts.push(context);
+    await observeTranscript(context);
     return context;
   }
   product<M extends RpcMethod>(

@@ -1,13 +1,57 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptPost } from "../native-operation.ts";
+import {
+  isSessionNotFound,
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "../native-failures.ts";
 import { assertEquals, assertRejects } from "@std/assert";
-import { type OperationContext, OperationFailure } from "@otk/protocol";
-import { HarnessError } from "@otk/harness";
+import type { ActionOperation } from "../native-operation.ts";
 import { V2Client, V2HttpFailure, V2MissingSession } from "../client.ts";
 const service = {
   endpoint: { url: "http://127.0.0.1:42" },
   version: "2.2.6",
   pid: 42,
 };
+
+for (
+  const [label, message, reason] of [
+    [
+      "retains a tagged reason",
+      "This model is not available in the project.",
+      "This model is not available in the project.",
+    ],
+    [
+      "redacts credentials",
+      "authorization: Bearer fixture-secret",
+      "The native reason contains credential data and is not shown",
+    ],
+  ] as const
+) {
+  Deno.test(`V2 SDK rejection without an HTTP response ${label}`, async () => {
+    const signal = new AbortController().signal;
+    const client = new V2Client(service, 1000, signal);
+    const cause = Object.assign(new Error(message), {
+      _tag: "InvalidRequestError",
+    });
+    const call = () =>
+      Promise.reject(new Error("private SDK context", { cause }));
+    try {
+      for (
+        const rejection of [
+          () => client.effect(call),
+          () => client.read(call, signal, "interactive"),
+        ]
+      ) {
+        const failure = await assertRejects(rejection, OperationFailure);
+        assertEquals(failure.outcome, "rejected");
+        assertEquals(failure.facts?.reason, reason);
+      }
+    } finally {
+      await client.join();
+    }
+  });
+}
 
 Deno.test("V2 effect diagnostics retain HTTP status/ref and native settled tags independently of certainty", async () => {
   const client = new V2Client(
@@ -70,10 +114,14 @@ Deno.test("V2 finite reads retain the shared native permission through SDK body 
     fetch,
     () => grant.promise,
   );
-  const reading = client.read(() => {
-    entered = true;
-    return result.promise;
-  });
+  const reading = client.read(
+    () => {
+      entered = true;
+      return result.promise;
+    },
+    undefined,
+    "interactive",
+  );
   await Promise.resolve();
   assertEquals(entered, false);
   grant.resolve(() => {
@@ -96,10 +144,14 @@ Deno.test("V2 finite reads retain the shared native permission through SDK body 
     () => late.promise,
   );
   let dispatched = false;
-  const pending = waiting.read(() => {
-    dispatched = true;
-    return Promise.resolve(0);
-  });
+  const pending = waiting.read(
+    () => {
+      dispatched = true;
+      return Promise.resolve(0);
+    },
+    undefined,
+    "interactive",
+  );
   const rejected = assertRejects(() => pending, DOMException, "retired");
   cancel.abort(new DOMException("retired", "AbortError"));
   late.resolve(() => {
@@ -134,9 +186,9 @@ Deno.test("V2 effect HTTP provenance tolerates non-record error bodies", async (
 
 Deno.test("V2 effects fence every exchange, do not expire at finite-read deadlines, and classify lost outcomes without replay", async () => {
   let fences = 0, calls = 0;
-  const operation: OperationContext = {
+  const operation: ActionOperation = {
     signal: new AbortController().signal,
-    key: { key: "key", clientID: "client", window: "window" },
+    key: { key: "key" },
     progress() {},
     beforeEffect: () => {
       fences++;
@@ -216,7 +268,11 @@ Deno.test("V2 finite-read owner classifies missing, authentication and unavailab
       new AbortController().signal,
       fetcher,
     );
-    return client.read((api) => api.session.get({ sessionID: "ses_missing" }));
+    return client.read(
+      (api) => api.session.get({ sessionID: "ses_missing" }),
+      undefined,
+      "interactive",
+    );
   };
   const missing = await assertRejects(
     () =>
@@ -231,6 +287,8 @@ Deno.test("V2 finite-read owner classifies missing, authentication and unavailab
     V2MissingSession,
   );
   assertEquals(missing.message.includes("ses_missing"), false);
+  // Native's missing-session verdict is marked for the Session Directory.
+  assertEquals(isSessionNotFound(missing), true);
   await assertRejects(
     () =>
       read(() =>
@@ -322,10 +380,14 @@ Deno.test("V2 worker cancellation joins the real exchange before releasing nativ
     () => Promise.resolve(() => releases++),
     wait,
   );
-  const reading = client.read(() => {
-    entered.resolve();
-    return body.promise;
-  });
+  const reading = client.read(
+    () => {
+      entered.resolve();
+      return body.promise;
+    },
+    undefined,
+    "interactive",
+  );
   const rejected = assertRejects(() => reading, DOMException, "retired");
   void reading.then(() => {
     settled = true;
@@ -365,6 +427,7 @@ Deno.test("V2 read cancellation reaches the SDK without caller-specific transpor
   const reading = client.read(
     (api) => api.session.get({ sessionID: "ses_one" }),
     caller.signal,
+    "interactive",
   );
   const rejected = assertRejects(() => reading, DOMException, "cancelled");
   await entered.promise;
@@ -389,12 +452,17 @@ Deno.test("V2 read deadlines remain unavailable, while late lifecycle continuati
       }),
   );
   const failure = await assertRejects(
-    () => client.read((api) => api.session.get({ sessionID: "ses_one" })),
+    () =>
+      client.read(
+        (api) => api.session.get({ sessionID: "ses_one" }),
+        undefined,
+        "interactive",
+      ),
     OperationFailure,
   );
   assertEquals(failure.outcome, "unavailable");
   const gate = Promise.withResolvers<number>();
-  const pending = client.read(() => gate.promise);
+  const pending = client.read(() => gate.promise, undefined, "interactive");
   const cancelled = assertRejects(() => pending, DOMException, "retired");
   owner.abort(new DOMException("retired", "AbortError"));
   gate.resolve(42);
@@ -436,7 +504,7 @@ Deno.test("V2 generation loss keeps dispatched mutations unknown and queued work
   assertEquals((await first).outcome, "unknown");
   assertEquals((await queued).outcome, "unavailable");
   const read = await assertRejects(
-    () => client.read(() => Promise.resolve(42)),
+    () => client.read(() => Promise.resolve(42), undefined, "interactive"),
     OperationFailure,
   );
   assertEquals(read.outcome, "unavailable");
@@ -467,9 +535,9 @@ Deno.test("V2 generation loss during the effect fence is unavailable and never d
     undefined,
     lifetime.signal,
   );
-  const operation: OperationContext = {
+  const operation: ActionOperation = {
     signal: new AbortController().signal,
-    key: { key: "key", clientID: "client", window: "window" },
+    key: { key: "key" },
     progress() {},
     beforeEffect: () => {
       entered.resolve();
@@ -490,5 +558,87 @@ Deno.test("V2 generation loss during the effect fence is unavailable and never d
   release.resolve();
   assertEquals((await rejected).outcome, "unavailable");
   assertEquals(calls, 0);
+  await client.join();
+});
+
+Deno.test("V2 last prompt check can read native state without dispatching the prompt or reentering its hook", async () => {
+  const signal = new AbortController().signal;
+  let reads = 0, checks = 0, attempts = 0;
+  const client = new V2Client(service, 1000, signal, () => {
+    reads++;
+    return Promise.resolve(Response.json({}));
+  });
+  const operation = {
+    signal,
+    key: { key: "key" },
+    progress() {
+      attempts++;
+    },
+    beforeEffect: () => Promise.resolve(),
+    async beforePrompt() {
+      checks++;
+      assertEquals(checks, 1);
+      await client.read((api) => api.session.active(), signal, "control");
+      throw new OperationFailure(
+        "rejected",
+        "revert.boundary-changed",
+        undefined,
+      );
+    },
+    checkpoint: () => Promise.resolve(),
+  };
+  const failure = await assertRejects(
+    () =>
+      client.effect(
+        (api) => api.session.update({ sessionID: "ses_one", title: "One" }),
+        promptPost(operation),
+      ),
+    OperationFailure,
+  );
+  assertEquals(failure.code, "revert.boundary-changed");
+  assertEquals([reads, checks, attempts], [1, 1, 0]);
+  await client.join();
+});
+
+Deno.test("V2 boundedEffect aborts unresponsive effects at its deadline without aborting client or operation signals", async () => {
+  const clientSignal = new AbortController().signal;
+  const opSignal = new AbortController().signal;
+  let aborted = false;
+  const client = new V2Client(
+    service,
+    1000,
+    clientSignal,
+    (_input, options) =>
+      new Promise<Response>((_resolve, reject) => {
+        options!.signal!.addEventListener(
+          "abort",
+          () => {
+            aborted = true;
+            reject(options!.signal!.reason);
+          },
+          { once: true },
+        );
+      }),
+  );
+  const operation: ActionOperation = {
+    signal: opSignal,
+    key: { key: "key" },
+    progress() {},
+    beforeEffect: () => Promise.resolve(),
+    checkpoint: () => Promise.resolve(),
+  };
+  const failure = await assertRejects(
+    () =>
+      client.boundedEffect(
+        (api) => api.session.background({ sessionID: "ses_one" }),
+        25,
+        operation,
+      ),
+    OperationFailure,
+  );
+  assertEquals(failure.outcome, "unknown");
+  assertEquals(aborted, true);
+  assertEquals(clientSignal.aborted, false);
+  assertEquals(opSignal.aborted, false);
   await client.join();
 });

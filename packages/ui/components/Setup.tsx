@@ -20,7 +20,8 @@ export default function Setup(
       <Form
         title="Set up OTK"
         submitLabel="Set up OTK"
-        pendingLabel="Configuring server…"
+        tooltip="OTK setup - save the chosen sign-in settings and start OTK."
+        pendingLabel="Configuring server..."
         onSubmit={(data) =>
           props.onSetup({
             type: String(data.get("type")),
@@ -30,13 +31,16 @@ export default function Setup(
       >
         <label>
           Sign-in method<FormSelect
+            tooltip="Sign-in method - choose whether access requires a password."
             name="type"
+            label="Sign-in method"
             value={type()}
-            onChange={(event) => setType(event.currentTarget.value)}
-          >
-            <option value="password">Password</option>
-            <option value="none">None</option>
-          </FormSelect>
+            onValue={setType}
+            options={[{ value: "password", label: "Password" }, {
+              value: "none",
+              label: "None",
+            }]}
+          />
         </label>
         <Show when={type() === "password"}>
           <label>

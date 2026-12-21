@@ -107,6 +107,30 @@ Deno.test("version probe rejects HTML, recognizes V1/V2 and preserves 401", asyn
   );
 });
 
+Deno.test("explicit V2 discovery can try a PID-verified endpoint with an unreadable or newer major version", async () => {
+  const root = await Deno.makeTempDir();
+  let version: string | undefined = "3.0.0";
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    () => Response.json({ version, pid: 42 }),
+  );
+  const file = root + "/service.json";
+  const url = `http://127.0.0.1:${server.addr.port}`;
+  try {
+    await Deno.writeTextFile(file, JSON.stringify({ url, pid: 42 }));
+    assertEquals((await discoverV2(file)).version, "3.0.0");
+    version = undefined;
+    assertEquals(await discoverV2(file), {
+      endpoint: { url },
+      version: "",
+      pid: 42,
+    });
+  } finally {
+    await server.shutdown();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test("discovery uses UTF-8 Basic headers and distinguishes 401/stale registration", async () => {
   const root = await Deno.makeTempDir();
   const password = "p\u00e4ss-\u6771\u4eac";

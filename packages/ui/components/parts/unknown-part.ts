@@ -15,6 +15,21 @@ export function unknownPartFailure(
     : undefined;
 }
 
+/** The visible reason already owns a couldn't-start outcome. Name the work,
+ * not the outcome, while retaining the same row and disclosure. */
+export function recordRowHeading(part: Part, fallback: string, label?: string) {
+  const activity = part.kind === "external" ? part.activity : undefined;
+  if (
+    activity && part.kind === "external" && part.failure?.facts?.helperStart
+  ) {
+    return { label: activity.detail?.trim() || "Helper", detail: undefined };
+  }
+  return {
+    label: label ?? activity?.title ?? fallback,
+    detail: activity?.detail,
+  };
+}
+
 /** Copy carries only producer-declared content; source stays inspection-only.
  * Row records flow with a reply's work; boundaries, outgoing context and
  * records outside replies stand in the transcript. */
@@ -25,10 +40,26 @@ export function unknownPartPresentation(part: Part): PartPresentation {
     ? source?.payload
     : undefined;
   return {
+    activity: part.kind === "external" && !part.failure ? activity : undefined,
+    ...(part.kind === "external" && part.failure
+      ? { failure: part.failure }
+      : {}),
     frame: "transcript",
     ...(activity?.layout === "row" && activity.direction !== "outgoing"
       ? { work: {} }
       : {}),
+    run: activity && {
+      lane: activity.category === "delegation" ? "delegation" : undefined,
+      agent: activity.entity?.label,
+      label: activity.title,
+      merge: activity.summary && {
+        key: `activity:${activity.summary.kind}`,
+        verb: activity.kindLabel,
+        noun: activity.summary.noun,
+        plural: activity.summary.plural,
+      },
+      child: activity.child?.sessionID ?? activity.entity?.sessionID,
+    },
     required: activity?.tone === "error" ||
       part.kind === "external" && !!part.failure,
     copyable: content !== undefined,

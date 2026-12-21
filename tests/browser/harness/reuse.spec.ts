@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import { readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "../fixtures/evidence.ts";
@@ -6,6 +7,7 @@ import type { TestState } from "../fixtures/test-state.ts";
 import type { Page } from "@playwright/test";
 import type { Preferences } from "@otk/protocol";
 import { receivedPrompt } from "../fixtures/provider.ts";
+import { revealAcquired } from "../pages/transcript.ts";
 
 async function observer(state: TestState, page: Page) {
   expect(await state.product("prefs.get", {})).toEqual(state.lease.baseline);
@@ -27,8 +29,8 @@ async function observer(state: TestState, page: Page) {
     "otk-dark",
   );
   await state.queue(["Pristine observer reply"]);
-  await page.locator("textarea[name=prompt]").fill("Observer trusted prompt");
-  await page.locator("textarea[name=prompt]").press("Enter");
+  await promptBox(page).fill("Observer trusted prompt");
+  await promptBox(page).press("Enter");
   await expect(page.locator("[data-role=assistant] .otk-text")).toHaveText(
     "Pristine observer reply",
   );
@@ -140,10 +142,34 @@ for (const order of ["forward", "reverse"]) {
             `${state.url}/#/local/${session.id}`,
           );
           await state.queue(["Held contaminator"], "held");
-          await second.locator("textarea[name=prompt]").fill(
+          await promptBox(second).fill(
             "Held contamination prompt",
           );
-          await second.locator("textarea[name=prompt]").press("Enter");
+          await promptBox(second).press("Enter");
+          // Expanded native selection records may virtualize the reply. Acquire
+          // its canonical identity before asserting the same rendered stream.
+          let identities: string[] = [];
+          await expect.poll(async () => {
+            identities = await second.evaluate(() => {
+              const messages = (globalThis as typeof globalThis & {
+                transcriptPublication?: Map<
+                  string,
+                  import("@otk/protocol").Message
+                >;
+              }).transcriptPublication;
+              return [...messages?.values() ?? []].filter((message) =>
+                message.role === "assistant"
+              ).map((message) => message.id);
+            });
+            return identities.length;
+          }).toBe(1);
+          const identity = identities[0];
+          expect(identity).toBeTruthy();
+          await revealAcquired(
+            second,
+            `[data-message="${identity}"] .otk-text`,
+          );
+          await expect(second.locator("[data-role=assistant]")).toHaveCount(1);
           await expect(second.locator("[data-role=assistant] .otk-text"))
             .toHaveText("Held contaminator");
           await expect.poll(() =>

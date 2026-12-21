@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { standardPermissionOptions } from "../../../../tests/fixtures/permission-options.ts";
 import type { PermissionRequest } from "@otk/protocol";
 import PermissionSummary from "../../components/PermissionSummary.tsx";
 import PermissionActivity from "../../components/PermissionActivity.tsx";
@@ -10,6 +11,7 @@ const request: PermissionRequest = {
   time: 1720000000000,
   patterns: ["src/*", "tests/*"],
   alwaysPatterns: [],
+  options: standardPermissionOptions,
   detail: {
     kind: "edit",
     files: [{
@@ -39,17 +41,18 @@ export default function Scene() {
         <PermissionActivity
           title={() => "Captured session"}
           onMore={() => Promise.resolve()}
-          onRetry={() => Promise.resolve()}
           value={{
-            loading: false,
-            entries: [{
-              id: 1,
-              request,
-              source: "manual",
-              reply: "once",
-              time: 1720000000000,
-              outcome: "confirmed",
-            }],
+            tag: "ready",
+            value: {
+              entries: [{
+                id: 1,
+                request,
+                source: "manual",
+                reply: "once",
+                time: 1720000000000,
+                outcome: "confirmed",
+              }],
+            },
           }}
         />
       </section>

@@ -22,16 +22,20 @@ test("prompt history consumer preserves captured attachments and refuses recall 
   const reader = new History(captured, cfg().attachments);
   try {
     const entries = await reader.listHistory();
-    // Serialization now preserves displayed mention offsets alongside attachment bytes.
+    const draft = historyDraft(entries[2]);
+    // Keep literal historical input intact, but place the image in the tray.
+    assertEquals(draft.input, entries[2].input);
+    const image = draft.chips.find((chip) => chip.label === "Image 1");
     assertEquals(
-      serialize(historyDraft(entries[2])),
+      image && { part: image.part.kind, start: image.start, end: image.end },
+      { part: "file", start: undefined, end: undefined },
+    );
+    assertEquals(
+      serialize(draft),
       entries[2].parts.map((part) => ({
         ...part,
         ...(part.kind === "agent"
           ? { mention: { start: 8, end: 16, text: "@explore" } }
-          : {}),
-        ...(part.kind === "file"
-          ? { mention: { start: 17, end: 26, text: "[Image 1]" } }
           : {}),
       })),
     );

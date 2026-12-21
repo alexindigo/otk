@@ -119,7 +119,7 @@ for (const borrowed of [true, false]) {
       session.open({ sidecarId: "core", sessionID: "s" });
       await settle();
       assert(session.models);
-      await session.models.ready();
+      await session.models.settle();
       const initial = modelReads;
       assertEquals(initial, borrowed ? 0 : 1);
       for (let n = 0; n < 10; n++) {
@@ -152,7 +152,7 @@ for (const borrowed of [true, false]) {
       session.receive("core", { t: "index.patch", rev: 1, ops: [] });
       await settle();
       assert(session.models);
-      await session.models.ready();
+      await session.models.settle();
       assertStrictEquals(session.models, previous);
       assertEquals(
         session.models.state.value?.providers[0].name,

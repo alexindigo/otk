@@ -36,7 +36,7 @@ test("sessions.deleted-seen-does-not-retain-attention", {
       frame.method === "sessions.seen" && frame.params?.sessionID === session.id
     )
   ).toBe(true);
-  const tab = page.locator(`[data-tab="${session.id}"]`);
+  const tab = page.locator(`[data-crumb="${session.id}"]`);
   await tab.click({ button: "right" });
   const remove = page.locator('[data-context-command="session.delete"]');
   await remove.click();
@@ -69,7 +69,8 @@ test("sessions.deleted-seen-does-not-retain-attention", {
   await expect.poll(() =>
     frames.received.some((frame) =>
       frame.t === "request.result" && frame.outcome &&
-      !(frame.outcome as { ok: boolean }).ok &&
+      (frame.outcome as { ok: boolean; result?: unknown }).ok &&
+      (frame.outcome as { result?: unknown }).result === 0 &&
       frames.sent.some(({ frame: sent }) =>
         sent.method === "sessions.seen" && sent.ref?.key === frame.ref?.key
       )

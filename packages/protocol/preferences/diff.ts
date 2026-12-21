@@ -10,6 +10,8 @@ export function registerDiffPreferences(registry: PreferenceRegistry): void {
     default: true,
     validate: booleanPreference,
     label: "Wrap diffs",
+    description:
+      "Wrap long lines in file changes instead of scrolling sideways.",
     display: { order: 5, control: { kind: "toggle" } },
   });
   registry.register({
@@ -18,6 +20,8 @@ export function registerDiffPreferences(registry: PreferenceRegistry): void {
     validate: (value): value is "auto" | "split" | "unified" =>
       value === "auto" || value === "split" || value === "unified",
     label: "Diff style",
+    description:
+      "Choose how additions and deletions are arranged in file changes.",
     display: {
       order: 9,
       control: {

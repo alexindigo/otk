@@ -1,18 +1,28 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createSignal, onCleanup, onSettled, Show } from "solid-js";
-import { type CommandDefinition, CommandHub } from "@otk/client";
+import {
+  type CommandDefinition,
+  CommandHub,
+  type OperationReportPort,
+} from "@otk/client";
 import { DEFAULT_PREFS } from "@otk/protocol";
 import { CommandProvider } from "../../keyboard/context.tsx";
 import Palette from "../../components/Palette.tsx";
 import CommandMenu from "../../components/CommandMenu.tsx";
-import MessageActions from "../../components/MessageActions.tsx";
+import MessageFooter from "../../components/MessageFooter.tsx";
 import Toasts from "../../components/Toasts.tsx";
 import { applicationNotifications } from "../../shell/notifications.ts";
 
 /** Real failure consumers, with only the command's outcome held by the fixture. */
 export default function CommandFailures() {
   const surface = new URL(location.href).searchParams.get("surface");
-  const commands = new CommandHub();
+  const operation: { report?: OperationReportPort } = {};
+  const commands = new CommandHub(
+    undefined,
+    undefined,
+    undefined,
+    (notice) => operation.report?.(notice),
+  );
   const id = surface === "message" ? "reply.copy" : "consumer.private-copy";
   const [started, setStarted] = createSignal(false);
   const [replaced, setReplaced] = createSignal(false);
@@ -52,10 +62,11 @@ export default function CommandFailures() {
     connection: () => {
       throw new Error("No connection expected");
     },
-    attention: () => {
+    entities: () => {
       throw new Error("No attention expected");
     },
   });
+  operation.report = notifications.report;
   onCleanup(() => notifications.stop());
   onSettled(() => {
     if (surface !== "notification") return;
@@ -66,9 +77,8 @@ export default function CommandFailures() {
       actions: [{ label: "Original notification action", command: id }],
     });
   });
-  let region!: HTMLDivElement;
   return (
-    <CommandProvider commands={commands}>
+    <CommandProvider commands={commands} reportOperation={notifications.report}>
       <header>
         <button
           type="button"
@@ -108,19 +118,14 @@ export default function CommandFailures() {
           />
         </Show>
         <Show when={surface === "message"}>
-          <div ref={region}>
-            <MessageActions
-              kind="reply"
-              target={{ sessionID: "tstv1-captured", label: "Captured target" }}
-              revealed
-              region={() => region}
-              onReveal={() => {}}
-            />
-          </div>
+          <MessageFooter
+            actions={{
+              kind: "reply",
+              target: { sessionID: "tstv1-captured", label: "Captured target" },
+            }}
+          />
         </Show>
-        <Show when={surface === "notification"}>
-          <Toasts model={notifications.toast} onMore={() => {}} />
-        </Show>
+        <Toasts model={notifications.toast} onMore={() => {}} />
       </section>
     </CommandProvider>
   );

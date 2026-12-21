@@ -4,12 +4,16 @@ import type { RpcRegistry } from "../ws/registry.ts";
 import { sessionID } from "../ws/params.ts";
 import { HarnessError } from "@otk/harness";
 import { readExecution } from "../requests/policies.ts";
+import { sessionCapability } from "./session-capability.ts";
 
-export function register(rpc: RpcRegistry, harness: Harness): void {
-  const capability = harness.capabilities.agents;
-  if (!capability) return;
+export function register(rpc: RpcRegistry, standalone?: Harness): void {
+  if (standalone && !standalone.capabilities.agents) return;
   rpc.register("agents.list", {
-    execution: readExecution((p: { id: string }) => ({ sessionID: p.id })),
+    legacyCapability: "agents",
+    execution: readExecution(
+      (p: { id: string }) => ({ sessionID: p.id }),
+      true,
+    ),
     params: (p) => {
       if (p.primary !== undefined && typeof p.primary !== "boolean") {
         throw new HarnessError("params", "primary must be a boolean");
@@ -20,6 +24,10 @@ export function register(rpc: RpcRegistry, harness: Harness): void {
       };
     },
     handler: (ctx, input) =>
-      capability.listAgents(input.id, input.primary, ctx.execution?.signal),
+      sessionCapability(ctx, input.id, "agents").listAgents(
+        input.id,
+        input.primary,
+        ctx.execution?.signal,
+      ),
   });
 }

@@ -16,9 +16,9 @@ export class IndexView {
   #appliedRev = 0;
   #flight?: { epoch: number; rev: number; keys: string[] };
   #selected?: string;
-  #pending = new Map<string, DigestIndexDelta | undefined>();
+  #pending = new Map<string, DigestIndexDelta | "remove" | undefined>();
   #replayedAdmissions = new Set<string>();
-  #hierarchies = new Map<string, string>();
+  #projections = new Map<string, string>();
   #stops: (() => void)[];
   #turnLease?: { id: string; release(): void };
   ids(): ReadonlySet<string> {
@@ -45,6 +45,8 @@ export class IndexView {
         if (
           entry.directory !== directory && !this.#ids.has(entry.id) &&
           entry.id !== scope.selected &&
+          !scope.historyNeighbors?.includes(entry.id) &&
+          !scope.references?.includes(entry.id) &&
           !scope.crumbs.includes(entry.id) && !scope.rows.includes(entry.id)
         ) return;
         if (delta && !this.#ids.has(entry.id)) return;
@@ -55,7 +57,7 @@ export class IndexView {
         );
       }),
       index.observeRemoval((id) => {
-        if (this.#ids.has(id)) this.#pending.set(id, undefined);
+        if (this.#ids.has(id)) this.#pending.set(id, "remove");
       }),
     ];
   }
@@ -73,7 +75,7 @@ export class IndexView {
     this.#turnLease = undefined;
     for (const stop of this.#stops) stop();
     this.#pending.clear();
-    this.#hierarchies.clear();
+    this.#projections.clear();
     this.#replayedAdmissions.clear();
     this.#flight = undefined;
   }
@@ -92,15 +94,32 @@ export class IndexView {
     for (const id of [...ids]) {
       for (const parent of this.index.ancestors(id)) ids.add(parent);
     }
+    // Asking for a label neither opens the session nor expands its family.
+    for (const id of view.historyNeighbors ?? []) ids.add(id);
+    for (const id of view.references ?? []) ids.add(id);
     return ids;
   }
   #entry(id: string): IndexEntry | undefined {
     const entry = this.index.snapshotEntry(id);
     if (!entry) return;
-    const value = this.project(entry, this.view());
-    this.#hierarchies.set(id, JSON.stringify(value.hierarchy));
+    const { taskCreateMarker: _marker, ...value } = this.project(
+      entry,
+      this.view(),
+    );
+    this.#projections.set(id, this.#projectionKey(entry, value));
     if (id === this.view().selected) return value;
     return { ...value, digest: { ...value.digest, turns: {} } };
+  }
+  #projectionKey(entry: IndexEntry, projected: IndexEntry): string {
+    // Foreign attention can acquire/retire a released request without any
+    // native metadata write, including on a row already routed for a question.
+    return JSON.stringify([
+      projected.hierarchy,
+      projected.attention === entry.attention ? null : projected.attention,
+      projected.attention === entry.attention
+        ? null
+        : projected.activity?.permissions,
+    ]);
   }
   snapshot(): void {
     this.#leaseTurns();
@@ -144,29 +163,31 @@ export class IndexView {
     }
     if (this.#flight) return;
     const wanted = this.#wanted(), ops = new Map<string, IndexOp>();
-    // Parent/task/topology changes can revise a retained child's hierarchy even
-    // without a new native row for that child. Compare only the bounded lease.
+    // Derived hierarchy and foreign attention can change without a native row
+    // write. Compare only the bounded lease.
     for (const id of wanted) {
       const entry = this.index.snapshotEntry(id);
       if (
         entry && this.#ids.has(id) &&
-        this.#hierarchies.get(id) !==
-          JSON.stringify(this.project(entry, this.view()).hierarchy)
+        this.#projections.get(id) !==
+          this.#projectionKey(entry, this.project(entry, this.view()))
       ) {
         this.#pending.set(id, undefined);
       }
     }
     for (const id of this.#ids) {
-      if (!wanted.has(id)) {
+      if (!wanted.has(id) || !this.index.snapshotEntry(id)) {
         ops.set(id, { op: "evict", id });
-        this.#hierarchies.delete(id);
+        this.#projections.delete(id);
       }
     }
     for (const [id, delta] of this.#pending) {
       if (!this.index.snapshotEntry(id)) {
-        if (this.#ids.has(id)) ops.set(id, { op: "remove", id });
+        if (delta === "remove" && this.#ids.has(id)) {
+          ops.set(id, { op: "remove", id });
+        }
       } else if (wanted.has(id)) {
-        if (delta && this.#ids.has(id)) {
+        if (delta && delta !== "remove" && this.#ids.has(id)) {
           ops.set(id, {
             op: "digest",
             ...delta,

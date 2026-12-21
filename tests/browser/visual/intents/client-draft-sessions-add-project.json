@@ -1,0 +1,16 @@
+{
+  "issue": "U10 / Client-side draft sessions: Add project dialog tracks the directory without creating a session",
+  "frames": {
+    "cta-add-project@1280": {
+      "add-project-dialog": {
+        "expect": "The Add project dialog subtitle updates from session creation copy to directory tracking copy.",
+        "rects": [
+          [440, 244, 320, 24]
+        ]
+      },
+      "primary-cta": {
+        "expect": "The primary submit button label updates from Create session to Add project."
+      }
+    }
+  }
+}

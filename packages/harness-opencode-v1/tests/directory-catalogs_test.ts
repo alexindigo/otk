@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { DirectoryCatalogs } from "../catalogs.ts";
-import type { ProviderReadPort } from "@otk/harness";
-import { catalogModelCodec } from "@otk/harness";
+import type { ScheduledCatalogReads } from "../catalog-executor.ts";
 import { PendingQuestions } from "../pending-questions.ts";
 import { Client } from "../client.ts";
 import { questions } from "../questions.ts";
@@ -27,7 +26,7 @@ Deno.test("directory catalogs share acquisition, coalesce invalidations and reti
       return [{ name: "review", primary: true, mention: false }];
     },
     release() {},
-  } as unknown as ProviderReadPort;
+  } as unknown as ScheduledCatalogReads;
   const owner = new DirectoryCatalogs(reader, { pending: 128 });
   const a = owner.acquire("/project");
   const b = owner.acquire("/project");
@@ -73,7 +72,7 @@ Deno.test("native instance invalidation refreshes borrowed catalogs and fences t
         : Promise.resolve([{ name: "new", primary: true, mention: true }]);
     },
     release() {},
-  } as unknown as ProviderReadPort, { pending: 4 });
+  } as unknown as ScheduledCatalogReads, { pending: 4 });
   const lease = owner.acquire("/project");
   const generation = lease.snapshot().generation;
   const old = lease.get("agents");
@@ -103,7 +102,7 @@ Deno.test("only file demand watches the project; file/config edits never refresh
       );
     },
     release() {},
-  } as unknown as ProviderReadPort, {
+  } as unknown as ScheduledCatalogReads, {
     pending: 4,
     watch(paths) {
       watches++;
@@ -163,7 +162,7 @@ Deno.test("complete file traversal retains all candidates and relists only chang
       });
     },
     release() {},
-  } as unknown as ProviderReadPort, { pending: 4 });
+  } as unknown as ScheduledCatalogReads, { pending: 4 });
   const lease = owner.acquire("/project");
   assertEquals((await lease.get("files")).length, 442);
   owner.invalidate("/project", ["files"], ["/project/a/new.txt"]);
@@ -239,40 +238,6 @@ Deno.test("pending question capture cannot resurrect replies, and answering uses
   );
 });
 
-Deno.test("model catalog codecs preserve complete metadata in one-row chunks and reject invalid identities", () => {
-  const value = {
-    default: { provider: "p", model: "m" },
-    defaultState: "configured" as const,
-    providers: [{
-      id: "p",
-      name: "Provider",
-      models: [{
-        id: "m",
-        name: "Model",
-        variants: ["high"],
-        status: "active" as const,
-        free: false,
-        contextLimit: 100,
-      }],
-    }],
-  };
-  const chunks = [...catalogModelCodec.chunks(value, 1)];
-  assert(chunks.every((items) => items.length === 1));
-  const builder = catalogModelCodec.create();
-  for (const items of chunks) builder.append(items);
-  assertEquals(builder.finish(), value);
-  assertThrows(() =>
-    builder.append([{ kind: "provider", id: "p", name: "Duplicate" }])
-  );
-  assertThrows(() =>
-    catalogModelCodec.create().append([{
-      kind: "model",
-      providerID: "missing",
-      model: value.providers[0].models[0],
-    }])
-  );
-});
-
 Deno.test("last directory lease release cancels and joins native demand, and later cleanup is harmless", async () => {
   const started = Promise.withResolvers<void>();
   let joined = false;
@@ -296,7 +261,7 @@ Deno.test("last directory lease release cancels and joins native demand, and lat
       }
     },
     release() {},
-  } as unknown as ProviderReadPort, { pending: 4 });
+  } as unknown as ScheduledCatalogReads, { pending: 4 });
   const lease = catalog.acquire("/retired");
   const pending = lease.get("agents");
   const rejected = assertRejects(() => pending);
@@ -319,7 +284,7 @@ Deno.test("verified native catalog events invalidate only their demanded directo
       );
     },
     release() {},
-  } as unknown as ProviderReadPort, { pending: 4 });
+  } as unknown as ScheduledCatalogReads, { pending: 4 });
   const lease = owner.acquire("/project");
   await lease.get("models");
   await lease.get("agents");
@@ -363,7 +328,7 @@ Deno.test("file watch failure reopens observation before reconciling the complet
       return Promise.resolve({ physical: "/project", items: [] });
     },
     release() {},
-  } as unknown as ProviderReadPort, {
+  } as unknown as ScheduledCatalogReads, {
     pending: 4,
     watch() {
       const number = ++watches;
@@ -410,7 +375,7 @@ Deno.test("first transcript color lookup borrows an already-ready directory inve
       }]);
     },
     release() {},
-  } as unknown as ProviderReadPort, { pending: 4 });
+  } as unknown as ScheduledCatalogReads, { pending: 4 });
   await catalog.get("/project", "agents");
   const colors = new AgentColors(
     new Client(cfg().harness, () => {
@@ -464,7 +429,7 @@ Deno.test("color view keeps the shared acquisition's reported color during a hel
       return held.promise;
     },
     release() {},
-  } as unknown as ProviderReadPort, { pending: 4 });
+  } as unknown as ScheduledCatalogReads, { pending: 4 });
   const lease = catalog.acquire("/project");
   const colors = new AgentColors(
     new Client(cfg().harness, () => {
@@ -504,7 +469,7 @@ Deno.test("an unresolved color directory never falls back to a second native acq
       throw new Error("No directory demand");
     },
     release() {},
-  } as unknown as ProviderReadPort, { pending: 4 });
+  } as unknown as ScheduledCatalogReads, { pending: 4 });
   const colors = new AgentColors(
     new Client(cfg().harness, () => {
       reads++;

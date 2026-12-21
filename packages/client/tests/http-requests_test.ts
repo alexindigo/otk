@@ -3,6 +3,29 @@ import { assertEquals } from "@std/assert";
 import { HttpRequests } from "../mod.ts";
 import type { RequestRef } from "@otk/protocol";
 
+// Moved from the former `serverReachable` helper: the health check is now
+// read only through `HttpRequests.health`, the reachability owner's reader.
+Deno.test("reload reachability uses the mounted API without caching", async () => {
+  const responses = [new Response(null), new Response(null, { status: 503 })];
+  const base = new URL("http://otk.home/prefix/api/");
+  const fetcher: typeof fetch = (url, init) => {
+    assertEquals(String(url), "http://otk.home/prefix/api/health");
+    assertEquals(init?.cache, "no-store");
+    assertEquals(init?.signal instanceof AbortSignal, true);
+    const response = responses.shift();
+    return response
+      ? Promise.resolve(response)
+      : Promise.reject(new TypeError());
+  };
+  const http = new HttpRequests({ base, fetcher });
+  const reachable = async () =>
+    (await http.health(new AbortController().signal, false)).kind ===
+      "reachable";
+  assertEquals(await reachable(), true);
+  assertEquals(await reachable(), false);
+  assertEquals(await reachable(), false);
+});
+
 Deno.test("HTTP consumer keeps one intent/receipt and settles only from its event stream", async () => {
   const requests: { url: string; body: unknown; secret: string | null }[] = [];
   const held = Promise.withResolvers<void>();
@@ -26,9 +49,15 @@ Deno.test("HTTP consumer keeps one intent/receipt and settles only from its even
           replayed: true,
         }) + "\n" +
           JSON.stringify({
-            t: "request.result",
+            t: "request.progress",
             ref,
             seq: 2,
+            progress: { phase: "running", code: "prompt-attempted" },
+          }) + "\n" +
+          JSON.stringify({
+            t: "request.result",
+            ref,
+            seq: 3,
             outcome: { ok: true, result: { ok: true } },
           }) + "\n",
       );
@@ -57,8 +86,11 @@ Deno.test("HTTP consumer keeps one intent/receipt and settles only from its even
     assertEquals(requests.length, 2);
     assertEquals(requests[0].secret?.length, 64);
     assertEquals(requests[0].secret, requests[1].secret);
+    const observed: (string | undefined)[] = [];
+    operation.subscribe(() => observed.push(operation.state.progress?.code));
     held.resolve();
     assertEquals(await operation.result, { ok: true });
+    assertEquals(observed.includes("prompt-attempted"), true);
   } finally {
     held.resolve();
     await http.stop();

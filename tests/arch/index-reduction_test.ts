@@ -38,8 +38,18 @@ function handRolled(
           kinds.has(literal(value) ?? "")
         );
     }
-    return node.type === "SwitchStatement" &&
-      node.cases.some((branch) => kinds.has(literal(branch.test) ?? ""));
+    if (node.type !== "SwitchStatement") return false;
+    // A string such as "remove" alone does not identify a wire operation.
+    // Follow a local discriminant alias; keep flagging unknown switches with
+    // wire cases, but do not confuse a different named field with `op`.
+    const discriminant = ast.value(node.discriminant);
+    if (
+      discriminant?.type === "MemberExpression" &&
+      (!discriminant.computed ||
+        discriminant.property.type === "StringLiteral") &&
+      property(discriminant.property) === "kind"
+    ) return false;
+    return node.cases.some((branch) => kinds.has(literal(branch.test) ?? ""));
   });
 }
 const indexKinds = new Set(["upsert", "remove", "digest"]);
@@ -141,6 +151,7 @@ Deno.test("index reduction guard rejects aliases, destructuring, computed reads 
       "const {ops: operations}=frame; operations.forEach(apply)",
       'Reflect.get(frame,"ops").forEach(apply)',
       'switch(operation.op){case "digest": break; case "remove": remove(operation.id)}',
+      'const key=operation["op"];switch(key){case "remove": remove(operation.id)}',
       'if(operation["op"]==="remove")drop(operation.id)',
     ]
   ) assertEquals(handRolled(source), true, source);
@@ -150,6 +161,7 @@ Deno.test("index reduction guard rejects aliases, destructuring, computed reads 
       'if(event.op==="permission.remove")clear(event.requestID)',
       '// frame.ops.forEach(apply)\nconst text="operation.op === remove";',
       'const frame={t:"index.patch",ops:changes};send(frame)',
+      'switch(mutation.kind){case "put": put(mutation.key); break; case "remove": remove(mutation.key);}',
     ]
   ) assertEquals(handRolled(source), false, source);
 });

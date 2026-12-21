@@ -1,17 +1,31 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
-  ContentSession,
-  FileDiff,
-  Message,
-  Part,
-  PermissionRequest,
-} from "@otk/protocol";
-import type { SessionMetadata } from "@otk/protocol";
-import { markdown, parseDiff } from "@otk/content";
+  MessageFact,
+  PartFact,
+  RunStatusFact,
+  SessionID,
+  ToolCallFact,
+} from "@otk/contract";
+import type {
+  NativeSessionMetadata as SessionMetadata,
+  NativeSessionRead,
+} from "./session-metadata.ts";
+import { nativeDiff, type NativeFileDiff } from "./native-diff.ts";
 import { mapTool } from "./map-tools.ts";
-import { isPrompt, nativeSource, recordPart, sourceRef } from "./records.ts";
-import { referenceSources } from "@otk/protocol";
+import {
+  isPrompt,
+  nativeError,
+  nativeSource,
+  recordPart,
+  referenceSources,
+  sourceRef,
+} from "./records.ts";
+import { taskEnvelope } from "./tool-results.ts";
+import { fileImagePartID } from "./image-reads.ts";
+import { outcomeTime } from "./native-outcome-time.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
+import { permissionOptions } from "./permissions.ts";
+import type { PermissionRequest } from "./pending-facts.ts";
 import type {
   Info,
   RawDiff,
@@ -19,7 +33,7 @@ import type {
   RawPermission,
   Session,
 } from "./types.ts";
-export function mapSession(session: Session): ContentSession {
+export function mapSession(session: Session): NativeSessionRead {
   return {
     id: ids.encode(session.id),
     parentID: session.parentID == null
@@ -33,14 +47,17 @@ export function mapSession(session: Session): ContentSession {
   };
 }
 export function mapIndex(session: Session): SessionMetadata {
+  const marker = session.metadata?.["otk.task-create"];
   return {
     id: ids.encode(session.id),
+    ...(typeof marker === "string" && { taskCreateMarker: marker }),
     parentID: session.parentID == null
       ? undefined
       : ids.encode(session.parentID),
     projectID: session.projectID,
     directory: session.directory,
     title: session.title,
+    ...(session.agent ? { agent: session.agent } : {}),
     timeCreated: session.time.created,
     timeUpdated: session.time.updated,
     archived: session.time.archived !== undefined,
@@ -61,28 +78,100 @@ export function assistantSettled(
   return info.time.completed !== undefined || !!info.error ||
     !!info.finish && !["tool-calls", "unknown"].includes(info.finish);
 }
+
+export type NativeMessageFact = MessageFact & { sessionID: SessionID };
+
+export function isRealPrompt(message: MessageFact): boolean {
+  return message.role === "user" && message.origin === undefined;
+}
+
+export function isAssistantTerminal(message: MessageFact): boolean {
+  return message.role === "assistant" &&
+    (message.terminal === true || message.time.completed !== undefined);
+}
+
 /** Loaded messages carry plugin-owned source references, never their raw source. */
 export function mapMessage(
   info: Info,
   parts: RawPart[] = [],
   observed?: number,
-  partMapper: (part: RawPart) => Part = derivePart,
+  partMapper: (part: RawPart) => PartFact = derivePart,
   evidence: readonly RawPart[] = parts,
-): Message {
+): NativeMessageFact {
   return referenceSources(
     deriveMessage(info, parts, observed, partMapper, evidence),
     (path) => sourceRef({ origin: "message", id: info.id, path }),
   );
+}
+
+/** V1 reports execution errors separately, through session.error. A finished
+ * tool step is not the end of its run, even with a provider finish reason. */
+export function nativeRunStatus(
+  info: Info,
+  parts: readonly RawPart[],
+): RunStatusFact | undefined {
+  if (info.role !== "assistant" || info.summary) return;
+  const turn = {
+    turnID: info.parentID ?? info.id,
+    at: info.time.completed ?? info.time.created,
+  };
+  // The overflow notification can precede automatic compaction. Only the
+  // native header written with automatic compaction disabled carries this error.
+  if (info.error?.name === "ContextOverflowError" && info.finish === "error") {
+    return {
+      ...turn,
+      state: "failed",
+      cause: nativeError(info.error) ?? info.error.name,
+    };
+  }
+  const done = info.error?.name === "MessageAbortedError" ||
+    !info.error && !!info.finish &&
+      !["tool-calls", "unknown", "error", "content-filter"].includes(
+        info.finish,
+      ) &&
+      !parts.some((part) =>
+        part.type === "tool" &&
+        part.metadata?.providerExecuted !== true
+      );
+  return {
+    ...turn,
+    state: done ? "done" : "running",
+  };
 }
 /** The exact derivation a Source read repeats to reach one referenced source. */
 export function deriveMessage(
   info: Info,
   parts: RawPart[] = [],
   observed?: number,
-  partMapper: (part: RawPart) => Part = derivePart,
+  partMapper: (part: RawPart) => PartFact = derivePart,
   evidence: readonly RawPart[] = parts,
-): Message {
-  const mappedParts = parts.map((part) => partMapper(part));
+): NativeMessageFact {
+  const prompt = isPrompt(info, evidence);
+  const fileOrdinals = info.role === "user"
+    ? new Map(
+      evidence.filter((part) => part.type === "file").map((
+        part,
+        ordinal,
+      ) => [part.id, ordinal]),
+    )
+    : undefined;
+  const mappedParts = parts.map((part) => {
+    if (prompt && part.type === "text" && !part.synthetic) {
+      return derivePart(part);
+    }
+    const mapped = partMapper(part);
+    const ordinal = fileOrdinals?.get(part.id);
+    if (
+      mapped.kind === "file" && ordinal !== undefined &&
+      /^data:image\//i.test(mapped.url ?? "")
+    ) {
+      return {
+        ...mapped,
+        picture: { messageID: info.id, partID: fileImagePartID(ordinal) },
+      };
+    }
+    return mapped;
+  });
   const common = {
     id: info.id,
     sessionID: ids.encode(info.sessionID),
@@ -100,7 +189,7 @@ export function deriveMessage(
     ),
   };
   if (info.role === "user") {
-    if (!isPrompt(info, evidence)) {
+    if (!prompt) {
       return {
         ...common,
         role: "context",
@@ -119,6 +208,17 @@ export function deriveMessage(
     };
   }
   if (info.summary === true) {
+    const state = info.error?.name === "MessageAbortedError"
+      ? "cancelled"
+      : info.error
+      ? "failed"
+      : info.time.completed === undefined
+      ? "running"
+      : "completed";
+    const tokens = reportedTokens(info.tokens);
+    const input = (tokens.input ?? 0) + (tokens.cache.read ?? 0) +
+      (tokens.cache.write ?? 0);
+    const output = (tokens.output ?? 0) + (tokens.reasoning ?? 0);
     const summaryParts = parts.some((part) => part.type === "text")
       ? parts
       : [...parts, {
@@ -131,15 +231,11 @@ export function deriveMessage(
     common.parts = summaryParts.map((part) => {
       if (part.type !== "text") return partMapper(part);
       const row = recordPart(part);
-      const state = info.error
-        ? "failed"
-        : info.time.completed === undefined
-        ? "running"
-        : "completed";
       row.activity = {
         kindLabel: "compaction",
         layout: "boundary",
         category: "compaction",
+        boundary: { key: info.parentID ?? info.id },
         // The running summary is active work: it carries its own progress.
         state: {
           key: state,
@@ -149,13 +245,19 @@ export function deriveMessage(
             terminal: state !== "running",
           },
         },
-        title: info.error
-          ? "Session compaction failed"
-          : info.time.completed === undefined
-          ? "Session compaction"
-          : "Session compacted",
-        tone: info.error ? "error" : "normal",
-        body: markdown(part.text ?? ""),
+        title: state === "failed"
+          ? "Compaction failed"
+          : state === "cancelled"
+          ? "Compaction cancelled"
+          : state === "running"
+          ? "Compacting context"
+          : "Context compacted",
+        tone: state === "failed" ? "error" : "normal",
+        detail: state === "failed" ? info.error?.data.message : undefined,
+        tokenRange: state === "completed" && input + output > 0
+          ? { from: input, to: output }
+          : undefined,
+        body: part.text ?? "",
         parameters: [
           { key: "state", label: "State", value: state },
           { key: "summary", label: "Summary message", value: info.id },
@@ -169,6 +271,8 @@ export function deriveMessage(
         ],
       };
       row.name = "opencode-v1/compaction-summary";
+      // An unsuccessful attempt retains Source but has no copyable summary.
+      if (info.error) row.content = undefined;
       return row;
     });
     return { ...common, role: "context", time: { created: info.time.created } };
@@ -185,7 +289,7 @@ export function deriveMessage(
         category: "record",
         title: "Interrupted",
         tone: "error",
-        body: markdown(info.error.data.message ?? info.error.name),
+        body: info.error.data.message ?? info.error.name,
       },
     });
   }
@@ -202,6 +306,19 @@ export function deriveMessage(
   return {
     ...common,
     role: "assistant",
+    runStatus: nativeRunStatus(info, evidence),
+    ...(assistantSettled(info)
+      ? {
+        outcomeTime: outcomeTime({
+          completed: info.time.completed,
+          parts: evidence.map((part) =>
+            part.type === "tool"
+              ? part.state?.time?.end ?? part.state?.time?.start
+              : part.time?.end ?? part.time?.start
+          ),
+        }),
+      }
+      : {}),
     ...(info.time.completed === undefined && assistantSettled(info)
       ? { terminal: true }
       : {}),
@@ -226,17 +343,20 @@ export function deriveMessage(
       : undefined,
   };
 }
-export function mapPart(part: RawPart): Part {
+export function mapPart(part: RawPart): PartFact {
   return referencePart(derivePart(part), part.messageID);
 }
 /** References any source a later shaping step attached to a loaded part. */
-export function referencePart<T extends Part>(part: T, messageID: string): T {
+export function referencePart<T extends PartFact>(
+  part: T,
+  messageID: string,
+): T {
   return referenceSources(
     part,
     (path) => sourceRef({ origin: "message", id: messageID, path }),
   );
 }
-export function derivePart(part: RawPart): Part {
+export function derivePart(part: RawPart): PartFact {
   part = { ...part };
   // Non-image uploads retain their existing on-intent attachment reference,
   // not a second embedded byte copy in transcript metadata.
@@ -260,19 +380,52 @@ export function derivePart(part: RawPart): Part {
     ),
   });
 }
-function mapTypedPart(part: RawPart): Part {
+export function toolFact(call: ReturnType<typeof mapTool>): ToolCallFact {
+  const {
+    tool,
+    children,
+    childSessionID,
+    outputContent,
+    outputTruncated,
+    progress: _progress,
+    ...native
+  } = { progress: undefined, outputTruncated: undefined, ...call };
+  const task = call.output !== undefined && tool === "task"
+    ? taskEnvelope(call.output)
+    : undefined;
+  return {
+    ...native,
+    kind: tool,
+    outputTruncated: typeof outputTruncated === "boolean"
+      ? outputTruncated
+      : undefined,
+    childSessionID: childSessionID as SessionID | undefined,
+    children: children?.map(toolFact),
+    outputContent: task
+      ? {
+        kind: "blocks",
+        items: [{ kind: "text", format: "markdown", text: task.text }],
+      }
+      : outputContent,
+  };
+}
+
+function mapTypedPart(part: RawPart): PartFact {
   const id = part.id;
   switch (part.type) {
     case "text":
       if (part.synthetic === true) return recordPart(part);
-      return { ...mapStreamingShell(part), blocks: markdown(part.text || "") };
+      return {
+        ...mapStreamingShell(part),
+        text: part.text ?? "",
+      };
     case "reasoning":
       return {
         ...mapStreamingShell(part),
-        blocks: markdown(part.text || ""),
+        text: part.text || "",
       };
     case "tool":
-      return { kind: "tool", id, call: mapTool(part) };
+      return { kind: "tool", id, call: toolFact(mapTool(part)) };
     case "file":
       return {
         kind: "file",
@@ -302,12 +455,11 @@ function mapTypedPart(part: RawPart): Part {
 /** Identity/time metadata only; the stream producer owns text parsing. */
 export function mapStreamingShell(
   part: RawPart,
-): Extract<Part, { kind: "text" | "reasoning" }> {
+): PartFact & { kind: "text" | "reasoning" } {
   if (part.type === "text") {
     return {
       kind: "text",
       id: part.id,
-      blocks: [],
       synthetic: part.synthetic ?? false,
     };
   }
@@ -315,17 +467,31 @@ export function mapStreamingShell(
   return {
     kind: "reasoning",
     id: part.id,
-    blocks: [],
     time: { start: part.time!.start, end: part.time?.end },
     title: typeof part.metadata?.title === "string"
       ? part.metadata.title
       : undefined,
   };
 }
-export function mapDiffs(diffs: RawDiff[]): FileDiff[] {
+
+/** Source metadata is derived only when an HTTP observation owns the view. */
+export function textCheckpoint(part: RawPart): {
+  text: string;
+  source?: PartFact["source"];
+} {
+  const text = part.text ?? "";
+  return {
+    text,
+    source: referencePart({
+      ...mapStreamingShell(part),
+      source: nativeSource(part.type, { ...part, text }, text),
+    }, part.messageID).source,
+  };
+}
+export function mapDiffs(diffs: RawDiff[]): NativeFileDiff[] {
   return diffs.flatMap((diff) => {
     if (diff.patch) {
-      return parseDiff(diff.patch).map((file) => ({
+      return nativeDiff(diff.patch).map((file) => ({
         ...file,
         path: diff.file || file.path,
         status: diff.status || file.status,
@@ -355,6 +521,7 @@ export function mapPermission(
     patterns: [...request.patterns],
     toolCall: request.tool?.callID,
     alwaysPatterns: [...request.always],
+    options: permissionOptions,
     time: now,
     detail: request.permission === "bash"
       ? {
@@ -363,7 +530,7 @@ export function mapPermission(
         cwd: text("cwd"),
       }
       : request.permission === "edit" && text("diff")
-      ? { kind: "edit", files: parseDiff(text("diff")!) }
+      ? { kind: "edit", files: nativeDiff(text("diff")!) }
       : { kind: "generic", summary: request.patterns.join(", ") },
   };
 }

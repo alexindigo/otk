@@ -1,41 +1,48 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertExists, assertStrictEquals } from "@std/assert";
 import {
   CommandHub,
   createDirectoryCatalogs,
+  createSessionRename,
   type DirectoryCatalogLease,
   effectiveSelection,
   emptyDraft,
 } from "@otk/client";
-import { type PromptContext, PromptRegistry } from "../registries/prompt.ts";
-import { registerSlashPrompt } from "../features/prompt/slash.ts";
 import {
+  type ComposerBindings as PromptContext,
+  PromptRegistry,
+} from "../registries/prompt.ts";
+import { registerSlashPrompt } from "../features/prompt/slash.ts";
+import { registerSessionActionCommands } from "../shell/commands/session-actions.ts";
+import {
+  type CatalogPublication,
   type CommandOption,
   createCatalogCodecs,
-  type DirectoryCatalog,
 } from "@otk/protocol";
 const commandCatalog = (
   commands: CommandOption[],
   generation = "fixture",
   revision = 0,
-): DirectoryCatalog => ({
+): CatalogPublication => ({
+  instance: "host",
   directory: "/p",
   generation,
   revision,
   paths: { style: "posix", separator: "/" },
   values: { commands: { state: "ready", revision, value: commands } },
 });
-const suppliedCatalog = (commands: CommandOption[]): DirectoryCatalogLease => ({
-  state: { catalog: commandCatalog(commands) },
-  subscribe: () => () => {},
-  ready: () => Promise.resolve(),
-  warm: () => Promise.resolve(),
-  refresh: () => Promise.resolve(),
-  release() {},
-  view() {
-    throw new Error("Not used");
-  },
-});
+const suppliedCatalog = (commands: CommandOption[]): DirectoryCatalogLease => {
+  const catalog = commandCatalog(commands);
+  const owner = createDirectoryCatalogs({
+    watch: () => ({ result: Promise.resolve(catalog), release() {} }),
+    demand: () => Promise.resolve(),
+    refresh: () => Promise.resolve(),
+    codecs: createCatalogCodecs(),
+  });
+  const lease = owner.acquire(catalog.directory);
+  owner.receive({ t: "catalog.snapshot", catalog });
+  return lease;
+};
 import {
   commandOptions,
   parseCommand,
@@ -45,6 +52,52 @@ const immediateMount =
     const release = setup();
     if (release) owned.push(release);
   };
+Deno.test("slash discovers commands only on demand, not on transcript updates", async () => {
+  let availabilityReads = 0;
+  const commands = new CommandHub();
+  const prompt = new PromptRegistry(), releases: (() => void)[] = [];
+  let publish = () => {};
+  const directoryCatalog = {
+    ...suppliedCatalog([]),
+    subscribe(listener: () => void) {
+      publish = listener;
+      return () => {
+        publish = () => {};
+      };
+    },
+  };
+  releases.push(commands.register({
+    id: "transcript.action",
+    title: "Transcript action",
+    category: "Transcript",
+    enabled: () => {
+      availabilityReads++;
+      return true;
+    },
+    run() {},
+  }));
+  registerSlashPrompt(prompt);
+  const slash = prompt.create({
+    commands,
+    directoryCatalog,
+    own: (release: () => void) => releases.push(release),
+    mount: immediateMount(releases),
+    active: () => true,
+    supports: () => true,
+    props: { connected: true },
+  } as unknown as PromptContext)[0];
+  try {
+    await slash.source!.options({ start: 0, end: 1, query: "transcript" });
+    const before = availabilityReads;
+    // The shell publishes changed transcript action facts; a catalog refresh
+    // can also notify the mounted adapter without changing its commands.
+    commands.contextChanged();
+    publish();
+    assertEquals(availabilityReads, before);
+  } finally {
+    releases.forEach((release) => release());
+  }
+});
 Deno.test("slash ranking gives trigger-inclusive name prefixes priority over description matches", () => {
   assertEquals(
     commandOptions([
@@ -104,16 +157,8 @@ Deno.test("registered slash aliases retain canonical native names and MCP source
     supports: () => true,
     sessionID: () => "session",
     attachments: (parts: unknown[]) => Promise.resolve(parts),
-    submit: (action: () => Promise<unknown>) => action(),
-    rpc: (method: string, params: Record<string, unknown>) => {
-      if (method === "commands.list") {
-        return Promise.resolve([{
-          name: "probe",
-          description: "Native probe",
-          source: "mcp",
-          aliases: ["shortcut"],
-        }]);
-      }
+    // Every composer send is a ledger record (addendum 1).
+    send: (params: Record<string, unknown>) => {
       invoked.push([
         params.command,
         params.arguments,
@@ -122,7 +167,7 @@ Deno.test("registered slash aliases retain canonical native names and MCP source
         params.model,
         params.variant,
       ]);
-      return Promise.resolve();
+      return Promise.resolve({ kind: "accepted", messageID: "msg_fixture" });
     },
     props: {
       connected: true,
@@ -293,6 +338,46 @@ Deno.test("registry retains unavailable commands while slash rendering waits for
     consumer.stop();
   }
 });
+Deno.test("slash shows known fuzzy matches until a published exact spelling owns the query", async () => {
+  const catalog = Promise.withResolvers<CommandOption[]>();
+  const consumer = catalogConsumer(() => catalog.promise);
+  const release = consumer.commands.register({
+    id: "consumer.preview",
+    name: "preview",
+    title: "Preview a report",
+    category: "Consumer",
+    run: () => {},
+  });
+  const options = async (query: string) =>
+    (await consumer.source.options({ start: 0, end: query.length + 1, query }))
+      .map((option) => option.label);
+  try {
+    assertEquals(await options("report"), ["/preview"]);
+    catalog.resolve([
+      {
+        name: "report",
+        source: "builtin",
+        aliases: [],
+        unavailable: "No report support",
+      },
+      {
+        name: "one",
+        description: "Preview alternative",
+        source: "server",
+        aliases: ["shared"],
+      },
+      { name: "two", source: "server", aliases: ["shared"] },
+    ]);
+    await consumer.ready();
+    assertEquals(await options("report"), []);
+    assertEquals(await options("repor"), ["/preview"]);
+    assertEquals(await options("preview"), ["/preview"]);
+    assertEquals(await options("shared"), []);
+  } finally {
+    release();
+    consumer.stop();
+  }
+});
 Deno.test("slash catalog owns response generations and updates changed native metadata without stale aliases", async () => {
   const pending: ((value: CommandOption[]) => void)[] = [];
   const consumer = catalogConsumer(() =>
@@ -386,6 +471,128 @@ Deno.test("superseded slash catalog failures do not reach the current command or
   }
 });
 
+Deno.test("typed session slash guards survive live catalog refresh", async (t) => {
+  const commands = new CommandHub(), prompt = new PromptRegistry();
+  const releases: (() => void)[] = [];
+  const target = {
+    sidecarId: "host",
+    sessionID: "source",
+    directory: "/p",
+    title: "Source",
+  };
+  const confirmations: unknown[] = [],
+    sent: unknown[] = [],
+    errors: string[] = [];
+  const releaseActions = registerSessionActionCommands(commands, {
+    available: () => true,
+    current: () => target,
+    rename: createSessionRename({ rename: () => Promise.resolve() }),
+    working: () => false,
+    helpers: () => 0,
+    remove: () => Promise.resolve(true),
+    confirmFork: (target, through) => {
+      confirmations.push([target, through]);
+      return Promise.resolve();
+    },
+  });
+  const native = (name: string): CommandOption => ({
+    name,
+    source: "server",
+    aliases: [],
+    priority: 20,
+  });
+  const probe = { ...native("probe"), description: "Export fixture data" };
+  const catalog = commandCatalog([probe]);
+  const owner = createDirectoryCatalogs({
+    watch: () => ({ result: Promise.resolve(catalog), release() {} }),
+    demand: () => Promise.resolve(),
+    refresh: () => Promise.resolve(),
+    codecs: createCatalogCodecs(),
+  });
+  const lease = owner.acquire(catalog.directory);
+  let draft = emptyDraft();
+  const change: PromptContext["change"] = (update) =>
+    draft = typeof update === "function" ? update(draft) : update;
+  registerSlashPrompt(prompt);
+  const slash = prompt.create({
+    commands,
+    directoryCatalog: lease,
+    own: (release: () => void) => releases.push(release),
+    mount: immediateMount(releases),
+    active: () => true,
+    supports: () => true,
+    props: {
+      connected: true,
+      get value() {
+        return draft;
+      },
+    },
+    change,
+    settleDraft: change,
+    send: (input: unknown) => {
+      sent.push(input);
+      return Promise.resolve({ kind: "accepted", messageID: "msg_fixture" });
+    },
+    fail: (error: unknown) => errors.push(String(error)),
+  } as unknown as PromptContext)[0];
+  const options = async (query: string) =>
+    (await slash.source!.options({ start: 0, end: query.length + 1, query }))
+      .map((option) => option.label);
+  const invoke = async (input: string) => {
+    const typed = draft = { ...emptyDraft(), input, agent: "review" };
+    const run = slash.localCommand!(typed);
+    assertExists(run, `${input} must be handled locally`);
+    await run();
+    return typed;
+  };
+  try {
+    await lease.ready();
+    assertEquals(await options("probe"), ["/probe"]);
+    for (const phase of ["unrelated catalog", "refreshed catalog"]) {
+      if (phase === "refreshed catalog") {
+        owner.receive({
+          t: "catalog.snapshot",
+          catalog: commandCatalog(
+            [probe, native("fork"), native("export")],
+            catalog.generation,
+            1,
+          ),
+        });
+        assertEquals(commands.has("server.command:fork"), true);
+        assertEquals(commands.has("server.command:export"), true);
+      }
+      await t.step(`${phase}: /fork confirms the current session`, async () => {
+        confirmations.length = 0;
+        errors.length = 0;
+        await invoke("/fork");
+        assertEquals(confirmations, [[target, undefined]]);
+        assertEquals(errors, []);
+        assertEquals(await options("fork"), ["/fork"]);
+      });
+      await t.step(
+        `${phase}: /export refuses without a submission`,
+        async () => {
+          errors.length = 0;
+          const typed = await invoke("/export");
+          assertEquals(errors, [
+            "Error: Command unavailable: session.export: not supported yet",
+          ]);
+          assertStrictEquals(draft, typed);
+          assertEquals(sent, []);
+          assertEquals(await options("export"), []);
+        },
+      );
+    }
+  } finally {
+    releaseActions();
+    releases.forEach((release) => release());
+    lease.release();
+    owner.stop();
+  }
+  assertEquals(commands.has("session.fork"), false);
+  assertEquals(commands.has("session.export"), false);
+});
+
 Deno.test("palette native slash waits for composer readiness and sends the current projected selection", async () => {
   const commands = new CommandHub(),
     prompt = new PromptRegistry(),
@@ -409,7 +616,10 @@ Deno.test("palette native slash waits for composer readiness and sends the curre
     supports: () => true,
     sessionID: () => "session",
     attachments: (parts: unknown[]) => Promise.resolve(parts),
-    submit: (action: () => Promise<unknown>) => action(),
+    send: (
+      params: unknown,
+    ) => (received.push(params),
+      Promise.resolve({ kind: "accepted", messageID: "msg_fixture" })),
     ready: () => pending,
     change: (change: (value: typeof draft) => typeof draft) => change(draft),
     nextSelection: () =>
@@ -430,10 +640,6 @@ Deno.test("palette native slash waits for composer readiness and sends the curre
           }],
         },
       }),
-    rpc: (method: string, params: unknown) =>
-      method === "commands.list"
-        ? Promise.resolve([{ name: "probe", source: "server", aliases: [] }])
-        : (received.push(params), Promise.resolve()),
     props: { connected: true, value: draft },
     fail: (error: unknown) => {
       throw error;
@@ -453,12 +659,13 @@ Deno.test("palette native slash waits for composer readiness and sends the curre
     finish();
     await sent;
     assertEquals(received, [{
-      sessionID: "session",
+      kind: "command",
       command: "probe",
       arguments: "",
       agent: "review",
       model,
       variant: "high",
+      selectionEdits: ["agent", "model", "variant"],
       parts: [],
     }]);
   } finally {
@@ -486,10 +693,9 @@ Deno.test("overlapping prompt construction defers command ownership until the pr
       supports: () => true,
       sessionID: () => sessionID,
       attachments: (parts: unknown[]) => Promise.resolve(parts),
-      submit: (action: () => Promise<unknown>) => action(),
-      rpc: () => {
+      send: () => {
         received.push(sessionID);
-        return Promise.resolve();
+        return Promise.resolve({ kind: "accepted", messageID: "msg_fixture" });
       },
       props: { connected: true },
     } as unknown as PromptContext;

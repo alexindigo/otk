@@ -17,6 +17,8 @@ export const THEME_SLOTS = [
   "fg-2",
   "fg-3",
   "accent-on",
+  "cta-label",
+  "cta-stroke",
   "focus",
   "age-1",
   "age-2",

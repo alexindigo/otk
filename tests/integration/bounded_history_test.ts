@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { hostedRegistration } from "../support/hosted-registration.ts";
 import { cfg } from "../support/config.ts";
 import { fixtureMessagePolicy } from "../support/message-pages.ts";
 import { v1NativeTests } from "../support/native-contract.ts";
@@ -10,8 +11,8 @@ import { assert, assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import {
   type Info,
-  OpencodeV1Adapter as Opencode1Adapter,
   type RawPart,
+  registration,
   type Session,
 } from "@otk/harness-opencode-v1";
 import { Frecency, frecencyMigrations, OtkDb } from "@otk/store";
@@ -26,7 +27,7 @@ import { OpencodeTest } from "../support/opencode.ts";
 test("stock WAL metadata and bounded API fallback reach revert, task cards and authoritative @ ranking", async () => {
   const fake = new FakeLlm();
   const oc = await OpencodeTest.start(fake);
-  const adapters: Opencode1Adapter[] = [];
+  const adapters: ReturnType<typeof hostedRegistration>[] = [];
   const store = new OtkDb(join(oc.root, "otk"), [frecencyMigrations], {
     busyms: 5000,
   });
@@ -98,9 +99,12 @@ test("stock WAL metadata and bounded API fallback reach revert, task cards and a
     );
     // Native revert stages three user rows at/after the boundary: two prompts
     // and the user's shell run, whose user row carries only synthetic text.
-    const staged = (await oc.request<{ info: Info; parts: RawPart[] }[]>(
+    const allStaged = await oc.request<{ info: Info; parts: RawPart[] }[]>(
       `/session/${parent.id}/message?limit=200`,
-    )).filter((m) => m.info.role === "user" && m.info.id >= users[1]);
+    );
+    const staged = allStaged.filter((m) =>
+      m.info.role === "user" && m.info.id >= users[1]
+    );
     assertEquals(staged.length, 3);
     const shellUser = staged.find((m) => m.info.id === shell.info.parentID)!;
     assert(shellUser.parts.length > 0);
@@ -113,7 +117,7 @@ test("stock WAL metadata and bounded API fallback reach revert, task cards and a
     });
     const reads: URL[] = [];
     for (const mode of ["SQL", "API"]) {
-      const adapter = new Opencode1Adapter(
+      const declared = registration(
         {
           ...cfg(),
           harness: {
@@ -128,7 +132,6 @@ test("stock WAL metadata and bounded API fallback reach revert, task cards and a
           index: { days: 30 },
           messages: fixtureMessagePolicy,
         },
-        undefined,
         (input, options) => {
           const url = new URL(String(input));
           if (
@@ -142,14 +145,15 @@ test("stock WAL metadata and bounded API fallback reach revert, task cards and a
           return fetch(input, options);
         },
       );
+      const adapter = hostedRegistration(declared, fixtureMessagePolicy);
       adapters.push(adapter);
-      // The strip counts rolled-back prompts. Content-proven prompt identity
-      // (NT4; plan 3.1: context never anchors a revert count) excludes the
-      // synthetic-only shell row, as V2 counts only `user` prompts, never
-      // `shell` records. SQL and the bounded API fallback agree.
+      // Membership includes prompts, synthetic rows and replies by native identity.
       const revert = (await adapter.core.getSession(parent.id)).revert;
-      assertEquals(revert?.messageCount, 2);
-      assertEquals(revert?.prompts?.map((p) => p.messageID), users.slice(1));
+      assertEquals(revert?.boundaryID, users[1]);
+      assertEquals(
+        revert?.messageIDs,
+        allStaged.filter((m) => m.info.id >= users[1]).map((m) => m.info.id),
+      );
       const frecency = new Frecency(store, frecencyOptions);
       const rpc = new RpcRegistry(adapter, store);
       registerFrecency(rpc, adapter, frecency);

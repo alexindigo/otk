@@ -12,6 +12,7 @@ import {
   readExecution,
 } from "../requests/policies.ts";
 import { object } from "../ws/params.ts";
+import { markWholeLayoutCommit } from "./layout-commits.ts";
 
 export const preferencesReceipt = (
   options: PrefsOptions<Preferences>,
@@ -46,10 +47,7 @@ export function register(
     handler: () => prefs.get(),
   });
   rpc.register("prefs.set", {
-    execution: localExecution(
-      () => ({ resource: "preferences" }),
-      receipt,
-    ),
+    execution: localExecution(() => ({ resource: "preferences" }), receipt),
     params: (p) => {
       if (!prefs.options.validate(p.key, p.value)) {
         throw prefs.options.invalid();
@@ -59,7 +57,17 @@ export function register(
     handler: (ctx, p) =>
       localWrite(
         ctx,
-        (tx) => prefs.set(p.key, p.value, tx),
+        (tx) => {
+          if (p.key === "shellLayout") {
+            markWholeLayoutCommit(
+              prefs,
+              tx,
+              p.value as Preferences["shellLayout"],
+              ctx.execution?.key,
+            );
+          }
+          return prefs.set(p.key, p.value, tx);
+        },
         receipt,
       ),
   });

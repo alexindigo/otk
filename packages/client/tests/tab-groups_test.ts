@@ -1,13 +1,43 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertThrows } from "@std/assert";
-import type { InboxSnapshot, IndexEntry, TaskRecord } from "@otk/protocol";
-import { projectSessionHierarchy } from "@otk/protocol";
+import { assertEquals } from "@std/assert";
+import type {
+  InboxSnapshot,
+  IndexEntry,
+  SessionHierarchyNode,
+  TaskRecord,
+} from "@otk/protocol";
+import { entityKey, projectSessionHierarchy } from "@otk/protocol";
+import { presentedEntity } from "../entity-state.ts";
 import {
   createTabs as canonicalTabs,
-  projectTabGroups,
+  publishedTaskGroups,
   taskBreadcrumbs,
 } from "@otk/client";
-import { createTabs, projected } from "./supervision-fixture.ts";
+import {
+  createTabs,
+  fixtureEntries,
+  projected,
+} from "./supervision-fixture.ts";
+
+function projectTabGroups(
+  rows: readonly IndexEntry[],
+  tasks: readonly TaskRecord[],
+  fixture: {
+    hierarchy?: ReadonlyMap<string, SessionHierarchyNode>;
+    directory?: string;
+    directories?: readonly string[];
+    mandatory?: ReadonlySet<string>;
+    followParent?: boolean;
+  } = {},
+) {
+  const scope = fixture.directories ??
+    (fixture.directory ? [fixture.directory] : undefined);
+  return publishedTaskGroups(
+    rows,
+    tasks.filter((task) => !scope || scope.includes(task.directory)),
+    fixture.hierarchy ?? projectSessionHierarchy(rows, tasks),
+  );
+}
 
 const entry = (
   id: string,
@@ -58,127 +88,205 @@ const owned = (tabs: ReturnType<typeof model>, ids: string[]) =>
     ]),
   );
 
-Deno.test("tab groups row 1: sibling phantoms own disjoint trails and quiet viewing stays with its ancestor", () => {
+Deno.test("tab groups row 1: sibling helpers share one human group and quiet viewing stays with its ancestor", () => {
   const rows = [entry("R"), entry("A", "R"), entry("B", "R"), entry("C", "R")];
   for (const row of rows.slice(0, 3)) row.status = "busy";
   const tabs = model();
   try {
     tabs.update({ directory: "/p", entries: rows, inbox: inbox() });
     assertEquals(owned(tabs, rows.map((row) => row.id)), {
-      R: ["R", "C"],
-      A: ["A"],
-      B: ["B"],
+      discovered: ["R", "A", "B", "C"],
     });
     for (const id of ["R", "A", "B"]) {
-      tabs.select({ kind: "session", id });
-      assertEquals(tabs.state.selected, { kind: "session", id });
+      tabs.observeSelection(id);
+      assertEquals(tabs.state.selected, {
+        kind: "discovered",
+        sessionID: tabs.state.sessionID,
+      });
+      assertEquals(tabs.trail().task, "task:session/R");
       assertEquals(
         tabs.crumbs().filter((crumb) => !crumb.external).map((crumb) =>
           crumb.id
         ),
-        [id],
+        id === "R" ? ["R"] : ["R", id],
       );
       assertEquals(
         tabs.crumbs().filter((crumb) => crumb.external).map((crumb) =>
           crumb.id
         ),
-        id === "R" ? [] : ["R"],
+        [],
       );
     }
-    tabs.preview("C");
-    assertEquals(tabs.state.selected, { kind: "session", id: "R" });
+    tabs.observeSelection("C");
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: tabs.state.sessionID,
+    });
+    assertEquals(tabs.trail().task, "task:session/R");
     assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["R", "C"]);
-    tabs.select({ kind: "session", id: "R" });
+    tabs.select({ kind: "discovered", sessionID: "R" });
     assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["R"]);
   } finally {
     tabs.stop();
   }
 });
 
-Deno.test("tab groups row 2: an explicit child task has an ancestor link, never a second membership", () => {
+Deno.test("tab groups row 2: legacy child tasks cannot split human membership", () => {
   const rows = [entry("X"), entry("Y", "X")],
     tasks = [task("T1", ["X"]), task("T2", ["Y"])];
   rows[1].status = "busy";
   const tabs = model();
   try {
     tabs.update({ directory: "/p", entries: rows, inbox: inbox(tasks) });
-    assertEquals(owned(tabs, ["X", "Y"]), { T1: ["X"], T2: ["Y"] });
-    tabs.select({ kind: "task", id: "T1" });
+    assertEquals(owned(tabs, ["X", "Y"]), { T1: ["X", "Y"] });
+    tabs.observeSelection("X");
     assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["X"]);
-    tabs.select({ kind: "task", id: "T2" });
-    assertEquals(tabs.crumbs().map((crumb) => [crumb.id, !!crumb.external]), [[
+    tabs.observeSelection("Y");
+    // D103: closed ancestors remain part of the path, not the row.
+    assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["Y"]);
+    assertEquals(tabs.path().map((crumb) => [crumb.id, !!crumb.external]), [[
       "X",
-      true,
+      false,
     ], ["Y", false]]);
   } finally {
     tabs.stop();
   }
 });
 
-Deno.test("tab groups row 3: metadata, reload, promotion, close and checkout toggles preserve the partition", () => {
+Deno.test("2.67 helper-only saved groups render no task tab", () => {
+  const rows = [entry("R"), entry("H", "R")];
+  const tabs = model();
+  try {
+    tabs.update({
+      directory: "/p",
+      entries: rows,
+      inbox: inbox([task("helper-only", ["H"])]),
+    });
+    tabs.observeSelection("H");
+    assertEquals(tabs.tabs().map((tab) => [tab.kind, tab.id]), [[
+      "discovered",
+      "discovered",
+    ]]);
+    assertEquals(tabs.tasks(), [task("helper-only", ["H"])]);
+    assertEquals(tabs.taskFor("H"), undefined);
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: tabs.state.sessionID,
+    });
+    assertEquals(tabs.trail().task, "task:session/R");
+    assertEquals(tabs.state.sessionID, "H");
+  } finally {
+    tabs.stop();
+  }
+});
+
+Deno.test("tab groups row 3: metadata, reload, promotion, close and checkout toggles preserve the partition", async () => {
   const rows = [entry("R"), entry("A", "R"), entry("B", "R"), entry("C", "A")];
   for (const row of rows.slice(0, 3)) row.status = "busy";
-  const meta = inbox(), tabs = model();
+  const meta = inbox();
+  const tabs = createTabs((root) =>
+    Promise.resolve(task("persisted", [root.id]))
+  );
   const update = () =>
     tabs.update({ directory: "/p", entries: rows, inbox: meta });
   try {
     update();
-    tabs.preview("A");
+    tabs.observeSelection("A");
     rows[1].title = "Updated A";
     update();
-    assertEquals(tabs.state.selected, { kind: "session", id: "A" });
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: tabs.state.sessionID,
+    });
+    assertEquals(tabs.trail().task, "task:session/R");
     assertEquals(owned(tabs, rows.map((row) => row.id)), {
-      R: ["R"],
-      A: ["A", "C"],
-      B: ["B"],
+      discovered: ["R", "A", "B", "C"],
     });
     const fresh = model();
     fresh.update({ directory: "/p", entries: rows, inbox: meta });
-    fresh.preview("A");
+    fresh.observeSelection("A");
     assertEquals(fresh.crumbs(), tabs.crumbs());
     fresh.stop();
     meta.tasks = [task("T", ["A"])];
     update();
-    assertEquals(tabs.state.selected, { kind: "task", id: "T" });
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: tabs.state.sessionID,
+    });
+    assertEquals(tabs.trail().task, "task:session/R");
     assertEquals(owned(tabs, rows.map((row) => row.id)), {
-      T: ["A", "C"],
-      R: ["R"],
-      B: ["B"],
+      discovered: ["R", "A", "B", "C"],
     });
     meta.tasks = [];
     update();
-    assertEquals(tabs.state.selected, { kind: "session", id: "A" });
-    assertEquals(owned(tabs, rows.map((row) => row.id)), {
-      R: ["R"],
-      A: ["A", "C"],
-      B: ["B"],
+    assertEquals(tabs.state.selected, {
+      kind: "discovered",
+      sessionID: tabs.state.sessionID,
     });
+    assertEquals(tabs.trail().task, "task:session/R");
+    assertEquals(owned(tabs, rows.map((row) => row.id)), {
+      discovered: ["R", "A", "B", "C"],
+    });
+    const persisted = await tabs.pin("A");
+    assertEquals(persisted, task("persisted", ["R"]));
+    meta.tasks = [persisted];
+    update();
+    assertEquals(tabs.state.sessionID, "A");
+    assertEquals(owned(tabs, rows.map((row) => row.id)), {
+      persisted: ["R", "A", "B", "C"],
+    });
+    const closed: TaskRecord = { ...persisted, closed: true, closeRevision: 1 };
+    meta.tasks = [closed];
+    update();
+    assertEquals(tabs.tabs(), []);
+    assertEquals(tabs.taskFor("A"), closed);
+    assertEquals(tabs.rememberedFor(persisted.id), undefined);
+    const reloaded = model();
+    reloaded.update({ directory: "/p", entries: rows, inbox: meta });
+    assertEquals(reloaded.tabs(), []);
+    assertEquals(reloaded.taskFor("A"), closed);
+    meta.tasks = [{ ...persisted, closeRevision: 1, reopenSession: "A" }];
+    reloaded.update({ directory: "/p", entries: rows, inbox: meta });
+    assertEquals(reloaded.rememberedFor(persisted.id), undefined);
+    reloaded.select({ kind: "task", id: persisted.id });
+    assertEquals(reloaded.state.sessionID, undefined); // D103: reopen hint isn't Open.
+    assertEquals(reloaded.tabs().map((row) => row.id), [persisted.id]);
+    reloaded.stop();
     const parent = entry("P", undefined, "/other"), child = entry("L", "P");
     const foreign = [parent, child], saved = [task("foreign", ["P"], "/other")];
     for (const followParent of [false, true]) {
-      for (const wire of [false, true]) {
-        const nodes = projectSessionHierarchy(foreign, saved, { followParent });
-        const context = foreign.map((row) => ({
-          ...row,
-          ...(wire ? { hierarchy: nodes.get(row.id) } : {}),
-        }));
-        tabs.update({
+      for (const sparse of [false, true]) {
+        const context = fixtureEntries(foreign, saved);
+        const input = {
           directory: "/p",
           entries: [context[1]],
-          context,
+          context: sparse ? context.slice(1) : context,
           followParent,
           inbox: { ...inbox(saved), ...projected(foreign, inbox(saved)) },
-        });
-        tabs.preview("L");
+        };
+        tabs.update(input);
+        tabs.observeSelection("L", true);
+        assertEquals(tabs.state.selected, undefined);
+        assertEquals(tabs.state.selected?.kind === "discovered", false);
+        assertEquals(tabs.tabs(), []);
+        tabs.update({ ...input, directory: "/other" });
+        tabs.observeSelection("L", true);
         assertEquals(tabs.state.selected, {
-          kind: followParent ? "task" : "session",
-          id: followParent ? "foreign" : "L",
+          kind: "task",
+          id: "foreign",
         });
         assertEquals(
-          tabs.crumbs().map((crumb) => [crumb.id, !!crumb.external]),
-          [["P", true], ["L", false]],
+          tabs.path().map((crumb) => [crumb.id, !!crumb.external]),
+          sparse ? [["L", false]] : [["P", true], ["L", false]],
         );
-        assertEquals(tabs.belongsToTab(tabs.state.selected!.id, "L"), true);
+        assertEquals(
+          tabs.state.selected?.kind === "task" &&
+            tabs.belongsToTab(tabs.state.selected.id, "L"),
+          true,
+        );
+        assertEquals(tabs.belongsToTab("foreign", "P"), !sparse);
+        assertEquals(tabs.state.sessionID, "L");
+        assertEquals(tabs.entry("L")?.directory, "/p");
       }
     }
   } finally {
@@ -186,7 +294,7 @@ Deno.test("tab groups row 3: metadata, reload, promotion, close and checkout tog
   }
 });
 
-Deno.test("presentation partition covers cycles, missing parents and nested tasks exactly once with wire parity", () => {
+Deno.test("presentation partition never promotes cycles or missing parents and keeps rooted helpers exactly once with wire parity", () => {
   const rows = [
     entry("R"),
     entry("A", "R"),
@@ -207,12 +315,8 @@ Deno.test("presentation partition covers cycles, missing parents and nested task
     });
     const all = result.groups.flatMap((group) => group.members);
     assertEquals(all.length, new Set(all).size);
-    assertEquals(all.toSorted(), rows.map((row) => row.id).toSorted());
+    assertEquals(all.toSorted(), ["A", "B", "C", "R"]);
     for (const group of result.groups) {
-      assertEquals(
-        group.ancestorLinks.some((id) => group.members.includes(id)),
-        false,
-      );
       for (const id of group.members) {
         assertEquals(result.owners.get(id), group);
       }
@@ -223,45 +327,65 @@ Deno.test("presentation partition covers cycles, missing parents and nested task
     if (!wire) expected = snapshot;
     else assertEquals(snapshot, expected);
     assertEquals(result.owners.get("A")?.id, "parent");
-    assertEquals(result.owners.get("C")?.id, "child");
-    assertEquals(result.owners.get("U")?.id, "V");
+    assertEquals(result.owners.get("C")?.id, "parent");
+    assertEquals(result.owners.has("U"), false);
+    assertEquals(result.owners.has("orphan"), false);
   }
 });
 
-Deno.test("current inbox membership wins over independently arriving stale wire task ownership", () => {
+Deno.test("task records and independently arriving wire verdicts never override one another", () => {
   const rows = [entry("R"), entry("A", "R"), entry("C", "A")];
-  const old = projectSessionHierarchy(rows, []);
-  const context = rows.map((row) => ({ ...row, hierarchy: old.get(row.id) }));
-  const meta = inbox();
-  meta.supervision = {
-    A: { state: "working", terminal: 0 },
-    C: { state: "working", terminal: 0 },
-  };
-  const tabs = canonicalTabs(() => Promise.reject(Error("No promotion")));
-  const update = () =>
-    tabs.update({ directory: "/p", entries: context, inbox: meta });
-  try {
-    update();
-    tabs.preview("A");
-    meta.tasks = [task("T", ["A"])];
-    update();
-    assertEquals(tabs.state.selected, { kind: "task", id: "T" });
-    assertEquals(tabs.belongsToTab("T", "C"), true);
-    assertEquals(tabs.tabs().map((tab) => tab.id), ["T"]);
-    const grouped = projectSessionHierarchy(rows, meta.tasks);
-    context.forEach((row) => row.hierarchy = grouped.get(row.id));
-    meta.tasks = [];
-    update();
-    assertEquals(tabs.state.selected, { kind: "session", id: "A" });
-    assertEquals(tabs.tabs().map((tab) => tab.id).toSorted(), ["A", "C"]);
-    assertEquals(
-      tabs.crumbs().filter((crumb) => crumb.kind === "member").map((crumb) =>
-        crumb.id
-      ),
-      ["A"],
-    );
-  } finally {
-    tabs.stop();
+  const saved = [task("T", ["R"])];
+  const old = fixtureEntries(rows, []), assigned = fixtureEntries(rows, saved);
+  for (const wireFirst of [false, true]) {
+    const tabs = canonicalTabs(() => Promise.reject(Error("No promotion")));
+    const update = (entries: IndexEntry[], records: TaskRecord[]) =>
+      tabs.update({ directory: "/p", entries, inbox: inbox(records) });
+    try {
+      update(old, []);
+      tabs.observeSelection("A");
+      update(wireFirst ? assigned : old, wireFirst ? [] : saved);
+      assertEquals(tabs.taskFor("A"), undefined);
+      assertEquals(tabs.belongsToTab("T", "C"), false);
+      assertEquals(tabs.state.sessionID, "A");
+      assertEquals(
+        tabs.state.selected,
+        wireFirst
+          ? undefined
+          : { kind: "discovered", sessionID: tabs.state.sessionID },
+      );
+      update(assigned, saved);
+      assertEquals(tabs.state.selected, { kind: "task", id: "T" });
+      assertEquals(tabs.belongsToTab("T", "C"), true);
+      assertEquals(tabs.tabs().map((tab) => tab.id), ["T"]);
+      assertEquals(tabs.state.sessionID, "A");
+      assertEquals(tabs.path().map((crumb) => [crumb.id, crumb.kind]), [
+        ["R", "member"],
+        ["A", "member"],
+      ]);
+      update(assigned, []);
+      assertEquals(tabs.state.selected, undefined);
+      assertEquals(tabs.state.selected?.kind === "discovered", false);
+      assertEquals(tabs.state.sessionID, "A");
+      assertEquals(tabs.tabs(), []);
+      update(old, []);
+      assertEquals(tabs.state.selected, { kind: "discovered", sessionID: "A" });
+      tabs.observeSelection("A");
+      assertEquals(tabs.state.selected, {
+        kind: "discovered",
+        sessionID: tabs.state.sessionID,
+      });
+      assertEquals(tabs.trail().task, "task:session/R");
+      assertEquals(tabs.tabs().map((tab) => tab.id), []); // No aggregate was published by this fake wire.
+      assertEquals(
+        tabs.crumbs().filter((crumb) => crumb.kind === "member").map((crumb) =>
+          crumb.id
+        ),
+        ["R", "A"],
+      );
+    } finally {
+      tabs.stop();
+    }
   }
 });
 
@@ -270,47 +394,52 @@ for (
     "working",
     "needsYou",
     "finishedUnseen",
-    "dependencies",
   ] as const
 ) {
-  Deno.test(`independent phantom ${state} owns its lamp, survives selection and retires only after departure`, () => {
+  Deno.test(`human group rolls up helper ${state}, survives selection and retires only after departure`, () => {
     const rows = [entry("R"), entry("A", "R"), entry("C", "A")];
     const meta = inbox();
     meta.supervision = {
       A: {
-        state: state === "dependencies" ? "none" : state,
+        state,
         terminal: 1,
-        ...(state === "dependencies" ? { dependencies: { running: 1 } } : {}),
       },
     };
-    const tabs = canonicalTabs(() => Promise.reject(Error("No promotion")));
+    const tabs = createTabs(() => Promise.reject(Error("No promotion")));
     const update = () =>
       tabs.update({ directory: "/p", entries: rows, inbox: meta });
     try {
       update();
-      tabs.preview("A");
-      assertEquals(tabs.state.selected, { kind: "session", id: "A" });
-      const phantom = tabs.tabs().find((tab) => tab.id === "A")!;
+      tabs.observeSelection("A");
+      assertEquals(tabs.state.selected, {
+        kind: "discovered",
+        sessionID: tabs.state.sessionID,
+      });
+      assertEquals(tabs.trail().task, "task:session/R");
+      const discovered = tabs.discovered()!;
       assertEquals(
-        phantom.status,
+        discovered.status,
         state === "needsYou"
           ? "blocked"
           : state === "finishedUnseen"
           ? "finished"
           : state,
       );
-      if (state === "dependencies") assertEquals(phantom.dependencies, 1);
-      assertEquals(tabs.belongsToTab("A", "C"), true);
+      assertEquals(tabs.belongsToTab("discovered", "C"), true);
       assertEquals(tabs.crumbs().map((crumb) => [crumb.id, crumb.kind]), [[
         "R",
-        "ancestor",
+        "member",
       ], ["A", "member"]]);
       meta.supervision = {};
       update();
-      assertEquals(tabs.state.selected, { kind: "session", id: "A" });
-      tabs.preview("R");
-      assertEquals(tabs.tabs().map((tab) => tab.id), ["R"]);
-      assertEquals(tabs.belongsToTab("R", "A"), true);
+      assertEquals(tabs.state.selected, {
+        kind: "discovered",
+        sessionID: tabs.state.sessionID,
+      });
+      assertEquals(tabs.trail().task, "task:session/R");
+      tabs.observeSelection("R");
+      assertEquals(tabs.tabs().map((tab) => tab.id), ["discovered"]);
+      assertEquals(tabs.belongsToTab("discovered", "A"), true);
       assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["R"]);
     } finally {
       tabs.stop();
@@ -318,7 +447,7 @@ for (
   });
 }
 
-Deno.test("review: foreign task defaults use projected roots or members before any preview", () => {
+Deno.test("D103: task defaults in the owning checkout prefer only open destinations", () => {
   const rows = [
     entry("P", undefined, "/other"),
     entry("L1", "P"),
@@ -326,41 +455,49 @@ Deno.test("review: foreign task defaults use projected roots or members before a
   ];
   for (const sessions of [["P"], ["P", "L2"]]) {
     const saved = [task("foreign", sessions, "/other")];
-    for (const wire of [false, true]) {
-      const nodes = projectSessionHierarchy(rows, saved, {
-        followParent: true,
-      });
-      const context = rows.map((row) => ({
-        ...row,
-        ...(wire ? { hierarchy: nodes.get(row.id) } : {}),
-      }));
-      const tabs = model();
-      const update = (remaining = context.slice(1)) =>
+    for (const followParent of [false, true]) {
+      const context = fixtureEntries(rows, saved);
+      const tabs = canonicalTabs(() => Promise.reject(Error("No promotion")));
+      const open = (...ids: string[]) =>
+        Object.fromEntries(ids.map((id) => [
+          entityKey("session", id),
+          { ...presentedEntity("session", id, "none"), opened: true as const },
+        ]));
+      const update = (
+        directory: string,
+        remaining = context.slice(1),
+        records = saved,
+      ) =>
         tabs.update({
-          directory: "/p",
+          directory,
           entries: remaining,
           context: [context[0], ...remaining],
-          followParent: true,
-          inbox: inbox(saved),
+          followParent,
+          inbox: { ...inbox(records), entities: open("P", "L1", "L2") },
         });
       try {
-        update();
-        const first = sessions.includes("L2") ? "L2" : "L1";
-        assertEquals(tabs.sessionFor("foreign"), first);
+        update("/p");
+        tabs.observeSelection("L1", true);
+        assertEquals(tabs.sessionFor("foreign"), undefined);
+        assertEquals(tabs.tabs(), []);
+        assertEquals(tabs.state.selected?.kind === "discovered", false);
+        update("/other");
+        assertEquals(tabs.sessionFor("foreign"), "P");
         tabs.select({ kind: "task", id: "foreign" });
-        assertEquals(tabs.state.sessionID, first);
-        assertEquals(tabs.belongsToTab("foreign", "P"), false);
-        assertThrows(
-          () => tabs.select({ kind: "task", id: "foreign" }, "P"),
-          Error,
-          "Unknown task session",
-        );
-        tabs.preview("L1");
+        assertEquals(tabs.state.sessionID, "P");
+        assertEquals(owned(tabs, ["P", "L1", "L2"]), {
+          foreign: ["P", "L1", "L2"],
+        });
+        tabs.observeSelection("L1");
         assertEquals(tabs.sessionFor("foreign"), "L1");
-        update([context[2]]);
+        assertEquals(tabs.entry("L1")?.directory, "/p");
+        update("/other", [context[2]]);
+        assertEquals(tabs.sessionFor("foreign"), "P");
+        update("/other", [context[2]], [{ ...saved[0], reopenSession: "L2" }]);
         assertEquals(tabs.sessionFor("foreign"), "L2");
         tabs.select({ kind: "task", id: "foreign" });
         assertEquals(tabs.state.sessionID, "L2");
+        assertEquals(tabs.state.selected?.kind === "discovered", false);
       } finally {
         tabs.stop();
       }
@@ -368,27 +505,76 @@ Deno.test("review: foreign task defaults use projected roots or members before a
   }
 });
 
-Deno.test("review: sparse hierarchy cannot create absent phantoms but keeps reserved task inheritance", () => {
+Deno.test("sparse publication cannot manufacture ownership or phantoms", () => {
   const rows = [entry("C", "P")];
   const hierarchy = new Map();
   const orphan = projectTabGroups(rows, [], { hierarchy });
-  assertEquals(orphan.owners.get("C")?.id, "C");
+  assertEquals(orphan.owners.get("C"), undefined);
   assertEquals(orphan.owners.has("P"), false);
-  assertEquals(orphan.groups.map((group) => group.members), [["C"]]);
+  assertEquals(orphan.groups, []);
   const reserved = projectTabGroups(rows, [task("T", ["P"])], { hierarchy });
-  assertEquals(reserved.owners.get("C")?.id, "T");
-  assertEquals(reserved.groups.map((group) => group.members), [["P", "C"]]);
+  assertEquals(reserved.owners.get("C"), undefined);
+  assertEquals(reserved.groups.map((group) => group.members), [[]]);
+  assertEquals(
+    reserved.groups.map(({ roots, launchable }) => [roots, launchable]),
+    [[[], true]],
+  );
 });
 
-Deno.test("review: reserved parent inheritance survives populated hierarchy and checkout scoping", () => {
+Deno.test("explicit helper tasks cannot cut a cross-checkout subtree out of its human root's tab", () => {
+  const rows = [
+    entry("R"),
+    entry("H", "R", "/other"),
+    entry("G", "H", "/third"),
+  ];
+  const root = task("root", ["R"]);
+  const conflict = task("conflict", ["H"], "/other");
+  const saved = [conflict, root];
+  const wire = projectSessionHierarchy(rows, saved, { followParent: true });
+  const sparse = new Map(wire);
+  sparse.delete("R");
+  for (
+    const [catalog, hierarchy] of [[rows, undefined], [rows, wire], [
+      rows.slice(1),
+      sparse,
+    ]] as const
+  ) {
+    const groups = projectTabGroups(catalog, saved, {
+      directory: "/p",
+      followParent: true,
+      hierarchy,
+    });
+    assertEquals(groups.groups.map((group) => [group.id, group.members]), [
+      ["root", catalog.map((row) => row.id)],
+    ]);
+    assertEquals(groups.owners.get("H")?.id, "root");
+    assertEquals(groups.owners.get("G")?.id, "root");
+  }
+  const tabs = model();
+  try {
+    tabs.update({
+      directory: "/p",
+      entries: [rows[0]],
+      context: rows,
+      followParent: true,
+      inbox: inbox(saved),
+    });
+    tabs.select({ kind: "task", id: "root" });
+    assertEquals(tabs.belongsToTab("root", "H"), true);
+  } finally {
+    tabs.stop();
+  }
+});
+
+Deno.test("a persisted root anchor alone is not proof that a missing node is a parent", () => {
   const rows = [entry("C", "P")];
   for (const directory of [undefined, "/p"]) {
     const saved = [task("T", ["P"])];
     const nodes = projectSessionHierarchy(rows, saved);
     for (const hierarchy of [undefined, new Map(), nodes]) {
       const result = projectTabGroups(rows, saved, { directory, hierarchy });
-      assertEquals(result.owners.get("C")?.id, "T");
-      assertEquals(result.groups.map((group) => group.members), [["P", "C"]]);
+      assertEquals(result.owners.get("C"), undefined);
+      assertEquals(result.groups.map((group) => group.members), [[]]);
     }
     const foreign = [task("foreign", ["P"], "/other")];
     for (
@@ -399,23 +585,22 @@ Deno.test("review: reserved parent inheritance survives populated hierarchy and 
       ]
     ) {
       const result = projectTabGroups(rows, foreign, { directory, hierarchy });
-      assertEquals(result.owners.get("C")?.id, "C");
-      assertEquals(result.owners.get("C")?.kind, "session");
+      assertEquals(result.owners.get("C"), undefined);
     }
   }
   const catalog = [entry("P", undefined, "/other"), ...rows];
   assertEquals(
     projectTabGroups(catalog, [], { hierarchy: new Map() }).owners.get("C")?.id,
-    "C",
+    undefined,
   );
   const nested = projectTabGroups(rows, [task("nested", ["P"], "/p/src")], {
     directory: "/p",
     directories: ["/p", "/p/src"],
   });
-  assertEquals(nested.owners.get("C")?.id, "nested");
+  assertEquals(nested.owners.get("C"), undefined);
 });
 
-Deno.test("review: standalone crumbs and top-line tabs share hierarchy-only mandatory evidence", () => {
+Deno.test("review: hierarchy-only mandatory membership cannot invent trail activity", () => {
   const rows = [entry("R"), entry("C", "R")], saved = [task("T", ["R"])];
   const nodes = projectSessionHierarchy(rows, saved, {
     mandatory: (id) => id === "C",
@@ -425,17 +610,17 @@ Deno.test("review: standalone crumbs and top-line tabs share hierarchy-only mand
   const tabs = canonicalTabs(() => Promise.reject(Error("No promotion")));
   try {
     tabs.update({ directory: "/p", entries: context, inbox: meta });
-    tabs.select({ kind: "task", id: "T" });
-    assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["R", "C"]);
+    tabs.observeSelection("R");
+    assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["R"]);
     for (
       const [entries, projection] of [[context, undefined], [
         rows,
         nodes,
       ], [
         [rows[0], context[1]],
-        undefined,
+        new Map([["R", nodes.get("R")!]]),
       ], [
-        rows,
+        [context[0], rows[1]],
         new Map([["C", nodes.get("C")!]]),
       ]] as const
     ) {
@@ -462,20 +647,54 @@ Deno.test("review: standalone crumbs and top-line tabs share hierarchy-only mand
       taskBreadcrumbs(saved[0], mismatched, saved, undefined, meta),
       tabs.crumbs(),
     );
+    const sparse = [rows[0], context[1]];
+    tabs.update({ directory: "/p", entries: sparse, inbox: meta });
+    tabs.select({ kind: "task", id: "T" });
+    assertEquals(tabs.state.sessionID, undefined);
+    assertEquals(tabs.crumbs(), []);
+    assertEquals(taskBreadcrumbs(saved[0], sparse, saved, undefined, meta), []);
+    assertEquals(tabs.taskFor("R"), undefined);
+    tabs.observeSelection("C");
+    assertEquals(
+      tabs.path().map((crumb) => [crumb.id, crumb.kind, crumb.status]),
+      [["R", "ancestor", "none"], ["C", "member", "none"]],
+    );
+    assertEquals(tabs.tabs().map((tab) => tab.status), ["none"]);
+    tabs.update({
+      directory: "/p",
+      entries: context,
+      inbox: {
+        ...meta,
+        entities: {
+          "session:C": {
+            kind: "session",
+            id: "C",
+            state: "working",
+            previous: "none",
+            counts: { working: 1, blocked: 0, finished: 0, unseen: 0 },
+          },
+        },
+      },
+    });
+    assertEquals(tabs.path().map((crumb) => [crumb.id, crumb.status]), [
+      ["R", "none"],
+      ["C", "working"],
+    ]);
   } finally {
     tabs.stop();
   }
 });
 
-Deno.test("answer 1: quiet intermediate members retire even on the open member's ancestry", () => {
+Deno.test("D67/D3: quiet selection and every known ancestor are real breadcrumbs", () => {
   const rows = [entry("R"), entry("Q", "R"), entry("C", "Q"), entry("S", "R")];
   const tabs = model();
   try {
     tabs.update({ directory: "/p", entries: rows, inbox: inbox() });
-    tabs.preview("C");
+    tabs.observeSelection("C");
     assertEquals(tabs.belongsToTab("R", "Q"), true);
-    assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["R", "C"]);
-    tabs.select({ kind: "session", id: "R" });
+    assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["R", "Q", "C"]);
+    assertEquals(tabs.path().map((crumb) => crumb.id), ["R", "Q", "C"]);
+    tabs.select({ kind: "discovered", sessionID: "R" });
     assertEquals(tabs.crumbs().map((crumb) => crumb.id), ["R"]);
   } finally {
     tabs.stop();

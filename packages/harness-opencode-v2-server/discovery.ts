@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
+import { V2NativeError as HarnessError } from "./native-failures.ts";
 import { type Endpoint, Service } from "@opencode/client/service";
-import { HarnessError } from "@otk/harness";
+import { isOpencodeV2Version } from "./native-compatibility.ts";
 
 export type VersionProbe =
   | { kind: "opencode-v2-server"; version: string; pid: number }
@@ -17,17 +19,25 @@ export interface ProbeTarget {
     | { kind: "config"; fallback?: boolean }
     | { kind: "none"; fallback?: boolean };
   missingRegistration?: string;
+  allowUnverifiedVersion?: boolean;
 }
-export function serviceFile(env: Record<string, string | undefined>): string {
+export function serviceRegistrationPath(
+  env: Record<string, string | undefined>,
+): string | undefined {
   const state = env.XDG_STATE_HOME ??
     (env.HOME ? `${env.HOME}/.local/state` : undefined);
-  if (!state) {
+  return state ? `${state}/opencode/service.json` : undefined;
+}
+
+export function serviceFile(env: Record<string, string | undefined>): string {
+  const file = serviceRegistrationPath(env);
+  if (!file) {
     throw new HarnessError(
       "discovery",
       "Cannot locate opencode service registration: HOME is unset",
     );
   }
-  return `${state}/opencode/service.json`;
+  return file;
 }
 export function serviceHeaders(endpoint: Endpoint): Record<string, string> {
   return Service.headers(endpoint) ?? {};
@@ -119,10 +129,12 @@ export async function probeVersion(
     }
     if (
       response.ok &&
-      typeof info?.version === "string" && Number.isSafeInteger(info.pid) &&
+      info && Number.isSafeInteger(info.pid) &&
       Number(info.pid) > 0
     ) {
-      if (!/^2\./.test(info.version)) {
+      if (
+        !target.allowUnverifiedVersion && !isOpencodeV2Version(info.version)
+      ) {
         throw failure(
           "version",
           "service returned an incompatible API version",
@@ -130,7 +142,7 @@ export async function probeVersion(
       }
       return {
         kind: "opencode-v2-server",
-        version: info.version,
+        version: typeof info.version === "string" ? info.version : "",
         pid: Number(info.pid),
       };
     }
@@ -187,7 +199,7 @@ export async function discoverV2(
   }
   let record: Record<string, unknown> | undefined;
   try {
-    record = object(JSON.parse(text));
+    record = object(parseJson(text));
   } catch { /* classified below */ }
   if (
     !record || typeof record.url !== "string" ||
@@ -224,6 +236,7 @@ export async function discoverV2(
   const found = await probeVersion(
     {
       url: candidate.url,
+      allowUnverifiedVersion: true,
       source: {
         kind: "registration",
         file,
@@ -243,11 +256,13 @@ export async function discoverV2(
     );
   }
   signal?.throwIfAborted();
-  const endpoint = await Service.discover({ file });
+  // The SDK requires a string version; the authenticated /api/info PID
+  // and a stable registration still bind the endpoint when it omits one.
+  const endpoint = found.version ? await Service.discover({ file }) : candidate;
   signal?.throwIfAborted();
   let current: Record<string, unknown> | undefined;
   try {
-    current = object(JSON.parse(await Deno.readTextFile(file)));
+    current = object(parseJson(await Deno.readTextFile(file)));
   } catch {
     /* a removed or unreadable replacement cannot validate this instance */
   }

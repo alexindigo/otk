@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { hostedMessage, hostedRegistration } from "./hosted-registration.ts";
 import { join } from "@std/path";
 import { coreBackendFixture } from "./core-backend.ts";
 import { cfg, fixture } from "./config.ts";
 import { WsClient } from "./ws-client.ts";
 import { resources } from "./resources.ts";
 import { nativeBinary, nativeVersion } from "./native.ts";
-import { mapMessage, OpencodeV1Adapter } from "@otk/harness-opencode-v1";
+import { mapMessage, registration } from "@otk/harness-opencode-v1";
 import type { Capabilities } from "@otk/harness";
 import type {
   DirectoryCatalog,
@@ -86,7 +87,7 @@ export async function composerContractScenario(profile: Profile) {
     }
     pending.resolve(catalog);
   }
-  let native: OpencodeV1Adapter | undefined;
+  let native: ReturnType<typeof hostedRegistration> | undefined;
   if (profile !== "contract-composer-none") {
     capabilities.prompt = {
       prompt: (input) => {
@@ -125,9 +126,8 @@ export async function composerContractScenario(profile: Profile) {
   if (profile === "contract-composer-native-null") {
     const settings = cfg();
     settings.harness.db = join(root, "absent.db");
-    native = new OpencodeV1Adapter(
+    const declared = registration(
       settings,
-      undefined,
       (input) =>
         Promise.resolve(
           Response.json(
@@ -144,6 +144,7 @@ export async function composerContractScenario(profile: Profile) {
           ),
         ),
     );
+    native = hostedRegistration(declared, settings.messages);
     capabilities.agents = native.capabilities.agents;
     resources().defer(
       "composer native null adapter",
@@ -185,7 +186,7 @@ export async function composerContractScenario(profile: Profile) {
     f.app.backend.core.listMessages = () =>
       Promise.resolve(
         f.page([
-          mapMessage(
+          hostedMessage(mapMessage(
             JSON.parse(
               JSON.stringify({
                 id: "restored",
@@ -196,7 +197,7 @@ export async function composerContractScenario(profile: Profile) {
                 model: null,
               }),
             ),
-          ),
+          )),
         ]),
       );
   }
@@ -279,6 +280,58 @@ export async function composerContractScenario(profile: Profile) {
                   }],
                 },
             );
+          } else if (
+            frame.params.action === "succeed" &&
+            profile === "contract-composer-pending-choice"
+          ) {
+            const [first] = sent;
+            const part = first?.parts[0];
+            if (!first?.messageID || part?.kind !== "text") {
+              throw new Error("No first catalog prompt to complete");
+            }
+            // Publish the exact accepted prompt and its terminal reply, not
+            // just the RPC return. The next send needs native turn settlement.
+            const now = Date.now();
+            f.app.connections.content(id, {
+              op: "message.upsert",
+              message: {
+                id: first.messageID,
+                sessionID: id,
+                role: "user",
+                time: { created: now },
+                agent: first.agent,
+                parts: [{
+                  id: "catalog-first-prompt",
+                  kind: "text",
+                  synthetic: false,
+                  blocks: [{
+                    b: "paragraph",
+                    inline: [{ i: "text", text: part.text }],
+                  }],
+                }],
+              },
+            });
+            f.app.connections.content(id, {
+              op: "message.upsert",
+              message: {
+                id: "catalog-first-reply",
+                sessionID: id,
+                role: "assistant",
+                replyTo: first.messageID,
+                time: { created: now + 1, completed: now + 1 },
+                agent: first.agent ?? "build",
+                model: { provider: "fixture", model: "default" },
+                interrupted: false,
+                tokens: {
+                  input: 0,
+                  output: 0,
+                  reasoning: 0,
+                  cache: { read: 0, write: 0 },
+                },
+                cost: null,
+                parts: [],
+              },
+            });
           } else throw new Error("Unknown composer catalog action");
           return null;
         case "stop":

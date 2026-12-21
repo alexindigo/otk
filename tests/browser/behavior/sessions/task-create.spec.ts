@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { InboxBaseline, ServerFrame, TaskRecord } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
+import { promptBox } from "../../support/prompt.ts";
 
 test.use({ profile: "sessions-tasks" });
 test("sessions.task-create-receipt-before-publication", {
@@ -12,35 +14,74 @@ test("sessions.task-create-receipt-before-publication", {
   });
   await state.product("prefs.set", { key: "theme", value: "otk-dark" });
   await page.setViewportSize({ width: 1280, height: 900 });
-  await page.addInitScript(`(()=>{
-    const Native=WebSocket;globalThis.taskPublication={hold:false,queue:[],key:null,receipt:null,release(){this.hold=false;for(const deliver of this.queue.splice(0))deliver()}};
-    globalThis.WebSocket=class extends Native{
-      set onmessage(listener){super.onmessage=listener?event=>{const frame=JSON.parse(event.data);if(frame.t==='request.result'&&frame.ref.key===taskPublication.key)taskPublication.receipt=frame.outcome;if(taskPublication.hold&&frame.t==='inbox.patch'){taskPublication.queue.push(()=>listener.call(this,event));return}listener.call(this,event)}:null}
-      get onmessage(){return super.onmessage}
-      send(data){const frame=JSON.parse(data);if(frame.t==='request'&&frame.method==='tasks.create')taskPublication.key=frame.ref.key;super.send(data)}
-    };
-  })()`);
+  const transport = await wire(page);
   await openSession(state, page, session.id);
   await page.locator(".otk-task-new").click();
   await page.locator("input[name=taskName]").fill("Publication-safe task");
-  await page.evaluate("taskPublication.hold=true");
-  await page.locator('dialog button[type="submit"]').click();
-  await page.waitForFunction("taskPublication.receipt?.ok===true");
-  await page.evaluate(
-    "new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))",
-  );
-  await expect(page.locator("dialog [role=alert]")).toHaveCount(0);
-  await expect(page.locator("dialog")).toHaveCount(1);
-  await page.evaluate("taskPublication.release()");
-  await expect(page.locator("dialog")).toHaveCount(0);
-  const task =
-    (await state.product("tasks.list", { directory: state.directory })).find((
-      task,
-    ) => task.name === "Publication-safe task")!;
-  await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveAttribute(
-    "aria-selected",
-    "true",
-  );
+  // Match the exact creation intent in this isolated project, even if the
+  // publication arrives before its receipt supplies a task ID.
+  const isCreatedTask = (task: TaskRecord) =>
+    task.directory === state.directory && task.name === "Publication-safe task";
+  // Recovery can deliver the same task baseline as a reply, not a push.
+  transport.hold((observed, request) => {
+    const frame = observed as unknown as ServerFrame;
+    if (frame.t === "inbox.patch") {
+      return frame.ops.some((op) =>
+        op.op === "task.upsert" && isCreatedTask(op.task)
+      );
+    }
+    if (frame.t === "inbox.snapshot") {
+      return frame.inbox.tasks.some(isCreatedTask);
+    }
+    if (frame.t === "request.result" && request?.method === "inbox.get") {
+      return frame.outcome.ok &&
+        (frame.outcome.result as InboxBaseline).inbox.tasks.some(isCreatedTask);
+    }
+    return false;
+  });
+  try {
+    await page.locator('dialog button[type="submit"]').click();
+    // Save creates a client-side draft tab with 0 server tasks until Send.
+    await expect(page.locator("dialog[open]")).toHaveCount(0);
+    await expect(page.getByRole("tab", { name: "Publication-safe task" }))
+      .toHaveAttribute("aria-selected", "true");
+    expect(
+      transport.sent.filter(({ frame }) =>
+        frame.method === "tasks.createSession"
+      ),
+    ).toHaveLength(0);
+    await state.queue(["ok"]);
+    await promptBox(page).fill("Materialize publication-safe task");
+    await promptBox(page).press("Enter");
+    await expect.poll(() => {
+      const key = transport.sent.find(({ frame }) =>
+        frame.method === "tasks.createSession"
+      )?.frame.ref?.key;
+      return !!key &&
+        transport.received.some((frame) =>
+          frame.t === "request.result" && frame.ref?.key === key &&
+          (frame.outcome as { ok: boolean }).ok
+        );
+    }).toBe(true);
+    await expect.poll(() =>
+      transport.held.some(({ frame }) =>
+        JSON.stringify(frame).includes("Publication-safe task")
+      )
+    ).toBe(true);
+    await expect(page.locator("dialog [role=alert]")).toHaveCount(0);
+    // D98/D112: the receipt confirms optimistic paint. The real task must
+    // be selected before held Inbox publication or a recovery read arrives.
+    const task =
+      (await state.product("tasks.list", { directory: state.directory })).find((
+        task,
+      ) => task.name === "Publication-safe task")!;
+    await expect(page.locator(`[data-tab="${task.id}"]`)).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+  } finally {
+    transport.release();
+  }
   const path = info.outputPath("task-create-after.png");
   await page.screenshot({ path, fullPage: true });
   await info.attach("task-create-after", { path, contentType: "image/png" });

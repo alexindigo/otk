@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assertEquals } from "@std/assert";
 import { SessionErrors } from "../errors.ts";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import { resources, test } from "../../../tests/support/resources.ts";
 import { cfg } from "../../../tests/support/config.ts";
-import type { SessionErrorState } from "@otk/protocol";
+import type { SessionFailureFact } from "@otk/contract";
 Deno.test("empty error observations are not retained across busy traffic and repeated resets", () => {
   const published: string[] = [];
   const owner = new SessionErrors((id) => published.push(id));
@@ -24,7 +25,7 @@ Deno.test("empty error observations are not retained across busy traffic and rep
 });
 Deno.test("empty consumer clocks release and fresh generations retire deletion fences without reviving old HTTP tokens", () => {
   let retained = true;
-  const published: SessionErrorState[] = [];
+  const published: SessionFailureFact[] = [];
   const owner = new SessionErrors(
     (_id, state) => published.push(state),
     () => retained,
@@ -56,7 +57,7 @@ test("native errors outside the index window remain queryable and subscribed cle
   const ready = Promise.withResolvers<void>();
   let stream!: ReadableStreamDefaultController<Uint8Array>, marker = 0;
   let barrier = Promise.withResolvers<void>(),
-    last: SessionErrorState | undefined;
+    last: SessionFailureFact | undefined;
   const session = (id: string) => ({
     id,
     directory: "/project",
@@ -70,36 +71,44 @@ test("native errors outside the index window remain queryable and subscribed cle
         `data: ${JSON.stringify({ payload: { type, properties } })}\n\n`,
       ),
     );
-  const adapter = new Opencode1Adapter(settings, undefined, (input, init) => {
-    const path = new URL(String(input)).pathname;
-    if (path === "/global/health") {
-      return Promise.resolve(Response.json({ version: "1" }));
-    }
-    if (path === "/experimental/session") {
-      return Promise.resolve(Response.json([session("root")]));
-    }
-    if (path === "/session/outside") {
-      return Promise.resolve(Response.json(session("outside")));
-    }
-    if (path === "/session/status") return Promise.resolve(Response.json({}));
-    if (path === "/permission" || path === "/question") {
-      return Promise.resolve(Response.json([]));
-    }
-    assertEquals(path, "/global/event");
-    return Promise.resolve(
-      new Response(
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            stream = controller;
-            init?.signal?.addEventListener("abort", () => controller.close(), {
-              once: true,
-            });
-            send("server.connected", {});
-          },
-        }),
-      ),
-    );
-  });
+  const declared = registration(
+    settings,
+    (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/global/health") {
+        return Promise.resolve(Response.json({ version: "1" }));
+      }
+      if (path === "/experimental/session") {
+        return Promise.resolve(Response.json([session("root")]));
+      }
+      if (path === "/session/outside") {
+        return Promise.resolve(Response.json(session("outside")));
+      }
+      if (path === "/session/status") return Promise.resolve(Response.json({}));
+      if (path === "/permission" || path === "/question") {
+        return Promise.resolve(Response.json([]));
+      }
+      assertEquals(path, "/global/event");
+      return Promise.resolve(
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              stream = controller;
+              init?.signal?.addEventListener(
+                "abort",
+                () => controller.close(),
+                {
+                  once: true,
+                },
+              );
+              send("server.connected", {});
+            },
+          }),
+        ),
+      );
+    },
+  );
+  const adapter = hostedRegistration(declared, settings.messages);
   const drain = async () => {
     barrier = Promise.withResolvers<void>();
     send("session.status", {

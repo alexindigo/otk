@@ -30,8 +30,12 @@ never imports product code or runs a host workload.
 paths, not line-delimited text. Ark collects explicit base-to-working-tree paths
 with rename compression disabled (old and new names), deletions and untracked
 source. The guest evaluates `tests/browser/areas.json`; `--areas composer,menus`
-unions with automatic areas and smoke. Missing base or unknown paths select
-broad standard coverage across A/B/C plus themes. Docs alone select
+unions with automatic areas and smoke. A missing base selects every area, all
+integration and themes. A path that matches no row, or a shared-infrastructure
+(`broad`) row, adds a bounded fallback: every `@contracts` test and all standard
+integration files, beside any mapped areas. A changed integration test selects
+itself and the areas that list it. Themes run only for style paths (CSS, tokens,
+theme or font paths) in a row that allows them. Docs alone select
 static/unit/arch and smoke. Scale changes opt into scale; ordinary changes
 exclude it. Native, SQL, protocol and transport changes also request full
 milestone qualification. Every collected test needs an area; unknown areas and
@@ -58,6 +62,164 @@ sequentially on their version guest.
 acceptance:sharding` verifies the disjoint union
 against unsharded collection and executes both real smoke shards. Browser report
 rendering/merging belongs in A, never on Ark.
+
+## Per-commit check and PR checks
+
+Each commit gets the selected check: base tiers once, then prepare, the selected
+integration files and the selected browser tests on 2.2.6 and 1.19.3, compared
+with a failing-ID baseline so only new failures block. `test:commit` takes
+`--workers=N` for the browser tier, `--tiers a,b` to keep only the named tiers
+and `--keep-going` to run every tier and fail at the end. PRs to `master` run
+the full house: every `test:full` tier on both versions, through
+`.github/workflows/pr-checks.yml`.
+
+The `ride` merge gate runs changed and directly covered specs, not whole area
+cohorts. Declare cross-layer browser dependencies in `browserOwners` in
+`tests/browser/areas.json`: each row connects production owner paths to exact
+consumer specs in one registered area. The per-commit selector adds that area;
+the merge gate adds only the listed specs. Changing those edges checks the
+affected specs, not the whole area. The architecture suite checks live paths and
+requires composer coverage for the catalog readers, connection and roster.
+
+The architecture suite also checks statically named RPCs in test calls, request
+frames, and wire intercepts against server registrations. It catches removed
+names even when a fixture uses an untyped frame. A method still registered for
+other callers is not a registry error: owner-to-spec edges select the browser
+witnesses that verify which intent the UI actually sends.
+
+### Adapter boundary guard
+
+`deno task test:arch` rejects new adapter-package imports and adapter names in
+shared TypeScript and JavaScript, including scripts and tests. Comments are not
+scanned. `packages/harness-*/` are adapter packages; `packages/harness/` is
+shared. The guard excludes its own files because they intentionally name
+adapters: `tests/arch/adapter-boundary.ts`,
+`tests/arch/adapter-boundary_test.ts`,
+`tests/arch/adapter-boundary-baseline.ts`, and
+`scripts/tests/adapter-boundary-baseline.ts`.
+
+Inside adapter packages, only `adapter-import` is checked: imports from other
+shared workspace packages count against the shrinking baseline, including
+relative imports. `@otk/contract` and the future family library are allowed.
+Files in the guard's `legacyModuleFiles` list are exempt from the `name` rule
+only. Every listed file must exist; additions need the top session's approval.
+
+After removing a leak, run
+`deno run --allow-read scripts/tests/adapter-boundary-baseline.ts` in the test
+guest and use its output to lower the checked-in baseline in the same commit.
+Review the diff: counts may not be raised without the top session's approval.
+
+### Contract snapshot
+
+`deno task test:arch` compares the contract declarations with the checked-in
+snapshot. New exports, new optional members, and required additions on
+OTK-implemented interfaces are additive. Record additions by running
+`deno run --allow-read scripts/tests/contract-snapshot.ts` in the test guest and
+replacing `tests/arch/contract-snapshot-baseline.ts` with its output in the same
+commit. Review the diff.
+
+Breaking changes and invalid implementation tags fail. Until contract version 1,
+a breaking change needs recorded approval: put the exact symbol and, when
+applicable, member in `approvedBreaks` with the approval reason. Do not
+regenerate the snapshot to hide an unapproved break.
+
+### Canonical visual check
+
+The pre-commit hook compares the staged UI with the baseline PNGs in `HEAD`. It
+uses Dark at 1280x800 (and keeps the original 600x800 coverage), one managed
+Chromium worker, the real web app and a deterministic external harness. The
+`ride` gate repeats the comparison for each selected commit against its first
+parent and compares the exact merge result against its baseline PNGs. These
+checks do not replace the native behavior witnesses or three-theme sweep.
+
+Run `scripts/install-hooks.sh --visual-image` to prepare the warm rootless
+Podman image. Re-run it when a pinned toolchain or lock changes. To check only
+the visual step against the current index, run
+`.githooks/pre-commit --visual-only`. The hook also follows the capture's local
+imports in the staged tree. It skips the browser only when neither those imports
+nor the existing visual, UI, client or theme paths changed. Commit a
+`coverage/<id>.json` declaration with the issue and expected paint of each new
+frame alongside its scene and first PNG. First captures have no prior pixels to
+diff; all previous PNGs must stay byte-for-byte unchanged. This does not replace
+a product commit's declaration.
+
+For an intentional UI change, add one new
+`tests/browser/visual/intents/<id>.json` before capture. Example:
+
+```json
+{
+  "issue": "2.214",
+  "frames": {
+    "composer-idle@1280": {
+      "composer-toolbar": {
+        "expect": "Attach stays at the right of the control row."
+      }
+    }
+  }
+}
+```
+
+For a new or wider region in an existing frame, add `rects` with the complete
+array of `[x, y, width, height]` rectangles and copy that array into the same
+region in `scenes.json`. Widenings keep the parent's pixels. Historical intents
+are not permissions. An unused declaration warns; a single undeclared pixel, an
+undeclared PNG rewrite or a candidate PNG not matching its capture fails the
+check. The frame remainder is always checked and cannot itself be declared.
+
+Each `scene@width` is its own Playwright test with the same 65 s timeout. The
+project runs with one worker at a time and no retries. Workers reuse Chromium,
+but each frame gets a fresh browser context, controller, harness and database.
+The ordinary full-frame comparison therefore catches a missing fixture seed even
+when no worker restarts. See the [scene fixture inventory](visual-fixtures.md)
+for the shared starting facts and the state each scene prepares. `outcomes.json`
+records per-test timings, and `visual.json` accounts for the full frame
+inventory in one receipt. A missing, duplicate or failed frame blocks the run.
+
+In the assigned DigitalOcean guest, sync the draft with unchanged `ride` goldens
+and run
+`OTK_VISUAL_DRAFT_INTENT=tests/browser/visual/intents/<id>.json
+deno task test:visual --export-only`
+in the disk-backed guest tree. This writes proposed frames and diagnostics only
+under `.test-state/runs/`; it does not qualify a merge. A spill failure names
+the frame, region, diff path and changed-pixel bounds, and identifies nearby
+capture elements when available. Fix the UI or correct the declaration, then
+rerun. Copy the regenerated replacement files to `baselines/dark-<width>/` and
+each corresponding full diff to `diffs/<id>/<scene>@<width>.png`, beside the
+declarations and baselines under `tests/browser/visual/`. Include all three in
+that same product commit. The declared issue and expected paint are included in
+`visual.json` beside the actual diff paths. The exact pixels of the committed
+diff must match the generated diff. The exact check-only merge repeats the pixel
+comparison and exports `visual.json` and changed-frame evidence. Neither mode
+rewrites baselines. Declared geometry and capture-code changes can travel with
+the feature. No review hash or approval is needed; `ride-merge.py review` is an
+optional evidence preview only.
+
+### Install the state ownership hook
+
+On Ark or a Linux laptop, from a checkout that contains the hook, run
+`scripts/install-hooks.sh` once with Git 2.43+ and rootless Podman (no `sudo`).
+Setup pulls the digest-pinned Deno 2.9.6 image if missing, seeds its isolated
+lockfile-pinned cache, verifies the offline command, then sets `core.hooksPath`
+in this repository only. It refuses to replace a different existing hook path or
+executable default hooks; integrate them deliberately if you use those. Git's
+repository-local setting is shared across linked worktrees. Each worktree uses
+its own `.githooks` and staged tree. Repeat setup on a different machine or when
+the image/lockfile has new dependencies. An older branch without the tracked
+hook still requires G0.
+
+On commit, the hook scans all production browser sources from a private archive
+of the index, not the working copy. It rejects archive omissions and
+substitutions. Podman mounts the archived source read-only and runs offline,
+without the host home directory, credentials or on-demand image pulls. Keep
+`TMPDIR` on disk (otherwise the hook uses the user's cache directory). Only this
+pre-commit workload may run locally; other tests remain in the project guest. G0
+runs the same scanner with or without a local hook.
+
+During rollout, S1-S7 findings are informational. S8 (operation error sinks), S9
+(hand-rolled disclosures), S11 (editable placeholders) and S12 (split collection
+summaries) block in report mode as well as fail mode. Parse, read and setup
+errors also stop the commit. In the test guest, `deno task lint:state` prints
+diagnostics; append `--json` for the same findings grouped by rule and area.
 
 ## First attempts and quarantine
 

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { wire } from "../../fixtures/wire.ts";
@@ -56,7 +57,7 @@ test(
           await page.locator(`[data-session="${id}"]`).click();
         }
         await expect(page).toHaveURL(new RegExp(`${id}$`));
-        await expect(page.locator("textarea[name=prompt]")).toBeAttached();
+        await expect(promptBox(page)).toBeAttached();
         await expect(page.locator(".otk-message-flow")).toContainText(
           id === b.id ? "Beta prompt 24" : "Alpha prompt 24",
         );
@@ -136,7 +137,7 @@ test(
     await tick(() =>
       expect.poll(() => settled(a.id).length).toBeGreaterThanOrEqual(2)
     );
-    await page.locator("textarea[name=prompt]").fill(
+    await promptBox(page).fill(
       "Unsent temperature draft",
     );
     // Source admission precedes viewport/follow settlement. Borrow the known
@@ -190,9 +191,7 @@ test(
     await tick(() => page.locator(`[data-session="${a.id}"]`).click());
     await page.clock.runFor(32);
     await expect(page).toHaveURL(new RegExp(a.id + "$"));
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-      "Unsent temperature draft",
-    );
+    await expectPrompt(promptBox(page), "Unsent temperature draft");
     await paint(borrowed);
     await info.attach("warm-retained-source-ms", {
       body: JSON.stringify({
@@ -221,9 +220,13 @@ test(
         .toHaveAttribute("data-rollup", "working")
     );
     const initialReads = () =>
-        pages(a.id).filter(({ frame }) => !frame.params?.before).length,
-      initialBeforeClick = initialReads();
-    expect(pages(a.id).length).toBe(before);
+      pages(a.id).filter(({ frame }) => !frame.params?.before).length;
+    // D82 warms working sessions even when neither scope nor project is open.
+    await tick(() =>
+      expect.poll(() => settled(a.id, before).length)
+        .toBeGreaterThanOrEqual(2)
+    );
+    const initialBeforeClick = initialReads();
     expect(page.url().endsWith(a.id)).toBe(false);
     await page.getByRole("button", { name: "Collapse projects", exact: true })
       .click();
@@ -242,12 +245,10 @@ test(
       .click();
     await open(a.id);
     await page.clock.runFor(32);
-    await expect(page.locator("textarea[name=prompt]")).toHaveValue(
-      "Unsent temperature draft",
-    );
+    await expectPrompt(promptBox(page), "Unsent temperature draft");
     await paint("Wake the cold project");
-    expect(initialReads()).toBe(initialBeforeClick + 1);
-    // Finish metadata updates lamps while cold, without acquiring another body.
+    expect(initialReads()).toBe(initialBeforeClick);
+    // D82 does not cool a live session or start a new body lifetime on finish.
     await open(b.id);
     await page.clock.fastForward(policy.coolms + 1);
     const expiredSubscriptions =
@@ -269,9 +270,9 @@ test(
       ).length
     ).toBe(expiredSubscriptions);
     await open(a.id);
-    expect(initialReads()).toBe(finishedInitial + 1);
+    expect(initialReads()).toBe(finishedInitial);
     // Both retention deadlines are now observed. Resume normal animation frames
-    // so the reacquired measured viewport can install its visible final tail.
+    // so the retained measured viewport can show its final tail.
     await page.clock.resume();
     await expect(page.locator(".otk-message-flow")).toContainText(
       "The cold scope is current again.",

@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { CommandOption } from "@otk/protocol";
+import type { CommandOptionFact } from "@otk/contract";
 
-/** Native 2.2.6 app/TUI registrations. The app merges server commands first. */
-export function nativeCommands(): CommandOption[] {
+type BuiltinCommand = CommandOptionFact & {
+  source: "builtin";
+  aliases: string[];
+};
+
+/** Fallback union of app/TUI names seen on the 2.x line, not a version table. */
+export function nativeCommands(): BuiltinCommand[] {
   const bound = (
     name: string,
     action: string,
     aliases: string[] = [],
-  ): CommandOption => ({
+  ): BuiltinCommand => ({
     name,
     action,
     aliases,
@@ -18,7 +23,7 @@ export function nativeCommands(): CommandOption[] {
     name: string,
     description: string,
     aliases: string[] = [],
-  ): CommandOption => ({
+  ): BuiltinCommand => ({
     name,
     description,
     aliases,
@@ -35,13 +40,20 @@ export function nativeCommands(): CommandOption[] {
     bound("fork", "session.fork"),
     bound("rename", "session.rename"),
     unsupported("timeline", "Jump to a message"),
+    unsupported("find", "Search within a session"),
     unsupported("export", "Export the transcript"),
     bound("copy", "reply.copy"),
     bound("model", "model.choose", ["models"]),
     bound("agent", "agent.cycle"),
     bound("agents", "agent.choose"),
     bound("variants", "variant.choose", ["thinking", "effort"]),
-    unsupported("connect", "Connect a provider or integration"),
+    unsupported("connect", "Connect a provider or integration", [
+      "login",
+      "auth",
+    ]),
+    unsupported("secret", "Manage environment secrets"),
+    unsupported("fast", "Toggle fast mode"),
+    unsupported("speed", "Choose model speed"),
     unsupported("reload", "Reload native configuration"),
     unsupported("mcp", "Choose MCP servers", ["mcps"]),
     unsupported("sessions", "Switch sessions", ["resume", "continue"]),
@@ -59,6 +71,7 @@ export function nativeCommands(): CommandOption[] {
     bound("editor", "prompt.editor"),
     bound("skills", "skill.choose"),
     unsupported("worktrees", "Manage worktrees"),
+    unsupported("automations", "Manage automations"),
     unsupported("cd", "Change the working directory"),
     unsupported("terminal", "Open a terminal"),
     unsupported("btw", "Ask a side question"),

@@ -1,27 +1,114 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 /** Native selection for non-browser consumers; protocol shapes stay at this seam. */
+import { hostedFixture, hostedRegistration } from "./hosted-registration.ts";
+import { testPublication } from "./transcript-publication.ts";
 import type { Harness } from "@otk/harness";
 import {
-  OpencodeV1Adapter,
-  opencodeV1ReadCodecs,
+  indexBackground,
+  registration as v1Registration,
 } from "@otk/harness-opencode-v1";
+import { v1ReadCodecs } from "../../core/digest/v1-read-codecs.ts";
 import {
-  opencodeV2ReadCodecs,
-  OpencodeV2ServerAdapter,
+  type NativeMessage,
+  registration,
+  type V2Event,
 } from "@otk/harness-opencode-v2-server";
+import type { Message } from "@otk/protocol";
 import type { DigestBridgeOptions } from "../../core/digest/bridge.ts";
+import { v2ReadCodecs } from "../../core/digest/providers.ts";
 import { cfg } from "./config.ts";
 import { FakeLlm } from "./fake-llm.ts";
 import { startNative } from "./native-fixture.ts";
 import { OpencodeTest, waitFor } from "./opencode.ts";
 import { OpencodeV2Test } from "./opencode-v2.ts";
-import { acquire, resources } from "./resources.ts";
+import {
+  acquire,
+  bounded,
+  resources,
+  tempDir,
+  withResources,
+} from "./resources.ts";
+import { scriptedEventEndpoint } from "./scripted-event-endpoint.ts";
 import { SidecarTest } from "./sidecar.ts";
 import { nativeKind } from "./native.ts";
-import { tempDir } from "./resources.ts";
 import { join } from "@std/path";
 
 export type TestNative = OpencodeTest | OpencodeV2Test;
+
+/** Replay authored native events until their real hosted message upserts arrive. */
+export function scriptedTranscript(
+  sessionID: string,
+  events: readonly V2Event[],
+  messageIDs: readonly string[],
+  history?: { sessionID: string; rows: readonly NativeMessage[] },
+): Promise<Message[]> {
+  return withResources("scripted native transcript", async function replay() {
+    const identity = { version: "2.2.6", pid: 42 };
+    const transport = scriptedEventEndpoint(
+      "/api/event",
+      { type: "server.connected", data: {} },
+      function respond(request) {
+        const path = new URL(request.url).pathname;
+        if (history && path === `/api/session/${history.sessionID}/message`) {
+          return Response.json({ data: history.rows.toReversed(), cursor: {} });
+        }
+        switch (path) {
+          case "/api/info":
+            return Response.json(identity);
+          case "/api/debug/location":
+            return Response.json([]);
+          case "/api/session/active":
+            return Response.json({ data: {} });
+          case "/api/shell":
+            return Response.json({ data: [] });
+        }
+      },
+    );
+    const serviceFile = join(
+      await tempDir("scripted-transcript-"),
+      "service.json",
+    );
+    await Deno.writeTextFile(
+      serviceFile,
+      JSON.stringify({ ...identity, url: transport.url }),
+      { mode: 0o600 },
+    );
+    const { harness, messages } = cfg();
+    const { core } = hostedFixture(
+      registration,
+      { serviceFile, harness, messages },
+      {},
+      testPublication(messages),
+    );
+    resources().defer("scripted transcript host", () => core.stop());
+    const connected = Promise.withResolvers<void>();
+    const published = Promise.withResolvers<void>();
+    const remaining = new Set(messageIDs);
+    const records: Message[] = [];
+    await core.start({
+      connection(state) {
+        if (state === "connected") connected.resolve();
+      },
+      indexUpsert() {},
+      indexRemove() {},
+      indexReset() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      content(id, op) {
+        if (id !== sessionID || op.op !== "message.upsert") return;
+        records.push(op.message);
+        remaining.delete(op.message.id);
+        if (!remaining.size) published.resolve();
+      },
+    });
+    await bounded("scripted transcript stream connected", connected.promise);
+    core.subscriptions(sessionID, 1);
+    for (const event of events) transport.frame(event);
+    await bounded("scripted transcript message upserts", published.promise);
+    return records.slice();
+  });
+}
+
 export async function nativeDiscovery(
   native: TestNative,
   url = native.url,
@@ -87,12 +174,17 @@ export function nativeBehavior(options?: Parameters<typeof selectedNative>[1]) {
 }
 export function nativeDigest(
   native: TestNative,
-): Pick<DigestBridgeOptions, "provider" | "native" | "reads"> {
+  withReader = false,
+): Pick<DigestBridgeOptions, "provider" | "native" | "reads" | "background"> {
   const settings = cfg();
+  const config = {
+    ...settings,
+    harness: { ...settings.harness, url: native.url, db: native.db },
+  };
   return native.kind === "opencode-v2-server"
     ? {
       provider: native.kind,
-      reads: opencodeV2ReadCodecs,
+      reads: v2ReadCodecs,
       native: {
         serviceFile: native.serviceFile,
         db: native.db,
@@ -102,25 +194,31 @@ export function nativeDigest(
     }
     : {
       provider: native.kind,
-      reads: opencodeV1ReadCodecs,
-      native: {
-        ...settings,
-        harness: { ...settings.harness, url: native.url, db: native.db },
-      },
+      reads: v1ReadCodecs,
+      native: config,
+      ...(withReader && { background: indexBackground(config) }),
     };
 }
 export function nativeHarness(native: TestNative): Harness {
   const settings = cfg();
   return native.kind === "opencode-v2-server"
-    ? new OpencodeV2ServerAdapter({
-      serviceFile: native.serviceFile,
-      harness: settings.harness,
-      messages: settings.messages,
-    })
-    : new OpencodeV1Adapter({
-      ...settings,
-      harness: { ...settings.harness, url: native.url, db: native.db },
-    });
+    ? hostedFixture(
+      registration,
+      {
+        serviceFile: native.serviceFile,
+        harness: settings.harness,
+        messages: settings.messages,
+      },
+      {},
+      testPublication(settings.messages),
+    )
+    : hostedRegistration(
+      v1Registration({
+        ...settings,
+        harness: { ...settings.harness, url: native.url, db: native.db },
+      }),
+      settings.messages,
+    );
 }
 export async function startHarness(harness: Harness): Promise<void> {
   await harness.core.start({

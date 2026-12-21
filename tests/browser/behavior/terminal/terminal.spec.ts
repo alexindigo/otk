@@ -1,19 +1,27 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect, test } from "../../fixtures/evidence.ts";
-import { openSession } from "../../fixtures/wire.ts";
 import { messages, prompt } from "../../pages/composer.ts";
+import { expectPrompt } from "../../support/prompt.ts";
+import { send } from "../../pages/primary-action.ts";
+import {
+  expectNoticeGeometry,
+  noticeGeometry,
+} from "../../pages/notice-geometry.ts";
 import { nativeIdle } from "../../pages/transcript.ts";
-import type { TestState } from "../../fixtures/test-state.ts";
+import {
+  cleanup,
+  observe,
+  open,
+  tabs,
+  text,
+  viewport,
+} from "../../pages/terminal.ts";
 import type { Page } from "@playwright/test";
 
-const viewport = (page: Page) =>
-  page.locator('.otk-terminal .otk-tabs-panel[data-active="true"] canvas');
-const tabs = (page: Page) =>
-  page.getByRole("tablist", { name: "Terminals", exact: true }).getByRole(
-    "tab",
-  );
-const text = (page: Page) =>
-  viewport(page).getAttribute("aria-label").then((value) => value ?? "");
+// Full-screen programs need rows in the dock even after it yields half the
+// session pane to the transcript. Keep reload/checkpoint tests in the dock.
+const fullScreenProgramViewport = { width: 1440, height: 1440 };
+
 // Read the renderer, including offscreen scrollback, through its native wheel
 // and accessibility ports. No private renderer state or clipboard is consulted.
 async function screenAndScrollback(page: Page): Promise<string> {
@@ -51,51 +59,12 @@ async function command(page: Page, value: string) {
   await page.keyboard.type(value);
   await page.keyboard.press("Enter");
 }
-async function open(state: TestState, page: Page, title: string) {
-  const session = await state.native<{ id: string }>("/session", "POST", {
-    title,
-  });
-  await openSession(state, page, session.id);
-  await page.getByRole("button", { name: "Open terminal", exact: true })
-    .click();
-  await expect(tabs(page)).toHaveCount(1);
-  await expect(viewport(page)).toBeVisible();
-  await expect.poll(() => text(page)).not.toBe("Terminal output");
-  return session.id;
-}
-async function cleanup(state: TestState, sessionID: string) {
-  const list = await state.product("terminal.list", {
-    sessionID,
-  });
-  for (const { id } of list) {
-    await state.product("terminal.close", { sessionID, terminalID: id });
-  }
-}
-function observe(page: Page) {
-  const data = {
-    sockets: 0,
-    attaches: 0,
-    detaches: 0,
-    input: [] as string[],
-    restores: [] as string[],
-  };
-  page.on("websocket", (socket) => {
-    if (new URL(socket.url()).pathname !== "/api/terminal") return;
-    data.sockets++;
-    socket.on("framereceived", ({ payload }) => {
-      if (typeof payload === "string") {
-        const message = JSON.parse(payload);
-        if (message.t === "snapshot") data.restores.push(message.restore);
-      }
-    });
-    socket.on("framesent", ({ payload }) => {
-      if (typeof payload === "string") {
-        if (JSON.parse(payload).t === "attach") data.attaches++;
-        if (JSON.parse(payload).t === "detach") data.detaches++;
-      } else data.input.push(payload.subarray(4).toString("utf8"));
-    });
-  });
-  return data;
+
+// Focus the input directly after reconnect. Clicking a live full-screen app
+// sends mouse bytes; btop 1.3.2 can consume a following key in the same read.
+function quitRestoredBtop(page: Page) {
+  return page.getByRole("textbox", { name: "Terminal input", exact: true })
+    .press("q");
 }
 
 test("terminal.repeated-lag-shows-disconnected-and-explicit-reconnect", {
@@ -130,17 +99,21 @@ test("terminal.repeated-lag-shows-disconnected-and-explicit-reconnect", {
   try {
     await command(page, "printf 'kept-%s\\n' output");
     await expect(viewport(page)).toHaveAttribute("aria-label", /kept-output/);
+    const before = await noticeGeometry(page, [
+      ".otk-terminal",
+      ".otk-terminal-mount",
+      ".otk-terminal-actions",
+      ".otk-composer",
+    ]);
     lag();
     await expect.poll(() => snapshots).toBe(2);
     lag();
-    const reconnect = page.getByRole("button", {
-      name: "Reconnect",
-      exact: true,
-    });
-    await expect(
-      page.getByRole("status").filter({ hasText: "Terminal disconnected" }),
-    ).toBeVisible();
+    const reconnect = tabs(page).first();
+    await expect(reconnect).toHaveAccessibleDescription(
+      /Terminal disconnected/,
+    );
     await expect(reconnect).toBeVisible();
+    await expectNoticeGeometry(page, before);
     // The stale canvas is not an apparently usable input target.
     await expect(page.locator(".otk-terminal-mount")).toHaveAttribute(
       "inert",
@@ -162,20 +135,23 @@ test("terminal.repeated-lag-shows-disconnected-and-explicit-reconnect", {
       expect(
         await reconnect.evaluate((button) => {
           const action = button.getBoundingClientRect();
-          const label = button.previousElementSibling!.getBoundingClientRect();
+          const label = button.querySelector(".otk-terminal-tab-indicator")!
+            .getBoundingClientRect();
           return Math.abs(
             action.y + action.height / 2 - label.y - label.height / 2,
           );
         }),
       ).toBeLessThan(0.5);
-      await evidence.attach("terminal-disconnected-" + theme, {
-        body: await page.screenshot(),
-        contentType: "image/png",
+      await page.screenshot({
+        path: evidence.outputPath("notice-terminal-" + theme + ".png"),
+        animations: "disabled",
       });
     }
     await reconnect.click();
     await expect.poll(() => snapshots).toBe(3);
-    await expect(reconnect).toHaveCount(0);
+    await expect(reconnect).not.toHaveAccessibleDescription(
+      /Terminal disconnected/,
+    );
     await command(page, "printf 'reconnected-%s\\n' shell");
     await expect(viewport(page)).toHaveAttribute(
       "aria-label",
@@ -184,10 +160,14 @@ test("terminal.repeated-lag-shows-disconnected-and-explicit-reconnect", {
     lag();
     await expect.poll(() => snapshots).toBe(4);
     lag();
-    await expect(reconnect).toBeVisible();
+    await expect(reconnect).toHaveAccessibleDescription(
+      /Terminal disconnected/,
+    );
     await tabs(page).first().click();
     await expect.poll(() => snapshots).toBe(5);
-    await expect(reconnect).toHaveCount(0);
+    await expect(reconnect).not.toHaveAccessibleDescription(
+      /Terminal disconnected/,
+    );
   } finally {
     await cleanup(state, id);
   }
@@ -254,6 +234,7 @@ test(
 test("terminal.less-forward-back-search-and-main-screen-return", {
   tag: "@terminal",
 }, async ({ state, page }) => {
+  await page.setViewportSize(fullScreenProgramViewport);
   const id = await open(state, page, "Terminal less");
   try {
     await command(page, "printf 'before-%s\\n' less");
@@ -302,6 +283,10 @@ test(
       await page.getByRole("button", { name: "New terminal", exact: true })
         .click();
       await expect(tabs(page)).toHaveCount(2);
+      // D98/D112: the optimistic tab counts toward the strip. Only the
+      // receipt can select the new shell so it can start accepting input.
+      await expect(tabs(page).nth(1)).toHaveAttribute("aria-selected", "true");
+      await expect(viewport(page)).toHaveAttribute("aria-label", /\$\s*$/);
       await command(page, "printf 'terminal-%s\\n' two");
       await expect(viewport(page)).toHaveAttribute(
         "aria-label",
@@ -367,9 +352,9 @@ test(
       });
       await page.getByRole("button", { name: "Add to prompt", exact: true })
         .click();
-      await expect(page.locator(".otk-prompt-chip")).toContainText(
-        "Terminal:",
-      );
+      await expect(prompt(page).locator(".otk-prompt-pill")).toHaveCount(0);
+      await expect(page.locator(".otk-prompt-tray")).toHaveCount(0);
+      await expectPrompt(prompt(page), "terminal-```-selected-output");
       await expect(prompt(page)).toBeFocused();
       // Give the transcript its viewport back before asserting virtualized rows.
       await page.locator(".otk-composer").getByRole("button", {
@@ -378,7 +363,7 @@ test(
       })
         .click();
       await state.queue(["Terminal selection received."]);
-      await page.locator(".otk-prompt button[type=submit]").click();
+      await send(page).click();
       await expect(page.locator("[data-role=user]")).toContainText(
         "terminal-```-selected-output",
       );
@@ -386,7 +371,7 @@ test(
         (await messages(state, id)).filter((row) => row.info.role === "user")
           .flatMap((row) => row.parts).filter((part) => part.type === "text")
           .map((part) => part.text).join("\n")
-      ).toContain("````text\nterminal-```-selected-output\n````");
+      ).toContain("terminal-```-selected-output");
       // Observe the delivered reply and native completion independently of which
       // right-panel view is mounted.
       await expect(
@@ -500,6 +485,14 @@ test(
       await expect(
         page.getByRole("region", { name: "Terminal", exact: true }),
       ).toBeVisible();
+      // The wire observer sees Escape leave Chromium, not the PTY consume it.
+      // Join the shell's input stream before closing it on the control socket.
+      await page.keyboard.press("Control+c");
+      await command(page, "printf 'input-%s\\n' settled");
+      await expect(viewport(page)).toHaveAttribute(
+        "aria-label",
+        /input-settled/,
+      );
     } finally {
       await cleanup(state, id);
     }
@@ -510,6 +503,7 @@ test(
   "terminal.btop-full-screen-panels-and-quit",
   { tag: "@terminal" },
   async ({ state, page }) => {
+    await page.setViewportSize(fullScreenProgramViewport);
     const id = await open(state, page, "Terminal btop");
     try {
       await command(page, "printf 'before-%s\\n' btop");
@@ -547,11 +541,19 @@ test("terminal.composer-toggle-detaches-without-closing-the-shell", {
       /retained-shell/,
     );
     const before = await state.product("terminal.list", { sessionID: id });
-    await page.locator(".otk-composer").getByRole("button", {
-      name: "Hide terminal",
+    const toggle = page.locator(".otk-composer [aria-expanded][aria-controls]")
+      .and(page.getByRole("button", { name: "Hide terminal", exact: true }));
+    const target = await toggle.getAttribute("aria-controls");
+    const region = page.locator(`[id=${JSON.stringify(target)}]`);
+    await expect(region).toHaveCount(1);
+    await toggle.press("ArrowLeft");
+    const show = page.getByRole("button", {
+      name: "Open terminal",
       exact: true,
-    })
-      .click();
+    });
+    await expect(show).toHaveAttribute("aria-expanded", "false");
+    await expect(show).toBeFocused();
+    await expect(region).toHaveCount(1);
     await expect(page.getByRole("region", { name: "Terminal", exact: true }))
       .toHaveCount(0);
     await expect.poll(() => wire.detaches).toBe(1);
@@ -560,8 +562,7 @@ test("terminal.composer-toggle-detaches-without-closing-the-shell", {
         info.id
       ),
     ).toEqual(before.map((info) => info.id));
-    await page.getByRole("button", { name: "Open terminal", exact: true })
-      .click();
+    await show.press("ArrowRight");
     await expect(viewport(page)).toHaveAttribute(
       "aria-label",
       /retained-shell/,
@@ -581,7 +582,11 @@ test("terminal.composer-toggle-detaches-without-closing-the-shell", {
 });
 
 for (
-  const size of [{ width: 1440, height: 900 }, { width: 1280, height: 720 }]
+  const size of [
+    { width: 1280, height: 720 },
+    { width: 1280, height: 800 },
+    { width: 1440, height: 900 },
+  ]
 ) {
   test(`terminal.dock-and-editor-geometry-${size.width}x${size.height}`, {
     tag: "@terminal",
@@ -593,7 +598,9 @@ for (
         name: "Hide terminal",
         exact: true,
       });
-      await expect(hide).toHaveAttribute("title", "Hide terminal");
+      await expect(hide).toHaveAccessibleDescription(
+        "Terminal dock - hide the panel without closing the shell.",
+      );
       await expect(hide.locator("svg path")).toHaveAttribute(
         "d",
         "m6 9 6 6 6-6",
@@ -607,8 +614,10 @@ for (
         page,
         `PS1='geometry$ '; printf '\\033]0;%s\\007' '${title}'`,
       );
-      await expect(tabs(page).first()).toHaveAttribute("title", title);
-      await expect.poll(() =>
+      await expect(tabs(page).first()).toHaveAccessibleDescription(
+        `Terminal ${title} - switch to this shell.`,
+      );
+      const geometry = () =>
         page.evaluate(() => {
           const box = document.querySelector(".otk-terminal")!
             .getBoundingClientRect();
@@ -616,17 +625,33 @@ for (
             .getBoundingClientRect();
           const transcript = document.querySelector(".otk-transcript-viewport")!
             .getBoundingClientRect();
+          const pane = document.querySelector(".otk-session-content")!
+            .getBoundingClientRect();
           return {
+            dockHeight: box.height,
+            paneHeight: pane.height,
+            transcriptHeight: transcript.height,
             aligned: Math.abs(box.left - composer.left) <= .5 &&
               Math.abs(box.right - composer.right) <= .5,
-            height:
-              Math.abs(box.height - Math.round(innerHeight * 2 / 3)) <= .5 ||
-              transcript.height <= .5,
-            flow: box.bottom <= composer.top + .5 && composer.top >= 0 &&
+            // 2.105 WP7 / 2.110 review: fill half the content pane without
+            // borrowing from the transcript or counting the composer.
+            dockFits: Math.abs(box.height - pane.height / 2) <= 2,
+            transcriptFits: transcript.height + .02 >= pane.height / 2,
+            flow: transcript.bottom <= box.top + .5 &&
+              box.bottom <= composer.top + .5 && composer.top >= 0 &&
               composer.bottom <= innerHeight + .5,
           };
-        })
-      ).toEqual({ aligned: true, height: true, flow: true });
+        });
+      await expect.poll(geometry).toMatchObject({
+        aligned: true,
+        dockFits: true,
+        transcriptFits: true,
+        flow: true,
+      });
+      const { dockHeight, paneHeight, transcriptHeight } = await geometry();
+      console.log(
+        `DOCK-GEOMETRY ${size.width}x${size.height} dock=${dockHeight} pane=${paneHeight} transcript=${transcriptHeight}`,
+      );
       await page.getByRole("button", { name: "Edit prompt", exact: true })
         .click();
       const editor = page.getByRole("dialog", {
@@ -756,6 +781,10 @@ test("terminal.expand-collapse-retains-renderer-channel-and-escape-ownership", {
       "aria-label",
       /expansion-filler-80/,
     );
+    // Portal movement updates the canvas bounds before the PTY acknowledges
+    // its new grid. Start each scrollback walk on the canonical grid.
+    await expect.poll(() => wire.grids.length).toBeGreaterThan(0);
+    const dockGrid = wire.grids.at(-1)!;
     expect(await screenAndScrollback(page)).toContain("before-expansion");
     const engines = await page.evaluate(() =>
       Reflect.get(globalThis, "__terminalEngines")
@@ -767,6 +796,9 @@ test("terminal.expand-collapse-retains-renderer-channel-and-escape-ownership", {
       .click();
     const dialog = page.getByRole("dialog", { name: "Terminal", exact: true });
     await expect(dialog).toBeVisible();
+    await expect.poll(() => wire.grids.at(-1)!.rows).toBeGreaterThan(
+      dockGrid.rows,
+    );
     expect(await screenAndScrollback(page)).toContain("before-expansion");
     await expect(
       dialog.getByRole("textbox", { name: "Terminal input", exact: true }),
@@ -785,6 +817,7 @@ test("terminal.expand-collapse-retains-renderer-channel-and-escape-ownership", {
     await dialog.getByRole("button", { name: "Close Terminal", exact: true })
       .click();
     await expect(dialog).toHaveCount(0);
+    await expect.poll(() => wire.grids.at(-1)).toEqual(dockGrid);
     expect(await screenAndScrollback(page)).toContain("before-expansion");
     await expect(
       page.getByRole("textbox", { name: "Terminal input", exact: true }),
@@ -809,6 +842,7 @@ test(
   "terminal.btop-reload-restores-same-live-screen",
   { tag: "@terminal" },
   async ({ state, page }) => {
+    await page.setViewportSize(fullScreenProgramViewport);
     const wire = observe(page),
       id = await open(state, page, "Terminal btop reload");
     try {
@@ -842,8 +876,7 @@ test(
           (canvas as HTMLCanvasElement).toDataURL()
         )
       ).not.toBe(previous);
-      await viewport(page).click({ position: { x: 8, y: 8 } });
-      await page.keyboard.press("q");
+      await quitRestoredBtop(page);
       await expect(viewport(page)).toHaveAttribute("aria-label", /\$\s*$/);
       expect(await screenAndScrollback(page)).toContain("before-reload");
       await command(page, "printf 'reload-%s\\n' returned");
@@ -860,6 +893,7 @@ test(
 test("terminal.truncated-replay-falls-back-to-live-btop-checkpoint", {
   tag: "@terminal",
 }, async ({ state, page }) => {
+  await page.setViewportSize(fullScreenProgramViewport);
   const wire = observe(page),
     id = await open(state, page, "Terminal truncated replay");
   try {
@@ -884,8 +918,7 @@ test("terminal.truncated-replay-falls-back-to-live-btop-checkpoint", {
         (canvas as HTMLCanvasElement).toDataURL()
       )
     ).not.toBe(before);
-    await viewport(page).click({ position: { x: 8, y: 8 } });
-    await page.keyboard.press("q");
+    await quitRestoredBtop(page);
     // A truncated active-screen checkpoint cannot preserve the inactive screen.
     await expect(viewport(page)).toHaveAttribute("aria-label", /\$\s*$/);
     expect(await screenAndScrollback(page)).not.toContain("truncated-ready");
@@ -894,6 +927,103 @@ test("terminal.truncated-replay-falls-back-to-live-btop-checkpoint", {
       "aria-label",
       /fallback-returned/,
     );
+  } finally {
+    await cleanup(state, id);
+  }
+});
+
+test("terminal.context-menu-add-to-prompt-pastes-and-accepts-shift-enter", {
+  tag: "@terminal",
+}, async ({ state, page }) => {
+  const id = await open(state, page, "Terminal context add to prompt");
+  try {
+    await command(
+      page,
+      "printf '\\033[3J\\033[2J\\033[Hshort-paste-line\\r\\n'",
+    );
+    await expect.poll(() => text(page)).toMatch(/^short-paste-line\n/);
+    const metrics = await viewport(page).evaluate((element) => {
+      const canvas = element as HTMLCanvasElement;
+      return {
+        box: canvas.getBoundingClientRect().toJSON(),
+        cell: canvas.getContext("2d")!.measureText("M").width,
+        row: Math.max(1, parseFloat(getComputedStyle(canvas).lineHeight) || 18),
+      };
+    });
+    const { box, cell, row } = metrics;
+    await page.mouse.move(box.x + 4 + 0.5 * cell, box.y + 4 + 0.5 * row);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 4 + 15.5 * cell, box.y + 4 + 0.5 * row, {
+      steps: 10,
+    });
+    await page.mouse.up();
+    await viewport(page).click({
+      button: "right",
+      position: { x: 80, y: 12 },
+    });
+    const addItem = page.getByRole("menuitem", {
+      name: "Add to prompt",
+      exact: true,
+    });
+    await expect(addItem).toBeVisible();
+    await addItem.click();
+    await expect(page.locator(".otk-context-menu:visible")).toHaveCount(0);
+    await expect(prompt(page)).toBeFocused();
+    await expect(prompt(page).locator(".otk-prompt-pill")).toHaveCount(0);
+    await expectPrompt(prompt(page), "short-paste-line");
+
+    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.type("after inline");
+    await expectPrompt(prompt(page), "short-paste-line\nafter inline");
+
+    await command(
+      page,
+      "printf '\\033[3J\\033[2J\\033[Hline-one\\r\\nline-two\\r\\nline-three\\r\\nline-four\\r\\n'",
+    );
+    await expect.poll(() => text(page)).toMatch(
+      /^line-one\nline-two\nline-three\nline-four\n/,
+    );
+    await page.mouse.move(box.x + 4 + 0.5 * cell, box.y + 4 + 0.5 * row);
+    await page.mouse.down();
+    await page.mouse.move(box.x + 4 + 8.5 * cell, box.y + 4 + 3.5 * row, {
+      steps: 15,
+    });
+    await page.mouse.up();
+    await viewport(page).click({
+      button: "right",
+      position: { x: 40, y: Math.round(4 + 1.5 * row) },
+    });
+    await expect(addItem).toBeVisible();
+    await addItem.click();
+    await expect(page.locator(".otk-context-menu:visible")).toHaveCount(0);
+    await expect(prompt(page)).toBeFocused();
+    await expect(prompt(page).locator(".otk-prompt-pill")).toHaveCount(1);
+    await expect(prompt(page).locator(".otk-prompt-pill")).toContainText(
+      "Pasted 4 lines",
+    );
+
+    await page.keyboard.press("Shift+Enter");
+    await page.keyboard.type("after chip");
+    await expectPrompt(
+      prompt(page),
+      "short-paste-line\nafter inlinePasted 4 lines \nafter chip",
+    );
+
+    await page.locator(".otk-composer").getByRole("button", {
+      name: "Hide terminal",
+      exact: true,
+    }).click();
+    await state.queue(["Received pasted terminal selections."]);
+    await send(page).click();
+    await expect.poll(async () =>
+      (await messages(state, id)).filter((row) => row.info.role === "user")
+        .flatMap((row) => row.parts).filter((part) => part.type === "text")
+        .map((part) => part.text).join("\n")
+    ).toBe(
+      "short-paste-line\nafter inline" +
+        "line-one\nline-two\nline-three\nline-four \nafter chip",
+    );
+    await nativeIdle(state, id);
   } finally {
     await cleanup(state, id);
   }

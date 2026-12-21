@@ -70,7 +70,6 @@ test("messages.complete-usage-pages-duplicates-held-reload", {
           flow = document.querySelector<HTMLElement>(".otk-message-flow");
         if (
           !pane || !flow || Number(flow.dataset.messageCount) < 20 ||
-          !flow.querySelector(".otk-load-older") ||
           Array.from(document.querySelectorAll(".otk-turn-usage > button")).at(
               -1,
             )?.textContent !== expectedSummary
@@ -78,7 +77,6 @@ test("messages.complete-usage-pages-duplicates-held-reload", {
         let previous = "", stable = 0;
         while (stable < 5) {
           await new Promise(requestAnimationFrame);
-          if (!flow.querySelector(".otk-load-older")) return false;
           const next = JSON.stringify([
             flow.dataset.messageCount,
             pane.scrollTop,
@@ -91,6 +89,7 @@ test("messages.complete-usage-pages-duplicates-held-reload", {
         return true;
       }, expectedSummary);
     }).toBe(true);
+    await expect(page.locator(".otk-load-older")).toHaveCount(0);
     const observation = await state.observe<Observation>(),
       acquired = Number(
         await page.locator(".otk-message-flow").getAttribute(
@@ -127,13 +126,13 @@ test("messages.complete-usage-pages-duplicates-held-reload", {
       .toBeCloseTo(total, 6);
   };
   await page.goto(state.url + "/#/local/tstv1-core");
-  await hydration("102 model calls · 102 tokens · $1.02");
-  await summary("102 model calls · 102 tokens · $1.02", 1.02);
+  await hydration("102 model calls · 102 · $1.02");
+  await summary("102 model calls · 102 · $1.02", 1.02);
   await page.reload();
   await hydration(
-    "102 model calls · 102 tokens · $1.02",
+    "102 model calls · 102 · $1.02",
   );
-  await expect(last).toHaveText("102 model calls · 102 tokens · $1.02");
+  await expect(last).toHaveText("102 model calls · 102 · $1.02");
   const detailBodyReads = (await state.observe<Observation>()).calls.length;
   await hoverUsage();
   const rows = page.locator(".otk-usage-breakdown tbody tr");
@@ -141,7 +140,7 @@ test("messages.complete-usage-pages-duplicates-held-reload", {
   await expect(page.locator(".otk-usage-breakdown tfoot tr")).toHaveCount(1);
   expect(
     await rows.evaluateAll((rows) =>
-      rows.reduce((sum, row) => sum + Number(row.children[2].textContent), 0)
+      rows.reduce((sum, row) => sum + Number(row.children[1].textContent), 0)
     ),
   ).toBe(102);
   const foot = page.locator(".otk-usage-breakdown tfoot tr");
@@ -152,10 +151,10 @@ test("messages.complete-usage-pages-duplicates-held-reload", {
   expect(
     await rows.evaluateAll((rows) =>
       rows.every((row) =>
-        Number(row.children[2].textContent) ===
-          Number(row.children[3].textContent) +
-            Number(row.children[6].textContent) +
-            Number(row.children[7].textContent)
+        Number(row.children[1].textContent) ===
+          Number(row.children[2].textContent) +
+            Number(row.children[5].textContent) +
+            Number(row.children[6].textContent)
       )
     ),
   ).toBe(true);
@@ -167,7 +166,7 @@ test("messages.complete-usage-pages-duplicates-held-reload", {
     await rows.evaluateAll((rows) =>
       rows.reduce(
         (sum, row) =>
-          sum + Number(row.children[8].textContent!.replace("$", "")),
+          sum + Number(row.children[7].textContent!.replace("$", "")),
         0,
       ).toFixed(
         2,
@@ -177,7 +176,11 @@ test("messages.complete-usage-pages-duplicates-held-reload", {
   expect(await foot.evaluate((row) => row.children[7].textContent)).toBe(
     "$1.02",
   );
-  await expect(page.locator(".otk-turn-time")).toHaveText("Worked for 102.0s");
+  // This retained summary is explicitly nonfinal while its source is held.
+  await expect(page.locator(".otk-turn-time")).toHaveText(
+    "Worked for 1m 42s counting...",
+  );
+  await expect(page.locator(".otk-turn-time em")).toHaveText("counting...");
   await page.locator(".otk-usage-scroll").hover();
   await page.mouse.wheel(0, 5000);
   await expect.poll(() =>
@@ -196,25 +199,25 @@ test("messages.complete-usage-pages-duplicates-held-reload", {
   );
   await noDetailBodyReads();
   await control("succeed");
-  await summary("1 model call · 2 tokens · $0.02", 1.04);
+  await summary("1 model call · 2 · $0.02", 1.04);
   await control("succeed");
-  await summary("1 model call · 5 tokens · $0.05", 1.07);
+  await summary("1 model call · 5 · $0.05", 1.07);
   await control("hold");
   await noDetailBodyReads();
   await page.reload();
-  await hydration("1 model call · 5 tokens · $0.05");
-  await expect(last).toHaveText("1 model call · 5 tokens · $0.05");
+  await hydration("1 model call · 5 · $0.05");
+  await expect(last).toHaveText("1 model call · 5 · $0.05");
   await hoverUsage();
   await expect.poll(() => state.observe<Observation>().then((o) => o.held))
     .toBe(true);
   await control("succeed");
-  await summary("1 model call · 7 tokens · $0.07", 1.09);
+  await summary("1 model call · 7 · $0.07", 1.09);
   await control("succeed");
-  await summary("1 model call · 9 tokens · $0.09", 1.11);
+  await summary("1 model call · 9 · $0.09", 1.11);
   await noDetailBodyReads();
   await page.reload();
-  await hydration("1 model call · 9 tokens · $0.09");
-  await summary("1 model call · 9 tokens · $0.09", 1.11);
+  await hydration("1 model call · 9 · $0.09");
+  await summary("1 model call · 9 · $0.09", 1.11);
   await noDetailBodyReads();
   expect(documents).toHaveLength(4);
 });

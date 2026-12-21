@@ -10,7 +10,10 @@
     "verbatimModuleSyntax": true,
     "forceConsistentCasingInFileNames": true,
     "allowImportingTsExtensions": true,
-    "paths": { "@otk/protocol": ["../../packages/protocol/mod.ts"] }
+    "paths": {
+      "@otk/protocol": ["../../packages/protocol/mod.ts"],
+      "@otk/json": ["../../packages/json/mod.ts"]
+    }
   },
   "include": [
     "reporter.ts",
@@ -22,6 +25,7 @@
     "contracts/**/*.ts",
     "scale/**/*.ts",
     "themes/**/*.ts",
+    "visual/**/*.ts",
     "harness/**/*.ts"
   ]
 }

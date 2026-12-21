@@ -6,11 +6,27 @@ import type { RequestMetadata } from "../request-metadata.ts";
 export const sessionActionsRequestMetadata: Readonly<
   Record<string, RequestMetadata>
 > = {
-  "session.rename": { kind: "mutation", pending: "Renaming session" },
-  "session.delete": { kind: "mutation", pending: "Deleting session" },
-  "session.fork": { kind: "mutation", pending: "Forking session" },
+  "session.rename": {
+    kind: "mutation",
+    pending: "Renaming session",
+    choiceCustody: true,
+  },
+  "session.delete": {
+    kind: "mutation",
+    pending: "Deleting session",
+    choiceCustody: true,
+  },
+  "session.fork": {
+    kind: "mutation",
+    pending: "Forking session",
+    choiceCustody: true,
+  },
   "session.compact": { kind: "mutation", pending: "Compacting session" },
-  "session.archive": { kind: "mutation", pending: "Archiving session" },
+  "session.archive": {
+    kind: "mutation",
+    pending: "Archiving session",
+    choiceCustody: true,
+  },
 };
 export interface SessionActionsRequestReceipts {
   "command-skill-activated": { sessionID: string; skillID: string };
@@ -39,7 +55,9 @@ export interface SessionActionsCapability {
     through?: string,
     operation?: OperationContext,
   ): Promise<ContentSession>;
-  /** Admits compaction; ordinary session events report its completion. */
+  /** Admits compaction; ordinary session events report its completion.
+   * Compaction never changes the applied selection: `model` is only the
+   * identity a harness may need when the session has no applied model. */
   compact(
     sessionID: string,
     model: ModelRef,

@@ -10,7 +10,7 @@ content into OTK shapes and owns history/database queries.
 The **0.1.0-beta.2** Linux release ships one executable and a systemd user unit.
 Connect it to an already-running opencode server on the same machine, under the
 same user. Tested with opencode **1.18.34, 1.18.35 and 1.19.3**; intermediate
-versions have not each been tested. OTK does not start opencode.
+versions have not each been tested. This mode does not start opencode.
 
 ### Arch Linux
 
@@ -80,6 +80,28 @@ non-default data directory, also set `harness.db` (or `OTK_HARNESS_DB`) to its
 existing `opencode.db`; the default is `$XDG_DATA_HOME/opencode/opencode.db`,
 falling back to `~/.local/share/opencode/opencode.db`.
 
+For **OpenCode V1** model discovery, start a separate stock V1 process on a
+different loopback port. Use the same OpenCode version, user and project
+configuration, provider environment and credentials as the serving process. If
+Basic auth is enabled, use the same `OPENCODE_SERVER_USERNAME` and
+`OPENCODE_SERVER_PASSWORD` (matching the OTK harness credentials). Give the
+catalog process its own in-memory SQLite database, never the serving database:
+
+```sh
+OPENCODE_DB=:memory: opencode serve --hostname 127.0.0.1 --port 4098
+```
+
+Set `modelcatalogurl = "http://127.0.0.1:4098"` in the existing `[harness]`
+section, or set `OTK_HARNESS_MODELCATALOGURL`. OTK does not start or supervise
+either process. Only model discovery uses this endpoint; sessions and other
+catalogs stay on the serving process. If the endpoint is unset or fails, the
+model catalog is unavailable; OTK never falls back to the serving process. When
+provider configuration, credentials or plugins change, refresh both native
+processes together, bringing the companion up before reconnecting the serving
+process. OTK does not reload native provider caches. Plugins used for model
+discovery must not depend on serving-session state. OpenCode V2 does not use
+this setting.
+
 **Keep OTK bound to localhost only.** `server.host = "127.0.0.1"` is the shipped
 default; its environment override is `OTK_SERVER_HOST`. Do not expose it to your
 LAN or the Internet. The security report flags
@@ -128,6 +150,34 @@ Config layers, operator-file precedence and all keys are documented in
 stop startup. Keep credential files private. The executable can also run in the
 foreground as `otk`.
 
+### Run OpenCode V2 in a rootless Podman container
+
+On x86-64 Linux with rootless Podman, turn on **Run in a container** in
+**Settings > Programs > Other**, choose a template, then restart OTK. The choice
+is server-wide. OTK detaches on shutdown and reattaches to the same verified
+container at startup. Use **Stop** in Other's status row to stop the container
+itself, and **Start** to resume it. Turning the setting off returns to the
+configured host harness on the next start without stopping the container. An
+existing profile keeps its launch snapshot; edits to its template do not change
+recovery. If a running container cannot be verified, Settings shows **Needs
+recovery** and OTK leaves it untouched.
+
+The shipped Docker template uses Debian, OpenCode 2.5.1 and Claude Code.
+Settings lists templates without editing them. Add TOML files to
+`$XDG_CONFIG_HOME/otk/templates/` (or `~/.config/otk/templates/`). See the
+[template example and fields](packages/containers/README.md). Workspaces and
+shared config are live, read-write directories at the same paths in and out of
+the container. The private container home keeps native data and logins separate.
+The terminal panel opens host shells by default and also offers **New terminal
+in container**.
+
+Use **Settings > Providers** on an OpenCode V2 server to connect a provider,
+sign into an MCP server, or manage saved accounts. Credentials stay in the
+selected harness. The OpenCode TUI remains available with
+`podman exec -it otk-oc-other opencode`. Templates with Claude Code also offer
+`podman exec -it otk-oc-other claude auth login --claudeai`.
+`deno task test:docker` is the opt-in Podman integration tier.
+
 ### Upgrade from beta.1
 
 Stop the old OTK process normally before replacing it. For the packaged service,
@@ -137,24 +187,46 @@ any remaining `otk.db-wal`/`otk.db-shm` as one consistent set. The default state
 directory is `~/.local/state/otk/1502`; honor your configured XDG/state path and
 port. Do not copy only a live database file and leave its WAL behind.
 
-Install beta.2 through your chosen channel, then run:
+Install the new OTK binary through your chosen channel. If the state still uses
+bare beta.1 session IDs, run the legacy-ID migration before restarting OTK:
+
+```sh
+otk migrate opencode-v1-legacy-ids --state /path/to/otk-state
+otk migrate opencode-v1-legacy-ids --state /path/to/otk-state --apply
+```
+
+Then run:
 
 ```sh
 systemctl --user daemon-reload
 systemctl --user restart otk.service
 ```
 
-Reload browser tabs for protocol 17. User-data session references migrate
-atomically to `opcv1-` ids, retaining task order, preferences/layout,
-seen/finish marks and approval history. New receipt storage and a tasks index
-are applied through feature migrations; there is no historical receipt backfill.
-The digest backfills in the background, showing **Digesting…** alongside usable
-metadata and live activity. New config leaves come from the complete defaults;
-explicit operator/environment overrides win and neither operator nor auth files
-are rewritten. Never delete `otk.db`, recreate tasks or edit ids by hand to
-upgrade. Downgrade after id migration is unsupported; restore the consistent
-pre-upgrade state/config backup together with beta.1 if you need to return to
-it.
+Reload browser tabs for protocol 17. The explicit migration converts user-data
+session references atomically to `opcv1-` ids, retaining task order,
+preferences/layout, seen/finish marks and approval history. New receipt storage
+and a tasks index are applied through feature migrations; there is no historical
+receipt backfill. The digest backfills in the background, showing **Digesting…**
+alongside usable metadata and live activity. New config leaves come from the
+complete defaults; explicit operator/environment overrides win and neither
+operator nor auth files are rewritten. Never delete `otk.db`, recreate tasks or
+edit ids by hand to upgrade. Downgrade after id migration is unsupported;
+restore the consistent pre-upgrade state/config backup together with beta.1 if
+you need to return to it.
+
+### Move OpenCode V1 references to V2
+
+After OpenCode migrates its native database to V2, stop OTK and preview the
+reference migration. Use the actual state directory and native database path:
+
+```sh
+otk migrate opencode-v1-to-v2 --state /path/to/otk-state --opencode-db /path/to/opencode.db
+```
+
+Check the project roots and the example ID pairs, then repeat with `--apply` to
+write the changes. OTK does not run this migration at startup. The command
+prints the backup path and leaves unproven references unchanged. See
+[offline migration tools](tools/migrations/README.md) for details.
 
 Before uninstalling, run `systemctl --user disable --now otk.service`. Removing
 the executable and unit preserves your user config and state.
@@ -170,9 +242,9 @@ A missing registration permits fallback to the configured V1 URL; a broken
 registration or bad credentials does not. Explicit `opencode-v1` keeps the
 existing V1 adapter and URL/auth settings. Explicit `opencode-v2-server`
 requires local service discovery, with no remote URL/password settings. The V2
-client is pinned to 2.2.6; other 2.x versions warn. This branch's V2 foundation
-is qualified separately from parity areas as they are added; see
-`packages/harness-opencode-v2-server/README.md`.
+client is pinned to 2.5.1, and the adapter supports the OpenCode 2.x API line.
+This branch's V2 foundation is qualified separately from parity areas as they
+are added; see `packages/harness-opencode-v2-server/README.md`.
 
 The adapter/package is now `opencode-v1` / `@otk/harness-opencode-v1`.
 `harness.type = "opencode1"` remains a deprecated config alias and logs a
@@ -184,12 +256,13 @@ wire protocol 17. An older browser is rejected with a protocol mismatch and must
 reload. Old bare-ID bookmarks show a compatibility notice; choose the session
 again from Sessions or its task to obtain the canonical URL.
 
-Before backend startup, existing `otk.db` task membership, seen/finish marks,
-approval references/journal and saved project locations migrate together in one
-transaction. A conflicting task membership stops startup with the database
-unchanged. The upgrade is repeat-safe and preserves unrelated metadata; a
-downgrade to beta.1 after this migration is unsupported. Back up your OTK state
-before upgrading if you need to retain a beta.1 installation.
+In the explicit legacy-ID migration, existing `otk.db` task membership,
+seen/finish marks, approval references/journal and saved project locations
+migrate together in one transaction. Conflicting task membership stops the
+migration with the references unchanged. The upgrade is repeat-safe and
+preserves unrelated metadata; a downgrade to beta.1 after this migration is
+unsupported. Back up your OTK state before upgrading if you need to retain a
+beta.1 installation.
 
 Session and turn summaries now come from a background worker's independent
 `digest.db` beside `otk.db`. It contains rebuildable metadata, never transcripts
@@ -306,7 +379,7 @@ ID. Enabled auto-approve policy is retired on deletion and is not restored.
 | # | Area                                       | Missing or limited                                                                                                                                                                                                                                                                                                                                                                                                        |
 | - | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 2 | M5 B: transcript                           | Whole-transcript copy/export. Existing selection Copy remains available.                                                                                                                                                                                                                                                                                                                                                  |
-| 3 | M5 C: status dialogs                       | MCP, LSP, formatter, provider-connect and plugin management/status dialogs.                                                                                                                                                                                                                                                                                                                                               |
+| 3 | M5 C: status dialogs                       | MCP status beyond sign-in, LSP, formatter and plugin management/status dialogs. Provider connections are available with OpenCode V2.                                                                                                                                                                                                                                                                                      |
 | 4 | M5 D: stash                                | Prompt stash management. Unsent browser drafts are retained separately.                                                                                                                                                                                                                                                                                                                                                   |
 | 5 | M5 E: changes                              | Full changes/diff viewer; inline tool diffs already render.                                                                                                                                                                                                                                                                                                                                                               |
 | 6 | M5 F: navigation                           | Quick session switcher. Use the project's Sessions view.                                                                                                                                                                                                                                                                                                                                                                  |
@@ -379,30 +452,34 @@ directories have none. Their persisted disclosure keeps working, blocked and
 unseen-finished projects visible even when collapsed. Templates default to
 `~/Projects/{project}` and exclude linked Git worktrees. Viewing discovery does
 not track it; creating a session or interacting with one does. Add servers and
-path templates in Settings; Add project creates an initial session. The centre
-provides ordered task tabs, always-visible active-session phantom tabs and a
-single replaceable session preview. Pin, double-click or send in a phantom to
-make a task. Tasks share one row equally down to 90px, then scroll sideways.
-Wheel over the strip to scroll; edge triangles page with the last fully visible
-tab becoming the first (mirrored going back). Selection and resizing keep the
-active tab in view. Tasks follow attention priority, then newest activity. Task
-breadcrumbs switch sessions and their helpers in one measured row with their own
-More menu; the selected or editing chip stays in place. The meter shows reported
-token usage and whole-session reported cost. The collapsible right panel hosts
-feature-registered views; its collapsed rail keeps their icons available and
-clicking an icon opens that view. Sessions shows the selected project's
-task-grouped parent/child tree with status lights and title search. Switching
-projects restores the last session and its task tab, including after reload;
-missing or closed sessions fall back to the default project session. Click to
-preview or double-click to make a task. Panel width (280–480px) and selected
-view persist with its collapsed state per user. Close session in the context
-menu or palette releases task membership and the view while keeping the session
-in Sessions and the backend. Closing a helper returns to its parent. Working,
-blocked and unseen-finished sessions retain a phantom tab until idle and seen,
-with an explanation before closing. Open a session to stream its transcript,
-send prompts, or press Esc twice to interrupt. Recently visited message bodies
-remain warm until their scope cools. Web assets and fonts are bundled locally;
-no dev server or CDN is used.
+path templates in Settings; Add project tracks the directory and opens a draft
+composer. The centre provides ordered task tabs. A task starts with one
+session. + Session creates and selects another session in the current task.
+Opening a task member selects its task, including when the member runs in
+another checkout. Proven unassigned sessions retain the legacy preview and
+mandatory-visibility policy. Tasks share one row equally down to 90px, then
+scroll sideways. Wheel over the strip to scroll; edge triangles page with the
+last fully visible tab becoming the first (mirrored going back). Selection and
+resizing keep the active tab in view. Task order changes only through explicit
+moves. Task breadcrumbs show only the open session's complete ancestry, with
+every title clickable. Crowding compacts titles to a whole first word and a
+fitting tail. The composer header's Subagents control lists working, blocked and
+finished but undelivered helpers, with lamps, navigable titles and running
+times. The meter shows reported token usage and whole-session reported cost. The
+collapsible right panel hosts feature-registered views; its collapsed rail keeps
+their icons available and clicking an icon opens that view. Sessions shows the
+selected project's task-grouped parent/child tree with status lights and title
+search. Switching projects restores a valid remembered session in the owning
+task. Project defaults do not reopen a closed task; explicit helper URLs retain
+the exact helper. Click to open an exact session in its task. Panel width
+(280–480px) and selected view persist with its collapsed state per user. Close
+session releases only the view; it keeps membership, the session, and drafts.
+Closing a helper returns to its parent. Close task closes all its member views
+and hides the tab without deleting the saved task. A later explicit open or new
+supervision event reopens that same task and targets the real member. Open a
+session to stream its transcript, send prompts, or press Esc twice to interrupt.
+Recently visited message bodies remain warm until their scope cools. Web assets
+and fonts are bundled locally; no dev server or CDN is used.
 
 Text fields retain the browser's native context menu for spelling corrections
 and dictionary lookup, including ContextMenu and Shift+F10. Elsewhere right
@@ -459,37 +536,37 @@ competing reply. Helpers inherit policy; only the parent session can enable it.
 Deleting a session removes its saved policy.
 
 Transcript prose, code, diffs and the rounded composer share a centred 46rem
-lane. User messages are right-aligned bubbles without role labels. Expandable
-work-log folds hold compact tool rows and thinking lines; file targets are
-project-relative and a single edit's diff sits directly below its row. One
-metadata line per reply shows reported agent/model/timing and charged turn
-model-call count, tokens and cost. One timing owner computes recorded busy time
-minus waits. Work-log headers show their own segment's working time, or plain
-Work log when its clocks are unproven; reply footers retain the turn total, or
-Time unknown with its recorded explanation. Hover or focus usage for an ordered
-model-call table with tool labels, full prompt Context, New input,
-output/reasoning/cache tokens, reported cost and call time. Context is New input
-plus Cache read and Cache write; its Total sums every call's prompt. The Total
-row retains model-priced category costs without counting Context twice in
-charged tokens. Long-run detail keeps a compact overview visible above
-internally scrolling calls, with pinned column headers and Total. Context bars
-compare each prompt to the turn's peak; narrow windows scroll columns while
-retaining call identity. Hover/focus detail replaces the native usage tooltip.
-Every cost uses two decimals, with positive amounts below one cent shown as
-`<$0.01` and `$0.00` reserved for actual zero. Exact amounts remain accessible
-without a native tooltip. Display's Show cost toggle hides cost figures while
-keeping tokens. Tool summaries expand to the existing renderers; file changes
-start collapsed with their path and reported change counts in the header.
-Display's Expand file changes by default toggle restores expanded defaults;
-helper cards start expanded. Typed tool cards show bash output,
-read/search/fetch/skill operations, file diffs and diagnostics, todos, read-only
-questions and subagent progress. Click a task to open its child; the subagent
-bar returns to the parent or cycles siblings. Child sessions are read-only. Code
-highlighting runs in a shared Shiki worker with on-demand grammars; cooling
-releases each session's source while other live content can retain the worker.
-The Display menu persists preferences in the serving sidecar's `otk.db` and
-updates other connected tabs. Reverted turns appear in the joined composer
-strip.
+lane. User messages are right-aligned bubbles without role labels. The reply's
+Work strip opens its Work log in the right panel (a sheet on narrow screens).
+The log shows tool rows and thinking lines; file targets are project-relative
+and a single edit's diff sits directly below its row. One metadata line per
+reply shows reported agent/model/timing and charged turn model-call count,
+tokens and cost. One timing owner computes recorded busy time minus waits. The
+strip's elapsed time is for the running action, not the turn. The Work turn
+header and reply footer use the turn total, or Time unknown with its recorded
+explanation. Hover or focus usage for an ordered model-call table with tool
+labels, full prompt Context, New input, output/reasoning/cache tokens, reported
+cost and call time. Context is New input plus Cache read and Cache write; its
+Total sums every call's prompt. The Total row retains model-priced category
+costs without counting Context twice in charged tokens. Long-run detail keeps a
+compact overview visible above internally scrolling calls, with pinned column
+headers and Total. Context bars compare each prompt to the turn's peak; narrow
+windows scroll columns while retaining call identity. Hover/focus detail
+replaces the native usage tooltip. Every cost uses two decimals, with positive
+amounts below one cent shown as `<$0.01` and `$0.00` reserved for actual zero.
+Exact amounts remain accessible without a native tooltip. Display's Show cost
+toggle hides cost figures while keeping tokens. Tool summaries expand to the
+existing renderers; file changes start collapsed with their path and reported
+change counts in the header. Display's Expand file changes by default toggle
+restores expanded defaults; helper cards start expanded. Typed tool cards show
+bash output, read/search/fetch/skill operations, file diffs and diagnostics,
+todos, read-only questions and subagent progress. Click a task to open its
+child. Child sessions start with the composer collapsed; choose **Join the
+conversation** to send to the child. Code highlighting runs in a shared Shiki
+worker with on-demand grammars; cooling releases each session's source while
+other live content can retain the worker. The Display menu persists preferences
+in the serving sidecar's `otk.db` and updates other connected tabs. Reverted
+turns appear in the joined composer strip.
 
 Pasted or dropped images appear once as thumbnail attachment chips, separate
 from prompt text. Image-only prompts can be sent directly. Sent images render as
@@ -588,6 +665,76 @@ Notification actions share guarded session navigation and background-family
 permission commands, preserving draft and URL/state ownership. No service worker
 or Web Push is required.
 
+## Where new sessions run
+
+Settings > Programs selects Host or a container template for each program and
+for Other. Project settings > Execution can override its program, or follow it
+with Same as program. Changes apply to new sessions only; existing sessions keep
+their original owner even when the setting changes. Templates are read-only.
+
+Containers start on demand or with Start. Stop is explicit; a settings change or
+an OTK restart does not stop a container. If a new session must wait for a
+container, it opens in place when ready. On failure, Retry or Cancel; work never
+falls back to Host.
+
+## Sign Git commits with OTK
+
+In **Settings > Signing**, OTK shows the keys it finds in its local agents:
+1Password's agent socket when present and the `SSH_AUTH_SOCK` inherited by the
+OTK process when set. Turn on **Volunteer** for each key you want to share. OTK
+only shares public keys. The private key and any 1Password approval prompt stay
+on the computer holding the key. Containers never get the raw agent socket.
+
+To share the pool with another OTK, turn on **Accept peer connections** on the
+reachable computer and add its OTK `host:port` in **Connected OTKs** on the
+other one. The connection works in both directions; you do not need to add it
+twice. Only directly connected OTKs share keys. The key pool shows which OTK
+holds each key and whether it is online.
+
+**Use this only on a trusted LAN or private VPN.** Peer connections have no
+authentication. While peer access is enabled, anyone who can reach the peer
+listener can request Git signatures with your volunteered keys. Do not expose
+the OTK port to the public internet.
+
+Choose allowed keys and one default for this OTK, a program, or a project. The
+most specific policy wins in full: project, program, then server. Clear the
+allowed keys to inherit. A repository's Git `user.signingKey` selects a key in
+the effective set; without one, OTK uses that set's default. Changes take effect
+on the next signature. An offline holder, withdrawn key or denied approval stops
+the signature instead of falling back to a different key. OTK accepts only Git
+SSH signatures, not SSH logins.
+
+### Opt in to OTK signing on the host
+
+With a signing key selected for a known project, point that checkout at OTK's
+wrapper. OTK does not change Git configuration itself:
+
+```sh
+git config --local gpg.format ssh
+git config --local gpg.ssh.program "$HOME/.local/share/otk/signing/git-ssh-sign"
+git config --local gpg.ssh.defaultKeyCommand "\"$HOME/.local/share/otk/signing/git-ssh-sign\" --default-key"
+git config --local commit.gpgsign true
+```
+
+The wrapper uses `git`, `curl`, and OpenSSH `ssh-keygen`. A Git
+`user.signingKey` outside the allowed set is refused. To verify, configure
+`gpg.ssh.allowedSignersFile` as you would for any Git SSH signature. An
+unavailable or withdrawn key does not fall back to a different signer.
+
+### Move off a 1Password agent tunnel
+
+Keep the existing tunnel while you set up the pool and select a key. In a test
+checkout, opt in to the OTK wrapper and verify a signed commit with the expected
+public key. Do the same in each container setup that relies on the tunnel. OTK
+can install its wrapper into a running container's private home without a
+restart if the path is free or already owned by OTK; new launch mounts and Git
+settings take effect only when the container is recreated. An existing custom
+wrapper may need to be moved by its owner; OTK will not overwrite it.
+
+Check that taking the holder offline makes signing fail. Once both checks pass,
+switch the remaining checkouts and retire the tunnel yourself. OTK does not stop
+it or fall back to it.
+
 ## Application ownership
 
 | # | Entry or area                                                            | Responsibility                                                                                                                                                           |
@@ -608,13 +755,13 @@ without a generated mirror or handwritten route table. Registry machinery
 imports no concrete features. Libraries never import the application;
 cross-package source imports use only their public `@otk/<library>` entry.
 
-For an alternate backend, implement the public `@otk/harness` contract and
-supply it to `startApplication`; optional RPCs follow the capabilities actually
-supplied. For a smaller custom application, use `startCore` with selected
-feature-owned registrations, as illustrated in the core documentation. Reuse of
-a library does not require the OTK application. The browser bundler maps bare
-kit names to the declared public entries; UI resources resolve from pinned
-library exports.
+For an alternate backend, implement the public `@otk/harness` contract and wrap
+it with `InstanceRegistry.standalone(backend)` for `startApplication`; optional
+RPCs follow the capabilities actually supplied. For a smaller custom
+application, use `startCore` with selected feature-owned registrations, as
+illustrated in the core documentation. Reuse of a library does not require the
+OTK application. The browser bundler maps bare kit names to the declared public
+entries; UI resources resolve from pinned library exports.
 
 Before terminal tests on a clean checkout, fetch the pinned daemon with
 `deno task pty:fetch x86_64-unknown-linux-gnu` (use `aarch64-unknown-linux-gnu`

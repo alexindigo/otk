@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
+import { registration } from "../registration.ts";
 import type { Info, RawPart, Session } from "../types.ts";
 import { Messages } from "../messages.ts";
 import { Client } from "../client.ts";
 import { BootstrapDb } from "../db.ts";
-import { requireCapability } from "@otk/harness";
+import { requireHostedCapability as requireCapability } from "../../../tests/support/hosted-registration.ts";
 
 for (const mode of ["SQL", "API"] as const) {
   test(`large reverted sessions and task cards use bounded ${mode} reads without changing their metadata`, async () => {
@@ -79,9 +80,18 @@ for (const mode of ["SQL", "API"] as const) {
       const writer = new DatabaseSync(db);
       writer.exec("BEGIN");
       const clone = writer.prepare(
-        "INSERT INTO session (id,project_id,slug,directory,title,version,time_created,time_updated) SELECT ?,project_id,?,directory,?,version,time_created,time_updated FROM session LIMIT 1",
+        "INSERT INTO session (id,project_id,slug,directory,title,version,time_created,time_updated) SELECT ?,project_id,?,?,?,version,?,? FROM session LIMIT 1",
       );
-      for (const id of ["parent", "child"]) clone.run(id, id, id);
+      for (const id of ["parent", "child"]) {
+        clone.run(
+          id,
+          id,
+          session.directory,
+          id,
+          session.time.created,
+          session.time.updated,
+        );
+      }
       const message = writer.prepare(
         "INSERT INTO message (id,session_id,time_created,time_updated,data) VALUES (?,?,?,?,?)",
       );
@@ -202,7 +212,7 @@ for (const mode of ["SQL", "API"] as const) {
         headers: start ? { "x-next-cursor": String(start) } : {},
       }));
     };
-    const adapter = new Opencode1Adapter(
+    const declared = registration(
       {
         ...cfg(),
         harness: {
@@ -217,9 +227,9 @@ for (const mode of ["SQL", "API"] as const) {
         index: { days: 30 },
         messages: fixtureMessagePolicy,
       },
-      undefined,
       fetcher,
     );
+    const adapter = hostedRegistration(declared, fixtureMessagePolicy);
     const taskMessages = BootstrapDb.prototype.taskMessages;
     let helperScans = 0;
     BootstrapDb.prototype.taskMessages = function (id) {
@@ -228,8 +238,10 @@ for (const mode of ["SQL", "API"] as const) {
     };
     try {
       assertEquals(
-        (await adapter.core.getSession("opcv1-parent")).revert?.messageCount,
-        351,
+        (await adapter.core.getSession("opcv1-parent")).revert?.messageIDs,
+        messages.filter((m) => m.info.id >= session.revert!.messageID).map((
+          m,
+        ) => m.info.id),
       );
       // Directory resolution for native @-agent completion must not fetch transcript content.
       const before = reads.length;

@@ -14,7 +14,10 @@ export function parse(source: string, path = "fixture.tsx"): t.File {
   });
 }
 
-export function* nodes(node: t.Node): Generator<t.Node> {
+export function* nodes(
+  node: t.Node,
+  parentOf?: (child: t.Node, parent: t.Node) => void,
+): Generator<t.Node> {
   yield node;
   for (const [key, value] of Object.entries(node)) {
     if (
@@ -30,7 +33,10 @@ export function* nodes(node: t.Node): Generator<t.Node> {
     for (const child of Array.isArray(value) ? value : [value]) {
       if (
         child && typeof child === "object" && typeof child.type === "string"
-      ) yield* nodes(child as t.Node);
+      ) {
+        parentOf?.(child as t.Node, node);
+        yield* nodes(child as t.Node, parentOf);
+      }
     }
   }
 }

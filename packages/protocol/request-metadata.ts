@@ -2,8 +2,15 @@
 export interface RequestMetadata {
   readonly kind: "read" | "mutation" | "lease";
   readonly pending: string;
-  /** Secondary persistence must not replace the user's still-pending action. */
-  readonly presentation?: "bookkeeping";
+  /** Bookkeeping is fallback feedback; feature-owned work is never projected
+   * by the generic sink. Both leave the primary action's feedback intact. */
+  readonly presentation?: "bookkeeping" | "feature-owned";
+  /** Typed input can contain credentials and is never checkpointed in the browser. */
+  readonly privatePayload?: true;
+  /** An opted-in feature can restore its own payload and dispatch admission. */
+  readonly choiceCustody?: true;
+  /** A feature reconciles its own durable record before any further operation. */
+  readonly reloadCustody?: "feature";
   /** Native request class this mutation settles, identified by `requestID`.
    * One connection admits one settlement per request, from any caller. */
   readonly settles?: "permission" | "input";

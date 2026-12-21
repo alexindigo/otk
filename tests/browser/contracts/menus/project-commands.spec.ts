@@ -9,7 +9,7 @@ test("menus.retired-project-command-keeps-mutation-without-late-navigation", {
   tag: ["@menus", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
   await openSession(state, page, "tstv1-otk");
-  await page.locator(".otk-sidebar-commands button").first().click();
+  await page.keyboard.press("Control+k");
   await page.locator("input[name=command-search]").fill("task.rename");
   await paletteCommand(page, "task.rename").click();
   const dialog = page.getByRole("dialog", { name: "New task", exact: true });
@@ -32,7 +32,7 @@ test("menus.retired-project-command-keeps-mutation-without-late-navigation", {
   await expect(dialog).toHaveCount(0);
   expect(page.url()).toBe(target);
   // A still-current owner must retain the normal create-and-select behavior.
-  await page.locator(".otk-sidebar-commands button").first().click();
+  await page.keyboard.press("Control+k");
   await page.locator("input[name=command-search]").fill("task.rename");
   await paletteCommand(page, "task.rename").click();
   await expect(dialog).toBeVisible();

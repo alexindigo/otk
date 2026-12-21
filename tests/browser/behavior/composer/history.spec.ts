@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { expectPrompt, promptValue } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { type Frame, openSession, wire } from "../../fixtures/wire.ts";
@@ -9,16 +10,19 @@ import type { Page } from "@playwright/test";
 test.use({ profile: "composer-history" });
 async function connect(page: Page, url: string) {
   await expect(page.locator(".otk-server-status[data-connection=local]"))
-    .toHaveAttribute("title", /: connected;/);
+    .toHaveAttribute("aria-label", /: connected;/);
   await page.locator(".otk-settings-entry").click();
   await page.locator("input[name=url]").fill(url);
   await page.locator("input[name=label]").fill("History remote sidecar");
   await page.locator(".otk-settings-content > .otk-form button[type=submit]")
     .click();
-  await expect(page.locator(".otk-sidecar-card [data-connection]")).toHaveText([
-    "connected",
-    "connected",
-  ]);
+  await expect(
+    page.locator(".otk-sidecar-card [data-connection]")
+      .getByRole("img", {
+        name: /^Connected\..*: connected; agent service connected$/,
+      }),
+  )
+    .toHaveCount(2);
   await page.locator(".otk-settings .otk-view-header button").click();
 }
 test(
@@ -59,23 +63,23 @@ test(
     await connect(page, remote.url);
     await openSession(state, page, first.id);
     await prompt(page).press("ArrowUp");
-    await expect(prompt(page)).toHaveValue("echo local-history-shell");
+    await expectPrompt(prompt(page), "echo local-history-shell");
     await expect(page.locator(".otk-prompt > label")).toHaveText("Shell");
     await prompt(page).press("ArrowUp");
-    await expect(prompt(page)).toHaveValue("local older prompt");
+    await expectPrompt(prompt(page), "local older prompt");
     await expect(page.locator(".otk-prompt > label")).toHaveText("Prompt");
     await prompt(page).pressSequentially("edited ");
-    const edited = await prompt(page).inputValue();
+    const edited = await promptValue(prompt(page));
     await prompt(page).press("Control+Home");
     await prompt(page).press("ArrowUp");
-    await expect(prompt(page)).toHaveValue(edited);
+    await expectPrompt(prompt(page), edited);
     await prompt(page).fill("");
     await openSession(state, page, blank.id);
     await prompt(page).press("ArrowUp");
-    await expect(prompt(page)).toHaveValue("echo local-history-shell");
+    await expectPrompt(prompt(page), "echo local-history-shell");
     await prompt(page).press("Control+End");
     await prompt(page).press("ArrowDown");
-    await expect(prompt(page)).toHaveValue("");
+    await expectPrompt(prompt(page), "");
   },
 );
 test("composer.remote-image-recall-resolves-origin-bytes-only-on-send", {
@@ -118,11 +122,11 @@ test("composer.remote-image-recall-resolves-origin-bytes-only-on-send", {
     .toHaveAttribute("aria-busy", "false");
   await prompt(page).press("ArrowUp");
   await expect(chips(page)).toHaveCount(1);
-  await expect(chips(page).locator("button").first()).toHaveText("[Image 1]");
-  await expect(chips(page).locator("button").first()).toHaveAttribute(
-    "title",
-    "pixel.png",
-  );
+  await expect(chips(page).locator("button").first()).toHaveText("Image 1");
+  await expect(chips(page).locator("button").first())
+    .toHaveAccessibleDescription(
+      /pixel\.png$/,
+    );
   expect(
     frames.sent.filter(({ frame }) => frame.method === "history.attachments"),
   ).toHaveLength(0);
@@ -162,7 +166,7 @@ test("composer.remote-image-recall-resolves-origin-bytes-only-on-send", {
   );
   expect(requests).toHaveLength(1);
   expect(typeof requests[0].frame.params).toBe("object");
-  await expect(prompt(page)).toHaveValue("");
+  await expectPrompt(prompt(page), "");
   await expect(chips(page)).toHaveCount(0);
 });
 test(
@@ -211,7 +215,7 @@ test(
     await expect(page.getByRole("region", { name: "Transcript", exact: true }))
       .toHaveAttribute("aria-busy", "false");
     await prompt(page).press("ArrowUp");
-    await expect(prompt(page)).toHaveValue("valid local history");
+    await expectPrompt(prompt(page), "valid local history");
     expect(siblingSent.filter((frame) => frame.method === "history.list"))
       .toHaveLength(0);
   },

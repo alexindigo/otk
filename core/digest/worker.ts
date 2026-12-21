@@ -11,57 +11,124 @@ import {
   digestMigrations,
   DigestStore,
   digestTurnCursor,
+  digestWorkerDbOptions,
+  processStorage,
 } from "@otk/store";
 import { selectDigestProvider, type WorkerDigestSink } from "./providers.ts";
-import type { ProviderReadCodecs } from "@otk/harness";
+import { helperObservation } from "./helper-observation.ts";
+import {
+  persistedProjectIdentities,
+  reconcileProjectEvidence,
+} from "@otk/harness";
+import type {
+  NativeReadLane,
+  ProviderReadCodec,
+  ProviderReadCodecs,
+  ProviderReaders,
+} from "@otk/harness";
 import {
   type DigestDelta,
   errorMessage,
   isCancellation,
+  nativePermitWait,
   OperationFailure,
   preserveFailure,
   type SessionMetadata,
 } from "@otk/protocol";
-import type { FromWorker, ToWorker } from "./protocol.ts";
+import type { FromWorker, ReaderDeliveries, ToWorker } from "./protocol.ts";
+import type { ReaderReadInput } from "@otk/contract";
 import { helper, snapshot, usage, write } from "./storage.ts";
-import { DigestRequests } from "./requests.ts";
+import { digestRequestPriority, DigestRequests } from "./requests.ts";
 import { sqliteBusy, sqliteRetry } from "./sqlite-lock.ts";
-import { DigestReadGate } from "./read-gate.ts";
+import {
+  DigestReadGate,
+  digestReadLane,
+  isEssentialTurn,
+} from "./read-gate.ts";
 import {
   DigestPublicationOrder,
   type DigestPublicationReservation,
 } from "./publication-order.ts";
+import { attachDeliveryReceipts } from "./delivery-attach.ts";
 import { DigestBatch } from "./batch.ts";
-import { DigestProgress } from "./progress.ts";
+import { catalogRowProgress, DigestProgress } from "./progress.ts";
+import { diagnosticsLog } from "../diagnostics-log.ts";
+import { openProviderArea, providerAreaPath } from "./provider-area.ts";
+import { ReaderExecution, resolveReader } from "./reader-execution.ts";
+import { decideManagedInitialScanSettlement } from "./reader-settlement.ts";
+import { openInstanceStorage } from "./reader-storage.ts";
+import { readerReadCodec } from "./reader-read-codec.ts";
+import { sessionFactToMetadata } from "../reports/bridge.ts";
+import { hostedFailure } from "../reports/contract-failure.ts";
+import {
+  providerReadMember,
+  readerDeliveryPatch,
+  readProviderMember,
+  readProviderUsage,
+} from "./provider-reader.ts";
+import {
+  currentInstanceInventory,
+  missingReaderSessions,
+} from "./reader-inventory.ts";
+import { ReaderCommitCoordinator } from "./reader-commit.ts";
 
 let progress: DigestProgress | undefined;
 let diagnostics = false;
 let progressTimer: ReturnType<typeof setInterval> | undefined;
+let storageTimer: ReturnType<typeof setInterval> | undefined;
+let storageProbePending = false;
+let stopStorage: (() => void) | undefined;
 let nativeWaiting = 0;
+let nativePermitsWaiting = 0;
 let nativeUnavailable = false;
 const nativeReads: Record<string, number> = {};
 
 let run: string | undefined,
   db: DigestDb | undefined,
+  providerDb: DigestDb | undefined,
   store: DigestStore | undefined;
 let scheduler: DigestScheduler | undefined,
   requests: DigestRequests | undefined,
   sink: WorkerDigestSink | undefined;
 let policy: Extract<ToWorker, { t: "start" }>["policy"];
+let contractReader: ReaderExecution | undefined;
+let startReaderInventory: ((readyEdge?: boolean) => void) | undefined;
+let readerInventoryLifetime: AbortController | undefined;
+let readerReady = false;
+let readerInitialRetryTimer: ReturnType<typeof setTimeout> | undefined;
+function clearReaderInitialRetry(): void {
+  if (readerInitialRetryTimer !== undefined) {
+    clearTimeout(readerInitialRetryTimer);
+    readerInitialRetryTimer = undefined;
+  }
+}
+let helperOnMessages = false;
+let readerMembers: ReadonlySet<string>;
+let readerStorage: ReturnType<typeof openInstanceStorage> | undefined;
 let readCodecs: ProviderReadCodecs = {};
+let legacyReaders: ProviderReaders = {};
+let isolatedReads: ReadonlySet<keyof ProviderReadKinds> | undefined;
 const lifetime = new AbortController();
-let credits = 1,
-  wake: (() => void) | undefined,
+let wake: (() => void) | undefined,
   loop: Promise<void> | undefined,
   connection = 0;
-const waitingCredit = new Set<() => void>();
+const publicationCredit = { available: 1, waiting: new Set<() => void>() };
+const replyCredit = { available: 1, waiting: new Set<() => void>() };
+function replenishCredit(credit: typeof publicationCredit, amount: number) {
+  credit.available += amount;
+  for (const ready of credit.waiting) ready();
+  credit.waiting.clear();
+}
 const execution = new AsyncLocalStorage<{
   signal: AbortSignal;
   turn: DigestExecution;
+  promotion?: AbortSignal;
   catalogPublications?: Map<string, DigestPublicationReservation>;
   nativeReads?: Record<string, number>;
   headerRows?: { limit: number; rows: number }[];
   publishing?(): void;
+  catalog?: boolean;
+  admitted?(): void;
 }>();
 function wait<T>(readiness: Promise<T>): Promise<T> {
   return execution.getStore()?.turn.wait(readiness) ?? readiness;
@@ -85,7 +152,7 @@ const publicationOrder = new DigestPublicationOrder(
   () => scheduler?.reconsider(),
 );
 const publishedRevisions = new Map<string, number>();
-const nativeReadsGate = new DigestReadGate();
+const nativeReadsGate = new DigestReadGate(undefined, 1, { activity: 8 });
 const servingReads = new Map<
   number,
   { controller: AbortController; release?: () => void }
@@ -97,10 +164,16 @@ function releaseServing(id: number): void {
   value.controller.abort();
   value.release?.();
 }
-function nativeWait<T>(readiness: Promise<T>, join = false): Promise<T> {
-  nativeWaiting++;
+function nativeWait<T>(
+  readiness: Promise<T>,
+  join = false,
+  permitLane?: NativeReadLane,
+): Promise<T> {
+  if (permitLane) nativePermitsWaiting++;
+  else nativeWaiting++;
   readiness = readiness.finally(() => {
-    nativeWaiting--;
+    if (permitLane) nativePermitsWaiting--;
+    else nativeWaiting--;
   });
   const turn = execution.getStore()?.turn;
   return turn
@@ -108,6 +181,8 @@ function nativeWait<T>(readiness: Promise<T>, join = false): Promise<T> {
     : readiness;
 }
 let inventoryRevision = 0, inventoryComplete = 0;
+let observedDuringScan: Set<string> | undefined;
+let commitCoordinator: ReaderCommitCoordinator | undefined;
 let starting: Promise<void> | undefined;
 let batches: DigestBatch | undefined;
 let cachedReplay:
@@ -116,6 +191,26 @@ let cachedReplay:
 let wakeGeneration = 0;
 function post(value: FromWorker): void {
   globalThis.postMessage(value);
+}
+function requestTranscriptCoverage(
+  sessionID: string,
+  priority: "attention" | "background" = "background",
+): void {
+  const row = store!.summary([sessionID])[0];
+  if (row?.deleted_at) return;
+  if (row && !sink!.pending(sessionID)) return;
+  // The scheduled scan hydrates a cold row under the worker's own lifetime.
+  const identity = {
+    provider: sink!.identity,
+    sessionID,
+    directory: row?.directory,
+    updated: row?.time_updated ?? 0,
+    ...(priority === "attention" ? { backfill: "high" as const } : {}),
+  };
+  if (!scheduler!.promote(identity, priority)) {
+    scheduler!.enqueue(identity, priority);
+  }
+  kick();
 }
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.reject(signal.reason);
@@ -155,25 +250,31 @@ async function sendRaw(
   value: FromWorker,
   signal = execution.getStore()?.signal ?? lifetime.signal,
 ): Promise<void> {
-  while (credits < 1) {
+  const credit = value.t === "read.result" && value.replyCredit
+    ? replyCredit
+    : publicationCredit;
+  while (credit.available < 1) {
     signal.throwIfAborted();
     await wait(
       new Promise<void>((resolve, reject) => {
         const abort = () => {
-          waitingCredit.delete(ready);
+          credit.waiting.delete(ready);
           reject(signal.reason);
         };
         const ready = () => {
           signal.removeEventListener("abort", abort);
           resolve();
         };
-        waitingCredit.add(ready);
+        credit.waiting.add(ready);
         signal.addEventListener("abort", abort, { once: true });
       }),
     );
   }
   signal.throwIfAborted();
-  credits--;
+  credit.available--;
+  if (sink?.delivered && !(value.t === "catalog" && value.terminalInventory)) {
+    value = attachDeliveryReceipts(value, sink.delivered.bind(sink));
+  }
   post(value);
   // A completed publication is one bounded chunk, even when more credit is ready.
   await yieldChunk(signal);
@@ -183,12 +284,69 @@ async function publishRead<K extends keyof ProviderReadKinds>(
   message: { kind: K; input: ProviderReadKinds[K]["input"]; id: number },
   signal: AbortSignal,
 ): Promise<void> {
-  const reader = sink!.readers[message.kind], codec = readCodecs[message.kind];
-  if (!reader || !codec) throw new Error("Provider read not selected");
-  const value = await reader(message.input, signal);
+  const reader = legacyReaders[message.kind],
+    codec =
+      (message.kind === "reader.foreground"
+        ? readerReadCodec
+        : readCodecs[message.kind]) as ProviderReadCodec<K> | undefined;
+  const hosted = readerMembers.has(providerReadMember(message.kind));
+  if (!codec || message.kind !== "reader.foreground" && !hosted && !reader) {
+    throw new Error("Provider read not selected");
+  }
+  function legacy(input = message.input) {
+    if (!reader) throw new Error("Legacy provider read not selected");
+    return reader(input, signal);
+  }
+  const turn = execution.getStore()!.turn;
+  async function readMember(input: ReaderReadInput) {
+    if (!readerMembers.has(input.member) || !contractReader) {
+      return { served: false as const };
+    }
+    return await contractReader.read(input, signal, turn);
+  }
+  async function readProvider(input: ProviderReadKinds[K]["input"]) {
+    return hosted
+      ? await readProviderMember(
+        message.kind,
+        input,
+        async function read(request) {
+          const value = await contractReader!.read(request, signal, turn);
+          if (!value.served) {
+            throw new Error("Reader did not serve declared member");
+          }
+          return value.value;
+        },
+        () => legacy(input),
+      )
+      : await legacy(input);
+  }
+  const value = message.kind === "reader.foreground"
+    ? await readMember(message.input as ReaderReadInput)
+    : message.kind === "identity.batch" &&
+        (message.input as ProviderReadKinds["identity.batch"]["input"])
+          .persistedFirst
+    ? await persistedProjectIdentities(
+      db!.connection,
+      (message.input as ProviderReadKinds["identity.batch"]["input"]).ids,
+      policy.batch,
+      (missing) =>
+        readProvider(
+          {
+            ...(message.input as ProviderReadKinds["identity.batch"]["input"]),
+            ids: [...missing],
+            persistedFirst: false,
+          } as ProviderReadKinds[K]["input"],
+        ) as Promise<
+          ProviderReadKinds["identity.batch"]["result"]
+        >,
+    )
+    : await readProvider(message.input);
   signal.throwIfAborted();
   execution.getStore()?.publishing?.();
-  const chunks = codec.chunks(value, policy.publishrows)[Symbol.iterator]();
+  const chunks = codec.chunks(
+    value as ProviderReadKinds[K]["result"],
+    policy.publishrows,
+  )[Symbol.iterator]();
   let current = chunks.next(), part = 0;
   while (!current.done) {
     const next = chunks.next();
@@ -202,11 +360,21 @@ async function publishRead<K extends keyof ProviderReadKinds>(
         part: part++,
         last: !!next.done,
         value: current.value,
+        replyCredit: codec.replyCredit,
       } as FromWorker,
       signal,
     );
     current = next;
   }
+}
+
+function readTurnUsage(id: string, turnID: string, signal: AbortSignal) {
+  const turn = execution.getStore()!.turn;
+  return readProviderUsage(id, turnID, function read(input) {
+    return contractReader!.read(input, signal, turn);
+  }, function revision() {
+    return store!.summary([id])[0]?.revision ?? 0;
+  });
 }
 function publish(value: DigestPublication): Promise<void> {
   return publishAll([value]);
@@ -217,6 +385,10 @@ async function publishAll(
   values: readonly DigestPublication[],
 ): Promise<void> {
   for (const value of values) {
+    if (value.delta.deleted) {
+      progress?.remove(value.sessionID);
+      continue;
+    }
     progress?.update(
       value.sessionID,
       value.delta.summary.state === "ready",
@@ -308,10 +480,15 @@ async function publishAll(
 async function publishStored(
   sessionID: string,
   cached = false,
-  reserved = publicationOrder.reserve(sessionID, "background", true),
+  reserved?: DigestPublicationReservation,
 ): Promise<void> {
   const signal = execution.getStore()?.signal ?? lifetime.signal;
-  await reserved.run(signal, async () => {
+  const reservation = reserved ?? publicationOrder.reserve(
+    sessionID,
+    "background",
+    true,
+  );
+  await reservation.run(signal, async () => {
     for (;;) {
       signal.throwIfAborted();
       const row = store!.summary([sessionID])[0];
@@ -356,7 +533,16 @@ async function publishStored(
       }
       if (changed) continue;
       if (revision < (publishedRevisions.get(sessionID) ?? -1)) return;
-      for (const value of parts) await send(value, signal);
+      if (reserved) {
+        for (const value of parts) await send(value, signal);
+      } else {
+        // Earlier committed packets may still be buffered after their ordering
+        // reservation retires. Drain that prefix before sending replay directly.
+        await batches!.settle(signal);
+        // The batch drain is essential. Keep replay out of it so every credit
+        // wait resumes under this reservation's optional/donated eligibility.
+        for (const value of parts) await sendRaw(value, signal);
+      }
       publishedRevisions.set(sessionID, revision);
       return;
     }
@@ -412,19 +598,22 @@ async function admitCatalog(
         row,
       ) => [row.id, row]),
     );
+    const pending: SessionMetadata[] = [];
     for (const entry of chunk) {
+      observedDuringScan?.add(entry.id);
       const row = saved.get(entry.id);
-      progress?.row(
-        entry.id,
-        entry.directory,
-        row?.state === "ready",
-        row?.message_count ?? 0,
-      );
+      const isPending = row?.deleted_at === null && sink!.pending(entry.id);
+      const tracked = catalogRowProgress(row, isPending);
+      if (tracked) {
+        progress?.row(
+          entry.id,
+          entry.directory,
+          tracked.ready,
+          tracked.messages,
+        );
+      }
+      if (isPending) pending.push(entry);
     }
-    const pending = chunk.filter((entry) => {
-      const row = saved.get(entry.id);
-      return row && !row.deleted_at && sink!.pending(entry.id);
-    });
     if (options.invalidate) {
       db!.transaction(() => {
         for (const entry of pending) sink!.invalidate(entry.id, 0);
@@ -484,8 +673,8 @@ async function pump(): Promise<void> {
           active: scheduler!.executing,
           sliceMs: 0,
           nativeActive: nativeReadsGate.optionalActive,
-          publicationWaiting: waitingCredit.size,
-          heldCredits: Math.max(0, 1 - credits),
+          publicationWaiting: publicationCredit.waiting.size,
+          heldCredits: Math.max(0, 1 - publicationCredit.available),
           nativeReads: { ...nativeReads },
         });
       }
@@ -522,22 +711,37 @@ async function start(
       values: progress!.values(
         nativeUnavailable
           ? "native unavailable"
-          : waitingCredit.size
+          : publicationCredit.waiting.size
           ? "waiting for publication credit"
           : scheduler?.waitReason ??
-            (nativeWaiting ? "waiting for native data" : undefined),
+            (nativePermitsWaiting
+              ? nativePermitWait
+              : nativeWaiting
+              ? "waiting for native data"
+              : undefined),
       ),
     });
   }, 1000);
   try {
     const selected = selectDigestProvider(message.provider, message.native);
+    helperOnMessages = selected.helperOnMessages ?? false;
+    readerMembers = new Set(message.readerMembers ?? selected.readerMembers);
     readCodecs = selected.reads;
+    isolatedReads = selected.isolatedReads;
     const create = () =>
       selected.create(
         policy,
         {
-          sql: db!.connection,
-          transaction: (callback) => db!.transaction(callback),
+          sql: providerDb!.connection,
+          placements: db!.connection,
+          transaction: function transactReader(callback) {
+            return commitCoordinator!.transact(
+              callback,
+              function invalidateUncommitted(sessionID) {
+                sink!.invalidate(sessionID, 0);
+              },
+            );
+          },
           read: (id) => {
             const row = store!.summary([id])[0];
             const progress = store!.helpers([id])[0];
@@ -555,7 +759,7 @@ async function start(
             let after = "";
             while (true) {
               const rows = store!.catalog(
-                message.provider,
+                selected.key,
                 after,
                 policy.batch,
               );
@@ -564,8 +768,11 @@ async function start(
               after = rows.at(-1)!.id;
             }
           },
-          write: (metadata, delta, checkpoint) =>
-            write(store!, message.provider, metadata, delta, checkpoint),
+          write: (metadata, delta, checkpoint) => {
+            observedDuringScan?.add(metadata.id);
+            commitCoordinator?.recordWrite(metadata.id);
+            return write(store!, selected.key, metadata, delta, checkpoint);
+          },
           publish,
           publishAll,
           diagnostic: (sessionID, error) =>
@@ -580,6 +787,8 @@ async function start(
         },
         {
           wait,
+          records: readerStorage!.storage,
+          requestTranscript: requestTranscriptCoverage,
           listed: (entries, signal) =>
             admitCatalog(entries, signal, {
               invalidate: false,
@@ -589,30 +798,24 @@ async function start(
             scheduler!.prefetchList(input, (signal, turn) =>
               execution.run({ signal, turn }, () =>
                 read(signal))),
-          demanded: (entry) => {
-            const row = store!.summary([entry.id])[0];
-            if (row && sink!.pending(entry.id) && !row.deleted_at) {
-              const identity = {
-                provider: message.provider,
-                sessionID: entry.id,
-                directory: entry.directory,
-                updated: entry.timeUpdated,
-                backfill: "high" as const,
-              };
-              if (!scheduler!.promote(identity, "attention")) {
-                scheduler!.enqueue(identity, "attention");
-              }
-            }
-          },
           ioWait: nativeWait,
           retryable: sqliteBusy,
-          admission: (signal) =>
-            nativeReadsGate.acquire(
+          admission: async (signal, lane) => {
+            const context = execution.getStore();
+            const priority = context?.turn.priority;
+            const interactive = priority === "interactive";
+            const release = await nativeReadsGate.acquire(
               signal,
-              execution.getStore()?.turn.priority === "interactive",
+              isEssentialTurn(priority),
               () =>
                 scheduler!.interruptIO(signal),
-            ),
+              digestReadLane(lane, interactive, context?.catalog),
+              context?.promotion,
+              digestReadLane(lane, true, context?.catalog),
+            );
+            if (!signal.aborted) context?.admitted?.();
+            return release;
+          },
           work: (ms) => execution.getStore()?.turn.charge(ms),
         },
         message.diagnostics
@@ -629,19 +832,157 @@ async function start(
       );
     db = await sqliteRetry(
       () =>
-        new DigestDb(message.statePath, [
-          digestMigrations,
-          selected.migrations,
-        ], { busyms: 0 }),
+        new DigestDb(
+          message.statePath,
+          [digestMigrations],
+          digestWorkerDbOptions({
+            busyms: 0,
+            diagnostic: (text) =>
+              diagnosticsLog("info")(
+                "info",
+                message.instance === undefined
+                  ? text
+                  : `digest (${message.instance}): ${text}`,
+              ),
+          }),
+        ),
+      lifetime.signal,
+      policy,
+      wait,
+    );
+    providerDb = await sqliteRetry(
+      () =>
+        openProviderArea(message.statePath, selected.key, selected.migrations),
       lifetime.signal,
       policy,
       wait,
     );
     store = new DigestStore(db);
-    sink = create();
+    commitCoordinator = new ReaderCommitCoordinator(
+      db,
+      providerDb,
+      selected.key,
+    );
+    // A prior owner reported failed storage. Opening an existing database is a
+    // read, so do not publish healthy until this replacement commits a probe.
+    if (message.storageRecovery) {
+      db.probe();
+      providerDb.probe();
+    }
+    stopStorage = processStorage.listen((state) =>
+      post({ t: "storage", run: run!, id: 0, state })
+    );
+    post({ t: "storage", run: run!, id: 0, state: processStorage.status() });
+    readerStorage = await sqliteRetry(
+      () =>
+        openInstanceStorage(message.statePath, selected.key, {
+          busy: policy,
+          wait,
+        }),
+      lifetime.signal,
+      policy,
+      wait,
+    );
+    ({ sink, legacyReaders } = create());
     connection = message.connection ?? 0;
     sink.connection(connection);
+    commitCoordinator.reconcile(function reconcileUncommitted(sessionID) {
+      sink!.invalidate(sessionID, 0);
+    });
     const selectedSink = sink;
+    const dataDir = providerAreaPath(message.statePath, selected.key);
+    let discovered: SessionMetadata[] = [];
+    let readerDeliveries: ReaderDeliveries = {};
+    let completeInventory: ReadonlySet<string> | undefined;
+    let inventoryCut: Map<string, number> | undefined;
+    const reconcileRetained = !!selectedSink.readerInventory &&
+      store.catalog(selected.key, "", 1).length > 0;
+    let scanCursor: string | undefined;
+    let initialScan = !!message.managedReader &&
+      !!selectedSink.readerInitialScan;
+    let terminalsComplete = false;
+    let discoveryScan = false;
+    let readerWake = 0, readerDrained = 0;
+    let initialRetryAttempt = 0;
+    const maxInitialRetries = 3;
+    contractReader = new ReaderExecution(
+      resolveReader([{
+        name: selected.key,
+        createReader: selected.createReader(
+          selectedSink,
+          reconcileRetained,
+          initialScan,
+          () => readerInventoryLifetime !== undefined,
+        ),
+      }], message.provider),
+      message.native,
+      {
+        generation: message.generation ?? 1,
+        dataDir,
+        storage: readerStorage.storage,
+        log: ({ text }) => diagnosticsLog("info")("info", text),
+        report(input) {
+          const facts = input.sessions ?? [];
+          discovered = facts.map(sessionFactToMetadata);
+          if (readerInventoryLifetime) {
+            readerDeliveries = readerDeliveryPatch(facts);
+            for (const row of discovered) {
+              if (row.activity) delete row.activity.delivered;
+            }
+          }
+          if (
+            input.complete?.authority === "current" &&
+            input.complete.scope &&
+            typeof input.complete.scope === "object" &&
+            "kind" in input.complete.scope &&
+            input.complete.scope.kind === "terminals"
+          ) {
+            terminalsComplete = true;
+          }
+          completeInventory = currentInstanceInventory(input.complete);
+        },
+        sourceChanged() {
+          post({ t: "reader.changed", run: run!, id: 0 });
+        },
+      },
+    );
+    const captureInventoryCut = async function captureInventoryCut(
+      signal: AbortSignal,
+    ): Promise<Map<string, number>> {
+      const cut = new Map<string, number>();
+      let after = "";
+      for (;;) {
+        const rows = store!.catalog(selected.key, after, policy.batch);
+        if (!rows.length) return cut;
+        for (const row of rows) {
+          if (row.deleted_at === null) cut.set(row.id, row.revision);
+        }
+        after = rows.at(-1)!.id;
+        await yieldChunk(signal);
+      }
+    };
+    const commitCompleteInventory = async function commitCompleteInventory(
+      present: ReadonlySet<string>,
+      cut: Map<string, number>,
+      observed: ReadonlySet<string> | undefined,
+      signal: AbortSignal,
+    ): Promise<void> {
+      const ids = [...cut.keys()];
+      for (let offset = 0; offset < ids.length; offset += policy.batch) {
+        signal.throwIfAborted();
+        const missing = missingReaderSessions(
+          present,
+          cut,
+          store!.summary(ids.slice(offset, offset + policy.batch)),
+          observed,
+        );
+        if (missing.length) {
+          store!.markDeleted(missing, Date.now(), "provider");
+          for (const id of missing) await publishStored(id);
+        }
+        await yieldChunk(signal);
+      }
+    };
     scheduler = new DigestScheduler(policy, {
       // Reclaimable page cache is capacity, not pressure. Deno's `available`
       // estimates admission without swapping; `free` counts unused pages only.
@@ -650,20 +991,202 @@ async function start(
       wake: kick,
       discover: (signal, turn) =>
         execution.run({ signal, turn }, async () => {
-          progress?.enumerate();
-          const { entries, complete } = await selectedSink.discover(signal);
-          await admitCatalog(entries, signal, {
-            invalidate: false,
-            helpers: true,
-          });
-          if (complete) progress?.complete();
-          if (!entries.length && !complete) {
-            await wait(sleep(policy.retryms, signal));
+          if (initialScan || readerInventoryLifetime) return false;
+          discoveryScan = true;
+          try {
+            progress?.enumerate();
+            discovered = [];
+            completeInventory = undefined;
+            if (reconcileRetained && scanCursor === undefined) {
+              observedDuringScan = new Set();
+              inventoryCut = await captureInventoryCut(signal);
+            }
+            const { cursor, done: complete } = await contractReader!.scan(
+              { cursor: scanCursor, budget: { items: policy.batch } },
+              signal,
+              turn,
+            );
+            scanCursor = cursor;
+            if (completeInventory && inventoryCut) {
+              await commitCompleteInventory(
+                completeInventory,
+                inventoryCut,
+                observedDuringScan,
+                signal,
+              );
+              inventoryCut = undefined;
+              observedDuringScan = undefined;
+            }
+            const entries = discovered;
+            await admitCatalog(entries, signal, {
+              invalidate: false,
+              helpers: true,
+            });
+            if (complete) progress?.complete();
+            if (!entries.length && !complete) {
+              await wait(sleep(policy.retryms, signal));
+            }
+            return !complete;
+          } finally {
+            discoveryScan = false;
+            drainReaderInventory();
           }
-          return !complete;
         }),
     });
     scheduler.viewers(false);
+    const drainReaderInventory = function drainReaderInventory() {
+      if (
+        !message.managedReader || !readerReady || discoveryScan ||
+        readerInventoryLifetime ||
+        (!initialScan && readerWake === readerDrained)
+      ) return;
+      const owner = readerInventoryLifetime = new AbortController();
+      const signal = AbortSignal.any([lifetime.signal, owner.signal]);
+      const admitted = connection;
+      const wake = readerWake;
+      const startup = initialScan;
+      clearReaderInitialRetry();
+      let failed = false;
+      let scanDone = false;
+      void scheduler!.execute(
+        (signal, turn) =>
+          execution.run({ signal, turn }, async () => {
+            for (;;) {
+              signal.throwIfAborted();
+              if (connection !== admitted) return;
+              discovered = [];
+              readerDeliveries = {};
+              const page = await contractReader!.scan(
+                {
+                  cursor: scanCursor,
+                  budget: { items: Math.min(policy.batch, policy.publishrows) },
+                },
+                signal,
+                turn,
+              );
+              scanCursor = page.cursor;
+              signal.throwIfAborted();
+              if (connection !== admitted) return;
+              const deleted = new Set(
+                store!.summary(discovered.map(({ id }) => id))
+                  .filter((row) => row.deleted_at !== null).map(({ id }) => id),
+              );
+              const entries = discovered.filter(({ id }) => !deleted.has(id));
+              for (let at = 0; at < entries.length; at += policy.publishrows) {
+                if (connection !== admitted) return;
+                const chunk = entries.slice(at, at + policy.publishrows);
+                await send({
+                  t: "catalog",
+                  run: run!,
+                  id: 0,
+                  connection: admitted,
+                  entries: chunk,
+                  part: 0,
+                  last: true,
+                  authoritative: false,
+                  terminalInventory: true,
+                  readerDeliveries: Object.fromEntries(chunk.flatMap(({ id }) =>
+                    readerDeliveries[id] ? [[id, readerDeliveries[id]]] : []
+                  )),
+                }, signal);
+              }
+              if (!entries.length && !page.done) {
+                await yieldChunk(signal);
+              }
+              if (page.done) {
+                scanDone = true;
+                return;
+              }
+            }
+          }),
+        signal,
+        "attention",
+      ).catch(function initialScanFailed(error) {
+        failed = true;
+        if (!signal.aborted) {
+          post({
+            t: "error",
+            run: run!,
+            id: 0,
+            scope: "worker",
+            message: errorMessage(error),
+          });
+        }
+      }).finally(function managedScanSettled() {
+        if (readerInventoryLifetime === owner) {
+          readerInventoryLifetime = undefined;
+        }
+        const settlement = decideManagedInitialScanSettlement({
+          aborted: signal.aborted,
+          lifetimeAborted: lifetime.signal.aborted,
+          readerReady,
+          failed,
+          startup,
+          done: scanDone,
+          terminalsComplete,
+          retryAttempt: initialRetryAttempt,
+          maxRetries: maxInitialRetries,
+          retryMs: policy.retryms,
+          wakeAdvanced: readerWake !== wake,
+        });
+        if (!signal.aborted && !failed && !startup) readerDrained = wake;
+        if (settlement.kind === "complete") {
+          initialScan = false;
+          initialRetryAttempt = 0;
+          post({
+            t: "reader.initial.complete",
+            run: run!,
+            id: 0,
+            connection: admitted,
+          });
+          if (readerWake !== wake) drainReaderInventory();
+          scheduler?.discoveryChanged();
+        } else if (settlement.kind === "retry") {
+          initialRetryAttempt++;
+          clearReaderInitialRetry();
+          readerInitialRetryTimer = setTimeout(
+            function retryManagedInitialScan() {
+              readerInitialRetryTimer = undefined;
+              if (
+                readerReady && !lifetime.signal.aborted &&
+                connection === admitted
+              ) {
+                drainReaderInventory();
+              }
+            },
+            settlement.delayMs,
+          );
+        } else if (settlement.kind === "drain") {
+          drainReaderInventory();
+          if (!signal.aborted && !failed) scheduler?.discoveryChanged();
+        } else if (!signal.aborted && !failed) {
+          scheduler?.discoveryChanged();
+        }
+      });
+    };
+    startReaderInventory = function wakeReaderInventory(readyEdge = false) {
+      if (readyEdge && !initialScan) {
+        post({ t: "reader.initial.complete", run: run!, id: 0, connection });
+      }
+      if (selectedSink.readerDeliveryScan) readerWake++;
+      drainReaderInventory();
+    };
+    storageTimer = setInterval(() => {
+      if (
+        !processStorage.status().degraded || lifetime.signal.aborted ||
+        storageProbePending
+      ) return;
+      storageProbePending = true;
+      void scheduler!.execute(
+        () => Promise.resolve(processStorage.probe()),
+        lifetime.signal,
+        "interactive",
+      ).catch((error) => {
+        if (!isCancellation(error)) console.error("Storage recovery", error);
+      }).finally(() => {
+        storageProbePending = false;
+      });
+    }, policy.retryms);
     batches = new DigestBatch({
       rows: policy.publishrows,
       signal: lifetime.signal,
@@ -681,8 +1204,9 @@ async function start(
     scheduler.register({
       identity: sink.identity,
       catalog: (signal) => selectedSink.catalog(signal),
-      detail: (id, turnID, signal) => selectedSink.detail(id, turnID, signal),
-      close: () => selectedSink.close(),
+      detail: readTurnUsage,
+      close: () =>
+        contractReader!.close({ signal: new AbortController().signal }),
       step: (job, budget, signal, turn) =>
         execution.run(
           { signal, turn, nativeReads: {}, headerRows: [] },
@@ -811,8 +1335,16 @@ async function start(
     // Retained sessions are hydrated by key, never replayed as a startup catalog.
     post({ t: "accepted", run, id: message.id });
   } catch (error) {
+    clearInterval(storageTimer);
+    stopStorage?.();
     await scheduler?.stop();
-    sink?.close();
+    if (contractReader) {
+      await contractReader.close({ signal: new AbortController().signal });
+    } else sink?.close();
+    readerStorage?.close();
+    readerStorage = undefined;
+    providerDb?.close();
+    providerDb = undefined;
     db?.close();
     db = undefined;
     sink = undefined;
@@ -820,18 +1352,25 @@ async function start(
   }
 }
 async function stop(message: ToWorker): Promise<void> {
+  clearReaderInitialRetry();
+  clearInterval(storageTimer);
+  stopStorage?.();
   clearInterval(progressTimer);
   lifetime.abort();
   for (const id of servingReads.keys()) releaseServing(id);
   kick();
-  for (const ready of waitingCredit) ready();
-  waitingCredit.clear();
+  replenishCredit(publicationCredit, 0);
+  replenishCredit(replyCredit, 0);
   const closing = scheduler?.stop();
   await starting?.catch(() => {});
   await closing;
   await requests?.stop();
   await batches?.close();
   await loop;
+  readerStorage?.close();
+  readerStorage = undefined;
+  providerDb?.close();
+  providerDb = undefined;
   db?.close();
   db = undefined;
   post({ t: "stopped", run: message.run, id: message.id });
@@ -867,6 +1406,39 @@ function handle(message: ToWorker): void {
     return;
   }
   if (!requests || !scheduler || !sink) return;
+  if (message.t === "reader.ready") {
+    readerReady = true;
+    startReaderInventory?.(true);
+    return;
+  }
+  if (
+    message.t === "reader.disconnected" || message.t === "reader.connecting"
+  ) {
+    readerReady = false;
+    clearReaderInitialRetry();
+    readerInventoryLifetime?.abort();
+    if (message.t === "reader.connecting" && message.connection > connection) {
+      connection = message.connection;
+      sink.connection(connection);
+    }
+    return;
+  }
+  if (message.t === "reader.storage.changed") {
+    startReaderInventory?.();
+    return;
+  }
+  if (message.t === "projects.evidence") {
+    const task = requests.run(run!, message.id, async (signal, turn) => {
+      const evidence = await turn.join(
+        reconcileProjectEvidence(message.input, signal),
+      );
+      signal.throwIfAborted();
+      post({ t: "projects.evidence", run: run!, id: message.id, evidence });
+    }, "background");
+    observeTask(task, message);
+    kick();
+    return;
+  }
   if (message.t === "discovery.project") {
     sink.discoveryProject(message.directory, message.active);
     scheduler.discoveryChanged();
@@ -879,7 +1451,12 @@ function handle(message: ToWorker): void {
         release?: () => void;
       };
     servingReads.set(message.id, value);
-    void nativeReadsGate.acquire(controller.signal, true).then((release) => {
+    void nativeReadsGate.acquire(
+      controller.signal,
+      message.lane !== "background",
+      undefined,
+      message.lane,
+    ).then((release) => {
       if (controller.signal.aborted) {
         release();
         return;
@@ -893,6 +1470,10 @@ function handle(message: ToWorker): void {
     releaseServing(message.request);
     return;
   }
+  if (message.t === "read.promote") {
+    requests.promote(message.run, message.id);
+    return;
+  }
   if (message.t === "cancel" || message.t === "read.cancel") {
     if (message.t === "cancel") releaseServing(message.request);
     requests.cancel(
@@ -902,11 +1483,10 @@ function handle(message: ToWorker): void {
     kick();
     return;
   }
-  if (message.t === "credit") {
+  if (message.t === "credit" || message.t === "read.credit") {
     if (message.workms) scheduler.charge(message.workms);
-    credits += message.publications;
-    for (const ready of waitingCredit) ready();
-    waitingCredit.clear();
+    if (message.t === "read.credit") replenishCredit(replyCredit, 1);
+    else replenishCredit(publicationCredit, message.publications);
     return;
   }
   if (message.t === "scope") {
@@ -925,6 +1505,43 @@ function handle(message: ToWorker): void {
     scheduler.requested(message.elapsed);
     return;
   }
+  if (message.t === "transcript.coverage") {
+    const task = requests.run(
+      run!,
+      message.id,
+      (signal, turn) =>
+        execution.run({ signal, turn }, () =>
+          sqliteRetry(
+            async () => {
+              signal.throwIfAborted();
+              if (message.connection === connection) {
+                if (message.boundary) {
+                  await sink!.coverTranscript?.(
+                    message.sessionID,
+                    message.boundary,
+                    signal,
+                  );
+                  signal.throwIfAborted();
+                  if (message.connection !== connection) return;
+                }
+                requestTranscriptCoverage(
+                  message.sessionID,
+                  message.priority,
+                );
+              }
+            },
+            signal,
+            policy,
+            wait,
+          )),
+      message.priority,
+      true, // interruptible
+      true, // optional
+    );
+    observeTask(task, message);
+    kick();
+    return;
+  }
   if (message.t === "dirty") {
     const task = requests.run(
       run!,
@@ -940,6 +1557,8 @@ function handle(message: ToWorker): void {
               }
               db!.transaction(() => {
                 for (const dirty of message.sessions) {
+                  observedDuringScan?.add(dirty.sessionID);
+                  if (dirty.reason === "delivery") continue;
                   let row = store!.summary([dirty.sessionID])[0];
                   if (!row && dirty.metadata?.id === dirty.sessionID) {
                     write(store!, sink!.identity, dirty.metadata, {
@@ -949,13 +1568,16 @@ function handle(message: ToWorker): void {
                     });
                     row = store!.summary([dirty.sessionID])[0];
                   }
-                  if (
-                    dirty.reason === "helper" || dirty.reason === "helper-hint"
-                  ) {
+                  const helper = helperObservation(
+                    helperOnMessages,
+                    dirty.reason,
+                    row,
+                  );
+                  if (helper) {
                     if (
                       sink!.requestHelper(
                         dirty.sessionID,
-                        dirty.reason === "helper",
+                        helper === "changed",
                       )
                     ) {
                       const identity = {
@@ -967,16 +1589,20 @@ function handle(message: ToWorker): void {
                         interruptible: true,
                       };
                       if (
-                        dirty.reason !== "helper-hint" ||
+                        helper === "changed" ||
                         !scheduler!.promote(identity, "visible")
                       ) {
                         scheduler!.enqueue(
                           identity,
                           "visible",
-                          dirty.reason === "helper" ? dirty : undefined,
+                          helper === "changed" ? dirty : undefined,
                         );
                       }
                     }
+                  }
+                  if (
+                    dirty.reason === "helper" || dirty.reason === "helper-hint"
+                  ) {
                     if (!row) inventoryRevision++;
                     continue;
                   }
@@ -1016,6 +1642,13 @@ function handle(message: ToWorker): void {
                   );
                 }
               });
+              const delivery = message.sessions.filter((dirty) =>
+                dirty.reason === "delivery"
+              );
+              if (delivery.length && sink!.observeDelivery) {
+                for (const dirty of delivery) sink!.observeDelivery(dirty);
+                startReaderInventory?.();
+              }
               post({ t: "accepted", run: run!, id: message.id });
             },
             signal,
@@ -1028,12 +1661,25 @@ function handle(message: ToWorker): void {
     return;
   }
   let publishing = false;
+  let admitted = false;
+  function signalReadAdmission() {
+    if (admitted || message.t !== "read" || !message.reportAdmission) return;
+    admitted = true;
+    post({ t: "read.admitted", run: run!, id: message.id });
+  }
   const task = requests.run(
     run!,
     message.id,
-    (signal, turn) =>
+    (signal, turn, promotion) =>
       execution.run(
-        { signal, turn, publishing: () => publishing = true },
+        {
+          signal,
+          turn,
+          promotion,
+          publishing: () => publishing = true,
+          catalog: message.t === "read" && message.catalog,
+          admitted: signalReadAdmission,
+        },
         () =>
           sqliteRetry(
             async () => {
@@ -1086,9 +1732,10 @@ function handle(message: ToWorker): void {
                     entries = await sink!.hydrate(message.sessions, signal);
                   } catch (error) {
                     signal.throwIfAborted();
+                    const failure = hostedFailure(error);
                     if (
-                      !(error instanceof OperationFailure) ||
-                      error.outcome !== "unavailable" ||
+                      !(failure instanceof OperationFailure) ||
+                      failure.outcome !== "unavailable" ||
                       store!.summary(message.sessions).length !==
                         message.sessions.length
                     ) throw error;
@@ -1183,6 +1830,9 @@ function handle(message: ToWorker): void {
                     context.catalogPublications = undefined;
                   }
                   const entries = [];
+                  const discovered = new Set(
+                    result.entries.map(({ id }) => id),
+                  );
                   let catalogAfter = "";
                   while (true) {
                     current();
@@ -1193,12 +1843,17 @@ function handle(message: ToWorker): void {
                     );
                     if (!rows.length) break;
                     for (const row of rows) {
-                      progress?.row(
-                        row.id,
-                        row.directory,
-                        row.state === "ready",
-                        row.message_count ?? 0,
-                      );
+                      // Live discoveries get their enqueue decision in admitCatalog.
+                      if (discovered.has(row.id)) continue;
+                      const tracked = catalogRowProgress(row, false);
+                      if (tracked) {
+                        progress?.row(
+                          row.id,
+                          row.directory,
+                          tracked.ready,
+                          tracked.messages,
+                        );
+                      }
                     }
                     entries.push(...rows.map((row) => snapshot(row).metadata));
                     // This catalog supersedes cached replay, including unchanged
@@ -1249,27 +1904,33 @@ function handle(message: ToWorker): void {
                 } finally {
                   for (const reserved of changed.values()) reserved.release();
                 }
+              } else if (message.t === "retained.list") {
+                signal.throwIfAborted();
+                const items = store!.retainedPage(sink!.identity, message.input)
+                  .map((row) => snapshot(row).metadata);
+                post({ t: "retained.list", run: run!, id: message.id, items });
               } else if (message.t === "read") {
                 // The selected contribution owns its reader/codec; dispatch has no kind switch.
                 try {
                   await publishRead(message, signal);
                 } catch (error) {
                   signal.throwIfAborted();
+                  const failure = hostedFailure(error);
                   post({
                     t: "read.failure",
                     run: run!,
                     id: message.id,
-                    outcome: error instanceof OperationFailure &&
-                        error.outcome === "rejected"
+                    outcome: failure instanceof OperationFailure &&
+                        failure.outcome === "rejected"
                       ? "rejected"
                       : "unavailable",
-                    failure: preserveFailure(error, {
-                      code: error instanceof OperationFailure &&
-                          error.outcome !== "unknown"
-                        ? error.code
+                    failure: preserveFailure(failure, {
+                      code: failure instanceof OperationFailure &&
+                          failure.outcome !== "unknown"
+                        ? failure.code
                         : "native.unavailable",
-                      retry: error instanceof OperationFailure &&
-                          error.outcome === "rejected"
+                      retry: failure instanceof OperationFailure &&
+                          failure.outcome === "rejected"
                         ? "new-intent"
                         : "same-intent",
                       diagnosticID: crypto.randomUUID(),
@@ -1295,6 +1956,7 @@ function handle(message: ToWorker): void {
                       item.metadata,
                     );
                   }
+                  if (sink!.readerDeliveryScan) startReaderInventory?.();
                   await batches!.settle(signal);
                 }
                 post({ t: "accepted", run: run!, id: message.id });
@@ -1304,7 +1966,8 @@ function handle(message: ToWorker): void {
                   message.turns,
                   signal,
                   message.cutoff,
-                  message.boundary,
+                  undefined,
+                  message.foreground,
                 );
                 post({
                   t: "transcript",
@@ -1314,7 +1977,7 @@ function handle(message: ToWorker): void {
                   metadata,
                 });
               } else if (message.t === "detail") {
-                const detail = await sink!.detail(
+                const detail = await readTurnUsage(
                   message.sessionID,
                   message.turnID,
                   signal,
@@ -1362,14 +2025,13 @@ function handle(message: ToWorker): void {
             wait,
           ),
       ),
-    message.t === "catalog"
-      ? "attention"
-      : message.t === "read" && message.priority !== "user"
-      ? message.priority
-      : "interactive",
+    digestRequestPriority(message),
     message.t === "read",
-    message.t === "read" && message.optional === true,
+    // A read with its own native capacity does not borrow an idle batch slot.
+    message.t === "read" && message.optional === true &&
+      !isolatedReads?.has(message.kind),
     () => publishing,
+    message.t === "read" && message.promotable === true,
   );
   observeTask(task, message);
   kick();

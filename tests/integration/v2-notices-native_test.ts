@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
+import { hostedFixture } from "../support/hosted-registration.ts";
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { createTranscriptProjection } from "@otk/client";
 import {
   type NativeMessage,
-  OpencodeV2ServerAdapter,
+  registration,
 } from "@otk/harness-opencode-v2-server";
 import {
   type Message,
@@ -19,9 +21,18 @@ import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
 import { cfg } from "../support/config.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
+import { providerAreaPath } from "../../core/digest/provider-area.ts";
 import { nativeKind } from "../support/native.ts";
 import { waitFor } from "../support/opencode.ts";
 import { resources, tempDir, withResources } from "../support/resources.ts";
+
+/** Match the client page consumer: the baseline and its sealed replay are one read. */
+function pageMessages(page: Pick<MessagePage, "items" | "catchup">): Message[] {
+  const projection = createTranscriptProjection();
+  projection.reset(page.items);
+  for (const { event } of page.catchup) projection.apply(event);
+  return projection.messages();
+}
 
 async function observed(
   native: OpencodeV2Test,
@@ -33,17 +44,20 @@ async function observed(
     errors: unknown[] = [],
     connections: string[] = [],
     removed: string[] = [];
-  const adapter = new OpencodeV2ServerAdapter(
+  const adapter = hostedFixture(
+    registration,
     {
       serviceFile: native.serviceFile,
       harness: config.harness,
       messages: config.messages,
     },
+    {},
+    testPublication(config.messages),
     undefined,
     (e) => errors.push(e),
   );
+  if (storage) adapter.storage?.(storage);
   resources().defer("notice adapter", () => adapter.core.stop());
-  if (storage) adapter.storage(storage);
   await adapter.core.start({
     connection(state) {
       connections.push(state);
@@ -58,7 +72,7 @@ async function observed(
     content: (_id, op) => projection.apply(op),
   });
   adapter.core.subscriptions(id, 1);
-  projection.replace((await adapter.core.listMessages(id, {})).items);
+  projection.reset(pageMessages(await adapter.core.listMessages(id, {})));
   return { adapter, projection, errors, removed, connections };
 }
 function record(message: Message) {
@@ -94,7 +108,7 @@ Deno.test({
           formID: form.id,
         });
         await waitFor(
-          () => adapter.transcript.requests.get(target.id, form.id),
+          () => adapter.native.transcript.requests.get(target.id, form.id),
           (record) => !!record?.outcome,
         );
         requests.push(form.id);
@@ -102,11 +116,12 @@ Deno.test({
       await native.api.session.remove({ sessionID: a.nativeID });
       await waitFor(() => Promise.resolve(removed.includes(a.id)), Boolean);
       assertEquals(
-        await adapter.transcript.requests.get(a.id, requests[0]),
+        await adapter.native.transcript.requests.get(a.id, requests[0]),
         undefined,
       );
       assert(
-        (await adapter.transcript.requests.get(b.id, requests[1]))?.outcome,
+        (await adapter.native.transcript.requests.get(b.id, requests[1]))
+          ?.outcome,
       );
     }),
 });
@@ -242,6 +257,15 @@ Deno.test({
       );
     }),
 });
+async function connectNativeEventObserver(ws: WsClient): Promise<void> {
+  await ws.connect();
+  // These cases mutate OpenCode directly. D124's welcome does not establish
+  // its event subscription, and native settled forms have no replay inventory.
+  await ws.wait((frame) =>
+    frame.t === "harness" && frame.state === "connected"
+  );
+}
+
 Deno.test({
   name:
     "NT2R7 unviewed settled request follows existing native history on the newest page",
@@ -260,7 +284,7 @@ Deno.test({
       const app = await SidecarTest.start(native), ws = new WsClient(app.url);
       resources().defer("V2 unviewed request socket", () =>
         ws.close());
-      await ws.connect();
+      await connectNativeEventObserver(ws);
       const form = await native.api.session.form.create({
         sessionID: target.nativeID,
         title: "Newest unviewed request",
@@ -270,24 +294,10 @@ Deno.test({
         sessionID: target.nativeID,
         formID: form.id,
       });
-      // Inspect the plugin's stored identity through a read-only test connection.
-      // A WS crumb would itself acquire transcript demand and invalidate this case.
-      const stored = new DatabaseSync(`${native.root}/otk-${app.port}/otk.db`, {
-        readOnly: true,
-      });
-      resources().defer(
-        "V2 unviewed request observation",
-        () => stored.close(),
+      await waitFor(
+        () => Promise.resolve(storedRequest(app.statePath, target.id, form.id)),
+        settledRequest,
       );
-      await waitFor(() =>
-        stored.prepare(
-          "SELECT value FROM plugin_storage WHERE namespace=? AND key=?",
-        ).get(
-          "opencode-v2-server",
-          `requests/identity/${encodeURIComponent(target.id)}/${
-            encodeURIComponent(form.id)
-          }`,
-        ), (row) => !!row && settledRequest(JSON.parse(String(row.value))));
       const page = await ws.rpc<MessagePage>("session.messages", {
         sessionID: target.id,
       });
@@ -324,19 +334,24 @@ function settledRequest(
 ): boolean {
   return !!row?.outcome && !!row.position && row.position.basis !== "pending";
 }
-/** Read-only view of the plugin's own stored record; never transcript demand. */
-function storedRequest(file: string, sessionID: string, requestID: string) {
+/** Read OTK's instance records without opening a transcript or warming its reader. */
+function storedRequest(
+  statePath: string,
+  sessionID: string,
+  requestID: string,
+) {
+  const file = `${providerAreaPath(statePath, "opencode-v2-server")}/otk.db`;
   const db = new DatabaseSync(file, { readOnly: true });
   try {
     const row = db.prepare(
       "SELECT value FROM plugin_storage WHERE namespace=? AND key=?",
     ).get(
-      "opencode-v2-server",
+      "reader",
       `requests/identity/${encodeURIComponent(sessionID)}/${
         encodeURIComponent(requestID)
       }`,
     );
-    return row ? JSON.parse(String(row.value)) : undefined;
+    return row ? JSON.parse(JSON.parse(String(row.value))) : undefined;
   } finally {
     db.close();
   }
@@ -377,6 +392,8 @@ Deno.test({
         await turn(fake, native, target, `Prompt ${index}`);
       }
       let app = await SidecarTest.start(native, { state: { path: state } });
+      const watch = new WsClient(app.url);
+      await connectNativeEventObserver(watch);
       const forms: string[] = [];
       for (const title of ["First", "Second", "Third"]) {
         const form = await native.api.session.form.create({
@@ -403,12 +420,12 @@ Deno.test({
       await waitFor(
         () =>
           Promise.resolve(
-            forms.map((id) => storedRequest(state + "/otk.db", target.id, id)),
+            forms.map((id) => storedRequest(state, target.id, id)),
           ),
         (rows) => rows.every(settledRequest),
       );
       const positions = forms.map((id) =>
-        storedRequest(state + "/otk.db", target.id, id).position
+        storedRequest(state, target.id, id).position
       );
       // Delivery order is position order. Durable events without a message
       // (e.g. session updates) may separate them; native messages may not,
@@ -450,9 +467,10 @@ Deno.test({
         native = await OpencodeV2Test.start(fake),
         target = await native.createSession();
       await turn(fake, native, target, "Before OTK");
-      const app = await SidecarTest.start(native),
-        file = `${native.root}/otk-${app.port}/otk.db`;
+      const app = await SidecarTest.start(native);
       resources().defer("V2 request revert sidecar", () => app.stop());
+      const watch = new WsClient(app.url);
+      await connectNativeEventObserver(watch);
       const settle = async (title: string) => {
         const form = await native.api.session.form.create({
           sessionID: target.nativeID,
@@ -464,7 +482,8 @@ Deno.test({
           formID: form.id,
         });
         await waitFor(
-          () => Promise.resolve(storedRequest(file, target.id, form.id)),
+          () =>
+            Promise.resolve(storedRequest(app.statePath, target.id, form.id)),
           settledRequest,
         );
         return form.id;
@@ -485,7 +504,7 @@ Deno.test({
       assertEquals(before.at(-1), `request:${reverted}`);
       // The append proved the first settlement's exact native predecessor.
       assertEquals(
-        storedRequest(file, target.id, kept).position.basis,
+        storedRequest(app.statePath, target.id, kept).position.basis,
         "stream",
       );
       await native.stageRevert(target.id, appended.id, false);
@@ -498,7 +517,8 @@ Deno.test({
       assert(!staged.includes(`request:${reverted}`));
       await turn(fake, native, target, "After revert");
       await waitFor(
-        () => Promise.resolve(storedRequest(file, target.id, reverted)),
+        () =>
+          Promise.resolve(storedRequest(app.statePath, target.id, reverted)),
         (row) => row === undefined,
       );
       const after = order(await newest(app, target.id));
@@ -566,6 +586,76 @@ Deno.test({
       }
     }),
 });
+// Documented upstream limitation, not an OTK delivery acceptance condition.
+// ~/Documents/otk/notes/2026-12-04-opencode-human-first-issue.md
+Deno.test({
+  name:
+    "OpenCode 2.2.6 upstream limitation: synthetic turns can overtake admitted human Queue",
+  ignore: nativeKind !== "opencode-v2-server",
+  fn: () =>
+    withResources("V2 native queue starvation witness", async () => {
+      const fake = new FakeLlm();
+      const initial = "Initial reply for the upstream arbitration witness";
+      const A = "Queued human alpha from the upstream arbitration witness";
+      const B = "Queued human beta from the upstream arbitration witness";
+      const syntheticA = "Synthetic first at the native boundary";
+      const syntheticB = "Synthetic next at the native boundary";
+      const first = fake.queueHeld({
+        forPrompt: initial,
+        chunks: ["Initial reply"],
+      });
+      const second = fake.queueHeld({ chunks: ["First notification reply"] });
+      const third = fake.queueHeld({ chunks: ["Next notification reply"] });
+      const native = await OpencodeV2Test.start(fake);
+      const { id, nativeID: sessionID } = await native.createSession();
+      const api = native.api.session;
+      const markers = [initial, syntheticA, A, B, syntheticB];
+      function introductions() {
+        const seen = new Set<string>();
+        return fake.requests.filter((request) => request.stream === true)
+          .map((request) => {
+            const text = JSON.stringify(request.messages);
+            const added = markers.filter((marker) =>
+              !seen.has(marker) && text.includes(marker)
+            );
+            for (const marker of added) seen.add(marker);
+            return added;
+          }).filter((added) => added.length);
+      }
+      try {
+        await native.prompt(id, initial);
+        await waitFor(introductions, (rows) => rows.length === 1);
+        await api.synthetic({ sessionID, text: syntheticA });
+        const a = await api.prompt({ sessionID, text: A, delivery: "queue" });
+        const b = await api.prompt({ sessionID, text: B, delivery: "queue" });
+        assertEquals(
+          (await api.inbox.list({ sessionID })).filter((row) =>
+            row.type === "user"
+          ).map((row) => row.id),
+          [a.id, b.id],
+        );
+        first.release();
+        assertEquals(
+          await waitFor(introductions, (rows) => rows.length === 2),
+          [[initial], [syntheticA]],
+        );
+        await api.synthetic({ sessionID, text: syntheticB });
+        second.release();
+        assertEquals(
+          await waitFor(introductions, (rows) => rows.length === 3),
+          [[initial], [syntheticA], [syntheticB]],
+        );
+        third.release();
+        assertEquals(
+          await waitFor(introductions, (rows) => rows.length === 5),
+          [[initial], [syntheticA], [syntheticB], [A], [B]],
+        );
+      } finally {
+        fake.releaseAll();
+      }
+    }),
+});
+
 async function nativeRows(
   native: OpencodeV2Test,
   sessionID: string,
@@ -841,16 +931,42 @@ Deno.test({
           native,
           target.id,
         );
+      // Hold after both native and retained history are in the baseline, but
+      // before replay is sealed. Holding the native read alone still lets the
+      // retained read pick up the failed child's notice as a baseline row.
+      const reader = adapter.native.transcript.reader;
+      const readInbox = reader.inbox;
+      const captured = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let hold = true;
+      reader.inbox = async (...args) => {
+        const result = await readInbox.apply(reader, args);
+        if (hold && args[0] === target.id) {
+          hold = false;
+          captured.resolve();
+          await release.promise;
+        }
+        return result;
+      };
+      resources().defer("release overlapping notice page", () => {
+        release.resolve();
+        reader.inbox = readInbox;
+      });
+      const overlapping = adapter.core.listMessages(target.id, {});
+      await captured.promise;
       await native.prompt(target.id, "Delegate, then report result");
+      // WP2: preserve both facts without joining the entity into the title.
+      const failed = (m: Message) => {
+        const p = record(m);
+        return p?.kind === "external" && p.activity?.title === "failed" &&
+          p.activity.entity?.label === "Explore";
+      };
+      const parentFailed = (m: Message) =>
+        m.role === "assistant" &&
+        !!m.error?.message.includes("The usage limit has been reached");
       const rows = await waitFor(() => projection.messages(), (rows) =>
-        rows.some((m) => {
-          const p = record(m);
-          return p?.kind === "external" &&
-            p.activity?.title === "Explore failed";
-        }), 30000);
-      const notice = rows.map(record).find((p) =>
-        p?.kind === "external" && p.activity?.title === "Explore failed"
-      );
+        rows.some(failed) && rows.some(parentFailed));
+      const notice = record(rows.find(failed)!);
       assert(notice?.kind === "external" && notice.activity?.tone === "error");
       assert(notice.activity.child?.sessionID);
       assert(
@@ -858,14 +974,20 @@ Deno.test({
           "The usage limit has been reached",
         ),
       );
-      const snapshot = await adapter.core.listMessages(target.id, {});
-      assert(snapshot.items.some((m) =>
-        m.role === "assistant" &&
-        m.error?.message.includes("The usage limit has been reached")
-      ));
-      assert(snapshot.items.some((m) =>
-        JSON.stringify(record(m) ?? {}).includes("Explore failed")
-      ));
+      release.resolve();
+      const concurrent = await overlapping;
+      assert(
+        !concurrent.items.some(failed),
+        "the notice must exercise sealed replay",
+      );
+      const replayed = pageMessages(concurrent);
+      assert(replayed.some(failed));
+      assert(replayed.some(parentFailed));
+      const snapshot = pageMessages(
+        await adapter.core.listMessages(target.id, {}),
+      );
+      assert(snapshot.some(parentFailed));
+      assert(snapshot.some(failed));
       native.proxy.freeze();
       try {
         native.proxy.disconnect();
@@ -873,9 +995,7 @@ Deno.test({
           Promise.resolve(connections.at(-1)), (state) =>
           state === "reconnecting");
         assert(
-          projection.messages().some((m) =>
-            JSON.stringify(record(m) ?? {}).includes("Explore failed")
-          ),
+          projection.messages().some(failed),
           "the retained notice survives the disconnected generation",
         );
       } finally {
@@ -887,9 +1007,9 @@ Deno.test({
         states.filter((state) =>
             state === "connected"
           ).length >= 2);
-      const after = await adapter.core.listMessages(target.id, {});
-      assert(after.items.some((m) =>
-        JSON.stringify(record(m) ?? {}).includes("Explore failed")
-      ));
+      const after = pageMessages(
+        await adapter.core.listMessages(target.id, {}),
+      );
+      assert(after.some(failed));
     }),
 });

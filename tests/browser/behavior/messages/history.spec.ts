@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { Page } from "@playwright/test";
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession } from "../../fixtures/wire.ts";
 import { randomUUID } from "node:crypto";
 import type { Json } from "../../../support/fixture-control.ts";
 import { readFile } from "node:fs/promises";
 import { wire } from "../../fixtures/wire.ts";
-import { openWorkLogs, prompt, toolScript } from "../../pages/transcript.ts";
+import {
+  prompt,
+  revealTool,
+  sessionStatus,
+  toolScript,
+} from "../../pages/transcript.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 
 test(
@@ -87,7 +93,7 @@ test(
       : '[data-native-record="opencode-v1/compaction"]';
     await expect(transcript.locator(compaction)).toBeVisible();
     await expect(transcript.locator(compaction)).toContainText(
-      v2 ? /compact/i : "Session compaction",
+      v2 ? /compact/i : "Compacting context",
     );
     await expect(transcript.locator(`.otk-user-bubble ${compaction}`))
       .toHaveCount(0);
@@ -108,8 +114,19 @@ test("messages.revert-files-counted-strip-reload", {
     lease: state.lease.lease,
     files: { "revert.txt": "before\n" },
   });
+  const v2 = state.controller.info!.version.startsWith("2."),
+    controls = ["agent-switched", "model-switched"].map((type) => ({
+      id: "msg_" + randomUUID().replaceAll("-", ""),
+      type,
+      ...(type === "agent-switched"
+        ? { agent: "build" }
+        : { model: { providerID: "fake", id: "scripted" } }),
+    }));
   const session = await state.native<{ id: string }>("/session", "POST", {
     title: "Revert rendering",
+    // The contract preserves two pre-prompt native controls. Seed those exact
+    // records instead of assuming Send must switch already-applied defaults.
+    ...(v2 ? { messages: controls } : {}),
   });
   const frames = await wire(page);
   await openSession(state, page, session.id);
@@ -119,13 +136,10 @@ test("messages.revert-files-counted-strip-reload", {
     newString: "after",
   }, "Finished edit.");
   await prompt(page, "Run edit");
-  await openWorkLogs(page);
+  await revealTool(page, "[data-tool=edit][data-tool-status=completed]");
   await expect(page.locator("[data-tool=edit][data-tool-status=completed]"))
     .toHaveCount(1);
-  await expect(page.locator(`[data-session="${session.id}"]`)).toHaveAttribute(
-    "data-status",
-    "idle",
-  );
+  await sessionStatus(page, session.id, "idle");
   expect(await readFile(state.directory + "/revert.txt", "utf8")).toBe(
     "after\n",
   );
@@ -145,19 +159,19 @@ test("messages.revert-files-counted-strip-reload", {
   await expect.poll(() =>
     frames.received.some((frame) => {
       const event = frame.event as
-        | { op?: string; messageCount?: number }
+        | { op?: string; boundaryID?: string }
         | undefined;
       const page = frame.outcome as {
         ok?: boolean;
-        result?: { session?: { revert?: { messageCount: number } } };
+        result?: { session?: { revert?: { boundaryID: string } } };
       } | undefined;
       return frame.t === "content" && event?.op === "session.revert" &&
-          event.messageCount === 1 ||
-        page?.ok === true && page.result?.session?.revert?.messageCount === 1;
+          event.boundaryID === user ||
+        page?.ok === true && page.result?.session?.revert?.boundaryID === user;
     })
   ).toBe(true);
-  await expect(page.locator(".otk-rolled-back-strip")).toContainText(
-    "1 prompt rolled back",
+  await expect(page.locator(".otk-revert-group")).toContainText(
+    "Reverted from",
   );
   // Decisions 1/20 preserve pre-prompt native controls; revert removes real prompts/replies.
   const reverted = async () => {
@@ -166,28 +180,193 @@ test("messages.revert-files-counted-strip-reload", {
         "[data-message][data-role=user], [data-message][data-role=assistant]",
       ),
     ).toHaveCount(0);
-    if (state.controller.info!.version.startsWith("2.")) {
+    if (v2) {
       await expect(page.locator("[data-message][data-role=context]"))
         .toHaveCount(2);
-      for (const kind of ["agent-switched", "model-switched"]) {
-        await expect(page.locator(`[data-native-record="opencode-v2/${kind}"]`))
-          .toBeVisible();
+      for (const control of controls) {
+        await expect(page.locator(`[data-message="${control.id}"]`))
+          .toContainText(
+            control.type === "agent-switched" ? "build" : "scripted",
+          );
+        await expect(
+          page.locator(`[data-native-record="opencode-v2/${control.type}"]`),
+        ).toBeVisible();
       }
     } else await expect(page.locator("[data-message]")).toHaveCount(0);
   };
   await reverted();
-  await page.locator(".otk-rollback-disclosure").click();
-  await expect(page.locator(".otk-rollback-details")).toContainText(
+  await page.locator(".otk-revert-group .otk-record-group-toggle").click();
+  await expect(page.locator(".otk-revert-records")).toContainText(
     "revert.txt",
   );
   expect(await readFile(state.directory + "/revert.txt", "utf8")).toBe(
     "before\n",
   );
   await page.reload();
-  await expect(page.locator(".otk-rolled-back-strip")).toContainText(
-    "1 prompt rolled back",
+  await expect(page.locator(".otk-revert-group")).toHaveAttribute(
+    "data-boundary",
+    user,
   );
   await reverted();
+});
+
+function stagedRevertDiagnostics(page: Page) {
+  const errors: string[] = [];
+  page.on("request", (request) => {
+    if (
+      new URL(request.url()).pathname === "/api/operation-diagnostic" &&
+      request.headers()["x-otk-operation"] === "Revealing-the-staged-revert"
+    ) errors.push(request.headers()["x-otk-diagnostic-cause"] ?? "");
+  });
+  return errors;
+}
+
+async function sessionWithPrompt(
+  state: import("../../fixtures/test-state.ts").TestState,
+  title: string,
+  text: string,
+) {
+  return await state.native<{ id: string }>("/session", "POST", {
+    title,
+    messages: [{ parts: [{ type: "text", text }] }],
+  });
+}
+
+test("messages.staged-revert-reveals-and-stays-with-its-session", {
+  tag: ["@messages", "@revert"],
+}, async ({ state, page }) => {
+  const sourceText = "Session A's rollback boundary";
+  const destinationText = "Session B's live prompt";
+  const source = await sessionWithPrompt(
+    state,
+    "Session A with staged revert",
+    sourceText,
+  );
+  const destination = await sessionWithPrompt(
+    state,
+    "Session B without staged revert",
+    destinationText,
+  );
+  const errors = stagedRevertDiagnostics(page);
+  await openSession(state, page, destination.id);
+  const transcript = page.getByRole("region", {
+    name: "Transcript",
+    exact: true,
+  });
+  await expect(transcript).toContainText(destinationText);
+  await openSession(state, page, source.id);
+  await expect(transcript).toContainText(sourceText);
+  const messages = await state.native<{ info: { id: string; role: string } }[]>(
+    `/session/${source.id}/message`,
+  );
+  const boundary = messages.find(({ info }) => info.role === "user")!.info.id;
+  await state.product("session.revert", {
+    sessionID: source.id,
+    messageID: boundary,
+  });
+  const group = transcript.locator(".otk-revert-group");
+  await expect(group).toHaveAttribute("data-boundary", boundary);
+  await expect(group).toBeInViewport();
+  expect(errors).toEqual([]);
+
+  const witness = await page.evaluateHandle(({ boundary, destination }) => {
+    const leaks: string[] = [];
+    const selector = '[aria-label="Transcript"]';
+    const source = document.querySelector(selector);
+    new MutationObserver(() => {
+      if (!location.hash.endsWith(`/${destination}`)) return;
+      for (const pane of Array.from(document.querySelectorAll(selector))) {
+        if (
+          pane !== source &&
+          pane.querySelector(
+            `.otk-revert-group[data-boundary="${CSS.escape(boundary)}"]`,
+          )
+        ) leaks.push(boundary);
+      }
+    }).observe(document, { childList: true, subtree: true });
+    return leaks;
+  }, { boundary, destination: destination.id });
+  await openSession(state, page, destination.id);
+  await expect(transcript).toContainText(destinationText);
+  await expect(group).toHaveCount(0);
+  await openSession(state, page, source.id);
+  await expect(group).toHaveAttribute("data-boundary", boundary);
+  expect(await witness.jsonValue()).toEqual([]);
+  expect(errors).toEqual([]);
+  await expect(page.getByText(/Revealing the staged revert.*failed/i))
+    .toHaveCount(0);
+});
+
+test("messages.clearing-a-staged-revert-retires-its-pending-reveal", {
+  tag: ["@messages", "@revert"],
+}, async ({ state, page }) => {
+  const text = "Return this message before the reveal settles";
+  const session = await sessionWithPrompt(
+    state,
+    "Clear a staged revert before viewport settlement",
+    text,
+  );
+  const errors = stagedRevertDiagnostics(page);
+  await openSession(state, page, session.id);
+  const transcript = page.getByRole("region", {
+    name: "Transcript",
+    exact: true,
+  });
+  await expect(transcript).toContainText(text);
+  const messages = await state.native<{ info: { id: string; role: string } }[]>(
+    `/session/${session.id}/message`,
+  );
+  const boundary = messages.find(({ info }) => info.role === "user")!.info.id;
+  const paint = await page.evaluateHandle(() => {
+    const request = globalThis.requestAnimationFrame.bind(globalThis);
+    const cancel = globalThis.cancelAnimationFrame.bind(globalThis);
+    const held = new Map<number, FrameRequestCallback>();
+    let id = 0;
+    globalThis.requestAnimationFrame = (callback) => {
+      held.set(--id, callback);
+      return id;
+    };
+    globalThis.cancelAnimationFrame = (id) => {
+      if (id < 0) held.delete(id);
+      else cancel(id);
+    };
+    return {
+      pending: () => held.size,
+      release() {
+        globalThis.requestAnimationFrame = request;
+        globalThis.cancelAnimationFrame = cancel;
+        return new Promise<void>((resolve) => {
+          request((time) => {
+            for (const callback of held.values()) callback(time);
+            request(() => resolve());
+          });
+        });
+      },
+    };
+  });
+  const group = transcript.locator(".otk-revert-group");
+  try {
+    await state.product("session.revert", {
+      sessionID: session.id,
+      messageID: boundary,
+    });
+    await expect.poll(() =>
+      group.getAttribute("data-boundary", { timeout: 1000 })
+    ).toBe(boundary);
+    expect(await paint.evaluate((gate) => gate.pending())).toBeGreaterThan(0);
+    const restore = group.getByRole("button", {
+      name: "Restore conversation",
+      exact: true,
+    });
+    await restore.dispatchEvent("click");
+    await expect.poll(() => group.count()).toBe(0);
+  } finally {
+    await paint.evaluate((gate) => gate.release());
+  }
+  await expect(transcript).toContainText(text);
+  expect(errors).toEqual([]);
+  await expect(page.getByText(/Revealing the staged revert.*failed/i))
+    .toHaveCount(0);
 });
 
 isolatedTest.describe("configured message details", () => {
@@ -213,16 +392,26 @@ isolatedTest.describe("configured message details", () => {
       .toBeAttached();
     await prompt(page, "Queued prompt");
     await expect(page.locator(".otk-queued")).toBeVisible();
-    const agent = page.locator(".otk-message-agent");
+    const agent = page.locator(".otk-reply-start .otk-entity-pill");
     // Streaming can move the footer away from a stationary pointer. Keyboard
     // focus retains the same reveal state independently of that layout change.
     await agent.focus();
     await page.keyboard.press("Tab");
     await page.keyboard.press("Shift+Tab");
     await expect(agent).toBeFocused();
+    // 2.105 WP6 moves the chip into muted footer metadata, but the shared
+    // EntityPill keeps the regular foreground when it has keyboard focus.
+    const foreground = await agent.evaluate((el) => {
+      const probe = document.createElement("span");
+      probe.style.color = "var(--otk-fg)";
+      el.append(probe);
+      const color = getComputedStyle(probe).color;
+      probe.remove();
+      return color;
+    });
     await expect(agent).toHaveCSS(
       "color",
-      "rgb(107, 172, 255)",
+      foreground,
     );
     await expect(page.locator("[data-role=user]").first()).toHaveCSS(
       "border-left-width",
@@ -236,18 +425,23 @@ isolatedTest.describe("configured message details", () => {
     );
     await expect(page.locator(".otk-queued")).toHaveCount(0);
     await expect.poll(() =>
-      page.locator(".otk-message-footer").evaluateAll((footers) =>
+      page.locator("[data-role=assistant] .otk-message-footer").evaluateAll((
+        footers,
+      ) =>
         footers.length > 0 &&
-        footers.every((footer) =>
-          footer.textContent!.includes("build") &&
-          /\ds/.test(footer.textContent!)
-        )
+        footers.every((footer) => /\ds/.test(footer.textContent!))
       )
     ).toBe(true);
-    const footers = await page.locator(".otk-message-footer").allTextContents();
+    const footers = await page.locator(
+      "[data-role=assistant] .otk-message-footer",
+    ).allTextContents();
     expect(
-      footers.every((footer) => footer.includes("build") && /\ds/.test(footer)),
+      footers.every((footer) => /\ds/.test(footer)),
     ).toBe(true);
+    await expect(page.locator(".otk-reply-start .otk-entity-pill")).toHaveText([
+      "build",
+      "build",
+    ]);
     await expect(
       page.locator(".otk-messages p").filter({ hasText: /^(step|unknown)$/ }),
     ).toHaveCount(0);

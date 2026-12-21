@@ -338,3 +338,141 @@ writes, reflective/object-assignment writes, and implicit scrolling in
 transcript/window consumers. Native and browser geometry cases separately prove
 bottom source plus footer visibility, one-pixel anchored prepends and measured
 Timeline focus.
+
+### Work presentation ownership (wl-6)
+
+The UI convention suite checks W1-W4 against production source and aliased
+reject fixtures. Only the shell constructs the Work choice store/model (W1);
+views bind projected timing, run and footer facts (W2). Work tool menu targets
+carry the resolved placement, and the retired transcript Work fold must not
+return (W3). Work uses CSS sizing tokens and the existing SVG artwork scale, not
+new fixed dimensions or text-width ports (W4).
+
+## State ownership
+
+`state-lint.ts` is shared by the G0 architecture tier and the offline
+staged-tree hook. It walks production JS/TS in `packages/ui` and `web/src`,
+including plain feature helpers and their direct re-exports. Tests, declaration
+files and generated/vendor artifacts are not view consumers. The checked-in
+`mode` is `report` for rollout: findings are not exemptions or a saved baseline.
+Parse and inventory failures and
+S8/S9/S11/S12/S13/S14/S15/S16/S17/S18/S19/S20/S21 findings are errors in both
+modes.
+
+The seven checks cover copied domain state, raw evidence, event-driven mutation,
+duplicated semantic derivation, unmanaged layout, unmanaged browser lifetimes,
+and imperative notices. Local interaction state and pure visual projections are
+valid. A method name, type assertion or dead arm is not proof of ownership. An
+allowed browser capability is constrained to its file, named effect and
+operation, with cleanup evidence for lifetime effects. D54 native-dialog checks
+still belong to the existing browser graph, including client dependencies. These
+checks cannot establish dynamic equivalence or prove an owner's verdict is
+correct. Add paired fixtures for each protected sink and owner port.
+
+S8 protects the notification boundary: operation reports and exception copy do
+not flow into JSX, attributes or DOM writes. Publish at the operation owner and
+use the shell's one toast host; native records, input validation and neutral
+availability remain separate. A type cast or a `placement` prop does not confer
+ownership. Provider list, sign-in and account error fields retain operation
+provenance even when forwarded as generic feedback through local selectors. The
+provider Retry control keeps ActionButton's default operation reporting; it
+cannot install an `onFeedback` override. The staged-tree fixture exercises both
+accepted and rejected bytes.
+
+S9 (`no-hand-rolled-disclosure`) reserves the fold trigger, box glyph and
+expansion markup for `Disclosure`, and native popup settlement for `Popover`.
+Fold consumers bind kind and identity at the client registry; panes and
+terminals read their existing owners and forward intent. The scanner follows
+local aliases, spreads, handlers and re-exports to the rendered sink. It rejects
+a reversible local write driving the same region even without ARIA. Tab and
+scrollbar relationships and the search combobox's bound Popover publication are
+not alternative fold triggers. The stage fixture covers bad bytes in a new and a
+renamed file and confirms clean staged bytes are used despite unstaged edits.
+
+S11 (`no-editable-placeholder-content`, D85) keeps placeholder markup and
+authored hint text out of `contenteditable` subtrees, including non-editable
+descendants. Use the shared `EditorPlaceholder` sibling projection of the editor
+owner's empty fact and provide the textbox's accessible hint as
+`aria-describedby`. Native fields use their built-in `placeholder` attribute
+without copying the hint into `value` or children.
+
+S12 (`no-split-collection-summary`, D85) checks paired collection props,
+count/badge siblings and row-bearing publications in the UI, client, protocol
+and core. Derive the summary from the same rows or borrow both from one
+published snapshot. A full count can accompany its paged rows in that snapshot;
+another selector, query or scope is not the same snapshot. This lexical check
+follows immutable aliases and local accessors. The fixtures include the old
+Discovered tab's independent directory count and empty session membership.
+
+S16 (`resource-admission-needs-value`) blocks in both modes. Directory and
+standalone catalog producers must use tagged state, not independent availability
+flags. Composer picker and command sinks consume admitted choices, not a header,
+capability flag or raw cached rows. The reject fixtures cover both producer
+paths and an aliased picker bypass. Runtime tests cover scoped replacement and
+actual first paint.
+
+S13 (`no-unbound-visual`) blocks in both modes. Reachability rails, connection
+lamps, the Work extent, composer links and boundary detail affordances need
+their publication on every rendered branch. The reachability inset must directly
+contain its fact-bound rail: an optional child cannot justify a painted wrapper.
+Mount the inset with the reachability fact, not with optional slots for every
+kind. A literal paint state, cast or `idle` fallback is not a fact. Keep paired
+fixtures for a guarded fact and its missing-input mutant; the staged check also
+exercises import aliases. The takeover arrival rail and its shared header
+require the published attention request. The sweep tracks request identity; its
+colour and the resting line reuse existing theme tokens by request kind, not
+work state. The rail does not change the session lamp's entity state.
+
+Pending exceptions (no file or component ignore):
+
+- 2.197 `paneHeroRestField2197`: `PaneHero.tsx` / `PaneHero`,
+  `<DotSignal moving={props.signal === "loading"} field />`.
+- 2.198 `workTimeBar2198`: `WorkRunList.tsx` / `WorkRow`,
+  `<WorkTimeBar extent={timing()?.extent} />`.
+
+S14 (`stable-interaction-row-slots`, D85) blocks in both modes. The composer
+mounts its fitted settings/tools subgrid and trailing Steer and Send wrappers
+unconditionally. The scanner checks the JSX and actual styles, including
+conditional selectors, against their explicit one-row placement. The shared
+OverflowRow must fit the first two tracks as a single line. Conditional content
+inside a reservation is allowed; replacing or hiding the slot is not. The
+composer takeover header also reserves its destination and live-work tracks in
+one row. Its pane-width rules may give live work more room or drop the
+decorative connector, but neither track can disappear or wrap.
+
+S15 (`owned-help-admission`, D85) blocks in both modes. The sole native Popover
+opening edge synchronously calls the layer owner before it can paint. Only
+TooltipHost mounts manual action help; previews remain ordinary Popover
+consumers. Native surface ownership is also checked by S9. Browser contracts
+verify actual layer order and the restoration of help on fresh intent.
+
+S22 (`shared-horizontal-selection-paint`, D85) blocks component CSS that paints
+selected, pressed or on states outside the shared selection primitive. Existing
+vertical composites retain their distinct row/icon paint.
+
+S19 (`bind-owner-verdict`, D85) blocks in both modes. Task chrome binds each
+crumb title, lamp and dependency menu to the owner's verdict for that row. The
+Steer slot binds visibility, availability and copy from one session delivery
+verdict. Session diagnostics and neutral retry readouts bind their
+owner-assigned placements; views do not classify event provenance or deduplicate
+operation failures.
+
+S20 (`status-copy-has-subject`, D85) blocks in both modes. Readiness publishes
+its own subject and copy. Do not case-convert or strip tokens from action labels
+in status or help sinks. Explicit text, the choice value, and the live shortcut
+binding have separate roles.
+
+See [Developer testing](../../docs/testing.md#install-the-state-ownership-hook)
+for the repo-local installer and report command.
+
+S21 (`no-silent-action-refusal`, D85/D97) blocks in both modes. At the shell's
+session and server release boundary, refusals must go through the owner's
+visible feedback or forward an already reported release result. Browser tests
+separately prove the local effect, the visible reason and retained input.
+
+### Transcript boundaries
+
+B1: Producer `layout: "boundary"` facts are classified only by the client owner.
+B2: Boundary consumers render the public phase, not their own native
+classifications. B3: Boundaries and rails use in-flow alignment; only the rail
+light translates. B4: Dotted-trail masks belong to `DotRail.css`.

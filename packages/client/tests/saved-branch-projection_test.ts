@@ -44,7 +44,7 @@ function branch(summary?: Derived<UsageSummary>): SavedBranch {
     created: 1,
     bytes: 1,
     pending: false,
-    replaced: true,
+    committedAt: 11,
     session: {
       id: "s",
       title: "Saved",
@@ -66,6 +66,16 @@ function branch(summary?: Derived<UsageSummary>): SavedBranch {
     drafts: [],
   };
 }
+const agentSummary = {
+  leading: {
+    agent: "build",
+    messageID: "a",
+    model: message.model,
+    turnID: "p",
+  },
+  additional: [],
+};
+
 Deno.test("saved projection admits no live activity or unresolved metadata and never invents terminal evidence", () => {
   for (
     const summary of [undefined, { state: "pending" }, {
@@ -78,6 +88,7 @@ Deno.test("saved projection admits no live activity or unresolved metadata and n
       streaming: false,
       progress: false,
       facts: [],
+      agentSummary,
     });
     assertEquals(JSON.stringify(saved), before);
     assertEquals(result.repliesByID["reply:p"].message.time, { created: 1 });
@@ -85,7 +96,7 @@ Deno.test("saved projection admits no live activity or unresolved metadata and n
   assertEquals(messagePresentation(message).streaming, true);
   assertEquals(messagePresentation(message).time, {
     timing: undefined,
-    fallback: "streaming",
+    fallback: "counting...",
   });
 });
 Deno.test("saved projection retains only known captured facts, including zero and partial usage", () => {
@@ -96,9 +107,13 @@ Deno.test("saved projection retains only known captured facts, including zero an
     streaming: false,
     progress: false,
     time: { timing: value.timing },
-    facts: ["1 model call", "5 tokens", "$0.00"],
+    facts: ["1 model call", { display: "5", label: "5 tokens" }, "$0.00"],
+    agentSummary,
   });
-  assertEquals(project(value, false).facts, ["1 model call", "5 tokens"]);
+  assertEquals(project(value, false).facts, [
+    "1 model call",
+    { display: "5", label: "5 tokens" },
+  ]);
   for (
     const timing of [undefined, { state: "active", start: 1, workingMs: 10 }, {
       state: "unknown",
@@ -109,7 +124,12 @@ Deno.test("saved projection retains only known captured facts, including zero an
   ) {
     assertEquals(
       project({ ...value, timing, tokens: message.tokens, cost: null }),
-      { streaming: false, progress: false, facts: ["1 model call"] },
+      {
+        streaming: false,
+        progress: false,
+        facts: ["1 model call"],
+        agentSummary,
+      },
     );
   }
 });

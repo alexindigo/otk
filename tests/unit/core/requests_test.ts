@@ -15,6 +15,7 @@ import {
 } from "../../../core/mod.ts";
 import type { Harness } from "@otk/harness";
 import type { RequestEvent } from "@otk/protocol";
+import { encodeContractCheckpoint } from "../../../core/reports/checkpoint.ts";
 import { test } from "../../support/resources.ts";
 import { fixture } from "./support.ts";
 
@@ -29,6 +30,110 @@ declare module "@otk/protocol" {
     "example-id": { id: string };
   }
 }
+
+test("the request coordinator stores an opaque contract checkpoint independently of a feature encoder", async function testContractCheckpointCustody() {
+  const db = new OtkDb(await fixture(), [requestsMigrations], { busyms: 5000 });
+  const receipts = new Requests(db);
+  const registry = new RpcRegistry({} as Harness, db);
+  const observed = Promise.withResolvers<unknown>();
+  const payload = {
+    kind: "example.unrecognized",
+    data: { values: [1, "opaque"] },
+  };
+  registry.register("requests.example", {
+    params: function params(p) {
+      return { title: String(p.title) };
+    },
+    execution: {
+      kind: "native",
+      scope: function scope() {
+        return {};
+      },
+      receipt: function receipt(id) {
+        return { kind: "example-id", value: { id } };
+      },
+      recover: function recover() {
+        return Promise.resolve({ state: "reload" });
+      },
+    },
+    async handler(ctx, p) {
+      const operation = ctx.execution!;
+      await operation.beforeEffect();
+      const receipt = encodeContractCheckpoint(
+        payload,
+        function diagnostic(value) {
+          throw value;
+        },
+      );
+      await operation.checkpoint(receipt.kind, receipt);
+      const row = receipts.get({
+        principal: "local",
+        client_id: operation.key.clientID,
+        intent_key: operation.key.key,
+      });
+      observed.resolve(
+        row && { kind: row.receipt_kind, value: JSON.parse(row.receipt_json!) },
+      );
+      return p.title;
+    },
+  });
+  const coordinator = new RequestCoordinator({
+    registry,
+    receipts,
+    policy: {
+      windowms: 10000,
+      retentionms: 10000,
+      maxpending: 8,
+      inputbytes: 10000,
+      resultbytes: 10000,
+      resumebatch: 8,
+      sweepbatch: 8,
+      livenessms: 1000,
+      stoppingms: 1000,
+    },
+  });
+  await coordinator.start();
+  const ref = {
+    id: crypto.randomUUID(),
+    clientID: crypto.randomUUID(),
+    key: crypto.randomUUID(),
+    window: coordinator.window().id,
+  };
+  const events: RequestEvent[] = [];
+  const recipient = {
+    send(event: RequestEvent) {
+      events.push(event);
+    },
+    lease: { id: "socket", signal: new AbortController().signal, defer() {} },
+  };
+  try {
+    await coordinator.accept("local", {
+      t: "request",
+      ref,
+      method: "requests.example",
+      params: { title: "example" },
+    }, recipient);
+    await coordinator.idle();
+    assertEquals(events.at(-1)?.t, "request.result");
+    const result = events.at(-1);
+    assertEquals(result?.t === "request.result" && result.outcome.ok, true);
+    assertEquals(await observed.promise, {
+      kind: "contract.checkpoint",
+      value: payload,
+    });
+    assertEquals(
+      receipts.get({
+        principal: "local",
+        client_id: ref.clientID,
+        intent_key: ref.key,
+      })?.receipt_kind,
+      "example-id",
+    );
+  } finally {
+    await coordinator.stop();
+    db.close();
+  }
+});
 
 test("coordinator acknowledges before work, deduplicates and atomically replays original local result", async () => {
   const db = new OtkDb(await fixture(), [requestsMigrations, tasksMigrations], {
@@ -415,6 +520,22 @@ for (const heldClass of ["native", "prepared-local"] as const) {
         "effect:second",
         "settled:second",
       ]);
+      if (heldClass === "native") {
+        let seq = 0;
+        for (const event of events) {
+          if (event.ref.key !== events[0].ref.key || !("seq" in event)) {
+            continue;
+          }
+          if (event.t === "request.accepted") {
+            seq = event.seq;
+          } else {
+            // A durable effect fence or checkpoint must not create a hole in
+            // a live recipient's cursor (which would require a resume round trip).
+            assertEquals(event.seq === seq || event.seq === seq + 1, true);
+            seq = event.seq;
+          }
+        }
+      }
     } finally {
       held.resolve();
       await coordinator.stop();
@@ -613,6 +734,119 @@ test("strictly local registration rejects native identity preparation before inv
     );
     assertEquals(lookups, 0);
   } finally {
+    db.close();
+  }
+});
+
+test("received session mutations publish operation attention until they settle; unregistered methods never do", async () => {
+  const db = new OtkDb(await fixture(), [requestsMigrations], {
+    busyms: 5000,
+  });
+  const receipts = new Requests(db),
+    registry = new RpcRegistry({} as Harness, db);
+  const held = Promise.withResolvers<void>(),
+    entered = Promise.withResolvers<void>();
+  registry.register("session.abort", {
+    params: (p) => ({ sessionID: String(p.sessionID) }),
+    execution: {
+      kind: "native",
+      scope: () => ({ sessionID: "opcv1-operation-target" }),
+      receipt: () => undefined,
+      recover: () => Promise.resolve({ state: "reload" }),
+    },
+    handler: async (ctx) => {
+      await ctx.execution!.beforeEffect();
+      entered.resolve();
+      await held.promise;
+      return null;
+    },
+  });
+  registry.register("requests.example", {
+    params: (p) => ({ title: String(p.title) }),
+    execution: {
+      kind: "local",
+      scope: () => ({ sessionID: "opcv1-operation-other" }),
+      receipt: (id) => ({ kind: "example-id", value: { id } }),
+      recover: () => Promise.resolve({ state: "reload" }),
+    },
+    handler: () => Promise.resolve("done"),
+  });
+  const coordinator = new RequestCoordinator({
+    registry,
+    receipts,
+    policy: {
+      windowms: 10000,
+      retentionms: 10000,
+      maxpending: 8,
+      inputbytes: 10000,
+      resultbytes: 10000,
+      resumebatch: 8,
+      sweepbatch: 8,
+      livenessms: 1000,
+      stoppingms: 1000,
+    },
+  });
+  await coordinator.start();
+  const changes: string[] = [];
+  const target = { kind: "session" as const, id: "opcv1-operation-target" };
+  const stop = coordinator.listenOperations((principal, changed) =>
+    changes.push(`${principal}:${changed.kind}:${changed.id}`)
+  );
+  const window = coordinator.window();
+  const recipient = {
+    send() {},
+    lease: { id: "socket", signal: new AbortController().signal, defer() {} },
+  };
+  const client = crypto.randomUUID();
+  const ref = () => ({
+    id: crypto.randomUUID(),
+    clientID: client,
+    key: crypto.randomUUID(),
+    window: window.id,
+  });
+  try {
+    await coordinator.accept("local", {
+      t: "request",
+      ref: ref(),
+      method: "session.abort",
+      params: { sessionID: "opcv1-operation-target" },
+    }, recipient);
+    await entered.promise;
+    assertEquals(
+      coordinator.operation("local", target),
+      "working",
+    );
+    assertEquals(
+      coordinator.operation("other", target),
+      undefined,
+    );
+    assertEquals(coordinator.operationTargets("local"), [target]);
+    await coordinator.accept("local", {
+      t: "request",
+      ref: ref(),
+      method: "requests.example",
+      params: { title: "x" },
+    }, recipient);
+    held.resolve();
+    await coordinator.idle();
+    assertEquals(
+      coordinator.operation("local", target),
+      undefined,
+    );
+    assertEquals(
+      coordinator.operation("local", {
+        kind: "session",
+        id: "opcv1-operation-other",
+      }),
+      undefined,
+    );
+    assertEquals(changes, [
+      "local:session:opcv1-operation-target",
+      "local:session:opcv1-operation-target",
+    ]);
+  } finally {
+    stop();
+    await coordinator.stop();
     db.close();
   }
 });

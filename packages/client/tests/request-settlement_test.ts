@@ -5,8 +5,18 @@ import {
   assertStrictEquals,
   assertThrows,
 } from "@std/assert";
-import { RequestFailure, RequestTracker, Rpc } from "../mod.ts";
-import type { RequestControl } from "@otk/protocol";
+import {
+  createDrafts,
+  RequestFailure,
+  RequestLifetimes,
+  RequestTracker,
+  Rpc,
+} from "../mod.ts";
+import type {
+  FormRequest,
+  QuestionRequest,
+  RequestControl,
+} from "@otk/protocol";
 
 function connection(terminal?: "succeeded" | "failed") {
   const sent: RequestControl[] = [];
@@ -45,8 +55,97 @@ function connection(terminal?: "succeeded" | "failed") {
 const permission = {
   requestID: "per_1",
   sessionID: "s",
-  reply: "once",
+  optionId: "once",
 } as const;
+
+Deno.test("native dismiss moves typed answers once before dispatch, even across a refusal", async function dismissWithTypedAnswer() {
+  const owner = new RequestLifetimes();
+  const drafts = createDrafts();
+  const request: QuestionRequest = {
+    id: "q-typed",
+    sessionID: "s",
+    questions: [{
+      header: "Choice",
+      text: "Choose",
+      options: [],
+      multiple: false,
+      custom: true,
+    }],
+  };
+  owner.receive({ op: "question.upsert", request });
+  drafts.appendText("s", ["Existing prompt"]);
+  const form = owner.questionForm(request);
+  form.typeOwn(0, "Unsent text\n  with spacing");
+  let calls = 0;
+  function keepText(text: readonly string[]) {
+    drafts.appendText("s", text);
+  }
+  function reply(method: string, params: unknown): Promise<never> {
+    calls++;
+    assertEquals(method, "question.reject");
+    assertEquals(params, { requestID: request.id });
+    assertEquals(
+      drafts.current("s").input,
+      "Existing prompt\n\nUnsent text\n  with spacing",
+    );
+    assertEquals(form.state.drafts[0].own, "");
+    assertEquals(owner.getFormDraft(request.id)?.drafts.q0.choice?.own, "");
+    return Promise.reject(new Error("Native refusal"));
+  }
+  function dismiss() {
+    return owner.dispatch({
+      kind: "question",
+      input: { requestID: request.id },
+      keepText,
+    }, { call: reply });
+  }
+  await assertRejects(dismiss, Error, "Native refusal");
+  await assertRejects(dismiss, Error, "Native refusal");
+  assertEquals(calls, 2);
+});
+
+Deno.test("request owner dispatches both form actions and settles each captured draft", async function dispatchFormActions() {
+  const { rpc, tracker, requests } = connection("succeeded");
+  const owner = new RequestLifetimes();
+  const answer: FormRequest = {
+    id: "answer-form",
+    owner: { kind: "session", sessionID: "s" },
+    title: "Answer",
+    directory: "/fixture",
+    fields: [],
+  };
+  const decline: FormRequest = {
+    ...answer,
+    id: "decline-form",
+    owner: { kind: "location", directory: "/fixture" },
+  };
+  try {
+    for (const request of [answer, decline]) {
+      owner.receive({ op: "form.upsert", request });
+      owner.draft("form", request.id, "Retained draft");
+    }
+    await owner.dispatch({
+      kind: "form",
+      requestID: answer.id,
+      answer: { choice: "A" },
+    }, rpc);
+    await owner.dispatch({
+      kind: "form",
+      requestID: decline.id,
+      message: "Not now",
+    }, rpc);
+    assertEquals(requests().map(({ method, params }) => [method, params]), [
+      ["form.reply", { requestID: answer.id, answer: { choice: "A" } }],
+      ["form.cancel", { requestID: decline.id, message: "Not now" }],
+    ]);
+    for (const request of [answer, decline]) {
+      assertEquals(owner.get("form", request.id)?.state, "settled-locally");
+      assertEquals(owner.draft("form", request.id), undefined);
+    }
+  } finally {
+    tracker.stop();
+  }
+});
 
 Deno.test("conflict feedback during reserved cleanup observes the captured target without admitting native work", async () => {
   const { rpc, tracker, requests } = connection();
@@ -60,7 +159,7 @@ Deno.test("conflict feedback during reserved cleanup observes the captured targe
       rpc.start("permission.reply", {
         ...permission,
         sessionID: "tstv1-other",
-        reply: "reject",
+        optionId: "reject",
       });
     } catch (cause) {
       conflict = cause;
@@ -212,7 +311,7 @@ for (const boundary of ["tracker publication", "failure cleanup"] as const) {
         entered = true;
         joined = rpc.start("permission.reply", { ...permission });
         try {
-          rpc.start("permission.reply", { ...permission, reply: "reject" });
+          rpc.start("permission.reply", { ...permission, optionId: "reject" });
         } catch (cause) {
           conflict = cause;
         }
@@ -258,7 +357,7 @@ Deno.test("one native permission admits one settlement across independent caller
   assertStrictEquals(remount, first);
   assertEquals(requests().length, 1);
   await assertRejects(
-    () => rpc.call("permission.reply", { ...permission, reply: "reject" }),
+    () => rpc.call("permission.reply", { ...permission, optionId: "reject" }),
     Error,
   );
   assertEquals(requests().length, 1);
@@ -327,5 +426,66 @@ Deno.test("question and form settlement share one native input identity", async 
   rpc.start("tasks.close", { id: "task" });
   rpc.start("tasks.close", { id: "task" });
   assertEquals(requests().length, 4);
+  tracker.stop();
+});
+
+Deno.test("one question projection follows its exact operation and native settlement", async () => {
+  const { rpc, tracker, requests } = connection();
+  const authority = new RequestLifetimes();
+  const request = { id: "q", sessionID: "s", questions: [] };
+  authority.receive({ op: "question.upsert", request });
+  const observed: (string | undefined)[] = [];
+  const stop = tracker.subscribe(() => {
+    observed.push(rpc.questionResponse("q", authority)?.state);
+  });
+  const first = rpc.start("question.reply", {
+    requestID: "q",
+    answers: [["A"]],
+  }, { owner: "s" });
+  assertEquals(
+    rpc.feedback("s").current(),
+    undefined,
+    "Question feedback must not appear on the session composer",
+  );
+  assertEquals(rpc.questionResponse("q", authority)?.state, "sending");
+  assertEquals(observed.at(-1), "sending");
+  assertEquals(rpc.questionResponse("q", authority)?.answers, [["A"]]);
+  assertEquals(rpc.questionResponse("unrelated", authority), undefined);
+  const failure = {
+    code: "native.failed",
+    retry: "new-intent",
+    diagnosticID: "answer-failure",
+  } as const;
+  rpc.receive({
+    t: "request.result",
+    ref: requests()[0].ref,
+    seq: 1,
+    outcome: { ok: false, error: failure },
+  });
+  await assertRejects(() => first.result, RequestFailure);
+  assertEquals(rpc.questionResponse("q", authority)?.state, "failed");
+  assertEquals(rpc.questionResponse("q", authority)?.canResend, true);
+  assertEquals(
+    rpc.questionResponse("q", authority)?.feedback?.diagnosticID,
+    failure.diagnosticID,
+  );
+  assertEquals(rpc.feedback("s").current(), undefined);
+  const retry = rpc.start("question.reply", {
+    requestID: "q",
+    answers: [["A"]],
+  }, { owner: "s" });
+  assertEquals(requests().length, 2);
+  assertEquals(rpc.questionResponse("q", authority)?.state, "sending");
+  authority.receive({ op: "question.remove", requestID: "q", sessionID: "s" });
+  assertEquals(rpc.questionResponse("q", authority), { state: "confirmed" });
+  rpc.receive({
+    t: "request.result",
+    ref: requests()[1].ref,
+    seq: 1,
+    outcome: { ok: true, result: null },
+  });
+  await retry.result;
+  assertEquals(rpc.questionResponse("q", authority), { state: "confirmed" });
+  stop();
   tracker.stop();
 });

@@ -1,22 +1,36 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type CommandsCapability, HarnessError } from "@otk/harness";
-import type { AttachmentPolicy, CommandOption } from "@otk/protocol";
-import type { Client } from "./client.ts";
+import { nativeCommandModel, nativeVariant } from "./selection.ts";
+import { NativeError as HarnessError } from "./native-failures.ts";
+import type { CommandsRunInput } from "@otk/contract";
+import type { AttachmentPolicy } from "./native-policies.ts";
+import type { Client, NativeOperation } from "./client.ts";
+import type { HistoryPart } from "./history-types.ts";
 import type { Directory } from "./directory.ts";
-import type { Launch } from "./shell.ts";
+import { awaitLaunch, type Launch } from "./shell.ts";
 import { mapPromptParts } from "./prompt.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import type { DirectoryCatalogs } from "./catalogs.ts";
-import { nativeCommands } from "./command-vocabulary.ts";
+import { type NativeCommand, nativeCommands } from "./command-vocabulary.ts";
+import type { NativeSelection, NativeSubmissionReceipt } from "./submission.ts";
+
+interface NativeCommandInput
+  extends
+    Pick<CommandsRunInput, "arguments" | "command" | "skill">,
+    NativeSelection {
+  sessionID: string;
+  messageID: string;
+  parts?: Extract<HistoryPart, { kind: "file" }>[];
+}
+
 export function commands(
   client: Client,
   directory: Directory,
   launch: Launch,
   catalogs?: DirectoryCatalogs,
   policy?: AttachmentPolicy,
-): CommandsCapability {
+) {
   return {
-    async listCommands(sessionID, signal) {
+    async listCommands(sessionID: string, signal?: AbortSignal) {
       const dir = await directory.resolve(sessionID, signal);
       if (catalogs) {
         const [commands, skills] = await Promise.all([
@@ -28,21 +42,27 @@ export function commands(
       const [commands, skills] = await Promise.all([
         client.json<{ name: string; description?: string; source?: string }[]>(
           "/command",
-          { query: { directory: dir }, signal },
+          { lane: "interactive", query: { directory: dir }, signal },
         ),
         client.json<{ name: string; description?: string }[]>("/skill", {
+          lane: "interactive",
           query: { directory: dir },
           signal,
         }),
       ]);
       return mergeCommands(mapCommands(commands), skills);
     },
-    async command(input, operation) {
+    async command(
+      input: NativeCommandInput,
+      operation?: NativeOperation,
+    ): Promise<NativeSubmissionReceipt> {
+      const { messageID } = input;
       const dir = await directory.resolve(input.sessionID);
       if (input.skill) {
         const native = await client.json<{ name: string; source?: string }[]>(
           "/command",
           {
+            lane: "interactive",
             query: { directory: dir },
             signal: operation?.signal,
           },
@@ -64,18 +84,18 @@ export function commands(
         "command",
         `/session/${encodeURIComponent(ids.decode(input.sessionID))}/command`,
         {
+          lane: "interactive",
           method: "POST",
           query: { directory: dir },
           classification: "effect",
           ...(operation ? { operation } : {}),
           body: {
+            messageID,
             command: input.skill?.name ?? input.command,
             arguments: input.arguments,
             agent: input.agent,
-            variant: input.variant,
-            model: input.model
-              ? `${input.model.provider}/${input.model.model}`
-              : undefined,
+            variant: nativeVariant(input.variant),
+            model: input.model ? nativeCommandModel(input.model) : undefined,
             parts: await mapPromptParts(
               input.parts || [],
               dir,
@@ -85,17 +105,18 @@ export function commands(
           },
         },
       );
-      if (operation && launched) await launched.settled;
+      await awaitLaunch(launched, !!operation);
+      return { messageID, state: "accepted" };
     },
   };
 }
 export function mapCommands(
   commands: { name: string; description?: string; source?: string }[],
-): CommandOption[] {
+): NativeCommand[] {
   return [
     ...commands.filter((command) => command.source !== "skill").map((
       command,
-    ): CommandOption => ({
+    ): NativeCommand => ({
       name: command.name,
       description: command.description,
       aliases: [],
@@ -110,12 +131,12 @@ function skillConflict(name: string): string {
   return `Shadowed by the server command /${name} in opencode 1.x`;
 }
 export function mergeCommands(
-  commands: CommandOption[],
+  commands: NativeCommand[],
   skills: { name: string; description?: string }[],
-): CommandOption[] {
+): NativeCommand[] {
   return [
     ...commands,
-    ...skills.map((skill): CommandOption => ({
+    ...skills.map((skill): NativeCommand => ({
       name: skill.name,
       description: skill.description,
       aliases: [],

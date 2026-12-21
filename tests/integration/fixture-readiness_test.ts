@@ -8,6 +8,78 @@ import { join } from "@std/path";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { OpencodeTest } from "../support/opencode.ts";
 import { packageRegistry } from "../support/package-registry.ts";
+import { bounded } from "../support/resources.ts";
+import { nativeStartupPath } from "../support/native-startup.ts";
+
+test("native V1 admission waits for location inventory before the tool registry", async () => {
+  const original = globalThis.fetch, fake = new FakeLlm();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let directory = "", root = "";
+  const paths: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.searchParams.get("directory") !== directory) {
+      return await original(input, init);
+    }
+    paths.push(url.pathname);
+    const response = await original(input, init);
+    if (url.pathname === "/file") {
+      assertEquals(url.searchParams.get("path"), ".");
+      assertEquals(response.status, 200);
+      entered.resolve();
+      await release.promise;
+    }
+    return response;
+  };
+  let returned = false;
+  const started = OpencodeTest.start(fake, {}, {
+    prepare(oc) {
+      ({ directory, root } = oc);
+      return Promise.resolve();
+    },
+  }).then((oc) => {
+    returned = true;
+    return oc;
+  });
+  const rows = async () =>
+    (await Deno.readTextFile(nativeStartupPath(root)))
+      .trim().split("\n").map((line) => JSON.parse(line))
+      .filter((row) => row.directory === directory);
+  try {
+    await bounded(
+      "V1 location",
+      Promise.race([entered.promise, started]),
+      60_000,
+    );
+    assertEquals(returned, false);
+    assertEquals(paths, ["/file"]);
+    assertEquals((await rows()).at(-1)?.status, "started");
+    assertEquals((await rows()).at(-1)?.phase, "location");
+    release.resolve();
+    const fixture = await started;
+    const completed = (await rows()).filter((row) => row.status === "ok");
+    assertEquals(completed.map((row) => row.phase), [
+      "spawn",
+      "port",
+      "health",
+      "location",
+      "tools",
+    ]);
+    assert(completed.every((row) =>
+      row.pid === fixture.process.pid &&
+      row.version === fixture.version && Number.isFinite(row.elapsedMs) &&
+      row.elapsedMs >= 0
+    ));
+    assertEquals(completed.at(-2)?.detail, "GET /file?path=.; HTTP 200");
+    assertEquals(paths, ["/file", "/experimental/tool/ids"]);
+    assertEquals(fake.requests, []);
+  } finally {
+    release.resolve();
+    globalThis.fetch = original;
+    await started.then(() => {}, () => {});
+  }
+});
 
 test("native fixture admission joins custom-tool dependency readiness rather than HTTP health", async () => {
   const fetchNative = globalThis.fetch;

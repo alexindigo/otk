@@ -1,12 +1,40 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { DatabaseSync } from "node:sqlite";
-import type { ProjectIdentityFact, ProjectSeed } from "@otk/harness";
-import type { ProjectTopology } from "@otk/protocol";
+import type {
+  ProjectIdentityFact,
+  ProjectSeed,
+  ProjectTopology,
+} from "./project-facts.ts";
+import { runningDirectories } from "./db-hints.ts";
+import {
+  nativeProjectMetadata,
+  projectPresentation,
+} from "./project-presentation.ts";
 
 export interface NativeProjectRoot {
   id: string;
   worktree: string;
   sandboxes?: string[];
+  name?: string;
+  icon?: { color?: string };
+}
+function presentation(
+  project: NativeProjectRoot,
+): NonNullable<ProjectSeed["presentation"]> {
+  const { id, name, color } = projectPresentation(project);
+  return { id, name, color };
+}
+function metadata(project: NativeProjectRoot) {
+  const native = nativeProjectMetadata({ ...project });
+  return {
+    presentation: presentation(project),
+    ...(native
+      ? {
+        nativeProject: { updated: native.updated, topology: native.topology },
+      }
+      : {}),
+  };
 }
 /** V1 uses one project ID across its canonical checkout and registered sandboxes. */
 export function projectTopology(
@@ -98,8 +126,12 @@ export function emptyProjectSeed(
   source: string,
 ): ProjectSeed {
   const identities = projectOwnerFacts(directory, projects, source);
+  const owner = identities.length === 1
+    ? projects.find((project) => project.id === identities[0].repoID)
+    : undefined;
   return {
     directory,
+    ...(owner ? metadata(owner) : {}),
     hasSessions: false,
     sessionCount: 0,
     lastActivity: null,
@@ -135,10 +167,14 @@ export function projectSeeds(
       String(row.directory),
       projects,
       source,
-      JSON.parse(String(row.owners)),
+      parseJson(String(row.owners)),
     );
+    const owner = identities.length === 1
+      ? projects.find((project) => project.id === identities[0].repoID)
+      : undefined;
     return {
       directory: String(row.directory),
+      ...(owner ? metadata(owner) : {}),
       hasSessions: Number(row.count) > 0,
       sessionCount: Number(row.count),
       lastActivity: Number(row.latest),
@@ -153,4 +189,58 @@ export function projectSeeds(
         : null,
     };
   });
+}
+
+/** Page a proven native directory inventory without acquiring transcript bodies. */
+export async function readProvenProjectSeeds(
+  read: <T>(select: (db: DatabaseSync) => T) => T | Promise<T>,
+  source: string,
+  registered: readonly NativeProjectRoot[],
+  options: {
+    directory?: string;
+    batch: number;
+    assertCurrent(): void;
+    yieldTurn(): Promise<void>;
+    publish?(batch: ProjectSeed[]): void | Promise<void>;
+  },
+): Promise<{ projects: ProjectSeed[]; hints?: string[] }> {
+  const { directory, batch, assertCurrent, yieldTurn, publish } = options;
+  const projects: ProjectSeed[] = [];
+  let after = "";
+  for (;;) {
+    assertCurrent();
+    const page = await read(function readPage(db) {
+      return projectSeeds(db, after, batch, directory, registered, source);
+    });
+    if (!page.length) break;
+    projects.push(...page);
+    await publish?.(page);
+    after = page.at(-1)!.directory;
+    await yieldTurn();
+  }
+  const missing = directory === undefined
+    ? registered.flatMap(function registeredDirectories(project) {
+      return project.id === "global" || project.worktree === "/"
+        ? []
+        : [project.worktree, ...project.sandboxes ?? []];
+    })
+    : [directory];
+  const known = new Set(projects.map(({ directory }) => directory));
+  for (const root of missing) {
+    if (known.has(root)) continue;
+    assertCurrent();
+    known.add(root);
+    const empty = emptyProjectSeed(root, registered, source);
+    projects.push(empty);
+    await publish?.([empty]);
+  }
+  assertCurrent();
+  return {
+    projects,
+    hints: directory === undefined
+      ? await read(function readHints(db) {
+        return runningDirectories(db, 0);
+      })
+      : undefined,
+  };
 }

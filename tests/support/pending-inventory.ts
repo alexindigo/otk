@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
+import { testPublication } from "./transcript-publication.ts";
+import { hostedFixture } from "./hosted-registration.ts";
+import { registration } from "@otk/harness-opencode-v2-server";
 import { type HarnessSink, SessionIndex } from "@otk/harness";
 import { cfg } from "./config.ts";
 import { resources } from "./resources.ts";
@@ -29,7 +31,7 @@ export async function pendingInventoryFixture(root: string) {
     title,
     time: { created: 1, updated: 1 },
     slug: id,
-    version: "2.2.6",
+    version: "2.5.1",
     agent: "build",
   }));
   const permission = (id: string, sessionID: string) => ({
@@ -60,7 +62,7 @@ export async function pendingInventoryFixture(root: string) {
       reads.push(path);
       if (path === "/api/info") {
         return Response.json({
-          version: "2.2.6",
+          version: "2.5.1",
           pid: 42,
         });
       }
@@ -170,17 +172,21 @@ export async function pendingInventoryFixture(root: string) {
     serviceFile,
     JSON.stringify({
       url: `http://127.0.0.1:${server.addr.port}`,
-      version: "2.2.6",
+      version: "2.5.1",
       pid: 42,
     }),
   );
-  const adapter = new OpencodeV2ServerAdapter(
+  const adapter = hostedFixture(
+    registration,
     { serviceFile, harness: settings.harness, messages: settings.messages },
+    {},
+    testPublication(settings.messages),
     undefined,
     (error) => diagnostics.push(error),
   );
-  const connected = adapter.stream.ports.connected;
-  adapter.stream.ports.connected = (client, generation) => {
+  const { ports } = adapter.native.stream;
+  const connected = ports.connected;
+  ports.connected = (client, generation) => {
     connected(client, generation);
     ready++;
   };
@@ -228,7 +234,7 @@ export async function pendingInventoryFixture(root: string) {
             "\n\n",
         ),
       );
-      await waitFor(() => adapter.pending.settled(kind, id), Boolean);
+      await waitFor(() => adapter.native.pending.settled(kind, id), Boolean);
     },
   };
 }

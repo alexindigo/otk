@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertStrictEquals } from "@std/assert";
 import type { InboxBaseline, InboxSnapshot } from "@otk/protocol";
+import {
+  entityKey,
+  type EntityState,
+  projectSessionHierarchy,
+  type ProjectSummary,
+} from "@otk/protocol";
 import { createInbox, type InboxChanges, type InboxRpc } from "../inbox.ts";
 import { createState, type StateFactory } from "../state.ts";
+import { createSessionTree } from "../session-tree.ts";
 
 const snapshot = (): InboxSnapshot => ({
   projects: [{
     directory: "/p",
-    order: 0,
     added: true,
     inactive: false,
     lastVisit: 1,
@@ -17,6 +23,500 @@ const snapshot = (): InboxSnapshot => ({
   finishes: {},
   pathTemplates: [],
 });
+
+Deno.test("a combined Open update settles both Close and Open by exact request tag", async () => {
+  const keys = ["close", "reopen"];
+  const saved = Promise.withResolvers<void>();
+  const model = createInbox({
+    call: (async (_method: unknown, params: { opened: boolean }) => {
+      await saved.promise;
+      return params.opened;
+    }) as InboxRpc["call"],
+    intent: () => ({ clientID: "ui", key: keys.shift()! }),
+  });
+  const changes: unknown[] = [];
+  model.observeChanges((change) => changes.push(change));
+  const sessionID = "tstv1-helper";
+  const value: EntityState = {
+    id: sessionID,
+    kind: "session",
+    state: "none",
+    previous: "none",
+    opened: true,
+    openedAt: 100,
+    counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+  };
+  const key = entityKey("session", sessionID);
+  model.receive({
+    t: "inbox.snapshot",
+    generation: "a",
+    revision: 0,
+    inbox: { ...snapshot(), entities: { [key]: value } },
+  });
+  const close = model.setOpened(sessionID, false);
+  assertEquals(model.openedMarks().has(sessionID), false);
+  const reopen = model.setOpened(sessionID, true);
+  assertEquals(model.openedMarks().get(sessionID), { pendingOrder: 2 });
+  model.receive({
+    t: "inbox.opened",
+    generation: "a",
+    echoes: [{ sessionID, request: { clientID: "other", key: "reopen" } }],
+  });
+  assertEquals(model.openedMarks().get(sessionID), { pendingOrder: 2 });
+
+  model.receive({
+    t: "inbox.patch",
+    generation: "a",
+    from: 0,
+    revision: 1,
+    ops: [{ op: "entity.upsert", value: { ...value, openedAt: 200 } }],
+  });
+  assertEquals(model.openedMarks().get(sessionID), { openedAt: 200 });
+  const echoes = [
+    { sessionID, request: { clientID: "ui", key: "close" } },
+    { sessionID, request: { clientID: "ui", key: "reopen" } },
+  ];
+  model.receive({
+    t: "inbox.opened",
+    generation: "a",
+    echoes,
+  });
+  assertEquals(model.openedMarks().get(sessionID), { openedAt: 200 });
+  assertEquals(changes.at(-1), {
+    baseline: false,
+    openedEchoes: echoes,
+    projects: [],
+    sessions: [],
+    tasks: false,
+    discovery: false,
+  });
+  saved.resolve();
+  assertEquals(await Promise.all([close, reopen]), [false, true]);
+  model.stop();
+});
+
+Deno.test("a non-applied Open receipt retires only that choice without a publication", async () => {
+  const stale = Promise.withResolvers<boolean>();
+  const fresh = Promise.withResolvers<boolean>();
+  const calls: unknown[] = [];
+  const keys = ["old", "fresh"];
+  const model = createInbox({
+    call: ((_: unknown, params: unknown) => {
+      calls.push(params);
+      return (calls.length === 1 ? stale : fresh).promise;
+    }) as InboxRpc["call"],
+    intent: () => ({ clientID: "ui", key: keys.shift()! }),
+  });
+  try {
+    const sessionID = "tstv1-helper";
+    const old = model.setOpened(sessionID, true, undefined, {
+      id: "t",
+      closeRevision: 0,
+    });
+    assertEquals(model.openedMarks().get(sessionID), { pendingOrder: 1 });
+    const newer = model.setOpened(sessionID, true, undefined, {
+      id: "t",
+      closeRevision: 1,
+    });
+    stale.resolve(false);
+    assertEquals(await old, false);
+    assertEquals(model.openedMarks().get(sessionID), { pendingOrder: 2 });
+    fresh.resolve(false);
+    assertEquals(await newer, false);
+    assertEquals(model.openedMarks().has(sessionID), false);
+    assertEquals(calls, [
+      { sessionID, opened: true, task: { id: "t", closeRevision: 0 } },
+      { sessionID, opened: true, task: { id: "t", closeRevision: 1 } },
+    ]);
+  } finally {
+    model.stop();
+  }
+});
+
+for (const recoveredFirst of [true, false]) {
+  Deno.test(`a lost Close echo cannot mask a server reopen (receipt ${recoveredFirst ? "before" : "after"} baseline)`, async () => {
+    const result = Promise.withResolvers<boolean>();
+    const model = createInbox({
+      call: (() => result.promise) as InboxRpc["call"],
+      intent: () => ({ clientID: "ui", key: "close" }),
+    });
+    const sessionID = "tstv1-helper";
+    const value: EntityState = {
+      id: sessionID,
+      kind: "session",
+      state: "none",
+      previous: "none",
+      opened: true,
+      openedAt: 100,
+      counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+    };
+    const key = entityKey("session", sessionID);
+    model.receive({
+      t: "inbox.snapshot",
+      generation: "a",
+      revision: 0,
+      inbox: { ...snapshot(), entities: { [key]: value } },
+    });
+    const close = model.setOpened(sessionID, false);
+    assertEquals(model.openedMarks().has(sessionID), false);
+    await Promise.resolve(); // dispatch the Close, but withhold its result and echo
+    model.receive({ t: "welcome" } as Parameters<typeof model.receive>[0]);
+    if (recoveredFirst) {
+      result.resolve(false);
+      assertEquals(await close, false);
+      assertEquals(model.openedMarks().has(sessionID), false);
+    }
+    model.receive({
+      t: "inbox.snapshot",
+      generation: "b",
+      revision: 0,
+      inbox: {
+        ...snapshot(),
+        entities: { [key]: { ...value, openedAt: 200 } },
+      },
+    });
+    assertEquals(model.openedMarks().get(sessionID), { openedAt: 200 });
+    result.resolve(false); // recovered Close receipt, not a fresh Close
+    assertEquals(await close, false);
+    assertEquals(model.openedMarks().get(sessionID), { openedAt: 200 });
+    model.stop();
+  });
+}
+
+Deno.test("a scoped task answer follows accepted snapshot and summary rekeys", () => {
+  const scope = "/checkout/subdir";
+  const summary = (directory: string): ProjectSummary => ({
+    directory,
+    scopes: [scope],
+    topology: {
+      repoID: "native",
+      leafDirectory: directory,
+      canonicalRoot: directory,
+    },
+    status: "none",
+    sessionCount: null,
+    unseenCount: 0,
+    lastActivity: 0,
+    authority: "current",
+  });
+  const model = createInbox(
+    { call: () => Promise.reject(new Error("unused")) },
+    undefined,
+    undefined,
+    () => 3,
+    undefined,
+    () => scope,
+  );
+  const task = { ...snapshot().tasks[0], directory: scope };
+  model.receive({
+    t: "inbox.snapshot",
+    epoch: 3,
+    generation: "a",
+    revision: 0,
+    inbox: {
+      ...snapshot(),
+      tasks: [task],
+      summaries: { "/checkout": summary("/checkout") },
+    },
+  });
+  assertEquals(model.projectTasks("/checkout"), [task]);
+  assertEquals(model.projectTasks(scope), undefined);
+  model.receive({
+    t: "inbox.summaries",
+    generation: "a",
+    from: 0,
+    revision: 2,
+    summaries: [summary("/moved")],
+    remove: ["/checkout"],
+  });
+  assertEquals(model.projectTasks("/checkout"), undefined);
+  assertEquals(model.projectTasks("/moved"), [task]);
+  const updated = { ...task, name: "Updated" };
+  model.receive({
+    t: "inbox.patch",
+    generation: "a",
+    from: 0,
+    revision: 1,
+    ops: [{ op: "task.upsert", task: updated }],
+  });
+  assertEquals(model.projectTasks("/moved"), [updated]);
+  model.stop();
+});
+
+Deno.test("entity patches use the existing inbox revision fence and preserve unrelated identities", () => {
+  const model = createInbox({
+    call: () => Promise.reject(new Error("unused")),
+  });
+  const entity: EntityState = {
+    kind: "session",
+    id: "s",
+    state: "working",
+    previous: "none",
+    counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
+  };
+  const key = entityKey(entity.kind, entity.id);
+  const baseline = { ...snapshot(), entities: { [key]: entity } };
+  const changes: InboxChanges[] = [];
+  model.observeChanges((change) => changes.push(change));
+  model.receive({
+    t: "inbox.snapshot",
+    generation: "a",
+    revision: 0,
+    inbox: baseline,
+  });
+  const project = model.state.inbox.projects[0];
+  const updated = {
+    ...entity,
+    state: "blocked" as const,
+    cause: "permission" as const,
+  };
+  model.receive({
+    t: "inbox.patch",
+    generation: "a",
+    from: 0,
+    revision: 1,
+    ops: [{ op: "entity.upsert", value: updated }],
+  });
+  assertEquals(model.state.inbox.entities?.[key], updated);
+  assertStrictEquals(model.state.inbox.projects[0], project);
+  assertEquals(
+    baseline.entities[key],
+    entity,
+    "replica writes cannot mutate the received baseline",
+  );
+  assertEquals(changes.at(-1)?.entities, [key]);
+  model.receive({
+    t: "inbox.patch",
+    generation: "a",
+    from: 0,
+    revision: 1,
+    ops: [{ op: "entity.remove", key }],
+  });
+  assertEquals(
+    model.state.inbox.entities?.[key],
+    updated,
+    "replayed revisions cannot remove newer state",
+  );
+  model.receive({
+    t: "inbox.patch",
+    generation: "a",
+    from: 1,
+    revision: 2,
+    ops: [{ op: "entity.remove", key }],
+  });
+  assertEquals(model.state.inbox.entities, {});
+  assertEquals(changes.at(-1)?.entities, [key]);
+  model.stop();
+});
+
+Deno.test("Inbox serialization matches a baseline after keyed patch admissions", () => {
+  const model = createInbox({
+    call: () => Promise.reject(new Error("unused")),
+  });
+  const working = (id: string): EntityState => ({
+    kind: "session",
+    id,
+    state: "working",
+    previous: "none",
+    counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
+  });
+  const first = working("a"), last = working("z");
+  const a = entityKey(first.kind, first.id), z = entityKey(last.kind, last.id);
+  const base = { ...snapshot(), entities: { [z]: last } };
+  model.receive({
+    t: "inbox.snapshot",
+    generation: "a",
+    revision: 0,
+    inbox: base,
+  });
+  model.receive({
+    t: "inbox.patch",
+    generation: "a",
+    from: 0,
+    revision: 1,
+    ops: [{ op: "entity.upsert", value: first }],
+  });
+  assertEquals(
+    JSON.stringify(model.state.inbox),
+    JSON.stringify({
+      ...base,
+      entities: { [a]: first, [z]: last },
+    }),
+  );
+  model.stop();
+});
+Deno.test("selected work can paint before the baseline without losing its revision fence", () => {
+  const model = createInbox(
+    { call: () => Promise.reject(new Error("unused")) },
+    undefined,
+    undefined,
+    () => 2,
+  );
+  const state: EntityState = {
+    kind: "session",
+    id: "s",
+    state: "working",
+    previous: "none",
+    counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
+  };
+  const key = entityKey(state.kind, state.id);
+  const frame = {
+    t: "inbox.selectedEntity",
+    epoch: 2,
+    generation: "a",
+    entityRevision: 3,
+    sessionID: state.id,
+    value: state,
+  } as const;
+  model.receive(frame);
+  assertEquals(model.entities.get(key), state);
+  assertEquals(model.state.ready, false);
+  model.receive({
+    t: "inbox.snapshot",
+    epoch: 2,
+    generation: "a",
+    revision: 0,
+    entityRevision: 2,
+    inbox: snapshot(),
+  });
+  assertEquals(model.entities.get(key), state);
+  model.receive({ ...frame, epoch: 1, entityRevision: 4, value: null });
+  model.receive({
+    ...frame,
+    generation: "old",
+    entityRevision: 4,
+    value: null,
+  });
+  assertEquals(model.entities.get(key), state);
+  model.receive({ ...frame, entityRevision: 4, value: null });
+  assertEquals(model.entities.get(key), undefined);
+  model.stop();
+});
+
+Deno.test("selected work never overwrites the credited work list in either delivery order", () => {
+  const key = entityKey("session", "parent");
+  const helper = {
+    id: "helper",
+    kind: "helper",
+    label: "Helper",
+    title: "Independent helper",
+    state: "working",
+  } as const;
+  const parent = (
+    work: boolean,
+    liveWork?: readonly [typeof helper],
+  ): EntityState => ({
+    kind: "session",
+    id: "parent",
+    state: work ? "working" : "none",
+    previous: "none",
+    counts: { blocked: 0, working: Number(work), finished: 0, unseen: 0 },
+    evidence: {
+      work,
+      permissions: 0,
+      questions: 0,
+      descendants: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+      ...(liveWork ? { liveWork } : {}),
+    },
+  });
+  for (const selectedFirst of [true, false]) {
+    const model = createInbox(
+      { call: () => Promise.reject(new Error("unused")) },
+      undefined,
+      undefined,
+      () => 2,
+    );
+    model.receive({
+      t: "inbox.snapshot",
+      epoch: 2,
+      generation: "a",
+      revision: 0,
+      entityRevision: 1,
+      inbox: { ...snapshot(), entities: { [key]: parent(false) } },
+    });
+    const selected = () =>
+      model.receive({
+        t: "inbox.selectedEntity",
+        epoch: 2,
+        generation: "a",
+        entityRevision: 3,
+        sessionID: "parent",
+        value: parent(true),
+      });
+    const credit = () =>
+      model.receive({
+        t: "inbox.patch",
+        generation: "a",
+        from: 0,
+        revision: 1,
+        entityRevision: 2,
+        ops: [{ op: "entity.upsert", value: parent(false, [helper]) }],
+      });
+    if (selectedFirst) {
+      selected();
+      assertEquals(model.entities.get(key)?.evidence?.work, true);
+      credit();
+    } else {
+      credit();
+      selected();
+    }
+    assertEquals(model.entities.get(key)?.evidence?.work, true);
+    assertEquals(model.entities.get(key)?.evidence?.liveWork, [helper]);
+    model.receive({
+      t: "inbox.snapshot",
+      epoch: 2,
+      generation: "a",
+      revision: 1,
+      entityRevision: 2,
+      inbox: { ...snapshot(), entities: { [key]: parent(false, [helper]) } },
+    });
+    assertEquals(model.entities.get(key)?.evidence?.work, true);
+    assertEquals(model.entities.get(key)?.evidence?.liveWork, [helper]);
+    model.receive({
+      t: "inbox.patch",
+      generation: "a",
+      from: 1,
+      revision: 2,
+      entityRevision: 3,
+      ops: [{ op: "entity.upsert", value: parent(true) }],
+    });
+    assertEquals(model.entities.get(key)?.evidence?.liveWork, undefined);
+    model.stop();
+  }
+});
+
+Deno.test("changed inbox baselines preserve unchanged entity records by key", () => {
+  const model = createInbox({
+    call: () => Promise.reject(new Error("unused")),
+  });
+  const entity = (id: string): EntityState => ({
+    id,
+    kind: "session",
+    state: "working",
+    previous: "none",
+    counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
+  });
+  const a = entityKey("session", "a"), b = entityKey("session", "b");
+  const inbox = {
+    ...snapshot(),
+    entities: { [a]: entity("a"), [b]: entity("b") },
+  };
+  model.receive({ t: "inbox.snapshot", generation: "s", revision: 1, inbox });
+  const previousA = model.entities.get(a), previousB = model.entities.get(b);
+  const next = structuredClone(inbox);
+  next.entities[b].state = "blocked";
+  model.receive({
+    t: "inbox.snapshot",
+    generation: "s",
+    revision: 2,
+    inbox: next,
+  });
+  assertStrictEquals(model.entities.get(a), previousA);
+  assertEquals(previousB?.state, "working");
+  assertEquals(model.entities.get(b)?.state, "blocked");
+  model.stop();
+});
+
 Deno.test("accepted inbox facts and keyed observers are current before a deferred binding publishes", () => {
   const pending: (() => void)[] = [];
   const factory: StateFactory = (initial) => {
@@ -129,6 +629,55 @@ Deno.test("inbox patches preserve unrelated identities and coalesce gap recovery
   );
 });
 
+Deno.test("a cleared discovery failure matches the reconnect baseline", () => {
+  const rpc = { call: () => Promise.reject(new Error("unused")) };
+  const model = createInbox(rpc);
+  const restarted = createInbox(rpc);
+  const inbox = { ...snapshot(), discovered: ["/p"] };
+  const failure = {
+    code: "discovery.unavailable",
+    retry: "new-intent" as const,
+    diagnosticID: "scan",
+  };
+  model.receive({ t: "inbox.snapshot", generation: "a", revision: 0, inbox });
+  model.receive({
+    t: "inbox.patch",
+    generation: "a",
+    from: 0,
+    revision: 1,
+    ops: [{ op: "discovery", directories: [], failure }],
+  });
+  assertStrictEquals(model.state.inbox.discoveryFailure, failure);
+  model.receive({
+    t: "inbox.patch",
+    generation: "a",
+    from: 1,
+    revision: 2,
+    ops: [{ op: "discovery", directories: ["/p"] }],
+  });
+  const cleared = model.state.inbox;
+  assertEquals(Object.hasOwn(cleared, "discoveryFailure"), false);
+
+  model.receive({ t: "welcome" } as Parameters<typeof model.receive>[0]);
+  const baseline = {
+    t: "inbox.snapshot" as const,
+    generation: "b",
+    revision: 0,
+    inbox: { ...snapshot(), discovered: ["/p"] },
+  };
+  model.receive(baseline);
+  assertEquals(model.state.ready, true);
+  assertStrictEquals(model.state.inbox, cleared);
+  restarted.receive({
+    ...baseline,
+    inbox: { ...baseline.inbox, discoveryFailure: undefined },
+  });
+  assertEquals(Object.hasOwn(restarted.state.inbox, "discoveryFailure"), false);
+  assertEquals(cleared, restarted.state.inbox);
+  model.stop();
+  restarted.stop();
+});
+
 Deno.test("inbox reconnect accepts only its new baseline and fences retired recovery", async () => {
   let resolve!: (value: InboxBaseline) => void;
   const model = createInbox({
@@ -197,4 +746,53 @@ Deno.test("retired inbox recovery releases its read and cannot publish after ser
   });
   await new Promise((yes) => setTimeout(yes, 0));
   assertEquals(model.state.inbox.pathTemplates, []);
+});
+Deno.test("Sessions grouping joins independent hierarchy and in-place task publication", () => {
+  for (const rowFirst of [false, true]) {
+    const model = createInbox({
+      call: () => Promise.reject(new Error("unused")),
+    });
+    const baseline = snapshot();
+    const task = { ...baseline.tasks[0], name: "Renamed", sessions: ["s"] };
+    if (rowFirst) baseline.tasks = [];
+    model.receive({
+      t: "inbox.snapshot",
+      generation: "a",
+      revision: 0,
+      inbox: baseline,
+    });
+    const tree = createSessionTree();
+    const entry = {
+      id: "s",
+      directory: "/p",
+      title: "Session",
+      timeCreated: 1,
+    };
+    const unassigned = projectSessionHierarchy([entry], []).get("s");
+    const assigned = projectSessionHierarchy([entry], [task]).get("s");
+    let entries = [{ ...entry, hierarchy: undefined as typeof assigned }];
+    const tasks = model.state.inbox.tasks;
+    const rows = () => tree.rows(entries, tasks, "/p");
+    const group = () => rows().find((row) => row.kind === "session")?.group;
+    assertEquals(group(), "membership-pending");
+    entries = [{ ...entry, hierarchy: rowFirst ? assigned : unassigned }];
+    assertEquals(group(), rowFirst ? "membership-pending" : "discovered");
+    model.receive({
+      t: "inbox.patch",
+      generation: "a",
+      from: 0,
+      revision: 1,
+      ops: [{ op: "task.upsert", task }],
+    });
+    assertStrictEquals(model.state.inbox.tasks, tasks);
+    assertEquals(tasks, [task]);
+    assertEquals(
+      rows().find((row) => row.kind === "heading" && row.group === "t")?.title,
+      "Renamed",
+    );
+    assertEquals(group(), rowFirst ? "t" : "discovered");
+    if (!rowFirst) entries = [{ ...entry, hierarchy: assigned }];
+    assertEquals(group(), "t");
+    model.stop();
+  }
 });

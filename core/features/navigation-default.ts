@@ -1,86 +1,233 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { HarnessCore } from "@otk/harness";
 import {
-  attentionStatus,
   type IndexMetadata,
+  type ProjectDefault,
   type ProjectStatus,
+  type RememberedOutcome,
+  type SessionHierarchyNode,
   type SessionMetadata,
+  type TaskDestination,
+  urgentStatus,
 } from "@otk/protocol";
 import type { SessionHierarchy } from "../index/session-hierarchy.ts";
+
+type OwnerState = "ready" | "pending" | "unavailable";
+type OpenMark = "open" | "closed" | "notOpened";
+
+/** Build the navigation.default result, attaching TaskDestination when available
+ * so project switches resolve in one RPC hop without a serial tasks.destination call. */
+export function projectDefaultResult(
+  destination: string | null,
+  remembered: RememberedOutcome | undefined,
+  resolveDestination?: (id: string) => TaskDestination | null | undefined,
+): ProjectDefault {
+  const taskDestination = destination && resolveDestination
+    ? resolveDestination(destination) ?? undefined
+    : undefined;
+  return {
+    destination,
+    ...(remembered ? { remembered } : {}),
+    ...(taskDestination ? { taskDestination } : {}),
+  };
+}
+
+export function rememberedOutcome(state: {
+  deleted: boolean;
+  owner: OwnerState;
+  inProject?: boolean;
+  mark: OpenMark;
+}): RememberedOutcome {
+  if (state.deleted) return "deleted";
+  if (state.owner === "unavailable") return "ownerUnavailable";
+  if (state.owner === "pending" || state.inProject === undefined) {
+    return "unproven";
+  }
+  if (!state.inProject) return "outOfProject";
+  return state.mark === "open" ? "selected" : state.mark;
+}
 
 /** Project defaults are independent of the browser's acquired index window. */
 export class NavigationDefault {
   constructor(
     readonly source: {
       hierarchy: SessionHierarchy;
-      scopes(directory: string): readonly string[];
+      scopes(directory: string, repository?: boolean): readonly string[];
       entries(directory: string): readonly IndexMetadata[];
       status(id: string): ProjectStatus;
+      open?(id: string): boolean;
+      openTaskEntries?(): Iterable<IndexMetadata>;
+      openMark?(id: string): OpenMark;
+      owner?(id: string): OwnerState;
+      deleted?(id: string): boolean;
+      taskDestination?(id: string): TaskDestination | null | undefined;
     },
   ) {}
   async resolve(
-    core: HarnessCore,
-    input: { directory: string; preferred?: string },
+    sessions: Pick<HarnessCore, "identities" | "listSessions">,
+    input: {
+      directory: string;
+      preferred?: string;
+      attention?: boolean;
+      includeDestination?: boolean;
+    },
     signal?: AbortSignal,
-  ): Promise<string | null> {
+  ): Promise<ProjectDefault> {
     const { hierarchy } = this.source;
     const directory = hierarchy.project(input.directory);
-    const scopes = [...new Set(this.source.scopes(directory))];
+    const checkout = hierarchy.repository(directory) !== directory;
+    const reveal = input.attention === true;
+    const scopes = [...new Set(this.source.scopes(directory, input.attention))];
     const entries = () => scopes.flatMap((scope) => this.source.entries(scope));
-    const belongs = (row: { id: string }) =>
-      hierarchy.node(row.id)?.projectDirectory === directory;
+    const inCheckout = (row: { id: string }) =>
+      scopes.includes(hierarchy.node(row.id)?.projectDirectory ?? "");
+    function belongsToProject(node: SessionHierarchyNode): boolean {
+      // A task owns navigation membership, not the session's native checkout.
+      return node.taskDirectory === undefined
+        ? scopes.includes(node.projectDirectory)
+        : hierarchy.project(node.taskDirectory) === directory;
+    }
     const current = <T extends { id: string }>(row: T) =>
       entries().find((entry) => entry.id === row.id) ?? row;
+    const available = (id: string) =>
+      reveal || this.source.open?.(id) !== false;
     const eligible = (row: { id: string; deleted?: unknown }) =>
-      belongs(row) && !current(row).deleted;
+      inCheckout(row) && available(row.id) && !current(row).deleted;
     const recent = (
       a: Pick<SessionMetadata, "id" | "timeUpdated">,
       b: Pick<SessionMetadata, "id" | "timeUpdated">,
     ) => b.timeUpdated - a.timeUpdated || b.id.localeCompare(a.id);
     const attention = () =>
       entries().filter((row) =>
-        !row.deleted && belongs(row) && this.source.status(row.id) !== "none"
+        !row.deleted && inCheckout(row) && available(row.id) &&
+        this.source.status(row.id) !== "none"
       ).sort((a, b) => {
         const x = this.source.status(a.id), y = this.source.status(b.id);
-        return x === y ? recent(a, b) : attentionStatus(x, y) === x ? -1 : 1;
+        return x === y ? recent(a, b) : urgentStatus(x, y) === x ? -1 : 1;
       })[0]?.id;
-    signal?.throwIfAborted();
-    const urgent = attention();
-    if (urgent) return urgent;
-    if (input.preferred) {
-      const rows = await core.identities([input.preferred], signal);
+    // Human-root resolution is only a project default. An explicit checkout or
+    // attention target must retain its session identity and checkout.
+    const proven = (id: string) => {
+      signal?.throwIfAborted();
+      const node = hierarchy.node(id);
+      if (
+        !node || !scopes.includes(node.projectDirectory) || !available(id) ||
+        entries().find((entry) => entry.id === id)?.deleted
+      ) return null;
+      if (reveal || checkout) return id;
+      const root = node?.ancestry === "complete" ? node.rootID : undefined;
+      if (!root) return null;
+      return available(root) &&
+          !entries().find((entry) => entry.id === root)?.deleted
+        ? root
+        : id;
+    };
+    const human = async (id: string) => {
+      const root = proven(id);
+      if (root) return root;
       await hierarchy.prepare(
-        rows,
-        (ids, signal) => core.identities(ids, signal),
+        await sessions.identities([id], signal),
+        (ids, signal) => sessions.identities(ids, signal),
         signal,
       );
       signal?.throwIfAborted();
-      const urgent = attention();
-      if (urgent) return urgent;
-      if (
-        rows.some((row) => row.id === input.preferred && eligible(row))
-      ) return input.preferred;
+      return proven(id);
+    };
+    signal?.throwIfAborted();
+    let remembered: RememberedOutcome | undefined;
+    const result = (destination: string | null): ProjectDefault =>
+      projectDefaultResult(
+        destination,
+        remembered,
+        input.includeDestination ? this.source.taskDestination : undefined,
+      );
+    // Remember the exact selection only while it is still open.
+    if (input.preferred && !input.attention) {
+      const id = input.preferred;
+      const owner = () => this.source.owner?.(id) ?? "ready";
+      const deleted = () =>
+        this.source.deleted?.(id) ??
+          !!entries().find((entry) => entry.id === id)?.deleted;
+      let inProject: boolean | undefined;
+      if (!deleted() && owner() === "ready") {
+        const rows = await sessions.identities([id], signal);
+        await hierarchy.prepare(
+          rows,
+          sessions.identities,
+          signal,
+        );
+        const node = rows.some((row) => row.id === id) && hierarchy.node(id);
+        if (node) inProject = belongsToProject(node);
+      }
+      signal?.throwIfAborted();
+      remembered = rememberedOutcome({
+        deleted: deleted(),
+        owner: owner(),
+        inProject,
+        mark: this.source.openMark?.(id) ??
+          (available(id) ? "open" : "notOpened"),
+      });
+      if (remembered === "selected") return result(id);
+      if (remembered === "ownerUnavailable" || remembered === "unproven") {
+        return result(null);
+      }
+    }
+    const urgent = attention();
+    if (urgent) {
+      const root = await human(urgent);
+      if (root && proven(urgent) === root) return result(root);
+    }
+    if (this.source.open) {
+      // The catalog includes the retained identities of persisted opens. A
+      // paged native recency query can miss the open session behind closed rows.
+      // The lamp is a D7 reveal, not a project-default fallback.
+      if (reveal) return result(null);
+      const candidates = [
+        ...entries(),
+        ...this.source.openTaskEntries?.() ?? [],
+      ];
+      return result(
+        candidates.filter(({ id, deleted }) => {
+          if (deleted || !available(id) || this.source.deleted?.(id)) {
+            return false;
+          }
+          const node = hierarchy.node(id);
+          return node?.ancestry === "complete" &&
+            (scopes.includes(node.projectDirectory) || belongsToProject(node));
+        }).sort(recent)[0]?.id ?? null,
+      );
     }
     const candidates: SessionMetadata[] = [];
     for (const scope of scopes) {
-      const page = await core.listSessions({
+      const page = await sessions.listSessions({
         directory: scope,
-        parentID: null,
+        ...(checkout ? {} : { parentID: null }),
         limit: 1,
       }, signal);
       await hierarchy.prepare(
         page.items,
-        (ids, signal) => core.identities(ids, signal),
+        (ids, signal) => sessions.identities(ids, signal),
         signal,
       );
       candidates.push(
-        ...page.items.filter((row) => !current(row).parentID && eligible(row)),
+        ...page.items.filter((row) =>
+          (checkout || !current(row).parentID) && eligible(row)
+        ),
       );
     }
     signal?.throwIfAborted();
-    return attention() ??
-      candidates.map(current).filter((row) => !row.parentID && eligible(row))
+    const late = attention();
+    if (late) {
+      const root = await human(late);
+      if (root && proven(late) === root) return result(root);
+    }
+    return result(
+      candidates.map(current).filter((row) =>
+        (checkout || !row.parentID) && eligible(row) &&
+        proven(row.id) === row.id
+      )
         .sort(recent)[0]?.id ??
-      null;
+        null,
+    );
   }
 }

@@ -2,9 +2,16 @@
 import {
   type Message,
   type NativeSourceView,
+  type Part,
   sourceEntries,
 } from "@otk/protocol";
-import { type FailureValue, failureValue } from "./failure-features.ts";
+import {
+  type FailureValue,
+  failureValue,
+  operationFailure,
+  type OperationReportPort,
+} from "./failure-features.ts";
+import type { FailureTarget } from "@otk/protocol";
 import { createState } from "./state.ts";
 
 export type NativeSourceState =
@@ -20,7 +27,7 @@ export interface NativeSourceOwner {
 }
 export interface NativeSources {
   get(ref: string): NativeSourceOwner;
-  changed(messageID: string, partID?: string): void;
+  changed(messageID: string, partID?: string, next?: Message | Part): void;
   sync(): void;
   invalidate(): void;
   clear(): void;
@@ -32,6 +39,8 @@ export function createNativeSources(options: {
   messages(): Record<string, Message>;
   load(ref: string, signal: AbortSignal): Promise<NativeSourceView>;
   limit: number;
+  target?: FailureTarget;
+  reportOperation?: OperationReportPort;
 }): NativeSources {
   type Entry = {
     owner: NativeSourceOwner;
@@ -93,6 +102,10 @@ export function createNativeSources(options: {
         }
       }, (error) => {
         if (active && generation === read.generation) {
+          options.reportOperation?.(operationFailure(error, {
+            facts: { actionLabel: "Load source", target: options.target },
+            severity: "quiet",
+          }));
           publish({
             state: "failed",
             failure: failureValue(error, { actionLabel: "Load source" }),
@@ -165,13 +178,20 @@ export function createNativeSources(options: {
   };
   return {
     get,
-    changed(messageID: string, partID?: string) {
-      for (const entry of entries.values()) {
+    changed(messageID: string, partID?: string, next?: Message | Part) {
+      for (const [ref, entry] of entries) {
         if (entry.message?.id !== messageID) continue;
         if (
           partID === undefined || entry.path === "" ||
           entry.path === `p:${partID}` || entry.path.startsWith(`p:${partID}/`)
         ) {
+          const before = location(entry.message, ref);
+          const after = next &&
+            [...sourceEntries(next)].find((source) => source.ref === ref);
+          if (
+            before?.revision !== undefined &&
+            after?.revision === before.revision && after.path === before.path
+          ) continue;
           entry.invalidate();
         }
       }
@@ -193,7 +213,9 @@ export function createNativeSources(options: {
           entry.path = next.path;
           if (
             moved ||
-            JSON.stringify(next.owner) !== JSON.stringify(previous?.owner)
+            (next.revision !== undefined && previous?.revision !== undefined
+              ? next.revision !== previous.revision
+              : JSON.stringify(next.owner) !== JSON.stringify(previous?.owner))
           ) {
             entry.invalidate();
           }

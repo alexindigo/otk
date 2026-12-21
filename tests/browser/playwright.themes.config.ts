@@ -11,7 +11,7 @@ export default defineConfig({
   projects: [{
     name: "themes",
     metadata: {
-      nativeVersion: process.env.OTK_TEST_VERSION ?? "2.2.6",
+      nativeVersion: process.env.OTK_TEST_VERSION ?? "2.5.1",
       lane: "A",
     },
     ...projectPolicy("themes"),

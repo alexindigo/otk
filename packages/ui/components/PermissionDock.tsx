@@ -1,17 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import FeedbackStatus from "./FeedbackStatus.tsx";
-import { bindFeedback } from "../state/feedback.ts";
+import { commandHints } from "../keyboard/context.tsx";
+import { tooltip } from "./tooltip.ts";
 import {
   createPrimaryAction,
-  errorFeedback,
-  type FailureValue,
-  failureValue,
-  requestIdle,
+  type requestIdle,
+  requestRefusal,
 } from "@otk/client";
+import type { Feedback, RequestResponse } from "@otk/client";
 import PrimaryAction from "./PrimaryAction.tsx";
 import { bindPrimaryAction } from "../state/primary-action.ts";
 import "./PermissionDock.css" with { type: "text" };
-import { scrollRegion } from "./ScrollRegion.tsx";
+import ScrollRegion from "./ScrollRegion.tsx";
 import Takeover from "./surface/Takeover.tsx";
 import type { DockRegistry } from "../registries/renderers.ts";
 export function registerPermissionDock(docks: DockRegistry): void {
@@ -30,116 +29,73 @@ import {
   Show,
   Switch,
 } from "solid-js";
-import type { PermissionRequest } from "@otk/protocol";
-import type { PermissionReply } from "@otk/protocol";
-import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
-import { type SessionPorts, useSessionPorts } from "../registries/session.tsx";
-import { oldestPermission } from "@otk/client";
-import TakeoverHeader from "./TakeoverHeader.tsx";
-import PermissionSummary from "./PermissionSummary.tsx";
-import RequestAge from "./RequestAge.tsx";
 import type {
-  SurfaceRegistry,
-  TakeoverDefinition,
-} from "../registries/shell.ts";
-export function registerPermissionTakeover(
-  registry: SurfaceRegistry<TakeoverDefinition>,
-): void {
-  registry.register({
-    id: "permissions",
-    capability: "permissions",
-    component: PermissionTakeover,
-    active: (session) =>
-      !!oldestPermission(
-        visiblePermissions(session),
-        session.sessionID(),
-        session.entry,
-      ),
-  });
+  PermissionOption,
+  PermissionReply,
+  PermissionRequest,
+} from "@otk/protocol";
+import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
+import RequestDismiss from "./RequestDismiss.tsx";
+import { bindDirtyInput } from "../state/dirty-input.ts";
+import PermissionSummary from "./PermissionSummary.tsx";
+import { permissionMode, permissionPrimaryLabel } from "./permission-option.ts";
+import RequestAge from "./RequestAge.tsx";
+import type { TakeoverPorts } from "../registries/shell.ts";
+
+export interface PermissionDockInputs {
+  server?: string;
+  connected?: boolean;
+  feedback?: Feedback;
+  response?: RequestResponse;
+  message: string;
+  onMessage(value: string): void;
+  onBeforeReply(): void;
+  onReplyFailure(error: unknown): void;
 }
-function waitingPermissions(session: SessionPorts) {
-  return session.approvals
-    ? session.approvals.attention(session.connected?.() ?? false).permissions(
-      session.permissions(),
-    )
-    : session.permissions();
-}
-function visiblePermissions(session: SessionPorts) {
-  return waitingPermissions(session).filter((request) =>
-    session.permissionVisible?.(request) ?? true
-  );
-}
-function PermissionTakeover(
-  props: { notice?: () => import("solid-js").Element; focusNotice?(): void } =
-    {},
-) {
-  const session = useSessionPorts(), { commands } = useCommandPorts();
-  const request = () =>
-    oldestPermission(
-      visiblePermissions(session),
-      session.sessionID(),
-      session.entry,
-    );
-  const automatic = () =>
-    session.permissions().length - waitingPermissions(session).length;
-  return (
-    <>
-      <Show when={automatic() > 0 && !request()}>
-        <p class="otk-auto-approving" role="status">Auto-approving…</p>
-      </Show>
-      <PermissionDock
-        notice={props.notice}
-        focusNotice={props.focusNotice}
-        request={request()}
-        activity={requestIdle(
-          session.entry(request()?.sessionID ?? "")?.timeUpdated,
-          Date.now(),
-        )}
-        where={request()
-          ? `${request()!.kind} in ${
-            session.location?.(request()!.sessionID) ??
-              session.entry(request()!.sessionID)?.title ?? request()!.sessionID
-          }`
-          : undefined}
-        childTitle={request()?.sessionID !== session.sessionID()
-          ? session.entry(request()?.sessionID ?? "")?.title ||
-            request()?.sessionID
-          : undefined}
-        onDirty={(value, input) => session.dirty("permissions", value, input)}
-        onReply={(input) => commands.run("permission.reply", input)}
-      />
-    </>
-  );
-}
-function RequestDock(
-  props: {
+
+export default function PermissionDock(
+  props: PermissionDockInputs & {
     request: PermissionRequest;
+    held?: boolean;
+    reserved?: number;
+    measure?(element: HTMLElement): () => void;
     activity?: ReturnType<typeof requestIdle>;
     notice?: () => import("solid-js").Element;
     focusNotice?(): void;
+    opened?: TakeoverPorts["opened"];
     childTitle?: string;
     where?: string;
     onReply(input: PermissionReply): Promise<void>;
+    onDismiss?(): void;
     onDirty(value: boolean, input?: string): void;
   },
-) {
-  const session = useSessionPorts();
-  const feedback = session?.feedback;
-  const operation = bindFeedback(() => feedback);
-  const [mode, setMode] = createSignal<"normal" | "always" | "reject">(
-    "normal",
+): import("solid-js").Element {
+  const [reviewId, setReviewId] = createSignal<string>();
+  const options = () => props.request.options;
+  const review = () => options().find((option) => option.id === reviewId());
+  const mode = () => permissionMode(review());
+  const message = () => props.message;
+  const response = () => props.response;
+  const pending = () => response()?.state === "sending";
+  const feedbackPending = {
+    kind: "pending",
+    text: "Sending response...",
+  } as const;
+  let active = true,
+    card!: HTMLElement,
+    pendingStatus: { focus(): void } | undefined,
+    first: HTMLButtonElement | undefined;
+  bindDirtyInput(
+    () => ({ dirty: !!message(), text: message() }),
+    (dirty, text) => props.onDirty(dirty, text),
   );
-  const [message, setMessage] = createSignal(""),
-    [pending, setPending] = createSignal(false),
-    [error, setError] = createSignal<FailureValue>("");
-  let active = true, card!: HTMLElement, pendingStatus!: HTMLDivElement;
   createEffect(
-    () => ({ pending: pending(), feedback: operation() }),
+    () => ({ pending: pending(), feedback: props.feedback }),
     (value) => {
-      if (value.pending) {
+      if (value.pending && !props.held) {
         onSettled(() => {
-          if (props.focusNotice && value.feedback) props.focusNotice();
-          else pendingStatus?.focus();
+          if (pendingStatus) pendingStatus.focus();
+          else if (props.focusNotice && value.feedback) props.focusNotice();
         });
       }
     },
@@ -153,42 +109,34 @@ function RequestDock(
   onSettled(() => () => {
     active = false;
   });
-  const answer = async (reply: PermissionReply["reply"]) => {
-    if (pending() || !primary.permitted()) return;
+  onSettled(() => props.opened?.(() => first));
+  onSettled(() => props.measure?.(card));
+  async function answer(optionId: string) {
+    const option = options().find((option) => option.id === optionId);
+    if (!option || pending() || !primary.permitted()) return;
     const input: PermissionReply = {
       requestID: props.request.id,
       sessionID: props.request.sessionID,
-      reply,
-      message: reply === "reject" ? message().trim() || undefined : undefined,
+      optionId,
+      message: permissionMode(option) === "reject"
+        ? message().trim() || undefined
+        : undefined,
     };
-    setPending(true);
-    feedback?.clear();
-    setError("");
+    props.onBeforeReply();
     try {
       await props.onReply(input);
-      props.onDirty(false);
+      if (active) props.onDirty(false);
     } catch (error) {
-      if (feedback) feedback.fail(error);
-      else if (active) {
-        setError(
-          failureValue(error, { actionLabel: "Sending permission response" }),
-        );
-      }
-    } finally {
-      if (active) setPending(false);
+      if (response()?.state === "refused") return;
+      props.onReplyFailure(error);
     }
-  };
-  const primary = createPrimaryAction<PermissionReply["reply"]>({
-    label: () =>
-      mode() === "always"
-        ? "Confirm allow always"
-        : mode() === "reject"
-        ? "Reject request"
-        : "Allow once",
+  }
+  const primary = createPrimaryAction<string>({
+    label: () => permissionPrimaryLabel(options()[0], review()),
     unavailable: () =>
-      !active
+      !active || props.held || !options().length
         ? "Permission is no longer active"
-        : session?.connected?.() === false
+        : props.connected === false
         ? "Reconnect to respond"
         : undefined,
     pending,
@@ -196,27 +144,46 @@ function RequestDock(
     run: answer,
   });
   const primaryState = bindPrimaryAction(primary);
+  function firstOf(kind: PermissionOption["kind"]) {
+    return options().find((option) => option.kind === kind);
+  }
+  function choose(option: PermissionOption | undefined) {
+    if (!option || pending() || props.held) return;
+    if (permissionMode(option) !== "normal") setReviewId(option.id);
+    else return primary.invoke(option.id);
+  }
+  function confirm() {
+    const option = review();
+    return option && primary.invoke(option.id);
+  }
   const ports = useCommandPorts();
+  const hints = commandHints(ports);
   const once = ownedCommand(ports, {
     id: "permission.once",
     title: "Allow permission once",
+    description: "Permission - grant only this request.",
     category: "Attention",
-    enabled: () => primaryState().available,
-    run: () => primary.invoke("once"),
+    enabled: () =>
+      !props.held && primaryState().available && !!firstOf("allow_once"),
+    run: () => choose(firstOf("allow_once")),
   });
   const always = ownedCommand(ports, {
     id: "permission.always",
     title: "Review future permission grant",
+    description:
+      "Future permission - review a rule that allows later matching requests.",
     category: "Attention",
-    enabled: () => !pending(),
-    run: () => setMode("always"),
+    enabled: () => !props.held && !pending() && !!firstOf("allow_always"),
+    run: () => choose(firstOf("allow_always")),
   });
   const reject = ownedCommand(ports, {
     id: "permission.reject",
     title: "Review permission rejection",
+    description:
+      "Permission rejection - review denying this request and optionally add a reason.",
     category: "Attention",
-    enabled: () => !pending(),
-    run: () => setMode("reject"),
+    enabled: () => !props.held && !pending() && !!firstOf("reject_once"),
+    run: () => choose(firstOf("reject_once")),
   });
   // Fixed widget keys, active only on this card's non-text controls in normal mode.
   const shortcuts = {
@@ -224,33 +191,62 @@ function RequestDock(
     always: { key: "2", run: always },
     reject: { key: "3", run: reject },
   };
+  const focusedHint = (id: string, key: string) =>
+    `${hints.tooltip(id)} (${hints.format(key)} when focused)`;
+  function optionHint(option: PermissionOption | undefined) {
+    if (!option || firstOf(option.kind)?.id !== option.id) return;
+    const shortcut = option.kind === "allow_once"
+      ? shortcuts.once
+      : option.kind === "allow_always"
+      ? shortcuts.always
+      : option.kind === "reject_once"
+      ? shortcuts.reject
+      : undefined;
+    return shortcut && focusedHint(shortcut.run.commandId, shortcut.key);
+  }
   const answerCommand = ownedCommand(ports, {
     id: "permission.answer",
     title: "Answer permission",
+    description: "Permission - confirm the choice shown in review.",
     category: "Attention",
-    arguments: { type: "string", enum: ["once", "always", "reject"] },
-    enabled: () => primaryState().available,
-    run: (_ctx, reply: PermissionReply["reply"]) => primary.invoke(reply),
+    enabled: () => !props.held && primaryState().available && !!review(),
+    run: confirm,
   });
   const close = ownedCommand(ports, {
     id: "permission.close",
     title: "Close permission confirmation",
+    description:
+      "Permission review - return to the pending request without granting or rejecting.",
     category: "Attention",
-    run: () => setMode("normal"),
+    run: () => review() ? setReviewId(undefined) : props.onDismiss?.(),
   });
   onSettled(() =>
-    ports.keyboard?.layer("permission.close", () => mode() !== "normal", 20)
+    ports.keyboard?.layer(
+      "permission.close",
+      () => !props.held && card.contains(document.activeElement),
+      20,
+    )
   );
   return (
     <section
-      class="otk-permission-dock"
+      class={["otk-permission-dock", { "is-held": props.held }]}
+      data-reserved={props.reserved === undefined || mode() !== "normal"
+        ? undefined
+        : "true"}
+      style={{
+        "--permission-slot-block": props.reserved === undefined
+          ? undefined
+          : `${props.reserved}px`,
+      }}
+      inert={props.held}
+      aria-hidden={props.held ? "true" : undefined}
       tabindex="-1"
       ref={(element) => {
         card = element;
       }}
       aria-label="Pending permission"
       onKeyDown={(event) => {
-        if (event.key === "Escape" && mode() !== "normal") {
+        if (event.key === "Escape") {
           event.preventDefault();
           void close();
           return;
@@ -270,20 +266,29 @@ function RequestDock(
       }}
     >
       <Takeover
+        request={props.request}
         notice={props.notice}
-        title={
-          <TakeoverHeader
-            title={props.request.detail.kind === "bash"
-              ? "Run this command?"
-              : "Allow this action?"}
-            detail={props.request.title}
-            where={props.where ?? props.request.kind}
-            childTitle={props.childTitle}
-          />
-        }
+        fill={props.reserved !== undefined && mode() === "normal"}
+        bodyLabel={props.reserved === undefined
+          ? undefined
+          : "Permission details"}
+        responseFeedback={pending()
+          ? feedbackPending
+          : requestRefusal(response())}
+        responseControl={(control) => pendingStatus = control}
+        heading={() => ({
+          entityKey: `session:${props.request.sessionID}`,
+          title: props.request.detail.kind === "bash"
+            ? "Run this command?"
+            : "Allow this action?",
+          detail: props.request.title,
+          where: props.where ?? props.request.kind,
+          childTitle: props.childTitle,
+        })}
         actions={() => (
           <div class="otk-permission-actions">
             <PrimaryAction
+              ref={(button) => first = button}
               state={primaryState()}
               // Rejection keeps its native form: the primary submits the
               // rejection message form; the form's submit handler answers.
@@ -292,46 +297,43 @@ function RequestDock(
                 ? `otk-reject-${props.request.id}`
                 : undefined}
               onInvoke={() =>
-                void answerCommand(
-                  mode() === "always"
-                    ? "always"
-                    : mode() === "reject"
-                    ? "reject"
-                    : "once",
-                )}
-              class="otk-primary otk-pill"
-              title={mode() === "normal"
-                ? `Allow once (${shortcuts.once.key} when focused)`
-                : primaryState().label}
+                void (review() ? answerCommand() : choose(options()[0]))}
+              class="otk-pill"
+              tooltip={mode() === "normal"
+                ? optionHint(options()[0])
+                : hints.tooltip(answerCommand.commandId)}
               description={props.activity?.resume}
             />
-            <Show when={pending() && !(props.focusNotice && operation())}>
-              <FeedbackStatus
-                ref={(element) => pendingStatus = element}
-                focusable
-                feedback={{ kind: "pending", text: "Sending response…" }}
-              />
-            </Show>
             <Switch>
               <Match when={mode() === "normal"}>
-                <button
-                  type="button"
-                  hidden={pending()}
-                  onClick={() => void always()}
-                  class="otk-pill"
-                  title={`Review future grant (${shortcuts.always.key} when focused)`}
-                >
-                  Always allow
-                </button>
-                <button
-                  type="button"
-                  hidden={pending()}
-                  onClick={() => void reject()}
-                  class="otk-pill"
-                  title={`Reject (${shortcuts.reject.key} when focused)`}
-                >
-                  Reject
-                </button>
+                <For each={options().slice(1)} keyed={false}>
+                  {(option) => (
+                    <Show
+                      when={permissionMode(option()) === "normal"}
+                      fallback={
+                        <button
+                          type="button"
+                          hidden={pending()}
+                          onClick={() => void choose(option())}
+                          class="otk-pill"
+                          {...tooltip(optionHint(option()))}
+                        >
+                          {option().label}
+                        </button>
+                      }
+                    >
+                      <button
+                        type="button"
+                        hidden={pending()}
+                        onClick={() => void primary.invoke(option().id)}
+                        class="otk-pill"
+                        {...tooltip(optionHint(option()))}
+                      >
+                        {option().label}
+                      </button>
+                    </Show>
+                  )}
+                </For>
                 <input
                   class="otk-rejection-reason"
                   aria-label="Reason for rejecting (optional)"
@@ -339,11 +341,7 @@ function RequestDock(
                   value={message()}
                   readonly={pending()}
                   onInput={(event) => {
-                    setMessage(event.currentTarget.value);
-                    props.onDirty(
-                      !!event.currentTarget.value,
-                      event.currentTarget.value,
-                    );
+                    props.onMessage(event.currentTarget.value);
                   }}
                 />
               </Match>
@@ -351,6 +349,7 @@ function RequestDock(
                 <button
                   type="button"
                   hidden={pending()}
+                  {...tooltip(hints.tooltip(close.commandId))}
                   onClick={() => void close()}
                   class="otk-pill"
                 >
@@ -361,6 +360,7 @@ function RequestDock(
                 <button
                   type="button"
                   hidden={pending()}
+                  {...tooltip(hints.tooltip(close.commandId))}
                   onClick={() => void close()}
                   class="otk-pill"
                 >
@@ -368,16 +368,19 @@ function RequestDock(
                 </button>
               </Match>
             </Switch>
+            <RequestDismiss onDismiss={props.onDismiss} />
           </div>
         )}
       >
-        <Show when={props.activity}>
-          {(activity) => <RequestAge label={activity().label} />}
-        </Show>
-        <PermissionSummary request={props.request} />
-        <Show when={error()}>
-          <FeedbackStatus feedback={errorFeedback(error())} />
-        </Show>
+        <RequestAge value={props.activity?.lead ? props.activity : undefined} />
+        <PermissionSummary
+          request={props.request}
+          server={props.server}
+          focusHome={() => {
+            if (card.isConnected) card.focus({ preventScroll: true });
+            else props.focusNotice?.();
+          }}
+        />
         <Show when={mode() === "always"}>
           <div class="otk-permission-confirm">
             <p>Allow these patterns for future requests?</p>
@@ -394,18 +397,17 @@ function RequestDock(
             class="otk-permission-reject"
             onSubmit={(event) => {
               event.preventDefault();
-              void answerCommand("reject");
+              void answerCommand();
             }}
           >
             <label>
-              Optional rejection message<textarea
-                class={scrollRegion()}
+              Optional rejection message<ScrollRegion
+                as="textarea"
                 name="rejection"
                 value={message()}
                 onInput={(event) => {
                   const value = event.currentTarget.value;
-                  setMessage(value);
-                  props.onDirty(!!value, value);
+                  props.onMessage(value);
                 }}
               />
             </label>
@@ -413,37 +415,5 @@ function RequestDock(
         </Show>
       </Takeover>
     </section>
-  );
-}
-export default function PermissionDock(
-  props: {
-    request?: PermissionRequest;
-    activity?: ReturnType<typeof requestIdle>;
-    notice?: () => import("solid-js").Element;
-    focusNotice?(): void;
-    childTitle?: string;
-    where?: string;
-    onReply(input: PermissionReply): Promise<void>;
-    onDirty(value: boolean, input?: string): void;
-  },
-): import("solid-js").Element {
-  return (
-    <For
-      each={props.request ? [props.request] : []}
-      keyed={(request) => request.id}
-    >
-      {(request) => (
-        <RequestDock
-          notice={props.notice}
-          focusNotice={props.focusNotice}
-          request={request()}
-          activity={props.activity}
-          childTitle={props.childTitle}
-          where={props.where}
-          onReply={(input) => props.onReply(input)}
-          onDirty={(value, input) => props.onDirty(value, input)}
-        />
-      )}
-    </For>
   );
 }

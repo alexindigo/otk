@@ -3,20 +3,20 @@
    dock's share of the centre column; only the body's own scroller scrolls. */
 .otk-takeover {
   --overlay-bg: var(--otk-bg-elevated);
-  --overlay-border: var(--otk-border);
+  --overlay-border: color-mix(in srgb, var(--takeover-signal) 42%, var(--otk-border));
   --overlay-radius: var(--radius-composer);
   --overlay-shadow: var(--otk-composer-shadow);
   display: flex;
   flex-direction: column;
   width: 100%;
   max-width: var(--lane-width);
-  max-height: 100%;
+  max-block-size: var(--takeover-block-limit, 100%);
   min-height: 0;
   margin-inline: auto;
+  container: takeover / inline-size;
 }
-.otk-takeover > .otk-surface {
-  flex: 1 1 auto;
-  min-height: 0;
+.otk-takeover:focus-within {
+  --overlay-border: var(--otk-focus);
 }
 .otk-takeover.is-noticed {
   --overlay-radius: 0 0 var(--radius-composer) var(--radius-composer);
@@ -27,4 +27,15 @@
   border-radius: var(--radius-composer) var(--radius-composer) 0 0;
   overflow: clip;
   flex: none;
+}
+.otk-takeover-hidden {
+  --overlay-border: var(--status-light-blocked);
+  --overlay-bg: color-mix(in srgb, var(--status-light-blocked) 9%, var(--otk-bg-elevated));
+  /* A header-only frame uses the height of its controls, not body spacing. */
+  --surface-block-inset: 0px;
+  --surface-title-block-inset: 0px;
+}
+
+.otk-takeover.fills-slot {
+  flex: 1 1 auto;
 }

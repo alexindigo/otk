@@ -28,6 +28,7 @@ export function mountSourceProbe() {
     };
   };
   const base = "Provider-only complete source ".repeat(2000);
+  const workID = "work", time = { start: 1, end: 2 };
   const message = (rank: number): AssistantMessage => ({
     id: "reply",
     sessionID: "tstv1-source",
@@ -39,7 +40,7 @@ export function mountSourceProbe() {
     cost: 0,
     interrupted: false,
     parts: [{
-      id: "work",
+      id: workID,
       kind: "external",
       name: "source.work",
       data: `${base}${rank}`,
@@ -51,7 +52,7 @@ export function mountSourceProbe() {
     bodies++;
     return <pre data-source-body>{props.part.data}</pre>;
   }, (part) => ({
-    work: { start: 1, end: 2 },
+    work: time,
     copyable: true,
     get text() {
       reads++;
@@ -60,6 +61,61 @@ export function mountSourceProbe() {
       return value;
     },
   }));
+  // A single fixed Work run, not a second derivation. Only the registered
+  // part's source changes in this standalone public-API probe.
+  const run = {
+    key: workID,
+    lane: "action" as const,
+    label: "Provider work",
+    partIDs: [workID],
+    live: false,
+    failed: false,
+    ...time,
+  };
+  const work: NonNullable<Parameters<typeof Message>[0]["work"]> = {
+    runs: {
+      runs: [run],
+      segments: [{
+        run: workID,
+        lane: "action",
+        failed: false,
+        live: false,
+        weightMs: 1,
+        title: run.label,
+        paint: { "is-live": false, "is-failed": false },
+      }],
+      actions: 1,
+      failed: [],
+      bookkeeping: [],
+      attempts: [],
+      attempt: () => undefined,
+      showStrip: true,
+      selectable: true,
+      trailingThoughts: [],
+      trailingRecords: [],
+      virtualKeys: [workID],
+      summary: "Work log: 1 action",
+      actionText: "1 action",
+      retainTime: () => undefined,
+      liveElapsed: () => undefined,
+      rowTime: () => undefined,
+      row: () => undefined,
+      runAt: (key) => key === workID ? run : undefined,
+      sourceOf: () => undefined,
+      failureOf: () => undefined,
+      toolOf: () => undefined,
+      copyable: () => true,
+      recordedActivity: () => undefined,
+      runOf: (partID) => partID === workID ? workID : undefined,
+    },
+    shown: false,
+    action: () => ({
+      availability: () => ({ available: true }) as const,
+      subscribe: () => () => {},
+      run: () => Promise.reject(new Error("The Work log must stay closed")),
+    }),
+    onFeedback() {},
+  };
   Object.assign(globalThis, {
     sourceProbe: {
       mount: setMounted,
@@ -92,6 +148,7 @@ export function mountSourceProbe() {
           <TranscriptContext>
             <Message
               message={current()}
+              work={work}
               prefs={DEFAULT_PREFS}
               permissions={[]}
               queued={false}

@@ -2,7 +2,12 @@
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession } from "../../fixtures/wire.ts";
-import { openWorkLogs, prompt } from "../../pages/transcript.ts";
+import {
+  openLatestWork,
+  openWork,
+  prompt,
+  sessionStatus,
+} from "../../pages/transcript.ts";
 
 test.use({ profile: "messages-tools" });
 test("messages.response-progress-motion-completion-interruption", {
@@ -27,8 +32,8 @@ test("messages.response-progress-motion-completion-interruption", {
   const held = await state.controller.call<{ gate: string }>("queueScript", {
     lease: state.lease.lease,
     chunks: [
-      "The response is still arriving.",
-      "\n\nMore content follows here.",
+      "The response is still arriving.\n\n",
+      "More content follows here.\n\nUnpublished progress tail.",
     ],
     delay: 100,
     gate: "held",
@@ -38,6 +43,8 @@ test("messages.response-progress-motion-completion-interruption", {
   await expect(
     page.locator("[data-role=assistant] .otk-message-content").last(),
   ).toContainText("More content follows here.");
+  await expect(page.locator("[data-role=assistant] .otk-text").last())
+    .not.toContainText("Unpublished progress tail.");
   await expect(page.locator(".otk-response-progress")).toHaveCount(1);
   const geometry = await page.evaluate(() => {
     const articles = Array.from(
@@ -105,6 +112,8 @@ test("messages.response-progress-motion-completion-interruption", {
   await expect(page.locator(".otk-messages")).toContainText(
     "The response is still arriving.More content follows here.",
   );
+  await expect(page.locator("[data-role=assistant] .otk-text").last())
+    .toContainText("Unpublished progress tail.");
   await expect(page.locator(`[data-session="${session.id}"]`)).toHaveAttribute(
     "data-status",
     "idle",
@@ -119,29 +128,42 @@ test("messages.response-progress-motion-completion-interruption", {
     },
   });
   const continued = await state.queue(
-    ["The next step is still streaming."],
+    ["The next step is still streaming.\n\nUnpublished interrupted tail."],
     "held",
   );
   await prompt(page, "Read the directory, then explain");
   await expect(page.locator("[data-role=assistant] .otk-text").last())
     .toHaveText("The next step is still streaming.");
-  await openWorkLogs(page);
+  await openLatestWork(page);
+  // Opening historical work can retire the live tail from the virtual range.
+  // Inspect the ongoing response through the public navigation owner.
+  await page.keyboard.press("Control+k");
+  await page.locator("input[name=command-search]").fill("Jump to latest");
+  await page.locator('[data-command="transcript.latest"]').click();
+  const activeReply = page.locator('.otk-messages [data-role="assistant"]')
+    .filter({ hasText: "The next step is still streaming." });
+  const work = await openWork(activeReply);
+  await expect(work.locator("[data-tool=bash]")).toHaveCount(1);
   await expect(page.locator(".otk-response-progress")).toHaveCount(1);
   expect(
-    await page.locator("[data-role=assistant]").last().evaluate((article) =>
-      !!article.querySelector("[data-tool=bash]") &&
+    await activeReply.evaluate((article) =>
+      !!article.querySelector('.otk-work-strip[aria-current="true"]') &&
       !!article.querySelector(".otk-message-content")!.lastElementChild
         ?.matches(".otk-response-progress")
     ),
   ).toBe(true);
+  // Park the pointer off the transcript so a usage preview cannot claim Escape.
+  await work.getByRole("heading", { name: "Work log", exact: true }).hover();
+  await expect(page.locator(":popover-open, dialog[open]")).toHaveCount(0);
   await page.keyboard.press("Escape");
+  await expect(page.locator("[data-interrupt-confirmation]"))
+    .toHaveAccessibleDescription(/Esc again to interrupt/);
   await page.keyboard.press("Escape");
   await expect(page.locator(".otk-response-progress")).toHaveCount(0);
-  await expect(page.locator(`[data-session="${session.id}"]`)).toHaveAttribute(
-    "data-status",
-    "idle",
-  );
+  await sessionStatus(page, session.id, "idle");
   await expect(page.locator("[data-role=assistant] footer").last())
     .toContainText("interrupted");
+  await expect(page.locator("[data-role=assistant] .otk-text").last())
+    .toContainText("Unpublished interrupted tail.");
   await state.release(continued.gate);
 });

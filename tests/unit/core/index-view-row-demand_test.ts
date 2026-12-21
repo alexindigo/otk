@@ -9,6 +9,7 @@ import {
 } from "@otk/protocol";
 import { IndexStore } from "../../../core/index/store.ts";
 import { IndexView } from "../../../core/index/view.ts";
+import { RequestAttention } from "../../../core/features/request-attention.ts";
 
 function entry(id: string, directory: string, parentID?: string): IndexEntry {
   return {
@@ -50,6 +51,101 @@ function entry(id: string, directory: string, parentID?: string): IndexEntry {
     },
   };
 }
+
+Deno.test("released automatic permissions update an existing foreign question route", () => {
+  const index = new IndexStore(), client = createIndex();
+  const row = entry("tstv1-routed", "/foreign");
+  index.upsert({
+    ...row,
+    attention: { ...row.attention, permissions: 1, questions: 1 },
+    activity: {
+      permissions: { keys: ["automatic"], fresh: true },
+      inputs: { keys: ["question"], fresh: true },
+    },
+  });
+  index.flush();
+  let released: { id: string }[] = [];
+  const routes = new RequestAttention(index, () => released);
+  const scope = { epoch: 0, directory: "/other", crumbs: [], rows: [] };
+  let revision = 0;
+  const view = new IndexView(
+    index,
+    () => scope,
+    () => routes.keys(),
+    (frame) => {
+      if (frame.t === "index.snapshot" || frame.t === "index.patch") {
+        assertEquals(client.receive("s", frame), true);
+        revision = frame.rev;
+      }
+    },
+    (row, scope) => routes.project(row, scope),
+  );
+  const observed = () => client.get("s", row.id);
+  try {
+    view.snapshot();
+    assertEquals(observed()?.activity?.inputs?.keys, ["question"]);
+    assertEquals(observed()?.activity?.permissions?.keys, []);
+    assertEquals(observed()?.attention.permissions, 0);
+    view.applied(0, revision);
+    released = [{ id: "automatic" }];
+    view.refresh();
+    assertEquals(observed()?.activity?.permissions?.keys, ["automatic"]);
+    assertEquals(observed()?.attention.permissions, 1);
+    view.applied(0, revision);
+    released = [];
+    view.refresh();
+    assertEquals(observed()?.activity?.permissions?.keys, []);
+    assertEquals(observed()?.activity?.inputs?.keys, ["question"]);
+  } finally {
+    view.close();
+    routes.close();
+  }
+});
+
+Deno.test("transcript references admit only known sessions, independently of sidebar rows", () => {
+  const index = new IndexStore(), client = createIndex();
+  const parent = entry("tstv1-parent", "/repo");
+  const child = entry("tstv1-child", "/worktree", parent.id);
+  const unknown = "tstv1-unknown";
+  index.upsert(parent);
+  index.upsert(child);
+  index.flush();
+  let scope: ViewLease = {
+    epoch: 0,
+    selected: parent.id,
+    crumbs: [],
+    rows: [],
+  };
+  let rev = 0;
+  const view = new IndexView(index, () => scope, () => [], (frame) => {
+    if (frame.t === "index.snapshot" || frame.t === "index.patch") {
+      assertEquals(client.receive("s", frame), true);
+      rev = frame.rev;
+    }
+  });
+  const stop = index.listen((frame) => view.refresh(frame));
+  try {
+    view.snapshot();
+    assertEquals(client.get("s", child.id), undefined);
+    view.applied(0, rev);
+    scope = { ...scope, epoch: 1, references: [child.id, unknown] };
+    view.refresh();
+    assertEquals(client.get("s", child.id)?.title, child.title);
+    assertEquals(client.get("s", child.id)?.digest.turns, {});
+    assertEquals(client.get("s", unknown), undefined);
+    view.applied(1, rev);
+    index.upsertMetadata({ ...child, title: "Updated" });
+    index.flush();
+    assertEquals(client.get("s", child.id)?.title, "Updated");
+    view.applied(1, rev);
+    scope = { ...scope, epoch: 2, references: [] };
+    view.refresh();
+    assertEquals(client.get("s", child.id), undefined);
+  } finally {
+    stop();
+    view.close();
+  }
+});
 
 Deno.test("index epoch replay reports restored admissions but not content-only updates", () => {
   const index = new IndexStore(), row = entry("tstv1-restored", "/p");

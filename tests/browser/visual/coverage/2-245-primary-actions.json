@@ -1,0 +1,23 @@
+{
+  "issue": "2.245",
+  "frames": {
+    "cta-add-project@1280": "The project directory form offers Create session.",
+    "cta-save-task@1280": "The task name form offers Save task.",
+    "cta-add-server@1280": "The server discovery form offers Add server.",
+    "cta-save-project@1280": "Editing the project name enables Save changes.",
+    "cta-save-execution@1280": "Choosing a new execution target enables Save execution.",
+    "cta-save-theme@1280": "The Theme dialog offers Save theme.",
+    "cta-confirm-close@1280": "Closing a working task member offers Continue in the confirmation dialog.",
+    "cta-setup@1280": "An unconfigured server offers Set up OTK.",
+    "cta-login@1280": "An authentication-required server offers Log in.",
+    "cta-delete-program@1280": "Program deletion asks for destructive confirmation.",
+    "cta-retry-execution@1280": "A failed container launch offers Retry.",
+    "cta-terminal-run@1280": "A staged terminal command offers Run without executing it.",
+    "cta-connect-provider@1280": "The key-based provider flow offers Connect.",
+    "cta-start-sign-in@1280": "The browser-based flow offers Start sign-in.",
+    "cta-complete-sign-in@1280": "The code completion form offers Complete sign-in.",
+    "cta-rename-account@1280": "The provider rename form offers Save name.",
+    "cta-activate-account@1280": "The provider account change offers Make active.",
+    "cta-remove-account@1280": "The provider account removal form offers Remove account."
+  }
+}

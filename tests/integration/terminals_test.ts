@@ -3,16 +3,19 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
 import { RequestFailure, SidecarConnection, TerminalSocket } from "@otk/client";
 import type { Harness } from "@otk/harness";
-import type {
-  ContentSession,
-  IndexMetadata,
-  TerminalInfo,
+import {
+  type ContentSession,
+  entityKey,
+  type IndexMetadata,
+  type TerminalInfo,
 } from "@otk/protocol";
 import { startApplication } from "../../application.ts";
+import { InstanceRegistry } from "../../core/instances.ts";
 import { PtyDaemon, readHandoff } from "../../core/terminals/daemon.ts";
 import { embeddedPtyBinary } from "../../core/terminals/binary.ts";
 import { bounded, resources, tempDir, test } from "../support/resources.ts";
 import { cfg } from "../support/config.ts";
+import { nativeFixtureEnv } from "../support/native-environment.ts";
 import { originFetch } from "../support/request-wire.ts";
 
 const A = "tstv1-terminal-a", B = "tstv1-terminal-b", C = "tstv1-terminal-c";
@@ -43,8 +46,10 @@ async function application(
     root?: string;
     failStart?: boolean;
     indexed?: boolean;
+    containerOwners?: boolean;
     removed?: Set<string>;
     environment?: Record<string, string>;
+    beforeIdentities?: (ids: readonly string[]) => Promise<void>;
   } = {},
 ) {
   const root = options.root ?? await tempDir("terminal-app-");
@@ -96,15 +101,15 @@ async function application(
       },
       stop: () => Promise.resolve(),
       subscriptions() {},
-      identities: (ids) =>
-        Promise.resolve(
-          ids.filter((id) =>
-            !removed.has(id) && (id === A || id === B || id === C)
-          ).map((id) => ({
-            id,
-            directory: id === C ? join(root, "other-checkout") : root,
-          })),
-        ),
+      identities: async (ids) => {
+        await options.beforeIdentities?.(ids);
+        return ids.filter((id) =>
+          !removed.has(id) && (id === A || id === B || id === C)
+        ).map((id) => ({
+          id,
+          directory: id === C ? join(root, "other-checkout") : root,
+        }));
+      },
       getSession: (id) => Promise.resolve(session(id)),
       createSession: () => Promise.resolve(session(A)),
       listChildren: () => Promise.resolve([]),
@@ -114,23 +119,66 @@ async function application(
         Promise.reject(new Error("No transcript requested by terminal tests")),
     },
   };
-  const environment: Record<string, string> = {
-    ...Deno.env.toObject(),
+  const container = (name: string, id: string): Harness => ({
+    core: {
+      ...backend.core,
+      start(sink) {
+        sink.connection("connected");
+        sink.indexReset([metadata(id)]);
+        return Promise.resolve();
+      },
+      identities: (ids) =>
+        Promise.resolve(
+          ids.includes(id) ? [{ id, directory: root }] : [],
+        ),
+    },
+    capabilities: {
+      containerTerminal: {
+        status: () => ({ available: true }),
+        launch: (directory) => ({
+          argv: [
+            "/bin/bash",
+            "-c",
+            'export FIXTURE_HOSTNAME=$1; hostname() { echo "$FIXTURE_HOSTNAME"; }; export -f hostname; cd "$2" && exec bash --noprofile --norc',
+            "fixture",
+            name,
+            directory,
+          ],
+        }),
+      },
+    },
+  });
+  const instances = options.containerOwners
+    ? new InstanceRegistry(
+      { id: "other", kind: "external" },
+      container("fake-other", A),
+    )
+    : InstanceRegistry.standalone(backend);
+  const second = options.containerOwners
+    ? instances.add(
+      { id: "p-second", kind: "external" },
+      container("fake-second", B),
+    )
+    : undefined;
+  const environment = nativeFixtureEnv({
     SHELL: "/bin/bash",
     XDG_DATA_HOME: join(root, "data"),
     ...options.environment,
-  };
-  delete environment.INVOCATION_ID;
+  });
   if (options.unavailable) environment.OTK_PTY_BIN = join(root, "missing-pty");
   const app = await startApplication(
     settings,
-    backend,
+    instances,
     fromFileUrl(new URL("../../web/dist/", import.meta.url)),
     { environment },
   );
+  if (second) {
+    const placement = app.ownership.scope(second.publication());
+    assert(placement.claim(B));
+  }
   const remove = (id: string) => {
     removed.add(id);
-    app.index.applyDigest({
+    return app.index.applyDigest({
       id,
       revision: 1,
       summary: { state: "ready", revision: 1, messageCount: 0 },
@@ -138,7 +186,7 @@ async function application(
       deleted: { at: 2, how: "provider" },
     });
   };
-  for (const id of removed) remove(id);
+  for (const id of removed) await remove(id);
   const stop = resources().defer(
     "terminal application and handed-off daemon",
     async () => {
@@ -164,6 +212,75 @@ async function application(
     remove,
   };
 }
+
+test("same checkout container terminals follow their owner while host tabs stay shared", async () => {
+  const app = await application({ containerOwners: true });
+  const { conn } = await rpc(app.url);
+  const size = { cols: 80, rows: 24 };
+  const a = await conn.rpc.call("terminal.create", {
+    sessionID: A,
+    target: "container",
+    ...size,
+  });
+  const b = await conn.rpc.call("terminal.create", {
+    sessionID: B,
+    target: "container",
+    ...size,
+  });
+  const host = await conn.rpc.call("terminal.create", {
+    sessionID: A,
+    ...size,
+  });
+  const socket = await Probe.open(app.url);
+  await socket.attach(1, a.id, A);
+  await socket.attach(2, b.id, B);
+  await socket.attach(3, host.id, B);
+  const actualHost = await new Deno.Command("hostname").output();
+  assert(actualHost.success);
+  for (
+    const [channel, hostname] of [[1, "fake-other"], [2, "fake-second"], [
+      3,
+      new TextDecoder().decode(actualHost.stdout).trim(),
+    ]] as const
+  ) {
+    socket.input(channel, "hostname; pwd\r");
+    await socket.text(channel, `\n${hostname}\n${app.root}\n`);
+  }
+  assertEquals([Reflect.get(a, "instance"), Reflect.get(b, "instance")], [
+    "other",
+    "p-second",
+  ]);
+  for (
+    const [sessionID, own, foreign, channel] of [[A, a, b, 4], [
+      B,
+      b,
+      a,
+      5,
+    ]] as const
+  ) {
+    assertEquals(
+      (await conn.rpc.call("terminal.list", { sessionID })).map((tab) =>
+        tab.id
+      ),
+      [own.id, host.id],
+    );
+    socket.send({
+      t: "attach",
+      ch: channel,
+      session: sessionID,
+      terminal: foreign.id,
+    });
+    assertEquals((await socket.control("error", channel)).code, "not-found");
+    const failure = await assertRejects(
+      () =>
+        conn.rpc.call("terminal.close", { sessionID, terminalID: foreign.id }),
+      RequestFailure,
+    );
+    assertEquals(failure.failure.code, "not-found");
+    await conn.rpc.call("terminal.close", { sessionID, terminalID: own.id });
+  }
+  await conn.rpc.call("terminal.close", { sessionID: B, terminalID: host.id });
+});
 async function rpc(url: string) {
   let socket: WebSocket | undefined;
   const conn = new SidecarConnection(url, { status() {}, frame() {} }, {
@@ -666,11 +783,17 @@ test("checkout dependency publication observes owner counts, orphan-only project
     conn: SidecarConnection,
     directory: string,
     count: number,
+    owners: readonly string[] = [],
   ) {
     const end = Date.now() + 8000;
     for (;;) {
       const inbox = (await conn.rpc.call("inbox.get", {})).inbox;
-      if ((inbox.summaries?.[directory]?.dependencies ?? 0) === count) {
+      if (
+        (inbox.summaries?.[directory]?.dependencies ?? 0) === count &&
+        owners.every((id) =>
+          inbox.entities?.[entityKey("session", id)]?.dependencies === 1
+        )
+      ) {
         return inbox;
       }
       assert(
@@ -683,11 +806,16 @@ test("checkout dependency publication observes owner counts, orphan-only project
     }
   }
   await socket.stop();
-  const active = await summary(client.conn, app.root, 2);
+  const active = await summary(client.conn, app.root, 2, [A, B]);
   assertEquals(active.summaries?.[app.root]?.status, "dependencies");
-  assertEquals(active.supervision?.[A]?.state, "none");
-  assertEquals(active.supervision?.[A]?.dependencies?.running, 1);
-  assertEquals(active.supervision?.[B]?.dependencies?.running, 1);
+  // D62/D65: terminal dependencies and native activity come from the same
+  // session entity; the former does not make an idle native session working.
+  const ownerA = active.entities?.[entityKey("session", A)];
+  const ownerB = active.entities?.[entityKey("session", B)];
+  assertEquals(ownerA?.state, "none");
+  assertEquals(ownerB?.state, "none");
+  assertEquals(ownerA?.dependencies, 1);
+  assertEquals(ownerB?.dependencies, 1);
   assert(active.tasks.some((row) => row.id === task.id));
   const control = await Probe.open(app.url);
   await control.attach(1, a.id, B);
@@ -696,8 +824,8 @@ test("checkout dependency publication observes owner counts, orphan-only project
   control.input(1, "sleep 60\r");
   await summary(client.conn, app.root, 2);
   await control.stop();
-  app.remove(A);
-  app.remove(B);
+  await app.remove(A);
+  await app.remove(B);
   const orphaned = await summary(client.conn, app.root, 2);
   assertEquals(orphaned.summaries?.[app.root]?.sessionCount, 0);
   assertEquals(orphaned.summaries?.[app.root]?.status, "dependencies");
@@ -712,4 +840,43 @@ test("checkout dependency publication observes owner counts, orphan-only project
   const recovered = await summary(nextClient.conn, next.root, 2);
   assertEquals(recovered.summaries?.[next.root]?.sessionCount, 0);
   assertEquals(recovered.summaries?.[next.root]?.status, "dependencies");
+});
+
+test("terminal operations do not overwrite the checkout's inactive policy", async () => {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let holdClose = false;
+  const app = await application({
+    indexed: true,
+    async beforeIdentities(ids) {
+      if (!holdClose || ids.length !== 1 || ids[0] !== A) return;
+      holdClose = false;
+      entered.resolve();
+      await release.promise;
+    },
+  });
+  const client = await rpc(app.url);
+  const terminal = await client.conn.rpc.call("terminal.create", {
+    sessionID: A,
+    cols: 80,
+    rows: 24,
+  });
+  holdClose = true;
+  const closing = client.conn.rpc.call("terminal.close", {
+    sessionID: A,
+    terminalID: terminal.id,
+  });
+  try {
+    await bounded("terminal close waiting on its owner", entered.promise);
+    const policy = await client.conn.rpc.call("projects.inactive", {
+      directory: app.root,
+      inactive: true,
+    });
+    assertEquals(policy.inactive, true);
+  } finally {
+    release.resolve();
+    await closing;
+  }
+  const projects = await client.conn.rpc.call("projects.list", {});
+  assertEquals(projects.find((p) => p.directory === app.root)?.inactive, true);
 });

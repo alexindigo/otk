@@ -1,0 +1,13 @@
+{
+  "issue": "D109 / D111 / 2.221",
+  "frames": {
+    "question-hidden@1280": "The pending question is hidden; its existing reopen pill sits above the composer instead of the expanded dock.",
+    "question-hidden@600": "The hidden question's reopen pill stays visible above the narrow composer without covering its controls.",
+    "permission-hidden@1280": "The pending permission is hidden; its existing reopen pill sits above the composer instead of the expanded dock.",
+    "permission-hidden@600": "The hidden permission's reopen pill stays visible above the narrow composer without covering its controls.",
+    "question-composer-answer@1280": "Before D111, the expanded question dock contains its own custom-answer field and hides the normal composer.",
+    "question-composer-answer@600": "Before D111, the narrow question dock shows the custom-answer field below the choices, not in the composer.",
+    "question-answered@1280": "Before D111, the transcript shows the continuation as one assistant reply and a Work log link, without separate question or answer turns.",
+    "question-answered@600": "Before D111, the narrow transcript shows the same single assistant reply with its Work log link and no separate question or answer turns."
+  }
+}

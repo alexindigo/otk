@@ -1,0 +1,558 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assert, assertEquals } from "@std/assert";
+import type { Message, ProjectSummary } from "@otk/protocol";
+import {
+  createMemoryCacheStorage,
+  estimateTranscriptBytes,
+  LocalCache,
+  MAX_CACHED_TRANSCRIPT_ITEMS,
+  mergeUpsertOnlyProject,
+  mergeUpsertOnlyRoster,
+  selectCachedProjectPreview,
+  selectTranscriptEvictions,
+} from "../local-cache.ts";
+
+function fakePrincipalStore() {
+  const map = new Map<string, string>();
+  return {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      map.set(key, value);
+    },
+  };
+}
+
+function msg(id: string, body = "x"): Message {
+  return {
+    id,
+    sessionID: "tstv1-s",
+    role: "assistant",
+    time: { created: 1 },
+    parts: [{ id: `${id}-p`, type: "text", text: body }],
+  } as unknown as Message;
+}
+
+function summary(directory: string, taskVersion = 0): ProjectSummary {
+  return {
+    directory,
+    status: "none",
+    sessionCount: 1,
+    unseenCount: 0,
+    lastActivity: 100,
+    authority: "current",
+    taskVersion,
+  };
+}
+
+Deno.test("LocalCache persists roster, project and transcript per [serverOrigin, principal] and switches namespaces on principal mismatch", async () => {
+  const storage = createMemoryCacheStorage();
+  const principalStore = fakePrincipalStore();
+  let clock = 1000;
+  const cache = new LocalCache("http://localhost:1502", {
+    storage,
+    principalStore,
+    now: () => ++clock,
+  });
+
+  assertEquals(cache.principal, undefined);
+  assertEquals(cache.setPrincipal("alice"), false);
+
+  await cache.saveRoster({
+    projects: [{
+      directory: "/a",
+      added: true,
+      inactive: false,
+      lastVisit: 1,
+    }],
+    summaries: { "/a": summary("/a", 2) },
+    attentionWatermark: 500,
+  });
+  await cache.saveProject({
+    directory: "/a",
+    tasks: [{ id: "t1", directory: "/a", name: "One", order: 0, sessions: [] }],
+    recentSessions: [],
+    taskVersion: 2,
+    tasksPageSize: 50,
+    tasksComplete: true,
+    tasksCursor: null,
+    lastActivity: 100,
+    sessionCount: 1,
+    scopesKey: "/a",
+    recentLimit: 10,
+  });
+
+  // Reloading creates a new LocalCache that remembers the saved principal on frame 0.
+  const reloaded = new LocalCache("http://localhost:1502", {
+    storage,
+    principalStore,
+    now: () => ++clock,
+  });
+  assertEquals(reloaded.principal, "alice");
+  const roster = await reloaded.loadRoster();
+  assertEquals(roster?.projects.map((p) => p.directory), ["/a"]);
+  assertEquals(roster?.attentionWatermark, 500);
+  const project = await reloaded.loadProject("/a");
+  assertEquals(project?.tasks.map((t) => t.id), ["t1"]);
+
+  // Welcome reports a different principal: clears in-memory state and isolates namespace.
+  assertEquals(reloaded.setPrincipal("bob"), true);
+  assertEquals(reloaded.roster, undefined);
+  assertEquals(reloaded.project("/a"), undefined);
+  assertEquals(await reloaded.loadRoster(), undefined);
+  assertEquals(await reloaded.loadProject("/a"), undefined);
+});
+
+Deno.test("LocalCache caps transcript items at 50 and evicts oldest viewed by session count and byte budget", async () => {
+  assertEquals(
+    selectTranscriptEvictions(
+      [
+        { key: "s3", bytes: 10, viewedAt: 3 },
+        { key: "s1", bytes: 10, viewedAt: 1 },
+        { key: "s2", bytes: 10, viewedAt: 2 },
+      ],
+      2,
+      100,
+    ),
+    ["s1"],
+  );
+  assertEquals(
+    selectTranscriptEvictions(
+      [
+        { key: "s1", bytes: 60, viewedAt: 1 },
+        { key: "s2", bytes: 60, viewedAt: 2 },
+      ],
+      10,
+      100,
+    ),
+    ["s1"],
+  );
+
+  const storage = createMemoryCacheStorage();
+  const principalStore = fakePrincipalStore();
+  let clock = 10;
+  const cache = new LocalCache("http://localhost:1502", {
+    storage,
+    principalStore,
+    now: () => ++clock,
+    maxTranscriptSessions: 2,
+    maxTranscriptBytes: 10_000,
+  });
+  cache.setPrincipal("alice");
+
+  const items60 = Array.from({ length: 60 }, (_, i) => msg(`m${i}`));
+  await cache.saveTranscript("s1", items60);
+  const saved1 = await cache.loadTranscript("s1");
+  assertEquals(saved1?.items.length, MAX_CACHED_TRANSCRIPT_ITEMS);
+  assertEquals(saved1?.items[0].id, "m10");
+  assertEquals(saved1?.items.at(-1)?.id, "m59");
+
+  await cache.saveTranscript("s2", [msg("a")]);
+  await cache.saveTranscript("s3", [msg("b")]);
+  // s1 was oldest viewed, so count cap (2) evicted s1.
+  assertEquals(await cache.loadTranscript("s1"), undefined);
+  assertEquals((await cache.loadTranscript("s2"))?.items.length, 1);
+  assertEquals((await cache.loadTranscript("s3"))?.items.length, 1);
+
+  // Byte-budget eviction removes s2 when s4 pushes bytes over 10_000.
+  await cache.saveTranscript("s4", [msg("big", "z".repeat(9500))]);
+  assertEquals(await cache.loadTranscript("s2"), undefined);
+  assertEquals((await cache.loadTranscript("s4"))?.items.length, 1);
+});
+
+Deno.test("LocalCache enforces upsert-only writes while historyPending is true and resumes pruning once clear", async () => {
+  const storage = createMemoryCacheStorage();
+  const cache = new LocalCache("http://localhost:1502", {
+    storage,
+    principalStore: fakePrincipalStore(),
+    now: () => 42,
+  });
+  cache.setPrincipal("alice");
+
+  await cache.saveRoster({
+    projects: [
+      { directory: "/a", added: true, inactive: false, lastVisit: 1 },
+      { directory: "/b", added: true, inactive: false, lastVisit: 1 },
+    ],
+    summaries: { "/a": summary("/a", 1), "/b": summary("/b", 1) },
+  });
+  await cache.saveProject({
+    directory: "/a",
+    tasks: [
+      { id: "t1", directory: "/a", name: "Keep", order: 0, sessions: [] },
+      { id: "t2", directory: "/a", name: "Old", order: 1, sessions: [] },
+    ],
+    recentSessions: [],
+    taskVersion: 1,
+    tasksPageSize: 50,
+    tasksComplete: true,
+    tasksCursor: null,
+    lastActivity: 100,
+    sessionCount: 2,
+    scopesKey: "/a",
+    recentLimit: 10,
+  });
+
+  // Pure upsert-only helpers preserve existing entries not in incoming.
+  const mergedRoster = mergeUpsertOnlyRoster(cache.roster, {
+    projects: [{ directory: "/c", added: true, inactive: false, lastVisit: 2 }],
+    summaries: { "/c": summary("/c", 0) },
+    savedAt: 50,
+  });
+  assertEquals(
+    mergedRoster.projects.map((p) => p.directory).sort(),
+    ["/a", "/b", "/c"],
+  );
+  const mergedProject = mergeUpsertOnlyProject(cache.project("/a"), {
+    directory: "/a",
+    tasks: [{
+      id: "t1",
+      directory: "/a",
+      name: "Updated",
+      order: 0,
+      sessions: [],
+    }],
+    recentSessions: [],
+    taskVersion: 2,
+    tasksPageSize: 50,
+    tasksComplete: true,
+    tasksCursor: null,
+    lastActivity: 101,
+    sessionCount: 2,
+    scopesKey: "/a",
+    recentLimit: 10,
+    savedAt: 50,
+  });
+  assertEquals(mergedProject.tasks.map((t) => [t.id, t.name]), [
+    ["t1", "Updated"],
+    ["t2", "Old"],
+  ]);
+
+  // While historyPending is true, partial writes and deletes never prune.
+  cache.setHistoryPending(true);
+  await cache.saveRoster({
+    projects: [{ directory: "/a", added: true, inactive: false, lastVisit: 5 }],
+    summaries: { "/a": summary("/a", 2) },
+  });
+  await cache.deleteProject("/a");
+  assertEquals(cache.roster?.projects.map((p) => p.directory).sort(), [
+    "/a",
+    "/b",
+  ]);
+  assertEquals(cache.project("/a")?.tasks.length, 2);
+
+  // Once historyPending clears, full writes and deletes prune normally.
+  cache.setHistoryPending(false);
+  await cache.saveRoster({
+    projects: [{ directory: "/a", added: true, inactive: false, lastVisit: 6 }],
+    summaries: { "/a": summary("/a", 2) },
+  });
+  assertEquals(cache.roster?.projects.map((p) => p.directory), ["/a"]);
+  await cache.deleteProject("/a");
+  assertEquals(await cache.loadProject("/a"), undefined);
+});
+
+Deno.test("LocalCache saves compact transcript previews without changing the live messages", async () => {
+  const cache = new LocalCache("http://example.test", {
+    storage: createMemoryCacheStorage(),
+    principalStore: fakePrincipalStore(),
+  });
+  cache.setPrincipal("alice");
+  const huge = "x".repeat(2 * 1024 * 1024);
+  const source = { kind: "native", payload: huge };
+  const time = { start: 1, end: 2 };
+  const input = "🙂".repeat(2_000);
+  const outputContent = { kind: "text", text: "small result" } as const;
+  const fileSummary = {
+    path: "/edited",
+    oldPath: "/original",
+    status: "moved",
+    additions: 1,
+    deletions: 1,
+  } as const;
+  const file = {
+    ...fileSummary,
+    patch: huge,
+    oldText: huge,
+    newText: huge,
+    hunks: [{
+      oldStart: 1,
+      oldLines: 1,
+      newStart: 1,
+      newLines: 1,
+      lines: [{ kind: "add" as const, text: huge }],
+    }],
+  };
+  const read = {
+    tool: "read",
+    callID: "read",
+    path: "/read",
+    loaded: ["/read"],
+    status: "completed",
+    time,
+    source,
+    output: "read preview",
+    outputContent: { kind: "blocks", blocks: [{ b: "code", text: huge }] },
+  } satisfies Extract<
+    import("@otk/protocol").ToolCall,
+    { tool: "read" }
+  >;
+  const external = {
+    tool: "external",
+    callID: "external",
+    name: "test",
+    summary: "Test target",
+    status: "completed",
+    time,
+    input,
+    output: huge,
+    outputContent,
+    outputItems: [huge],
+  } as const;
+  const attachment = {
+    kind: "file",
+    id: "attachment",
+    name: "file.png",
+    mime: "image/png",
+    dataBase64: huge,
+    url: `data:image/png;base64,${huge}`,
+  } as const;
+  const message: Message = {
+    role: "assistant",
+    id: "message",
+    sessionID: "session",
+    time: { created: 1, completed: 2 },
+    source,
+    agent: "build",
+    model: { provider: "test", model: "test" },
+    tokens: { input: 1, output: 2, reasoning: 0, cache: { read: 0, write: 0 } },
+    cost: 0.05,
+    interrupted: false,
+    parts: [
+      {
+        kind: "text",
+        id: "body",
+        source,
+        synthetic: false,
+        blocks: [{ b: "paragraph", inline: [{ i: "text", text: "answer" }] }],
+      },
+      { kind: "tool", id: "read", source, call: read },
+      { kind: "tool", id: "external", call: external },
+      {
+        kind: "tool",
+        id: "patch",
+        call: {
+          tool: "patch",
+          callID: "patch",
+          status: "completed",
+          time,
+          files: [file],
+        },
+      },
+      {
+        kind: "tool",
+        id: "write",
+        call: {
+          tool: "write",
+          callID: "write",
+          status: "completed",
+          time,
+          path: "/written",
+          content: huge,
+          diagnostics: [],
+        },
+      },
+      attachment,
+    ],
+  };
+  await cache.saveTranscript("session", [message]);
+  const entry = cache.transcript("session");
+  assert(entry);
+  const [preview] = entry.items;
+  assert(preview.role === "assistant");
+  assertEquals(preview.source, undefined);
+  assertEquals(preview.time, message.time);
+  assertEquals(preview.cost, message.cost);
+  const [body, readPart, externalPart, patchPart, writePart, filePart] =
+    preview.parts;
+  assert(body.kind === "text" && message.parts[0].kind === "text");
+  assertEquals(body.source, undefined);
+  assertEquals(body.blocks, message.parts[0].blocks);
+  assert(readPart.kind === "tool" && readPart.call.tool === "read");
+  assertEquals(readPart.source, undefined);
+  assertEquals(readPart.call.source, undefined);
+  assertEquals(readPart.call.outputContent, undefined);
+  assertEquals(readPart.call.path, "/read");
+  assertEquals(readPart.call.time, time);
+  assertEquals(readPart.call.output, "read preview");
+  assert(externalPart.kind === "tool" && externalPart.call.tool === "external");
+  assertEquals(externalPart.call.summary, "Test target");
+  assertEquals(externalPart.call.outputContent, outputContent);
+  assertEquals("outputItems" in externalPart.call, false);
+  assertEquals(externalPart.call.outputTruncated, true);
+  assertEquals(externalPart.call.input, `${"🙂".repeat(1023)}...`);
+  assertEquals(externalPart.call.output, `${"x".repeat(4093)}...`);
+  assert(patchPart.kind === "tool" && patchPart.call.tool === "patch");
+  assertEquals(patchPart.call.files, [{ ...fileSummary, hunks: [] }]);
+  assert(writePart.kind === "tool" && writePart.call.tool === "write");
+  assertEquals(writePart.call.path, "/written");
+  assertEquals(writePart.call.content, `${"x".repeat(4093)}...`);
+  assertEquals(filePart, {
+    kind: "file",
+    id: "attachment",
+    name: "file.png",
+    mime: "image/png",
+  });
+  assertEquals(entry.bytes, estimateTranscriptBytes(entry.items));
+  assertEquals(message.source, source);
+  assertEquals(read.outputContent.blocks[0].text, huge);
+  assertEquals(external.input, input);
+  assertEquals(file.hunks[0].lines[0].text, huge);
+});
+
+Deno.test("transcript eviction retains the newest entry over budget unless caching is disabled", () => {
+  const entries = [
+    { key: "new", bytes: 200, viewedAt: 2 },
+    { key: "old", bytes: 50, viewedAt: 1 },
+  ];
+  assertEquals(selectTranscriptEvictions(entries, 10, 100), ["old"]);
+  assertEquals(selectTranscriptEvictions(entries, 0, 100), ["old", "new"]);
+});
+
+Deno.test("preload restores the newest transcripts synchronously within the active namespace", async () => {
+  const origin = "http://example.test";
+  const storage = createMemoryCacheStorage();
+  const principalStore = fakePrincipalStore();
+  let now = 0;
+  const options = { storage, principalStore, now: () => ++now };
+  const writer = new LocalCache(origin, options);
+  const otherServer = new LocalCache("http://other.test", options);
+  otherServer.setPrincipal("alice");
+  await otherServer.saveTranscript("foreign-server", [msg("foreign-server")]);
+  writer.setPrincipal("bob");
+  await writer.saveTranscript("foreign-principal", [msg("foreign-principal")]);
+  writer.setPrincipal("alice");
+  for (const id of ["old", "newer", "newest"]) {
+    await writer.saveTranscript(id, [msg(id)]);
+  }
+
+  const reloaded = new LocalCache(origin, {
+    ...options,
+    maxTranscriptSessions: 2,
+  });
+  assertEquals(reloaded.transcript("newer"), undefined);
+  assertEquals(await reloaded.preloadTranscripts(), 2);
+  assertEquals(reloaded.transcript("newer")?.items, [msg("newer")]);
+  assertEquals(reloaded.transcript("newest")?.items, [msg("newest")]);
+  assertEquals(reloaded.transcript("old"), undefined);
+  assertEquals(reloaded.transcript("foreign-principal"), undefined);
+  assertEquals(reloaded.transcript("foreign-server"), undefined);
+  assertEquals(await reloaded.preloadTranscripts(), 0);
+});
+
+Deno.test("a preload cannot replace live saves or restore a previous principal's transcripts", async () => {
+  const storage = createMemoryCacheStorage();
+  const origin = "http://example.test";
+  const principalStore = fakePrincipalStore();
+  const writer = new LocalCache(origin, { storage, principalStore });
+  writer.setPrincipal("alice");
+  await writer.saveTranscript("shared", [msg("before")]);
+  await writer.saveTranscript("other", [msg("other")]);
+  let release = Promise.withResolvers<void>();
+  const cache = new LocalCache(origin, {
+    principalStore,
+    storage: {
+      ...storage,
+      async listTranscripts(server, principal) {
+        const entries = await storage.listTranscripts!(server, principal);
+        await release.promise;
+        return entries;
+      },
+    },
+  });
+  const preloading = cache.preloadTranscripts();
+  await cache.saveTranscript("shared", [msg("live")]);
+  release.resolve();
+  assertEquals(await preloading, 1);
+  assertEquals(cache.transcript("shared")?.items, [msg("live")]);
+  assertEquals(cache.transcript("other")?.items, [msg("other")]);
+
+  release = Promise.withResolvers<void>();
+  const stale = cache.preloadTranscripts();
+  cache.setPrincipal("bob");
+  cache.setPrincipal("alice");
+  release.resolve();
+  assertEquals(await stale, 0);
+  assertEquals(cache.transcript("shared"), undefined);
+  assertEquals(cache.transcript("other"), undefined);
+});
+
+Deno.test("LocalCache falls back gracefully to no-op when indexedDB is unavailable", async () => {
+  const cache = new LocalCache("http://localhost:1502", {
+    principalStore: fakePrincipalStore(),
+  });
+  cache.setPrincipal("alice");
+  await cache.saveRoster({ projects: [], summaries: {} });
+  await cache.saveTranscript("s1", [msg("m1")]);
+  assertEquals(cache.roster?.projects, []);
+  assertEquals(cache.transcript("s1")?.items.length, 1);
+  cache.close();
+});
+
+Deno.test("selectCachedProjectPreview chooses open preferred session or newest open task root and ignores closed tasks", () => {
+  const closedTask = {
+    id: "t-closed",
+    directory: "/p",
+    name: "Closed",
+    order: 0,
+    sessions: ["s-closed"],
+    closed: true as const,
+  };
+  const openTask = {
+    id: "t-open",
+    directory: "/p",
+    name: "Open",
+    order: 1,
+    sessions: ["s-old", "s-new"],
+  };
+  const cached = {
+    directory: "/p",
+    tasks: [closedTask, openTask],
+    recentSessions: [
+      {
+        id: "s-closed",
+        directory: "/p",
+        title: "Closed",
+        timeCreated: 100,
+      },
+      {
+        id: "s-new",
+        directory: "/p",
+        title: "New",
+        timeCreated: 50,
+      },
+      {
+        id: "s-old",
+        directory: "/p",
+        title: "Old",
+        timeCreated: 10,
+      },
+    ],
+    taskVersion: 1,
+    tasksPageSize: 50,
+    tasksComplete: true,
+    tasksCursor: null,
+    lastActivity: 100,
+    sessionCount: 3,
+    scopesKey: "/p",
+    recentLimit: 10,
+    savedAt: 1,
+  };
+  const picked = selectCachedProjectPreview(cached);
+  assertEquals(picked?.sessionID, "s-new");
+  assertEquals(picked?.destination.task?.id, "t-open");
+  assertEquals(picked?.destination.hierarchy.ancestry, "complete");
+
+  const preferred = selectCachedProjectPreview(cached, "s-old");
+  assertEquals(preferred?.sessionID, "s-old");
+  assertEquals(preferred?.destination.task?.id, "t-open");
+});

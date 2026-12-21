@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import composition from "../fixtures/adapter-composition.json" with {
+  type: "json",
+};
 import { assert, assertEquals } from "@std/assert";
-import { dependencySpecifiers, sourceInventory } from "./analysis.ts";
+import { dependencySpecifiers, Source, sourceInventory } from "./analysis.ts";
 import { dependencyBypasses } from "./bypasses.ts";
+import { literal, nodes, parse, property } from "./syntax.ts";
 dependencyBypasses((source) =>
   imports(source).flatMap((specifier) =>
     dependencyError(
@@ -14,12 +18,26 @@ dependencyBypasses((source) =>
 
 // Public library dependencies; each native adapter owns its protocol boundary.
 const allowed: Record<string, readonly string[]> = {
+  contract: [],
+  json: [],
+  "target-contract": [],
+  "target-ssh-core": ["target-contract"],
+  "target-ssh": ["target-contract", "target-ssh-core"],
+  targets: [],
+  "target-libvirt-local": ["target-contract", "target-ssh-core"],
+  "target-proxmox-lxc": ["target-contract", "target-ssh-core"],
+  "target-digitalocean": ["target-contract", "target-ssh-core"],
+  "rag-contract": [],
+  "rag-agora": ["rag-contract"],
   protocol: [],
   content: ["protocol"],
   harness: ["protocol"],
-  "harness-opencode-v1": ["protocol", "content", "harness"],
-  "harness-opencode-v2-server": ["protocol", "content", "harness"],
+  "harness-antigravity-acp": ["contract"],
+  "harness-opencode-v1": ["protocol", "content", "harness", "contract"],
+  "harness-opencode-v2-server": ["protocol", "content", "harness", "contract"],
+  containers: ["harness", "protocol", "contract"],
   store: [],
+  signing: [],
   client: ["protocol"],
   ui: ["protocol", "client"],
 };
@@ -45,6 +63,7 @@ export function dependencyError(
     if (!match) return "OTK dependencies must use bare public package names";
     const to = match[1];
     if (!present.has(to)) return `package ${to} is not in this workspace`;
+    if (to === "json") return;
     if (production && from !== to && !allowed[from]?.includes(to)) {
       return `${from} must not depend on ${to}`;
     }
@@ -101,12 +120,15 @@ export function dependencyError(
     return;
   }
   if (production && from === "protocol") {
-    return "protocol must be dependency-free";
+    return "protocol depends only on json";
   }
   if (production && from === "client" && /solid/i.test(specifier)) {
     return "client must remain framework-free";
   }
-  if (production && from === "client") return "client depends only on protocol";
+  if (production && from === "client") {
+    return "client depends only on protocol and json";
+  }
+  if (production && from === "json") return "json must be dependency-free";
   if (
     production &&
     !["harness-opencode-v1", "harness-opencode-v2-server"].includes(from!) &&
@@ -487,6 +509,8 @@ Deno.test("dependency checks reject private paths, upward edges and legacy escap
       ["packages/client/mod.ts", "../../main.ts"],
       ["tests/unit/example.ts", "../../sidecar/auth/state.ts"],
       ["packages/client/rpc.ts", "npm:ws"],
+      ["packages/json/mod.ts", "npm:parser"],
+      ["packages/json/mod.ts", "@otk/protocol"],
       ["tests/unit/example.ts", "../../web/src/state/reduce.ts"],
       ["packages/ui/mod.ts", "../../web/src/ui/App.tsx"],
       ["packages/ui/mod.ts", "@otk/harness-opencode-v1"],
@@ -500,6 +524,8 @@ Deno.test("dependency checks reject private paths, upward edges and legacy escap
       ["packages/content/mod.ts", "@otk/protocol"],
       ["packages/harness-opencode-v1/mod.ts", "@otk/content"],
       ["packages/ui/mod.ts", "@otk/client"],
+      ["packages/protocol/mod.ts", "@otk/json"],
+      ["packages/client/mod.ts", "@otk/json"],
       ["main.ts", "@otk/ui"],
       ["packages/protocol/mod.ts", "./messages.ts"],
       ["packages/protocol/tests/example.ts", "@std/assert"],
@@ -663,12 +689,20 @@ Deno.test("connector and core cannot retain a second session-index map", async (
   assert((await read("core/index/store.ts")).includes("extends SessionIndex"));
   assert(
     (await read("core/service.ts")).includes(
-      "backend.core.start({\n    index,",
+      "const view = index.scoped(admission);",
     ),
   );
   assert(
-    (await read("packages/harness-opencode-v1/adapter.ts")).includes(
-      "this.#index = sink.index ?? new SessionIndex()",
+    (await read("core/service.ts")).includes(
+      "instance.start({\n    index: view,",
+    ),
+  );
+  assert(
+    (await read("core/instances.ts")).includes("this.harness.core.start(sink)"),
+  );
+  assert(
+    !(await read("packages/harness-opencode-v1/adapter.ts")).includes(
+      "sink.index",
     ),
   );
 });
@@ -952,6 +986,7 @@ Deno.test("independent UI consumer imports public kit entries without applicatio
     "@fontsource/ibm-plex-sans/500.css",
     "@fontsource/ibm-plex-sans/600.css",
     "./shared-controls.tsx",
+    "./notices.tsx",
   ]);
   assertEquals(
     imports(
@@ -959,7 +994,15 @@ Deno.test("independent UI consumer imports public kit entries without applicatio
         new URL("tests/reuse/ui-consumer/shared-controls.tsx", root),
       ),
     ),
-    ["solid-js", "@otk/client", "@otk/protocol", "@otk/ui"],
+    ["solid-js", "@otk/client", "@otk/protocol", "@otk/ui", "./notices.tsx"],
+  );
+  assertEquals(
+    imports(
+      await Deno.readTextFile(
+        new URL("tests/reuse/ui-consumer/notices.tsx", root),
+      ),
+    ),
+    ["solid-js", "@solidjs/web", "@otk/client", "@otk/ui"],
   );
 });
 
@@ -969,15 +1012,50 @@ Deno.test("final application entries compose public kit modules and keep reflect
     imports(await read("application.ts")).filter((name) =>
       name?.startsWith("@otk/")
     ),
-    ["@otk/harness", "@otk/store"],
+    ["@otk/store"],
+  );
+  const instances = await read("core/instances.ts");
+  // The instance holds an injected core port, not a runtime dependency on the
+  // publication implementation. Keep all other composition edges explicit.
+  assert(
+    instances.includes(
+      'import type { TranscriptPublication } from "./transcript-publication.ts";',
+    ),
+  );
+  assertEquals(
+    imports(instances),
+    [
+      "@otk/harness",
+      "./transcript-publication.ts",
+      "@std/path",
+      "./digest/runtime.ts",
+      "./index/ownership.ts",
+      "@otk/protocol",
+    ],
+  );
+  assertEquals(
+    imports(await read("core/digest/runtime.ts")).filter((name) =>
+      name?.startsWith("@otk/")
+    ),
+    ["@otk/harness", "@otk/protocol"],
   );
   assertEquals(
     imports(await read("main.ts")).filter((name) => name?.startsWith("@otk/")),
-    // V0 adds a second selected native adapter; application remains the root.
+    // composition list (contract P7(a))
     [
+      composition.secondary.package,
+      "@otk/contract",
       "@otk/harness-opencode-v1",
-      "@otk/content",
       "@otk/harness-opencode-v2-server",
+      "@otk/containers",
+      "@otk/protocol",
+      "@otk/signing", // Main injects the signing port; Docker has no signing-package edge.
+      "@otk/targets",
+      "@otk/target-libvirt-local",
+      "@otk/target-ssh",
+      "@otk/target-proxmox-lxc",
+      "@otk/target-digitalocean",
+      "@otk/rag-agora",
     ],
   );
   assertEquals(imports(await read("web/src/features.ts")), ["@otk/ui"]);
@@ -1023,11 +1101,14 @@ Deno.test("final application entries compose public kit modules and keep reflect
         /"(@otk\/([\w-]+))":\s*new URL\("([^"]+)"\s*,\s*import\.meta\.url\)/g,
       ),
     ];
-    assertEquals(mappings.map((match) => match[2]).sort(), [
-      "client",
-      "protocol",
-      "ui",
-    ]);
+    // The application selects the same content converter as its producer for
+    // pending prompts; the independent UI consumer still selects only the UI kit.
+    assertEquals(
+      mappings.map((match) => match[2]).sort(),
+      config === "web/vite.config.ts"
+        ? ["client", "content", "json", "protocol", "ui"]
+        : ["client", "json", "protocol", "ui"],
+    );
     for (const match of mappings) {
       const entry = new URL(match[3], new URL(config, root));
       const metadata = JSON.parse(await read(`packages/${match[2]}/deno.json`));
@@ -1040,6 +1121,33 @@ Deno.test("final application entries compose public kit modules and keep reflect
       );
     }
   }
+});
+
+Deno.test("docker harness has a single Podman process boundary", async () => {
+  const owners = new Set<string>();
+  for (const [path, text] of await sourceInventory({ tests: true })) {
+    if (!/\.tsx?$/.test(path) || !/\bpodman\b/.test(text)) continue;
+    for (const node of nodes(parse(text, path))) {
+      if (node.type !== "NewExpression" && node.type !== "CallExpression") {
+        continue;
+      }
+      const arg = node.arguments[0];
+      if (
+        !arg || arg.type === "SpreadElement" ||
+        arg.type === "ArgumentPlaceholder"
+      ) continue;
+      const command = literal(arg)?.split("/").at(-1);
+      if (
+        command === "podman" &&
+        /^(?:Command|spawn(?:Sync)?|execFile(?:Sync)?|ownedProcess)$/.test(
+          property(node.callee) ?? "",
+        )
+      ) {
+        owners.add(path);
+      }
+    }
+  }
+  assertEquals([...owners], ["packages/containers/podman.ts"]);
 });
 
 Deno.test("theme registry and paint engine stay independent of concrete palette data, host persistence and highlight work", async () => {
@@ -1084,7 +1192,11 @@ Deno.test("notification registry is feature/channel agnostic and notification ac
   const hub = await Deno.readTextFile(
     new URL("packages/client/notifications.ts", root),
   );
-  assertEquals(imports(hub), []);
+  assertEquals(imports(hub), ["./format.ts", "@otk/protocol"]);
+  const types = new Source(hub).all.filter((node) =>
+    node.type === "ImportDeclaration"
+  );
+  assert(types.every((node) => node.importKind === "type"));
   assert(
     !/Notification\b|AudioContext|document\b|window\b|solid-js|localStorage|\"(?:toast|os|sound|badge)\"/
       .test(hub),
@@ -1176,7 +1288,13 @@ Deno.test("task actions and reported context usage stay in framework-free public
   const ui = await Deno.readTextFile(
     new URL("packages/ui/components/ProjectTabs.tsx", root),
   );
-  assert(ui.includes("props.model.tabs()"));
+  assert(
+    ui.includes("projectTabStrip(props.model.tabs(), props.actions.tabs)"),
+  );
+  assert(!ui.includes("props.model.taskTabs()"));
+  assert(ui.includes("props.model.discovered()"));
+  assert(!ui.includes("props.model.trail()"));
+  assert(ui.includes("props.model.taskNavigation()"));
   assert(ui.includes("summaryMeter(props.entry, props.catalog)"));
   assert(!ui.includes("contextMeter(props.messages"));
   assert(!ui.includes("rpc.call("));

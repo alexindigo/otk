@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import {
-  CommandHub,
-  createTabs,
-  type TabInput,
-  type TaskActions,
-} from "@otk/client";
+import { CommandHub, createTabs, type TabInput } from "@otk/client";
 import { createTaskControls } from "../features/task-controls.ts";
 
 function project(directory: string) {
@@ -45,7 +40,9 @@ function project(directory: string) {
         Promise.resolve({ id, directory, title: "Session title" }),
     },
   );
-  const actions: TaskActions = {
+  const actions: ReturnType<
+    Parameters<typeof createTaskControls>[0]["actions"]
+  > = {
     create(name) {
       calls.push(["create", name]);
       const task = { id: "new", directory, name, order: 2, sessions: [] };
@@ -70,10 +67,6 @@ function project(directory: string) {
     },
     add(task, id) {
       calls.push(["add", task.id, id]);
-      return Promise.resolve();
-    },
-    remove(task, id) {
-      calls.push(["remove", task.id, id]);
       return Promise.resolve();
     },
   };

@@ -1,17 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import {
+  hostedRegistration,
+  type HostedSessionMetadata as IndexEntry,
+  testAdmission,
+} from "../../../tests/support/hosted-registration.ts";
 import { test } from "../../../tests/support/resources.ts";
 import { assertEquals } from "@std/assert";
 import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
-import { requireCapability, SessionIndex } from "@otk/harness";
-import type { SessionMetadata as IndexEntry } from "@otk/protocol";
+import {
+  hostedIndex,
+  requireHostedCapability as requireCapability,
+} from "../../../tests/support/hosted-registration.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
-import type { DigestPort } from "@otk/harness";
+import { registration } from "../registration.ts";
+import { openReaderStorage } from "../../../core/digest/reader-storage.ts";
+import { hydratedFacts } from "../hydrated-facts.ts";
 
 test("seed-only reconciliation clears previously observed busy activity using detached metadata on restart", async () => {
-  const index = new SessionIndex();
+  const index = hostedIndex();
   const entry: IndexEntry = {
     id: "opcv1-observed",
     directory: "/observed",
@@ -29,40 +37,70 @@ test("seed-only reconciliation clears previously observed busy activity using de
     },
   };
   index.upsertMetadata(entry);
+  const settings = cfg();
+  const root = await fixture();
+  settings.harness.db = join(root, "native.db");
+  const native = new DatabaseSync(settings.harness.db);
+  try {
+    native.exec(`
+      CREATE TABLE project(id TEXT PRIMARY KEY, worktree TEXT);
+      CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT,
+        project_id TEXT, title TEXT, time_created INTEGER, time_updated INTEGER,
+        time_archived INTEGER);
+      CREATE TABLE message(id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
+      CREATE TABLE part(id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);
+    `);
+    native.prepare("INSERT INTO project VALUES (?, ?)").run(
+      entry.projectID,
+      entry.directory,
+    );
+    native.prepare("INSERT INTO session VALUES (?, NULL, ?, ?, ?, ?, ?, NULL)")
+      .run(
+        "observed",
+        entry.directory,
+        entry.projectID,
+        entry.title,
+        entry.timeCreated,
+        entry.timeUpdated,
+      );
+  } finally {
+    native.close();
+  }
+  const records = openReaderStorage(root);
+  await hydratedFacts(records.storage).remember(
+    [entry],
+    new AbortController().signal,
+  );
   const errors: unknown[] = [];
   let stream!: ReadableStreamDefaultController<Uint8Array>, complete = 0;
-  const digest: DigestPort = {
-    start: () => Promise.resolve(),
-    projects: () =>
-      Promise.resolve({
-        projects: [{
-          directory: "/observed",
-          hasSessions: true,
-          sessionCount: 1,
-          lastActivity: 2,
-          authority: "current",
-        }],
-        hints: [],
-      }),
-    catalog: () => Promise.reject(new Error("No startup session catalog")),
-    read: () => Promise.reject(new Error("No native activity candidate")),
-    detail: () => Promise.reject(new Error("Not requested")),
-    transcriptMetadata: () => Promise.reject(new Error("Not requested")),
-    observe() {},
-    scope() {},
-    release() {},
-    deleted: () => Promise.resolve(),
-    deleteIntent: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
-  };
-  const adapter = new Opencode1Adapter(
-    cfg(),
-    undefined,
+  const declared = registration(
+    settings,
     (input, init) => {
-      if (new URL(String(input)).pathname === "/global/health") {
+      const path = new URL(String(input)).pathname;
+      if (path === "/global/health") {
         return Promise
           .resolve(Response.json({ healthy: true, version: "1.18.34" }));
       }
+      if (path === "/session/observed") {
+        return Promise.resolve(Response.json({
+          id: "observed",
+          directory: entry.directory,
+          projectID: entry.projectID,
+          title: entry.title,
+          time: { created: entry.timeCreated, updated: entry.timeUpdated },
+        }));
+      }
+      if (path === "/project") {
+        return Promise.resolve(Response.json([{
+          id: entry.projectID,
+          worktree: entry.directory,
+        }]));
+      }
+      if (path === "/session/status") return Promise.resolve(Response.json({}));
+      if (path === "/permission" || path === "/question") {
+        return Promise.resolve(Response.json([]));
+      }
+      assertEquals(path, "/global/event");
       return Promise.resolve(
         new Response(
           new ReadableStream<Uint8Array>({
@@ -83,12 +121,19 @@ test("seed-only reconciliation clears previously observed busy activity using de
         ),
       );
     },
-    digest,
     (_level, message, cause) => {
       if (
         message === "bootstrap" || message.startsWith("harness event")
       ) errors.push({ message, cause });
     },
+  );
+  const adapter = hostedRegistration(
+    declared,
+    settings.messages,
+    undefined,
+    records.storage,
+    undefined,
+    testAdmission,
   );
   try {
     await adapter.core.start({
@@ -114,8 +159,51 @@ test("seed-only reconciliation clears previously observed busy activity using de
     await waitFor(() => complete, (n) => n === 2);
     assertEquals(index.getMetadata(entry.id)?.status, "idle");
     assertEquals(errors, []);
+    index.upsertMetadata({
+      ...entry,
+      activity: { terminal: 5, terminalOrigin: "historical" },
+    });
+    const event = (type: string, properties: object) =>
+      stream.enqueue(
+        new TextEncoder().encode(`data: ${
+          JSON.stringify({
+            directory: entry.directory,
+            payload: { type, properties },
+          })
+        }\n\n`),
+      );
+    event("message.updated", {
+      info: {
+        role: "assistant",
+        id: "new-reply",
+        sessionID: "observed",
+        parentID: "new-prompt",
+        finish: "stop",
+        time: { created: 6, completed: 10 },
+      },
+    });
+    // The sink still carries the old terminal's metadata when idle promotes
+    // the new candidate to published evidence.
+    await waitFor(
+      () => index.getMetadata(entry.id)?.timeUpdated,
+      (n) => n === 10,
+    );
+    index.upsertMetadata({
+      ...index.getMetadata(entry.id)!,
+      activity: { terminal: 5, terminalOrigin: "historical" },
+    });
+    event("session.idle", { sessionID: "observed" });
+    await waitFor(
+      () => index.getMetadata(entry.id)?.activity?.terminal,
+      (n) => n === 10,
+    );
+    assertEquals(index.getMetadata(entry.id)?.activity?.terminalOrigin, "live");
   } finally {
-    await adapter.core.stop();
+    try {
+      await adapter.core.stop();
+    } finally {
+      records.close();
+    }
   }
 });
 
@@ -189,7 +277,7 @@ for (
       ready = 0,
       resets = 0;
     const reads: string[] = [], snapshots: IndexEntry[][] = [];
-    const index = new SessionIndex();
+    const index = hostedIndex();
     const fetcher: typeof fetch = (input, options) => {
       const url = new URL(String(input)),
         directory = url.searchParams.get("directory");
@@ -237,7 +325,10 @@ for (
         ),
       );
     };
-    const adapter = new Opencode1Adapter(settings, undefined, fetcher);
+    const adapter = hostedRegistration(
+      registration(settings, fetcher),
+      settings.messages,
+    );
     try {
       await adapter.core.start({
         index,
@@ -366,7 +457,7 @@ for (const failed of ["/session/status", "/permission", "/question"]) {
     }
     db.close();
     const started = new Set<string>();
-    const index = new SessionIndex();
+    const index = hostedIndex();
     const inventoryErrors: { code: string; message: string }[] = [];
     let stream!: ReadableStreamDefaultController<Uint8Array>,
       round = 0,
@@ -435,7 +526,10 @@ for (const failed of ["/session/status", "/permission", "/question"]) {
           : [],
       );
     };
-    const adapter = new Opencode1Adapter(settings, undefined, fetcher);
+    const adapter = hostedRegistration(
+      registration(settings, fetcher),
+      settings.messages,
+    );
     try {
       await adapter.core.start({
         index,

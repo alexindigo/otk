@@ -82,7 +82,7 @@ test("V2 retained queue notices use the current session title on older pages", a
   assertEquals(typeof first.older, "string");
   assertEquals(first.session.notices?.length, 1);
   assertEquals(first.session.notices![0].facts?.target?.label, "Draft");
-  f.adapter.transcript.observe({
+  f.adapter.native.transcript.observe({
     ...session,
     title: "Final",
     cost: 0,
@@ -148,8 +148,8 @@ for (const kind of ["permission", "form"] as const) {
       "Healthy sibling owns its absence independently",
     );
     const retained = kind === "form"
-      ? await f.adapter.pending.forms.list({ sessionID: id })
-      : await f.adapter.pending.permissions.listPermissions(id);
+      ? await f.adapter.native.pending.forms.list({ sessionID: id })
+      : await f.adapter.native.pending.permissions.listPermissions(id);
     assertEquals(retained.map((r) => r.id), [
       kind === "form" ? "frm_main" : "per_main",
     ]);
@@ -175,7 +175,7 @@ test("V2 stale location form payload cannot drive project attention and fresh se
     await tempDir("pending-global-freshness-"),
   );
   await f.start();
-  const forms = new FormsFeature(f.adapter.pending.forms, () => {});
+  const forms = new FormsFeature(f.adapter.native.pending.forms, () => {});
   try {
     await forms.snapshot();
     assertEquals(forms.locations(), { [f.directory]: 1 });
@@ -188,7 +188,7 @@ test("V2 stale location form payload cannot drive project attention and fresh se
       "Stale global request is not needs-you evidence",
     );
     assertEquals(
-      (await f.adapter.pending.forms.list()).map((r) => r.id).sort(),
+      (await f.adapter.native.pending.forms.list()).map((r) => r.id).sort(),
       ["frm_global", "frm_main"],
     );
     f.control.failure = "";
@@ -234,20 +234,26 @@ test("V2 dropped location retires counts, capability payload and global forms wi
   await f.reconnect();
   assertEquals(f.index.getMetadata(id)?.attention.permissions, 0);
   assertEquals(owner.session(f.index.getMetadata(id)!, 0).state, "none");
-  assertEquals(await f.adapter.pending.permissions.listPermissions(id), []);
-  assertEquals(await f.adapter.pending.forms.list(), []);
   assertEquals(
-    f.adapter.pending.settled("permission", "per_drop"),
+    await f.adapter.native.pending.permissions.listPermissions(id),
+    [],
+  );
+  assertEquals(await f.adapter.native.pending.forms.list(), []);
+  assertEquals(
+    f.adapter.native.pending.settled("permission", "per_drop"),
     false,
     "Scope disappearance is not request settlement",
   );
   f.control.locations = [f.directory, f.dropped];
   await f.reconnect();
   assertEquals(owner.session(f.index.getMetadata(id)!, 0).state, "needsYou");
-  assertEquals((await f.adapter.pending.forms.list()).map((r) => r.id).sort(), [
-    "frm_global",
-    "frm_main",
-  ]);
+  assertEquals(
+    (await f.adapter.native.pending.forms.list()).map((r) => r.id).sort(),
+    [
+      "frm_global",
+      "frm_main",
+    ],
+  );
 });
 
 test("V2 explicit settlement wins over failed and later replayed inventory", async () => {
@@ -261,7 +267,10 @@ test("V2 explicit settlement wins over failed and later replayed inventory", asy
   f.control.failure = "";
   await f.reconnect();
   assertEquals(owner.session(f.index.getMetadata(id)!, 0).state, "none");
-  assertEquals(await f.adapter.pending.forms.list({ sessionID: id }), []);
+  assertEquals(
+    await f.adapter.native.pending.forms.list({ sessionID: id }),
+    [],
+  );
 });
 
 test("V2 pending projection changes even when session metadata cannot refresh", async () => {
@@ -272,13 +281,16 @@ test("V2 pending projection changes even when session metadata cannot refresh", 
   f.control.metadataFailure = true;
   await f.reconnect();
   assertEquals(owner.session(f.index.getMetadata(id)!, 0).state, "none");
-  assertEquals((await f.adapter.pending.forms.list()).map((r) => r.id).sort(), [
-    "frm_global",
-    "frm_main",
-  ]);
+  assertEquals(
+    (await f.adapter.native.pending.forms.list()).map((r) => r.id).sort(),
+    [
+      "frm_global",
+      "frm_main",
+    ],
+  );
   f.control.locations = [];
   await f.reconnect();
   assertEquals(owner.session(f.index.getMetadata(id)!, 0).state, "none");
   assertEquals(f.index.getMetadata(id)?.attention.questions, 0);
-  assertEquals(await f.adapter.pending.forms.list(), []);
+  assertEquals(await f.adapter.native.pending.forms.list(), []);
 });

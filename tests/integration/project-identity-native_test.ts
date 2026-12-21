@@ -1,21 +1,31 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
+import { testPublication } from "../support/transcript-publication.ts";
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { OperationFailure } from "@otk/protocol";
 import { DatabaseSync } from "node:sqlite";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { test } from "../support/resources.ts";
 import { nativeKind, nativeVersion } from "../support/native.ts";
-import { OpencodeTest } from "../support/opencode.ts";
+import { OpencodeTest, waitFor } from "../support/opencode.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
 import { inboxProjects, projectHierarchy } from "@otk/client";
-import type { ProjectSeed } from "@otk/harness";
+import { ProjectEvidenceReconciler } from "../../core/index/project-evidence.ts";
 import { ProjectSummaries } from "../../core/index/project-summaries.ts";
 import { DigestBridge } from "../../core/digest/bridge.ts";
+import { hostedAdmission } from "../../core/reports/admission.ts";
 import { cfg } from "../support/config.ts";
+import { nativeDigest } from "../support/native-testing.ts";
+import { registration as v1Registration } from "@otk/harness-opencode-v1";
+import {
+  hostedFixture,
+  hostedRegistration,
+} from "../support/hosted-registration.ts";
+import { registration } from "@otk/harness-opencode-v2-server";
 
 async function seeds(
   oc: OpencodeTest | OpencodeV2Test,
   stage: string,
-): Promise<ProjectSeed[]> {
+) {
   const settings = cfg();
   const bridge = new DigestBridge({
     statePath: oc.root + "/identity-" + stage,
@@ -36,7 +46,41 @@ async function seeds(
     publish() {},
   });
   try {
-    return (await bridge.projects(1, new AbortController().signal)).projects;
+    const projects =
+      (await bridge.projects(1, AbortSignal.timeout(10_000))).projects;
+    const owner = new ProjectSummaries(
+      () => ({ seen: 0, finish: 0 }),
+      () => {},
+    );
+    owner.seed(projects);
+    const settled = Promise.withResolvers<void>();
+    const roster = [
+      ...new Set([
+        ...owner.values.keys(),
+        ...projects.map(({ directory }) => owner.leaf(directory)),
+      ]),
+    ];
+    const evidence = new ProjectEvidenceReconciler(
+      {
+        evidenceRequest: (directory, directories) =>
+          owner.identity.evidenceRequest(directory, directories),
+        reconcileEvidence: (facts) => {
+          const change = owner.identity.reconcileEvidence(facts);
+          owner.evidence(change);
+          return change;
+        },
+      },
+      (request, signal) => bridge.projectEvidence(request, signal),
+      () => {},
+      settled.resolve,
+    );
+    try {
+      evidence.roster(roster);
+      if (roster.length) await settled.promise;
+      return owner;
+    } finally {
+      await evidence.close();
+    }
   } finally {
     await bridge.stop();
   }
@@ -78,9 +122,174 @@ async function seed(oc: { directory: string }) {
   await Deno.mkdir(oc.directory + ".tree/src");
 }
 
-function projection(seeds: ProjectSeed[]) {
-  const owner = new ProjectSummaries(() => ({ seen: 0, finish: 0 }), () => {});
-  owner.seed(seeds);
+test(`native ${nativeVersion}: project names reach summaries and survive restart`, async () => {
+  const fake = new FakeLlm();
+  const oc = nativeKind === "opencode-v2-server"
+    ? await OpencodeV2Test.start(fake, { prepare: seed })
+    : await OpencodeTest.start(fake, { bash: "ask" }, { prepare: seed });
+  const { projectID } = oc instanceof OpencodeV2Test
+    ? await oc.api.session.create({ location: { directory: oc.directory } })
+    : await oc.session<{ id: string; projectID: string }>("/session", {
+      method: "POST",
+      body: { title: "Project fixture" },
+    });
+  assert(projectID && projectID !== "global");
+  const target = { directory: oc.directory, projectID };
+  const settings = cfg();
+
+  async function withAdapter(
+    stage: string,
+    run: (
+      edit: NonNullable<
+        ReturnType<typeof hostedRegistration>["capabilities"]["projectEdit"]
+      >,
+      name: () => string | undefined,
+      trace: string[],
+    ) => Promise<void>,
+  ) {
+    const trace: string[] = [];
+    const fetcher: typeof fetch = (input, init) => {
+      const path =
+        new URL(input instanceof Request ? input.url : input).pathname;
+      if (/\/projects?(\/|$)/.test(path)) {
+        trace.push(
+          `${
+            init?.method ?? (input instanceof Request ? input.method : "GET")
+          } ${path}`,
+        );
+      }
+      return fetch(input, init);
+    };
+    const bridge = new DigestBridge({
+      ...nativeDigest(oc),
+      statePath: oc.root + "/names-" + stage,
+      policy: settings.digest,
+      publish() {},
+    });
+    const adapter = oc instanceof OpencodeV2Test
+      ? hostedFixture(
+        registration,
+        {
+          serviceFile: oc.serviceFile,
+          harness: settings.harness,
+          messages: settings.messages,
+          nativeDbPath: oc.db,
+        },
+        { digest: bridge, ownDigest: true, nativeDbPath: oc.db },
+        testPublication(settings.messages),
+        undefined,
+        () => {},
+        fetcher,
+      )
+      : hostedRegistration(
+        v1Registration(
+          {
+            ...settings,
+            harness: { ...settings.harness, db: oc.db, url: oc.url },
+          },
+          fetcher,
+        ),
+        settings.messages,
+        undefined,
+        undefined,
+        undefined,
+        hostedAdmission(bridge.admission.bind(bridge)),
+      );
+    const summaries = new ProjectSummaries(
+      () => ({ seen: 0, finish: 0 }),
+      (row) => trace.push(`summary ${row.directory}`),
+    );
+    const bootstrapped = Promise.withResolvers<void>();
+    try {
+      await adapter.core.start({
+        connection() {},
+        indexReset() {},
+        indexUpsert() {},
+        indexRemove() {},
+        content() {},
+        invalidate() {},
+        bootstrapComplete: bootstrapped.resolve,
+        projectSeeds(rows) {
+          trace.push("seed inventory");
+          summaries.seed(rows);
+        },
+        projectMetadata: (value, source) => summaries.metadata(value, source),
+      });
+      const name = () => summaries.values.get(oc.directory)?.presentation?.name;
+      await waitFor(
+        () => summaries.values.get(oc.directory)?.presentation?.id,
+        (id) => id === projectID,
+      );
+      // Seed chunks can supply the identity before the startup inventory's
+      // terminal publication. Measure none of that startup traffic as an edit.
+      await bootstrapped.promise;
+      const edit = adapter.capabilities.projectEdit;
+      assert(edit);
+      await run(edit, name, trace);
+    } finally {
+      await adapter.core.stop();
+    }
+  }
+
+  await withAdapter("before", async (edit, name, trace) => {
+    assertEquals(name() || "", "");
+    trace.length = 0;
+    assertEquals(
+      (await (await edit.prepare(target, { name: "Renamed fixture" }))()).values
+        .name,
+      "Renamed fixture",
+    );
+    await waitFor(name, (value) => value === "Renamed fixture");
+    assertEquals(trace.filter((line) => line.startsWith("PATCH ")).length, 1);
+    assertEquals(trace.filter((line) => /^GET .*\/projects?$/.test(line)), []);
+    assertEquals(trace.filter((line) => line === "seed inventory"), []);
+    assertEquals(trace.filter((line) => line.startsWith("summary ")), [
+      `summary ${oc.directory}`,
+    ]);
+    if (oc instanceof OpencodeV2Test) {
+      await oc.api.project.update({ projectID, name: "External name" });
+    } else {
+      await oc.request(`/project/${projectID}`, {
+        method: "PATCH",
+        body: { name: "External name" },
+      });
+    }
+    await waitFor(name, (value) => value === "External name");
+    assertEquals(trace.filter((line) => line.startsWith("summary ")), [
+      `summary ${oc.directory}`,
+      `summary ${oc.directory}`,
+    ]);
+    const writesBeforeConflict = trace.filter((line) =>
+      line.startsWith("PATCH ")
+    ).length;
+    const conflict = await assertRejects(async () => {
+      await (await edit.prepare(target, { name: "Stale write" }, undefined, {
+        name: "Renamed fixture",
+      }))();
+    }, OperationFailure);
+    assertEquals(conflict.code, "project.conflict");
+    assertEquals(
+      trace.filter((line) => line.startsWith("PATCH ")).length,
+      writesBeforeConflict,
+    );
+    assertEquals((await edit.read(oc.directory)).values.name, "External name");
+    assertEquals(
+      (await (await edit.prepare(target, { name: "" }, undefined, {
+        name: "External name",
+      }))()).values.name,
+      "",
+    );
+    await waitFor(name, (value) => !value);
+    await (await edit.prepare(target, { name: "Persisted fixture" }))();
+    await waitFor(name, (value) => value === "Persisted fixture");
+  });
+  await oc.restart();
+  await withAdapter("after", async (_edit, name) => {
+    await waitFor(name, (value) => value === "Persisted fixture");
+  });
+});
+
+function projection(owner: ProjectSummaries) {
   const summaries = Object.fromEntries(owner.values);
   return projectHierarchy(inboxProjects([], {
     projects: [],
@@ -165,6 +374,7 @@ test(`native ${nativeVersion}: removed worktree keeps durable identity and exact
       );
       assertEquals(
         nativeRemoved.find((r) => r.directory === nativeTree)?.availability,
+        // 2.69: stored native affiliation names its repository; it is absent.
         "removed",
       );
       assertEquals(
@@ -189,6 +399,7 @@ test(`native ${nativeVersion}: removed worktree keeps durable identity and exact
       assertEquals(after.find((r) => r.directory === tree)?.depth, 1);
       assertEquals(
         after.find((r) => r.directory === tree)?.availability,
+        // 2.69: recorded repository plus verified absence, not absence alone.
         "removed",
       );
       assertEquals(after.find((r) => r.directory === tree)?.scopes, [
@@ -294,6 +505,7 @@ test(`native ${nativeVersion}: removed worktree keeps durable identity and exact
       assertEquals(after.find((r) => r.directory === tree)?.depth, 1);
       assertEquals(
         after.find((r) => r.directory === tree)?.availability,
+        // 2.69: stored native affiliation names its repository; it is absent.
         "removed",
       );
       assertEquals(after.find((r) => r.directory === tree)?.sessionCount, 1);

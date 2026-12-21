@@ -6,6 +6,12 @@ import {
 } from "./ghostty/surface.ts";
 import type { ThemeColors } from "../theme/slots.ts";
 import type { GhosttyColor, GhosttyTheme } from "./ghostty/core.ts";
+import { isTerminalUrl } from "./ghostty/terminal-links.ts";
+import {
+  bindContextTarget,
+  contextMenuAtPoint,
+} from "../components/context-target.ts";
+import { linkContext, linkContextAt } from "../features/link-target.ts";
 
 type ReplaySurface = Pick<
   GhosttyTerminalSurface,
@@ -28,13 +34,13 @@ export function terminalSink(
   };
 }
 
-/** Only surface user gestures reach the attachment, never the core's writer. */
+/** Surface input reaches the attachment, never the core's writer. */
 export function terminalInput(
-  input: (bytes: Uint8Array) => void,
+  input: (bytes: Uint8Array, origin: "user" | "program") => void,
 ): GhosttyTerminalSurfaceOptions["onData"] {
   const encoder = new TextEncoder();
-  return (data) =>
-    input(typeof data === "string" ? encoder.encode(data) : data);
+  return (data, origin) =>
+    input(typeof data === "string" ? encoder.encode(data) : data, origin);
 }
 
 function rgb(hex: string): GhosttyColor {
@@ -57,34 +63,89 @@ export interface TerminalRenderer {
   visible(value: boolean): void;
   theme(colors: ThemeColors): void;
   focus(): void;
+  paste(text: string): void;
+  submit(): void;
+  erase(count: number): void;
+  bracketedPaste(): boolean;
   selection(): string;
+  linkAt(x: number, y: number): string | undefined;
   dispose(): void;
 }
+/** Open the shared link action menu (copy / open in new tab) instead of navigating directly. */
+export function openTerminalLinkMenu(
+  mount: Pick<HTMLElement, "dispatchEvent">,
+  text: string,
+  point: { clientX: number; clientY: number },
+): boolean {
+  if (!isTerminalUrl(text)) return false;
+  contextMenuAtPoint(mount, point.clientX, point.clientY);
+  return true;
+}
+
+export interface TerminalLinkTargetBinding {
+  activate(text: string, point: { clientX: number; clientY: number }): boolean;
+  release(): void;
+}
+
+/** Bind link context resolution for both right-click and left-click link activation. */
+export function bindTerminalLinkTarget(
+  element: HTMLElement,
+  lookup: (x: number, y: number) => string | undefined,
+): TerminalLinkTargetBinding {
+  let activated: { url: string; x: number; y: number } | undefined;
+  const release = bindContextTarget(element, function terminalLink(point) {
+    if (
+      activated && point &&
+      point.x === activated.x && point.y === activated.y
+    ) {
+      const { url } = activated;
+      activated = undefined;
+      return linkContext(url);
+    }
+    return linkContextAt(lookup, point);
+  });
+  return {
+    activate(
+      text: string,
+      point: { clientX: number; clientY: number },
+    ): boolean {
+      if (!isTerminalUrl(text)) return false;
+      activated = { url: text, x: point.clientX, y: point.clientY };
+      contextMenuAtPoint(element, point.clientX, point.clientY);
+      return true;
+    },
+    release() {
+      activated = undefined;
+      release();
+    },
+  };
+}
+
 export async function createTerminalRenderer(
   mount: HTMLElement,
   ports: {
     colors: ThemeColors;
-    input(bytes: Uint8Array): void;
+    input(bytes: Uint8Array, origin: "user" | "program"): void;
     resize(cols: number, rows: number): void;
     selection(text: string): void;
     meta(change: TerminalMeta): void;
+    activateLink?(text: string, event: MouseEvent): void;
   },
 ): Promise<TerminalRenderer> {
   const owner: { surface?: GhosttyTerminalSurface } = {};
   const active = await GhosttyTerminalSurface.create(mount, {
     theme: terminalTheme(ports.colors),
     visible: false,
-    font: { family: '"IBM Plex Mono"', size: 12 },
+    fontFamily: '"IBM Plex Mono"',
     onData: terminalInput(ports.input),
     onResize: ports.resize,
     onSelectionChange: () =>
       ports.selection(owner.surface?.getSelection() ?? ""),
     beforeKey: () => true,
-    canActivateLink: (text) => /^https?:\/\//i.test(text),
-    onLinkActivate: (text) => {
-      if (/^https?:\/\//i.test(text)) {
-        globalThis.open(text, "_blank", "noopener");
-      }
+    canActivateLink: isTerminalUrl,
+    onLinkActivate: (text, event) => {
+      if (ports.activateLink) ports.activateLink(text, event);
+      else openTerminalLinkMenu(mount, text, event);
     },
   });
   owner.surface = active;
@@ -93,7 +154,12 @@ export async function createTerminalRenderer(
     visible: (value) => active.setVisible(value),
     theme: (colors) => active.setTheme(terminalTheme(colors)),
     focus: () => active.focus(),
+    paste: (text) => active.paste(text),
+    submit: () => active.submit(),
+    erase: (count) => active.erase(count),
+    bracketedPaste: () => active.bracketedPaste(),
     selection: () => active.getSelection(),
+    linkAt: (x, y) => active.linkTextAt(x, y),
     dispose: () => active.dispose(),
   };
 }

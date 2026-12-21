@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertThrows } from "@std/assert";
 import { createRequestMetadata } from "@otk/protocol";
-import { TerminalMux } from "../../../../core/terminals/mux.ts";
+import {
+  terminalAttachOwner,
+  TerminalMux,
+} from "../../../../core/terminals/mux.ts";
 import { terminalGroup } from "../../../../core/terminals/ownership.ts";
 import {
   type DaemonConnection,
@@ -53,13 +56,17 @@ test("terminal methods contribute metadata through the public protocol compositi
     kind: "read",
     pending: "Loading terminals",
   });
+  // D98/D112: paint the unsettled choice first; custody lets the same
+  // terminal choice rejoin its confirming receipt across reload (D117).
   assertEquals(metadata.get("terminal.create"), {
     kind: "mutation",
     pending: "Creating terminal",
+    choiceCustody: true,
   });
   assertEquals(metadata.get("terminal.close"), {
     kind: "mutation",
     pending: "Closing terminal",
+    choiceCustody: true,
   });
 });
 class Subscription {
@@ -189,7 +196,7 @@ function fixture(autoAttach = true) {
         listeners.delete(listener);
       };
     },
-  }, () => Promise.resolve("/workspace"));
+  }, () => Promise.resolve({ directory: "/workspace" }));
   resources().defer("terminal mux", () => mux.stop());
   const socket = new Socket();
   mux.accept(socket as unknown as WebSocket);
@@ -529,5 +536,30 @@ test("per-channel output budgets pause readers independently while input remains
     f.socket.sent.every((v) =>
       typeof v === "string" || v.length <= 16 * 1024 + 4
     ),
+  );
+});
+Deno.test("terminal mux parses only one explicit owner per attach", () => {
+  const token = "98328958-8346-43c2-89d2-12347def2345";
+  assertEquals(
+    terminalAttachOwner({
+      terminal: "17",
+      signIn: { instance: "docker", token },
+    }),
+    {
+      signIn: { id: "17", instance: "docker", token },
+    },
+  );
+  assertThrows(() =>
+    terminalAttachOwner({
+      terminal: "17",
+      session: "s1",
+      signIn: { instance: "docker", token },
+    })
+  );
+  assertThrows(() =>
+    terminalAttachOwner({
+      terminal: "17",
+      signIn: { instance: "docker", token: "guess" },
+    })
   );
 });

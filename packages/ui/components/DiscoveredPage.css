@@ -1,0 +1,6 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-discovered-page {
+  padding-inline: var(--lane-gutter);
+  flex: 1;
+  min-block-size: 0;
+}

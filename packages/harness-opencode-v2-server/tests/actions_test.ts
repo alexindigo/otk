@@ -1,10 +1,95 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects } from "@std/assert";
-import { type OperationContext, OperationFailure } from "@otk/protocol";
-import { V2Client } from "../client.ts";
+import { V2OperationFailure as OperationFailure } from "../native-failures.ts";
+import { assertEquals, assertObjectMatch, assertRejects } from "@std/assert";
+import type { SessionID } from "@otk/contract";
+import type { ActionOperation } from "../native-operation.ts";
+import { callAction, V2Client } from "../client.ts";
 import { V2Pending } from "../pending.ts";
 import { interrupt } from "../interrupt.ts";
 const root = "opcv2-ses_root", helper = "opcv2-ses_helper";
+
+Deno.test("V2 contract action reports a lost post-effect read as unknown without exposing its cause", async function contractUnknownReadback() {
+  const error = await assertRejects(() =>
+    callAction({ signal: new AbortController().signal }, async (operation) => {
+      await operation.beforeEffect();
+      throw new Error("private transport diagnostics");
+    })
+  );
+  assertEquals(error, {
+    outcome: "unknown",
+    code: "native.unknown",
+    text: "The native action could not be completed.",
+  });
+});
+
+Deno.test("V2 contract rejection preserves the safe facts and diagnostic identity", async () => {
+  const signal = new AbortController().signal;
+  const facts = {
+    reason: "The chosen model is unavailable.",
+    origin: "composer" as const,
+    record: { messageID: "request:failure:fixture" },
+  };
+  const failure = new OperationFailure(
+    "rejected",
+    "native.rejected",
+    new Error("private transport diagnostics"),
+    facts,
+    "fixture",
+  );
+  const error = await assertRejects(() =>
+    callAction({ signal }, () => Promise.reject(failure))
+  );
+  assertEquals(error, {
+    outcome: "rejected",
+    code: "native.rejected",
+    text: facts.reason,
+    diagnosticID: "fixture",
+    facts,
+  });
+});
+
+Deno.test("V2 contract permissions retain the exact asking session and fence its reply once", async function contractPermissionOwner() {
+  const { pending, calls, client } = fixture();
+  try {
+    pending.acceptPermission({ directory: "/repo" }, {
+      id: "per_contract",
+      sessionID: "ses_helper",
+      action: "read",
+      resources: ["file"],
+    });
+    const call = { signal: client.signal };
+    const { items } = await pending.contract.permissions.list({
+      id: root as SessionID,
+    }, call);
+    assertObjectMatch(items[0], { id: "per_contract", ownerSessionID: helper });
+    let fences = 0;
+    await pending.contract.permissions.reply({
+      requestID: "per_contract",
+      optionId: "once",
+    }, {
+      ...call,
+      operation: {
+        intent: "contract-permission",
+        beforeEffect: () => {
+          fences++;
+          return Promise.resolve();
+        },
+        checkpoint: () => Promise.resolve(),
+        progress: () => {},
+        wait: ({ until }) => until,
+      },
+    });
+    assertEquals(fences, 1);
+    assertEquals(calls.length, 1);
+    assertObjectMatch(calls[0], { body: { decision: "once" } });
+    assertEquals(
+      await pending.contract.permissions.list({ id: root as SessionID }, call),
+      { items: [] },
+    );
+  } finally {
+    await client.join();
+  }
+});
 Deno.test("V2 request events make canonical requests available before attention and preserve unrelated requests", async () => {
   const f = fixture(), location = { directory: "/repo" };
   for (const id of ["per_one", "per_two"]) {
@@ -72,7 +157,7 @@ function fixture() {
     progress() {},
     checkpoint: () => Promise.resolve(),
     key: { principal: "p", clientID: "c", key: "k" },
-  } as unknown as OperationContext;
+  } as unknown as ActionOperation;
   const client = new V2Client(
     { endpoint: { url: "http://localhost:4000" }, pid: 1, version: "2.2.6" },
     1000,
@@ -122,7 +207,7 @@ Deno.test("V2 permissions preserve asking owner and distinguish decline from exp
   await f.pending.permissions.replyPermission({
     sessionID: root,
     requestID: "per_1",
-    reply: "once",
+    optionId: "once",
   }, f.operation);
   assertEquals(
     f.calls[0].path,
@@ -139,23 +224,70 @@ Deno.test("V2 permissions preserve asking owner and distinguish decline from exp
   await f.pending.permissions.replyPermission({
     sessionID: helper,
     requestID: "per_1",
-    reply: "reject",
+    optionId: "reject",
   }, f.operation);
-  assertEquals(f.calls[1].body, {
-    decision: "reject",
+  assertEquals(
+    f.calls.length,
+    1,
+    "A retired identity never reaches native again",
+  );
+  assertEquals(f.fences(), 1);
+  // Only the retired identity was made unavailable; the next fixture answers.
+  f.response(() => Promise.resolve(new Response(null, { status: 204 })));
+  f.pending.acceptPermission({ directory: "/repo" }, {
+    id: "per_feedback",
+    sessionID: "ses_helper",
+    action: "read",
+    resources: ["README.md"],
   });
-  assertEquals(f.fences(), 2);
   await f.pending.permissions.replyPermission({
     sessionID: helper,
     requestID: "per_feedback",
-    reply: "reject",
+    optionId: "reject",
     message: "Use the read tool instead",
   }, f.operation);
-  assertEquals(f.calls[2].body, {
+  assertEquals(f.calls[1].body, {
     decision: "reject",
     message: "Use the read tool instead",
   });
 });
+for (
+  const body of [
+    { _tag: "PermissionNotFoundError", message: "settled" },
+    { message: "already settled elsewhere" },
+  ]
+) {
+  Deno.test(`V2 permission absence needs inventory after 404: ${JSON.stringify(body)}`, async () => {
+    const f = fixture(), location = { directory: "/repo" };
+    const request = {
+      id: "per_gone",
+      sessionID: "ses_helper",
+      action: "read",
+      resources: ["README.md"],
+    };
+    f.pending.acceptPermission(location, request);
+    f.response(() => Promise.resolve(Response.json(body, { status: 404 })));
+    const reply = {
+      sessionID: helper,
+      requestID: request.id,
+      optionId: "once" as const,
+    };
+    await assertRejects(
+      () => f.pending.permissions.replyPermission(reply, f.operation),
+      OperationFailure,
+    );
+    assertEquals(f.pending.settled("permission", request.id), false);
+    assertEquals(f.calls.length, 1);
+    f.response(() => Promise.resolve(Response.json({ data: [] })));
+    assertEquals(await f.pending.permissions.currentPermissions!(helper), []);
+    assertEquals(f.pending.settled("permission", request.id), true);
+    f.pending.replacePermissions(location, [request]);
+    f.pending.acceptPermission(location, request);
+    await f.pending.permissions.replyPermission(reply, f.operation);
+    assertEquals(await f.pending.permissions.listPermissions(root), []);
+    assertEquals(f.calls.length, 2);
+  });
+}
 Deno.test("V2 global-owner forms retain location and typed answers, failures retain pending drafts", async () => {
   const f = fixture();
   f.pending.replace({ directory: "/repo" }, [], [{

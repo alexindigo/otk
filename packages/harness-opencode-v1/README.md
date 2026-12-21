@@ -6,24 +6,34 @@ anchors. Mixed messages retain their prompt and carry each synthetic expansion
 as an outgoing part. Snapshot, live projection, worker SQL and API fallback
 share this evidence contract. Bookkeeping, compaction, interruption, delegation,
 retry and unknown records remain visible with their native source; task result
-envelopes share one decoder and render as blocks. Malformed optional child
-relationships never invalidate their containing record: task envelopes fall back
-to exact outgoing context, and tool metadata keeps its source without a child
-link. Record deltas return their coherent header/parts snapshot independently of
-cache retention; missing headers use bounded recovery. Unavailable optional
-revert SQL likewise leaves the existing API fallback active.
+envelopes share one decoder, supply neutral helper count nouns and render as
+blocks. Malformed optional child relationships never invalidate their containing
+record: task envelopes fall back to exact outgoing context, and tool metadata
+keeps its source without a child link. Record deltas return their coherent
+header/parts snapshot independently of cache retention; missing headers use
+bounded recovery. Unavailable optional revert SQL likewise leaves the existing
+API fallback active.
 
-`V1RecordRetention` owns the versioned V1 request/outcome and retry schema.
-Application composition injects an isolated `PluginStorage` through
-`storage(storage)` before startup; values persist through OTK restarts in the
-existing OTK database, never in the native database. Other plugins cannot read
-or overwrite this namespace. Standalone adapters without injection retain only
-process-local records. Timeline reads are bounded and merge with native pages
-without changing native continuation semantics. Active retry status remains
-separate from historical retry records and their provider action links. Request
-observations from native inventories and live asks share retention; richer raw
-asks and terminal outcomes cannot be downgraded by later inventories. Outcome
-summaries use the requested tool/target or question header/text, not IDs.
+`delivery.ts` classifies completed task envelopes and received synthetic result
+envelopes inside the worker. Running launch envelopes, failed calls and missing
+or mismatched child identities never acknowledge a result. A received failure
+report can acknowledge its proven run. Invocation clocks and native terminal
+history distinguish foreground runs; ambiguous synthetic correlation stays
+unacknowledged. The private digest index stores receipt scalars and resumable
+coverage only, never legacy envelope bodies. Source/revision-fenced backfill
+shares the existing SQLite owner, read admission and credited publication.
+
+`V1RecordRetention` owns the versioned V1 request/outcome and retry schema. The
+contract host supplies instance-scoped `Context.storage` before startup. Values
+persist through OTK restarts in OTK's storage for the adapter, separate from the
+native database. Other adapters cannot read or overwrite this namespace.
+Standalone adapters without storage retain only process-local records. Timeline
+reads are bounded and merge with native pages without changing native
+continuation semantics. Active retry status remains separate from historical
+retry records and their provider action links. Request observations from native
+inventories and live asks share retention; richer raw asks and terminal outcomes
+cannot be downgraded by later inventories. Outcome summaries use the requested
+tool/target or question header/text, not IDs.
 
 `request-failure.ts` selects public native error facts and constructs retained
 failure records. Prompt rejection and asynchronous `session.error` use the same
@@ -51,14 +61,11 @@ Point and live-page metadata overlay current SessionErrors after native/revert
 info acquisition. Unchanged native baselines do not freeze error observations,
 and error changes do not invalidate bodies, prefetch or Source resources.
 
-`FailureAttempts` owns launch admission by attempt identity. HTTP success or
-failure and the first native report settle admission immediately; cancellation,
-new prompts, deletion and disposal retire it. Settled native-report identities
-only deduplicate an already observed reason/cause or exact event replay; they
-are never a pending session-wide match for an unrelated late error. Each HTTP
-continuation retains its own captured attempt key, so an older settlement cannot
-consume a newer attempt. Native prompt identity and retained chronological
-records remain separate from this ephemeral correlation lifecycle.
+`FailureAttempts` owns native report replay and reason/cause deduplication
+within the observed turn. New admissions, cancellation, new prompts, deletion
+and disposal retire that turn's deduplication state. An HTTP continuation owns
+its launch record by its captured request token. A V1 session error names the
+session, not that request, so it never uses the launch record or its origin.
 
 Prompt, shell and command admission share one causal-association reset,
 retaining only the creation watermark. Only newly observed native prompt facts
@@ -89,7 +96,7 @@ await readiness directly. A yielded scan checks connection, deletion and private
 checkpoint authority before committing either data or an error. It cannot
 overwrite a newer essential read's committed baseline or revive a deleted row.
 
-Stock opencode 1.x implementation of `@otk/harness`. Qualification targets are
+Stock opencode 1.x implementation of `@otk/contract`. Qualification targets are
 1.18.34, 1.18.35 and 1.19.3; intermediate versions are not individually implied.
 All neutral session references are derived `opcv1-<native>` identities. The
 public `opencodeV1SessionID` codec is the only native boundary owner: native
@@ -98,14 +105,14 @@ use qualified IDs. Message, part, request, task and model IDs are unchanged.
 Bare or foreign-provider session IDs reject before native I/O; `legacy` is only
 for the application's startup data upgrade, never wire admission. All native
 endpoints, raw shapes, cursor encoding and read-only database projections live
-here. Depends only on `@otk/protocol`, `@otk/content` and `@otk/harness` plus
-the existing pinned standard path library and Node SQLite.
+here. The adapter reports raw text, record bodies and typed native facts. The
+host projects those facts onto OTK's existing wire and renders text. The only
+OTK dependency is `@otk/contract`.
 
 ```ts
-import type { Harness } from "@otk/harness";
-import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
+import { registration } from "@otk/harness-opencode-v1";
 
-const harness: Harness = new OpencodeV1Adapter({
+const adapter = registration({
   harness: {
     url: "http://127.0.0.1:4097",
     username: "opencode",
@@ -141,21 +148,8 @@ const harness: Harness = new OpencodeV1Adapter({
     recoverypending: 128,
   },
 });
-try {
-  await harness.core.start({
-    connection: (state) => console.log(state),
-    indexReset: (sessions) => console.table(sessions),
-    indexUpsert: (session) => console.log(session),
-    indexRemove: (id) => console.log("removed", id),
-    content: () => {},
-    bootstrapComplete: () => {},
-    invalidate: () => {},
-  });
-  // Keep the consumer alive while observing the index stream.
-  await new Promise((resolve) => setTimeout(resolve, 5000));
-} finally {
-  await harness.core.stop();
-}
+// Pass the registration to a contract host, or call adapter.create(context)
+// with your own Context and a ReportPort that consumes the adapter's reports.
 ```
 
 Run a consumer with Deno's network/read/environment permissions and
@@ -163,11 +157,10 @@ Run a consumer with Deno's network/read/environment permissions and
 OTK sidecar is required; start a stock server separately. Empty `db` resolves
 through `XDG_DATA_HOME`/`HOME` using the native default. There are no sidecar
 auth/state inputs. Optional capabilities are implemented in feature-owned
-modules and share one session-directory resolver. Use `core` for
-lifecycle/session queries and `capabilities.<name>` for optional operations. The
-adapter exposes the same honest optional capability map as `Harness`; consumers
-check or `requireCapability` at their operation boundary. Augmenting the open
-protocol contract never promises that this stock adapter installs that port.
+modules and share one session-directory resolver. Use the instance's lifecycle,
+`sessions` and `messages` for required operations. Check `capabilities` before
+using optional operations. OTK hosts this registration via
+`hostContractAdapter`.
 
 `sessionActions.rename` resolves the target's directory and sends native
 `PATCH /session/{id}` with `{title}`, returning the neutral mapped session. The
@@ -216,15 +209,15 @@ worker/scheduler's transient `history.list`, `history.entries` and
 durable receipts. Missing/incompatible provider databases reject as unavailable;
 they are neither created nor represented as a successful empty history.
 
-`History(providerReadPort, attachmentPolicy)` is independently composable.
-`History(existingFile, attachmentPolicy)` supplies a standalone read-only owner;
-the policy is explicit in either form. `listHistory(signal?)` selects the newest
-`PROMPT_HISTORY_LIMIT` global user candidates with bounded descending header
-chunks, then deduplicates adjacent equivalent prompts. Parts and synthetic shell
-commands use two set queries for the whole batch.
-`entry(sessionID, messageID, signal?)` is asynchronous and uses that same batch
-mapper. Malformed individual entries are diagnosed and omitted; an unavailable
-reader does not erase the failure as an empty result.
+`History(scheduledHistory, attachmentPolicy)` accepts the adapter's three
+scheduled history reads. `History(existingFile, attachmentPolicy)` supplies a
+standalone read-only owner; the policy is explicit in either form.
+`listHistory(signal?)` selects the newest `PROMPT_HISTORY_LIMIT` global user
+candidates with bounded descending header chunks, then deduplicates adjacent
+equivalent prompts. Parts and synthetic shell commands use two set queries for
+the whole batch. `entry(sessionID, messageID, signal?)` is asynchronous and uses
+that same batch mapper. Malformed individual entries are diagnosed and omitted;
+an unavailable reader does not erase the failure as an empty result.
 
 `attachments(refs,signal?)` validates the entire unique, ordered batch using one
 scalar admission query before a second selected-body query. Results correlate
@@ -269,7 +262,7 @@ native instance disposal or stop. Native connection recovery revalidates
 demanded directory catalogs once and rebinds active color subscribers; it never
 reloads native configuration itself.
 
-Selected-digest bootstrap uses the injected publication row budget for catalog
+Hosted bootstrap uses the configured publication row budget for inventory
 preparation as well as final writes. Attention reconciliation yields one step
 per row or ancestor, preserving exact helper counts without an inventory-sized
 pre-publication block. Live index lookups use the shared owner's metadata-only
@@ -353,37 +346,46 @@ metadata forever.
 
 `capabilities.models.listModels(sessionID, signal?)` borrows the directory's
 connected model catalog. Initial acquisition reads native
-`GET /config/providers` and `GET /config`; other sessions share it, with
-per-caller cancellation and last-demand cancellation of acquisition. It
-allowlists connected provider and model display metadata, including finite
-positive native `limit.context` as `contextLimit`, and all four finite
-nonnegative native cost rates as `cost` (USD per million tokens), never
-credentials/options/headers/environment fields. Missing/incomplete/invalid
-prices stay absent; known zero rates remain zero. Variant names come from the
-model's variant keys. `free` is true only when every applicable reported rate is
-known zero, false when a known rate is positive, and null for unreported
-pricing, independently of provider identity. Configured `model` becomes the
-catalog default only if present among the connected models. `agents.list` uses
-the same neutral colour normalization as transcripts and includes configured
-model/variant metadata; its optional read signal also reaches native `/agent`
-acquisition. Native user `info.model.variant` maps to OTK `UserMessage.variant`
-(stock 1.18.34). Session/composer discovery fetches only connected metadata. A
-future Connect provider flow must acquire the all-provider `/provider` inventory
-on demand, rather than prefetch it during ordinary session navigation.
+`GET /config/providers` and `GET /config` for the exact directory on the
+operator-owned `harness.modelcatalogurl` (`OTK_HARNESS_MODELCATALOGURL`)
+companion; other sessions share the result, with per-caller cancellation and
+last-demand cancellation of acquisition. Run the same stock version,
+project/user config, provider environment and auth on a distinct loopback
+listener, with `OPENCODE_DB=:memory:` instead of the serving database. OTK does
+not supervise the companion or follow redirects. If it is unset or fails, the
+model catalog is unavailable; neither endpoint falls back to the serving native.
+The existing warm demand uses a separate native permit in the same worker and
+scheduler. The model catalog allowlists connected provider and model display
+metadata, including finite positive native `limit.context` as `contextLimit`,
+and all four finite nonnegative native cost rates as `cost` (USD per million
+tokens), never credentials/options/headers/environment fields.
+Missing/incomplete/invalid prices stay absent; known zero rates remain zero.
+Variant names come from the model's variant keys. `free` is true only when every
+applicable reported rate is known zero, false when a known rate is positive, and
+null for unreported pricing, independently of provider identity. Configured
+`model` becomes the catalog default only if present among the connected models.
+`agents.list` uses the same neutral colour normalization as transcripts and
+includes configured model/variant metadata; its optional read signal also
+reaches native `/agent` acquisition. Native user `info.model.variant` maps to
+OTK `UserMessage.variant` (stock 1.18.34). Session/composer discovery fetches
+only connected metadata. A future Connect provider flow must acquire the
+all-provider `/provider` inventory on demand, rather than prefetch it during
+ordinary session navigation.
 
 `usage.getUsage(sessionID,turnID,signal?)` reads only that turn's assistant
 usage headers and existing tool labels. The shipped worker queries indexed
 private scalar baselines by session/turn, with native labels batched for each
 bounded header chunk. An explicit unready detail finishes scalar digestion under
 its interactive read slot. The adapter captures the content clock before
-acquisition. Snapshots and live mapping share nullable reported-value
-validation, so missing or invalid categories cannot become a fictitious zero
-charge. Standalone read-only SQLite targets the same turn; bounded API fallback
-releases pages as it extracts matching call metadata. No text, inputs or output
-leave detail. Missing/incompatible database schemas use the existing bounded
-Messages.scan API fallback and release each page's content immediately. Zero
-prices and reported zero costs remain distinct from absent catalog metadata. The
-owner counts reverted-but-charged stored steps too.
+acquisition. The host aggregates the admitted call facts. Snapshots and live
+mapping share nullable reported-value validation, so missing or invalid
+categories cannot become a fictitious zero charge. Standalone read-only SQLite
+targets the same turn; bounded API fallback releases pages as it extracts
+matching call metadata. No text, inputs or output leave detail.
+Missing/incompatible database schemas use the existing bounded Messages.scan API
+fallback and release each page's content immediately. Zero prices and reported
+zero costs remain distinct from absent catalog metadata. The owner counts
+reverted-but-charged stored steps too.
 
 Optional native selection metadata may be null. Agent descriptions, configured
 models/variants and restored user agent/model/variant values are normalised to
@@ -415,7 +417,7 @@ second timeout.
 
 HTTP results publish a header before requested parts, share the stream owner's
 generation clock, and never seed appends or fabricate output receipt clocks. The
-browser shows “Refreshing response…” until a full native part event or a
+browser shows "Refreshing response..." until a full native part event or a
 terminal checkpoint supplies authority. Failed checkpoints expose unavailable
 state and explicit Retry response; a distinct authoritative header can retry,
 but deltas cannot. Unsubscribe, cutoff, epoch retirement, removal, disposal,
@@ -460,25 +462,24 @@ session GET. Initial viewers share a cancellable session read without sharing a
 caller's abort. Rollback, reconnect and body retirement invalidate old page
 authority. Pages checkpoint event-owned buffers before sealing their clock and
 carry full replacement catchup independently of their historical collection
-items. User agent/model/variant metadata is read through the digest worker even
-when the latest prompt lies outside the page. Standalone integrations supply
-replay policy explicitly and use bounded API pages when no worker is composed.
+items. Hosted scalar reads use the native database when it covers the page, with
+bounded service reads as the fallback. Standalone integrations supply replay
+policy explicitly and use bounded API pages.
 
 After a demanded page, the same transcript owner queues only its next older
-native page through the existing idle-gated provider-read scheduler. One
-adapter-wide memory-only FIFO cache holds raw bodies plus scalar transcript
-metadata, charged by complete encoded key/payload bytes. `messages.prefetchms`
-expires entries from insertion and `messages.prefetchbytes` bounds their total;
-oversized entries are not retained. Clean hits skip both body and metadata
-source reads and seal fresh replay clocks. Mutation, metadata replacement,
-cutoff, epoch retirement, source reset and stop retire cached/in-flight
-authority.
+native page under background admission through the existing idle-gated
+provider-read scheduler. One adapter-wide memory-only FIFO cache holds raw
+bodies and any available native scalar metadata. It charges complete encoded
+key/payload bytes. `messages.prefetchms` expires entries from insertion and
+`messages.prefetchbytes` bounds their total; oversized entries are not retained.
+Covered hits skip both body and metadata source reads and seal fresh replay
+clocks. Mutation, metadata replacement, cutoff, epoch retirement, source reset
+and stop retire cached/in-flight authority.
 
 Captured user-header changes invalidate borrowed selection metadata, not cached
-bodies. Worker metadata remains authoritative for agent/model/variant after a
-native handoff, including same-ID body refreshes. Atomic body publication keeps
-last-good worker selection until refreshed scalar coverage settles. Standalone
-consumers without that port retain their bounded native-header fallback.
+bodies. Native metadata remains authoritative for agent/model/variant after a
+handoff, including same-ID body refreshes. Atomic body publication keeps the
+last-good selection until refreshed scalar coverage settles.
 
 Pages and turn detail also carry an ordered `{generation, revision}` version.
 When a caller supplies the page-publication port, a complete clocked body page
@@ -493,29 +494,27 @@ it does not pretend that the provider changed. Already-current consumers can
 ignore a delayed or duplicate invalidation at the same version.
 
 The public entry also exposes native raw types, mapping utilities, `Client`,
-`HttpFailure`, `History`, `BootstrapDb`, SSE/watchdog utilities and
-`TaskProgress` for native integrations. Cross-package imports always use this
-entry.
+`HttpFailure`, `History`, `BootstrapDb` and SSE/watchdog utilities.
+Cross-package imports always use this entry.
 
-`TaskProgress` is a synchronous link/decorate owner with injected summary peek,
-priority-hint, subscription and narrow content-publication ports. It accepts no
-native reader and has no polling timer. Shipped progress comes from the existing
-worker's native digest feature v2: bounded set-oriented helper-tool projections,
-scalar private baselines/generations, authoritative stale-row sweep and atomic
-neutral helper publication. API fallback extracts the same scalar fields one
-bounded page at a time. Ordinary usage/header jobs project only scalar clocks,
-never part bodies. Helpers discovered outside OTK and explicit task references
-follow the same path. Without an injected digest, standalone adapters publish
-unavailable progress immediately rather than privately scan child history.
-`TaskCall` exposes `progress` instead of `currentTool`/`toolCount`;
-helper-derived time never rewrites its native completion clock.
-`requestHelper(id, changed)` owns provider-private hint admission and
-`invalidateHelper(id)` marks an authoritative sweep dirty. The worker
-composition does not inspect the sink's private checkpoint tables. After
-backfill, SQL helper jobs reconcile only the changed message identities,
-including authoritative tool removals; priority-only hints preserve those keys.
-Lost fine-grained keys fall back to a complete bounded generation, and API
-fallback continues through bounded native collection pages.
+OTK's report bridge owns helper links, demand and progress patches. It only
+publishes changes to visible progress. Native worker summaries come from bounded
+set-oriented helper-tool projections, scalar private baselines/generations,
+authoritative stale-row sweep and atomic neutral helper publication. API
+fallback extracts the same scalar fields one bounded page at a time. Ordinary
+usage/header jobs project only scalar clocks, never part bodies. Helpers
+discovered outside OTK and explicit task references follow the same path.
+Without an injected digest, standalone adapters publish unavailable progress
+immediately rather than privately scan child history. `TaskCall` exposes
+`progress` instead of `currentTool`/`toolCount`; helper-derived time never
+rewrites its native completion clock. `requestHelper(id, changed)` owns
+provider-private hint admission and `invalidateHelper(id)` marks an
+authoritative sweep dirty. The worker composition does not inspect the sink's
+private checkpoint tables. After backfill, SQL helper jobs reconcile only the
+changed message identities, including authoritative tool removals; priority-only
+hints preserve those keys. Lost fine-grained keys fall back to a complete
+bounded generation, and API fallback continues through bounded native collection
+pages.
 
 The standalone sessions consumer and stock-server test are in `tests/reuse/` at
 the workspace root. Run `deno task test:reuse` in the dedicated OTK guest.
@@ -562,7 +561,7 @@ Shipped acquisition uses the existing digest worker's transient provider-read
 contributions and bounded publication credits. These values never enter digest
 commits or request receipts. Standalone adapters use `CatalogExecutor` with the
 same `DigestScheduler`, explicit `digest`/`catalogs` policy and no OTK database.
-An independent consumer can inject a `ProviderReadPort` into
+An independent consumer can inject scheduled native reads into
 `DirectoryCatalogs`, plus feature-owned `contributions`; external kinds need no
 machinery edit. Application policy comes from the complete defaults. Catalog
 wire leases are exposed by
@@ -570,10 +569,25 @@ wire leases are exposed by
 `demand(directory,{kinds,intent},signal?)` and
 `refresh(directory,signal?,kinds?)`. Watching is passive; per-kind warm and
 consumer intents use the same acquisition owner at background and user priority.
-File demand borrows the subscription lifetime; the last subscription releases
-its file tree/watch even if a standalone choice borrower remains. Pending user
-requests keep their independent attention authority. Compatibility methods still
-borrow the same acquisition owner.
+V1 model discovery sends only `GET /config/providers` and `GET /config` for the
+requested directory to the operator-owned `harness.modelcatalogurl` companion.
+Use the same stock version, project/user config, provider environment and auth
+as the serving native, with `OPENCODE_DB=:memory:` and a distinct loopback
+listener. Redirects are rejected. Missing configuration and companion failures
+make models unavailable without sending either request to the serving native.
+
+An admitted selection can warm models as soon as its exact directory is known,
+before page-ready; a different directory or a disconnected server retires that
+lease. Worker and standalone executors use the same scheduler and native
+admission owner, with a distinct single-permit lane for model exchanges. The
+companion does not need global page-ready, request silence or digest batch
+capacity. Picker and submit demand reuse the publication or promote the same
+pending read, including an exchange already on the companion. Agents, commands
+and skills retain their prior page-ready and background admission. File demand
+borrows the subscription lifetime; the last subscription releases its file
+tree/watch even if a standalone choice borrower remains. Pending user requests
+keep their independent attention authority. Compatibility methods still borrow
+the same acquisition owner.
 
 ### Reusable digest sink
 
@@ -682,17 +696,16 @@ event. Scan generation/cursor admission commits with its baseline and summary,
 including rollback on a rejected write. `DigestNativeDb` accepts an optional
 read-observation callback for independently composed counting consumers.
 
-An optional fourth adapter argument injects `DigestPort`. With it, bootstrap
-borrows the complete worker catalog/hints, accepted header events enqueue scalar
-invalidations before content-demand filtering, and usage detail runs through the
-worker. The adapter joins worker shutdown. Without it, standalone consumers keep
-the complete bounded API catalog and honest unready index summaries.
-`index.days` prioritizes recent background work; it never filters catalog
-identity. `deleted(connection,id,revision)` carries accepted native deletion
-authority to the sink independently of a new inventory. Tombstones retain
-metadata; current generation OTK deletion intents classify matching events, and
-native ownership is retired without a synthetic finish. Reappearance reconciles
-the same identity.
+The contract host owns the worker lifetime and dispatches declared A10 reads
+through it. V1 bootstrap reads project inventory from the native source and
+reports session metadata through the contract. Standalone consumers keep the
+complete bounded API catalog and honest unready index summaries. `index.days`
+prioritizes recent background work; it never filters catalog identity.
+`deleted(connection,id,revision)` carries accepted native deletion authority to
+the sink independently of a new inventory. Tombstones retain metadata; current
+generation OTK deletion intents classify matching events, and native ownership
+is retired without a synthetic finish. Reappearance reconciles the same
+identity.
 
 Accepted deletion events and successful OTK deletions carry allowlisted
 last-known session metadata to the worker. It can commit and publish a new

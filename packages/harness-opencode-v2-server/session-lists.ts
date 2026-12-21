@@ -1,17 +1,45 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError, type SessionListResult } from "@otk/harness";
-import {
-  MAX_SESSION_LIST_SIZE,
-  OperationFailure,
-  SESSION_LIST_SIZE,
-  type SessionListInput,
-  sessionListKey,
-} from "@otk/protocol";
+import { parseJson } from "@otk/json";
+import type { SessionsListInput, SessionsListResult } from "@otk/contract";
+import { V2NativeError as HarnessError } from "./native-failures.ts";
+import { settleSessionListRead } from "./generation-read.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
-import { metadata } from "./metadata.ts";
-import type { V2Client } from "./client.ts";
+import { metadata, reportedSession } from "./metadata.ts";
+import { refuse, type V2Client } from "./client.ts";
 import type { V2NativeDb } from "./native-db.ts";
 import { withSessionActivity } from "./recency.ts";
+
+const DEFAULT_LIST_LIMIT = 20;
+const MAX_LIST_LIMIT = 200;
+
+/** Directory, all/root/parent selection and continuation fence of a native list. */
+export interface SessionListInput {
+  directory: string;
+  parentID?: string | null;
+  query?: SessionsListInput["query"];
+  before?: SessionsListInput["cursor"];
+  limit?: SessionsListInput["limit"];
+}
+
+export interface SessionListResult {
+  items: ReturnType<typeof metadata>[];
+  older: string | null;
+  generation: string;
+}
+
+export function sessionListKey(input: SessionListInput): string {
+  return JSON.stringify([
+    input.directory,
+    input.parentID === undefined
+      ? ["all"]
+      : input.parentID === null
+      ? ["roots"]
+      : ["parent", input.parentID],
+    input.query ?? "",
+    input.limit ?? DEFAULT_LIST_LIMIT,
+    input.before ?? null,
+  ]);
+}
 type Cursor = {
   scope: string;
   generation: string;
@@ -19,6 +47,49 @@ type Cursor = {
   updated: number;
   id: string;
 };
+type ListSource = {
+  client: V2Client;
+  db: V2NativeDb | undefined;
+  check?: () => void;
+};
+
+export function sessionListScope({
+  workspace,
+  parentID,
+  rootsOnly,
+  query,
+  cursor,
+  limit,
+}: SessionsListInput): SessionListInput {
+  const directory = workspace?.path;
+  if (
+    workspace && workspace.kind !== "directory" ||
+    directory === undefined && parentID === undefined
+  ) {
+    throw new HarnessError(
+      "params",
+      "A session directory or parent is required.",
+    );
+  }
+  if (parentID) ids.decode(parentID);
+  return {
+    // Parent-scoped reads ignore directory, including across checkouts.
+    directory: directory ?? "",
+    parentID: parentID ?? (rootsOnly ? null : undefined),
+    query,
+    before: cursor,
+    limit,
+  };
+}
+
+export function sessionListFacts(page: SessionListResult): SessionsListResult {
+  return {
+    items: page.items.map(reportedSession),
+    sourceGeneration: page.generation,
+    ...(page.older === null ? {} : { cursor: page.older }),
+  };
+}
+
 export class V2SessionLists {
   #generation = crypto.randomUUID();
   #pages = new Map<string, SessionListResult>();
@@ -31,35 +102,70 @@ export class V2SessionLists {
   invalidate(): void {
     this.#pages.clear();
   }
-  async read(
+  read(
     input: SessionListInput,
     client: V2Client,
     db: V2NativeDb | undefined,
     signal: AbortSignal,
   ): Promise<SessionListResult> {
-    signal.throwIfAborted();
+    return this.readFrom(input, signal, () => ({ client, db }));
+  }
+  readFrom(
+    input: SessionListInput,
+    signal: AbortSignal,
+    prepare: () => ListSource | Promise<ListSource>,
+  ): Promise<SessionListResult> {
+    return settleSessionListRead({
+      signal,
+      generation: () => this.#generation,
+      read: async (_, acceptSource) => {
+        const prepared = prepare();
+        const source = prepared instanceof Promise ? await prepared : prepared;
+        signal.throwIfAborted();
+        source.check?.();
+        const generation = acceptSource();
+        const result = await this.#read(input, source, signal, generation);
+        signal.throwIfAborted();
+        if (generation === this.#generation) source.check?.();
+        return result;
+      },
+      store: (result) => {
+        const key = sessionListKey(input);
+        if (this.#pages.get(key) === result) return;
+        // A bounded speculative cache is not a population catalog.
+        if (this.#pages.size >= 32) {
+          this.#pages.delete(this.#pages.keys().next().value!);
+        }
+        this.#pages.set(key, result);
+      },
+      retiredContinuation: input.before
+        ? () => new Error("Session list authority changed")
+        : undefined,
+    });
+  }
+  async #read(
+    input: SessionListInput,
+    { client, db }: ListSource,
+    signal: AbortSignal,
+    generation: string,
+  ): Promise<SessionListResult> {
     if (db) {
       const version = db.dataVersion();
       if (version !== this.#dataVersion) this.invalidate();
       this.#dataVersion = version;
     }
-    const limit = input.limit ?? SESSION_LIST_SIZE,
-      generation = this.#generation;
+    const limit = input.limit ?? DEFAULT_LIST_LIMIT;
     if (
-      !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_SESSION_LIST_SIZE
+      !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT
     ) {
-      throw new OperationFailure(
-        "rejected",
-        "native.rejected",
-        new HarnessError("params", "Invalid session list size"),
-      );
+      refuse("native.rejected", "Invalid session list size");
     }
     const scope = sessionListKey({ ...input, before: undefined }),
       mode = db ? `sql:${db.identity}` : "api";
     let cursor: Cursor | undefined;
     if (input.before) {
       try {
-        cursor = JSON.parse(
+        cursor = parseJson(
           new TextDecoder().decode(
             Uint8Array.from(atob(input.before), (c) => c.charCodeAt(0)),
           ),
@@ -70,17 +176,13 @@ export class V2SessionLists {
           !Number.isFinite(cursor.updated) || typeof cursor.id !== "string"
         ) throw new Error();
       } catch {
-        throw new OperationFailure(
-          "rejected",
+        refuse(
           "native.rejected",
-          new HarnessError(
-            "params",
-            "Session list cursor no longer matches this source generation",
-          ),
+          "Session list cursor no longer matches this source generation",
         );
       }
     }
-    const key = sessionListKey(input), cached = this.#pages.get(key);
+    const cached = this.#pages.get(sessionListKey(input));
     if (cached) return cached;
     let items: SessionListResult["items"], next: string | undefined;
     if (db) {
@@ -88,12 +190,12 @@ export class V2SessionLists {
       const rows = db.list(
         input,
         cursor,
-        Math.min(limit + 1, MAX_SESSION_LIST_SIZE),
+        Math.min(limit + 1, MAX_LIST_LIMIT),
       );
       items = rows.slice(0, limit);
       if (
         rows.length > limit ||
-        limit === MAX_SESSION_LIST_SIZE && rows.length === limit
+        limit === MAX_LIST_LIMIT && rows.length === limit
       ) next = "sql";
     } else {
       // Native pages are metadata-ordered, not activity-ordered. Each demanded
@@ -104,7 +206,7 @@ export class V2SessionLists {
         const response = await client.read(
           (api) =>
             api.session.list(
-              native ? { cursor: native, limit: MAX_SESSION_LIST_SIZE } : {
+              native ? { cursor: native, limit: MAX_LIST_LIMIT } : {
                 directory: typeof input.parentID === "string"
                   ? undefined
                   : input.directory,
@@ -114,15 +216,18 @@ export class V2SessionLists {
                   : input.parentID
                   ? ids.decode(input.parentID)
                   : undefined,
-                limit: MAX_SESSION_LIST_SIZE,
+                limit: MAX_LIST_LIMIT,
                 order: "desc",
               },
               { signal },
             ),
           signal,
+          "interactive",
         );
         for (const raw of response.data) {
-          const row = metadata(await withSessionActivity(client, raw, signal));
+          const row = metadata(
+            await withSessionActivity(client, raw, signal, "bulk"),
+          );
           const nativeID = ids.decode(row.id);
           if (
             cursor &&
@@ -148,9 +253,9 @@ export class V2SessionLists {
       next = candidates.length > limit ? "api" : undefined;
     }
     signal.throwIfAborted();
-    if (
-      generation !== this.#generation || db && db.fileIdentity() !== db.identity
-    ) throw new Error("Session list authority changed");
+    if (db && db.fileIdentity() !== db.identity) {
+      throw new Error("Session list authority changed");
+    }
     const last = items.at(-1);
     const older = next && last
       ? btoa(
@@ -168,12 +273,6 @@ export class V2SessionLists {
         ).join(""),
       )
       : null;
-    const result = { items, older, generation };
-    // A bounded speculative cache is not a population catalog.
-    if (this.#pages.size >= 32) {
-      this.#pages.delete(this.#pages.keys().next().value!);
-    }
-    this.#pages.set(key, result);
-    return result;
+    return { items, older, generation };
   }
 }

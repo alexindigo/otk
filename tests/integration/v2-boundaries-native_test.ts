@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { hostedFixture } from "../support/hosted-registration.ts";
+import { testPublication } from "../support/transcript-publication.ts";
 import { assert, assertEquals } from "@std/assert";
+import { DatabaseSync } from "node:sqlite";
 import { createTranscriptProjection } from "@otk/client";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
+import { registration } from "@otk/harness-opencode-v2-server";
 import type { PluginStorage } from "@otk/harness";
 import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
-import type { Message, MessagePage } from "@otk/protocol";
+import { ascendingID, type Message, type MessagePage } from "@otk/protocol";
 import { cfg } from "../support/config.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { OpencodeV2Test } from "../support/opencode-v2.ts";
@@ -13,6 +16,55 @@ import { waitFor } from "../support/opencode.ts";
 import { resources, withResources } from "../support/resources.ts";
 import { SidecarTest } from "../support/sidecar.ts";
 import { WsClient } from "../support/ws-client.ts";
+
+const liveV2 = nativeKind === "opencode-v2-server";
+const startLive = (fake: FakeLlm) => OpencodeV2Test.start(fake);
+
+Deno.test({
+  name:
+    "NT3 current composer selection is not restored from a stale provider switch",
+  ignore: !liveV2,
+  fn: () =>
+    withResources("current model pair", async () => {
+      const fake = new FakeLlm();
+      fake.queue({ chunks: ["A completed reply"] });
+      const native = await startLive(fake);
+      const target = await native.createSession();
+      const current = { providerID: "fake", id: "scripted" };
+      await native.api.session.switchModel({
+        sessionID: target.nativeID,
+        model: { ...current, variant: "high" },
+      });
+      await native.api.session.switchModel({
+        sessionID: target.nativeID,
+        model: current,
+      });
+      await native.prompt(target.id, "Keep the current provider");
+      await native.api.experimental.session.wait({
+        sessionID: target.nativeID,
+      });
+      // Reproduce migrated/incomplete switch history without changing the
+      // authoritative session or the actual provider used for the turn.
+      using db = new DatabaseSync(native.db);
+      assert(
+        db.prepare(
+          "UPDATE session_message SET data=json_set(data,'$.model.providerID','other-provider') WHERE session_id=? AND type='model-switched'",
+        ).run(target.nativeID).changes > 0,
+      );
+      const applied = await native.api.session.get({
+        sessionID: target.nativeID,
+      });
+      assertEquals(applied.model?.providerID, current.providerID);
+      const sidecar = await SidecarTest.start(native);
+      const ws = new WsClient(sidecar.url);
+      await ws.connect(native.directory, target.id);
+      const page = await ws.rpc<MessagePage>("session.messages", {
+        sessionID: target.id,
+      });
+      assertEquals(page.prompt?.model, { provider: "fake", model: "scripted" });
+      assertEquals(page.prompt?.variant, applied.model?.variant);
+    }),
+});
 
 Deno.test({
   name: "FX25 one native selection failure follows its queued causal prompt",
@@ -47,7 +99,7 @@ Deno.test({
         prompt.id,
       );
       const projection = createTranscriptProjection();
-      projection.replace(snapshot.items);
+      projection.reset(snapshot.items);
       assert(
         projection.state.replyIDs.indexOf(prompt.id) <
           projection.state.replyIDs.indexOf(`reply:${prompt.id}`),
@@ -83,16 +135,19 @@ async function observe(
     projection = createTranscriptProjection(),
     connections: string[] = [],
     errors: unknown[] = [];
-  const adapter = new OpencodeV2ServerAdapter(
+  const adapter = hostedFixture(
+    registration,
     {
       serviceFile: native.serviceFile,
       harness: config.harness,
       messages: config.messages,
     },
+    {},
+    testPublication(config.messages),
     undefined,
     (error) => errors.push(error),
   );
-  if (storage) adapter.storage(storage);
+  if (storage) adapter.storage!(storage);
   resources().defer("NT3 adapter", () => adapter.core.stop());
   await adapter.core.start({
     connection: (s) => connections.push(s),
@@ -104,7 +159,7 @@ async function observe(
     content: (_id, op) => projection.apply(op),
   });
   adapter.core.subscriptions(sid, 1);
-  projection.replace((await adapter.core.listMessages(sid, {})).items);
+  projection.reset((await adapter.core.listMessages(sid, {})).items);
   return { adapter, projection, connections, errors };
 }
 /** The application route: pages come from the app/worker SQL sequence
@@ -141,7 +196,7 @@ async function application(native: OpencodeV2Test, sid: string) {
   const first = await page(), from = ws.frames.length;
   const projection = () => {
     const live = createTranscriptProjection();
-    live.replace(first.items);
+    live.reset(first.items);
     for (const frame of ws.frames.slice(from)) {
       if (frame.t === "content" && frame.sessionID === sid) {
         live.apply(frame.event);
@@ -247,8 +302,8 @@ Deno.test({
       const titles = observed.projection().map((m) => part(m)).flatMap(
         (p) => p?.kind === "external" ? [p.activity?.title] : [],
       );
-      assert(titles.includes("Switched variant to high"));
-      assert(titles.includes("Switched variant to Default"));
+      assert(titles.includes("Switched variant to high (fake/scripted)"));
+      assert(titles.includes("Switched variant to Default (fake/scripted)"));
       assert(titles.includes(`Moved to ${native.directory}/destination`));
     }),
 });
@@ -324,6 +379,89 @@ Deno.test({
 });
 Deno.test({
   name:
+    "Steer reaches the next model step while the foreground subagent continues",
+  ignore: !liveV2,
+  fn: () =>
+    withResources("steer during blocking work", async () => {
+      const fake = new FakeLlm();
+      const childPrompt = "Work on the delegated fixture";
+      const steer = "Use the revised instructions now";
+      const childResult = "Delegated fixture completed";
+      fake.queue({
+        tool: {
+          name: "subagent",
+          input: {
+            description: "Held foreground helper",
+            prompt: childPrompt,
+            agent: "explore",
+            background: false,
+          },
+        },
+      });
+      const held = fake.queueHeldStart({
+        forPrompt: childPrompt,
+        chunks: [childResult],
+      });
+      const native = await startLive(fake);
+      const parent = await native.createSession("Steer parent");
+      const { ws } = await application(native, parent.id);
+      try {
+        await native.prompt(parent.id, "Start the foreground helper");
+        const active = () => native.api.session.active();
+        const child = await waitFor(
+          async () =>
+            Object.keys(await active()).find((id) => id !== parent.nativeID),
+          (id) => id !== undefined && fake.pending === 0,
+        );
+        assert(child);
+        const messageID = ascendingID("msg");
+        fake.queue({ chunks: ["Revised instructions received"] });
+        assertEquals(
+          await ws.rpc("session.outbox.enqueue", {
+            sessionID: parent.id,
+            messageID,
+            mode: "normal",
+            delivery: "steer",
+            parts: [{ kind: "text", text: steer }],
+          }),
+          { messageID, state: { phase: "admitted" } },
+        );
+        await waitFor(
+          () => fake.requests,
+          (requests) =>
+            requests.some((request) =>
+              request.stream && JSON.stringify(request.messages).includes(steer)
+            ),
+        );
+        const delivered = await native.api.session.message.get({
+          sessionID: parent.nativeID,
+          messageID,
+        });
+        assertEquals(delivered.type, "user");
+        assert(Object.hasOwn(await active(), child));
+        const jobs = await native.api.experimental.job.list({
+          sessionID: parent.nativeID,
+          kind: "subagent",
+          status: "running",
+        });
+        assert(jobs.some((job) => job.id === child));
+        held.release();
+        await waitFor(
+          () => native.api.message.list({ sessionID: parent.nativeID }),
+          ({ data }) =>
+            data.some((row) =>
+              row.type === "synthetic" &&
+              JSON.stringify(row).includes(childResult)
+            ),
+        );
+      } finally {
+        held.release();
+      }
+    }),
+});
+
+Deno.test({
+  name:
     "NT3-3 stock failed child and parent keep separate provider-limit outcomes without parent prose",
   ignore: nativeKind !== "opencode-v2-server",
   fn: () =>
@@ -372,7 +510,8 @@ Deno.test({
         rows.some((m) => {
           const p = part(m);
           return p?.kind === "external" &&
-            p.activity?.title === "Explore failed" &&
+            p.activity?.title === "failed" &&
+            p.activity.entity?.label === "Explore" && // WP2: entity and outcome are separate.
             JSON.stringify(p.activity.body).includes(
               "The usage limit has been reached",
             );

@@ -3,7 +3,7 @@ import { assertEquals, assertRejects } from "@std/assert";
 import { identityReadCodec } from "@otk/harness";
 import { assertIdentityFields } from "../support/identity-assertions.ts";
 import { DigestNativeDb } from "@otk/harness-opencode-v1";
-import type { TaskRecord } from "@otk/protocol";
+import type { TaskDestination, TaskRecord } from "@otk/protocol";
 import { DigestBridge } from "../../core/digest/bridge.ts";
 import { FakeLlm } from "../support/fake-llm.ts";
 import { OpencodeTest, waitFor } from "../support/opencode.ts";
@@ -29,6 +29,10 @@ test("stock native batch identity consumer, task grouping, tombstone seen and un
   const child = await oc.session<{ id: string }>("/session", {
     method: "POST",
     body: { parentID: parent.id, title: "Identity child" },
+  });
+  const other = await oc.session<{ id: string }>("/session", {
+    method: "POST",
+    body: { title: "Independent identity root" },
   });
   const settings = cfg();
   const native = {
@@ -85,29 +89,43 @@ test("stock native batch identity consumer, task grouping, tombstone seen and un
   });
   try {
     await client.connect();
+    // D70 / 2.139: only roots are stored; the owner publishes the same task
+    // for the root and its descendants, including an indexed tombstone.
     const task = await client.rpc<TaskRecord>("tasks.create", {
       directory: oc.directory,
       name: "Identity grouping",
-      sessions: [parent.id, child.id],
+      sessions: [parent.id, other.id],
     });
-    assertEquals(task.sessions, [parent.id, child.id]);
+    assertEquals(task.sessions, [parent.id, other.id]);
+    const childDestination = () =>
+      client.rpc<TaskDestination>("tasks.destination", { sessionID: child.id });
+    const live = await childDestination();
+    assertEquals(live.hierarchy.rootID, parent.id);
+    assertEquals(live.task?.id, task.id);
     await waitFor(() => client.entry(child.id), Boolean);
     await oc.request(`/session/${child.id}`, { method: "DELETE" });
     await waitFor(() => client.entry(child.id)?.deleted, Boolean);
     await client.rpc("sessions.seen", { sessionID: child.id, terminal: 0 });
+    const tombstone = await childDestination();
+    assertEquals(tombstone.deleted, true);
+    assertEquals(tombstone.hierarchy.rootID, parent.id);
+    assertEquals(tombstone.task?.id, task.id);
     assertEquals(
       (await client.rpc<TaskRecord[]>("tasks.list", {}))[0].sessions,
-      [parent.id, child.id],
+      [parent.id, other.id],
     );
     await client.rpc("tasks.removeSession", {
       id: task.id,
-      sessionID: child.id,
+      sessionID: other.id,
     });
     assertEquals(
       (await client.rpc<TaskRecord[]>("tasks.list", {}))[0].sessions,
       [parent.id],
     );
     await oc.stop();
+    await client.wait((frame) =>
+      frame.t === "harness" && frame.state !== "connected"
+    );
     const welcome = client.frames.findLast((frame) => frame.t === "welcome")!;
     if (welcome.t !== "welcome") throw new Error("Missing welcome");
     const ref = {
@@ -120,7 +138,9 @@ test("stock native batch identity consumer, task grouping, tombstone seen and un
       t: "request",
       ref,
       method: "tasks.addSession",
-      params: { id: task.id, sessionID: parent.id },
+      // The already published root needs no validation. An unknown identity
+      // must still wait for native authority instead of changing the roster.
+      params: { id: task.id, sessionID: "opcv1-ses_missing" },
     });
     await client.wait((frame) =>
       frame.t === "request.progress" && frame.ref.key === ref.key &&

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import { AgentColors } from "../agent-colors.ts";
-import type { AgentColor, CatalogAgent } from "@otk/protocol";
+import type { AgentColor, CatalogAgent } from "../catalog-facts.ts";
 
 Deno.test("V2 optional agent decoration shares directory demand and keys by native agent identity", async () => {
   const pending = Promise.withResolvers<readonly CatalogAgent[]>();

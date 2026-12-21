@@ -180,7 +180,7 @@ Deno.test("selected catalog discovery yields to the first body attempt and never
     assertEquals(catalogs.length, 1);
     assertEquals(Reflect.get(catalogs[0].params as object, "sessionID"), "new");
     answer("models.list", { providers: [], defaultState: "unknown" });
-    await session.models?.ready();
+    await session.models?.settle();
   } finally {
     session.stop();
     connection.stop();
@@ -202,7 +202,7 @@ Deno.test("catalog discovery remains available after a failed initial body attem
     assertEquals(session.state.loading, false);
     assert(frames.some((frame) => frame.method === "models.list"));
     answer("models.list", { providers: [], defaultState: "unknown" });
-    await session.models?.ready();
+    await session.models?.settle();
     assertEquals(session.models?.state.value, {
       providers: [],
       defaultState: "unknown",
@@ -242,7 +242,7 @@ Deno.test("session catalog is optional, nonblocking and generation-bound across 
     await settle();
     assertEquals(session.models?.state.value, undefined);
     answer("models.list", fresh);
-    await session.models?.ready();
+    await session.models?.settle();
     assertEquals(session.models?.state.value, fresh);
     session.receive("core", {
       t: "transcript.invalidated",
@@ -261,7 +261,7 @@ Deno.test("session catalog is optional, nonblocking and generation-bound across 
     });
     await settle();
     answer("models.list", old);
-    await session.models?.ready();
+    await session.models?.settle();
     assertEquals(session.models?.state.value, old);
     session.receive("core", {
       t: "transcript.invalidated",
@@ -287,10 +287,11 @@ Deno.test("session catalog is optional, nonblocking and generation-bound across 
       1,
     )[0];
     replyRequest(connection.rpc, failed, undefined, fixtureFailure("backend"));
-    await session.models?.ready();
+    await session.models?.settle();
     assertEquals(session.models?.state.value, old);
     assertEquals(
-      session.models?.state.error && session.models.state.error.failure?.reason,
+      session.models?.state.tag === "failed" &&
+        session.models.state.cause.failure?.reason,
       "OTK has no further details",
     );
     await settle();

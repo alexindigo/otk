@@ -2,7 +2,7 @@
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import { agentColors, agents } from "../agents.ts";
 import { Client } from "../client.ts";
-import { usageHeader, UsageLedger } from "@otk/protocol";
+import { hostedUsageLedger } from "../../../tests/support/wire-consumers.ts";
 import { sessionDirectory } from "../directory.ts";
 import {
   mapIndex,
@@ -23,7 +23,7 @@ const settings = {
 };
 
 Deno.test("live reported usage keeps missing and invalid categories unknown before actual zero and nonzero replacements", () => {
-  const ledger = new UsageLedger("opcv1-session");
+  const ledger = hostedUsageLedger("opcv1-session");
   for (const value of [undefined, null, -1, 0, 7]) {
     const message = mapMessage(
       JSON.parse(
@@ -49,8 +49,8 @@ Deno.test("live reported usage keeps missing and invalid categories unknown befo
     assert(message.role === "assistant");
     const expected = typeof value === "number" && value >= 0 ? value : null;
     assertEquals(message.cost, expected);
-    assertEquals(message.tokens.input, expected);
-    ledger.upsert(usageHeader(message));
+    assertEquals(message.tokens!.input, expected);
+    ledger.upsert(message);
     assertEquals(ledger.summary("turn")?.cost, expected);
     assertEquals(ledger.summary("turn")?.tokens.input, expected);
   }

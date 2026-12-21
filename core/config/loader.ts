@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { errorMessage, MIN_MESSAGE_REPLAY_BYTES } from "@otk/protocol";
+import {
+  errorMessage,
+  isHydrationLimit,
+  MAX_HYDRATION_LIMIT,
+  MIN_HYDRATION_LIMIT,
+  MIN_MESSAGE_REPLAY_BYTES,
+} from "@otk/protocol";
 // Service-only port of globnotes-layered-config/server/config/loader.ts.
 import { parse } from "@std/toml";
 import { join } from "@std/path";
@@ -64,6 +70,19 @@ function matches(value: unknown, type: LeafType): boolean {
   return typeof value === "number" && Number.isFinite(value) &&
     (type === "float" || Number.isSafeInteger(value));
 }
+function imageRoot(value: string): boolean {
+  if (value === "{checkouts}") return true;
+  const path = value.startsWith("~/")
+    ? value.slice(2)
+    : value.startsWith("/")
+    ? value.slice(1)
+    : undefined;
+  return path !== undefined &&
+    path.split("/").every((part) =>
+      part && part !== "." && part !== ".." &&
+      (part === "{project}" || !/[{}\\\p{Cc}]/u.test(part))
+    );
+}
 export function parseEnvValue(
   raw: string,
   type: LeafType,
@@ -118,6 +137,28 @@ export interface LoadSources {
   authState?: Tree;
   env: Record<string, string>;
 }
+
+// Private startup provenance, never a setting or a browser projection.
+const loadedConfigPaths = new WeakMap<ServiceConfig, readonly string[]>();
+
+export function protectedConfigPaths(
+  cfg: ServiceConfig,
+  env: Readonly<Record<string, string>>,
+): readonly (string | undefined)[] {
+  return [
+    operatorConfigDirectory(env),
+    env.OTK_CONFIG,
+    ...loadedConfigPaths.get(cfg) ?? [],
+  ];
+}
+
+export function operatorConfigDirectory(
+  env: Readonly<Record<string, string>>,
+): string | undefined {
+  const configHome = env.XDG_CONFIG_HOME ||
+    (env.HOME ? join(env.HOME, ".config") : undefined);
+  return configHome ? join(configHome, "otk") : undefined;
+}
 export function loadServiceConfig(
   sources: LoadSources,
   schema = SERVICE_SCHEMA,
@@ -126,11 +167,12 @@ export function loadServiceConfig(
     loaded: string[] = [],
     envOverridden: string[] = [];
   const tree: Tree = {};
+  const leaves = schemaLeaves(schema);
   const defaults = read(sources.defaultsPath, true, errors);
   if (defaults) {
     layer(defaults, schema, tree, sources.defaultsPath, errors);
     loaded.push(sources.defaultsPath);
-    for (const [p] of schemaLeaves(schema)) {
+    for (const [p] of leaves) {
       if (get(defaults, p.split(".")) === undefined) {
         errors.push(`${p} (${envName(p)}): missing leaf in defaults`);
       }
@@ -145,11 +187,10 @@ export function loadServiceConfig(
       errors,
     );
   }
-  const configHome = sources.env.XDG_CONFIG_HOME ||
-    (sources.env.HOME ? join(sources.env.HOME, ".config") : undefined);
+  const configDir = operatorConfigDirectory(sources.env);
   const explicit = sources.env.OTK_CONFIG;
   const candidates = explicit !== undefined ? [explicit] : [
-    configHome ? join(configHome, "otk/otk.toml") : undefined,
+    configDir ? join(configDir, "otk.toml") : undefined,
     sources.overlayPath,
   ];
   for (const overlay of candidates) {
@@ -162,15 +203,19 @@ export function loadServiceConfig(
     }
     if (errors.length) break;
   }
-  const leaves = new Map(schemaLeaves(schema));
+  const envLeaves = new Map(
+    leaves.map((leaf) => [envName(leaf[0]).toLowerCase(), leaf]),
+  );
   for (const [name, raw] of Object.entries(sources.env)) {
     if (!name.startsWith("OTK_") || name === "OTK_CONFIG") continue;
-    const p = name.slice(4).toLowerCase().replaceAll("_", "."),
-      type = leaves.get(p);
-    if (!type) {
+    // Match the suffix ignoring case, still accepting dots as separators.
+    const leaf = envLeaves.get(name.toLowerCase().replaceAll(".", "_"));
+    if (!leaf) {
+      const p = name.slice(4).toLowerCase().replaceAll("_", ".");
       errors.push(`${p} (${name}): unknown node or section`);
       continue;
     }
+    const [p, type] = leaf;
     const value = parseEnvValue(raw, type);
     if (value === undefined) errors.push(`${p} (${name}): expected ${type}`);
     else {
@@ -234,6 +279,7 @@ export function loadServiceConfig(
       "connection",
       "catalogs",
       "attachments",
+      "images",
     ] as const
   ) {
     const values = tree[section];
@@ -247,6 +293,17 @@ export function loadServiceConfig(
           `${section}.${key} (${
             envName(`${section}.${key}`)
           }): expected positive safe integer`,
+        );
+      }
+    }
+  }
+  if (isObject(tree.images) && Array.isArray(tree.images.roots)) {
+    for (const value of tree.images.roots) {
+      if (!imageRoot(value)) {
+        errors.push(
+          `images.roots (OTK_IMAGES_ROOTS): invalid root template ${
+            JSON.stringify(value)
+          }`,
         );
       }
     }
@@ -291,6 +348,19 @@ export function loadServiceConfig(
   ) {
     errors.push("log.level (OTK_LOG_LEVEL): expected warn, info or debug");
   }
+  const hydration = tree.hydration;
+  if (isObject(hydration)) {
+    for (const key of ["recentSessionsPerProject", "tasksPageSize"] as const) {
+      const value = hydration[key];
+      if (typeof value === "number" && !isHydrationLimit(value)) {
+        errors.push(
+          `hydration.${key} (${
+            envName(`hydration.${key}`)
+          }): expected integer ${MIN_HYDRATION_LIMIT}..${MAX_HYDRATION_LIMIT}`,
+        );
+      }
+    }
+  }
   if (errors.length) throw new ConfigError(errors);
   return {
     config: tree as unknown as ServiceConfig,
@@ -324,6 +394,7 @@ export function config(sources: Omit<LoadSources, "authState">): ServiceConfig {
     ...sources,
     authState: authState ?? undefined,
   });
+  loadedConfigPaths.set(result.config, result.loaded.slice(1));
   result.config.state.path = path;
   const diagnostic = diagnosticsLog(result.config.log.level);
   if (result.config.harness.type === "opencode1") {

@@ -1,13 +1,25 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../support/transcript-publication.ts";
+import {
+  hostedFixture,
+  hostedRegistration,
+} from "../support/hosted-registration.ts";
 import { assertEquals } from "@std/assert";
-import { type DigestPort, SessionIndex } from "@otk/harness";
-import { OpencodeV2ServerAdapter } from "@otk/harness-opencode-v2-server";
-import { OpencodeV1Adapter } from "@otk/harness-opencode-v1";
+import { SessionIndex } from "@otk/harness";
+import { registration } from "@otk/harness-opencode-v2-server";
+import type { SessionID } from "@otk/contract";
+import {
+  indexBackground as v1BackgroundIndex,
+  registration as v1Registration,
+} from "@otk/harness-opencode-v1";
 import { DatabaseSync } from "node:sqlite";
+import { DigestBridge } from "../../core/digest/bridge.ts";
+import { v1ReadCodecs } from "../../core/digest/v1-read-codecs.ts";
 import { SessionSupervision } from "../../core/index/supervision.ts";
 import { cfg } from "../support/config.ts";
-import { tempDir, test } from "../support/resources.ts";
+import { bounded, tempDir, test } from "../support/resources.ts";
 import { waitFor } from "../support/opencode.ts";
+import { v2TerminalReader } from "../support/v2-terminal-reader.ts";
 test("V2 stale work stops counting, metadata cannot revive clocks, and shutdown is not a finish", async () => {
   const root = await tempDir("supervision-adapter-");
   const index = new SessionIndex(), id = "opcv2-ses_fixture";
@@ -73,11 +85,17 @@ test("V2 stale work stops counting, metadata cannot revive clocks, and shutdown 
       pid: 42,
     }),
   );
-  const adapter = new OpencodeV2ServerAdapter({
-    serviceFile,
-    harness: settings.harness,
-    messages: settings.messages,
-  });
+  const adapter = hostedFixture(
+    registration,
+    {
+      serviceFile,
+      harness: settings.harness,
+      messages: settings.messages,
+    },
+    {},
+    testPublication(settings.messages),
+  );
+  const { stream } = adapter.native;
   const supervision = new SessionSupervision();
   const lamp = () =>
     supervision.session(index.getMetadata(id)!, acknowledged).state;
@@ -94,20 +112,23 @@ test("V2 stale work stops counting, metadata cannot revive clocks, and shutdown 
       indexUpsert: (row) => index.upsertMetadata(row),
     });
     assertEquals(lamp(), "none");
-    await adapter.capabilities.sessionActions!.rename(id, "Metadata only");
+    await adapter.native.capabilities["sessions.actions"]!.rename!(
+      { id: id as SessionID, title: "Metadata only" },
+      { signal: new AbortController().signal },
+    );
     assertEquals(lamp(), "none");
-    await adapter.stream.ports.event(
+    await stream.ports.event(
       {
         type: "session.renamed",
         data: { sessionID: native.id },
         created: 2,
       },
-      adapter.stream.client,
+      stream.client,
       new AbortController().signal,
       1,
     );
     assertEquals(lamp(), "none", "historical clocks are not a work inventory");
-    await adapter.stream.ports.event(
+    await stream.ports.event(
       {
         type: "session.shell.ended",
         data: {
@@ -116,32 +137,41 @@ test("V2 stale work stops counting, metadata cannot revive clocks, and shutdown 
         },
         created: 75,
       },
-      adapter.stream.client,
+      stream.client,
       new AbortController().signal,
       1,
     );
     assertEquals(
-      lamp(),
+      await waitFor(
+        () => Promise.resolve(lamp()),
+        (value) => value === "finishedUnseen",
+      ),
       "finishedUnseen",
       "a scoped terminal is evidence even when its start was not observed",
     );
     assertEquals(index.getMetadata(id)?.activity?.work?.keys, []);
     acknowledged = 75;
     active = true;
-    await adapter.stream.ports.event(
+    await stream.ports.event(
       {
         type: "session.execution.started",
         data: { sessionID: native.id },
         created: 100,
       },
-      adapter.stream.client,
+      stream.client,
       new AbortController().signal,
       1,
     );
-    assertEquals(lamp(), "working");
+    assertEquals(
+      await waitFor(
+        () => Promise.resolve(lamp()),
+        (value) => value === "working",
+      ),
+      "working",
+    );
     native.time.idle = 200;
     native.outcome = "failed";
-    await adapter.stream.ports.event(
+    await stream.ports.event(
       {
         type: "session.execution.failed",
         data: {
@@ -150,14 +180,17 @@ test("V2 stale work stops counting, metadata cannot revive clocks, and shutdown 
         },
         created: 200,
       },
-      adapter.stream.client,
+      stream.client,
       new AbortController().signal,
       1,
     );
     assertEquals(
-      lamp(),
-      "finishedUnseen",
-      "a matching terminal cannot remain working during native cleanup",
+      await waitFor(
+        () => Promise.resolve(lamp()),
+        (value) => value === "needsYou",
+      ),
+      "needsYou",
+      "2.72: an unseen failed terminal needs acknowledgement, never live work",
     );
     assertEquals(index.getMetadata(id)?.activity?.outcome, "failed");
     assertEquals(
@@ -167,19 +200,23 @@ test("V2 stale work stops counting, metadata cannot revive clocks, and shutdown 
     acknowledged = 200;
     active = false;
     native.time.busy = 300;
-    await adapter.stream.ports.event(
+    await stream.ports.event(
       {
         type: "session.execution.interrupted",
         data: { sessionID: native.id, reason: "shutdown" },
         created: 400,
       },
-      adapter.stream.client,
+      stream.client,
       new AbortController().signal,
       1,
     );
-    assertEquals(lamp(), "none", "shutdown loses continuity, not a terminal");
+    assertEquals(
+      await waitFor(() => Promise.resolve(lamp()), (value) => value === "none"),
+      "none",
+      "shutdown loses continuity, not a terminal",
+    );
     assertEquals(index.getMetadata(id)?.activity?.terminal, 200);
-    adapter.stream.ports.disconnected(1);
+    stream.ports.disconnected(1);
     assertEquals(index.getMetadata(id)?.activity?.work?.fresh, false);
     assertEquals(lamp(), "none");
   } finally {
@@ -255,7 +292,10 @@ test("V1 native status owns work; disconnect and candidate absence cannot refres
     },
   );
   settings.harness.url = `http://127.0.0.1:${server.addr.port}`;
-  const adapter = new OpencodeV1Adapter(settings);
+  const adapter = hostedRegistration(
+    v1Registration(settings),
+    settings.messages,
+  );
   const owner = new SessionSupervision();
   const lamp = () => owner.session(index.getMetadata(id)!, 50).state;
   const emit = (type: string, properties: unknown) =>
@@ -332,46 +372,143 @@ test("V1 native status owns work; disconnect and candidate absence cannot refres
   }
 });
 
+test("V1 terminal history publishes eligible ancestors before the child across scan pages", async () => {
+  const root = await tempDir("terminal-order-v1-");
+  const settings = cfg(), index = new SessionIndex();
+  const dbPath = root + "/native.db";
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE project (id TEXT, worktree TEXT, name TEXT, time_updated INTEGER);
+    CREATE TABLE session (id TEXT, project_id TEXT, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_archived INTEGER);
+    CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+    CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, data TEXT);
+    INSERT INTO project VALUES ('p','/fixture',NULL,2);
+    INSERT INTO session VALUES
+      ('ses_z','p',NULL,'/fixture','Parent',1,2,NULL),
+      ('ses_a','p','ses_z','/fixture','Child',1,2,NULL);
+    INSERT INTO message VALUES
+      ('m_z','ses_z',2,'{"role":"assistant","time":{"created":1,"completed":2}}'),
+      ('m_a','ses_a',2,'{"role":"assistant","time":{"created":1,"completed":2}}');
+  `);
+  const parentID = "opcv1-ses_z", childID = "opcv1-ses_a";
+  const published: string[] = [];
+  const complete = Promise.withResolvers<void>();
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const url = new URL(request.url);
+      const path = url.pathname;
+      if (path === "/global/health") {
+        return Response.json({ healthy: true, version: "1.19.3" });
+      }
+      if (path === "/experimental/session") {
+        return Response.json(
+          url.searchParams.get("limit") === "1"
+            ? [{
+              id: "ses_z",
+              projectID: "p",
+              directory: "/fixture",
+              title: "Parent",
+              time: { created: 1, updated: 2 },
+            }]
+            : [],
+        );
+      }
+      if (path === "/session/status") return Response.json({});
+      if (path === "/permission" || path === "/question") {
+        return Response.json([]);
+      }
+      if (path === "/global/event") {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(
+                'data: {"payload":{"type":"server.connected","properties":{}}}\n\n',
+              ));
+              request.signal.addEventListener("abort", () => {
+                try {
+                  controller.close();
+                } catch { /* Stream consumer already retired. */ }
+              }, { once: true });
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    },
+  );
+  settings.harness.db = dbPath;
+  settings.harness.url = `http://127.0.0.1:${server.addr.port}`;
+  const digest = new DigestBridge({
+    statePath: root + "/state",
+    provider: "opencode-v1",
+    managedReader: true,
+    reads: v1ReadCodecs,
+    background: v1BackgroundIndex({
+      harness: settings.harness,
+      index: settings.index,
+      attachments: settings.attachments,
+    }),
+    native: {
+      harness: settings.harness,
+      index: settings.index,
+      attachments: settings.attachments,
+    },
+    policy: { ...settings.digest, publishrows: 1 },
+    publish() {},
+    metadata(entries) {
+      for (const row of entries) {
+        if (!published.includes(row.id)) published.push(row.id);
+        index.upsertMetadata(row);
+      }
+    },
+  });
+  const adapter = hostedRegistration(
+    v1Registration(settings),
+    settings.messages,
+    testPublication(settings.messages),
+    undefined,
+    digest,
+  );
+  try {
+    await digest.start();
+    await adapter.core.start({
+      index,
+      connection() {},
+      indexReset: (rows) => index.resetMetadata(rows),
+      indexUpsert(row) {
+        index.upsertMetadata(row);
+        if (!published.includes(row.id)) published.push(row.id);
+      },
+      indexRemove() {},
+      content() {},
+      invalidate() {},
+      bootstrapComplete: complete.resolve,
+    });
+    await bounded("historical catch-up", complete.promise);
+    assertEquals(published, [parentID, childID]);
+  } finally {
+    await adapter.core.stop();
+    await digest.stop();
+    await server.shutdown();
+    db.close();
+  }
+});
+
 test("V2 a shell ending before its owner snapshot is still imported as terminal history", async () => {
   const root = await tempDir("supervision-snapshot-");
   const index = new SessionIndex();
+  const complete = Promise.withResolvers<void>();
   let shellSnapshot = false;
-  const row = {
-    id: "opcv2-ses_finished",
-    directory: "/fixture",
-    projectID: "p",
-    title: "Finished during bootstrap",
-    timeCreated: 1,
-    timeUpdated: 200,
-    archived: false,
-    status: "idle" as const,
-    activity: { terminal: 200 },
-    attention: {
-      permissions: 0,
-      questions: 0,
-      childPermissions: 0,
-      childQuestions: 0,
-    },
-  };
-  const digest: DigestPort = {
-    start: () => Promise.resolve(),
-    stop: () => Promise.resolve(),
-    projects: () => Promise.resolve({ projects: [] }),
-    catalog: () => Promise.reject(new Error("No ordinary catalog demand")),
-    read: ((kind, input) => {
-      assertEquals(kind, "supervision.terminals");
-      return Promise.resolve(
-        shellSnapshot && !(input as { after: string }).after ? [row] : [],
-      );
-    }) as DigestPort["read"],
-    detail: () => Promise.reject(new Error("No usage demand")),
-    transcriptMetadata: () => Promise.reject(new Error("No body demand")),
-    observe() {},
-    scope() {},
-    release() {},
-    deleted: () => Promise.resolve(),
-    deleteIntent: () => Promise.resolve(),
-  };
+  const id = "opcv2-ses_finished";
+  const serviceFile = root + "/service.json", settings = cfg();
+  const { db, digest, path } = v2TerminalReader(root, serviceFile, index);
+  db.exec(`
+    INSERT INTO project VALUES ('p','/fixture');
+    INSERT INTO session_v2 VALUES
+      ('ses_finished','p','/fixture',NULL,1,200,NULL,NULL,'Finished during bootstrap');
+  `);
   const server = Deno.serve(
     { hostname: "127.0.0.1", port: 0, onListen() {} },
     (request) => {
@@ -383,6 +520,9 @@ test("V2 a shell ending before its owner snapshot is still imported as terminal 
         });
       }
       if (path === "/api/session/active") return Response.json({ data: {} });
+      if (path === "/api/project") {
+        return Response.json([{ id: "p", canonical: "/fixture" }]);
+      }
       if (path === "/api/debug/location") {
         return Response.json([{
           directory: "/fixture",
@@ -392,6 +532,8 @@ test("V2 a shell ending before its owner snapshot is still imported as terminal 
         // The shell existed before subscription, but finishes before this read.
         // There is no owned start identity and this complete inventory is empty.
         shellSnapshot = true;
+        db.exec(`INSERT INTO session_message VALUES
+          ('msg_shell','ses_finished','shell',1,1,200,'{"time":{"completed":200}}');`);
         return Response.json({ location: { directory: "/fixture" }, data: [] });
       }
       if (
@@ -424,7 +566,6 @@ test("V2 a shell ending before its owner snapshot is still imported as terminal 
       return new Response(null, { status: 404 });
     },
   );
-  const serviceFile = root + "/service.json", settings = cfg();
   await Deno.writeTextFile(
     serviceFile,
     JSON.stringify({
@@ -433,12 +574,19 @@ test("V2 a shell ending before its owner snapshot is still imported as terminal 
       pid: 42,
     }),
   );
-  const adapter = new OpencodeV2ServerAdapter(
-    { serviceFile, harness: settings.harness, messages: settings.messages },
+  const adapter = hostedFixture(
+    registration,
+    {
+      serviceFile,
+      harness: settings.harness,
+      messages: settings.messages,
+      nativeDbPath: path,
+    },
+    { digest, ownDigest: true, nativeDbPath: path },
+    testPublication(settings.messages),
     undefined,
     () => {},
     fetch,
-    digest,
   );
   try {
     await adapter.core.start({
@@ -448,17 +596,20 @@ test("V2 a shell ending before its owner snapshot is still imported as terminal 
       indexRemove() {},
       content() {},
       invalidate() {},
-      bootstrapComplete() {},
+      bootstrapComplete: complete.resolve,
       indexUpsert: (entry) => index.upsertMetadata(entry),
     });
+    await bounded("historical shell publication", complete.promise);
     assertEquals(shellSnapshot, true);
-    assertEquals(index.getMetadata(row.id)?.activity?.terminal, 200);
+    await waitFor(() => index.getMetadata(id)?.activity?.terminal, Boolean);
+    assertEquals(index.getMetadata(id)?.activity?.terminal, 200);
     assertEquals(
-      new SessionSupervision().session(index.getMetadata(row.id)!, 0).state,
+      new SessionSupervision().session(index.getMetadata(id)!, 0).state,
       "finishedUnseen",
     );
   } finally {
     await adapter.core.stop();
     await server.shutdown();
+    db.close();
   }
 });

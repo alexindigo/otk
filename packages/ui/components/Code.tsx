@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./Code.css" with { type: "text" };
-import { scrollRegion } from "./ScrollRegion.tsx";
-import { isCancellation } from "@otk/protocol";
+import ScrollRegion from "./ScrollRegion.tsx";
 import {
   createEffect,
   createMemo,
@@ -12,19 +11,16 @@ import {
   Show,
   untrack,
 } from "solid-js";
-import { highlightBlock } from "../highlight/client.ts";
+import { highlightBlock, highlightCaptureWindow } from "../highlight/client.ts";
 import { useHighlightLease } from "../highlight/context.tsx";
+import { CodeProjection, type SourceGroup } from "../highlight/lines.ts";
 import {
-  CodeProjection,
-  type SourceGroup,
-  sourceRange,
-} from "../highlight/lines.ts";
+  observeRawSource,
+  observeSourceSelection,
+  sourceSelected,
+} from "../highlight/source-demand.ts";
 import type { HighlightToken } from "../highlight/types.ts";
 import CodeGroup from "./CodeGroup.tsx";
-import { contextTarget } from "./context-target.ts";
-import { useContentIdentity } from "../features/transcript-context.tsx";
-import { errorFeedback, type FailureValue, failureValue } from "@otk/client";
-import FeedbackStatus from "./FeedbackStatus.tsx";
 interface SourcePiece {
   key: number;
   start: number;
@@ -56,66 +52,24 @@ function RawSource(props: {
     return fragments;
   });
   onSettled(() => {
-    const selected = () => {
-      const selection = document.getSelection();
-      return element.contains(selection?.anchorNode || null) ||
-        element.contains(selection?.focusNode || null);
-    };
+    const selected = () => sourceSelected(element);
     const release = props.mount(selected);
-    let pinned = selected(), disposed = false;
+    let pinned = selected();
     const select = () => {
       const next = selected();
       if (next === pinned) return;
       pinned = next;
       props.onSelection();
     };
-    const demand = (rect: DOMRectReadOnly) => {
-      if (disposed) return;
-      const left = rect.left, right = rect.right;
-      const top = rect.top, bottom = rect.bottom;
-      if (right <= left || bottom <= top || !document.caretPositionFromPoint) {
-        props.onDemand();
-        return;
-      }
-      const position = document.caretPositionFromPoint(
-        (left + right) / 2,
-        (top + bottom) / 2,
-      );
-      if (
-        !position || position.offsetNode.nodeType !== Node.TEXT_NODE ||
-        !element.contains(position.offsetNode)
-      ) return;
-      const before = document.createRange();
-      before.setStart(element, 0);
-      before.setEnd(position.offsetNode, position.offset);
-      props.onDemand(
-        sourceRange(props.source, props.start + before.toString().length),
-      );
-    };
-    const intersection = new IntersectionObserver((entries) => {
-      for (const entry of entries) {
-        if (entry.target === element) demand(entry.intersectionRect);
-      }
-    });
-    const refresh = () => {
-      if (disposed) return;
-      intersection.unobserve(element);
-      intersection.observe(element);
-    };
-    const observer = new ResizeObserver(refresh);
-    observer.observe(element);
-    intersection.observe(element);
-    document.addEventListener("scroll", refresh, {
-      capture: true,
-      passive: true,
-    });
-    document.addEventListener("selectionchange", select);
+    const releaseDemand = observeRawSource(
+      element,
+      () => ({ text: props.source, start: props.start }),
+      (range) => props.onDemand(range),
+    );
+    const releaseSelection = observeSourceSelection(select);
     return () => {
-      disposed = true;
-      observer.disconnect();
-      intersection.disconnect();
-      document.removeEventListener("scroll", refresh, true);
-      document.removeEventListener("selectionchange", select);
+      releaseDemand();
+      releaseSelection();
       release();
     };
   });
@@ -144,11 +98,11 @@ export default function Code(
     streaming?: boolean;
     lineNumbers?: boolean;
     startLine?: number;
+    mark?: { start: number; end?: number };
     /** Reveal source fence markers without an ancestor styling this renderer. */
     revealFence?: boolean;
   },
 ): import("solid-js").Element {
-  const identity = useContentIdentity();
   const block = highlightBlock(
     untrack(() => (props.lang || "text").toLowerCase()),
     untrack(() => props.text),
@@ -159,7 +113,6 @@ export default function Code(
   const [styles, setStyles] = createStore<
     Record<number, { owner: number; tokens: HighlightToken[][] } | undefined>
   >({});
-  const [error, setError] = createSignal<FailureValue>("");
   let currentInput:
     | Readonly<{ text: string; lang: string; streaming: boolean }>
     | undefined;
@@ -225,13 +178,8 @@ export default function Code(
       groups: displayedGroups,
     });
   });
-  let disposed = false,
-    scheduled = false,
-    timer: ReturnType<typeof setTimeout> | undefined;
-  let generation = 0, deadline = 0;
-  let desired:
-    | { value: ReturnType<typeof input>; model: CodeProjection }
-    | undefined;
+  let disposed = false, scheduled = false;
+  let generation = 0;
   const warm = new Set<number>();
   const projections = new Map<
     number,
@@ -330,15 +278,11 @@ export default function Code(
       enqueue();
     }
   };
-  const capture = () => {
-    timer = undefined;
-    if (disposed || !desired) return;
-    if (Date.now() < deadline) {
-      schedule();
-      return;
-    }
-    const { value, model: owner } = desired;
-    desired = undefined;
+  const capture = highlightCaptureWindow(({
+    value,
+    owner,
+  }: { value: ReturnType<typeof input>; owner: CodeProjection }) => {
+    if (disposed) return;
     const id = ++generation;
     updateFocus();
     void block.capture({
@@ -366,53 +310,23 @@ export default function Code(
         disposed || frame().model !== owner ||
         !owner.source.startsWith(value.text)
       ) return;
+      owner.verifySource(chunk.start, chunk.tokens);
       projections.set(chunk.start, { owner: owner.id, tokens: chunk.tokens });
       enqueue();
-    }).then(() => {
-      if (!disposed && id === generation && frame().model === owner) {
-        setError("");
-      }
-    }).catch((error) => {
-      if (
-        !disposed && id === generation && frame().model === owner &&
-        !isCancellation(error)
-      ) {
-        setError(
-          failureValue(error, {
-            actionLabel: "Highlighting source",
-            target: identity,
-          }),
-        );
-      }
-    });
-  };
-  const schedule = () => {
-    if (disposed || !desired || timer !== undefined) return;
-    timer = setTimeout(capture, Math.max(0, deadline - Date.now()));
-  };
+    }).catch(() => {/* The shared enhancement owner retains diagnostics. */});
+  });
   createEffect(
     () => ({ value: input(), owner: frame().model }),
     ({ value, owner }, previous) => {
       if (previous?.value === value && previous.owner === owner) return;
       if (previous && previous.owner !== owner) block.cancel();
       if (!previous || previous.value.lang !== value.lang) {
-        void block.prepare(value.lang, value.text).catch((error) => {
-          if (
-            !disposed && frame().model === owner && !isCancellation(error)
-          ) {
-            setError(
-              failureValue(error, {
-                actionLabel: "Preparing syntax highlighting",
-                target: identity,
-              }),
-            );
-          }
+        void block.prepare(value.lang, value.text).catch(() => {
+          /* Preparation is optional; source layout never depends on it. */
         });
       }
       enqueue();
-      if (!desired) deadline = Date.now() + 50;
-      desired = { value, model: owner };
-      schedule();
+      capture.submit({ value, owner });
     },
   );
   const demand = (key: number, visible: boolean) => {
@@ -434,11 +348,10 @@ export default function Code(
   onSettled(() => {
     return () => {
       disposed = true;
-      clearTimeout(timer);
+      capture.stop();
       channel.port1.close();
       channel.port2.close();
       block.dispose();
-      desired = undefined;
       warm.clear();
       projections.clear();
       tails.clear();
@@ -468,32 +381,98 @@ export default function Code(
     ) result.push({ key: -start - 1, start, end: current.source.length });
     return result;
   });
+  const numbers = createMemo(() =>
+    props.text.split(/\r\n|\n|\r/).map((_, i) => i + (props.startLine ?? 1))
+  );
+  const renderNumbers = () => {
+    const rows = numbers(), mark = props.mark;
+    if (!mark || !rows.includes(mark.start)) return rows.join("\n");
+    const first = mark.start - rows[0];
+    const last = Math.min(rows.length, (mark.end ?? mark.start) - rows[0] + 1);
+    return (
+      <>
+        {first ? `${rows.slice(0, first).join("\n")}\n` : ""}
+        <For each={rows.slice(first, last)}>
+          {(line) => (
+            <>
+              <span
+                class="otk-code-number is-marked"
+                ref={(element) => {
+                  if (line === mark.start) {
+                    requestAnimationFrame(() => {
+                      if (element.isConnected) {
+                        element.scrollIntoView({
+                          block: "nearest",
+                          inline: "nearest",
+                        });
+                      }
+                    });
+                  }
+                }}
+              >
+                {line}
+              </span>
+              {line < rows.at(-1)! ? "\n" : ""}
+            </>
+          )}
+        </For>
+        {rows.slice(last).join("\n")}
+      </>
+    );
+  };
   return (
     <div
       class="otk-code"
-      ref={contextTarget(() => ({
-        kind: "code",
-        data: { ...identity, text: props.text },
-      }))}
       data-language={props.lang || "text"}
       data-numbered={props.lineNumbers ? "true" : "false"}
       data-reveal-fence={props.revealFence ? "true" : undefined}
     >
-      <Show when={props.lineNumbers}>
-        <pre
-          class={[scrollRegion("x"), "otk-code-numbers"]}
-          aria-hidden="true"
-        >{props.text.split(/\r\n|\n|\r/).map((_, i) => i + (props.startLine ?? 1)).join("\n")}</pre>
-      </Show>
-      <pre class={scrollRegion("x")}><code>
-      <For each={pieces()} keyed={piece => piece.key}>{piece => (
-        <Show when={piece().group} fallback={<RawSource text={frame().source.slice(piece().start, piece().end)} source={frame().source} start={piece().start} terminal={piece().end === frame().source.length} mount={selected => mountTail(piece().key, selected)} onDemand={range => demandTail(piece().key, range)} onSelection={() => { setSelectionTick(value => value + 1); enqueue(); }} />}>
-          {group => <CodeGroup rows={group().rows} tokens={styles[group().key]?.owner === frame().model.id ? styles[group().key]?.tokens : undefined} onDemand={visible => demand(group().key, visible)} />}
+      <Show when={props.text.length || props.lineNumbers || props.revealFence}>
+        <Show when={props.lineNumbers}>
+          <ScrollRegion
+            as="pre"
+            axis="x"
+            class="otk-code-numbers"
+            aria-hidden="true"
+          >
+            {renderNumbers()}
+          </ScrollRegion>
         </Show>
-      )}</For>
-    </code></pre>
-      <Show when={error()}>
-        <FeedbackStatus feedback={errorFeedback(error())} />
+        <ScrollRegion as="pre" axis="x" class="otk-code-content">
+          <code>
+            <For each={pieces()} keyed={(piece) => piece.key}>
+              {(piece) => (
+                <Show
+                  when={piece().group}
+                  fallback={
+                    <RawSource
+                      text={frame().source.slice(piece().start, piece().end)}
+                      source={frame().source}
+                      start={piece().start}
+                      terminal={piece().end === frame().source.length}
+                      mount={(selected) => mountTail(piece().key, selected)}
+                      onDemand={(range) => demandTail(piece().key, range)}
+                      onSelection={() => {
+                        setSelectionTick((value) => value + 1);
+                        enqueue();
+                      }}
+                    />
+                  }
+                >
+                  {(group) => (
+                    <CodeGroup
+                      rows={group().rows}
+                      tokens={styles[group().key]?.owner === frame().model.id
+                        ? styles[group().key]?.tokens
+                        : undefined}
+                      onDemand={(visible) => demand(group().key, visible)}
+                    />
+                  )}
+                </Show>
+              )}
+            </For>
+          </code>
+        </ScrollRegion>
       </Show>
     </div>
   );

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Block, ToolResult } from "@otk/protocol";
-import { markdown } from "@otk/content";
-import { fileLanguage } from "./language.ts";
+import { toolImagePartID } from "./image-reads.ts";
+import type { ToolResultFact, ToolResultItemFact } from "@otk/contract";
+import { resultFileLanguage } from "./result-file-language.ts";
 import { join } from "@std/path";
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value)
@@ -9,7 +9,9 @@ const record = (value: unknown): Record<string, unknown> =>
     : {};
 /** Strip only a known producer's exact outer envelope. Descriptions can contain
  * quotes/newlines and the body can contain nested tag-like text. Metadata, never
- * parsing arbitrary attributes, supplies identity and state. */
+ * parsing arbitrary attributes, supplies identity and state. OpenCode 2.5.1
+ * wraps the same report as a `<background-result kind="subagent">`, whose
+ * state is `running` while a completed child still has outstanding work. */
 export function subagentBody(
   output: string,
   sessionID: string | undefined,
@@ -17,14 +19,42 @@ export function subagentBody(
   description?: string,
 ): string | undefined {
   if (sessionID === undefined || state === undefined) return;
-  const prefix = `<subagent sessionID="${sessionID}" state="${state}"${
-      description === undefined ? "" : ` description="${description}"`
-    }>\n`,
-    suffix = "\n</subagent>";
-  return output.startsWith(prefix) && output.endsWith(suffix)
-    ? output.slice(prefix.length, -suffix.length)
-    : undefined;
+  const named = description === undefined
+    ? ""
+    : ` description="${description}"`;
+  const identity = `sessionID="${sessionID}"`;
+  const envelopes: [string, string][] = [
+    [`<subagent ${identity} state="${state}"${named}>\n`, "\n</subagent>"],
+    ...[state, ...(state === "completed" ? ["running"] : [])].map(
+      function backgroundEnvelope(wrapped): [string, string] {
+        return [
+          `<background-result kind="subagent" ${identity} state="${wrapped}"${named}>\n`,
+          "\n</background-result>",
+        ];
+      },
+    ),
+  ];
+  for (const [prefix, suffix] of envelopes) {
+    if (output.startsWith(prefix) && output.endsWith(suffix)) {
+      return output.slice(prefix.length, -suffix.length);
+    }
+  }
 }
+type Result<
+  K extends ToolResultFact["kind"],
+  Fields extends keyof ToolResultFact,
+> =
+  & ToolResultFact
+  & { kind: K }
+  & Required<Pick<ToolResultFact, Fields>>;
+type StructuredResult =
+  | Result<"file", "text" | "startLine" | "endLine" | "truncated">
+  | Result<"paths", "paths" | "truncated">
+  | Result<"matches", "matches" | "truncated">
+  | Result<"skill", "text" | "directory" | "paths">
+  | Result<"text", "text">;
+type BlockResult = { kind: "blocks"; items: ToolResultItemFact[] };
+type ParsedToolResult = StructuredResult | BlockResult;
 /** Preserve native item order and media beside text. Literal outputs remain
  * literal; only delegation prose is Markdown. The full native call is in source. */
 export function toolContent(
@@ -32,7 +62,8 @@ export function toolContent(
   content: readonly unknown[] | undefined,
   input: Record<string, unknown>,
   metadata: Record<string, unknown>,
-): ToolResult | undefined {
+  owner?: { messageID: string; toolID: string },
+): ParsedToolResult | undefined {
   if (!content?.length) return;
   if (content.length === 1 && record(content[0]).type === "text") {
     return toolResult(
@@ -43,49 +74,49 @@ export function toolContent(
       metadata,
     );
   }
-  const blocks = content.flatMap((item): Block[] => {
-    const value = record(item);
-    if (value.type === "text" && typeof value.text === "string") {
-      const result = toolResult(
-        name,
-        value.text,
-        metadata.truncated === true,
-        input,
-        metadata,
-      );
-      return result?.kind === "blocks"
-        ? result.blocks
-        : [{ b: "code", text: value.text }];
-    }
-    if (value.type === "file" && typeof value.uri === "string") {
-      const name = typeof value.name === "string" ? value.name : "File",
-        mime = typeof value.mime === "string" ? value.mime : "unknown";
-      return [
-        {
-          b: "paragraph",
-          inline: [{ i: "text", text: `${name} (${mime}) ` }, {
-            i: "code",
-            text: value.uri,
-          }],
-        },
-        ...(mime.startsWith("image/")
-          ? [{
-            b: "paragraph" as const,
-            inline: [{ i: "image" as const, src: value.uri, alt: name }],
-          }]
-          : []),
-      ];
-    }
-    return [{ b: "code", text: JSON.stringify(item) }];
-  });
-  return { kind: "blocks", blocks };
+  return {
+    kind: "blocks",
+    items: content.flatMap(function item(raw, ordinal): ToolResultItemFact[] {
+      const value = record(raw);
+      if (value.type === "text" && typeof value.text === "string") {
+        const result = toolResult(
+          name,
+          value.text,
+          metadata.truncated === true,
+          input,
+          metadata,
+        );
+        return result?.kind === "blocks"
+          ? result.items
+          : [{ kind: "text", text: value.text }];
+      }
+      if (value.type === "file" && typeof value.uri === "string") {
+        const mime = typeof value.mime === "string" ? value.mime : "unknown";
+        return [{
+          kind: "file",
+          uri: value.uri,
+          name: typeof value.name === "string" ? value.name : "File",
+          mime,
+          ...(owner && mime.startsWith("image/") &&
+            /^(?:data:image\/|media:[a-f0-9]{64}$)/i.test(value.uri) && {
+            picture: {
+              messageID: owner.messageID,
+              partID: toolImagePartID(owner.toolID, ordinal),
+            },
+          }),
+        }];
+      }
+      return [{ kind: "text", text: JSON.stringify(raw) }];
+    }),
+  };
 }
+
 /** Historical model envelopes retained verbatim by stock V1 -> V2 migration. */
 function legacyRead(
   output: string,
   display: Record<string, unknown>,
   truncated: boolean,
-): ToolResult | undefined {
+): StructuredResult | undefined {
   if (display.type === "directory") {
     const match =
       /^<path>([^\n]+)<\/path>\n<type>directory<\/type>\n<entries>\n([\s\S]*)\n\n\((?:\d+ entries|Showing \d+ of \d+ entries\.[^\n]*)\)\n<\/entries>$/
@@ -144,7 +175,7 @@ function legacyRead(
   return {
     kind: "file",
     text,
-    lang: fileLanguage(match[1]),
+    lang: resultFileLanguage(match[1]),
     startLine,
     endLine,
     totalLines,
@@ -158,7 +189,7 @@ export function toolResult(
   truncated: boolean,
   input: Record<string, unknown> = {},
   metadata: Record<string, unknown> = {},
-): ToolResult | undefined {
+): ParsedToolResult | undefined {
   if (output === undefined) return;
   const lines = output.split("\n");
   if (name === "read") {
@@ -194,7 +225,7 @@ export function toolResult(
         kind: "file",
         text: body.join("\n"),
         lang: typeof input.path === "string"
-          ? fileLanguage(input.path)
+          ? resultFileLanguage(input.path)
           : undefined,
         startLine: start,
         endLine: end,
@@ -291,12 +322,19 @@ export function toolResult(
       typeof metadata.sessionID === "string" ? metadata.sessionID : undefined,
       typeof metadata.status === "string" ? metadata.status : undefined,
     );
-    if (body !== undefined) return { kind: "blocks", blocks: markdown(body) };
+    if (body !== undefined) {
+      return {
+        kind: "blocks",
+        items: [{ kind: "text", format: "markdown", text: body }],
+      };
+    }
     const match =
       /^<task id="[^"\n]+" state="(?:running|completed|error)">\n(?:<summary>[^\n]*<\/summary>\n)?<(task_result|task_error)>\n([\s\S]*)\n<\/\1>\n<\/task>$/
         .exec(output);
-    if (match) return { kind: "blocks", blocks: markdown(match[2]) };
-    return { kind: "blocks", blocks: markdown(output) };
+    return {
+      kind: "blocks",
+      items: [{ kind: "text", format: "markdown", text: match?.[2] ?? output }],
+    };
   }
   if (name === "skill") {
     const match =

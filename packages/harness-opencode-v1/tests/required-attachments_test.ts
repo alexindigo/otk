@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tempDir, test } from "../../../tests/support/resources.ts";
-import { assertEquals, assertRejects } from "@std/assert";
-import { OperationFailure } from "@otk/protocol";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { join, toFileUrl } from "@std/path";
-import { HarnessError } from "@otk/harness";
-import type { PromptPart } from "@otk/protocol";
+import {
+  NativeError as HarnessError,
+  NativeOperationFailure,
+} from "../native-failures.ts";
+import type { HistoryPart } from "../history-types.ts";
 import { Client } from "../client.ts";
 import { commands } from "../commands.ts";
 import { prompt } from "../prompt.ts";
@@ -33,7 +35,7 @@ test("captured native sends classify known attachment preparation rejection afte
     beforeEffect: () => Promise.resolve(),
     checkpoint: () => Promise.resolve(),
   };
-  const parts: PromptPart[] = [{
+  const parts: HistoryPart[] = [{
     kind: "file",
     source: "path",
     path: "missing.txt",
@@ -43,6 +45,7 @@ test("captured native sends classify known attachment preparation rejection afte
       () =>
         prompt(client, directory, () => {}).prompt({
           sessionID: "opcv1-session",
+          messageID: "msg_123456789abcdef01234567890",
           mode: "normal",
           parts,
         }, operation),
@@ -51,14 +54,15 @@ test("captured native sends classify known attachment preparation rejection afte
           writes++;
         }).command({
           sessionID: "opcv1-session",
+          messageID: "msg_123456789abcdef01234567890",
           command: "probe",
           arguments: "",
-          parts: parts as Extract<PromptPart, { kind: "file" }>[],
+          parts: parts as Extract<HistoryPart, { kind: "file" }>[],
         }, operation),
     ]
   ) {
     await operation.beforeEffect();
-    const error = await assertRejects(send, OperationFailure);
+    const error = await assertRejects(send, NativeOperationFailure);
     assertEquals(error.outcome, "rejected");
     assertEquals(error.code, "attachment");
     assertEquals(writes, 0);
@@ -93,7 +97,7 @@ for (const mode of ["prompt", "command"] as const) {
         await Deno.symlink(join(root, "absent.txt"), join(root, selected));
       }
       const path = fault === "directory denied" ? "blocked" : selected;
-      const parts: PromptPart[] = [
+      const parts: HistoryPart[] = [
         { kind: "text", text: "keep the whole draft" },
         { kind: "file", source: "path", path: "good.txt" },
         { kind: "file", source: "path", path },
@@ -120,6 +124,7 @@ for (const mode of ["prompt", "command"] as const) {
         ? () =>
           prompt(client, directory, () => {}).prompt({
             sessionID: "opcv1-session",
+            messageID: "msg_123456789abcdef01234567890",
             mode: "normal",
             parts,
           })
@@ -128,6 +133,7 @@ for (const mode of ["prompt", "command"] as const) {
             writes.push(args);
           }).command({
             sessionID: "opcv1-session",
+            messageID: "msg_123456789abcdef01234567890",
             command: "probe",
             arguments: "keep",
             parts: parts.filter((part) => part.kind === "file"),
@@ -164,8 +170,8 @@ test("required attachment mapping preserves every source, order, directory and r
   await Deno.mkdir(join(root, "docs"));
   await Deno.writeTextFile(join(root, "notes.txt"), "one\ntwo\nthree");
   const writes: unknown[] = [];
-  const client = new Client(cfg().harness, (_input, options) => {
-    writes.push(JSON.parse(String(options?.body)));
+  const client = new Client(cfg().harness, async (_input, options) => {
+    writes.push(await new Response(options?.body).json());
     return Promise.resolve(new Response(null, { status: 204 }));
   });
   const directory = {
@@ -173,7 +179,7 @@ test("required attachment mapping preserves every source, order, directory and r
     cached: () => root,
     resolve: () => Promise.resolve(root),
   };
-  const parts: PromptPart[] = [
+  const parts: HistoryPart[] = [
     { kind: "text", text: "all parts" },
     { kind: "agent", name: "explore" },
     {
@@ -200,8 +206,9 @@ test("required attachment mapping preserves every source, order, directory and r
     },
   ];
   try {
-    await prompt(client, directory, () => {}).prompt({
+    const receipt = await prompt(client, directory, () => {}).prompt({
       sessionID: "opcv1-session",
+      messageID: "msg_123456789abcdef01234567890",
       mode: "normal",
       parts,
     });
@@ -239,16 +246,25 @@ test("required attachment mapping preserves every source, order, directory and r
         },
       },
     ];
-    assertEquals(writes, [{ parts: mapped }]);
-    await commands(client, directory, (_id, _operation, _path, options) => {
-      writes.push(options?.body);
-    }).command({
+    assert(receipt?.messageID);
+    assertEquals(writes, [{ messageID: receipt.messageID, parts: mapped }]);
+    const commandReceipt = await commands(
+      client,
+      directory,
+      (_id, _operation, _path, options) => {
+        writes.push(options?.body);
+      },
+    ).command({
       sessionID: "opcv1-session",
+      messageID: "msg_123456789abcdef01234567890",
       command: "probe",
       arguments: "args",
       parts: parts.filter((part) => part.kind === "file"),
     });
     assertEquals(writes[1], {
+      messageID: commandReceipt.state !== "unconfirmed"
+        ? commandReceipt.messageID
+        : undefined,
       command: "probe",
       arguments: "args",
       agent: undefined,

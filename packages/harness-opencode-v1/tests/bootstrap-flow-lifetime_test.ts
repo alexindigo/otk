@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { hostedRegistration } from "../../../tests/support/hosted-registration.ts";
 import { assertEquals } from "@std/assert";
 import { resources, test } from "../../../tests/support/resources.ts";
 import { cfg } from "../../../tests/support/config.ts";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
+import { IndexStore } from "../../../core/index/store.ts";
+import { registration } from "../registration.ts";
 
 test("healthy SSE heartbeats remain observable while bootstrap reads are held", async () => {
   const root = await resources().tempDir("beats-"), settings = cfg();
@@ -14,9 +16,8 @@ test("healthy SSE heartbeats remain observable while bootstrap reads are held", 
   let timer: ReturnType<typeof setInterval> | undefined,
     aborted = false,
     beats = 0;
-  const adapter = new Opencode1Adapter(
+  const declared = registration(
     settings,
-    undefined,
     async (input, init) => {
       const path = new URL(String(input)).pathname;
       if (path === "/global/health") return Response.json({ version: "1" });
@@ -58,6 +59,7 @@ test("healthy SSE heartbeats remain observable while bootstrap reads are held", 
       );
     },
   );
+  const adapter = hostedRegistration(declared, settings.messages);
   try {
     await adapter.core.start({
       connection() {},
@@ -96,9 +98,8 @@ for (
       delivered = Promise.withResolvers<void>();
     let sent = 0;
     const seen: number[] = [], padding = "x".repeat(scenario.padding);
-    const adapter = new Opencode1Adapter(
+    const declared = registration(
       settings,
-      undefined,
       async (input, init) => {
         const path = new URL(String(input)).pathname;
         if (path === "/global/health") return Response.json({ version: "1" });
@@ -152,14 +153,20 @@ for (
         );
       },
     );
+    const adapter = hostedRegistration(declared, settings.messages);
+    const index = new IndexStore();
+    index.observe(function observeRetry(entry, previous) {
+      const attempt = entry.retry?.attempt;
+      if (attempt === undefined || attempt === previous?.retry?.attempt) return;
+      seen.push(attempt);
+      if (seen.length === scenario.total) delivered.resolve();
+    });
     try {
       await adapter.core.start({
+        index,
         connection() {},
         indexReset() {},
-        indexUpsert(entry) {
-          if (entry.retry) seen.push(entry.retry.attempt);
-          if (seen.length === scenario.total) delivered.resolve();
-        },
+        indexUpsert: index.upsertMetadata.bind(index),
         indexRemove() {},
         content() {},
         bootstrapComplete() {},

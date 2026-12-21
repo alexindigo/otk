@@ -1,19 +1,89 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type {
-  IntentIdentity,
   ServerFrame,
   SessionListInput,
   SessionListPage,
   SessionStructure,
 } from "@otk/protocol";
 import type { Rpc } from "./rpc.ts";
-import { SESSION_LIST_SIZE, sessionListKey } from "@otk/protocol";
+import type { ClientIntent } from "./requests.ts";
+import {
+  projectSessionHierarchy,
+  SESSION_LIST_SIZE,
+  sessionListKey,
+} from "@otk/protocol";
 import { createState, type StateFactory } from "./state.ts";
 import { createProgress } from "./progress.ts";
+import type { ReadState } from "./collection-state.ts";
+import { actionFeedback, errorFeedback } from "./failure-features.ts";
+import { isNonRetryableAuthFailure } from "./failures.ts";
+import type { CachedProject } from "./local-cache.ts";
+import { reconcileKeyed } from "./reconcile-keyed.ts";
+
+export interface SessionListsCachePort {
+  cached(directory: string): CachedProject | undefined;
+  save?(directory: string, items: readonly SessionStructure[]): void;
+}
+
+/** Combine cached recentSessions and taskSessions into deduplicated preview rows. */
+export function cachedProjectSessionRows(
+  cached: CachedProject | undefined,
+  directory: string,
+): SessionStructure[] {
+  if (!cached) return [];
+  const rows = new Map<string, SessionStructure>();
+  for (const row of cached.recentSessions) rows.set(row.id, row);
+  if (cached.taskSessions) {
+    for (const list of Object.values(cached.taskSessions)) {
+      for (const row of list) {
+        if (!rows.has(row.id)) rows.set(row.id, row);
+      }
+    }
+  }
+  const all = [...rows.values()];
+  const missingHierarchy = all.some((row) => !row.hierarchy);
+  const synthesized = missingHierarchy
+    ? projectSessionHierarchy(
+      all.map((row) => ({
+        id: row.id,
+        directory: row.directory,
+        parentID: row.parentID,
+      })),
+      cached.tasks,
+    )
+    : undefined;
+  const scoped = directory === cached.directory
+    ? all
+    : all.filter((row) => row.directory === directory);
+  return synthesized
+    ? scoped.map((row) =>
+      row.hierarchy ? row : { ...row, hierarchy: synthesized.get(row.id) }
+    )
+    : scoped;
+}
+
+/** Whether an in-flight or queued session list read is a background revalidation
+ * of already-rendered cached or last-good rows (never a cold empty load or
+ * explicit scroll-tail paging). */
+export function isSessionListBackgroundRefresh(list: {
+  covered?: boolean;
+  dirty?: boolean;
+  seeded?: boolean;
+  items: readonly SessionStructure[];
+  readout: ReadState<SessionStructure[]>;
+  replacement?: unknown;
+  pending?: { before?: string };
+}): boolean {
+  if (list.readout.tag !== "loading" && !list.dirty) return false;
+  if (list.pending?.before && !list.replacement) return false;
+  return !!list.covered || (!!list.seeded && list.items.length > 0);
+}
+
 export function createSessionLists(
   rpc: Rpc,
   epoch: () => number,
   factory: StateFactory = createState,
+  cache?: SessionListsCachePort,
 ) {
   const store = factory({ revision: 0 });
   const progress = createProgress(factory);
@@ -22,14 +92,18 @@ export function createSessionLists(
     items: SessionStructure[];
     structures: SessionStructure[];
     older: string | null;
-    ready: boolean;
-    loading: boolean;
+    readout: ReadState<SessionStructure[]>;
+    readonly ready: boolean;
+    readonly loading: boolean;
     active: boolean;
     revision: number;
     generation?: string;
     visible?: readonly string[];
+    order?: () => readonly string[];
     dirty?: boolean;
+    terminalAuthFailure?: boolean;
     covered?: boolean;
+    seeded?: boolean;
     retained: Map<string, SessionStructure>;
     started: number;
     replacement?: {
@@ -39,7 +113,7 @@ export function createSessionLists(
       goal: number;
     };
     pending?: {
-      intent: IntentIdentity;
+      intent: ClientIntent;
       epoch: number;
       abort: AbortController;
       before?: string;
@@ -118,55 +192,123 @@ export function createSessionLists(
       ) => [item.id, item]),
     );
     for (const item of page.items) values.set(item.id, item);
-    list.items = [...values.values()];
+    list.items = reconcileKeyed(
+      list.items,
+      [...values.values()],
+      (row) => row.id,
+    );
+    const previousStructures = list.structures;
     list.structures = list.items;
     list.older = page.older;
-    list.ready = true;
-    list.loading = page.load.state !== "complete";
-    if (page.load.state === "complete") list.covered = true;
+    list.readout = {
+      tag: page.load.state !== "complete"
+        ? "loading"
+        : list.items.length
+        ? "ready"
+        : "empty",
+      value: list.items,
+    };
+    if (page.load.state === "complete") {
+      list.covered = true;
+      list.seeded = false;
+      if (
+        (list.input.query ?? "") === "" && list.input.parentID == null
+      ) {
+        cache?.save?.(list.input.directory, list.items);
+      }
+    }
     changed();
-    const context = async () => {
-      const entries = new Map(list.items.map((item) => [item.id, item]));
-      const seen = new Set(entries.keys());
-      for (const item of entries.values()) {
-        const parent = item.parentID;
-        if (!parent || seen.has(parent)) continue;
-        seen.add(parent);
-        const info = await rpc.call(
-          "session.get",
-          { sessionID: parent },
-          pending.abort.signal,
-        );
-        if (
-          pending.abort.signal.aborted || list.revision !== revision ||
-          list.items !== acquired
-        ) return;
-        entries.set(parent, {
-          id: info.id,
-          directory: info.directory,
-          parentID: info.parentID,
-          title: info.title,
-          hierarchy: info.hierarchy,
-        });
+    const acquired = list.items;
+    const answered = list.readout;
+    const entries = new Map(acquired.map((item) => [item.id, item]));
+    const seen = new Set(entries.keys());
+    const rows = entries.values();
+    const active = () =>
+      list.active && !stopped &&
+      !pending.abort.signal.aborted && list.revision === revision &&
+      list.items === acquired;
+    const context = async (parent?: string): Promise<void> => {
+      for (;;) {
+        if (!active()) return;
+        if (!parent) {
+          const next = rows.next();
+          if (next.done) break;
+          parent = next.value.parentID;
+          if (!parent || seen.has(parent)) {
+            parent = undefined;
+            continue;
+          }
+        }
+        const sessionID = parent;
+        try {
+          const info = await rpc.call(
+            "session.get",
+            { sessionID },
+            pending.abort.signal,
+          );
+          if (!active()) return;
+          entries.set(sessionID, {
+            id: info.id,
+            directory: info.directory,
+            parentID: info.parentID,
+            title: info.title,
+            timeCreated: info.time.created,
+            hierarchy: info.hierarchy,
+          });
+          seen.add(sessionID);
+        } catch (error) {
+          if (!active() || list.readout.tag === "failed") return;
+          const failure = {
+            tag: "failed" as const,
+            value: answered.value,
+            cause: {
+              ...(actionFeedback(error) ??
+                errorFeedback("Session ancestry unavailable")!),
+              action: {
+                label: "Retry",
+                run: async () => {
+                  if (!active() || list.readout !== failure) return;
+                  list.readout = { tag: "loading", value: answered.value };
+                  changed();
+                  await context(sessionID);
+                  if (!active() || list.readout.tag !== "loading") return;
+                  list.readout = answered;
+                  changed();
+                },
+              },
+            },
+          };
+          list.readout = failure;
+          changed();
+          return;
+        }
+        parent = undefined;
       }
       if (entries.size !== list.items.length) {
-        list.structures = [...entries.values()];
-        changed();
+        const next = reconcileKeyed(
+          previousStructures,
+          [...entries.values()],
+          (row) => row.id,
+        );
+        if (list.structures !== next) {
+          list.structures = next;
+          changed();
+        }
       }
     };
-    const acquired = list.items;
-    void context().catch((error) => {
-      if (!pending.abort.signal.aborted) {
-        console.warn("Session ancestry unavailable", error);
-      }
-    });
+    if (page.load.state === "complete") void context();
   };
-  const read = (list: List, more = false) => {
+  const read = (
+    list: List,
+    more = false,
+    retry?: { before: string | undefined },
+  ) => {
     if (
       stopped || list.pending ||
-      more && !(list.replacement?.older ?? list.older)
+      more && !retry && !(list.replacement?.older ?? list.older)
     ) return;
-    if (!more) {
+    if (retry) list.terminalAuthFailure = false;
+    if (!more && !retry) {
       list.replacement = list.covered && list.items.length
         ? { items: [], older: null, goal: list.items.length }
         : undefined;
@@ -176,7 +318,11 @@ export function createSessionLists(
       intent,
       epoch: epoch(),
       abort,
-      before: more ? (list.replacement?.older ?? list.older)! : undefined,
+      before: retry
+        ? retry.before
+        : more
+        ? (list.replacement?.older ?? list.older)!
+        : undefined,
       revision: -1,
     };
     list.revision++;
@@ -195,24 +341,48 @@ export function createSessionLists(
       advanced: list.started,
       wait: "waiting for native data",
     });
-    list.loading = true;
+    list.readout = { tag: "loading", value: list.readout.value };
     changed();
     void rpc.call("sessions.list", { ...list.input, before: pending.before }, {
       intent,
       signal: abort.signal,
     }).then((page) => {
-      if (list.pending === pending && !abort.signal.aborted) apply(list, page);
-    }).catch((error) => {
-      if (!abort.signal.aborted) {
-        console.warn("Session list unavailable", error);
+      if (list.pending === pending && !abort.signal.aborted) {
+        list.terminalAuthFailure = false;
+        apply(list, page);
       }
+    }).catch((error: unknown) => {
+      if (list.pending !== pending || abort.signal.aborted) return;
+      if (isNonRetryableAuthFailure(error)) {
+        list.terminalAuthFailure = true;
+        list.dirty = false;
+      }
+      const failure = {
+        tag: "failed" as const,
+        value: list.readout.value,
+        cause: {
+          ...(actionFeedback(error) ?? errorFeedback("Sessions unavailable")!),
+          action: {
+            label: "Retry",
+            run: () => {
+              if (list.active && list.readout === failure) {
+                read(list, more, { before: pending.before });
+              }
+            },
+          },
+        },
+      };
+      list.pending = undefined;
+      list.readout = failure;
+      progress.reset(sessionListKey(list.input));
+      changed();
     }).finally(() => {
       if (list.pending === pending) {
         list.pending = undefined;
         changed();
         if (list.replacement?.older && list.active) {
           read(list, true);
-        } else if (list.dirty && list.active) {
+        } else if (list.dirty && list.active && !list.terminalAuthFailure) {
           list.dirty = false;
           read(list);
         } else advance(list);
@@ -220,9 +390,12 @@ export function createSessionLists(
     });
   };
   const advance = (list: List) => {
-    if (!list.active || list.loading || !list.older || list.pending) return;
+    if (
+      !list.active || list.loading || list.readout.tag === "failed" ||
+      !list.older || list.pending
+    ) return;
     const visible = new Set(list.visible ?? []);
-    if (list.items.slice(-5).some((item) => visible.has(item.id))) {
+    if (list.order?.().slice(-5).some((id) => visible.has(id))) {
       read(list, true);
     }
   };
@@ -236,15 +409,35 @@ export function createSessionLists(
           value.input.directory === input.directory &&
           value.input.parentID === input.parentID && value.ready
         );
+        const cachedRows = !previous && (input.query ?? "") === "" &&
+            input.parentID == null && cache
+          ? cachedProjectSessionRows(
+            cache.cached(input.directory),
+            input.directory,
+          )
+          : [];
+        const initialItems = previous?.items ?? cachedRows;
+        const initialStructures = previous?.structures ?? cachedRows;
+        const initialValue = previous
+          ? previous.readout.value
+          : cachedRows.length > 0
+          ? cachedRows
+          : undefined;
         list = {
           input,
-          items: previous?.items ?? [],
-          structures: previous?.structures ?? [],
+          items: initialItems,
+          structures: initialStructures,
           older: null,
-          ready: previous?.ready ?? false,
-          loading: true,
+          readout: { tag: "loading", value: initialValue },
+          get ready() {
+            return this.readout.value !== undefined;
+          },
+          get loading() {
+            return this.readout.tag === "loading";
+          },
           active: true,
           revision: 0,
+          seeded: !previous && cachedRows.length > 0 ? true : undefined,
           retained: new Map(),
           started: Date.now(),
         };
@@ -252,7 +445,7 @@ export function createSessionLists(
         read(list);
       } else if (!list.active) {
         list.active = true;
-        if (list.loading || !list.ready || list.dirty) {
+        if ((list.loading || list.dirty) && !list.terminalAuthFailure) {
           list.dirty = false;
           read(list);
         }
@@ -260,6 +453,26 @@ export function createSessionLists(
       return list;
     },
     more: (list: List) => read(list, true),
+    /** Read-only snapshot of in-memory root session rows across directories without triggering reads. */
+    peek(directories: readonly string[]): SessionStructure[] {
+      const scopes = new Set(directories);
+      const rows = new Map<string, SessionStructure>();
+      for (const list of lists.values()) {
+        if (
+          !scopes.has(list.input.directory) ||
+          (list.input.query ?? "") !== "" ||
+          list.input.parentID != null
+        ) continue;
+        for (const row of list.structures) {
+          if (!rows.has(row.id)) rows.set(row.id, row);
+        }
+      }
+      return [...rows.values()];
+    },
+    confirmed: (list: List) =>
+      !!list.covered && !list.dirty &&
+      (list.readout.tag === "ready" || list.readout.tag === "empty"),
+    refreshing: (list: List) => isSessionListBackgroundRefresh(list),
     progress: (list: List) =>
       progress.display(sessionListKey(list.input), "Loading sessions"),
     structures(
@@ -276,6 +489,7 @@ export function createSessionLists(
             id: item.id,
             directory: item.directory,
             title: item.title,
+            timeCreated: item.timeCreated,
             parentID: item.parentID,
             hierarchy: item.hierarchy,
           });
@@ -288,8 +502,13 @@ export function createSessionLists(
       projections.set(list, { source: list.structures, context, value });
       return value;
     },
-    viewport(list: List, keys: readonly string[]) {
+    viewport(
+      list: List,
+      keys: readonly string[],
+      order: () => readonly string[] = () => list.items.map((item) => item.id),
+    ) {
       list.visible = keys;
+      list.order = order;
       advance(list);
     },
     activate(input: SessionListInput | readonly SessionListInput[]) {
@@ -313,10 +532,14 @@ export function createSessionLists(
           if (list.input.directory !== frame.directory) {
             continue;
           }
+          if (list.terminalAuthFailure) continue;
           list.dirty = true;
           if (!list.active) continue;
           queueMicrotask(() => {
-            if (list.active && list.dirty && !list.pending && !stopped) {
+            if (
+              list.active && list.dirty && !list.pending && !stopped &&
+              !list.terminalAuthFailure
+            ) {
               list.dirty = false;
               read(list);
             }
@@ -332,9 +555,7 @@ export function createSessionLists(
         const pending = list.pending;
         if (
           !pending || frame.epoch !== pending.epoch ||
-          frame.request.key !== pending.intent.key ||
-          frame.request.clientID !== pending.intent.clientID ||
-          frame.request.window !== pending.intent.window
+          !rpc.requests.matches(pending.intent, frame.request)
         ) continue;
         if (frame.load.revision <= pending.revision) continue;
         if (frame.data.offset === 0) pending.chunks = [];
@@ -348,8 +569,10 @@ export function createSessionLists(
         });
       }
     },
-    refresh() {
+    refresh(clearAuth = true) {
       for (const list of lists.values()) {
+        if (clearAuth) list.terminalAuthFailure = false;
+        if (list.terminalAuthFailure) continue;
         list.dirty = true;
         if (!list.active) continue;
         list.dirty = false;
@@ -357,6 +580,50 @@ export function createSessionLists(
         list.pending = undefined;
         read(list);
       }
+    },
+    clearAuthBlock() {
+      for (const list of lists.values()) {
+        if (!list.terminalAuthFailure) continue;
+        list.terminalAuthFailure = false;
+        list.dirty = true;
+        if (!list.active || list.pending) continue;
+        list.dirty = false;
+        read(list);
+      }
+    },
+    seedProject(cached: CachedProject) {
+      let updated = false;
+      for (const list of lists.values()) {
+        if (
+          list.covered || list.items.length > 0 ||
+          (list.input.query ?? "") !== "" || list.input.parentID != null
+        ) continue;
+        const rows = cachedProjectSessionRows(cached, list.input.directory);
+        if (!rows.length) continue;
+        list.items = rows;
+        list.structures = rows;
+        list.seeded = true;
+        list.readout = list.readout.tag === "failed"
+          ? { ...list.readout, value: rows }
+          : { tag: "loading", value: rows };
+        updated = true;
+      }
+      if (updated) changed();
+    },
+    clearSeed() {
+      let updated = false;
+      for (const list of lists.values()) {
+        if (!list.seeded && !list.items.length && !list.covered) continue;
+        list.seeded = false;
+        list.covered = false;
+        list.replacement = undefined;
+        list.items = [];
+        list.structures = [];
+        list.retained.clear();
+        list.readout = { tag: "loading", value: undefined };
+        updated = true;
+      }
+      if (updated) changed();
     },
     stop() {
       stopped = true;

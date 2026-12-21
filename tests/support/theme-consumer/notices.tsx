@@ -1,31 +1,82 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { createSignal, For } from "solid-js";
+import { For } from "solid-js";
 import {
-  CommandHub,
   createDrafts,
   errorFeedback,
+  type Feedback,
+  type FeedbackOwner,
+  operationFailure,
   type SessionRevert,
   type SessionRevertState,
 } from "@otk/client";
-import type { Preferences } from "@otk/protocol";
+import type { Message, Preferences } from "@otk/protocol";
 import {
+  bindSessionPresentation,
   CommandProvider,
   type SessionPorts,
   SessionProvider,
   SessionView,
   solidState,
 } from "@otk/ui";
+import { consumerNotices } from "../../reuse/ui-consumer/notices.tsx";
 
 /** Independent public SessionView inputs, not an invented native revert failure. */
 export default function Notices(props: { prefs: Preferences }) {
-  const [mode, setMode] = createSignal("strip");
   const drafts = createDrafts(solidState),
     write = drafts.writer("theme-notice");
-  const operation = solidState<SessionRevertState>({});
-  const commands = new CommandHub();
+  const retained: Message[] = [{
+    id: "prompt",
+    sessionID: "tstv1-theme-notice",
+    role: "user",
+    time: { created: 1 },
+    parts: [{
+      id: "prompt-text",
+      kind: "text",
+      synthetic: false,
+      blocks: [{
+        b: "paragraph",
+        inline: [{ i: "text", text: "Captured prompt" }],
+      }],
+    }],
+  }];
+  const record = {
+    boundaryID: "prompt",
+    messageIDs: ["prompt"],
+    files: [],
+    prompt: {
+      input: "Captured prompt",
+      mode: "normal" as const,
+      parts: [],
+      time: 1,
+    },
+  };
+  const operation = solidState<SessionRevertState>({
+    phase: "saved",
+    record,
+    messages: retained,
+  });
+  let current: Feedback | undefined;
+  const listeners = new Set<() => void>();
+  const feedback: FeedbackOwner = {
+    current: () => current,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    fail() {},
+    clear() {},
+  };
+  const notices = consumerNotices();
   const rollback: SessionRevert = {
     state: operation.state,
     matches: () => true,
+    ready: () => undefined,
+    confirm: () => Promise.resolve(),
+    cancel() {},
+    retry: () => Promise.resolve(),
+    dismiss() {},
     revertTo: () => Promise.resolve(),
     restore: () => Promise.resolve(),
     undo: () => Promise.resolve(),
@@ -46,29 +97,68 @@ export default function Notices(props: { prefs: Preferences }) {
     prefs: () => props.prefs,
     dirty() {},
     act: (action) => action(),
-    submit: (action) => action(),
+    send: () => Promise.resolve({ kind: "accepted", messageID: "msg_fixture" }),
     history: () => Promise.resolve([]),
     attachments: (parts) => Promise.resolve(parts),
+    feedback,
   };
   const select = (value: string) => {
-    setMode(value);
+    const failure = value === "error" || value === "notice-error"
+      ? errorFeedback("The requested rollback is no longer available", {
+        actionLabel: "Rolling back conversation",
+        // This standalone consumer does not offer session navigation.
+        target: { label: "Public composer notice" },
+      })
+      : undefined;
     operation.update((state) => {
       state.pending = value === "pending" ? "revert" : undefined;
-      state.error = value === "error"
-        ? errorFeedback("The requested rollback is no longer available", {
-          actionLabel: "Rolling back conversation",
-          target: {
-            sessionID: "tstv1-theme-notice",
-            label: "Public composer notice",
-          },
-        })
+      state.record = ["strip", "pending", "error"].includes(value)
+        ? record
         : undefined;
+      // The disclosure owns retained transcript content, not the draft label.
+      state.messages = state.record ? retained : undefined;
+      state.phase = value === "pending"
+        ? "staging"
+        : value === "error"
+        ? "failed"
+        : "saved";
+      state.error = state.phase === "failed" ? failure : undefined;
     });
+    // D87: response settlement publishes on the operation channel, never
+    // by asking a renderer to reinterpret rollback state as an alert.
+    if (failure) notices.report(operationFailure(failure));
+    current = value === "notice-pending"
+      ? { kind: "pending", text: "Saving response" }
+      : value === "notice"
+      ? { kind: "info", text: "Captured browser-local feedback" }
+      : undefined;
+    for (const listener of listeners) listener();
   };
+  const presentation = bindSessionPresentation({
+    rollback,
+    feedback: ports.feedback,
+    retry: () => Promise.resolve(),
+    failures: () => ({
+      target: { sidecarId: "local", sessionID: "tstv1-theme-notice" },
+      transcript: { messageIDs: [] },
+    }),
+  });
   return (
-    <CommandProvider commands={commands}>
+    <CommandProvider
+      commands={notices.commands}
+      reportOperation={notices.report}
+    >
       <nav aria-label="Public notice state">
-        <For each={["strip", "pending", "error", "fork"]}>
+        <For
+          each={[
+            "strip",
+            "pending",
+            "error",
+            "notice",
+            "notice-pending",
+            "notice-error",
+          ]}
+        >
           {(value) => (
             <button
               type="button"
@@ -100,38 +190,21 @@ export default function Notices(props: { prefs: Preferences }) {
             connected
             prefs={props.prefs}
             permissions={[]}
-            siblings={[]}
             onOpenChild={() => {}}
-            child={false}
             revert={null}
             busy={false}
             draft={drafts.get("theme-notice")}
             onDraft={write}
             onPrompt={() => Promise.resolve()}
-            onAbort={() => Promise.resolve()}
+            activity={() => ({ running: false, unstarted: 0 })}
+            onStop={() => Promise.resolve()}
             onOlder={() => Promise.resolve()}
-            onRetry={() => Promise.resolve()}
+            presentation={presentation}
             rollback={rollback}
-            strip={mode() === "strip"
-              ? {
-                count: 1,
-                preview: "Captured prompt",
-                prompts: [{
-                  messageID: "prompt",
-                  preview: "Captured prompt",
-                  time: 1,
-                }],
-                more: 0,
-                files: [{ path: "revert.txt", additions: 1, deletions: 1 }],
-              }
-              : undefined}
-            forkNote={mode() === "fork"
-              ? { from: "Original conversation" }
-              : undefined}
-            onDismissForkNote={() => select("strip")}
           />
         </SessionProvider>
       </div>
+      <notices.Host />
     </CommandProvider>
   );
 }

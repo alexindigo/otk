@@ -1,11 +1,149 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { Commands } from "../../../support/fixture-control.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
 import { file, prompt, reply, seed, tool } from "../../pages/attention.ts";
-import { openWorkLogs } from "../../pages/transcript.ts";
+import {
+  crumbRow,
+  openBlockedSubagents,
+  restorePermissionDock,
+  subagent,
+  subagentLamp,
+  subagents,
+} from "../../pages/crumbs.ts";
+import {
+  openLatestWork,
+  sessionStatus,
+  showSessions,
+} from "../../pages/transcript.ts";
 
 test.use({ profile: "contract-attention-native" });
+
+test.describe(() => {
+  test.use({ profile: "contract-attention-permission-grace" });
+  test(
+    "attention.taller-permission-handoff-keeps-the-transcript-and-controls-in-place",
+    {
+      tag: ["@attention", "@composer", "@isolated"],
+    },
+    async ({ isolatedState: state, page }, info) => {
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await state.product("prefs.set", { key: "animationsOff", value: true });
+      const session = await seed(state, "Permission handoff geometry");
+      const step = (
+        action: Extract<
+          Commands["scenario"]["action"],
+          `permission-grace-${string}`
+        >,
+      ) =>
+        state.controller.call("scenario", {
+          lease: state.lease.lease,
+          sessionID: session.nativeID,
+          action,
+        });
+      await openSession(state, page, session.id);
+      const dock = page.locator(".otk-permission-dock");
+      const transcript = page.getByRole("region", {
+        name: "Transcript",
+        exact: true,
+      });
+      const command = Array.from(
+        { length: 80 },
+        (_, i) => `printf 'permission line ${i}'`,
+      ).join("\n");
+      await tool(state, "read", { filePath: `${state.directory}/README.md` });
+      await tool(state, "bash", { command, description: "Tall replacement" });
+      await prompt(page, "Read, then request a separate shell permission");
+      await step("permission-grace-before");
+      await step("permission-grace-persistent");
+      await expect(dock.locator(".otk-takeover-where")).toContainText("read");
+      const before = await transcript.boundingBox();
+      expect(before).not.toBeNull();
+      const slotGeometry = () =>
+        page.evaluate(() =>
+          Object.fromEntries([
+            ".otk-permission-dock",
+            ".otk-takeover",
+            ".otk-composer-dock",
+            ".otk-composer-activity-slot",
+            ".otk-takeover-notice",
+            ".otk-composer-slot",
+            ".otk-composer-feedback",
+            ".otk-session-docks",
+          ].map((name) => {
+            const element = document.querySelector(name);
+            return [
+              name,
+              element &&
+              {
+                height: element.getBoundingClientRect().height,
+                reserved: element.getAttribute("style"),
+                layout: element.getAttribute("data-composer-layout"),
+              },
+            ];
+          }))
+        );
+      const initialSlot = await slotGeometry();
+      const witness = await transcript.evaluateHandle((element) => {
+        const sizes: { x: number; y: number; width: number; height: number }[] =
+          [];
+        const read = () => {
+          const { x, y, width, height } = element.getBoundingClientRect();
+          sizes.push({ x, y, width, height });
+        };
+        const observer = new ResizeObserver(read);
+        observer.observe(element);
+        return { sizes, observer };
+      });
+      await dock.getByRole("button", { name: "Allow once", exact: true })
+        .click();
+      await step("permission-grace-handoff");
+      await expect(dock.locator(".otk-takeover-where")).toContainText("bash");
+      const title = dock.getByText("Run this command?", { exact: true });
+      const details = dock.getByRole("region", { name: "Permission details" });
+      await expect(details).toBeVisible();
+      await expect.poll(() =>
+        details.evaluate((body) => body.scrollHeight > body.clientHeight)
+      ).toBe(true);
+      await details.focus();
+      await expect(details).toBeFocused();
+      await page.keyboard.press("End");
+      await expect.poll(() => details.evaluate((body) => body.scrollTop))
+        .toBeGreaterThan(0);
+      await expect(title).toBeInViewport({ ratio: 1 });
+      for (const name of ["Allow once", "Always allow", "Reject"]) {
+        await expect(dock.getByRole("button", { name, exact: true }))
+          .toBeInViewport({ ratio: 1 });
+      }
+      await info.attach("handoff-layout", {
+        body: JSON.stringify({
+          before: initialSlot,
+          after: await slotGeometry(),
+        }),
+        contentType: "application/json",
+      });
+      expect(await transcript.boundingBox()).toEqual(before);
+      const observed = await witness.evaluate(({ sizes, observer }) => {
+        observer.disconnect();
+        return sizes;
+      });
+      await witness.dispose();
+      expect(observed.length).toBeGreaterThan(0);
+      expect(
+        observed.every((size) =>
+          JSON.stringify(size) === JSON.stringify(before)
+        ),
+      ).toBe(true);
+      await dock.getByRole("button", { name: "Reject", exact: true }).click();
+      await dock.getByRole("button", { name: "Reject request", exact: true })
+        .click();
+      await step("permission-grace-release");
+      await expect(dock).toHaveCount(0);
+    },
+  );
+});
+
 test("attention.permission-typed-read-edit-rejection-keeps-real-file", {
   tag: ["@attention", "@isolated"],
 }, async ({ isolatedState: state, page }, info) => {
@@ -37,10 +175,7 @@ test("attention.permission-typed-read-edit-rejection-keeps-real-file", {
   await dock.getByRole("button", { name: "Reject request", exact: true })
     .click();
   await expect(dock).toHaveCount(0);
-  await expect(page.locator(`[data-session="${session.id}"]`)).toHaveAttribute(
-    "data-status",
-    "idle",
-  );
+  await sessionStatus(page, session.id, "idle");
   await file(state, "README.md", "# OTK fixture\n");
   await tool(state, "read", { filePath: `${state.directory}/README.md` });
   await prompt(page, "Describe the read permission");
@@ -63,6 +198,14 @@ test("attention.permission-once-completes-native-output-and-idle", {
   await state.queue(["Permission completed"]);
   await prompt(page, "Run the permission probe");
   await expect(page.locator(".otk-permission-command")).toHaveText("echo otk");
+  const rail = page.locator(".otk-permission-dock .otk-dot-rail");
+  await expect(rail).toHaveAttribute("data-variant", "arrival");
+  const blocked = await page.locator("html").evaluate((root) =>
+    getComputedStyle(root).getPropertyValue("--status-light-blocked").trim()
+  );
+  expect(blocked).not.toBe("");
+  await expect(rail).toHaveCSS("--rail-sweep-ink", blocked);
+  await expect(rail).not.toHaveAttribute("data-state", "running");
   const bounds = await page.locator(".otk-permission-dock").evaluate((
     dock,
   ) => ({
@@ -72,7 +215,7 @@ test("attention.permission-once-completes-native-output-and-idle", {
   expect(Math.abs(bounds.dock - bounds.surface)).toBeLessThan(.5);
   await page.getByRole("button", { name: "Allow once", exact: true }).click();
   await expect(page.locator(".otk-permission-dock")).toHaveCount(0);
-  await openWorkLogs(page);
+  await openLatestWork(page);
   await expect(page.locator("[data-tool=bash][data-tool-status=completed]"))
     .toContainText("otk");
   await reply(page, session.id, "Permission completed");
@@ -114,7 +257,22 @@ test("attention.permission-child-routes-real-parent-dock-to-native-child", {
   );
   await expect(page.locator(".otk-permission-command")).toHaveText("echo otk");
   await expect(page.locator(`[data-tab="${child.id}"]`)).toHaveCount(0);
-  await expect(page.locator(`[data-crumb="${child.id}"] .otk-status-light`))
+  // D82 warms the supervised helper's transcript without selecting it.
+  await expect.poll(() =>
+    frames.sent.some(({ frame }) =>
+      frame.method === "session.messages" &&
+      frame.params?.sessionID === child.id && !frame.params.before
+    )
+  ).toBe(true);
+  const childCrumb = page.locator(`[data-crumb="${child.id}"]`);
+  const inventory = subagents(page);
+  await expect(childCrumb).toHaveCount(0);
+  await openBlockedSubagents(page);
+  await expect(subagentLamp(page, child.id))
+    .toHaveAttribute("data-state", "blocked");
+  await inventory.click();
+  await restorePermissionDock(page);
+  await expect(page.locator(`[data-session="${child.id}"] .otk-status-light`))
     .toHaveAttribute("data-state", "blocked");
   await expect(
     page.locator(`[data-session="${child.id}"]`).locator(
@@ -124,9 +282,15 @@ test("attention.permission-child-routes-real-parent-dock-to-native-child", {
   await page.getByRole("button", { name: "Allow once", exact: true }).click();
   await expect(page.locator(".otk-permission-dock")).toHaveCount(0);
   await reply(page, session.id, "Parent completed");
-  // The child's finish was never viewed, so its crumb stays (AXIOM 1).
-  await expect(page.locator(`[data-crumb="${child.id}"] .otk-status-light`))
-    .toHaveAttribute("data-state", "finished");
+  // Decision 58: receiving the helper result acknowledges that exact run. Its
+  // parent result remains visible without taking over the parent's view.
+  await expect(inventory).toHaveCount(0);
+  await expect(childCrumb).toHaveCount(0);
+  await expect(
+    page.locator(
+      `[data-session="${child.id}"] .otk-status-light[data-state="finished"]`,
+    ),
+  ).toHaveCount(0);
   await expect(page.locator(`[data-tab="${child.id}"]`)).toHaveCount(0);
   expect(
     frames.sent.some(({ frame }) =>
@@ -134,6 +298,11 @@ test("attention.permission-child-routes-real-parent-dock-to-native-child", {
       frame.params?.sessionID === child.id
     ),
   ).toBe(true);
+  expect(
+    frames.sent.some(({ frame }) =>
+      frame.t === "view" && frame.selected === child.id
+    ),
+  ).toBe(false);
   const history = await state.native<
     {
       parts: { tool?: string; state?: { status: string; output?: string } }[];
@@ -165,24 +334,29 @@ test.describe("native helper lifecycle", () => {
     await state.native(`/session/${child.id}/prompt_async`, "POST", {
       parts: [{ type: "text", text: "Run the helper probe" }],
     });
-    const parentTab = page.locator(`[data-tab="${parent.id}"]`);
+    const parentTab = page.locator('[data-tab="discovered"]');
     const childTab = page.locator(`[data-tab="${child.id}"]`);
-    // AXIOM 1 and decision 35: ungrouped helpers have their own visible tab;
-    // a parent's own lamp cannot substitute for that child's activity.
-    await expect(childTab.locator(".otk-status-light"))
+    // The human task rolls up activity; D66 retains the helper's own lamp.
+    await expect(parentTab.locator(".otk-status-light"))
       .toHaveAttribute("data-state", "blocked");
-    await expect(parentTab).toHaveCount(0);
-    await childTab.click();
-    // Fix 4.2 case 2: an independent phantom selects itself. D35 still
-    // gives the ancestor link its parent's own, not the helper's, lamp.
-    await expect(childTab).toHaveAttribute("aria-selected", "true");
-    await expect(parentTab).toHaveCount(0);
+    await expect(childTab).toHaveCount(0);
+    await page.locator(`.otk-right-panel [data-session="${parent.id}"]`)
+      .click();
+    const crumb = page.locator(`[data-crumb="${child.id}"]`);
+    const helper = subagent(page, child.id);
+    await expect(crumb).toHaveCount(0);
+    await openBlockedSubagents(page);
+    await expect(subagentLamp(page, child.id))
+      .toHaveAttribute("data-state", "blocked");
+    const target = helper.locator(".otk-subagent-name");
+    await expect(target).toHaveText("Live helper");
+    await target.click();
+    await expect(parentTab).toHaveAttribute("aria-selected", "true");
     const ancestor = page.locator(
-      `[data-crumb="${parent.id}"][data-crumb-kind="ancestor"]`,
+      `[data-crumb="${parent.id}"][data-crumb-kind="member"]`,
     );
     await expect(ancestor.locator(".otk-status-light"))
       .toHaveAttribute("data-state", "none");
-    const crumb = page.locator(`[data-crumb="${child.id}"]`);
     await expect(crumb.locator(".otk-status-light")).toHaveAttribute(
       "data-state",
       "blocked",
@@ -197,8 +371,9 @@ test.describe("native helper lifecycle", () => {
       "data-state",
       "blocked",
     );
-    await expect(parentTab).toHaveCount(0);
+    await expect(parentTab).toContainText(/Discovered\s*1/);
     await expect(childTab).toHaveCount(0);
+    await restorePermissionDock(page);
     await page.getByRole("button", { name: "Allow once", exact: true }).click();
     await expect(crumb.locator(".otk-status-light")).toHaveAttribute(
       "data-state",
@@ -225,7 +400,13 @@ test.describe("native helper lifecycle", () => {
     await expect(tab).toHaveAttribute("aria-selected", "true");
     await expect(page.locator(`[data-tab="${child.id}"]`)).toHaveCount(0);
     await page.locator(`[data-crumb="${parent.id}"]`).click();
-    await expect(crumb).toHaveCount(0);
+    // D101: the explicit Open keeps one helper crumb after its root.
+    await expect(crumb).toHaveCount(1);
+    await expect.poll(() =>
+      crumbRow(page).locator("[data-crumb]").evaluateAll((crumbs) =>
+        crumbs.map((node) => node.getAttribute("data-crumb"))
+      )
+    ).toEqual([parent.id, child.id]);
   });
 });
 test(
@@ -271,7 +452,13 @@ test(
     await state.queue(["Covered command completed"]);
     await prompt(page, "Use the approved echo pattern");
     await reply(page, session.id, "Covered command completed");
-    await openWorkLogs(page);
+    await openLatestWork(page);
+    // Expanded earlier work can move the newer reply outside the virtual range.
+    // Use the public navigation owner before inspecting that reply's work.
+    await page.keyboard.press("Control+k");
+    await page.locator("input[name=command-search]").fill("Jump to latest");
+    await page.locator('[data-command="transcript.latest"]').click();
+    await openLatestWork(page);
     await expect(
       page.locator("[data-tool-status=completed]").filter({
         hasText: "echo covered",
@@ -289,6 +476,11 @@ test(
     await expect(page.locator(".otk-permission-command")).toHaveText(
       "printf rejected",
     );
+    const pending = (await state.native<{ id: string; sessionID: string }[]>(
+      "/permission",
+    )).filter((p) => p.sessionID === session.nativeID);
+    expect(pending).toHaveLength(1);
+    const requestID = pending[0]!.id;
     await dock.locator("h2").click();
     await page.keyboard.press("3");
     const rejection = page.locator("textarea[name=rejection]"),
@@ -301,26 +493,55 @@ test(
     await page.keyboard.press("3");
     await expect(rejection).toBeVisible();
     await expect(first).toBeFocused();
-    await rejection.fill("Please use another approach");
-    page.once("dialog", (dialog) => dialog.dismiss());
+    const reason = "Please use another approach";
+    await rejection.fill(reason);
+    await showSessions(page);
+    const cdp = await page.context().newCDPSession(page);
+    const nativeDialogs: string[] = [];
+    // Observe without installing a Playwright handler that blocks the page.
+    cdp.on("Page.javascriptDialogOpening", ({ message }) => {
+      nativeDialogs.push(message);
+    });
+    await cdp.send("Page.enable");
+    const otkDialogs = page.getByRole("dialog");
     await page.locator(`[data-session="${other.id}"]`).click();
+    await expect(otkDialogs).toHaveCount(0);
+    expect(nativeDialogs).toEqual([]);
+    await expect(page).toHaveURL(new RegExp(`${other.id}$`));
+    await expect(dock).toHaveCount(0);
+
+    await page.locator(`[data-session="${session.id}"]`).click();
     await expect(page).toHaveURL(new RegExp(`${session.id}$`));
-    await expect(rejection).toHaveValue("Please use another approach");
+    await expect(page.locator(".otk-permission-command")).toHaveText(
+      "printf rejected",
+    );
+    await dock.locator("h2").click();
+    await page.keyboard.press("3");
+    await expect(rejection).toBeVisible();
+    await expect(first).toBeFocused();
+    await expect(rejection).toHaveValue(reason);
+    await expect(otkDialogs).toHaveCount(0);
+    expect(nativeDialogs).toEqual([]);
+    expect(
+      frames.sent.filter(({ frame }) => frame.method === "permission.reply"),
+    ).toHaveLength(1);
     await page.getByRole("button", { name: "Reject request", exact: true })
       .click();
     await expect(dock).toHaveCount(0);
+    await openLatestWork(page);
     await expect(page.locator("[data-tool-status=denied]")).toBeVisible();
     await expect(page.locator("[data-tool-status=denied] .otk-tool-toggle"))
       .toHaveCSS("text-decoration-line", "line-through");
+    await reply(page, session.id, "Rejection handled");
     const replies = frames.sent.filter(({ frame }) =>
       frame.method === "permission.reply"
     ).map(({ frame }) => frame.params);
-    expect(replies.some((p) => p?.reply === "always")).toBe(true);
-    expect(
-      replies.some((p) =>
-        p?.reply === "reject" && p.message === "Please use another approach"
-      ),
-    ).toBe(true);
-    await reply(page, session.id, "Rejection handled");
+    expect(replies.some((p) => p?.optionId === "always")).toBe(true);
+    expect(replies.slice(1)).toEqual([{
+      sessionID: session.id,
+      requestID,
+      optionId: "reject",
+      message: reason,
+    }]);
   },
 );

@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { HarnessError } from "@otk/harness";
+import { MAX_UPLOAD_BYTES, uploadSize } from "./native-upload.ts";
+import type { CommandInput } from "./submission-facts.ts";
+import { ascendingID } from "./native-identity.ts";
 import {
-  type AttachmentPolicy,
-  type CommandInput,
-  type CommandOption,
-  type CommandsCapability,
-  MAX_UPLOAD_BYTES,
-  type OperationContext,
-  OperationFailure,
-  uploadSize,
-} from "@otk/protocol";
+  V2NativeError as HarnessError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
+import type { CommandOption } from "./catalog-facts.ts";
+import type { AttachmentPolicy } from "./native-policies.ts";
 import { fromFileUrl, relative, resolve, toFileUrl } from "@std/path";
-import type { OpenCodeClient, V2Client } from "./client.ts";
+import {
+  type ActionOperation,
+  type OpenCodeClient,
+  refuse,
+  type V2Client,
+} from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { selectAction } from "./session-actions.ts";
-import { mapCommands, mapSkills, mergeCommands } from "./catalog-readers.ts";
+import { mapSkills, mergeCommands, readCommands } from "./catalog-readers.ts";
 type Files = NonNullable<
   Parameters<OpenCodeClient["session"]["command"]>[0]["files"]
 >;
@@ -24,7 +27,7 @@ export async function commandFiles(
   input: CommandInput,
   directory: string,
   policy?: AttachmentPolicy,
-  operation?: OperationContext,
+  operation?: ActionOperation,
 ): Promise<Files> {
   try {
     return await prepareCommandFiles(input, directory, policy, operation);
@@ -32,7 +35,7 @@ export async function commandFiles(
     // Preparation has performed no native I/O. The core's conservative fence
     // cannot turn a proven input rejection into an uncertain dispatch.
     if (cause instanceof HarnessError) {
-      throw new OperationFailure("rejected", cause.code, cause);
+      throw new OperationFailure("rejected", cause.code, cause, cause.facts);
     }
     throw cause;
   }
@@ -41,7 +44,7 @@ async function prepareCommandFiles(
   input: CommandInput,
   directory: string,
   policy?: AttachmentPolicy,
-  operation?: OperationContext,
+  operation?: ActionOperation,
 ): Promise<Files> {
   const parts = input.parts ?? [], files: Files[number][] = [];
   if (policy && parts.length > policy.maxrefs) {
@@ -131,7 +134,7 @@ export function commands(
   client: () => V2Client,
   policy?: AttachmentPolicy,
   list?: (id: string, signal?: AbortSignal) => Promise<CommandOption[]>,
-): CommandsCapability {
+) {
   const catalogs = async (id: string, signal?: AbortSignal): Promise<{
     raw: Awaited<ReturnType<OpenCodeClient["session"]["get"]>>;
     options: CommandOption[];
@@ -140,26 +143,31 @@ export function commands(
       raw = await c.read(
         (api) => api.session.get({ sessionID: ids.decode(id) }, { signal }),
         signal,
+        "interactive",
       );
     const location = raw.location;
     if (list) return { raw, options: await list(id, signal) };
     const [commands, skills] = await Promise.all([
-      c.read((api) => api.command.list({ location }, { signal }), signal),
-      c.read((api) => api.skill.list({ location }, { signal }), signal),
+      readCommands(c, { location }, signal),
+      c.read(
+        (api) => api.skill.list({ location }, { signal }),
+        signal,
+        "interactive",
+      ),
     ]);
     return {
       raw,
       options: mergeCommands(
-        mapCommands(commands.data),
+        commands,
         mapSkills(skills.data),
       ),
     };
   };
   return {
-    async listCommands(id, signal) {
+    async listCommands(id: string, signal?: AbortSignal) {
       return (await catalogs(id, signal)).options;
     },
-    async command(input, operation) {
+    async command(input: CommandInput, operation?: ActionOperation) {
       return await client().sequence(ids.decode(input.sessionID), async () => {
         const c = client(),
           { raw, options } = await catalogs(
@@ -182,11 +190,7 @@ export function commands(
           ? { id: selected.skillID }
           : undefined;
         if (!command && !skill) {
-          throw new OperationFailure(
-            "rejected",
-            "command",
-            new HarnessError("command", "That command is no longer available"),
-          );
+          refuse("command", "That command is no longer available");
         }
         const files = await commandFiles(
           input,
@@ -197,6 +201,9 @@ export function commands(
         await selectAction(c, raw, input, operation);
         const submitSkillInput = !command &&
           (input.arguments.length > 0 || files.length > 0);
+        const messageID = submitSkillInput
+          ? input.messageID ?? ascendingID("msg")
+          : undefined;
         await c.effect(
           (api) =>
             command
@@ -225,6 +232,7 @@ export function commands(
             (api) =>
               api.session.prompt({
                 sessionID: raw.id,
+                id: messageID,
                 text: input.arguments,
                 files,
                 ...(raw.revert ? { skills: [{ id: skill!.id }] } : {}),
@@ -232,7 +240,16 @@ export function commands(
             operation,
           );
         }
-        if (operation) await c.settled(raw.id, operation);
+        // Return on native acceptance, not completion: the command runs in
+        // native's session, which orders later input after it (decision on
+        // 2.x commands). Holding the session sequence until it finished kept
+        // a person's prompt in OTK behind it.
+        return messageID ? { messageID, state: "queued" as const } : {
+          state: "unconfirmed" as const,
+          reason: `opencode accepted the ${
+            command ? "command" : "skill"
+          }, but did not provide a way to confirm its message.`,
+        };
       }, operation);
     },
   };

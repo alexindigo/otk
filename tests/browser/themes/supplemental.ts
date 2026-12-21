@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { promptBox } from "../support/prompt.ts";
 import type { CDPSession, Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 import { accessoryGeometry } from "../../support/control-geometry.ts";
 import { selectionGeometry } from "../../support/selection-geometry.ts";
 import type { TestState } from "../fixtures/test-state.ts";
+import { expectBrowserOperationDiagnostic } from "../pages/otk-notice.ts";
 import { restoreViewport } from "./capture.ts";
 
 export async function supplemental(
@@ -35,7 +37,8 @@ export async function supplemental(
   };
   await test.step("8/public-setup-diff-and-task-feedback", async () => {
     await scene("layout-controls");
-    await expect(page.locator("select[name=type]")).toBeVisible();
+    // D54: Select owns the picker; its form value is hidden, not a native menu.
+    await expect(page.locator("button[name=type]")).toBeVisible();
     for (const theme of themes) {
       await paint(theme);
       for (const zoom of [1, 2]) {
@@ -54,7 +57,9 @@ export async function supplemental(
               r = pane.getBoundingClientRect(),
               f = form.getBoundingClientRect();
             const fields = Array.from(
-              form.querySelectorAll("input:not(.otk-form-choice-value),select"),
+              form.querySelectorAll(
+                "input:not([type=hidden],.otk-select-value),button[name]",
+              ),
             );
             return {
               center: Math.abs((f.left + f.right - r.left - r.right) / 2),
@@ -85,14 +90,16 @@ export async function supplemental(
       await restoreViewport(page, cdp);
       await page.setViewportSize({ width: 1280, height: 1000 });
     }
-    await page.locator("select[name=type]").selectOption("none");
+    await page.locator("button[name=type]").click();
+    await page.getByRole("option", { name: "None", exact: true }).click();
     await expect(page.locator("[data-auth-pane] input[name=username]"))
       .toHaveCount(0);
     for (const theme of themes) {
       await paint(theme);
       await shot(`public-setup-none-${theme.id}`);
     }
-    await page.locator("select[name=type]").selectOption("password");
+    await page.locator("button[name=type]").click();
+    await page.getByRole("option", { name: "Password", exact: true }).click();
     await expect(page.locator("input[name=username]")).toBeVisible();
     for (
       const [wide, width, mode] of [[false, 800, "unified"], [
@@ -142,11 +149,31 @@ export async function supplemental(
     await page.locator("[data-reject]").evaluate((el) =>
       (el as HTMLElement).click()
     );
-    await expect(page.locator("dialog[open] [role=alert]")).toHaveCount(1);
+    const dialog = page.locator("dialog[open]");
+    await expect(dialog.locator("form").getByRole("alert")).toHaveCount(0);
     for (const theme of themes) {
       await paint(theme);
-      // Growing failure facts follow the action region. Every control axis
-      // stays fixed; the dialog must not re-center around the larger tail.
+      // D87: the modal's Notifications owner presents the failure without
+      // changing the form's control axes or placing a second alert in it.
+      const failure = await expectBrowserOperationDiagnostic(
+        page,
+        "Save task failed",
+        "Private failure",
+        async (details) => {
+          expect(
+            await details.evaluate((el) => {
+              const box = el.getBoundingClientRect();
+              const text = document.createRange();
+              text.selectNodeContents(el);
+              return Array.from(text.getClientRects()).every((r) =>
+                r.left >= box.left - 1 && r.right <= box.right + 1 &&
+                r.top >= box.top - 1 && r.bottom <= box.bottom + 1
+              );
+            }),
+          ).toBe(true);
+        },
+      );
+      await expect(dialog.locator("form").getByRole("alert")).toHaveCount(0);
       (await boxes()).forEach((v, i) =>
         expect(Math.abs(v - idle[i])).toBeLessThanOrEqual(1)
       );
@@ -159,7 +186,6 @@ export async function supplemental(
           dialog.querySelector("input[name=taskName]")!,
           dialog.querySelector(".otk-action-slot")!,
         ].map((el) => el.getBoundingClientRect());
-        const failure = dialog.querySelector(".otk-failure-content")!;
         return {
           centered: Math.abs((box.left + box.right - innerWidth) / 2),
           controlsInside: controls.every((r) =>
@@ -169,26 +195,22 @@ export async function supplemental(
           ordered: controls.every((r, i) =>
             !i || r.top >= controls[i - 1].bottom
           ),
-          failureInside: Array.from(failure.children).every((el) => {
-            const range = document.createRange();
-            range.selectNodeContents(el);
-            const r = range.getBoundingClientRect();
-            return r.left >= box.left - 1 && r.right <= box.right + 1 &&
-              r.top >= box.top - 1 && r.bottom <= box.bottom + 1;
-          }),
         };
       });
       expect(geometry.centered).toBeLessThanOrEqual(1);
       expect(geometry.controlsInside).toBe(true);
       expect(geometry.ordered).toBe(true);
-      expect(geometry.failureInside).toBe(true);
       expect(
-        await page.locator("dialog[open] [role=alert]").evaluate((el) => {
+        await failure.card.getByRole("alert").evaluate((el) => {
           const probe = document.createElement("span");
           probe.style.color = "var(--otk-danger)";
           document.body.append(probe);
-          const equal =
-            getComputedStyle(el).color === getComputedStyle(probe).color;
+          const danger = getComputedStyle(probe).color;
+          probe.style.color = "var(--otk-fg)";
+          const neutral = getComputedStyle(probe).color;
+          const signal = el.closest('.otk-surface[data-signal="error"]')!;
+          const equal = getComputedStyle(el).color === neutral &&
+            getComputedStyle(signal).boxShadow.includes(danger);
           probe.remove();
           return equal;
         }),
@@ -205,6 +227,7 @@ export async function supplemental(
       exact: true,
     });
     const text = "abcdefghijklmnopqrstuvwxyz1234";
+    const feedback = page.locator(".otk-crumb-feedback");
     await editor.fill(text);
     await editor.evaluate((el) =>
       el.setAttribute("data-retained-editor", "true")
@@ -221,21 +244,23 @@ export async function supplemental(
           await editor.evaluate((input) => {
             const row = input.closest(".otk-breadcrumb-row")!,
               r = row.getBoundingClientRect(),
-              i = input.getBoundingClientRect(),
-              feedback = document.getElementById(
-                input.getAttribute("aria-describedby")!,
-              )!,
-              f = feedback.getBoundingClientRect();
+              i = input.getBoundingClientRect();
             return i.top >= r.top - 1 && i.bottom <= r.bottom + 1 &&
-              !!document.querySelector('[data-crumb="tstv1-independent-6"]') &&
-              f.top >= r.bottom - 1 && f.height >= 20;
+              !!document.querySelector('[data-crumb="tstv1-independent-6"]');
           }),
         ).toBe(true);
+        // 2.185 retains the description target without occupying space.
+        await expect(feedback).toHaveCount(1);
+        await expect(feedback).toHaveText("");
+        await expect(feedback).toHaveCSS("display", "none");
         await shot(`public-chip-editor-${width}-${theme.id}`);
       }
     }
+    // 2.122 replaces the editor with the pending title in the same crumb.
+    const crumb = page.locator('[data-crumb="tstv1-independent-4"]');
     await editor.press("Enter");
-    await expect(editor).toHaveJSProperty("readOnly", true);
+    await expect(editor).toHaveCount(0);
+    await expect(crumb.locator(".otk-rename-pending")).toHaveText(text);
     for (const theme of themes) {
       await paint(theme);
       await shot(`public-chip-pending-${theme.id}`);
@@ -243,19 +268,24 @@ export async function supplemental(
     await page.locator("[data-reject-chip]").evaluate((el) =>
       (el as HTMLElement).click()
     );
-    await expect(page.locator("[role=alert]")).toBeVisible();
     for (const theme of themes) {
       await paint(theme);
-      await expect(editor).toHaveValue(text);
-      expect(
-        await page.locator("[role=alert]").evaluate((el) => {
-          const r = el.getBoundingClientRect();
-          return document.elementFromPoint(
-            r.x + r.width / 2,
-            r.y + r.height / 2,
-          )?.closest("[role=alert]") === el;
-        }),
-      ).toBe(true);
+      await expect(crumb).toHaveAccessibleName(
+        "Independent session 4 with a long title",
+      );
+      await expect(crumb.locator(".otk-rename-pending")).toHaveCount(0);
+      await expect(editor).toHaveCount(0);
+      await expect(feedback).toHaveCount(1);
+      await expect(feedback).toHaveText("");
+      await expect(feedback).toHaveCSS("display", "none");
+      const notice = await expectBrowserOperationDiagnostic(
+        page,
+        "Renaming session failed",
+        "Refused rename",
+      );
+      // The notice text deliberately passes pointer events through. Its
+      // dismissal action must remain hit-testable without actually closing it.
+      await notice.close.click({ trial: true });
       await shot(`public-chip-error-${theme.id}`);
     }
   });
@@ -286,7 +316,7 @@ export async function supplemental(
     await expect(answer).toHaveCount(0);
     await page.locator("[data-remount]").click();
     await expect(answer).toHaveValue(text);
-    await page.locator("textarea[name=prompt]").fill("@");
+    await promptBox(page).fill("@");
     await expect(page.locator(".otk-autocomplete button")).toHaveCount(2);
     for (const theme of themes) {
       await paint(theme);
@@ -315,29 +345,31 @@ export async function supplemental(
         ),
       ).toBe(true);
       expect(
+        // 2.114: the tool kind and the takeover fold use different shared
+        // slots. The latter deliberately uses the 9px disclosure glyph.
         await page.evaluate(() =>
           [
-            ".otk-inbox-brand svg",
-            ".otk-tool-icon svg",
-            ".otk-takeover-collapse svg",
+            ".otk-inbox-brand .otk-add-project svg",
+            '[data-diffs] [data-tool="edit"] .otk-disclosure-lead > svg',
+            ".otk-takeover-collapse > .otk-disclosure-icon > svg",
           ].map((s) => {
             const e = document.querySelector(s)!, r = e.getBoundingClientRect();
             return [
               e.getAttribute("viewBox"),
-              e.getAttribute("stroke-width"),
-              e.getAttribute("aria-hidden"),
+              getComputedStyle(e).strokeWidth,
+              e.closest('[aria-hidden="true"]') !== null,
               r.width,
               r.height,
             ];
           })
         ),
-      ).toEqual([["0 0 24 24", "1.75", "true", 16, 16], [
+      ).toEqual([["0 0 24 24", "1.75px", true, 16, 16], [
         "0 0 24 24",
-        "1.75",
-        "true",
+        "1.75px",
+        true,
         13,
         13,
-      ], ["0 0 24 24", "1.75", "true", 16, 16]]);
+      ], ["0 0 9 9", "1px", true, 9, 9]]);
       await expect(answer).toHaveValue(text);
       expect(await answer.evaluate((e) => e.clientHeight >= e.scrollHeight - 1))
         .toBe(true);

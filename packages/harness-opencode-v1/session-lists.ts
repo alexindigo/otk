@@ -1,17 +1,45 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import {
-  MAX_SESSION_LIST_SIZE,
-  SESSION_LIST_SIZE,
-  type SessionListInput,
-  sessionListKey,
-} from "@otk/protocol";
-import type { SessionListResult } from "@otk/harness";
-import { HarnessError } from "@otk/harness";
+import { parseJson } from "@otk/json";
+import type { SessionsListInput } from "@otk/contract";
+import { NativeError as HarnessError } from "./native-failures.ts";
+import { settleSessionListRead } from "./generation-read.ts";
 import type { Client } from "./client.ts";
 import type { DigestNativeDb } from "./digest-db.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { mapIndex } from "./map.ts";
 import type { Session } from "./types.ts";
+
+const DEFAULT_LIST_LIMIT = 20;
+const MAX_LIST_LIMIT = 200;
+
+export interface SessionListInput {
+  directory: string;
+  parentID?: string | null;
+  query?: SessionsListInput["query"];
+  before?: SessionsListInput["cursor"];
+  limit?: SessionsListInput["limit"];
+}
+
+export interface SessionListResult {
+  items: ReturnType<typeof mapIndex>[];
+  older: string | null;
+  generation: string;
+}
+
+/** The scope includes the native parent selection, search and page boundary. */
+export function sessionListKey(input: SessionListInput): string {
+  return JSON.stringify([
+    input.directory,
+    input.parentID === undefined
+      ? ["all"]
+      : input.parentID === null
+      ? ["roots"]
+      : ["parent", input.parentID],
+    input.query ?? "",
+    input.limit ?? DEFAULT_LIST_LIMIT,
+    input.before ?? null,
+  ]);
+}
 
 /** Coverage belongs to source pages, never to hydrated index membership. */
 export class SessionLists {
@@ -31,17 +59,33 @@ export class SessionLists {
   invalidate(): void {
     this.#pages.clear();
   }
-  async read(
+  read(
     input: SessionListInput,
     signal: AbortSignal,
     client = this.client,
     wait: <T>(value: Promise<T>) => Promise<T> = this.wait,
   ): Promise<SessionListResult> {
-    signal.throwIfAborted();
-    const generation = this.#generation,
-      limit = input.limit ?? SESSION_LIST_SIZE;
+    return settleSessionListRead({
+      signal,
+      generation: () => this.#generation,
+      // Keep the request's wait at its I/O boundaries on every attempt.
+      read: (generation) => this.#read(input, signal, client, wait, generation),
+      store: (value) => this.#pages.set(sessionListKey(input), value),
+      retiredContinuation: input.before
+        ? () => new Error("Session list generation changed")
+        : undefined,
+    });
+  }
+  async #read(
+    input: SessionListInput,
+    signal: AbortSignal,
+    client: Client,
+    wait: <T>(value: Promise<T>) => Promise<T>,
+    generation: string,
+  ): Promise<SessionListResult> {
+    const limit = input.limit ?? DEFAULT_LIST_LIMIT;
     if (
-      !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_SESSION_LIST_SIZE
+      !Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT
     ) {
       throw new HarnessError("params", "Invalid session list size");
     }
@@ -56,7 +100,7 @@ export class SessionLists {
     } | undefined;
     if (input.before) {
       try {
-        cursor = JSON.parse(
+        cursor = parseJson(
           new TextDecoder().decode(
             Uint8Array.from(atob(input.before), (value) => value.charCodeAt(0)),
           ),
@@ -75,8 +119,7 @@ export class SessionLists {
         );
       }
     }
-    const key = sessionListKey(input);
-    const cached = this.#pages.get(key);
+    const cached = this.#pages.get(sessionListKey(input));
     if (cached) return cached;
     const native = await this.native(signal);
     signal.throwIfAborted();
@@ -110,7 +153,7 @@ export class SessionLists {
       // children. Its response is scoped to this parent, never all sessions.
       const response = await client.request(
         `/session/${ids.decode(input.parentID)}/children`,
-        { signal },
+        { lane: "interactive", signal },
       );
       const rows: Session[] = await wait(response.json());
       const candidates = rows.map(mapIndex).filter((row) =>
@@ -134,6 +177,7 @@ export class SessionLists {
       const visited = new Set<string>();
       do {
         const response = await client.request("/experimental/session", {
+          lane: "interactive",
           query: {
             directory: input.directory,
             search: input.query,
@@ -163,12 +207,6 @@ export class SessionLists {
         older = next && last ? encode(mapIndex(last), next) : null;
       } while (continuation && items.length < limit);
     }
-    signal.throwIfAborted();
-    if (generation !== this.#generation) {
-      throw new Error("Session list generation changed");
-    }
-    const value = { items, older, generation };
-    this.#pages.set(key, value);
-    return value;
+    return { items, older, generation };
   }
 }

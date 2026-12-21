@@ -4,7 +4,22 @@ import type { Selection } from "@otk/client";
 import type { PromptContext, PromptRegistry } from "../../registries/prompt.ts";
 
 /** A mounted prompt alone knows the model its next submission would use. */
-export function registerCompactCommand(ctx: PromptContext): () => void {
+const compactPorts = [
+  "active",
+  "props",
+  "supports",
+  "compact",
+  "entry",
+  "sessionID",
+  "nextSelection",
+  "commands",
+  "ready",
+  "change",
+] as const;
+
+export function registerCompactCommand(
+  ctx: PromptContext<typeof compactPorts[number]>,
+): () => void {
   const available = () =>
     ctx.active() && ctx.props.connected && !ctx.props.suspended &&
     ctx.supports("sessionActions") && !!ctx.compact &&
@@ -34,6 +49,7 @@ export function registerCompactCommand(ctx: PromptContext): () => void {
 export function registerCompactPrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "compact",
+    ports: compactPorts,
     create: (ctx) => {
       onSettled(() => registerCompactCommand(ctx));
       return {};

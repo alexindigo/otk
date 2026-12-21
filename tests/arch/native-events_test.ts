@@ -38,6 +38,9 @@ function delegated(text: string, path = "fixture.tsx") {
         imported && ["selection", "toggle"].includes(imported.name) &&
         imported.module.endsWith("selection.ts")
       ) continue;
+      if (
+        imported?.name === "tooltip" && imported.module.endsWith("/tooltip.ts")
+      ) continue;
       const access = source.access(attribute.argument);
       const call = access?.binding.value;
       const owner = call?.type === "CallExpression"

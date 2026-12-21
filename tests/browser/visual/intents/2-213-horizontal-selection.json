@@ -1,0 +1,31 @@
+{
+  "schema": 2,
+  "issue": "2.213",
+  "reason": "Use the shared fill and underline for horizontal selections instead of accent-colored text.",
+  "changes": [
+    {
+      "scene": "panel-images-yours",
+      "width": 1280,
+      "region": "right-panel",
+      "expect": "Your images has a filled background and an underline; Agent images stays unselected."
+    },
+    {
+      "scene": "panel-images-agent",
+      "width": 1280,
+      "region": "right-panel",
+      "expect": "Agent images has a filled background and an underline; Your images stays unselected."
+    },
+    {
+      "scene": "image-dialog",
+      "width": 1280,
+      "region": "image-dialog",
+      "expect": "Fit has a filled background and an underline instead of accent-colored text."
+    },
+    {
+      "scene": "image-dialog",
+      "width": 1280,
+      "region": "right-panel",
+      "expect": "Behind the dialog, Agent images has a filled background and an underline; Your images stays unselected."
+    }
+  ]
+}

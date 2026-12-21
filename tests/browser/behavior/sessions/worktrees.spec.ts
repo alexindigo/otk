@@ -1,9 +1,69 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
+import { wire } from "../../fixtures/wire.ts";
 import { activity, viewByUrl, visibleOnScreen } from "../../pages/sessions.ts";
 
 test.use({ profile: "contract-sessions-worktrees" });
+test("sessions.project-default-reads-its-open-worktree-task-member", {
+  tag: ["@sessions", "@projects", "@contracts"],
+}, async ({ isolatedState: state, page }) => {
+  const directory = state.directory;
+  const sessionID = "tstv1-worktree-1", closed = "tstv1-otk";
+  const task = await state.product("tasks.create", {
+    directory,
+    name: "Task on the main checkout",
+    sessions: [sessionID, closed],
+  });
+  for (const id of [sessionID, "tstv1-worktree-0"]) {
+    await state.product("sessions.opened", { sessionID: id, opened: true });
+  }
+  await state.product("sessions.opened", { sessionID: closed, opened: false });
+  const stream = await wire(page);
+  for (const preferred of [undefined, sessionID]) {
+    await test.step(
+      preferred ? "remembered member" : "open fallback",
+      async () => {
+        await page.goto("about:blank");
+        await state.product("layout.location", {
+          sidecarId: "local",
+          directory,
+          ...(preferred ? { sessionID: preferred } : {}),
+        });
+        await page.goto(state.url);
+        const start = stream.sent.length;
+        await page.locator(
+          `.otk-project-row[data-project=${
+            JSON.stringify(directory)
+          }] .otk-project-open`,
+        ).click();
+        const requests = () =>
+          stream.sent.slice(start).map(({ frame }) => frame);
+        const navigation = () =>
+          requests().find(({ method }) => method === "navigation.default")
+            ?.params;
+        await expect.poll(() => navigation()?.directory).toBe(directory);
+        expect(navigation()?.preferred).toBe(preferred);
+        await expect.soft(page).toHaveURL(new RegExp(`${sessionID}$`));
+        await expect.soft(page.locator(`[data-tab=${JSON.stringify(task.id)}]`))
+          .toHaveAttribute("aria-selected", "true");
+        await expect.soft(
+          page.getByRole("region", { name: "Transcript", exact: true }),
+        ).toHaveAttribute("aria-busy", "false");
+        // The fixture also supervises a busy session; count reads of the
+        // selected member, not unrelated background transcript demand.
+        const reads = requests().filter(({ method, params }) =>
+          method === "session.messages" && params?.sessionID === sessionID
+        );
+        expect.soft(reads.map(({ params }) => ({
+          sessionID: params?.sessionID,
+          before: params?.before,
+        }))).toEqual([{ sessionID, before: undefined }]);
+      },
+    );
+  }
+});
+
 test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
   tag: ["@sessions", "@projects", "@attention", "@visual", "@contracts"],
 }, async ({ isolatedState: state, page }, info) => {
@@ -22,7 +82,7 @@ test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
   await expect(row(two)).toHaveAttribute("data-rollup", "none");
   await expect(row(one)).toHaveAttribute("data-project-parent", canonical);
   await row(one).locator(".otk-project-open").click();
-  await visibleOnScreen(page.locator("[data-kind=phantom]").first());
+  await visibleOnScreen(page.locator("[data-tab=discovered]"));
   await expect(row(one + "/src")).toHaveCount(0);
   await expect(row(one)).toHaveClass(/is-selected/);
   await expect(page.locator(".otk-tab-open").filter({ hasText: "Nested task" }))
@@ -49,14 +109,21 @@ test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
     (await state.product("tasks.list", { directory: one + "/src" }))[0]
       .directory,
   ).toBe(one + "/src");
-  await page.locator("[data-tab=tstv1-worktree-0]").click();
+  await page.locator("[data-tab=discovered]").click();
   await page.reload();
   await expect(row(one)).toHaveClass(/is-selected/);
   await expect(row(one + "/src")).toHaveCount(0);
-  await visibleOnScreen(page.locator("[data-tab=tstv1-worktree-0]"));
+  await visibleOnScreen(page.locator("[data-tab=discovered]"));
   await page.locator(".otk-inactive-toggle").click();
   await expect(row(archived)).toHaveAttribute("data-inactive", "true");
-  await expect(row(archived).locator(".otk-project-parent")).toHaveText("otk");
+  // 6ca4d662: the checkout inherits the native project label, not its basename.
+  await expect(row(canonical).locator(".otk-sidebar-title-text")).toHaveText(
+    "Fixture project",
+  );
+  await expect(row(archived).locator(".otk-sidebar-title-qualifier"))
+    .toHaveText(
+      "Fixture project",
+    );
   for (
     const [theme, name] of [["otk-dark", "dark"], ["otk-light", "linen"], [
       "otk-light-stone",
@@ -76,7 +143,7 @@ test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
       .evaluateAll((rows) =>
         rows.map((row) => {
           const box = row.getBoundingClientRect();
-          const name = row.querySelector(".otk-project-name")!
+          const name = row.querySelector(".otk-sidebar-title-text")!
             .getBoundingClientRect();
           const light = row.querySelector(".otk-status-light")!
             .getBoundingClientRect();
@@ -86,13 +153,15 @@ test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
             height: box.height,
             center: box.y + box.height / 2,
             light: light.y + light.height / 2,
+            markerX: light.x + light.width / 2,
           };
         })
       );
     const parent = geometry.find((r) => r.directory === canonical)!;
     const first = geometry.find((r) => r.directory === one)!;
     const second = geometry.find((r) => r.directory === two)!;
-    expect(first.x).toBeGreaterThan(parent.x);
+    // Hierarchy aligns marker axes; project-only artwork can extend its label.
+    expect(first.markerX).toBeGreaterThan(parent.markerX);
     expect(first.x).toBe(second.x);
     for (const r of geometry) {
       expect(Math.abs(r.center - r.light)).toBeLessThanOrEqual(1);
@@ -105,7 +174,18 @@ test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
     await page.locator(".otk-project-inbox").screenshot({
       path: info.outputPath(`review-${name}-column.png`),
     });
-    const centers = await row(one).locator(".otk-status-light").boundingBox();
+    // Back/Forward plan, 4d810f0f: the collapsed header adds a vertical
+    // control stack. Its height is not part of tree or row alignment.
+    const centerInList = () =>
+      row(one).locator(".otk-status-light").evaluate(
+        (element) => {
+          const lamp = element.getBoundingClientRect();
+          const list = element.closest(".otk-inbox-scroll")!
+            .getBoundingClientRect();
+          return lamp.y + lamp.height / 2 - list.y;
+        },
+      );
+    const centers = await centerInList();
     await page.getByRole("button", { name: "Collapse projects", exact: true })
       .click();
     await expect(page.locator(".otk-project-inbox")).toHaveAttribute(
@@ -115,9 +195,8 @@ test("sessions.worktree-hierarchy-leaf-archive-auto-return-and-rail-geometry", {
     await visibleOnScreen(
       row(one).locator(".otk-status-light[data-state=working]"),
     );
-    await visibleOnScreen(page.locator("[data-kind=phantom]").first());
-    const rail = await row(one).locator(".otk-status-light").boundingBox();
-    expect(rail!.y + rail!.height / 2).toBe(centers!.y + centers!.height / 2);
+    await visibleOnScreen(page.locator("[data-tab=discovered]"));
+    expect(await centerInList()).toBe(centers);
     await page.screenshot({
       path: info.outputPath(`v6a-${name}-rail.png`),
       fullPage: true,

@@ -9,14 +9,19 @@ export default function SidebarRail(props: {
   class?: string;
   side: "left" | "right";
   collapsed: boolean;
+  fillNarrow?: boolean;
   width?: number;
   header?: Element;
   leading?: Element;
+  /** A registered panel may already own its content's scroll boundary. */
+  body?: Element;
+  bodyID?: string;
   footer?: Element;
   resizer?: Element;
   bodyClass?: string;
   ref?(element: HTMLElement): void;
-  children: Element;
+  viewport?(element: HTMLElement): void;
+  children?: Element;
 }): Element {
   return (
     <aside
@@ -25,13 +30,22 @@ export default function SidebarRail(props: {
       aria-label={props.label}
       data-side={props.side}
       data-collapsed={props.collapsed ? "true" : "false"}
-      style={props.collapsed ? undefined : { width: `${props.width}px` }}
+      data-fill-narrow={props.fillNarrow ? "true" : undefined}
+      style={props.collapsed || props.width === undefined
+        ? undefined
+        : { width: `${props.width}px` }}
     >
       <header class="otk-rail-header">{props.header}</header>
       {props.leading}
-      <ScrollRegion class={`otk-rail-body ${props.bodyClass ?? ""}`}>
-        {props.children}
-      </ScrollRegion>
+      {props.body ?? (
+        <ScrollRegion
+          id={props.bodyID}
+          ref={props.viewport}
+          class={`otk-rail-body ${props.bodyClass ?? ""}`}
+        >
+          {props.children}
+        </ScrollRegion>
+      )}
       {props.footer}
       {props.resizer}
     </aside>

@@ -5,16 +5,58 @@ import type {
   PromptRegistry,
 } from "../../registries/prompt.ts";
 import { createSignal } from "solid-js";
-import { createHarnessCommands } from "@otk/client";
+import {
+  type CatalogOwner,
+  catalogReadFeedback,
+  createHarnessCommands,
+  type DirectoryCatalogLease,
+  type DraftSendCapture,
+  type SendOutcome,
+  submittedChoices,
+} from "@otk/client";
 import {
   commandOptions,
   parseCommand,
+  trigger,
 } from "../../components/prompt/autocomplete.ts";
 import { editDraft } from "../../components/prompt/model.ts";
-import type { CommandOption, PromptPart, SkillOption } from "@otk/protocol";
-/** Shared native submission path for catalog commands and explicit skill selections. */
-export function submitPromptCommand(
-  ctx: PromptContext,
+import { bindPromptCatalogLease } from "./catalog-lease.ts";
+import type {
+  CommandOption,
+  ComposerInput,
+  PromptPart,
+  SkillOption,
+} from "@otk/protocol";
+/** The command input a catalog command or skill selection stands for. */
+export function commandComposerInput(
+  command: Pick<CommandOption, "name">,
+  args: {
+    arguments?: string;
+    parts?: Extract<PromptPart, { kind: "file" }>[];
+    skill?: Pick<SkillOption, "name" | "id">;
+  },
+  selection: PromptChoices,
+): Extract<ComposerInput, { kind: "command" }> {
+  return {
+    kind: "command",
+    command: command.name,
+    ...(args.skill
+      ? {
+        skill: {
+          name: args.skill.name,
+          ...(args.skill.id ? { id: args.skill.id } : {}),
+        },
+      }
+      : {}),
+    arguments: args.arguments ?? "",
+    ...selection,
+    parts: args.parts ?? [],
+  };
+}
+
+/** Shared ledger send for catalog commands and explicit skill selections. */
+export async function submitPromptCommand(
+  ctx: PromptContext<"send" | "ready" | "nextSelection" | "change">,
   command: CommandOption,
   args: {
     arguments?: string;
@@ -23,34 +65,51 @@ export function submitPromptCommand(
     skill?: SkillOption;
   } = {},
   origin: import("@otk/protocol").RequestOrigin = "composer",
-) {
-  return ctx.submit(async (options) => {
-    if (!args.selection) await ctx.ready();
-    const selection = args.selection ??
-      ctx.nextSelection(ctx.change((draft) => draft)).input;
-    await ctx.rpc("session.command", {
-      sessionID: ctx.sessionID(),
-      command: command.name,
-      ...(args.skill
-        ? {
-          skill: {
-            name: args.skill.name,
-            ...(args.skill.id ? { id: args.skill.id } : {}),
-          },
-        }
-        : {}),
-      arguments: args.arguments ?? "",
-      ...selection,
-      parts: (await ctx.attachments(args.parts ?? [])).filter((
-        part,
-      ): part is Extract<PromptPart, { kind: "file" }> => part.kind === "file"),
-    }, options);
-  }, origin);
+  capture?: DraftSendCapture,
+): Promise<SendOutcome> {
+  if (!args.selection) await ctx.ready();
+  const selection = args.selection ??
+    submittedChoices(ctx.nextSelection(ctx.change((draft) => draft)));
+  return await ctx.send(
+    commandComposerInput(command, args, selection),
+    origin,
+    capture,
+  );
 }
 export function registerSlashPrompt(prompt: PromptRegistry): void {
   prompt.register({
     id: "slash",
+    ports: [
+      "mount",
+      "commands",
+      "active",
+      "props",
+      "supports",
+      "own",
+      "directoryCatalog",
+      "activeDirectoryCatalog",
+      "fail",
+      "change",
+      "settleDraft",
+      "send",
+      "ready",
+      "nextSelection",
+    ],
     create: (ctx) => {
+      const views = new WeakMap<
+        DirectoryCatalogLease,
+        CatalogOwner<import("@otk/protocol").DirectoryCatalogKinds["commands"]>
+      >();
+      const commandView = () => {
+        const lease = activeLease();
+        if (!lease) return undefined;
+        let cached = views.get(lease);
+        if (!cached) {
+          cached = lease.view("commands");
+          views.set(lease, cached);
+        }
+        return cached;
+      };
       const [revision, setRevision] = createSignal(0);
       ctx.mount(() =>
         ctx.commands.subscribe(() => setRevision((value) => value + 1))
@@ -59,60 +118,87 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
         available: () =>
           ctx.active() && !ctx.props.suspended && ctx.props.connected &&
           ctx.supports("commands"),
-        execute: (command, args, origin) =>
-          submitPromptCommand(ctx, command, args, origin),
+        execute: (command, args, origin, capture) =>
+          submitPromptCommand(ctx, command, args, origin, capture).then(
+            () => {},
+          ),
       });
       ctx.own(owner.dispose);
-      let mounted = false;
-      // CM3 adds disabled-row paint. The registry inventory itself is complete.
-      const options = () =>
-        ctx.commands.list().filter((row) => row.enabled).map(({ cmd }) => ({
-          name: ctx.commands.spelling(cmd.id),
-          description: cmd.description ?? cmd.title,
-          aliases: [...cmd.aliases ?? [], cmd.id],
-          source: cmd.source ?? "builtin" as const,
-        }));
-      const catalog = () => {
-        if (!mounted) return options();
-        if (!ctx.props.connected || !ctx.supports("commands")) {
-          return options();
-        }
-        const values = ctx.directoryCatalog?.state.catalog?.values;
-        if (!ctx.active()) return [];
-        owner.update(values?.commands?.value ?? []);
-        return options();
+      let registered: readonly CommandOption[] | undefined;
+      const empty: readonly CommandOption[] = [];
+      const supportsCommands = () =>
+        typeof ctx.supports === "function" ? ctx.supports("commands") : true;
+      const refresh = (lease: DirectoryCatalogLease | undefined) => {
+        if (!ctx.active()) return;
+        const commands = ctx.props.connected && supportsCommands()
+          ? lease?.state.catalog?.values.commands?.value ?? empty
+          : empty;
+        if (commands === registered) return;
+        registered = commands;
+        owner.update(commands);
       };
-      ctx.mount(() => {
-        mounted = true;
-        catalog();
-        const stop = ctx.directoryCatalog?.subscribe(() => {
-          catalog();
-        });
-        return () => {
-          mounted = false;
-          stop?.();
-        };
-      });
+      const { activeLease, syncLease } = bindPromptCatalogLease(
+        ctx,
+        refresh,
+        supportsCommands,
+      );
       return {
+        requiresConnection: () =>
+          ctx.props.value.mode === "normal" &&
+          !!parseCommand(ctx.props.value.input),
         async ready() {
-          await ctx.directoryCatalog?.ready("commands");
-          await ctx.directoryCatalog?.ready("skills");
-          catalog();
+          if (
+            ctx.props.value.mode !== "normal" ||
+            !supportsCommands() ||
+            !parseCommand(ctx.props.value.input)
+          ) return;
+          await activeLease()?.ready("commands");
+          syncLease();
         },
         source: {
+          feedback: () => {
+            if (!supportsCommands()) return [];
+            const feedback = catalogReadFeedback(
+              commandView(),
+              "commands",
+              ctx.fail,
+            );
+            return feedback ? [feedback] : [];
+          },
           revision: () =>
-            `${revision()}:${
-              ctx.directoryCatalog?.state.catalog?.revision ?? ""
+            `${revision()}:${supportsCommands()}:${
+              activeLease()?.state.catalog?.revision ?? ""
             }`,
           trigger(input, caret) {
-            const before = input.slice(0, caret);
-            return /^\/[^\s]*$/.test(before)
-              ? { start: 0, end: caret, query: before.slice(1) }
-              : undefined;
+            const token = trigger(input, caret);
+            return token?.kind === "slash" ? token : undefined;
           },
-          options: (token) => {
-            void ctx.directoryCatalog?.ready("commands").catch(ctx.fail);
-            return Promise.resolve(commandOptions(options(), token.query));
+          options(token, signal) {
+            if (signal?.aborted || !ctx.active()) return Promise.resolve([]);
+            if (supportsCommands()) {
+              void commandView()?.settle().catch(ctx.fail);
+            }
+            syncLease();
+            // A registered spelling owns its token even when it cannot run.
+            // No completion leaves refusal and draft custody to typed submit.
+            let exact: string | undefined;
+            try {
+              exact = ctx.commands.resolveSlash(token.query);
+            } catch {
+              return Promise.resolve([]); // Typed submit reports ambiguity through the hub.
+            }
+            const available = ctx.commands.availableCommands().filter((cmd) =>
+              exact === undefined || cmd.id === exact
+            ).map((cmd) => ({
+              name: ctx.commands.spelling(cmd.id),
+              description: cmd.description ?? cmd.title,
+              aliases: [...cmd.aliases ?? [], cmd.id],
+              source: cmd.source ?? "builtin" as const,
+            }));
+            return Promise.resolve(commandOptions(
+              available,
+              exact === undefined ? token.query : "",
+            ));
           },
           select(token, option) {
             const command = option.command;
@@ -136,47 +222,57 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
             }
           },
         },
-        async beforeSubmit(draft) {
+        localCommand(draft) {
           const parsed = draft.mode === "normal"
             ? parseCommand(draft.input)
             : undefined;
-          if (!parsed) return false;
-          let invocation;
+          if (!parsed) return;
+          let id;
           try {
-            invocation = ctx.commands.parse(parsed.command, parsed.arguments);
+            id = ctx.commands.resolveSlash(parsed.command);
           } catch (error) {
-            ctx.fail(error);
-            return true;
+            return () => {
+              ctx.fail(error);
+              return Promise.resolve();
+            };
           }
-          if (!invocation) return false;
-          if (ctx.commands.metadata(invocation.id)?.kind === "submission") {
-            return false;
-          }
-          const prepared = ctx.change((current) =>
-            current === draft
-              ? editDraft(
-                current,
-                current.input.slice(parsed.command.length + 1).replace(
-                  /^\s/,
-                  "",
-                ),
-              )
-              : current
-          );
-          try {
-            await ctx.commands.run(invocation.id, invocation.args, {
-              ...ctx.commands.context(),
-              command: "prompt.submit",
-            });
-          } catch (error) {
-            if (ctx.active()) {
-              ctx.change((current) => current === prepared ? draft : current);
+          if (!id || ctx.commands.metadata(id)?.kind === "submission") return;
+          return async () => {
+            let invocation;
+            try {
+              invocation = ctx.commands.parse(parsed.command, parsed.arguments);
+            } catch (error) {
+              ctx.fail(error);
+              return;
             }
-            ctx.fail(error);
-          }
-          return true;
+            if (!invocation) return;
+            const prepared = ctx.change((current) =>
+              current === draft
+                ? editDraft(
+                  current,
+                  current.input.slice(parsed.command.length + 1).replace(
+                    /^\s/,
+                    "",
+                  ),
+                )
+                : current
+            );
+            try {
+              await ctx.commands.run(invocation.id, invocation.args, {
+                ...ctx.commands.context(),
+                command: "prompt.submit",
+              });
+            } catch (error) {
+              if (ctx.active()) {
+                ctx.settleDraft((current) =>
+                  current === prepared ? draft : current
+                );
+              }
+              ctx.fail(error);
+            }
+          };
         },
-        async submit(draft, parts, selection) {
+        async submit(draft, parts, selection, draftSend) {
           const parsed = draft.mode === "normal"
             ? parseCommand(draft.input)
             : undefined;
@@ -195,7 +291,7 @@ export function registerSlashPrompt(prompt: PromptRegistry): void {
             ): part is Extract<PromptPart, { kind: "file" }> =>
               part.kind === "file"
             ),
-          });
+          }, { ...ctx.commands.context(), draftSend });
           return true;
         },
       };

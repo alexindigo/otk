@@ -60,11 +60,15 @@ export type FormField =
   };
 export interface FormRequest {
   id: string;
+  /** The adapter instance serving this request, including location-only forms. */
+  instance?: string;
   /** False retains the payload without current user-attention authority.
    * Omission preserves producers with an authoritative pending list. */
   fresh?: boolean;
   /** Stable renderer ownership for a form also projected through the question port. */
   presentation?: "question";
+  /** Handle of the deliberate compatibility projection, when different from id. */
+  questionID?: string;
   owner: FormOwner;
   directory: string;
   title: string;
@@ -99,4 +103,15 @@ export function formAnswer(value: unknown): FormAnswer {
     result[key] = v;
   }
   return result;
+}
+
+/** Decide whether an incoming forms.pending frame is newer than or equal to the last applied revision. */
+export function shouldApplyFormsPendingRevision(
+  lastRevision: number | undefined,
+  incomingRevision: number | undefined,
+): boolean {
+  if (incomingRevision === undefined || lastRevision === undefined) {
+    return true;
+  }
+  return incomingRevision >= lastRevision;
 }

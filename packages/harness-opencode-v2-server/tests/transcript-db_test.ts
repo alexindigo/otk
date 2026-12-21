@@ -1,17 +1,290 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { DatabaseSync } from "node:sqlite";
-import { assert, assertEquals, assertThrows } from "@std/assert";
-import { TranscriptReads } from "../transcript-reads.ts";
-import { Messages, SCAN_ROWS } from "../messages.ts";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { type TranscriptFacts, TranscriptReads } from "../transcript-reads.ts";
+import { Messages, type NativeSession, SCAN_ROWS } from "../messages.ts";
+import type { V2Client } from "../client.ts";
+import type { ReaderReadInput } from "@otk/contract";
+import { OpencodeV2DigestSink } from "../digest.ts";
+import { readNativeTranscriptFacts } from "../native-transcript-facts.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";
+import { cfg } from "../../../tests/support/config.ts";
+import { tempDir, test } from "../../../tests/support/resources.ts";
 const sid = ids.encode("ses_fixture");
-function fixture(): DatabaseSync {
-  const db = new DatabaseSync(":memory:");
+function fixture(path = ":memory:"): DatabaseSync {
+  const db = new DatabaseSync(path);
   db.exec(
     `CREATE TABLE session_message(id TEXT,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,data TEXT);CREATE TABLE session_part(message_id TEXT,session_id TEXT,ordinal INTEGER,type TEXT,call_id TEXT,data TEXT);CREATE INDEX headers ON session_message(session_id,type,seq);`,
   );
   return db;
 }
+
+test("V2 worker transcript reads prove SQL authority and fence yielded question batches", async () => {
+  const root = await tempDir("worker-transcript-");
+  const path = `${root}/native.db`, serviceFile = `${root}/service.json`;
+  const db = fixture(path);
+  const settings = cfg();
+  const unexpected: string[] = [];
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const { pathname } = new URL(request.url);
+      if (pathname === "/api/info") {
+        return Response.json({ version: "2.2.6", pid: 42 });
+      }
+      if (pathname === "/api/project") {
+        return Response.json([{ id: "project", canonical: "/fixture" }]);
+      }
+      unexpected.push(pathname);
+      return new Response(null, { status: 500 });
+    },
+  );
+  let onYield = () => {};
+  const digest = new OpencodeV2DigestSink(
+    {
+      db: path,
+      serviceFile,
+      attachments: settings.attachments,
+      requestms: settings.harness.requestms,
+    },
+    settings.digest,
+    {
+      sql: db,
+      transaction: (run) => run(),
+      known: () => [],
+      read: () => undefined,
+      turn: () => undefined,
+      write() {},
+      publish() {},
+      diagnostic() {},
+    },
+    {
+      ioWait: (pending) => pending,
+      async wait(pending) {
+        const result = await pending;
+        onYield();
+        return result;
+      },
+    },
+  );
+  const { signal } = new AbortController();
+  function read(
+    member: string,
+    input: ReaderReadInput["input"],
+    lifetime = signal,
+  ) {
+    const value = digest.readContract({ member, input }, lifetime);
+    assert(value, `worker must serve ${member}`);
+    return value;
+  }
+  const live = { providerID: "live-provider", id: "live-model", variant: "hi" };
+  const raw = {
+    id: "ses_fixture",
+    projectID: "project",
+    location: { directory: "/fixture" },
+    model: live,
+  };
+  const latest = SCAN_ROWS + 4;
+  const input = { sessionID: sid, messages: ["msg_turn", "msg_latest"] };
+  const request = { input, raw };
+  try {
+    db.exec(`
+      CREATE TABLE project(id TEXT, worktree TEXT);
+      INSERT INTO project VALUES ('project','/fixture');
+      CREATE TABLE session_v2(id TEXT,project_id TEXT,directory TEXT,
+        parent_id TEXT,time_created INTEGER,time_updated INTEGER);
+      INSERT INTO session_v2 VALUES ('ses_fixture','project','/fixture',NULL,1,2);
+      INSERT INTO session_message VALUES
+        ('msg_turn','ses_fixture','user',1,1,'{}'),
+        ('msg_latest','ses_fixture','user',${latest},2,'{}'),
+        ('msg_latest','ses_other','user',999,2,'{}');
+    `);
+    const put = db.prepare(
+      "INSERT INTO session_message VALUES (?,'ses_fixture','assistant',?,?,?)",
+    );
+    for (let seq = 2; seq <= SCAN_ROWS + 2; seq++) {
+      put.run(
+        `msg_${seq}`,
+        seq,
+        seq,
+        JSON.stringify({
+          time: { created: seq, completed: seq + 1 },
+        }),
+      );
+    }
+    db.exec(`
+      INSERT INTO session_part VALUES
+        ('msg_2','ses_fixture',0,'tool','ask',
+         '{"id":"ask","name":"question","time":{"created":2}}');
+    `);
+    await Deno.writeTextFile(
+      serviceFile,
+      JSON.stringify({
+        url: `http://127.0.0.1:${server.addr.port}`,
+        version: "2.2.6",
+        pid: 42,
+      }),
+    );
+
+    assertEquals(await read("transcript.position", { sessionID: sid }), {
+      native: true,
+      seq: latest,
+    });
+    assertEquals(
+      await read("transcript.position", { sessionID: sid, messageID: "msg_2" }),
+      { native: true, seq: 2 },
+    );
+    assertEquals(
+      await read("transcript.head", { sessionID: sid, cutoff: "msg_latest" }),
+      {
+        native: true,
+        head: { id: `msg_${SCAN_ROWS + 2}`, seq: SCAN_ROWS + 2 },
+      },
+    );
+    let yields = 0;
+    onYield = () => yields++;
+    const value = await read("transcript.facts", request) as {
+      native: boolean;
+      facts: TranscriptFacts;
+    };
+    assert(value.native && value.facts.source.startsWith("sql:"));
+    assertEquals(value.facts.contexts.msg_latest.model, live);
+    assertEquals(value.facts.contexts.msg_latest.order, latest);
+    assertEquals(value.facts.questionSteps?.length, SCAN_ROWS + 1);
+    assertEquals(value.facts.questionSteps?.[0].questions[0].callID, "ask");
+    assertEquals(yields, 1);
+
+    const explicit = await read("transcript.facts", {
+      input: {
+        ...input,
+        messages: ["msg_latest"],
+        live: { model: { providerID: "explicit", id: "override" } },
+      },
+      raw,
+    }) as { facts: TranscriptFacts };
+    assertEquals(explicit.facts.contexts.msg_latest.model, {
+      providerID: "explicit",
+      id: "override",
+    });
+    assertEquals(
+      await read("transcript.facts", {
+        input,
+        raw: { ...raw, location: { directory: "/other" } },
+      }),
+      { native: false },
+    );
+    assertEquals(
+      await read("transcript.facts", {
+        input: { sessionID: sid, messages: ["msg_missing"] },
+        raw,
+      }),
+      { native: false },
+    );
+
+    const cancel = new AbortController();
+    onYield = () => cancel.abort();
+    await assertRejects(
+      () => read("transcript.facts", request, cancel.signal),
+      DOMException,
+      "aborted",
+    );
+    // A canceled read leaves the persistent source usable.
+    assertEquals(await read("transcript.position", { sessionID: sid }), {
+      native: true,
+      seq: latest,
+    });
+    db.exec("ALTER TABLE session_part RENAME TO unavailable_part");
+    assertEquals(await read("transcript.facts", request), { native: false });
+    db.exec("ALTER TABLE unavailable_part RENAME TO session_part");
+    onYield = () => {
+      Deno.renameSync(path, `${path}.retired`);
+      fixture(path).close();
+    };
+    await assertRejects(
+      () => read("transcript.facts", request),
+      Error,
+      "V2 native database was replaced",
+    );
+    assertEquals(unexpected, []);
+  } finally {
+    digest.close();
+    db.close();
+    await server.shutdown();
+  }
+});
+
+Deno.test("foreground transcript context uses the exact mapped session and native cutoff order", async function mappedTranscriptFacts() {
+  const root = await Deno.makeTempDir();
+  const path = `${root}/native.db`;
+  const db = fixture(path);
+  try {
+    db.exec(`
+      CREATE TABLE session_v2(id TEXT,project_id TEXT,directory TEXT);
+      INSERT INTO session_v2 VALUES ('ses_fixture','project','/fixture');
+      INSERT INTO session_message VALUES
+        ('msg_user','ses_fixture','user',12,1,'{}'),
+        ('msg_reply','ses_fixture','assistant',21,2,'{}'),
+        ('msg_reverted','ses_fixture','user',27,3,'{}'),
+        ('msg_other','ses_other','user',99,4,'{}');
+    `);
+    const raw = {
+      id: "ses_fixture",
+      projectID: "project",
+      location: { directory: "/fixture" },
+    } as NativeSession;
+    const messages = new Messages(() =>
+      ({
+        service: { endpoint: { url: "http://fixture" }, pid: 1 },
+        signal: new AbortController().signal,
+        read() {
+          throw new Error("A proven scalar read must not scan body pages");
+        },
+      }) as unknown as V2Client
+    );
+    const leases: string[] = [];
+    const facts = await readNativeTranscriptFacts(
+      {
+        path: "/native/service.db",
+        files: {
+          local(input) {
+            assertEquals(input.path, "/native/service.db");
+            return Promise.resolve({ path });
+          },
+          shared() {
+            throw new Error("Unexpected shared lookup");
+          },
+        },
+        admission: {
+          acquire({ lane }) {
+            leases.push(lane);
+            return Promise.resolve({
+              release() {
+                leases.push("released");
+              },
+            });
+          },
+        },
+      },
+      messages,
+      {
+        sessionID: sid,
+        messages: ["msg_reply"],
+        cutoff: "msg_reverted",
+      },
+      new AbortController().signal,
+      "foreground",
+      raw,
+    );
+    assert(facts.source.startsWith("sql:"));
+    assertEquals(facts.contexts.msg_reply.order, 21);
+    assertEquals(facts.contexts.msg_reply.replyTo, "msg_user");
+    assertEquals(facts.cutoffOrder, 27);
+    assertEquals(leases, ["foreground", "released", "foreground", "released"]);
+  } finally {
+    db.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
 for (const withInbox of [false, true]) {
   Deno.test(`failed selection anchors historical pending input despite later delivery and cancellation: inbox=${withInbox}`, () => {
     const db = fixture();
@@ -333,5 +606,224 @@ Deno.test("V2 helper summaries aggregate split and inline calls without acquirin
     assertEquals(unavailable.helperAggregates(sid, ["msg_owner"]), undefined);
   } finally {
     db.close();
+  }
+});
+
+Deno.test("V2 SQL facts prefer actual assistant turn model/agent over older switch rows", () => {
+  const db = fixture();
+  try {
+    const put = db.prepare(
+      "INSERT INTO session_message VALUES (?,'ses_fixture',?,?,1,?)",
+    );
+    // Dec 13 historical switch rows before the actual turn ran.
+    put.run(
+      "msg_sw_agent",
+      "agent-switched",
+      1,
+      JSON.stringify({ agent: "plan" }),
+    );
+    put.run(
+      "msg_sw_model",
+      "model-switched",
+      2,
+      JSON.stringify({
+        model: { providerID: "google", id: "gemini-4-neon", variant: "high" },
+      }),
+    );
+    // Dec 16 turn that actually ran with a different model and agent.
+    put.run("msg_user_actual", "user", 10, JSON.stringify({ text: "hello" }));
+    put.run(
+      "msg_asst_actual",
+      "assistant",
+      11,
+      JSON.stringify({
+        agent: "build",
+        model: {
+          providerID: "openrouter",
+          id: "~google/gemini-neon-latest",
+        },
+      }),
+    );
+    const reads = new TranscriptReads(
+      new Messages(() => {
+        throw new Error("API must not be read");
+      }),
+      () => db,
+    );
+    const facts = reads.sqlFacts({
+      sessionID: sid,
+      messages: ["msg_user_actual", "msg_asst_actual"],
+    })!;
+    assertEquals(facts.contexts.msg_user_actual.agent, "build");
+    assertEquals(facts.contexts.msg_user_actual.model, {
+      providerID: "openrouter",
+      id: "~google/gemini-neon-latest",
+      variant: undefined,
+    });
+    assertEquals(facts.metadata.prompt, {
+      id: "msg_user_actual",
+      agent: "build",
+      model: {
+        provider: "openrouter",
+        model: "~google/gemini-neon-latest",
+      },
+      variant: undefined,
+    });
+
+    // A switch AFTER the latest assistant turn becomes the next-prompt selection
+    // while the completed user turn keeps the model it actually ran with.
+    put.run(
+      "msg_sw_post",
+      "model-switched",
+      12,
+      JSON.stringify({
+        model: { providerID: "anthropic", id: "claude-4", variant: "low" },
+      }),
+    );
+    const afterSwitch = reads.sqlFacts({
+      sessionID: sid,
+      messages: ["msg_user_actual"],
+    })!;
+    assertEquals(afterSwitch.contexts.msg_user_actual.model, {
+      providerID: "openrouter",
+      id: "~google/gemini-neon-latest",
+      variant: undefined,
+    });
+    assertEquals(afterSwitch.metadata.prompt, {
+      id: "msg_user_actual",
+      agent: "build",
+      model: { provider: "anthropic", model: "claude-4" },
+      variant: "low",
+    });
+
+    // A pending user turn with no assistant yet falls back to the prior switch row.
+    put.run("msg_user_pending", "user", 13, JSON.stringify({ text: "next" }));
+    const pending = reads.sqlFacts({
+      sessionID: sid,
+      messages: ["msg_user_pending"],
+    })!;
+    assertEquals(pending.contexts.msg_user_pending.agent, "plan");
+    assertEquals(pending.contexts.msg_user_pending.model, {
+      providerID: "anthropic",
+      id: "claude-4",
+      variant: "low",
+    });
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("2.345: an unanswered prompt after a committed revert runs with the live session model", async () => {
+  const root = await Deno.makeTempDir();
+  const path = `${root}/native.db`;
+  const db = fixture(path);
+  try {
+    db.exec(`
+      CREATE TABLE session_v2(id TEXT,project_id TEXT,directory TEXT);
+      INSERT INTO session_v2 VALUES ('ses_fixture','project','/fixture');
+    `);
+    const put = db.prepare(
+      "INSERT INTO session_message VALUES (?,'ses_fixture',?,?,1,?)",
+    );
+    // The only switch row a revert left behind: the original Opus choice.
+    put.run(
+      "msg_sw_opus",
+      "model-switched",
+      1,
+      JSON.stringify({ model: { providerID: "claude-agent", id: "opus" } }),
+    );
+    put.run("msg_user_old", "user", 2, JSON.stringify({ text: "earlier" }));
+    put.run(
+      "msg_asst_old",
+      "assistant",
+      3,
+      JSON.stringify({
+        agent: "build",
+        model: { providerID: "opencode", id: "gemini-4-neon" },
+      }),
+    );
+    // The Neon switch that preceded this prompt was deleted with the reverted
+    // tail; the prompt has no reply yet.
+    put.run("msg_user_new", "user", 9, JSON.stringify({ text: "after" }));
+    const neon = {
+      providerID: "openrouter",
+      id: "~google/gemini-neon-latest",
+      variant: "default",
+    };
+    const raw = {
+      id: "ses_fixture",
+      projectID: "project",
+      location: { directory: "/fixture" },
+      model: neon,
+    } as NativeSession;
+    const messages = new Messages(() =>
+      ({
+        service: { endpoint: { url: "http://fixture" }, pid: 1 },
+        signal: new AbortController().signal,
+        read() {
+          throw new Error("A proven scalar read must not scan body pages");
+        },
+      }) as unknown as V2Client
+    );
+    const source = {
+      path: "/native/service.db",
+      files: {
+        local: () => Promise.resolve({ path }),
+        shared() {
+          throw new Error("Unexpected shared lookup");
+        },
+      },
+      admission: {
+        acquire: () => Promise.resolve({ release() {} }),
+      },
+    } as Parameters<typeof readNativeTranscriptFacts>[0];
+    const read = (session: NativeSession) =>
+      readNativeTranscriptFacts(
+        source,
+        messages,
+        { sessionID: sid, messages: ["msg_user_new"] },
+        new AbortController().signal,
+        "foreground",
+        session,
+      );
+    const facts = await read(raw);
+    assert(facts.source.startsWith("sql:"));
+    assertEquals(facts.contexts.msg_user_new.model, neon);
+    assertEquals(facts.metadata.prompt?.model, {
+      provider: "openrouter",
+      model: "~google/gemini-neon-latest",
+    });
+    // A staged rewind keeps history's selection at its cutoff.
+    const staged = await read({
+      ...raw,
+      revert: { messageID: "msg_user_old" },
+    } as NativeSession);
+    assertEquals(staged.contexts.msg_user_new.model, {
+      providerID: "claude-agent",
+      id: "opus",
+      variant: undefined,
+    });
+    // Once the reply exists, the turn's actual selection speaks.
+    put.run(
+      "msg_asst_new",
+      "assistant",
+      10,
+      JSON.stringify({
+        agent: "build",
+        model: { providerID: "openrouter", id: "~google/gemini-neon-latest" },
+      }),
+    );
+    const answered = await read({
+      ...raw,
+      model: { providerID: "claude-agent", id: "opus" },
+    } as NativeSession);
+    assertEquals(answered.contexts.msg_user_new.model, {
+      providerID: "openrouter",
+      id: "~google/gemini-neon-latest",
+      variant: undefined,
+    });
+  } finally {
+    db.close();
+    await Deno.remove(root, { recursive: true });
   }
 });

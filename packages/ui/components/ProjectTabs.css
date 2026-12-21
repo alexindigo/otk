@@ -12,60 +12,36 @@
 .otk-tab-open,
 .otk-breadcrumb-row,
 .otk-task-crumbs,
-.otk-session-crumb,
 .otk-context-meter {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   min-width: 0;
 }
 .otk-task-strip {
   height: var(--chrome-header-height);
-  padding: 0 12px 0 16px;
+  padding: 0 var(--space-3) 0 var(--space-4);
   gap: var(--chrome-gap);
-}
-.otk-project-tabs[data-reserve-trailing=true] .otk-task-strip {
-  padding-right: var(--corner-zone);
-}
-.otk-tabs-project {
-  flex: 0 1 auto;
-  max-width: 25%;
-  font-weight: 600;
-  margin-right: 8px;
 }
 .otk-task-list {
   flex: 1 1 0;
   height: 100%;
   gap: var(--chrome-gap);
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
-}
-.otk-task-list:hover,
-.otk-task-list:focus-within {
-  scrollbar-color: var(--otk-fg-3) transparent;
 }
 .otk-tab {
   flex: 1 1 0;
-  min-width: 90px;
+  min-inline-size: min(var(--row-title-min), 100%);
+  max-inline-size: 100%;
   gap: 0;
   border-radius: var(--radius-row);
 }
 .otk-tab-open {
   width: 100%;
-  --selection-padding: 0 var(--chrome-inset) 0 0;
+  --selection-padding: 0 var(--space-2) 0 0;
   height: var(--control-size);
   max-width: 100%;
   padding: 0;
   text-align: left;
-}
-.otk-tab[data-kind=phantom] .otk-tab-open:not(.is-selected) {
-  color: var(--otk-fg-3);
-  font-style: italic;
-}
-.otk-preview-label {
-  font-size: var(--text-meta);
-  color: var(--otk-fg-3);
-  font-style: normal;
 }
 .otk-topbar-end {
   margin-left: auto;
@@ -73,7 +49,10 @@
 }
 .otk-breadcrumb-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  /* The trail's intrinsic contribution is resolved before the flexible meter
+     track. Meter width can never take space away from navigation. */
+  grid-template-columns: auto minmax(0, max-content) minmax(0, 1fr);
+  container: otk-session-header / inline-size;
   min-height: var(--row-compact);
   padding: 0 var(--lane-gutter);
   color: var(--otk-fg-3);
@@ -81,117 +60,88 @@
 }
 .otk-task-crumbs {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 4px;
+  grid-column: 2;
+  grid-template-columns: minmax(0, 1fr);
 }
-.otk-crumb-link {
+.otk-crumb-primary:empty {
+  display: none;
+}
+.otk-crumb-primary:empty + .otk-task-crumbs {
+  grid-column: 1 / 3;
+}
+.otk-crumb-add {
   display: inline-flex;
   align-items: center;
-  min-width: 0;
-  gap: 4px;
-}
-.otk-crumb-separator {
-  display: flex;
+  gap: var(--space-1);
   color: var(--otk-fg-3);
-}
-.otk-crumb-chevron {
-  width: var(--icon-compact);
-  height: var(--icon-compact);
-}
-.otk-session-crumb {
-  --selection-padding: 0 var(--chrome-inset) 0 0;
-  padding: 0;
-  gap: 0;
-  color: var(--otk-fg-3);
-  min-width: 0;
-}
-.otk-crumb-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
-}
-.otk-new-session {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--otk-fg-3);
+  padding-inline: var(--space-2);
+  min-block-size: var(--row-compact);
 }
 .otk-context-meter {
   color: var(--otk-fg-3);
   font-variant-numeric: tabular-nums;
   font-size: var(--text-meta);
   margin-left: auto;
-  gap: 12px;
+  gap: var(--space-3);
+  white-space: nowrap;
 }
-.otk-open-session-title {
-  display: flex;
-  align-items: center;
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 30%;
-  height: var(--control-size);
-  padding: 0 var(--chrome-inset);
-  font-weight: 600;
+.otk-context-fit {
+  grid-column: 3;
+  justify-self: end;
+  --meta-row-gap: var(--space-2);
 }
-.otk-context-bar {
-  display: flex;
-  flex: none;
-  width: 44px;
-  height: 3px;
-  background: var(--otk-border);
-  border-radius: 3px;
-  overflow: hidden;
+/* On the narrow Discovered view give navigation the entire row. */
+@container otk-session-header (inline-size < 32em) {
+  .otk-breadcrumb-row[data-trail-kind=discovered] > .otk-task-crumbs {
+    grid-column-end: -1;
+  }
+  .otk-breadcrumb-row[data-trail-kind=discovered] > .otk-context-fit {
+    display: none;
+  }
 }
-.otk-context-bar > span {
-  height: 100%;
-  background: var(--otk-fg-3);
-}
-.otk-tab-open.is-editing,
-.otk-session-crumb.is-editing {
+.otk-tab-open.is-editing {
   height: auto;
   min-height: var(--control-size);
   font-weight: 500;
 }
-.otk-tab-open.is-editing .otk-control-label,
-.otk-session-crumb.is-editing .otk-crumb-title {
+.otk-tab-open.is-editing .otk-control-label {
   overflow: visible;
 }
-.otk-session-crumb.is-deleted .otk-crumb-title,
 .otk-tab-open.is-deleted .otk-control-label {
   color: var(--deleted-fg);
   text-decoration: line-through;
 }
-.otk-crumb-link,
-.otk-session-crumb {
-  max-width: 100%;
-}
-.otk-session-crumb {
-  flex-shrink: 1;
-  height: var(--control-size);
-}
-.otk-crumb-measure {
-  display: flex;
-  gap: 4px;
-  align-items: center;
-}
-.otk-crumb-measure-content {
-  height: var(--control-size);
-}
-.otk-session-crumb.is-editing {
-  height: var(--row-compact);
-}
 .otk-crumb-feedback {
   padding-inline: var(--lane-gutter);
 }
-.otk-session-crumb[data-crumb-kind="ancestor"] .otk-crumb-title,
-.otk-folded-crumbs [data-crumb-kind="ancestor"] .otk-crumb-title {
-  text-decoration: underline;
-  text-underline-offset: 0.15em;
-}
 .otk-session-selection {
-  gap: 0;
-  padding-inline-end: var(--chrome-inset);
+  gap: var(--space-1);
 }
-.otk-tab-open .otk-control-label {
-  flex: 1;
+.otk-tab-text {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+.otk-tab-count {
+  flex: none;
+}
+.otk-task-crumbs:has(.otk-discovered-crumb) {
+  grid-template-columns: max-content auto minmax(0, 1fr);
+}
+.otk-discovered-crumb {
+  white-space: nowrap;
+  color: inherit;
+  line-height: var(--row-compact);
+}
+.otk-discovered-crumb.is-current {
+  color: var(--otk-fg);
+}
+.otk-task-crumbs > svg,
+.otk-crumb-add > svg {
+  inline-size: var(--icon-compact);
+  block-size: var(--icon-compact);
+  flex: none;
 }

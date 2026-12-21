@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { expect, test } from "../../fixtures/evidence.ts";
 import { openSession } from "../../fixtures/wire.ts";
+import { send } from "../../pages/primary-action.ts";
 import {
   chips,
   holdUploads,
@@ -24,7 +25,9 @@ test(
       name: "Edit prompt",
       exact: true,
     });
-    await expect(action).toHaveAttribute("title", "Edit prompt");
+    await expect(action).toHaveAccessibleDescription(
+      "Prompt editor - open a larger editor for this draft.",
+    );
     await expect(action).toHaveClass(/otk-icon-button/);
     await expect(action).toHaveText("");
     await expect(action.locator("svg")).toHaveAttribute("aria-hidden", "true");
@@ -32,8 +35,8 @@ test(
     await expect.poll(() =>
       action.boundingBox().then((r) => r && [r.width, r.height])
     ).toEqual([28, 28]);
-    await expect(page.locator(".otk-send-button")).toBeVisible();
-    await expect(page.locator(".otk-send-button")).toBeDisabled();
+    await expect(send(page)).toBeVisible();
+    await expect(send(page)).toBeDisabled();
     await page.evaluate(() =>
       (globalThis as unknown as Window).composerReads[0].complete()
     );
@@ -47,7 +50,7 @@ test(
     await page.evaluate(() => document.fonts.ready);
     await expect.poll(() =>
       page.evaluate(() => {
-        const d = document.querySelector(".otk-dialog")!
+        const d = document.querySelector(".otk-dialog .otk-surface.is-dialog")!
             .getBoundingClientRect(),
           t = document.querySelector(".otk-editor textarea")!
             .getBoundingClientRect(),

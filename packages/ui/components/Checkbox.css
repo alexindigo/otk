@@ -1,0 +1,39 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-checkbox {
+  display: inline-grid;
+  flex: none;
+  inline-size: 1lh;
+  block-size: 1lh;
+}
+.otk-checkbox > * {
+  grid-area: 1 / 1;
+}
+.otk-checkbox-mark-slot {
+  display: inline-grid;
+  place-items: center;
+  inline-size: 1lh;
+  block-size: 1lh;
+}
+.otk-checkbox .otk-checkbox-mark {
+  inline-size: calc(1lh * 2 / 3);
+  block-size: calc(1lh * 2 / 3);
+}
+.otk-checkbox.is-checked .otk-checkbox-mark-slot {
+  color: var(--otk-accent);
+}
+.otk-checkbox.is-checked .otk-checkbox-mark > rect {
+  fill: currentColor;
+}
+.otk-checkbox-mark .otk-checkbox-dot {
+  fill: var(--otk-cta-label);
+}
+.otk-checkbox-input {
+  appearance: none;
+  inline-size: 100%;
+  block-size: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}

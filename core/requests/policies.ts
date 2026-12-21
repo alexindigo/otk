@@ -1,16 +1,42 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { parseJson } from "@otk/json";
 import type { ReceiptData, RequestReceipts } from "@otk/protocol";
-import type { RequestRecord, StoreWrite } from "@otk/store";
+import { type RequestRecord, Requests, type StoreWrite } from "@otk/store";
 import type { RpcContext } from "../ws/registry.ts";
 import type { RpcExecutionPolicy } from "./types.ts";
 import type { OperationContext } from "@otk/protocol";
+import { ExecutionFailure } from "./failures.ts";
+
+/** An unconfirmed intent cannot borrow a later intent's mutable evidence. */
+export function assertUncontestedRecovery(
+  ctx: RpcContext,
+  record: RequestRecord,
+): void {
+  const superseded = ctx.receiptSuperseded?.(record) ??
+    new Requests(ctx.directStore()).superseded(record);
+  if (superseded) {
+    throw new ExecutionFailure({
+      code: "request.superseded",
+      retry: "none",
+      facts: {
+        outcome: "unknown",
+        reason:
+          "A newer change superseded this action before its outcome could be confirmed.",
+      },
+    });
+  }
+}
 
 type Scope<P> = RpcExecutionPolicy<P, never>["scope"];
 
 /** Read results are always reacquired from their owner, never persisted. */
-export function readExecution<P, R>(scope: Scope<P>): RpcExecutionPolicy<P, R> {
+export function readExecution<P, R>(
+  scope: Scope<P>,
+  foreground?: true,
+): RpcExecutionPolicy<P, R> {
   return {
     kind: "read",
+    ...(foreground ? { foreground } : {}),
     scope,
     receipt: () => undefined,
     recover: () => Promise.resolve({ state: "reload" }),
@@ -40,7 +66,7 @@ export function metadataReceipt<K extends keyof RequestReceipts>(
       if (record.receipt_kind !== kind || record.receipt_json === null) {
         throw new Error("Missing metadata completion receipt");
       }
-      return parse(JSON.parse(record.receipt_json));
+      return parse(parseJson(record.receipt_json));
     },
   };
 }
@@ -88,8 +114,12 @@ export async function nativeEffect<R>(
   ctx: RpcContext,
   run: (operation?: OperationContext) => Promise<R>,
   receipt: MetadataReceipt<R>,
+  owner: "adapter" | "external" = "adapter",
 ): Promise<R> {
-  await ctx.execution?.beforeEffect();
+  const execution = ctx.execution;
+  await (owner === "external" && execution?.beforeExternalEffect
+    ? execution.beforeExternalEffect()
+    : execution?.beforeEffect());
   // Native invocation includes directory/attachment preparation and final reads,
   // not only the HTTP exchange that an adapter may also explicitly yield.
   const pending = run(ctx.execution);
@@ -157,5 +187,5 @@ export function localWrite<R>(
 ): R {
   return ctx.execution
     ? ctx.execution.local(run, receipt.encode)
-    : ctx.store.write(run);
+    : ctx.directStore().write(run);
 }

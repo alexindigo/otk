@@ -1,21 +1,33 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { assertEquals } from "@std/assert";
-import { Transcript } from "../transcript.ts";
 import { cfg } from "../../../tests/support/config.ts";
+import { test } from "../../../tests/support/resources.ts";
+import { hostedTranscript } from "./hosted-transcript-fixture.ts";
 
-Deno.test("V2 unfinished text and reasoning precede their first viewer without body reads", async () => {
+test("V2 unfinished text and reasoning precede their first viewer without body reads", async function firstViewer() {
   const id = "opcv2-ses_unviewed", messageID = "msg_unviewed";
-  const transcript = new Transcript({
-    client() {
-      throw new Error("Unviewed native events must perform no body reads");
+  const publication = testPublication(cfg().messages);
+  const reads: string[] = [];
+  const { host: { core, native: { transcript } } } = await hostedTranscript(
+    function read(path) {
+      if (path.startsWith("/api/session/ses_unviewed/message")) {
+        reads.push(path);
+      }
+      return undefined;
     },
-    policy: cfg().messages,
-    content() {
-      throw new Error("Unviewed native source must not publish content");
+    {
+      content() {
+        assertEquals(
+          publication.subscribed(id),
+          true,
+          "Unviewed source must not publish content",
+        );
+      },
     },
-    diagnostic() {},
-    invalidated() {},
-  });
+    cfg().messages,
+    publication,
+  );
   try {
     for (const kind of ["text", "reasoning"] as const) {
       const data = {
@@ -28,22 +40,16 @@ Deno.test("V2 unfinished text and reasoning precede their first viewer without b
         type: `session.${kind}.delta`,
         data: { ...data, delta: `Unviewed ${kind}` },
       });
-      const snapshot = transcript.buffers.snapshot(
+      const source = publication.source(
         `${messageID}:${kind}:0`,
         id,
         messageID,
       );
-      assertEquals(
-        snapshot?.part.stream?.sourceLength,
-        `Unviewed ${kind}`.length,
-      );
-      assertEquals(
-        JSON.stringify(snapshot?.part.blocks).includes(`Unviewed ${kind}`),
-        true,
-      );
+      assertEquals(source, `Unviewed ${kind}`);
     }
-    transcript.subscriptions(id, 1);
-    const projected = transcript.buffers.overlay({
+    core.subscriptions(id, 1);
+    publication.checkpoint(id);
+    const projected = publication.overlay({
       id: messageID,
       sessionID: id,
       role: "assistant",
@@ -61,12 +67,12 @@ Deno.test("V2 unfinished text and reasoning precede their first viewer without b
       parts: [],
     });
     assertEquals(projected.parts.length, 2);
-    assertEquals(JSON.stringify(projected).includes("Unviewed text"), true);
+    assertEquals(JSON.stringify(projected).includes("Unviewed text"), false);
     assertEquals(
       JSON.stringify(projected).includes("Unviewed reasoning"),
       true,
     );
-    transcript.subscriptions(id, 0);
+    core.subscriptions(id, 0);
     await transcript.event({
       type: "session.text.ended",
       data: {
@@ -76,32 +82,36 @@ Deno.test("V2 unfinished text and reasoning precede their first viewer without b
         text: "Unviewed text",
       },
     });
-    assertEquals(transcript.buffers.size, 1);
+    assertEquals(publication.size, 1);
     await transcript.event({
       type: "session.step.ended",
       data: { sessionID: "ses_unviewed", assistantMessageID: messageID },
     });
-    assertEquals(transcript.buffers.size, 0);
+    assertEquals(publication.size, 0);
   } finally {
-    await transcript.stop();
+    assertEquals(reads, []);
   }
 });
 
-Deno.test("V2 acquired live source survives viewer replacement without acquiring unviewed bodies", async () => {
+test("V2 acquired live source survives viewer replacement without acquiring unviewed bodies", async function replaceViewer() {
   const id = "opcv2-ses_retained",
     message = "msg_retained",
     part = `${message}:text:0`;
-  const transcript = new Transcript({
-    client() {
-      throw new Error("No background native reads");
+  const publication = testPublication(cfg().messages);
+  const reads: string[] = [];
+  const { host: { core, native: { transcript } } } = await hostedTranscript(
+    function read(path) {
+      if (path.startsWith("/api/session/ses_retained/message")) {
+        reads.push(path);
+      }
+      return undefined;
     },
-    policy: cfg().messages,
-    content() {},
-    diagnostic() {},
-    invalidated() {},
-  });
+    {},
+    cfg().messages,
+    publication,
+  );
   try {
-    transcript.subscriptions(id, 1);
+    core.subscriptions(id, 1);
     await transcript.event({
       type: "session.step.started",
       data: {
@@ -128,7 +138,7 @@ Deno.test("V2 acquired live source survives viewer replacement without acquiring
         delta: "prefix ",
       },
     });
-    transcript.subscriptions(id, 0);
+    core.subscriptions(id, 0);
     await transcript.event({
       type: "session.text.delta",
       data: {
@@ -138,18 +148,10 @@ Deno.test("V2 acquired live source survives viewer replacement without acquiring
         delta: "suffix",
       },
     });
-    transcript.subscriptions(id, 1);
-    assertEquals(
-      transcript.buffers.snapshot(part, id, message)?.part.stream?.sourceLength,
-      "prefix suffix".length,
-    );
-    assertEquals(
-      JSON.stringify(
-        transcript.buffers.snapshot(part, id, message)?.part.blocks,
-      ).includes("prefix suffix"),
-      true,
-    );
-    transcript.subscriptions(id, 0);
+    core.subscriptions(id, 1);
+    assertEquals(publication.source(part, id, message), "prefix suffix");
+    assertEquals(publication.part(id, message, part)?.blocks, []);
+    core.subscriptions(id, 0);
     await transcript.event({
       type: "session.text.ended",
       data: {
@@ -163,8 +165,8 @@ Deno.test("V2 acquired live source survives viewer replacement without acquiring
       type: "session.step.ended",
       data: { sessionID: "ses_retained", assistantMessageID: message },
     });
-    assertEquals(transcript.buffers.size, 0);
+    assertEquals(publication.size, 0);
   } finally {
-    await transcript.stop();
+    assertEquals(reads, []);
   }
 });

@@ -1,22 +1,46 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { isAssistantTerminal } from "@otk/protocol";
+import { useOptionalSessionPorts } from "../registries/session.tsx";
+import { scopedEntityFacts } from "../entity-facts.ts";
 import "./Message.css" with { type: "text" };
-import { agentColor } from "../theme/agent-color.ts";
-import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
-import { type MessagePresentation, messagePresentation } from "@otk/client";
-import WorkLog from "./WorkLog.tsx";
+import {
+  isReplyTurnSettled,
+  messageOutcomeAt,
+  messageTimeValue,
+  shouldCompactTurnSteps,
+  summarizeReplyCollapseFacts,
+  workFailureFeedback,
+} from "@otk/client";
+import FeedbackStatus from "./FeedbackStatus.tsx";
+import ReplyRunStatus from "./ReplyRunStatus.tsx";
+import { createMemo, type Element, For, onSettled, Show } from "solid-js";
+import {
+  type MessagePresentation,
+  messagePresentation,
+  type ReplyAgentSource,
+  replyAgentSummary,
+} from "@otk/client";
+import WorkStrip from "./WorkStrip.tsx";
+import { InlineWorkFailureGroup } from "./WorkFailureGroup.tsx";
+import ActionButton from "./ActionButton.tsx";
+import EntityPill from "./EntityPill.tsx";
+import ChromeMeta, { MetaItem } from "./ChromeMeta.tsx";
+import { metaTextString, metaTextToken } from "./meta-text.ts";
+import TimeValue from "./TimeValue.tsx";
 import { ContentWindow, type VirtualListControl } from "./VirtualList.tsx";
 import ResponseProgress from "./ResponseProgress.tsx";
 import TurnUsage from "./TurnUsage.tsx";
+import UsageTokenCount from "./UsageTokenCount.tsx";
 import type { TurnUsage as Usage } from "@otk/client";
 import type { UsageSummary } from "@otk/protocol";
 import {
   createMessageLayout,
   messageLayoutRole,
-  timingExplanation,
-  workingTime,
-} from "./work-log.ts";
-import MessageActions from "./MessageActions.tsx";
+  messagePartPresentation,
+  partGroupHasNext,
+} from "./message-layout.ts";
+import type { WorkRuns } from "./work-log.ts";
+import MessageFooter, { type FooterCompletion } from "./MessageFooter.tsx";
 import { contextTarget } from "./context-target.ts";
 import type {
   Message as OtkMessage,
@@ -25,80 +49,60 @@ import type {
 } from "@otk/protocol";
 import { useUiRegistries } from "../registries/context.tsx";
 import type { Preferences } from "@otk/protocol";
-import type { PartProps } from "../registries/renderers.ts";
+import PartsView from "./PartsView.tsx";
 import {
-  contentGeneration,
   ContentIdentityProvider,
   contentOwner,
   sourceRegion,
-  useContentIdentity,
 } from "../features/transcript-context.tsx";
-function PartView(
-  props: {
-    part: Part;
-    prefs: Preferences;
-    streaming: boolean;
-    directory?: string;
-    permissions: PermissionRequest[];
-    paneWidth?: number;
-    onOpenChild(id: string): void;
-    user: boolean;
-    pending?: boolean;
-    sourceID?: string;
-  },
-) {
-  const { parts } = useUiRegistries();
-  const identity = useContentIdentity();
-  return (
-    <Show when={parts.resolve(props.part)} keyed>
-      {(renderer) => {
-        const Component = renderer;
-        return (
-          <ContentIdentityProvider
-            value={{ ...identity, partID: props.part.id }}
-          >
-            <div
-              ref={sourceRegion(() => props.sourceID ?? identity.messageID!)}
-            >
-              <Component {...props} />
-            </div>
-          </ContentIdentityProvider>
-        );
-      }}
-    </Show>
-  );
-}
-/** A stable keyed component boundary preserves source nodes during part updates. */
-function PartsView(
-  props: Omit<PartProps, "part"> & {
-    parts: Part[];
-    sourceID?(part: Part): string;
-  },
-) {
-  const generation = contentGeneration();
-  return (
-    <ContentWindow
-      items={props.parts}
-      key={(part) => generation(part.id)}
-      label="Reply parts"
-      render={(part) => (
-        <PartView
-          part={part()}
-          prefs={props.prefs}
-          directory={props.directory}
-          permissions={props.permissions}
-          onOpenChild={props.onOpenChild}
-          user={props.user}
-          streaming={props.streaming}
-          pending={props.pending}
-          sourceID={props.sourceID?.(part())}
-        />
-      )}
-    />
-  );
-}
+import { replyCopyTarget, reportAction } from "../features/content-target.ts";
+import { bindReplyCopy } from "../features/reply-copy.ts";
+import { promptView as historyPromptView } from "@otk/client";
+import PromptBubble from "./PromptBubble.tsx";
+import { useCommandPorts } from "../keyboard/context.tsx";
+import { usePathSemantics } from "./PathProvider.tsx";
+import TurnPath, {
+  TurnPathChipStop,
+  TurnPathEmpty,
+  TurnPathRow,
+  TurnPathSkillStop,
+} from "./TurnPath.tsx";
+import { TurnPathStepFold } from "./TurnPathFold.tsx";
+import {
+  projectReplyTurnPath,
+  turnPathErrorStop,
+  type TurnPathSkill,
+  type TurnPathStop,
+} from "./turn-path.ts";
 export interface MessageControl {
   reveal(): void;
+  revealFooter(): Promise<void>;
+}
+function ReplyStart(props: {
+  source: ReplyAgentSource & {
+    timing?: import("@otk/protocol").TurnTiming;
+    outcomeTime?: import("@otk/protocol").OutcomeTime;
+  };
+  sessionID: string;
+}) {
+  const session = useOptionalSessionPorts();
+  return (
+    <span
+      class="otk-reply-start"
+      data-reply-source={props.source.messageID}
+    >
+      <EntityPill
+        label={props.source.agent}
+        facts={scopedEntityFacts(session, {
+          sessionID: props.sessionID,
+          turnID: props.source.turnID ?? props.source.messageID,
+          timing: props.source.timing,
+          outcomeTime: props.source.outcomeTime,
+          model: props.source.model,
+        })}
+      />
+    </span>
+  );
 }
 export default function Message(
   props: {
@@ -106,15 +110,32 @@ export default function Message(
     sessionTitle?: string;
     ownerID?: string;
     message: OtkMessage;
+    articleLabel?: string;
+    answerLabel?: string;
+    endContent?: Element;
+    turnTiming?: import("@otk/protocol").TurnTiming;
+    sourceTime?(messageID: string): number | undefined;
+    sourceOutcomeTime?(
+      messageID: string,
+    ): import("@otk/protocol").OutcomeTime | undefined;
     segments?: import("@otk/client").TranscriptReply["segments"];
+    runStatus?: import("@otk/protocol").RunStatus;
+    openRunWork?(): void;
     lastID?: string;
     pending?: boolean;
+    settledSteps?: boolean;
+    /** Level 2 already discloses this turn's steps. */
+    inSilentFold?: boolean;
+    send?: import("@otk/client").TranscriptReply["send"];
+    /** The session's Prompt Ledger projection, for this prompt's bubble. */
+    prompt?: Pick<import("@otk/client").PromptLedgerView, "view" | "run">;
     recovery?: "recovering" | "unavailable";
     onRetryRecovery?(): void;
     metadata?: import("@otk/protocol").AssistantMessage | null;
     usage?: Usage;
     summary?: import("@otk/protocol").Derived<UsageSummary>;
     openUsage?(): () => void;
+    completion?: FooterCompletion;
     usageError?(): import("@otk/client").FailureValue | undefined;
     prefs: Preferences;
     directory?: string;
@@ -124,31 +145,99 @@ export default function Message(
     queued: boolean;
     /** Saved presentation has no live-history mutation or usage actions. */
     readOnly?: boolean;
+    /** Render captured work with the existing part renderers, not a live panel. */
+    inlineWork?: boolean;
     presentation?: MessagePresentation;
     control?(control: MessageControl): (() => void) | void;
     copySource?(
       id: string,
       text: (part: Part) => string | undefined,
-    ): Promise<string>;
+    ): Promise<void> | undefined;
+    residentCopySource?(
+      id: string,
+      text: (part: Part) => string | undefined,
+    ): string | undefined;
     copyIncomplete?: boolean;
     /** The transcript's one in-flow progress for an active native record. */
     activeRecord?: boolean;
+    /** Whether the continuous turn-path spine links into this row from above/below. */
+    connectAbove?: boolean;
+    connectBelow?: boolean;
+    work?: {
+      runs: WorkRuns;
+      shown: boolean;
+      action(run?: string): import("@otk/client").ActionControl;
+      onFeedback: NonNullable<Parameters<typeof WorkStrip>[0]["onFeedback"]>;
+    };
   },
 ): import("solid-js").Element {
   const { parts } = useUiRegistries();
+  const { commands } = useCommandPorts();
+  const pathSemantics = usePathSemantics();
   const layout = createMessageLayout();
   const sourceID = (part: Part) => layout.source(part.id) ?? props.message.id;
+  const partFailure = (part: Part) => {
+    if (props.work) return props.work.runs.failureOf(part.id);
+    framing();
+    return layout.failure(part.id);
+  };
+  const recordTime = (part: Part) => {
+    const record = partFailure(part)?.facts?.record;
+    if (record) {
+      return props.sourceTime?.(record.messageID) ??
+        (props.message.role === "context" &&
+            props.message.id === record.messageID
+          ? props.message.time.created
+          : undefined);
+    }
+    return props.message.role === "context"
+      ? props.sourceTime?.(sourceID(part)) ??
+        (sourceID(part) === props.message.id
+          ? props.message.time.created
+          : undefined)
+      : undefined;
+  };
+  const segments = () =>
+    props.segments ??
+      [{
+        messageID: props.message.id,
+        parts: props.message.parts,
+        ...(props.message.role === "assistant"
+          ? {
+            agent: props.message.agent,
+            turnID: props.message.replyTo ?? props.message.id,
+            model: props.message.model,
+            time: props.message.time,
+          }
+          : {}),
+      }];
   const framing = createMemo(() =>
     layout.update(
       props.ownerID ?? props.message.id,
       messageLayoutRole(props.message),
-      props.segments ??
-        [{ messageID: props.message.id, parts: props.message.parts }],
-      JSON.stringify(props.prefs),
-      (part) => parts.presentation(part, props.prefs),
+      segments(),
+      JSON.stringify([props.prefs, props.runStatus]),
+      (part) =>
+        messagePartPresentation(
+          part,
+          parts.presentation(part, props.prefs),
+          props.runStatus,
+        ),
+      props.inlineWork,
     )
   );
   const frames = () => framing().frames;
+  const failureTime = (part: Part) => {
+    const id = partFailure(part)?.facts?.record?.messageID ??
+      sourceID(part);
+    const time = props.sourceOutcomeTime?.(id) ??
+      (id === props.message.id && props.message.role !== "user"
+        ? props.message.outcomeTime
+        : undefined);
+    return time?.state === "known" && time.at !== outcomeAt()
+      ? time.at
+      : undefined;
+  };
   const userBubble = () => framing().userBubble;
   const prompt = () => framing().prompt;
   const identity = () => ({
@@ -160,17 +249,33 @@ export default function Message(
     directory: props.directory,
   });
   let footerControl: VirtualListControl | undefined;
+  const revealFooter = async () => {
+    await footerControl?.reveal("footer", { align: "nearest", intent: "user" });
+  };
   let usageControl: { open(): void } | undefined;
+  const replySource = (source: () => ReplyAgentSource) => (
+    <ReplyStart
+      source={{
+        ...source(),
+        timing: presentation().time?.timing,
+        outcomeTime: presentation().time?.outcome,
+      }}
+      sessionID={props.message.sessionID}
+    />
+  );
   contentOwner(identity, {
     get usage() {
       return props.openUsage
         ? async () => {
-          await footerControl?.reveal("footer", { align: "nearest" });
+          await revealFooter();
           usageControl?.open();
         }
         : undefined;
     },
   });
+  const assistant = () =>
+    props.metadata === null ? undefined : props.metadata ??
+      (props.message.role === "assistant" ? props.message : undefined);
   const text = () =>
     (assistant()?.parts ?? props.message.parts).map((part) =>
       parts.presentation(part, props.prefs).text
@@ -182,65 +287,219 @@ export default function Message(
       reveal() {
         (prompt() && bubble ? bubble : article).focus({ preventScroll: true });
       },
+      revealFooter,
     })
   );
-  const [revealed, setRevealed] = createSignal(false);
-  const target = () => ({
-    ...identity(),
-    source: framing().copyable || props.copyIncomplete
-      ? () =>
-        props.copySource
-          ? props.copySource(
-            props.message.id,
-            (part) => parts.presentation(part, props.prefs).text,
-          )
-          : text()
-      : undefined,
-    lastID: props.lastID ?? props.message.id,
-    completed: isAssistantTerminal(props.message),
-    queued: props.queued,
-  });
-  const assistant = () =>
-    props.metadata === null ? undefined : props.metadata ??
-      (props.message.role === "assistant" ? props.message : undefined);
-  const presentation = () =>
-    props.presentation ??
-      messagePresentation(
+  const projectText = (part: Part) =>
+    parts.presentation(part, props.prefs).text;
+  const copySource = createMemo(() =>
+    props.residentCopySource
+      ? props.residentCopySource(props.message.id, projectText)
+      : text()
+  );
+  const copy = bindReplyCopy(
+    copySource,
+    () =>
+      props.readOnly || prompt()
+        ? undefined
+        : props.copySource?.(props.message.id, projectText),
+  );
+  // A prompt's one view, whatever its kind: the ledger's record, else its
+  // history (D116).
+  const promptBubble = () => {
+    if (!prompt()) return;
+    const owned = props.prompt?.view(props.message.id, text());
+    if (owned) return owned;
+    return historyPromptView({
+      text: text(),
+      nativePending: props.message.role === "user" &&
+        (!!props.message.inbox || props.queued),
+    });
+  };
+  const runPrompt = (key: import("@otk/client").PromptActionKey) =>
+    props.prompt?.run(props.message.id, key);
+  const target = () => {
+    const view = promptBubble();
+    if (view) {
+      // Copy uses the prompt's own text in every state, never a history read.
+      return {
+        ...identity(),
+        text: text(),
+        prompt: view.actions,
+        lastID: props.lastID ?? props.message.id,
+        completed: false,
+        queued: !view.actions.revert.enabled,
+        recall: view.actions.recall.enabled
+          ? () => runPrompt("recall")
+          : undefined,
+      };
+    }
+    return {
+      ...(prompt()
+        ? { ...identity(), text: framing().copyable ? text() : undefined }
+        : replyCopyTarget(
+          identity(),
+          !!props.copyIncomplete || framing().copyable,
+          copy,
+        )),
+      lastID: props.lastID ?? props.message.id,
+      completed: isAssistantTerminal(props.message),
+      queued: !!props.queued,
+    };
+  };
+  const presentation = createMemo(
+    function presentMessage(): MessagePresentation {
+      const value = props.presentation ?? messagePresentation(
         props.message,
         props.summary,
         "live",
         props.activeRecord,
+        { segments: segments() },
       );
+      const timing = props.turnTiming;
+      if (!timing) return value;
+      const settled = timing.state === "known" ||
+        timing.state === "unknown" && timing.terminal;
+      const end = timing.state === "active" ? undefined : timing.end;
+      return {
+        ...value,
+        streaming: settled ? false : value.streaming,
+        progress: settled ? false : value.progress,
+        time: {
+          timing,
+          ...(end !== undefined
+            ? { outcome: { state: "known", at: end, source: "part" } }
+            : {}),
+        },
+      };
+    },
+  );
+  const agents = createMemo(() =>
+    presentation().agentSummary ?? replyAgentSummary(props.message, segments())
+  );
   const streaming = () => presentation().streaming;
   const progress = () => presentation().progress;
-  const error = () =>
-    props.message.role === "assistant" && !props.message.interrupted
-      ? props.message.error?.message
-      : undefined;
-  return (
-    <ContentIdentityProvider value={identity()}>
-      <article
-        ref={[
-          (element) => {
-            article = element;
-          },
-          contextTarget(() => ({
-            kind: props.readOnly
-              ? "saved-message"
-              : prompt()
-              ? "prompt"
-              : "reply",
-            data: target(),
-          })),
-        ]}
-        class={["otk-message", {
-          "otk-user-message": userBubble(),
-          "is-revealed": revealed(),
-        }]}
-        data-message={props.message.id}
-        data-role={props.message.role}
-        tabindex="-1"
+  const outcomeAt = () => messageOutcomeAt(presentation().time);
+  const runLine = () => (
+    <ReplyRunStatus status={props.runStatus} openWork={props.openRunWork} />
+  );
+  const replyStartedAt = () =>
+    presentation().time?.timing?.start ?? props.message.time.created;
+  const replyDurationMs = () => {
+    const timing = presentation().time?.timing;
+    return timing?.state === "known" ? timing.workingMs : undefined;
+  };
+  const turnPath = createMemo(() =>
+    assistant()
+      ? projectReplyTurnPath({
+        ownerID: props.ownerID ?? props.message.id,
+        segments: segments(),
+        runs: props.work?.runs.runs,
+        showWorkStrip: !!props.work?.runs.showStrip,
+        workSummary: props.work?.runs.summary,
+        workActionText: props.work?.runs.actionText,
+        replyPreview: text(),
+        replyStartedAt: replyStartedAt(),
+        replyDurationMs: replyDurationMs(),
+      })
+      : undefined
+  );
+  const hasFailedRuns = () =>
+    !!(props.work?.runs.showStrip && props.work.runs.failed.length);
+  const openSkill = (skill: TurnPathSkill) => {
+    void commands.run("dialog.open", {
+      id: "skill-preview",
+      input: {
+        ...skill,
+        sessionDirectory: props.directory,
+        pathSemantics: pathSemantics(),
+        identity: identity(),
+      },
+    });
+  };
+  const settledSteps = createMemo(() =>
+    props.settledSteps ?? isReplyTurnSettled(
+      props,
+      summarizeReplyCollapseFacts(segments()).live,
+    )
+  );
+  function canCompactSteps(stops: readonly TurnPathStop[]): boolean {
+    return !props.inSilentFold && shouldCompactTurnSteps(settledSteps(), stops);
+  }
+  function StepRun(run: {
+    position: "before" | "after";
+    stops: readonly TurnPathStop[];
+    connectAbove: boolean;
+    connectBelow: boolean;
+  }): Element {
+    function stepRows(connectAbove: () => boolean): Element {
+      return (
+        <For each={run.stops} keyed={(stop) => stop.id}>
+          {(stop, index) => {
+            const first = () => !connectAbove() && index() === 0;
+            const last = () =>
+              !run.connectBelow && index() === run.stops.length - 1;
+            return (
+              <Show
+                when={stop().kind === "skill"}
+                fallback={
+                  <TurnPathChipStop
+                    stop={stop()}
+                    first={first()}
+                    last={last()}
+                    onOpenChild={props.onOpenChild}
+                  />
+                }
+              >
+                <TurnPathSkillStop
+                  stop={stop()}
+                  first={first()}
+                  last={last()}
+                  onOpenSkill={openSkill}
+                />
+              </Show>
+            );
+          }}
+        </For>
+      );
+    }
+    return (
+      <Show
+        when={canCompactSteps(run.stops)}
+        fallback={stepRows(() => run.connectAbove)}
       >
+        <TurnPathStepFold
+          owner={`${props.ownerID ?? props.message.id}:${run.position}`}
+          stops={run.stops}
+          connectAbove={run.connectAbove}
+          connectBelow={run.connectBelow}
+        >
+          {() => stepRows(() => true)}
+        </TurnPathStepFold>
+      </Show>
+    );
+  }
+  function showEmptyProsePlaceholder() {
+    const path = turnPath();
+    if (!path || streaming() || progress()) return false;
+    if (
+      frames().some((frame) => frame.groups.length > 0) ||
+      props.endContent ||
+      props.recovery
+    ) return false;
+    return path.before.length > 0 || path.after.length > 0 ||
+      (props.work?.runs.actions ?? 0) > 0;
+  }
+  function showReplyRow() {
+    const path = turnPath();
+    // If the placeholder is all this row would render, let the fold and footer
+    // meet directly on the rail.
+    return !path || !showEmptyProsePlaceholder() ||
+      !(canCompactSteps(path.before) || canCompactSteps(path.after));
+  }
+  function MessageBody(): Element {
+    return (
+      <>
         <For each={frames()} keyed={(frame) => frame.id}>
           {(frame) => (
             <div
@@ -263,13 +522,20 @@ export default function Message(
             >
               <ContentWindow
                 items={frame().groups}
+                intrinsic={userBubble() && !frame().transcript}
                 scope={frame().id}
                 key={(group) => group.id}
+                measurementKey={!frame().transcript && !userBubble()
+                  ? (group) =>
+                    `${group.id}:${
+                      partGroupHasNext(frame().groups, group.id) ? 1 : 0
+                    }`
+                  : undefined}
                 label="Reply segments"
                 role="segment"
                 render={(group) => (
                   <Show
-                    when={group().work}
+                    when={!frame().transcript && !userBubble()}
                     fallback={
                       <PartsView
                         parts={group().parts}
@@ -281,28 +547,36 @@ export default function Message(
                         streaming={streaming()}
                         pending={props.pending}
                         sourceID={sourceID}
+                        recordTime={recordTime}
+                        failureTime={failureTime}
                       />
                     }
                   >
-                    <WorkLog
-                      workingMs={group().workingMs}
-                      identity={group().id}
-                      prefs={props.prefs}
-                      required={group().required}
-                      body={() => (
-                        <PartsView
-                          parts={group().parts}
-                          prefs={props.prefs}
-                          directory={props.directory}
-                          permissions={props.permissions}
-                          onOpenChild={props.onOpenChild}
-                          user={props.message.role === "user"}
-                          streaming={streaming()}
-                          pending={props.pending}
-                          sourceID={sourceID}
-                        />
-                      )}
-                    />
+                    <div
+                      class={[
+                        "otk-message-part-group",
+                        {
+                          "has-next": partGroupHasNext(
+                            frame().groups,
+                            group().id,
+                          ),
+                        },
+                      ]}
+                    >
+                      <PartsView
+                        parts={group().parts}
+                        prefs={props.prefs}
+                        directory={props.directory}
+                        permissions={props.permissions}
+                        onOpenChild={props.onOpenChild}
+                        user={props.message.role === "user"}
+                        streaming={streaming()}
+                        pending={props.pending}
+                        sourceID={sourceID}
+                        recordTime={recordTime}
+                        failureTime={failureTime}
+                      />
+                    </div>
                   </Show>
                 )}
               />
@@ -312,166 +586,307 @@ export default function Message(
             </div>
           )}
         </For>
+        {props.endContent}
+        <Show when={progress() && !frames().length}>
+          <ResponseProgress />
+        </Show>
         <Show when={props.recovery}>
-          <p role="status" class="otk-response-recovery">
-            {props.recovery === "unavailable"
-              ? "Response refresh unavailable."
-              : "Refreshing response…"}
-            <Show
-              when={props.recovery === "unavailable" && props.onRetryRecovery}
-            >
-              <button
-                type="button"
-                onClick={() => props.onRetryRecovery?.()}
-              >
-                Retry response
-              </button>
-            </Show>
-          </p>
+          <FeedbackStatus
+            feedback={props.recovery === "unavailable"
+              ? {
+                kind: "info",
+                text: "Response unavailable",
+                action: props.onRetryRecovery
+                  ? { label: "Retry response", run: props.onRetryRecovery }
+                  : undefined,
+              }
+              : { kind: "pending", text: "Refreshing response..." }}
+          />
         </Show>
-        <Show when={prompt()}>
-          <footer
-            class={["otk-user-meta", {
-              "otk-time-always": props.prefs.timestamps,
-            }]}
-          >
-            <span class="otk-user-details">
-              <time
-                class="otk-created-time"
-                datetime={new Date(props.message.time.created).toISOString()}
-              >
-                {new Date(props.message.time.created).toLocaleString()}
-              </time>
-              <Show when={props.queued}>
-                <span class="otk-queued">Queued</span>
-              </Show>
-            </span>
-            <Show when={!props.readOnly}>
-              <MessageActions
-                kind="prompt"
-                revealed={revealed()}
-                target={target()}
-                region={() => article}
-                onReveal={setRevealed}
+      </>
+    );
+  }
+  return (
+    <ContentIdentityProvider value={identity()}>
+      <article
+        ref={[
+          (element) => {
+            article = element;
+          },
+          contextTarget(() => {
+            const kind = props.readOnly
+              ? "saved-message"
+              : prompt()
+              ? "prompt"
+              : "reply";
+            if (kind === "reply") copy.prepare();
+            return { kind, data: target() };
+          }),
+        ]}
+        class={["otk-message", {
+          "otk-user-message": userBubble(),
+          "has-turn-path-below": !!assistant() && !!props.connectBelow,
+        }]}
+        onPointerEnter={copy.prepare}
+        onFocusIn={copy.prepare}
+        data-message={props.message.id}
+        role={props.articleLabel ? "article" : undefined}
+        aria-label={props.articleLabel}
+        data-role={props.message.role}
+        data-send-state={promptBubble()?.sendState === "failed"
+          ? "failed"
+          : props.send?.phase}
+        data-send-key={props.send?.intent.key}
+        aria-description={promptBubble()?.description}
+        tabindex="-1"
+      >
+        <Show when={turnPath()} fallback={<MessageBody />}>
+          {(path) => (
+            <TurnPath>
+              <StepRun
+                position="before"
+                stops={path().before}
+                connectAbove={!!props.connectAbove}
+                connectBelow={showReplyRow() || path().after.length > 0 ||
+                  !!props.connectBelow || hasFailedRuns() || !!path().end}
               />
-            </Show>
-          </footer>
+              <Show when={showReplyRow()}>
+                <TurnPathRow
+                  kind="reply"
+                  stop={path().reply}
+                  first={!props.connectAbove && path().before.length === 0}
+                  last={!props.connectBelow && path().after.length === 0 &&
+                    !hasFailedRuns() && !path().end}
+                >
+                  <MessageBody />
+                  <Show when={showEmptyProsePlaceholder()}>
+                    <TurnPathEmpty />
+                  </Show>
+                </TurnPathRow>
+              </Show>
+              <StepRun
+                position="after"
+                stops={path().after}
+                connectAbove={showReplyRow() || path().before.length > 0 ||
+                  !!props.connectAbove}
+                connectBelow={!!props.connectBelow || hasFailedRuns() ||
+                  !!path().end}
+              />
+            </TurnPath>
+          )}
         </Show>
-        <Show when={assistant()}>
-          {(message) => (
-            <>
+        <Show when={promptBubble()}>
+          {(view) => (
+            <PromptBubble
+              at={props.message.time.created}
+              view={view()}
+              target={target()}
+              readOnly={props.readOnly}
+              run={runPrompt}
+              metadata={
+                <Show when={props.answerLabel}>
+                  <ChromeMeta>{props.answerLabel}</ChromeMeta>
+                </Show>
+              }
+            />
+          )}
+        </Show>
+        <Show
+          when={assistant()}
+          fallback={
+            <Show when={props.runStatus?.state === "failed"}>
+              <div class="otk-reply-end">{runLine()}</div>
+            </Show>
+          }
+        >
+          {(message) => {
+            return (
               <ContentWindow
                 items={["footer"]}
                 key={(key) => key}
                 label="Reply metadata"
+                scope={props.ownerID ? `${props.ownerID}:metadata` : undefined}
                 role="metadata"
                 control={(control) => {
                   footerControl = control;
                 }}
                 render={() => (
-                  <footer
-                    ref={sourceRegion(() => props.lastID ?? props.message.id)}
-                    class={["otk-message-footer", {
-                      "otk-time-always": props.prefs.timestamps,
-                    }]}
-                  >
-                    <span class="otk-message-details">
-                      <span
-                        class="otk-message-agent otk-created-trigger"
-                        tabindex="0"
-                        data-otk-focus="content"
-                        style={{
-                          "--message-agent-color":
-                            agentColor(message().agentColor) ||
-                            "var(--otk-fg-3)",
-                        }}
-                      >
-                        {message().agent}
-                      </span>
-                      <time
-                        class="otk-created-time"
-                        datetime={new Date(message().time.created)
-                          .toISOString()}
-                      >
-                        {new Date(message().time.created).toLocaleString()}
-                      </time>
-                      <span class="otk-last-output-date" aria-hidden="true">
-                        {new Date(
-                          message().time.lastOutput ?? message().time.created,
-                        ).toLocaleDateString()}
-                      </span>
-                      <span>
-                        {message().model.provider}/{message().model.model}
-                      </span>
-                      <Show when={presentation().time}>
-                        {(time) => (
-                          <span
-                            class="otk-turn-time"
-                            title={timingExplanation(time().timing)}
-                          >
-                            {workingTime(time().timing) ?? time().fallback}
-                          </span>
-                        )}
-                      </Show>
-                      <Show when={presentation().usage}>
-                        {(usage) => (
-                          <TurnUsage
-                            summary={usage().summary}
-                            detail={() => props.usage}
-                            error={props.usageError}
-                            open={props.openUsage}
-                            control={(control) => {
-                              usageControl = control;
-                            }}
-                            showCost={props.prefs.showCost}
-                          />
-                        )}
-                      </Show>
-                      <For each={presentation().facts}>
-                        {(text) => <span>{text}</span>}
-                      </For>
-                      <Show when={message().interrupted}>
-                        <span>interrupted</span>
-                      </Show>
-                    </span>
-                    <Show when={!props.readOnly}>
-                      <MessageActions
-                        kind="reply"
-                        revealed={revealed()}
-                        target={target()}
-                        region={() => article}
-                        onReveal={setRevealed}
-                      />
+                  <div class="otk-reply-end">
+                    <Show
+                      when={props.work?.runs.showStrip && props.work}
+                    >
+                      {(work) => (
+                        <For
+                          each={work().runs.failed}
+                          keyed={(run) => run.key}
+                        >
+                          {(run, index) => {
+                            const show = () => {
+                              const port = work();
+                              reportAction(
+                                port.action(run().key),
+                                port.onFeedback,
+                              )();
+                            };
+                            return (
+                              <TurnPathRow
+                                kind="error"
+                                stop={turnPathErrorStop(
+                                  props.ownerID ?? props.message.id,
+                                  run(),
+                                )}
+                                last={!props.connectBelow && !turnPath()?.end &&
+                                  index() === work().runs.failed.length - 1}
+                                onBeadClick={show}
+                              >
+                                <Show
+                                  when={run().repeatedFailure}
+                                  fallback={
+                                    <FeedbackStatus
+                                      feedback={workFailureFeedback(
+                                        run(),
+                                        show,
+                                      )}
+                                      summaryOnly
+                                      signal={false}
+                                    />
+                                  }
+                                >
+                                  {(failure) => (
+                                    <InlineWorkFailureGroup
+                                      run={run()}
+                                      failure={failure()}
+                                      signal={false}
+                                      action={
+                                        <ActionButton
+                                          action={work().action(run().key)}
+                                          class="otk-work-failure-show"
+                                          title="Show in Work log"
+                                          onFeedback={(outcome) =>
+                                            work().onFeedback(outcome)}
+                                        >
+                                          Show in Work log
+                                        </ActionButton>
+                                      }
+                                    />
+                                  )}
+                                </Show>
+                              </TurnPathRow>
+                            );
+                          }}
+                        </For>
+                      )}
                     </Show>
-                    <span class="otk-output-time-group">
-                      <time
-                        class="otk-last-output-time"
-                        tabindex="0"
-                        data-otk-focus="content"
-                        aria-label="Last output time"
-                        datetime={new Date(
-                          message().time.lastOutput ?? message().time.created,
-                        ).toISOString()}
-                        title={`Last output: ${
-                          new Date(
-                            message().time.lastOutput ?? message().time.created,
-                          ).toLocaleString()
-                        }`}
+                    <TurnPathRow
+                      kind="end"
+                      stop={turnPath()?.end}
+                      last={!props.connectBelow}
+                      rail={props.connectBelow}
+                      tailGap={props.connectBelow ? "message" : undefined}
+                      onBeadClick={props.openRunWork}
+                    >
+                      {runLine()}
+                      <MessageFooter
+                        whole
+                        completion={props.completion}
+                        leading={
+                          <Show when={agents().leading}>
+                            {replySource}
+                          </Show>
+                        }
+                        ref={sourceRegion(() =>
+                          props.lastID ?? props.message.id
+                        )}
+                        at={outcomeAt()}
+                        actions={!props.readOnly
+                          ? { kind: "reply", target: target() }
+                          : undefined}
+                        duration={
+                          <Show
+                            when={presentation().time?.timing ||
+                              presentation().time?.fallback}
+                          >
+                            <TimeValue
+                              class="otk-turn-time"
+                              value={messageTimeValue(presentation().time)}
+                            />
+                          </Show>
+                        }
+                        work={
+                          <Show
+                            when={props.work?.runs.showStrip && props.work}
+                          >
+                            {(work) => (
+                              <MetaItem rank={3} required compactInPlace>
+                                <WorkStrip
+                                  inline
+                                  runs={work().runs}
+                                  shown={work().shown}
+                                  action={(run) =>
+                                    work().action(run)}
+                                  onFeedback={(outcome) =>
+                                    work().onFeedback(outcome)}
+                                />
+                              </MetaItem>
+                            )}
+                          </Show>
+                        }
                       >
-                        {new Date(
-                          message().time.lastOutput ?? message().time.created,
-                        )
-                          .toLocaleTimeString()}
-                      </time>
-                    </span>
-                  </footer>
+                        <span>
+                          {message().model.provider}/{message().model.model}
+                        </span>
+                        <Show when={presentation().usage}>
+                          {(usage) => (
+                            <MetaItem
+                              rank={2}
+                              compactInPlace
+                              required={!!props.openUsage}
+                            >
+                              <TurnUsage
+                                usage={usage()}
+                                detail={() => props.usage}
+                                error={props.usageError}
+                                open={props.openUsage}
+                                control={(control) => {
+                                  usageControl = control;
+                                }}
+                                showCost={props.prefs.showCost}
+                              />
+                            </MetaItem>
+                          )}
+                        </Show>
+                        <For each={presentation().facts} keyed={false}>
+                          {(fact) => (
+                            <Show
+                              when={metaTextToken(fact())}
+                              fallback={<span>{metaTextString(fact())}</span>}
+                            >
+                              {(count) => (
+                                <UsageTokenCount
+                                  count={count()}
+                                  reserveLabelSpace
+                                />
+                              )}
+                            </Show>
+                          )}
+                        </For>
+                        <Show when={message().interrupted}>
+                          <span>interrupted</span>
+                        </Show>
+                        {/* Fit turn-level metadata before the other agent facts. */}
+                        <For
+                          each={agents().additional}
+                          keyed={(source) => source.agent}
+                        >
+                          {replySource}
+                        </For>
+                      </MessageFooter>
+                    </TurnPathRow>
+                  </div>
                 )}
               />
-            </>
-          )}
-        </Show>
-        <Show when={error()}>
-          <p class="otk-error" role="alert">{error()}</p>
+            );
+          }}
         </Show>
       </article>
     </ContentIdentityProvider>

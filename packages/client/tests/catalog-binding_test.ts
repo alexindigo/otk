@@ -25,14 +25,14 @@ Deno.test("borrowed catalog readiness follows replacement of a still-loading own
     binding.bind(a);
     binding.connect();
     await started.promise;
-    assertEquals(a.state.loading, true);
-    const ready = binding.ready();
+    assertEquals(a.state.tag, "first-loading");
+    const ready = binding.settle();
     binding.bind(b);
     binding.connect();
     const value = { folder: "new" };
     next.resolve(value);
     await ready;
-    assertEquals(binding.state.loading, false);
+    assertEquals(binding.state.tag, "ready");
     assertStrictEquals(binding.state.value, value);
     old.resolve({ folder: "retired" });
     for (let n = 0; n < 10; n++) await Promise.resolve();
@@ -60,14 +60,12 @@ Deno.test("retired borrowed catalogs settle waiters and cannot acquire a replace
   try {
     binding.bind(source);
     binding.connect();
-    const ready = binding.ready();
+    const ready = binding.settle();
     binding.dispose();
     binding.bind(replacement);
     await ready;
     assertEquals(binding.state, {
-      available: false,
-      loading: false,
-      error: "",
+      tag: "unsupported",
     });
   } finally {
     pending.resolve("old");

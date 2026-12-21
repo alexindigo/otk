@@ -191,7 +191,7 @@ if (import.meta.main) {
     specs.push(...suite.specs ?? []);
     for (const child of suite.suites ?? []) visit(child);
   };
-  for (const lane of ["", "scale", "themes"]) {
+  for (const lane of ["", "scale", "themes", "visual"]) {
     const collection = await new Deno.Command("node", {
       args: [
         "tests/browser/node_modules/@playwright/test/cli.js",
@@ -201,7 +201,9 @@ if (import.meta.main) {
         "--list",
         "--reporter=json",
         `--project=${
-          lane === "themes"
+          lane === "visual"
+            ? "visual-canonical"
+            : lane === "themes"
             ? "themes"
             : `${lane || "oc"}-${Deno.env.get("OTK_TEST_VERSION")}`
         }`,

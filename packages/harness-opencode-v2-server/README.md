@@ -1,8 +1,10 @@
 # @otk/harness-opencode-v2-server
 
 Local, read-only discovery of the stock opencode V2 background service. The
-Promise client is pinned to 2.2.6. This package never starts/stops the service,
-signals its process, or writes its database. Native session IDs use `opcv2-`.
+Promise client is pinned to 2.5.1. The adapter supports the OpenCode 2.x API
+line and uses the running server's observed capabilities. This package never
+starts/stops the service, signals its process, or writes its database. Native
+session IDs use `opcv2-`.
 
 `discoverV2(file)` preserves missing, unreadable/malformed, stale identity,
 unreachable, incompatible JSON and authentication failures before calling
@@ -80,6 +82,13 @@ appear through registered global surfaces with project attention. They never
 acquire a fabricated qualified session ID. Explicit settlement events retire
 pending requests even when another inventory is unavailable.
 
+Permission-not-found/already-settled tags and definite permission HTTP 404s
+retire the same pending identity as settled elsewhere. A later reply is a no-op
+only for a confirmed settlement. If no route is available and settlement is
+unproven, the reply fails without dispatch. Settlement barriers last for the
+pending owner's lifetime; stale inventories and events cannot resurrect them
+after a fixed number of newer settlements.
+
 Each successful kind/location inventory owns only its own absence facts. Failed
 inventories retain known unresolved identities and payloads for still-loaded
 directories but stale identities never drive needs-you. Failures publish safe
@@ -100,14 +109,18 @@ resyncs before readiness. Snapshot acquisition returns a fenced commit; abort
 joins acquisition and event work before closing. Execution facts survive
 decodable frames whose unrelated fields drift. The SDK event queue is unused.
 
-The byte reader owns one outstanding next-chunk read while ordered dispatch is
-backpressured, allowing real HTTP EOF/read failure to retire that generation. It
-does not drain more chunks or parse events concurrently; bootstrap event/byte
-admission is unchanged. Body cancellation joins the owned read before releasing
-its lock. Execution-failure facts and anchor reads borrow that generation's
-signal as well as transcript lifetime, so teardown cannot wait on a read whose
-cancellation was dropped. Ordinary source failures still retain their diagnostic
-and failure record; cancellation does not become a new failure.
+The parser feeds one ordered dispatcher under the existing replay operation/byte
+budgets, so backlog is counted rather than hidden in transport buffering. One
+parser frame and one next-chunk read can wait outside that queue. Native order,
+including each session's ephemeral settlements and durable watermarks, is kept.
+Body cancellation joins both the owned read and dispatcher before releasing its
+lock. Dispatch diagnostics report received/handled counts, queued bytes/events,
+oldest age, native creation-to-handling lag, active type and handler time; the
+application's existing diagnostic sink records these every ten seconds.
+Execution-failure facts and anchor reads borrow that generation's signal as well
+as transcript lifetime, so teardown cannot wait on a read whose cancellation was
+dropped. Ordinary source failures still retain their diagnostic and failure
+record; cancellation does not become a new failure.
 
 The adapter composes scalar connection/index facts with qualified catalog
 capabilities. The worker's `core/digest/providers.ts` selects native codecs,
@@ -119,6 +132,22 @@ unknown. Startup publishes grouped population facts, never an idle session/body
 catalog. Keyed hydration follows helper ancestry, independently of transcript
 subscriptions. Active executions and loaded-location pending inventories keep
 lamps live.
+
+Permission/form events update only their own pending identity and ancestor
+attention deltas, never re-read every location or active family. Pending counts
+and running shells have keyed indexes; the shared metadata index's topology
+observations keep attention and live request delivery coherent for descendants
+when another producer learns or moves an ancestor. Requests without a location
+wait in V2Pending until keyed metadata or inventory supplies it. This path does
+not depend on request-history writes succeeding. Metadata, project and
+topology-inventory refreshes coalesce by key outside event dispatch. Obsolete
+reads cannot publish over a newer request or deletion; an inventory cannot
+retire/stale requests delivered during its acquisition. Native metadata events
+use scalar session facts and observed activity clocks rather than scanning
+message bodies for recency. Missing shell identities use one demand-owned,
+cancellable lookup outside dispatch, releasing each bounded page. Refresh
+failures retire the stream generation for canonical resync, and refresh queue
+pressure accompanies the dispatch diagnostics.
 
 After requested work drains, the shared scheduler can discover scalar sessions
 in Active projects through bounded newest-first SQL keysets or native API
@@ -145,7 +174,8 @@ The foundation connection owner composes staged capabilities. Catalogs are
 selected when explicit `digest` and `catalogs` policies are supplied. The
 application worker port can be injected as the fifth constructor argument;
 standalone API integrations use the same neutral scheduler and read-admission
-owners. No history database is opened in the serving isolate.
+owners. Native history pages stay with the worker; the adapter only opens the
+optional host-mapped native database for scalar request anchor probes.
 
 `V2Catalogs` borrows the shared `DirectoryCatalogs` owner. Per-kind
 warm/consumer demand is independent of passive subscriptions; warm reads yield
@@ -168,27 +198,24 @@ advertisement, not the mere presence of resource metadata.
 
 Complete files traverse typed `fs.list` children, not capped ranked `fs.find`
 results. `.git` is pruned and physical directory identities prevent cycles.
-Stock V2 listings have no ignored flag. The existing file reader filters bounded
-groups through read-only `git check-ignore --stdin -z --no-index`, honoring
-nested rules, exceptions and repository/global excludes without a pattern parser
-or a second catalog. Runtime permission is restricted to `--allow-run=git`;
-missing Git or a failed query makes that catalog unavailable. Cancellation joins
-the owned query. Outside a Git repository, the listing remains usable. Only
-demanded file catalogs open project filesystem watches. Native catalog events
-refresh demanded kinds without reloading configuration or booting idle
-locations.
+Stock V2 listings have no ignored flag. Before it visits children, the adapter
+asks the optional `Files.ignored` facet for the exact directory and file
+verdicts. OTK provides those verdicts for host and mapped container checkouts
+using its existing read-only Git check. Without the facet, V2 performs no Git
+filtering. Only demanded file catalogs open project filesystem watches. Native
+catalog events refresh demanded kinds without reloading configuration or booting
+idle locations.
 
-`catalogReaders` and `catalogReadCodecs` are worker contributions.
-`HistoryReader(database, attachmentPolicy, yieldTurn)` borrows the worker's
-existing source-proven read-only connection; it never opens one. Compose its
-`readers()` beside the catalog contributions and select the neutral history
-codecs. The injected worker port enables `ProviderHistory` on the adapter.
-Recall is on intent only, across native user/shell messages, with selected file
-metadata but no upload bytes. Stable `file:<index>` references resolve admitted
-inline/blob bytes, never original paths. The entire requested batch passes
-count/ownership/byte admission before any selected bytes leave SQLite; point
-retrieval delegates to the batch operation. Malformed individual entries cannot
-erase healthy recall, while incompatible sources remain unavailable, not empty.
+`HistoryReader(database, attachmentPolicy, yieldTurn)` borrows a source-proven
+read-only connection. OTK routes history reads through the A10 reader and uses
+the adapter's mapped local history capability if the reader does not serve the
+request. Recall is on intent only, across native user/shell messages, with
+selected file metadata but no upload bytes. Stable `file:<index>` references
+resolve admitted inline/blob bytes, never original paths. The entire requested
+batch passes count/ownership/byte admission before any selected bytes leave
+SQLite; point retrieval delegates to the batch operation. Malformed individual
+entries cannot erase healthy recall, while incompatible sources remain
+unavailable, not empty.
 
 The transcript owner maps all native message kinds through one snapshot/tool
 mapper. Native controls update selection, not fabricated prompts. Source
@@ -214,6 +241,34 @@ Delivered retry and future session lifecycle observations reuse the plugin's
 durable observation indexes, bounded page merge, revert and deletion lifetime.
 Their native source is loaded only through the plugin's opaque source reference.
 Native shutdown is continuity loss, never an invented idle success.
+
+Acquired transcripts independently compare a keyed native-head witness (ID,
+sequence and update time) at the existing recovery cadence. A changed witness
+repairs the checkpoint and its native forward suffix in bounded pages, through
+the same classifier; stream upserts alone never certify that interval. In-place
+content replacements reacquire their native identity. Unknown/unmapped changes
+request canonical repair, and stream handler/decoding failures reconnect and
+resync instead of logging a dropped fact. These checks borrow the credited
+worker read channel, acquire no unviewed histories and stop/join with the
+transcript subscription. Only scalar coverage is retained, never a second body
+cache.
+
+Fine recovery owns its keyed point checkpoints, including unavailable reads;
+history observation cannot silently retry or replace that ownership. An initial
+held page accumulates repair hints until its boundary settles instead of
+invalidating its own acquisition. HTTP content never consumes a later native
+append start; only an event-owned stream buffer does. The existing compaction
+owner likewise retains live summary prefixes and terminal lifecycle against
+older unfinished native checkpoints.
+
+`delivery.ts` recognizes only materialized synthetic subagent reports and
+completed foreground calls whose result metadata is completed. Background
+launches, enqueue and job removal do not qualify. Native parent/child identity,
+terminal history and invocation clocks fence correlation; a synthetic with
+multiple possible child runs stays unacknowledged. Bounded message/part keysets
+project scalars for the worker's private delivery index, including split and
+legacy-inline calls. Source/revision-fenced cursors resume after restart; cached
+replay does not scan parent history. No receipt body is retained.
 
 Recognized subagent envelopes are removed only by exact metadata-derived
 prefix/suffix matching; malformed source remains inspectable. Foreground
@@ -251,6 +306,10 @@ credential filter before publication or storage, never raw response/config
 bodies. Drafts remain owned by the composer when submit rejects. Unknown
 outcomes retain their existing reconciliation semantics, without a fabricated
 retry action.
+
+Successful native idle records declare neutral footer completion placement.
+Failed and interrupted outcomes do not. The canonical client interval retains
+their source and inspection paths without decoding native outcome words.
 
 The retained failure supplies a neutral record reference, so FP1 presents its
 facts only at that record and projects other feedback as a short reference.
@@ -312,7 +371,11 @@ outcome carries a plugin position `{after, rank, basis}`: the session
 aggregate's last durable sequence delivered before it, and its delivery rank
 inside that gap. A per-connection watermark gives `after` directly; without one,
 the first later durable event of that session proves it (`seq - 1`), and until
-then one keyed `max(seq)` probe through the worker channel bounds it. With no
+then one session-scoped latest-sequence probe bounds it. The adapter resolves
+its owned database path through the current environment's `files.local` facet
+and opens it read-only under the optional foreground admission lease. Staged
+reverts use the same probe with an exact message ID. The host mapping, not the
+worker's source proof, establishes which database the adapter may open. With no
 sequence evidence the record is placed by its native clock. The projected order
 `after + rank/(rank+1)` lies strictly between native sequences. Pages honour the
 staged revert cutoff; a committed revert retires observations at or after its
@@ -336,6 +399,11 @@ authority.
 result dialects. Snapshot/recovery mapping, live tools, usage labels and helper
 progress share it; `sourceName` stays native. SQL requests only its declared,
 bounded scalar fields and never tool input/output bodies for helper summaries.
+Stock V2 does not persist the running tool's progress metadata. The transcript
+owner retains the exact observed parent/message/call -> child identity in its
+plugin namespace, independently of viewers. Only a matching native running task
+can borrow that edge after restart; terminal tool metadata remains native
+authority. Progress is reacquired by the existing child read, not persisted.
 
 Turn timing supplies native streamed model intervals and scalar tool clocks to
 the shared accumulator. Bounded header batches project clocks, never tool
@@ -392,7 +460,8 @@ path. Helper refresh and source outage retain the coherent count/current/time
 result independently of refresh state. Helper summaries use SQL count/current
 aggregates, at most one scalar row per admitted message, never the on-intent
 tool-detail reader or body API pages. Viewer-acquired parent/helper links
-separately borrow the transient `opcv2.helper.progress` read channel. Its
+separately read transient progress directly through
+`TranscriptReads.helperProgress` on the adapter's transcript reader. Its
 cancellable, bounded pages may use the API when SQL is unavailable; only scalar
 progress survives each page. Tool events refresh existing demand, never acquire
 an unviewed helper. The last parent viewer releases that read and fences late

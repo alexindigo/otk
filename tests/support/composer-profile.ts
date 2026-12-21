@@ -13,9 +13,26 @@ export function composerProfile(profile: Profile) {
   const files: Record<string, string> = {};
   let selected: FakeLlm | undefined;
   let mcp: McpFixture | undefined;
+  if (profile === "transport-draft-prompt-rejection") {
+    selected = browserProvider();
+    selected.strict();
+    const variants = { high: { reasoningEffort: "high" } };
+    options.providers = {
+      selected: {
+        fake: selected,
+        name: "Selection fixture",
+        models: {
+          astra: { name: "Astra", variants },
+          mistral: { name: "Mistral 5 Flash", variants },
+        },
+      },
+    };
+    options.config = { model: "selected/mistral" };
+  }
   if (
     [
       "composer-pickers",
+      "delayed-native-read",
       "composer-applied",
       "composer-selection",
       "composer-plan",
@@ -45,18 +62,29 @@ export function composerProfile(profile: Profile) {
               },
             },
             plain: { name: "Plain model", release_date: "2026-10-16" },
+            ...(profile === "composer-pickers"
+              ? {
+                panoramic: {
+                  name:
+                    "Panoramic reasoning model with a deliberately long catalog label for the independent composer toolbar",
+                  release_date: "2026-10-15",
+                },
+              }
+              : {}),
           },
       },
     };
-    options.config = {
-      agent: {
-        reviewer: {
-          mode: "primary",
-          description: "Review changes",
-          color: "#12abEF",
+    if (profile !== "delayed-native-read") {
+      options.config = {
+        agent: {
+          reviewer: {
+            mode: "primary",
+            description: "Review changes",
+            color: "#12abEF",
+          },
         },
-      },
-    };
+      };
+    }
     if (profile === "composer-applied") {
       options.config = {
         default_agent: "reviewer",
@@ -123,7 +151,7 @@ export function composerProfile(profile: Profile) {
       ? "---\ndescription: Attachment probe\n---\nReview every attachment: $ARGUMENTS"
       : profile === "composer-long-command"
       ? "---\ndescription: Long fixture command\n---\nLONG-COMMAND $ARGUMENTS"
-      : "---\ndescription: Fixture project command\n---\nCOMMAND-FIXTURE $ARGUMENTS";
+      : "---\ndescription: Export fixture data\n---\nCOMMAND-FIXTURE $ARGUMENTS";
   }
   if (profile === "composer-commands") {
     files[".opencode/skills/canary/SKILL.md"] =

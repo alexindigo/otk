@@ -2,7 +2,7 @@
 import { HarnessError } from "@otk/harness";
 import type { Frecency, FrecencyOptions } from "@otk/store";
 import type { Harness } from "@otk/harness";
-import type { RpcRegistry } from "../ws/registry.ts";
+import { optionalSessionDirectory, type RpcRegistry } from "../ws/registry.ts";
 import { sessionID, text } from "../ws/params.ts";
 import { MAX_NATIVE_PATH, projectPath } from "./project-scan.ts";
 import type { FrameSource } from "../ws/connections.ts";
@@ -68,7 +68,11 @@ export function register(
     // Path validation stays after authoritative session lookup, as before.
     params: (p) => ({ sessionID: sessionID(p)!, value: p }),
     async handler(ctx, p) {
-      const directory = await ctx.sessionDirectory(p.sessionID);
+      const directory = await optionalSessionDirectory(ctx, p.sessionID);
+      if (directory === undefined) {
+        localWrite(ctx, () => ({ time: 0 }), bumpReceipt);
+        return null;
+      }
       const path = text(p.value, "path")!;
       localWrite(ctx, (tx) => {
         return { time: frecency.bump(directory, path, tx) };

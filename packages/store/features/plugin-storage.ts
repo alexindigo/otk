@@ -32,6 +32,12 @@ function prefixUpper(prefix: string): string | undefined {
 /** No harness dependency or record schema: every plugin owns its keys and values. */
 export class PluginStore {
   constructor(readonly db: OtkDb) {}
+  /** Only an existing instance supplies its frozen legacy namespace. */
+  scopeInstance(
+    instance: { id: string; pluginNamespace?: string },
+  ): ReturnType<PluginStore["scope"]> {
+    return this.scope(instance.pluginNamespace ?? `instance:${instance.id}`);
+  }
   scope(namespace: string): {
     get(key: string): string | undefined;
     set(key: string, value: string): void;

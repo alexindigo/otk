@@ -1,18 +1,26 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { resources } from "./resources.ts";
 export interface Script {
-  failure?: { status: number; message: string };
+  failure?: { status: number; message: string; retryAfter?: number };
+  /** Provider-side SSE error after the scripted text, not an HTTP rejection. */
+  streamError?: string;
+  /** Fixture-only target when parent and child make concurrent requests. */
+  forPrompt?: string;
   chunks?: string[];
   reasoning?: string[];
   delay?: number;
   tool?: { name: string; input: Record<string, unknown> };
 }
+type QueuedScript = Script & {
+  /** Held before the step emits anything, its tool call included. */
+  start?: Promise<void>;
+  finish?: Promise<void>;
+  beforeChunk?: (index: number) => Promise<void>;
+  setup?: { request?: Record<string, unknown> };
+};
 export class FakeLlm {
   readonly requests: Record<string, unknown>[] = [];
-  #queue: (Script & {
-    finish?: Promise<void>;
-    beforeChunk?: (index: number) => Promise<void>;
-  })[] = [];
+  #queue: QueuedScript[] = [];
   #holds = new Set<() => void>();
   #active = 0;
   #strict = false;
@@ -25,7 +33,15 @@ export class FakeLlm {
   }
   recordRequests(path: string): void {
     this.#requestLog = path;
-    Deno.writeTextFileSync(path, JSON.stringify(this.requests, null, 2));
+    this.#writeRequests();
+  }
+  #writeRequests(): void {
+    if (this.#requestLog) {
+      Deno.writeTextFileSync(
+        this.#requestLog,
+        JSON.stringify(this.requests, null, 2),
+      );
+    }
   }
   get pending(): number {
     return this.#queue.length;
@@ -45,10 +61,10 @@ export class FakeLlm {
   readonly server: Deno.HttpServer;
   readonly port: number;
   #stop: () => Promise<void>;
-  constructor() {
+  constructor(readonly hostname = "127.0.0.1") {
     const scope = resources();
     this.server = Deno.serve(
-      { hostname: "127.0.0.1", port: 0, onListen() {} },
+      { hostname, port: 0, onListen() {} },
       async (request) => {
         if (new URL(request.url).pathname === "/v1/models") {
           return Response.json({
@@ -58,12 +74,7 @@ export class FakeLlm {
         }
         const body = await request.json();
         this.requests.push(body);
-        if (this.#requestLog) {
-          Deno.writeTextFileSync(
-            this.#requestLog,
-            JSON.stringify(this.requests, null, 2),
-          );
-        }
+        this.#writeRequests();
         // Native title generation owns a separate reply on both protocols.
         // Match its instructions, never the user's ordinary prompt content.
         const titleRequest = body.messages?.some((
@@ -78,25 +89,42 @@ export class FakeLlm {
               "You name conversations so the user can find them later in a list of past sessions.",
             )))
         );
-        if (
-          this.#strict && body.stream && !titleRequest && !this.#queue.length
-        ) {
+        const streamed = body.stream && !titleRequest;
+        const lastUser = Array.isArray(body.messages)
+          ? body.messages.findLast((row: { role?: string }) =>
+            row.role === "user"
+          )
+          : undefined;
+        const prompt = JSON.stringify(lastUser?.content ?? "");
+        const targeted = this.#queue.findIndex((s) =>
+          s.forPrompt !== undefined && prompt.includes(s.forPrompt)
+        );
+        const index = targeted >= 0
+          ? targeted
+          : this.#queue.findIndex((s) => !s.forPrompt);
+        if (this.#strict && streamed && index < 0) {
           this.#unexpected++;
         }
-        const script: Script & {
-          finish?: Promise<void>;
-          beforeChunk?: (index: number) => Promise<void>;
-        } = body.stream && !titleRequest
-          ? this.#queue.shift() ?? this.#fallback
-          : { chunks: ["OTK session"] };
+        const queued = streamed && index >= 0
+          ? this.#queue.splice(index, 1)[0]
+          : undefined;
+        if (queued?.setup) queued.setup.request = body;
+        const script: QueuedScript = queued ??
+          (streamed ? this.#fallback : { chunks: ["OTK session"] });
         const id = `chatcmpl-${crypto.randomUUID()}`;
         if (script.failure) {
+          await script.finish;
           return Response.json({
             error: {
               message: script.failure.message,
               type: "usage_limit_reached",
             },
-          }, { status: script.failure.status });
+          }, {
+            status: script.failure.status,
+            headers: script.failure.retryAfter === undefined ? undefined : {
+              "retry-after": String(script.failure.retryAfter),
+            },
+          });
         }
         if (!body.stream) {
           return Response.json({
@@ -163,6 +191,8 @@ export class FakeLlm {
                 }
               };
               send({ role: "assistant" });
+              await waitForConsumer(script.start);
+              if (cancelled) return;
               for (const chunk of script.reasoning ?? []) {
                 await new Promise((r) => setTimeout(r, script.delay ?? 5));
                 if (cancelled) return;
@@ -189,6 +219,11 @@ export class FakeLlm {
               }
               await waitForConsumer(script.finish);
               if (cancelled) return;
+              if (script.streamError !== undefined) {
+                controller.enqueue(providerStreamError(script.streamError));
+                controller.close();
+                return;
+              }
               send({}, script.tool ? "tool_calls" : "stop");
               if (!cancelled) {
                 controller.enqueue(
@@ -220,6 +255,31 @@ export class FakeLlm {
   queue(...scripts: Script[]): void {
     this.#queue.push(...scripts);
   }
+  /** A targeted fixture script owns only its queue entry and consuming request. */
+  queueSetup(script: Script & { forPrompt: string }): {
+    readonly consumed: boolean;
+    dispose(): void;
+  } {
+    const setup: NonNullable<QueuedScript["setup"]> = {};
+    const entry = { ...script, setup };
+    this.#queue.push(entry);
+    return {
+      get consumed() {
+        return setup.request !== undefined;
+      },
+      dispose: () => {
+        const queued = this.#queue.indexOf(entry);
+        if (queued >= 0) this.#queue.splice(queued, 1);
+        const recorded = setup.request
+          ? this.requests.indexOf(setup.request)
+          : -1;
+        if (recorded >= 0) {
+          this.requests.splice(recorded, 1);
+          this.#writeRequests();
+        }
+      },
+    };
+  }
   /** Keep a real reply active until its consumer has exercised the busy state. */
   queueHeld(script: Script): { release(): void } {
     const gate = Promise.withResolvers<void>();
@@ -229,6 +289,19 @@ export class FakeLlm {
     };
     this.#holds.add(release);
     this.#queue.push({ ...script, finish: gate.promise });
+    return { release };
+  }
+  /** Keep a step from emitting anything, its tool call included, until its
+   * consumer releases it. A held finish alone lets a native runtime act on a
+   * streamed tool call (opencode 1.x asks its permission) before release. */
+  queueHeldStart(script: Script): { release(): void } {
+    const gate = Promise.withResolvers<void>();
+    const release = () => {
+      this.#holds.delete(release);
+      gate.resolve();
+    };
+    this.#holds.add(release);
+    this.#queue.push({ ...script, start: gate.promise });
     return { release };
   }
   /** Consumer-acknowledged chunk delivery; no scheduler-sized observation window. */
@@ -256,4 +329,15 @@ export class FakeLlm {
   async stop(): Promise<void> {
     await this.#stop();
   }
+}
+
+export function providerStreamError(message: string): Uint8Array {
+  // The OpenAI-compatible stream carries errors in data frames. Do not append
+  // a stop chunk or [DONE]: error is the only ending sent to the native runner.
+  const error = {
+    message,
+    type: "invalid_request_error",
+    code: "invalid_request",
+  };
+  return new TextEncoder().encode(`data: ${JSON.stringify({ error })}\n\n`);
 }

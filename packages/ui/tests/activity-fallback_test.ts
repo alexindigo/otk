@@ -7,21 +7,59 @@ import {
   type Message,
   type Part,
 } from "@otk/protocol";
-import { createTranscriptProjection } from "@otk/client";
-import { PartRegistry } from "../registries/renderers.ts";
 import {
   activeProgressRecord,
+  createTranscriptProjection,
   hasActiveRecord,
-  messageFrames,
-} from "../components/work-log.ts";
-import { createMessageLayout } from "../components/message-layout.ts";
+} from "@otk/client";
+import { PartRegistry } from "../registries/renderers.ts";
 import {
+  createMessageLayout,
+  messageFrames,
+} from "../components/message-layout.ts";
+import {
+  recordRowHeading,
   unknownPartFailure,
   unknownPartHasPreview,
   unknownPartPresentation,
   unknownPartPreview,
 } from "../components/parts/unknown-part.ts";
 import { createFailurePresenter } from "@otk/client";
+
+Deno.test("helper-start record headings name the task instead of repeating the outcome", () => {
+  const part: ExternalPart = {
+    kind: "external",
+    id: "failed-helper",
+    name: "fixture/helper-result",
+    activity: {
+      kindLabel: "Subagent result",
+      title: "failed",
+      detail: "Review the patch",
+      layout: "row",
+      category: "delegation",
+      tone: "error",
+    },
+  };
+  assertEquals(recordRowHeading(part, "Unsupported part"), {
+    label: "failed",
+    detail: "Review the patch",
+  });
+  part.failure = {
+    code: "helper.failure",
+    diagnosticID: "fixture",
+    retry: "none",
+    facts: { helperStart: { model: { provider: "known", model: "a-model" } } },
+  };
+  assertEquals(recordRowHeading(part, "Unsupported part"), {
+    label: "Review the patch",
+    detail: undefined,
+  });
+  part.activity!.detail = undefined;
+  assertEquals(recordRowHeading(part, "Unsupported part"), {
+    label: "Helper",
+    detail: undefined,
+  });
+});
 
 Deno.test("fallback inspection availability preserves empty previews and reference ownership without encoding", () => {
   const encode = TextEncoder.prototype.encode;
@@ -84,7 +122,10 @@ Deno.test("failure fallback borrows its remote origin and keeps captured native 
     label: "Later title",
   });
   assert(value);
-  const shown = createFailurePresenter().describe(value).failure!;
+  const shown = createFailurePresenter().describe(value, {
+    surface: "record",
+    view: { sidecarId: "remote", sessionID: "opcv1-ses_other" },
+  }).failure!;
   assertEquals(shown.target.label, "Captured title");
   assertEquals(shown.target.href, "#/remote/opcv1-ses_failure");
   assertEquals(unknownPartPresentation(part).required, true);
@@ -268,8 +309,7 @@ Deno.test("reply copy carries only producer-declared content; row records join t
     replyParts.map((part) => present(part).text).filter(Boolean),
     ["Reply text"],
   );
-  // Inside a reply a row record is work in the reply's own flow; a boundary
-  // still stands in the transcript.
+  // D74: reply work leaves the frames; a boundary still stands in the transcript.
   const reply = createMessageLayout().update(
     "reply",
     "assistant",
@@ -277,10 +317,15 @@ Deno.test("reply copy carries only producer-declared content; row records join t
     "",
     (part) => parts.presentation(part, DEFAULT_PREFS),
   );
-  assertEquals(reply.frames.map((frame) => frame.transcript), [false, true]);
+  assertEquals(reply.frames.map((frame) => frame.transcript), [
+    false,
+    true,
+  ]);
   assertEquals(
-    reply.frames[0].groups.map((group) => group.work),
-    [true, false, true],
+    reply.frames.flatMap((frame) =>
+      frame.groups.flatMap((group) => group.parts.map((part) => part.id))
+    ),
+    ["text", "interrupted"],
   );
   assertEquals(reply.copyable, true);
   // Outside replies, records keep their transcript frame and no work log.
@@ -292,7 +337,6 @@ Deno.test("reply copy carries only producer-declared content; row records join t
     (part) => parts.presentation(part, DEFAULT_PREFS),
   );
   assertEquals(context.frames.map((frame) => frame.transcript), [true]);
-  assertEquals(context.frames[0].groups[0].work, false);
   assertEquals(context.copyable, true);
 });
 Deno.test("only a plugin-reported running record is active work", () => {
@@ -347,7 +391,7 @@ Deno.test("active record progress skips queued users but respects actual turn an
   };
   const queued: Message = { ...prompt, id: "queued", time: { created: 3 } };
   const owner = createTranscriptProjection();
-  owner.replace([prompt, record, queued]);
+  owner.reset([prompt, record, queued]);
   owner.busy(true);
   assertEquals([...owner.state.queuedIDs], ["queued"]);
   assertEquals(activeProgressRecord(owner.state), "record");
@@ -368,7 +412,7 @@ Deno.test("active record progress skips queued users but respects actual turn an
   });
   assertEquals([...owner.state.queuedIDs], []);
   assertEquals(activeProgressRecord(owner.state), undefined);
-  owner.replace([prompt, record, queued]);
+  owner.reset([prompt, record, queued]);
   assertEquals(activeProgressRecord(owner.state), "record");
   const assistant: Message = {
     id: "assistant",

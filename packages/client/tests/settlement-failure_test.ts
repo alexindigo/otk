@@ -32,7 +32,7 @@ for (const kind of ["permission", "question", "form"] as const) {
         ? rpc.start("permission.reply", {
           sessionID,
           requestID: "native-request",
-          reply: "once",
+          optionId: "once",
         }, options)
         : kind === "question"
         ? rpc.start("question.reply", {
@@ -58,7 +58,7 @@ for (const kind of ["permission", "question", "form"] as const) {
             ? rpc.call("permission.reply", {
               sessionID,
               requestID: "native-request",
-              reply: "reject",
+              optionId: "reject",
             }, otherView)
             : kind === "question"
             ? rpc.call("question.reply", {
@@ -87,8 +87,7 @@ for (const kind of ["permission", "question", "form"] as const) {
       const feedback = owner.current()!;
       assertEquals(feedback.kind, "error");
       assertEquals(feedback.failure?.target, {
-        label: "Reply target",
-        href: `#/remote/${sessionID}`,
+        label: "",
       });
       assertEquals(
         feedback.failure?.value.diagnosticID,
@@ -97,7 +96,13 @@ for (const kind of ["permission", "question", "form"] as const) {
       assertEquals(sent.filter((frame) => frame.t === "request").length, 1);
       assertEquals(admitted.state.phase, "sending");
       owner.clear();
-      assertEquals(owner.current()?.kind, "pending");
+      if (kind === "question") {
+        assertEquals(owner.current(), undefined);
+        assertEquals(
+          rpc.questionResponse("native-request")?.feedback?.kind,
+          "pending",
+        );
+      } else assertEquals(owner.current()?.kind, "pending");
     } finally {
       tracker.stop();
     }
@@ -111,7 +116,7 @@ Deno.test("new local failure stays visible without settling older owned work", (
     const operation = rpc.start("permission.reply", {
       sessionID,
       requestID: "pending-request",
-      reply: "once",
+      optionId: "once",
     });
     owner.fail(
       new RequestFailure({

@@ -1,0 +1,25 @@
+{
+  "issue": "D99/D100",
+  "frames": {
+    "composer-model@1280": "The open Model menu groups models by provider and highlights GPT-6.1 Sol as selected.",
+    "composer-agent@1280": "The open Agent menu lists Build, Plan and Review with their descriptions.",
+    "composer-variant@1280": "The open Variant menu highlights High and offers Medium.",
+    "composer-draft@1280": "The filled composer shows an image chip above the control row and an enabled Send button.",
+    "transcript-reply@1280": "The release-review transcript shows an attached file, the reply, a Work log and token and cost totals; the rail shows tracked and discovered projects with a working lamp.",
+    "terminal-dock@1280": "The dock shows a Release checks terminal with two PASS lines above the composer.",
+    "panel-sessions@1280": "The Sessions tab shows the Release review task and its Review release evidence session.",
+    "panel-timeline@1280": "The Timeline tab shows the release checklist entry.",
+    "panel-work-collapsed@1280": "The Work tab shows a collapsed shell action without its output.",
+    "panel-work-expanded@1280": "The expanded shell action shows the release-check output.",
+    "panel-images-yours@1280": "Images shows Your images selected and the uploaded panel mockup.",
+    "panel-images-agent@1280": "Images shows Agent images selected and the agent's panel review.",
+    "image-dialog@1280": "The panel review opens in an image dialog over the darkened page.",
+    "permission-dock@1280": "A pending shell command has a permission dock with Allow once and a red attention lamp.",
+    "panel-activity@1280": "The Activity tab shows a dated manual Allow once entry for the release check command.",
+    "transcript-running@1280": "After reload the partial report reply and its running progress remain visible.",
+    "transcript-error@1280": "After reload the report reply shows the provider failure and a Details control.",
+    "settings-programs@1280": "The Programs board shows Release engineering and Design tools with their project assignments.",
+    "settings-execution@1280": "Project Settings shows the Host override and the parent program's Code review (Debian) container choice.",
+    "form-dock@1280": "The report export form shows the prefilled December release name, format choices and Review answers."
+  }
+}

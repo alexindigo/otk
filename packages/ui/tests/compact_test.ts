@@ -1,29 +1,33 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects } from "@std/assert";
-import { CommandHub, effectiveSelection, emptyDraft } from "@otk/client";
-import type { PromptContext } from "../registries/prompt.ts";
-import { compactionLabel } from "../components/parts/compaction.ts";
+import {
+  CommandHub,
+  effectiveSelection,
+  emptyDraft,
+  legacyCompactionView,
+} from "@otk/client";
+import type { ComposerBindings as PromptContext } from "../registries/prompt.ts";
 
 Deno.test("compaction renders its provider lifecycle independently of prompt pending", () => {
   const part = { kind: "compaction" as const, id: "compact" };
   assertEquals(
-    compactionLabel({ ...part, status: "queued" }, false),
-    "Compacting\u2026",
+    legacyCompactionView({ ...part, status: "queued" }, false).phase,
+    "live",
   );
   assertEquals(
-    compactionLabel({ ...part, status: "running" }, false),
-    "Compacting\u2026",
+    legacyCompactionView({ ...part, status: "running" }, false).phase,
+    "live",
   );
   assertEquals(
-    compactionLabel({ ...part, status: "completed" }, true),
-    "Session compacted",
+    legacyCompactionView({ ...part, status: "completed" }, true).phase,
+    "done",
   );
   assertEquals(
-    compactionLabel({ ...part, status: "failed" }, true),
-    "Compaction failed",
+    legacyCompactionView({ ...part, status: "failed" }, true).phase,
+    "failed",
   );
-  assertEquals(compactionLabel(part, true), "Compacting\u2026");
-  assertEquals(compactionLabel(part, false), "Session compacted");
+  assertEquals(legacyCompactionView(part, true).phase, "live");
+  assertEquals(legacyCompactionView(part, false).phase, "done");
 });
 
 Deno.test("compact is prompt-scoped, current-target-only and captures the shared next model after readiness", async () => {

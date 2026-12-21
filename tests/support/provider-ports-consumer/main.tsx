@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createSignal, onSettled, Show } from "solid-js";
 import { render } from "@solidjs/web";
-import { CommandHub } from "@otk/client";
+import { CommandHub, operationNotice, type OperationReport } from "@otk/client";
 import {
   browserThemeEnvironment,
   CommandProvider,
@@ -24,6 +24,10 @@ theme.start();
 const hubs = [new CommandHub(), new CommandHub()];
 const keyboards = hubs.map((commands) => createKeyboard(commands, () => {}));
 const failureOwners = hubs.map((hub) => (cause: unknown) => cause === hub);
+const [reported, setReported] = createSignal("");
+const reporters = hubs.map((_, index) => (report: OperationReport) => {
+  setReported(`${index}:${report.kind}:${report.title}`);
+});
 hubs.forEach((hub, index) =>
   hub.register({
     id: "probe.identity",
@@ -57,6 +61,9 @@ function Consumer() {
       <output id="failure-owned">
         {String(ports.failureOwned === failureOwners[selected()])}
       </output>
+      <output id="report-operation">
+        {String(ports.reportOperation === reporters[selected()])}
+      </output>
       <button
         type="button"
         id="copy-ports"
@@ -65,6 +72,7 @@ function Consumer() {
           if (!copy.failureOwned?.(hubs[selected()])) {
             throw new Error("Copied failure ownership port is stale");
           }
+          copy.reportOperation?.(operationNotice("info", "Copied ports"));
           void copy.commands.run<number>("probe.identity").then((identity) =>
             setCopied(String(identity))
           );
@@ -73,6 +81,7 @@ function Consumer() {
         Copy and use ports
       </button>
       <output id="copied">{copied()}</output>
+      <output id="reported">{reported()}</output>
     </section>
   );
 }
@@ -94,6 +103,7 @@ render(() => (
       commands={hubs[selected()]}
       keyboard={keyboards[selected()]}
       failureOwned={failureOwners[selected()]}
+      reportOperation={reporters[selected()]}
     >
       <Show when={shown()}>
         <Consumer />

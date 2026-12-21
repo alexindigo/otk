@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import {
+  type HostedContentOp as ContentOp,
+  hostedRegistration,
+  type HostedSessionMetadata as IndexEntry,
+} from "../../../tests/support/hosted-registration.ts";
+import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { opencodeV1SessionID } from "@otk/harness-opencode-v1";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { assert, assertEquals } from "@std/assert";
 import { fromFileUrl, join } from "@std/path";
-import type { ContentOp } from "@otk/protocol";
-import type { SessionMetadata as IndexEntry } from "@otk/protocol";
 import { loadServiceConfig } from "../../../core/config/loader.ts";
-import { OpencodeV1Adapter as Opencode1Adapter } from "../adapter.ts";
-import { StreamBuffers } from "@otk/content";
+import { IndexStore } from "../../../core/index/store.ts";
+import { registration } from "../registration.ts";
 import type { Envelope } from "../types.ts";
 import { cfg, fixture } from "../../../tests/support/config.ts";
 
@@ -185,18 +189,27 @@ test("adapter maps legacy event chain while ignoring its captured durable sync c
     });
     return Promise.resolve(new Response(stream));
   };
-  const adapter = new Opencode1Adapter(cfg, new StreamBuffers(), fetcher);
+  const adapter = hostedRegistration(
+    registration(cfg, fetcher),
+    cfg.messages,
+  );
   const ops: ContentOp[] = [], entries: IndexEntry[] = [];
+  const index = new IndexStore();
+  const stopObserving = index.observe(function record(entry) {
+    entries.push(structuredClone(entry));
+  });
   let removed = false, reconnects = 0;
   adapter.core.subscriptions(opencodeV1SessionID.encode(session.id), 1);
   try {
     await adapter.core.start({
+      index,
       connection: (state) => {
         if (state === "reconnecting") reconnects++;
       },
-      indexReset() {},
-      indexUpsert: (entry) => entries.push(structuredClone(entry)),
-      indexRemove: () => {
+      indexReset: index.resetMetadata.bind(index),
+      indexUpsert: index.upsertMetadata.bind(index),
+      indexRemove: (id) => {
+        index.remove(id);
         removed = true;
       },
       content: (_id, op) => ops.push(op),
@@ -241,14 +254,14 @@ test("adapter maps legacy event chain while ignoring its captured durable sync c
         "message.upsert",
         "session.error",
         "permission.upsert",
-        "message.upsert",
         "permission.remove",
-        "question.upsert",
         "message.upsert",
-        "question.remove",
         "question.upsert",
-        "message.upsert",
         "question.remove",
+        "message.upsert",
+        "question.upsert",
+        "question.remove",
+        "message.upsert",
         "message.upsert",
         "part.upsert",
         "part.upsert",
@@ -319,6 +332,7 @@ test("adapter maps legacy event chain while ignoring its captured durable sync c
       errorState: { revision: 3, observations: [] },
     });
     assert(entries.some((entry) => entry.attention.error === "fixture error"));
+    stopObserving();
   } finally {
     await adapter.core.stop();
   }
@@ -370,8 +384,12 @@ test("adapter replays bootstrap events and invalidates streaming ownership on in
       ),
     );
   };
-  const buffers = new StreamBuffers(),
-    adapter = new Opencode1Adapter(settings, buffers, fetcher);
+  const buffers = testPublication(settings.messages),
+    adapter = hostedRegistration(
+      registration(settings, fetcher),
+      settings.messages,
+      buffers,
+    );
   const snapshots: IndexEntry[][] = [], updates: IndexEntry[] = [];
   const send = (type: string, properties: Record<string, unknown>) =>
     controller.enqueue(
