@@ -95,7 +95,7 @@ export interface ComposerSelectionOptions {
   };
   factory?: StateFactory;
   onToolCompleted?: ToolCompletionSource;
-  /** Borrow the session's catalog; only standalone consumers create their own. */
+  /** Use the session's catalog when one is attached. */
   modelCatalog?: ModelCatalogOwner;
   directoryCatalog?: DirectoryCatalogLease;
   /** Reactive directory catalog getter (for draft slot switching & draft->session). */
@@ -229,14 +229,14 @@ export function createActiveDirectoryViews(
 export function createComposerSelection(
   options: ComposerSelectionOptions,
 ): ComposerSelection {
-  const borrowedModels = options.modelCatalog;
-  const fallbackModels = borrowedModels ?? createModelCatalog({
+  const fallbackModels = createModelCatalog({
     connection: () => {
       const c = options.connection();
       return {
         key: c.key,
         connected: c.connected,
-        available: c.models && !resolveActiveDirectoryCatalog(options),
+        available: c.models && !options.modelCatalog &&
+          !resolveActiveDirectoryCatalog(options),
       };
     },
     load: options.load.models,
@@ -264,7 +264,8 @@ export function createComposerSelection(
     () => resolveActiveDirectoryCatalog(options),
     notify,
   );
-  const currentModels = () => activeViews.models ?? fallbackModels;
+  const currentModels = () =>
+    activeViews.models ?? options.modelCatalog ?? fallbackModels;
   const currentAgents = () => activeViews.agents ?? fallbackAgents;
   const state: ComposerSelectionState = {
     get pending() {
@@ -304,9 +305,20 @@ export function createComposerSelection(
     if (!activeViews.lease) notify();
   }
   const stopAgents = fallbackAgents.subscribe(notifyFallback);
-  const stopModels = fallbackModels.subscribe(notifyFallback);
+  let borrowedModels = options.modelCatalog;
+  let stopModels = (borrowedModels ?? fallbackModels).subscribe(notifyFallback);
+  function syncModels(): boolean {
+    const next = options.modelCatalog;
+    if (next === borrowedModels) return false;
+    stopModels();
+    borrowedModels = next;
+    stopModels = (next ?? fallbackModels).subscribe(notifyFallback);
+    return true;
+  }
   const connect = (next = options.connection()) => {
     if (!alive) return;
+    const modelsChanged = syncModels();
+    syncTools();
     const lease = activeViews.sync();
     if (!alive) return;
     const hasSlotted = slottedSources().length > 0;
@@ -316,7 +328,7 @@ export function createComposerSelection(
       models: hasSlotted ? false : next.models,
     };
     if (
-      connectedLease === lease && connection &&
+      !modelsChanged && connectedLease === lease && connection &&
       Object.is(effective.key, connection.key) &&
       effective.connected === connection.connected &&
       effective.agents === connection.agents &&
@@ -337,13 +349,12 @@ export function createComposerSelection(
       connected: effective.connected,
       available: effective.agents,
     });
-    fallbackModels.connect(
-      borrowedModels ? undefined : {
-        key: effective.key,
-        connected: effective.connected,
-        available: effective.models,
-      },
-    );
+    fallbackModels.connect({
+      key: effective.key,
+      connected: effective.connected,
+      available: effective.models && !borrowedModels,
+    });
+    borrowedModels?.connect();
   };
   const slottedSources = () => options.slottedModels?.() ?? [];
   const resolvedSlot = () => {
@@ -423,8 +434,8 @@ export function createComposerSelection(
       stopAgents();
       fallbackAgents.dispose();
       stopModels();
-      if (!borrowedModels) fallbackModels.dispose();
-      stopTools?.();
+      fallbackModels.dispose();
+      stopTools();
       generation++;
       changed();
     },
@@ -592,18 +603,32 @@ export function createComposerSelection(
     },
   };
   const switched = new Set<string>();
-  const stopTools = options.onToolCompleted?.((part) => {
-    if (part.call.status !== "completed") {
-      return;
-    }
-    const name = part.call.selectionIntent?.agent;
-    if (!name || switched.has(part.id)) return;
-    switched.add(part.id);
-    // Use exactly the manual intent, including the agent's configured choices.
-    // Readiness follows reconnect generations and disposal cancels late intents.
-    void ready().then(() => {
-      if (alive) owner.chooseAgent(name);
+  let toolSource: ToolCompletionSource | undefined;
+  let stoppedTools: (() => void) | undefined;
+  let toolGeneration = 0;
+  function stopTools() {
+    toolGeneration++;
+    stoppedTools?.();
+    stoppedTools = undefined;
+  }
+  function syncTools() {
+    const source = options.onToolCompleted;
+    if (source === toolSource) return;
+    stopTools();
+    toolSource = source;
+    switched.clear();
+    const at = toolGeneration;
+    stoppedTools = source?.((part) => {
+      if (part.call.status !== "completed") return;
+      const name = part.call.selectionIntent?.agent;
+      if (!name || switched.has(part.id)) return;
+      switched.add(part.id);
+      // Use the manual intent, including the agent's configured choices.
+      void ready().then(() => {
+        if (alive && at === toolGeneration) owner.chooseAgent(name);
+      });
     });
-  });
+  }
+  syncTools();
   return owner;
 }

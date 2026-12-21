@@ -65,3 +65,23 @@ Deno.test("future instance statuses read as unavailable with their reason", func
   });
   assertEquals(each.instances.at(-1), secondary);
 });
+
+Deno.test("a full harness update retires missing places and adds new ones atomically", function liveRoster() {
+  const roster = { default: primary.id, instances: [primary, secondary] };
+  const fresh = { ...primary, id: "fresh" };
+  const next = updateHarnesses(roster, {
+    t: "harness",
+    state: "connected",
+    target: primary,
+    roster: { default: primary.id, instances: [primary, fresh] },
+  });
+  assertEquals(next.instances.map((item) => item.id), [primary.id, fresh.id]);
+  assertEquals(
+    placeDraftInstances("work", next.instances).map((item) => item.id),
+    [primary.id, fresh.id],
+  );
+  assertEquals(roster.instances.map((item) => item.id), [
+    primary.id,
+    secondary.id,
+  ]);
+});

@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ProjectRecord, TaskRecord } from "@otk/protocol";
+import type {
+  CreatedSessionApproval,
+  ProjectRecord,
+  TaskRecord,
+} from "@otk/protocol";
 import { isSessionID } from "@otk/protocol";
 import { object, sessionID, text } from "../ws/params.ts";
 import { mappedReceipt, metadataReceipt } from "../requests/policies.ts";
@@ -71,17 +75,35 @@ export const pendingTaskCreate = metadataReceipt(
     ) {
       throw new TypeError("Invalid task create correlation");
     }
+    if (
+      row.permissionAuto !== undefined &&
+      typeof row.permissionAuto !== "boolean"
+    ) {
+      throw new TypeError("Invalid initial session approval");
+    }
     return {
       kind: row.kind as "identity" | "marker",
       key,
       directory: text(row, "directory")!,
       ...(row.name === undefined ? {} : { name: text(row, "name")! }),
+      ...(row.permissionAuto === undefined
+        ? {}
+        : { permissionAuto: row.permissionAuto }),
       ...(row.confirmed
         ? { confirmed: parseCreatedSession(row.confirmed) }
         : {}),
     };
   },
 );
+function creationApproval(value: unknown): CreatedSessionApproval {
+  const { selected, effective, projectEnabled } = object(value);
+  if (
+    (selected !== null && typeof selected !== "boolean") ||
+    (projectEnabled !== null && typeof projectEnabled !== "boolean") ||
+    effective !== (selected ?? projectEnabled ?? false)
+  ) throw new TypeError("Invalid session approval receipt");
+  return { selected, effective, projectEnabled };
+}
 export const placedTaskCreate = mappedReceipt<
   "task-session-created",
   RpcResult<"tasks.createSession">
@@ -89,15 +111,21 @@ export const placedTaskCreate = mappedReceipt<
   "task-session-created",
   (value) => {
     const row = object(value);
-    return { task: task(row.task), session: parseCreatedSession(row.session) };
+    return {
+      task: task(row.task),
+      session: parseCreatedSession(row.session),
+      ...(row.approval === undefined
+        ? {}
+        : { approval: creationApproval(row.approval) }),
+    };
   },
-  (value) => ({
-    task: value.task,
-    session: encodeCreatedSession(value.session),
+  ({ session, ...value }) => ({
+    ...value,
+    session: encodeCreatedSession(session),
   }),
-  (value) => ({
-    task: value.task,
-    session: decodeCreatedSession(value.session),
+  ({ session, ...value }) => ({
+    ...value,
+    session: decodeCreatedSession(session),
   }),
 );
 export const movedTaskReceipt = metadataReceipt(

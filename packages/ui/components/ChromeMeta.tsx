@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type Element, For, Show } from "solid-js";
+import { type Element, For, Match, Show, Switch } from "solid-js";
 import type { ComponentProps } from "@solidjs/web";
 import {
   type DisclosureKind,
@@ -14,6 +14,7 @@ import UsageTokenCount from "./UsageTokenCount.tsx";
 import { TreeNode } from "./Tree.tsx";
 import { BoundDisclosure } from "./Disclosure.tsx";
 import { MetaItem } from "./MetaRow.tsx";
+import { metaTextString, metaTextTime, metaTextToken } from "./meta-text.ts";
 import { nativeAttributes } from "./native-attributes.ts";
 import "./ChromeMeta.css" with { type: "text" };
 
@@ -25,15 +26,21 @@ export function MetaText(
   props: { items: readonly (string | Time | TokenCount | undefined | false)[] },
 ): Element {
   return (
-    <For each={metaParts(props.items)}>
+    <For each={metaParts(props.items)} keyed={false}>
       {(item, index) => (
         <>
-          {index() ? META_SEPARATOR : ""}
-          {typeof item === "string"
-            ? item
-            : "display" in item
-            ? <UsageTokenCount count={item} reserveLabelSpace />
-            : <TimeText time={item} />}
+          {index ? META_SEPARATOR : ""}
+          <Switch>
+            <Match when={metaTextString(item())}>
+              {(value) => <>{value()}</>}
+            </Match>
+            <Match when={metaTextToken(item())}>
+              {(count) => <UsageTokenCount count={count()} reserveLabelSpace />}
+            </Match>
+            <Match when={metaTextTime(item())}>
+              {(value) => <TimeText time={value()} />}
+            </Match>
+          </Switch>
         </>
       )}
     </For>

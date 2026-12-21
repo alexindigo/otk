@@ -40,13 +40,13 @@ import {
   type ConfirmActionOptions,
   type Draft,
   type DraftChange,
-  draftHasInput,
   drainCancelInstance,
   drainTargetInstance,
   errorFeedback,
   FeedbackFailure,
   historyTarget,
   LOCAL_SIDECAR,
+  mergeRehomedSelection,
   operationFailure,
   pendingCreationKey,
   type ProjectSelection,
@@ -125,12 +125,11 @@ import type { ContainerDrainDialogInput } from "../features/container-drain-dial
 import { ProviderSettings } from "../features/provider-settings.tsx";
 import SessionView from "../components/SessionView.tsx";
 import { transcriptStatus } from "../components/transcript-status.ts";
-import {
-  DraftSessionNotice,
-  WaitingExecutionNotice,
-} from "../components/ExecutionNotice.tsx";
+import { WaitingExecutionNotice } from "../components/ExecutionNotice.tsx";
 import Settings from "../components/Settings.tsx";
-import AdapterSettings from "../features/adapter-settings.tsx";
+import AdapterSettings, {
+  type AdapterUnprovenInput,
+} from "../features/adapter-settings.tsx";
 import { adapterInstanceStatuses, noAppliedAdapters } from "@otk/client";
 import Setup from "../components/Setup.tsx";
 import type { ThemeEngine } from "../theme/engine.ts";
@@ -373,6 +372,21 @@ export default function Shell(
     (report) => notifications.report(report),
   );
   const keyboard = createKeyboard(commands, fail, isMacKeyboard());
+  async function setAdapter(kind: string, enabled: boolean) {
+    const outcome = await resources.setAdapterSetting(kind, enabled);
+    if (outcome.kind !== "unproven") return;
+    await commands.run("dialog.open", {
+      id: "adapter-unproven-confirm",
+      input: {
+        kind,
+        enabled,
+        reason: outcome.reason,
+        unproven: outcome.unproven,
+        pending: () => resources.pendingAdapter(kind) !== undefined,
+        confirm: () => resources.setAdapterSetting(kind, enabled, true),
+      } satisfies AdapterUnprovenInput,
+    });
+  }
   async function openProjectSettings(
     target: ProjectSelection & { projectID?: string; nativeProjectID?: string },
     ready?: () => void,
@@ -1545,6 +1559,13 @@ export default function Shell(
                                 mountDraftImageComposer: (composerOwner) =>
                                   draftImages.mount(activeKey(), composerOwner),
                                 prefs: () => toggles.state.prefs,
+                                choosePermissionAuto: (target, choice) =>
+                                  commands.run("permission.auto", {
+                                    ...target,
+                                    choice,
+                                  }),
+                                setDraftPermissionAuto:
+                                  navigation.setDraftPermissionAuto,
                                 tabs: () => {
                                   const owner = project();
                                   return owner ? tabsFor(owner) : undefined;
@@ -1591,7 +1612,9 @@ export default function Shell(
                               const presentation = bindSessionPresentation({
                                 rollback: revert,
                                 history: branchHistory,
-                                feedback: ports.feedback,
+                                get feedback() {
+                                  return ports.feedback;
+                                },
                                 retry: () => commands.run("session.retry"),
                                 failures: () => {
                                   const t = liveTarget();
@@ -1680,46 +1703,38 @@ export default function Shell(
                                   />
                                 );
                               };
-                              const draftSessionNotice = () => {
+                              function draftDiscardControl():
+                                | import("@otk/client").ActionControl
+                                | undefined {
                                 const w = liveWaiting();
-                                if (
-                                  !w || liveTarget() || isWaitingExecution()
-                                ) {
-                                  return undefined;
+                                if (w?.phase !== "draft" || liveTarget()) {
+                                  return;
                                 }
-                                const issues = conversation.issues();
-                                const hasText = draftHasInput(currentDraft());
-                                if (!issues.length && !hasText) {
-                                  return undefined;
-                                }
-                                return (
-                                  <DraftSessionNotice
-                                    message={issues[0] ??
-                                      "Unsent draft session"}
-                                    discard={hasText
-                                      ? {
-                                        availability: () => ({
-                                          available: true,
-                                        }),
-                                        subscribe: () => () => {},
-                                        run: async () => {
-                                          await navigation.discardDraft(w.id);
-                                          return { kind: "shown" as const };
-                                        },
-                                      }
-                                      : undefined}
-                                  />
-                                );
-                              };
-                              const draftSendingUnavailable = () => {
+                                return {
+                                  availability: () => ({ available: true }),
+                                  subscribe: () => () => {},
+                                  run: async () => {
+                                    const removed = await navigation
+                                      .discardDraft(w.id);
+                                    return {
+                                      kind: removed ? "shown" : "superseded",
+                                    };
+                                  },
+                                };
+                              }
+                              function draftSendingUnavailable() {
                                 const w = liveWaiting();
-                                if (!w || liveTarget()) return false;
-                                return w.phase === "waiting" ||
-                                  w.phase === "creating" ||
-                                  w.phase === "pending" ||
-                                  w.phase === "failed" ||
-                                  conversation.issues().length > 0;
-                              };
+                                if (!w || liveTarget()) return;
+                                if (w.phase === "failed") {
+                                  return w.reason ??
+                                    "Retry session creation before sending.";
+                                }
+                                if (w.phase !== "draft") {
+                                  return w.reason ??
+                                    "Session creation is in progress.";
+                                }
+                                return conversation.issues()[0];
+                              }
                               return (
                                 <Show
                                   when={!liveTarget() ||
@@ -1824,7 +1839,7 @@ export default function Shell(
                                       isDraft={!liveTarget() && !!liveWaiting()}
                                       waitingExecution={isWaitingExecution()}
                                       waitingNotice={draftWaitingNotice()}
-                                      draftNotice={draftSessionNotice()}
+                                      discardDraft={draftDiscardControl()}
                                       sendingUnavailable={draftSendingUnavailable()}
                                       canEnqueue={!!liveTarget() &&
                                         !actions.selectedEntry()?.deleted &&
@@ -1967,6 +1982,9 @@ export default function Shell(
                                       latestPrompt={liveTarget()
                                         ? session.state.latestPrompt
                                         : undefined}
+                                      sessionSelectionPending={!!liveTarget() &&
+                                        !info() &&
+                                        session.state.continuity !== "missing"}
                                       continuity={liveTarget()
                                         ? session.state.continuity
                                         : "ready"}
@@ -2083,26 +2101,12 @@ export default function Shell(
                                             createdSelection,
                                             rehomedDraft,
                                           ) => {
-                                            const promptSelection = {
-                                              ...selection,
-                                              ...(rehomedDraft.model
-                                                ? { model: rehomedDraft.model }
-                                                : {}),
-                                              ...(rehomedDraft.agent
-                                                ? { agent: rehomedDraft.agent }
-                                                : {}),
-                                              ...(Object.hasOwn(
-                                                  rehomedDraft,
-                                                  "variant",
-                                                )
-                                                ? {
-                                                  variant: rehomedDraft.variant,
-                                                }
-                                                : {}),
-                                            };
                                             await actions.prompt(
                                               parts,
-                                              promptSelection,
+                                              mergeRehomedSelection(
+                                                selection,
+                                                rehomedDraft,
+                                              ),
                                               capture,
                                               mode,
                                               createdSelection,
@@ -2165,7 +2169,7 @@ export default function Shell(
                               statuses={adapterStatuses}
                               pending={resources.pendingAdapter}
                               connected={resources.connected(LOCAL_SIDECAR)}
-                              set={resources.setAdapter}
+                              set={setAdapter}
                             />
                           )}
                         </Show>

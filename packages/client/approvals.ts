@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { ReadState } from "./collection-state.ts";
+import type { CatalogState } from "./catalog-resource.ts";
 import {
   type ApprovalDecision,
   type ApprovalSnapshot,
   canAutoApprove,
+  type CreatedSessionApproval,
   isSessionID,
   type PermissionActivityPage,
+  type PermissionPreview,
   type ProjectEditTarget,
   randomID,
   type ServerFrame,
@@ -33,6 +36,8 @@ export interface ApprovalModel {
   owner(sessionID: string): string | undefined;
   decision(sessionID: string): ApprovalDecision | undefined;
   policy(sessionID: string): ApprovalPolicy;
+  policyReady(sessionID: string): boolean;
+  adoptCreatedPolicy(sessionID: string, approval: CreatedSessionApproval): void;
   canEnable(sessionID: string): boolean;
   activityFor(sessionID: string): ApprovalState["activity"];
   setAuto(sessionID: string, enabled: boolean | null): void;
@@ -75,20 +80,43 @@ export function approvalPolicy(
   snapshot: ApprovalSnapshot,
   id: string,
   requested?: ApprovalChoice,
+  placed?: CreatedSessionApproval,
 ): ApprovalPolicy {
   const decision = snapshot.decisions?.[id];
-  const on = decision?.enabled === true;
+  const initial = decision === undefined ? placed : undefined;
+  const on = decision?.enabled ?? initial?.effective ?? false;
   return {
     on,
-    selected: decision?.scope === "session" ? on : null,
+    selected: decision?.scope === "session" ? on : initial?.selected ?? null,
     ...(requested !== undefined && {
       requested: {
         choice: requested,
         on: requested ?? snapshot.projectFallbacks?.[id] ??
-          (decision?.scope !== "session" && on),
+          (initial
+            ? initial.projectEnabled === true
+            : decision?.scope !== "session" && on),
       },
     }),
   };
+}
+
+/** An explicit draft choice is known even when the native project is not. */
+export function draftApprovalPolicy(
+  preview: CatalogState<PermissionPreview>,
+  override?: boolean,
+): ApprovalPolicy & { ready: boolean; unresolved?: string } {
+  if (override !== undefined) {
+    return { on: override, selected: override, ready: true };
+  }
+  const inherited = preview.tag === "ready" ? preview.value : undefined;
+  if (inherited?.ready) {
+    return { on: inherited.effective, selected: null, ready: true };
+  }
+  const unresolved = inherited?.unresolved ??
+    (preview.tag === "failed"
+      ? "The project permission setting is unavailable."
+      : "Waiting for the project permission setting.");
+  return { on: false, selected: null, ready: false, unresolved };
 }
 
 function confirms(
@@ -157,6 +185,7 @@ export function createApprovals(
   };
   let epoch = 0, activityRevision = 0, stopped = false;
   const choices = new Map<string, Pair>();
+  const placed = new Map<string, CreatedSessionApproval>();
   const retained = new Map<
     string,
     { id: string; pair: Pair; parked?: boolean }
@@ -345,6 +374,14 @@ export function createApprovals(
   const apply = (snapshot: ApprovalSnapshot) => {
     if (value.ready && snapshot.revision < value.snapshot.revision) return;
     const initial = !value.ready;
+    for (const id of placed.keys()) {
+      if (
+        snapshot.decisions?.[id] ||
+        snapshot.projectFallbacks?.[id] !== undefined
+      ) {
+        placed.delete(id);
+      }
+    }
     settleChoices(snapshot);
     publish({ ready: true, snapshot });
     pumpChoices();
@@ -371,7 +408,19 @@ export function createApprovals(
         model.state.snapshot,
         id,
         (pair?.queued ?? pair?.flight)?.value,
+        placed.get(id),
       );
+    },
+    policyReady(id) {
+      return model.state.ready || placed.has(id);
+    },
+    adoptCreatedPolicy(id, approval) {
+      if (
+        stopped || value.snapshot.decisions?.[id] ||
+        value.snapshot.projectFallbacks?.[id] !== undefined
+      ) return;
+      placed.set(id, approval);
+      publish({});
     },
     canEnable: (id) => canAutoApprove(lookup(id)),
     activityFor(id) {
@@ -567,6 +616,7 @@ export function createApprovals(
       if (stopped) return;
       stopped = true;
       choices.clear();
+      placed.clear();
       epoch++;
       running?.controller.abort();
       running = undefined;

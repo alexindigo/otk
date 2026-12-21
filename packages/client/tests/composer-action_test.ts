@@ -376,6 +376,13 @@ for (
       "Sending is not supported here",
     ],
     [
+      "draft adapter refuses the retained input",
+      { sendingUnavailable: "The selected adapter does not accept images." },
+      "send",
+      "send",
+      "The selected adapter does not accept images.",
+    ],
+    [
       "reading chips",
       { chips: [{ pending: true }] },
       "send",

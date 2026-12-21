@@ -8,6 +8,7 @@ import {
 import {
   type CrumbItem,
   crumbPresentation,
+  crumbRetryLabel,
   crumbRowPresentation,
   crumbTitle,
   showCompactCrumbTitle,
@@ -124,4 +125,47 @@ Deno.test("crumb coordinator binds matched chip rename, tooltip and current retr
     undefined,
   );
   await commit;
+});
+
+Deno.test("liveRetry keeps now() reads off crumb mapping and inside the retrying live crumb only", () => {
+  if (!("sessionID" in child)) throw new Error("session fixture required");
+  const project = { sidecarId: "local", directory: "/project" };
+  const retry = { attempt: 2, next: 5000 };
+  const retryingRow = { ...child, actions: { ...child.actions, retry } };
+  const quietRow = {
+    ...child,
+    key: "parent",
+    sessionID: "parent",
+    current: false,
+    actions: { ...child.actions, retry },
+  };
+  let nowValue = 2000;
+  let nowReads = 0;
+  const now = () => {
+    nowReads++;
+    return nowValue;
+  };
+
+  const boundRetrying = bindCrumbItem(retryingRow, project, undefined, now, {
+    liveRetry: true,
+  });
+  const boundQuiet = bindCrumbItem(quietRow, project, undefined, now, {
+    liveRetry: true,
+  });
+  assertEquals(nowReads, 0);
+  assertEquals(crumbRetryLabel(boundQuiet, false), undefined);
+  assertEquals(crumbRetryLabel(boundRetrying, true), undefined);
+  assertEquals(nowReads, 0);
+
+  assertEquals(
+    crumbRetryLabel(boundRetrying, false),
+    retryTimingLabel(retry, 2000),
+  );
+  assertEquals(nowReads, 1);
+  nowValue = 3000;
+  assertEquals(
+    crumbRetryLabel(boundRetrying, false),
+    retryTimingLabel(retry, 3000),
+  );
+  assertEquals(nowReads, 2);
 });

@@ -243,4 +243,10 @@ export {
   registerGlobalForms,
 } from "./features/forms.tsx";
 export { registerFilePreviewDialog } from "./components/FilePreview.tsx";
+export {
+  registerSkillPreviewDialog,
+  type SkillPreviewInput,
+  SkillPreviewView,
+} from "./components/SkillPreview.tsx";
+export { registerAdapterDialogs } from "./features/adapter-settings.tsx";
 export { registerProviderDialogs } from "./features/provider-settings.tsx";

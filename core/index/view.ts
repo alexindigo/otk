@@ -16,7 +16,7 @@ export class IndexView {
   #appliedRev = 0;
   #flight?: { epoch: number; rev: number; keys: string[] };
   #selected?: string;
-  #pending = new Map<string, DigestIndexDelta | undefined>();
+  #pending = new Map<string, DigestIndexDelta | "remove" | undefined>();
   #replayedAdmissions = new Set<string>();
   #projections = new Map<string, string>();
   #stops: (() => void)[];
@@ -57,7 +57,7 @@ export class IndexView {
         );
       }),
       index.observeRemoval((id) => {
-        if (this.#ids.has(id)) this.#pending.set(id, undefined);
+        if (this.#ids.has(id)) this.#pending.set(id, "remove");
       }),
     ];
   }
@@ -176,16 +176,18 @@ export class IndexView {
       }
     }
     for (const id of this.#ids) {
-      if (!wanted.has(id)) {
+      if (!wanted.has(id) || !this.index.snapshotEntry(id)) {
         ops.set(id, { op: "evict", id });
         this.#projections.delete(id);
       }
     }
     for (const [id, delta] of this.#pending) {
       if (!this.index.snapshotEntry(id)) {
-        if (this.#ids.has(id)) ops.set(id, { op: "remove", id });
+        if (delta === "remove" && this.#ids.has(id)) {
+          ops.set(id, { op: "remove", id });
+        }
       } else if (wanted.has(id)) {
-        if (delta && this.#ids.has(id)) {
+        if (delta && delta !== "remove" && this.#ids.has(id)) {
           ops.set(id, {
             op: "digest",
             ...delta,

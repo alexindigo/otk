@@ -125,6 +125,7 @@ test.describe("synthetic V2 fresh install startup gate", () => {
     const initial = await state.observe<SyntheticObservation>();
     const seed = initial.syntheticV2;
     expect(seed.sessions.all.length).toBeGreaterThanOrEqual(6);
+    const traffic = await wire(page);
 
     // 1. Fresh install starts with adapters off by default.
     await page.goto(state.url);
@@ -141,29 +142,34 @@ test.describe("synthetic V2 fresh install startup gate", () => {
       (await state.observe<SyntheticObservation>()).browserOperationErrors,
     ).toEqual([]);
 
-    // 2. Enable the V2 host adapter in Settings and verify restart prompt.
+    // 2. Enable the V2 host adapter and observe live application in Settings.
     await openSettings.click();
     const adapters = page.getByRole("region", { name: "Adapters" });
-    const v2Switch = adapters.getByRole("switch", { name: /\bV2$/ });
+    const v2Switch = page.getByRole("switch", { name: /\bV2$/ });
     await expect(v2Switch).toBeVisible();
     await expect(v2Switch).not.toBeChecked();
+    const beforeToggle = traffic.connections();
+    expect(beforeToggle).toEqual({ opened: 1, closed: 0 });
     await v2Switch.click();
     await expect(v2Switch).toBeChecked();
-    await expect(v2Switch).not.toHaveAttribute("aria-busy", "true");
+    await expect(adapters.locator("label").filter({ has: v2Switch }))
+      .not.toHaveAttribute("aria-busy", "true");
     await expect(
-      adapters.getByText("Changes take effect when OTK restarts."),
-    ).toBeVisible();
+      adapters.getByText(/take effect when OTK restarts/i),
+    ).toHaveCount(0);
+    const { items } = await state.product("adapters.list", {});
+    expect(items).toContainEqual(expect.objectContaining({
+      label: expect.stringMatching(/\bV2$/),
+      enabled: true,
+      applied: true,
+    }));
 
-    // 3. Restart OTK and open the shell: all 3 synthetic projects hydrate.
-    await state.controller.call("restart", {
-      lease: state.lease.lease,
-      target: "sidecar",
-    });
-    const traffic = await wire(page);
-    await page.goto(state.url);
+    // 3. All three projects hydrate in the original page and sidecar socket.
+    await page.getByRole("button", { name: "Close settings" }).click();
     await expect(page.getByText("No adapter is on yet.", { exact: true }))
       .toHaveCount(0);
     await expectAllSyntheticProjects(page, seed);
+    expect(traffic.connections()).toEqual(beforeToggle);
 
     // 4. Open both witness sessions in alpha and confirm their messages paint.
     const alphaRow = page.locator(

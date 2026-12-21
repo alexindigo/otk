@@ -3,6 +3,7 @@ import {
   browserThemeEnvironment,
   createUiRegistries,
   registerActivityPanel,
+  registerAdapterDialogs,
   registerAgentPart,
   registerAttachmentsPrompt,
   registerAutoApprovePrompt,
@@ -38,6 +39,7 @@ import {
   registerSearchTool,
   registerSessionsPanel,
   registerShellPrompt,
+  registerSkillPreviewDialog,
   registerSkillsPrompt,
   registerSkillTool,
   registerSlashPrompt,
@@ -81,6 +83,7 @@ export function applicationUi(): UiRegistries {
   registerFilePart(ui.parts);
   registerImageDialog(ui.dialogs);
   registerFilePreviewDialog(ui.dialogs);
+  registerSkillPreviewDialog(ui.dialogs);
   registerAgentPart(ui.parts);
   registerCompactionPart(ui.parts);
   registerUnknownPart(ui.parts);
@@ -104,6 +107,7 @@ export function applicationUi(): UiRegistries {
   registerGlobalForms(ui.global);
   registerCommandDialogs(ui.dialogs);
   registerProjectDialogs(ui.dialogs);
+  registerAdapterDialogs(ui.dialogs);
   registerProviderDialogs(ui.dialogs);
   registerTaskDialogs(ui.dialogs);
   registerSessionsPanel(ui.panels);

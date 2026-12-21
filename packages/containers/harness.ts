@@ -36,29 +36,76 @@ export interface DockerLifecycle {
 
 export const dockerDisplayName = "OpenCode";
 
+type InnerFactory = (
+  paths: { serviceFile: string; db: string; statePath: string },
+  externalTools: readonly ExternalToolRegistration[],
+  environment: (instance: string) => EnvironmentView | undefined,
+) => Harness & {
+  activeSessions?(signal: AbortSignal): Promise<number>;
+  placeChanged?(): Promise<void>;
+};
+
+type DockerPlaceOptions = InstancePorts & {
+  config: DockerConfig;
+  statePath: string;
+  attachOnly?: boolean;
+  loadTemplates?: () => Promise<readonly LoadedContainerTemplate[]>;
+  templateStatus?: (update: TemplateUpdate | undefined) => void;
+  pathOverrides?: () => readonly import("./path-overrides.ts").PathOverride[];
+  credentialCommand?: CredentialCommand;
+  inspectActivity?(serviceFile: string, signal: AbortSignal): Promise<number>;
+};
+
+interface DockerPlace extends DockerLifecycle {
+  environmentView(instance: string): EnvironmentView | undefined;
+  createPrimaryHarness(makeInner: InnerFactory): Harness;
+  startPlace(bootstrap?: () => Promise<void>): Promise<void>;
+  stopPlace(): Promise<void>;
+}
+
+/** Compatibility composition for callers with one combined lifetime. */
 export function createDockerHarness(
-  options: InstancePorts & {
-    config: DockerConfig;
-    statePath: string;
-    attachOnly?: boolean;
-    loadTemplates?: () => Promise<readonly LoadedContainerTemplate[]>;
-    templateStatus?: (update: TemplateUpdate | undefined) => void;
-    pathOverrides?: () => readonly import("./path-overrides.ts").PathOverride[];
-    credentialCommand?: CredentialCommand;
-    makeInner(
-      paths: { serviceFile: string; db: string; statePath: string },
-      externalTools: readonly ExternalToolRegistration[],
-      environment: (instance: string) => EnvironmentView | undefined,
-    ): Harness & {
-      activeSessions?(signal: AbortSignal): Promise<number>;
-      placeChanged?(): Promise<void>;
-    };
-  },
+  options: DockerPlaceOptions & { makeInner: InnerFactory },
 ): Harness & DockerLifecycle & {
   environmentView(instance: string): EnvironmentView | undefined;
 } {
-  const { config, statePath, makeInner } = options;
-  let capabilitySink: HarnessSink | undefined;
+  const place = createDockerPlace(options);
+  const primary = place.createPrimaryHarness(options.makeInner);
+  return {
+    ...place,
+    ...primary,
+    core: Object.create(primary.core, {
+      start: {
+        value: (sink: HarnessSink) =>
+          place.startPlace(() => primary.core.start(sink)),
+      },
+      stop: {
+        value: async () => {
+          const results = await Promise.allSettled([
+            primary.core.stop(),
+            place.stopPlace(),
+          ]);
+          const failures = results.flatMap((result) =>
+            result.status === "rejected" ? [result.reason] : []
+          );
+          if (failures.length === 1) throw failures[0];
+          if (failures.length) throw new AggregateError(failures);
+        },
+      },
+    }),
+  };
+}
+
+/** The running container, its watch and brokers belong to the place. */
+export function createDockerPlace(options: DockerPlaceOptions): DockerPlace {
+  const { config, statePath } = options;
+  type Primary = {
+    refresh(): Promise<void>;
+    sink: HarnessSink;
+    activeSessions?: (signal: AbortSignal) => Promise<number>;
+  };
+  let primary: Primary | undefined;
+  let bootstrapPrimary: (() => Promise<void>) | undefined;
   let place: ContainerStart | undefined;
   function environmentView(owner: string) {
     if (!place) return;
@@ -82,35 +129,16 @@ export function createDockerHarness(
       place = start;
       if (status !== "running") callbacks.stop();
       options.status?.(status, cause, start);
-      innerPlaceChanged();
-      capabilitySink?.capabilitiesChanged?.();
+      void primary?.refresh().catch((error) => {
+        options.log?.("warn", `Cannot attach ${config.instance}: ${error}`);
+      });
+      primary?.sink.capabilitiesChanged?.();
     },
   });
   const { activeServiceFile: serviceFile, db } = dockerPaths(config);
-  // Capabilities and storage are needed by application composition before
-  // start. The stock adapter's constructor performs no discovery or I/O.
-  const inner = makeInner(
-    { serviceFile, db, statePath },
-    externalToolCommands(
-      config.home,
-      "container",
-      instance.externalStatus.bind(instance),
-      instance.externalSignIn.bind(instance),
-      options.credentialCommand,
-    ),
-    environmentView,
-  );
   let startup: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
   let boot: AbortController | undefined;
-  type InnerBoot = { stopping?: Promise<void> };
-  let innerBoot: InnerBoot | undefined;
-  function innerPlaceChanged() {
-    if (!innerBoot) return;
-    void inner.placeChanged?.().catch((error) => {
-      options.log?.("warn", `Cannot attach ${config.instance}: ${error}`);
-    });
-  }
   type AttachRetry = {
     abort: AbortController;
     failure: VerificationUnavailable;
@@ -168,42 +196,24 @@ export function createDockerHarness(
       );
     }
     await instance.applyTemplate(update.config, signal, (current) => {
-      if (!inner.activeSessions) {
-        throw new Error("Cannot verify active sessions");
+      if (primary?.activeSessions) return primary.activeSessions(current);
+      if (options.inspectActivity) {
+        return options.inspectActivity(serviceFile, current);
       }
-      return inner.activeSessions(current);
+      throw new Error("Cannot verify active sessions");
     });
     options.templateStatus?.(undefined);
   }
-  function retireInner(attempt = innerBoot): Promise<void> {
-    return attempt
-      ? attempt.stopping ??= Promise.resolve().then(() => inner.core.stop())
-      : Promise.resolve();
-  }
   const release = async () => {
     callbacks.stop();
-    try {
-      await retireInner();
-    } finally {
-      if (boot) await instance.stop();
-    }
+    if (boot) await instance.stop();
   };
-  const connect = async (sink: HarnessSink, signal: AbortSignal) => {
+  const connect = async (signal: AbortSignal) => {
     signal.throwIfAborted();
     if (!instance.running) return;
-    if (!innerBoot) {
-      const attempt = innerBoot = {};
-      try {
-        await inner.core.start(sink);
-      } catch (error) {
-        try {
-          await retireInner(attempt);
-        } finally {
-          innerBoot = undefined;
-        }
-        throw error;
-      }
-    } else await inner.placeChanged?.();
+    const bootstrap = bootstrapPrimary;
+    bootstrapPrimary = undefined;
+    if (bootstrap) await bootstrap();
     signal.throwIfAborted();
     instance.watch(signal);
   };
@@ -225,7 +235,6 @@ export function createDockerHarness(
 
   async function retryAttach(
     owner: AttachRetry,
-    sink: HarnessSink,
     lifetime: AbortSignal,
   ) {
     const signal = AbortSignal.any([lifetime, owner.abort.signal]);
@@ -260,7 +269,7 @@ export function createDockerHarness(
     // Publication commits admission. Even if an explicit control cancelled its
     // probe signal at that edge, it must join the committed inner bootstrap.
     try {
-      await connect(sink, lifetime);
+      await connect(lifetime);
     } catch (error) {
       if (!lifetime.aborted) await attachFailed(error, lifetime);
     }
@@ -268,14 +277,13 @@ export function createDockerHarness(
 
   function startRetry(
     failure: VerificationUnavailable,
-    sink: HarnessSink,
     signal: AbortSignal,
   ) {
     if (reattach || signal.aborted) return;
     const owner: AttachRetry = {
       abort: new AbortController(),
       failure,
-      done: Promise.resolve().then(() => retryAttach(owner, sink, signal))
+      done: Promise.resolve().then(() => retryAttach(owner, signal))
         .finally(() => reattach = undefined),
     };
     reattach = owner;
@@ -292,21 +300,21 @@ export function createDockerHarness(
     return owner?.failure;
   }
 
-  const start = async (sink: HarnessSink): Promise<void> => {
+  const startPlace = async (bootstrap?: () => Promise<void>): Promise<void> => {
     if (startup || stopping) {
-      throw new Error("Docker harness has already started or stopped");
+      throw new Error("Docker place has already started or stopped");
     }
     boot = new AbortController();
-    capabilitySink = sink;
+    bootstrapPrimary = bootstrap;
     const signal = boot.signal;
     startup = (async () => {
       try {
         await instance.start(signal, false, options.attachOnly);
-        await connect(sink, signal);
+        await connect(signal);
       } catch (error) {
         if (options.attachOnly && !signal.aborted) {
           if (error instanceof VerificationUnavailable) {
-            startRetry(error, sink, signal);
+            startRetry(error, signal);
           } else await attachFailed(error, signal);
           return;
         }
@@ -334,28 +342,19 @@ export function createDockerHarness(
       templateTimer = setInterval(refreshTemplateUpdate, 2_000);
     }
   };
-  const stop = () =>
+  const stopPlace = () =>
     stopping ??= (async () => {
       boot?.abort();
       clearInterval(templateTimer);
-      // The inner start can be awaiting its stream. Retire it before joining
-      // any outer operation that might be awaiting that bootstrap.
-      const innerStop = Promise.allSettled([retireInner()]);
       const retryStop = Promise.allSettled([cancelRetry()]);
       await startup?.catch(() => {});
       await control?.catch(() => {});
       await refreshing;
       await retryStop;
-      try {
-        const [retired] = await innerStop;
-        if (retired.status === "rejected") throw retired.reason;
-      } finally {
-        callbacks.stop();
-        if (boot) await instance.stop();
-      }
+      await release();
     })();
   function change(action: "start" | "stop" | "apply") {
-    if (!boot || !capabilitySink || stopping || control) {
+    if (!boot || stopping || control) {
       return Promise.reject(
         new OperationFailure(
           "rejected",
@@ -365,7 +364,6 @@ export function createDockerHarness(
       );
     }
     const signal = boot.signal;
-    const sink = capabilitySink;
     templateEpoch++;
     let paused: VerificationUnavailable | undefined;
     return control = (async () => {
@@ -375,28 +373,28 @@ export function createDockerHarness(
       signal.throwIfAborted();
       if (action === "stop") {
         await instance.halt(signal);
-        await inner.placeChanged?.();
+        await primary?.refresh();
       } else if (action === "apply") {
         await applyTemplate(signal);
-        await connect(sink, signal);
-        if (paused && !instance.running) startRetry(paused, sink, signal);
-      } else if (!instance.running || !innerBoot) {
+        await connect(signal);
+        if (paused && !instance.running) startRetry(paused, signal);
+      } else if (!instance.running || bootstrapPrimary) {
         if (!instance.running) {
           await instance.stop(); // join a retired watcher before installing a new one
           await instance.start(signal, true);
         }
-        await connect(sink, signal);
+        await connect(signal);
       }
     })().catch((error) => {
       if (error instanceof VerificationUnavailable && options.attachOnly) {
-        if (!instance.running) startRetry(error, sink, signal);
+        if (!instance.running) startRetry(error, signal);
         throw error;
       }
       if (
         paused && action === "apply" && !instance.running &&
         !(error instanceof NeedsRecovery)
       ) {
-        startRetry(paused, sink, signal);
+        startRetry(paused, signal);
       }
       if (action === "apply" && !(error instanceof NeedsRecovery)) throw error;
       if (!(error instanceof NeedsRecovery)) {
@@ -420,58 +418,127 @@ export function createDockerHarness(
       refreshTemplateUpdate();
     });
   }
-  const prompt = inner.capabilities.prompt;
-  const inherited = prompt
-    ? Object.freeze({
-      ...inner.capabilities,
-      prompt: {
-        ...prompt,
-        prompt: async (...args: Parameters<typeof prompt.prompt>) => {
-          try {
-            return await prompt.prompt(...args);
-          } catch (error) {
-            throw providerLoginFailure(error, instance.loginCommands);
-          }
-        },
-      },
-    })
-    : inner.capabilities;
-  const registry = new CapabilityRegistry();
-  registry.register("callbacks", callbacks);
-  if (inner.capabilities.providers) {
-    registry.register(
-      "providers",
-      relayProviders(inner.capabilities.providers, callbacks),
+  function createPrimaryHarness(makeInner: InnerFactory): Harness {
+    const inner = makeInner(
+      { serviceFile, db, statePath },
+      externalToolCommands(
+        config.home,
+        "container",
+        instance.externalStatus.bind(instance),
+        instance.externalSignIn.bind(instance),
+        options.credentialCommand,
+      ),
+      environmentView,
     );
+    let owner: Primary | undefined;
+    let starting: Promise<void> | undefined;
+    let startingNow = false;
+    let retired: Promise<void> | undefined;
+    function refresh(): Promise<void> {
+      if (retired || primary !== owner || !owner) return Promise.resolve();
+      if (starting) {
+        return startingNow ? starting : inner.placeChanged?.() ?? starting;
+      }
+      if (!instance.running) return Promise.resolve();
+      const sink = owner.sink;
+      startingNow = true;
+      return starting = Promise.resolve().then(() => {
+        if (!retired) return inner.core.start(sink);
+      }).finally(() => startingNow = false);
+    }
+    async function start(sink: HarnessSink): Promise<void> {
+      if (primary || owner || retired) {
+        throw new Error("A primary adapter is already attached or retired");
+      }
+      primary = owner = {
+        refresh,
+        sink,
+        activeSessions: inner.activeSessions?.bind(inner),
+      };
+      try {
+        await refresh();
+      } catch (error) {
+        try {
+          await stop();
+        } catch (cleanup) {
+          throw new AggregateError(
+            [error, cleanup],
+            "Primary adapter cleanup failed",
+          );
+        }
+        throw error;
+      }
+    }
+    function stop(): Promise<void> {
+      if (retired) return retired;
+      if (owner && primary === owner) primary = undefined;
+      return retired = (async () => {
+        if (!starting) return;
+        try {
+          await inner.core.stop();
+        } finally {
+          await starting.catch(() => {});
+        }
+      })();
+    }
+    const prompt = inner.capabilities.prompt;
+    const inherited = prompt
+      ? Object.freeze({
+        ...inner.capabilities,
+        prompt: {
+          ...prompt,
+          prompt: async (...args: Parameters<typeof prompt.prompt>) => {
+            try {
+              return await prompt.prompt(...args);
+            } catch (error) {
+              throw providerLoginFailure(error, instance.loginCommands);
+            }
+          },
+        },
+      })
+      : inner.capabilities;
+    const registry = new CapabilityRegistry();
+    registry.register("callbacks", callbacks);
+    if (inner.capabilities.providers) {
+      registry.register(
+        "providers",
+        relayProviders(inner.capabilities.providers, callbacks),
+      );
+    }
+    const reason = "The session's container is not running.";
+    registry.register("containerTerminal", {
+      status: () =>
+        instance.running ? { available: true } : { available: false, reason },
+      launch: (directory, term) =>
+        instance.running
+          ? { argv: instance.terminalArgv(directory, term) }
+          : { reason },
+    });
+    return {
+      storage: inner.storage?.bind(inner),
+      catalogSnapshots: inner.catalogSnapshots?.bind(inner),
+      capabilities: Object.freeze({ ...inherited, ...registry.capabilities }),
+      // Keep hosted getters (snapshot and creation witness) live across starts.
+      core: Object.create(inner.core, {
+        kind: { value: "opencode-in-docker" },
+        // Before the first connection, the stock adapter has no observed
+        // version yet; our successful launch required the pinned version.
+        version: { get: () => inner.core.version || OPENCODE_VERSION },
+        start: { value: start },
+        stop: { value: stop },
+      }),
+    };
   }
-  const reason = "The session's container is not running.";
-  registry.register("containerTerminal", {
-    status: () =>
-      instance.running ? { available: true } : { available: false, reason },
-    launch: (directory, term) =>
-      instance.running
-        ? { argv: instance.terminalArgv(directory, term) }
-        : { reason },
-  });
   return {
     environmentView,
+    createPrimaryHarness,
+    startPlace,
+    stopPlace,
     startContainer: () => change("start"),
     stopContainer: () => change("stop"),
     applyContainerTemplate: () => change("apply"),
     currentTemplateChanges,
     activeMounts: () => instance.activeMounts,
-    storage: inner.storage?.bind(inner),
-    catalogSnapshots: inner.catalogSnapshots?.bind(inner),
-    capabilities: Object.freeze({ ...inherited, ...registry.capabilities }),
-    // Keep hosted getters (snapshot and creation witness) live across starts.
-    core: Object.create(inner.core, {
-      kind: { value: "opencode-in-docker" },
-      // Before the first connection, the stock adapter has no observed
-      // version yet; our successful launch required the pinned version.
-      version: { get: () => inner.core.version || OPENCODE_VERSION },
-      start: { value: start },
-      stop: { value: stop },
-    }),
   };
 }
 

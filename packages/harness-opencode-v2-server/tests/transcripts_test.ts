@@ -2190,6 +2190,7 @@ Deno.test("V2 page read rechecks session presentation if observe clears it durin
       t.observe({
         ...rawSession,
         title: "Updated Title",
+        model: { providerID: "selected", id: "astra", variant: "high" },
         time: { created: 1, updated: 5 },
       });
     }
@@ -2204,10 +2205,97 @@ Deno.test("V2 page read rechecks session presentation if observe clears it durin
     );
     assertEquals(page.page?.session?.id, id);
     assertEquals(page.page?.session?.title, "Updated Title");
+    assertEquals(page.page?.session?.selection, {
+      agent: undefined,
+      model: { provider: "selected", model: "astra" },
+      variant: "high",
+    });
   } finally {
     await t.stop();
   }
 });
+
+for (
+  const { type, choice, field, expected, subscribed } of [
+    {
+      type: "session.model.selected",
+      choice: {
+        model: { id: "astra", providerID: "selected", variant: "high" },
+      },
+      field: "model",
+      subscribed: true,
+      expected: {
+        agent: undefined,
+        model: { model: "astra", provider: "selected" },
+        variant: "high",
+      },
+    },
+    {
+      type: "session.agent.selected",
+      choice: { agent: "review" },
+      field: "agent",
+      subscribed: false,
+      expected: { agent: "review", model: undefined, variant: undefined },
+    },
+  ] as const
+) {
+  Deno.test(`V2 empty transcript pages refresh cached selection after ${type} (subscribed: ${subscribed})`, async () => {
+    let sessionReads = 0;
+    const api = {
+      session: {
+        inbox: { list: () => Promise.resolve([]) },
+        get() {
+          sessionReads++;
+          return Promise.resolve({
+            id: "ses_fixture",
+            projectID: "p",
+            location: { directory: "/project" },
+            time: { created: 1, updated: 2 },
+          });
+        },
+      },
+      message: { list: () => Promise.resolve({ data: [], cursor: {} }) },
+    };
+    const client = {
+      service: { version: "2.2.6" },
+      failureFacts: requestFailureFacts,
+      read: <T>(run: (api: unknown) => Promise<T>) => run(api),
+    } as unknown as V2Client;
+    const transcript = legacyTranscriptFixture({
+      publication: testPublication(),
+      client: () => client,
+      policy: { ...policy, prefetchbytes: 0 },
+      facts: () =>
+        Promise.resolve({
+          source: "sql:fixture",
+          contexts: {},
+          metadata: { boundaries: [] },
+        }),
+      diagnostic(error) {
+        throw error;
+      },
+      content() {},
+      invalidated() {},
+    });
+    const signal = new AbortController().signal;
+    try {
+      transcript.start();
+      if (subscribed) transcript.subscriptions(id, 1);
+      const before = await transcript.listFacts(id, undefined, signal);
+      assertEquals(before.page?.session?.selection?.[field], undefined);
+      await transcript.event({
+        type,
+        data: { sessionID: "ses_fixture", ...choice },
+      });
+      const after = await transcript.listFacts(id, undefined, signal);
+      assertEquals(after.page?.activePrompt, undefined);
+      assertEquals(after.page?.session?.selection, expected);
+      assertEquals(sessionReads, 1);
+    } finally {
+      await transcript.stop();
+    }
+  });
+}
 
 Deno.test("V2 cancelled page read does not map or repopulate #live when there are no pending child lookups", async () => {
   const id = "opcv2-ses_abort_map";

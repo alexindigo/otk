@@ -39,12 +39,17 @@ export function sessionPorts(o: {
   session: ClientSession;
   guard: { mark(owner: string, dirty: boolean, input?: string): void };
   prefs(): Preferences;
+  choosePermissionAuto(
+    target: Selection,
+    choice: boolean | null,
+  ): Promise<void>;
   liveClock?: SessionPorts["liveClock"];
   tabs?(): ClientTabs | undefined;
   mountDraftImageComposer?: SessionPorts["mountDraftImageComposer"];
 }): SessionPorts {
   const target = { ...o.target }, { resources, actions, session } = o;
   const connection = resources.sidecars.connection(target.sidecarId);
+  const approvals = resources.approvals(target.sidecarId);
   const entities = () => resources.inbox(target.sidecarId).entities;
   const sessionKey = entityKey("session", target.sessionID);
   const shells = () => sessionShells(entities(), sessionKey);
@@ -172,14 +177,26 @@ export function sessionPorts(o: {
     get frecencyCatalog() {
       return session.frecencyCatalog;
     },
-    approvals: resources.approvals(target.sidecarId),
-    approvalTarget: () => {
+    bumpFrecency: (path) =>
+      rpc("frecency.bump", { sessionID: target.sessionID, path }),
+    permissionPolicy() {
       const family = actions.family(target);
       const sessionID = family.rootID ?? family.sessionID;
+      if (!approvals.policyReady(sessionID)) return;
+      const title = sessionID === target.sessionID
+        ? undefined
+        : resources.entry(target.sidecarId, sessionID)?.title;
       return {
-        sidecarId: target.sidecarId,
-        sessionID,
-        title: resources.entry(target.sidecarId, sessionID)?.title,
+        ...approvals.policy(sessionID),
+        ready: true,
+        scope: title
+          ? `${title} and its helpers`
+          : "this session and its helpers",
+        onChoose: (choice) =>
+          o.choosePermissionAuto(
+            { sidecarId: target.sidecarId, sessionID },
+            choice,
+          ),
       };
     },
     feedback: connection.rpc.feedback(target.sessionID),

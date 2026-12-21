@@ -99,6 +99,7 @@ export function legacySendCapture(saved: LegacyCapture): boolean {
 }
 type DraftOwner = {
   draft: Draft;
+  setFallbackSelection(selection: DraftSelection): void;
   revision: number;
   captures: Map<string, Capture>;
   writer: object;
@@ -130,6 +131,30 @@ export interface Draft {
   variant?: string;
   editor?: { text: string; chipID?: string };
 }
+type DraftSelection = Pick<Draft, "agent" | "model" | "variant" | "slot">;
+
+function draftSelection(draft?: Draft): DraftSelection {
+  if (!draft) return {};
+  const { agent, model, variant, slot } = draft;
+  return {
+    ...(agent === undefined ? {} : { agent }),
+    ...(model === undefined ? {} : { model }),
+    ...(Object.hasOwn(draft, "variant") ? { variant } : {}),
+    ...(slot === undefined ? {} : { slot }),
+  };
+}
+
+function replaceDraftSelection(draft: Draft, selection: DraftSelection): Draft {
+  const {
+    agent: _agent,
+    model: _model,
+    variant: _variant,
+    slot: _slot,
+    ...rest
+  } = draft;
+  return { ...rest, ...selection };
+}
+
 export type DraftChange = Draft | ((current: Draft) => Draft);
 /** Compare the editor's buffer to the one record it would replace. */
 export function draftEditorDirty(
@@ -346,6 +371,9 @@ export function createDrafts(
           fallback = retain ? clearDraft(next) : next;
           prompts.updateDraft(key, next, retain);
         } else fallback = next;
+      },
+      setFallbackSelection(selection) {
+        fallback = replaceDraftSelection(fallback, selection);
       },
       revision: 0,
       captures: new Map(),
@@ -910,12 +938,27 @@ export function createDrafts(
     },
     rehome(fromKey, toKey) {
       if (!fromKey || !toKey || fromKey === toKey) return false;
-      const movedPrompts = prompts?.rehome(fromKey, toKey) ?? false;
       const source = values.get(fromKey);
+      const existing = values.get(toKey);
+      const sourceSelection = draftSelection(source?.draft);
+      const ownSelection = draftSelection(existing?.draft);
+      const hasOwnSelection = Object.keys(ownSelection).length > 0;
+      const movedPrompts = prompts?.rehome(fromKey, toKey) ?? false;
       if (source) {
-        const destination = values.get(toKey) ?? newOwner(source.draft, toKey);
+        const destination = existing ?? newOwner(source.draft, toKey);
         if (!movedPrompts) {
-          destination.draft = source.draft;
+          const content = draftHasInput(source.draft)
+            ? source.draft
+            : destination.draft;
+          destination.draft = replaceDraftSelection(
+            content,
+            hasOwnSelection ? ownSelection : sourceSelection,
+          );
+          destination.revision++;
+        } else if (!hasOwnSelection) {
+          // The moved PromptRecord still owns its content. Keep the choices
+          // when Send removes that record from the composer projection.
+          destination.setFallbackSelection(sourceSelection);
           destination.revision++;
         }
         for (const [id, capture] of source.captures) {
@@ -1003,9 +1046,10 @@ export function recalledPromptDraft(
   const first = prompts[0];
   const draft: Draft = {
     ...emptyDraft(),
-    agent: first.agent,
-    model: first.model,
-    variant: first.variant,
+    ...(first?.agent === undefined ? {} : { agent: first.agent }),
+    ...(first?.model === undefined
+      ? {}
+      : { model: first.model, variant: first.variant }),
   };
   for (const [index, prompt] of prompts.entries()) {
     const text = prompt.parts.flatMap((part) =>

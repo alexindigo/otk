@@ -137,6 +137,11 @@ interface Baseline {
   notices?: PublicFailure[];
 }
 
+function replaceBaselineSession(baseline: Baseline, raw: NativeSession): void {
+  baseline.raw = raw;
+  baseline.presentation = undefined;
+}
+
 /** A model selection replaces its variant, including the default (absent) one. */
 function mergePromptSelection(
   current: LatestPrompt,
@@ -1694,8 +1699,7 @@ export class Transcript {
         contexts: new Map(),
       });
     } else if (baseline) {
-      baseline.raw = raw;
-      baseline.presentation = undefined;
+      replaceBaselineSession(baseline, raw);
     }
   }
   #boundary(id: string, revert: unknown, force = false): boolean {
@@ -3908,8 +3912,11 @@ export class Transcript {
     }
     const retained = typeof d.assistantMessageID === "string" &&
       this.#live.get(d.assistantMessageID)?.session === id;
+    const subscribed = this.#subscriptions.has(id);
+    const selectionChanged = event.type === "session.agent.selected" ||
+      event.type === "session.model.selected";
     if (
-      !this.#subscriptions.has(id) &&
+      !subscribed && !selectionChanged &&
       !/^session\.(text|reasoning)\./.test(event.type) && !(retained &&
         /^session\.(text\.|reasoning\.|step\.(streamed|ended|failed)$)/.test(
           event.type,
@@ -4060,12 +4067,9 @@ export class Transcript {
       this.changed(id);
       return;
     }
-    if (
-      event.type === "session.agent.selected" ||
-      event.type === "session.model.selected"
-    ) {
+    if (selectionChanged) {
       const baseline = this.#baselines.get(id);
-      const raw = eventMessage(event, baseline?.raw);
+      const raw = subscribed ? eventMessage(event, baseline?.raw) : undefined;
       if (raw) {
         this.#publish(id, {
           op: "message.upsert",
@@ -4073,26 +4077,14 @@ export class Transcript {
         });
       }
       if (baseline) {
-        if (event.type === "session.agent.selected") {
-          baseline.raw.agent = d.agent as string;
-        } else baseline.raw.model = d.model as NativeSession["model"];
-      }
-      if (baseline?.prompt) {
-        if (
-          event.type === "session.agent.selected" && typeof d.agent === "string"
-        ) baseline.prompt.agent = d.agent;
-        if (event.type === "session.model.selected") {
-          const model = record(d.model);
-          if (
-            typeof model.id === "string" && typeof model.providerID === "string"
-          ) {
-            baseline.prompt.model = {
-              provider: model.providerID,
-              model: model.id,
-            };
-            baseline.prompt.variant = text(model.variant);
-          }
-        }
+        // Update even offscreen. Replacing raw also fences an in-flight
+        // presentation built before the native switch.
+        replaceBaselineSession(
+          baseline,
+          event.type === "session.agent.selected"
+            ? { ...baseline.raw, agent: d.agent as string }
+            : { ...baseline.raw, model: d.model as NativeSession["model"] },
+        );
       }
       const selection: AppliedSelection = {};
       if (
@@ -4107,8 +4099,13 @@ export class Transcript {
           selection.variant = text(model.variant);
         }
       }
-      this.#publish(id, { op: "session.selection", selection });
-      this.changed(id);
+      if (baseline?.prompt) {
+        baseline.prompt = mergePromptSelection(baseline.prompt, selection);
+      }
+      if (subscribed) {
+        this.#publish(id, { op: "session.selection", selection });
+        this.changed(id);
+      }
       return;
     }
     if (event.type === "session.moved") {

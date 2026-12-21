@@ -29,13 +29,17 @@ import SessionBoundary from "./SessionBoundary.tsx";
 import ActivityGroup from "./ActivityGroup.tsx";
 import { TurnPathInterval } from "./TurnPath.tsx";
 import {
-  isTurnPathChainRow,
+  equalTurnPathConnections,
   projectIntervalStops,
-  turnPathRowConnections,
+  turnPathRowConnectionsByKey,
 } from "./turn-path.ts";
 import RecordList from "./RecordList.tsx";
 import RecordKinds from "./RecordKinds.tsx";
-import { draftHasInput, recordKindDisclosure } from "@otk/client";
+import {
+  draftHasInput,
+  recordKindDisclosure,
+  resolveSessionSelectionContext,
+} from "@otk/client";
 import {
   activeProgressRecord,
   commandProgress,
@@ -137,6 +141,7 @@ export default function SessionView(props: {
   messages?: OtkMessage[];
   transcript?: TranscriptOwner;
   latestPrompt?: import("@otk/protocol").LatestPrompt;
+  sessionSelectionPending?: boolean;
   onPaintFailure?(witness: TranscriptPaintWitness): void;
   catalog?: ModelCatalog;
   usageOwner?: SessionUsageOwner;
@@ -180,8 +185,8 @@ export default function SessionView(props: {
   isDraft?: boolean;
   waitingExecution?: boolean;
   waitingNotice?: Element;
-  draftNotice?: Element;
-  sendingUnavailable?: boolean;
+  discardDraft?: import("@otk/client").ActionControl;
+  sendingUnavailable?: string;
   /** Whether normal prompts can enter the durable Prompt Ledger while reconnecting. */
   canEnqueue?: boolean;
 }): Element {
@@ -385,24 +390,16 @@ export default function SessionView(props: {
     };
   };
   const gapKey = (key: string) => gaps().has(key);
-  const rowConnections = (key: string) => {
-    const keys = renderableRows().keys;
-    const index = keys.indexOf(key);
-    return turnPathRowConnections(
-      keys,
-      index,
-      (candidate) =>
-        isTurnPathChainRow({
-          key: candidate,
-          isGap: gapKey(candidate),
-          isRevert: candidate === revertKey(),
-          isBoundary: renderableRows().boundaries.has(candidate),
-          group: recordGroups().groups[candidate],
-          reply: projection().repliesByID[candidate],
-          replies: projection().repliesByID,
-        }),
-    );
-  };
+  const rowConnections = (key: string) =>
+    turnPathRowConnectionsByKey({
+      keys: renderableRows().keys,
+      rowKey: key,
+      isGap: gapKey,
+      revertKey: revertKey(),
+      boundaries: renderableRows().boundaries,
+      groups: recordGroups().groups,
+      replies: projection().repliesByID,
+    });
   const renderGroup = (key: string, one: (key: string) => Element) =>
     gapKey(key)
       ? (
@@ -472,44 +469,50 @@ export default function SessionView(props: {
                   ? part.activity
                   : undefined;
               }}
-              render={(visible, meta) => (
-                <ActivityGroup
-                  admitted
-                  group={group()}
-                  onOpenChild={props.onOpenChild}
-                  prefs={props.prefs}
-                  meta={meta}
-                  spine={() => {
-                    const stops = projectIntervalStops(
-                      group(),
-                      projection().repliesByID,
-                    );
-                    if (!stops.length) return undefined;
-                    const links = rowConnections(group().key);
-                    return (
+              render={(visible, meta) => {
+                const stops = createMemo(() =>
+                  projectIntervalStops(
+                    group(),
+                    projection().repliesByID,
+                  )
+                );
+                const links = createMemo(
+                  () => rowConnections(key),
+                  { equals: equalTurnPathConnections },
+                );
+                return (
+                  <ActivityGroup
+                    admitted
+                    group={group()}
+                    onOpenChild={props.onOpenChild}
+                    prefs={props.prefs}
+                    meta={meta}
+                    spineActive={stops().length > 0}
+                    spine={() => (
                       <TurnPathInterval
-                        stops={stops}
-                        connectAbove={links.connectAbove}
-                        connectBelow={links.connectBelow}
+                        stops={stops()}
+                        connectAbove={links().connectAbove}
+                        connectBelow={links().connectBelow}
                         onOpenChild={props.onOpenChild}
                       />
-                    );
-                  }}
-                  breakouts={() => (
-                    <RecordList
-                      items={group().breakouts ?? []}
-                      key={(id) => id}
-                      scope={group().key}
-                      control={(control) => recordWindow(group().key, control)}
-                      revision={(id) =>
-                        projection().repliesByID[id]?.revision ?? 0}
-                      outgoing={group().direction === "outgoing"}
-                      render={(id) => one(id())}
-                    />
-                  )}
-                  body={() => renderRecords(group, one, visible)}
-                />
-              )}
+                    )}
+                    breakouts={() => (
+                      <RecordList
+                        items={group().breakouts ?? []}
+                        key={(id) => id}
+                        scope={group().key}
+                        control={(control) =>
+                          recordWindow(group().key, control)}
+                        revision={(id) =>
+                          projection().repliesByID[id]?.revision ?? 0}
+                        outgoing={group().direction === "outgoing"}
+                        render={(id) => one(id())}
+                      />
+                    )}
+                    body={() => renderRecords(group, one, visible)}
+                  />
+                );
+              }}
             />
           )}
         </Show>
@@ -1317,6 +1320,13 @@ export default function SessionView(props: {
                                                         turnID(),
                                                       ),
                                                   };
+                                                  const links = createMemo(
+                                                    () => rowConnections(key),
+                                                    {
+                                                      equals:
+                                                        equalTurnPathConnections,
+                                                    },
+                                                  );
                                                   return (
                                                     <>
                                                       <Show
@@ -1386,12 +1396,10 @@ export default function SessionView(props: {
                                                               : undefined}
                                                             activeRecord={progressRecord() ===
                                                               message().id}
-                                                            connectAbove={rowConnections(
-                                                              key,
-                                                            ).connectAbove}
-                                                            connectBelow={rowConnections(
-                                                              key,
-                                                            ).connectBelow}
+                                                            connectAbove={links()
+                                                              .connectAbove}
+                                                            connectBelow={links()
+                                                              .connectBelow}
                                                             residentCopySource={props
                                                                 .transcript
                                                                 ?.residentSource
@@ -1515,13 +1523,10 @@ export default function SessionView(props: {
               hasDraft={draftHasInput(props.draft)}
               hideDestination={props.waitingExecution}
               frameNotice={props.waitingNotice}
+              discardDraft={props.discardDraft}
               focusNotice={() => noticeControl?.focus()}
               suspended={props.composerSuspended}
-              notice={noticed()
-                ? composerNotice
-                : props.draftNotice
-                ? () => props.draftNotice!
-                : undefined}
+              notice={noticed() ? composerNotice : undefined}
               takeoverNotice={noticed() || !!failures().takeoverFeedback
                 ? takeoverNotice
                 : undefined}
@@ -1547,7 +1552,11 @@ export default function SessionView(props: {
                       suspended={suspended() || !!props.onStartOwner}
                       sendingUnavailable={props.sendingUnavailable}
                       canEnqueue={props.canEnqueue}
-                      context={props.latestPrompt}
+                      context={resolveSessionSelectionContext(
+                        props.latestPrompt,
+                        props.info?.selection,
+                        props.sessionSelectionPending,
+                      )}
                       activity={props.activity}
                       deliveryVerdict={props.deliveryVerdict}
                       value={props.draft}

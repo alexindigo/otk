@@ -79,9 +79,24 @@ export class FormsFeature implements FrameSource {
       };
       for (const runtime of handles.instances.values()) add(runtime);
       this.#stopAdding = handles.instances.onAdd(add);
+      this.#stopRemoving = handles.instances.onRemove((runtime) =>
+        this.#remove(runtime)
+      );
     } else if (capability) this.#add(capability);
   }
   #stopAdding?: () => void;
+  #stopRemoving?: () => void;
+  #remove(runtime: InstanceRuntime): void {
+    const id = runtime.descriptor.id;
+    const partition = this.#owners.get(id);
+    if (partition?.runtime !== runtime) return;
+    this.#owners.delete(id);
+    partition.ready = false;
+    partition.version++;
+    partition.stop();
+    this.#revision++;
+    this.#publish();
+  }
   #add(capability: FormsCapability, runtime?: InstanceRuntime): void {
     const partition: Partition = {
       runtime,
@@ -122,7 +137,12 @@ export class FormsFeature implements FrameSource {
     try {
       const requests = await partition.capability.list(
         {},
-        this.#controller.signal,
+        partition.runtime
+          ? AbortSignal.any([
+            this.#controller.signal,
+            partition.runtime.publicationSignal,
+          ])
+          : this.#controller.signal,
       );
       if (
         this.#controller.signal.aborted || version !== partition.version ||
@@ -134,7 +154,10 @@ export class FormsFeature implements FrameSource {
       this.#revision++;
       this.#publish();
     } catch (error) {
-      if (this.#controller.signal.aborted || version !== partition.version) {
+      if (
+        this.#controller.signal.aborted || version !== partition.version ||
+        owner && !owner.active()
+      ) {
         return;
       }
       if (!this.handles?.qualified) throw error;
@@ -168,6 +191,9 @@ export class FormsFeature implements FrameSource {
       }
     }
     return false;
+  }
+  hasPendingForInstance(instance: string): boolean {
+    return !!this.#owners.get(instance)?.requests.length;
   }
   locations(): Record<string, number> {
     const result: Record<string, number> = {};
@@ -212,6 +238,7 @@ export class FormsFeature implements FrameSource {
   }
   close(): void {
     this.#stopAdding?.();
+    this.#stopRemoving?.();
     this.#controller.abort();
     for (const owner of this.#owners.values()) owner.stop();
     this.#listeners.clear();

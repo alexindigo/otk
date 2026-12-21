@@ -11,11 +11,13 @@ import {
   type ApprovalDecision,
   type ApprovalSnapshot,
   canAutoApprove,
+  type CreatedSessionApproval,
   type HarnessState,
   type IndexEntry,
   type OperationContext,
   type PermissionActivityPage,
   permissionActivityReply,
+  type PermissionPreview,
   type PermissionReply,
   type PermissionRequest,
   type PermissionsCapability,
@@ -27,8 +29,9 @@ import {
 import type { PermissionStore, StoreWrite } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
-import type { RpcRegistry } from "../ws/registry.ts";
+import type { RpcContext, RpcRegistry, SessionTarget } from "../ws/registry.ts";
 import type { InstanceRegistry } from "../instances.ts";
+import { foreignSession, type SessionAdmission } from "../index/ownership.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import {
   localWrite,
@@ -89,6 +92,42 @@ function writeSessionChoice(
   return previous !== (choice ?? undefined);
 }
 
+/** The creation transaction already proved root placement. A prior live choice wins. */
+export function applyInitialSessionAuto(
+  store: PermissionStore,
+  owner: SessionAdmission | undefined,
+  sessionID: string,
+  choice: boolean,
+  tx: StoreWrite,
+): void {
+  if (owner && (!owner.active() || !owner.owns(sessionID))) foreignSession();
+  if (store.sessionPolicy(sessionID) === undefined) {
+    writeSessionChoice(store, {
+      sessionID,
+      enabled: choice,
+      root: true,
+      deleted: false,
+    }, tx);
+  }
+}
+
+export function createdSessionApproval(
+  store: PermissionStore,
+  instance: string,
+  session: { id: string; projectID: string },
+): CreatedSessionApproval {
+  const selected = store.sessionPolicy(session.id) ?? null;
+  const projectEnabled = projectChoice(
+    session.projectID,
+    (projectID) => store.projectChoice(instance, projectID),
+  ) ?? null;
+  return {
+    selected,
+    effective: selected ?? projectEnabled ?? false,
+    projectEnabled,
+  };
+}
+
 function writeProjectChoice(
   store: PermissionStore,
   input: {
@@ -128,7 +167,20 @@ function beginApprovalActivity(
 }
 
 const defaultDecision: ApprovalDecision = { scope: "default", enabled: false };
-const projectKey = (id?: string) => !!id && id !== "global";
+const projectKey = (id?: string): id is string => !!id && id !== "global";
+function projectChoice(
+  id: string | undefined,
+  read: (projectID: string) => boolean | undefined,
+): boolean | undefined {
+  return projectKey(id) ? read(id) : undefined;
+}
+
+const unresolvedPreview: PermissionPreview = {
+  ready: false,
+  effective: false,
+  projectEnabled: null,
+  unresolved: "The native project is not available.",
+};
 
 /** These owner checks prove this reply has not reached the native backend,
  * even when the generic native registration has already set its fence. */
@@ -360,6 +412,7 @@ export class PermissionFeature implements FrameSource {
   ) {
     this.#default = instances?.default.descriptor.id ?? "host";
     let stopAdding: (() => void) | undefined;
+    let stopRemoving: (() => void) | undefined;
     if (instances) {
       const add = (runtime: import("../instances.ts").InstanceRuntime) => {
         const capability = runtime.harness.capabilities.permissions;
@@ -373,6 +426,9 @@ export class PermissionFeature implements FrameSource {
       };
       for (const runtime of instances.values()) add(runtime);
       stopAdding = instances.onAdd(add);
+      stopRemoving = instances.onRemove((runtime) =>
+        this.#remove(runtime.descriptor.id)
+      );
     } else if (capability) {
       this.#owners.set(this.#default, { capability, ready: true, epoch: 0 });
     }
@@ -391,6 +447,7 @@ export class PermissionFeature implements FrameSource {
     for (const entry of index.snapshotEntries()) observe(entry);
     this.#stops = [
       ...(stopAdding ? [stopAdding] : []),
+      ...(stopRemoving ? [stopRemoving] : []),
       index.observe((entry, previous, delta) => {
         const topology = !previous || entry.parentID !== previous.parentID ||
           entry.projectID !== previous.projectID ||
@@ -541,9 +598,10 @@ export class PermissionFeature implements FrameSource {
       }
       if (!identity) break;
       if (!identity.parentID) {
-        const enabled = projectKey(projectID)
-          ? this.#policies.project.get(instance)?.get(projectID!)
-          : undefined;
+        const enabled = projectChoice(
+          projectID,
+          (key) => this.#policies.project.get(instance)?.get(key),
+        );
         return enabled === undefined
           ? defaultDecision
           : { scope: "project", id: projectID!, enabled };
@@ -592,6 +650,38 @@ export class PermissionFeature implements FrameSource {
   /** Only active asks can change presentation when policy or readiness changes. */
   pendingSessions(): Iterable<string> {
     return this.#asking.values();
+  }
+  hasPendingForInstance(instance: string): boolean {
+    for (const id of this.#asking) {
+      if (this.#instance(id) === instance) return true;
+    }
+    for (const [id, pending] of this.#pending) {
+      if (pending.size && this.#instance(id) === instance) return true;
+    }
+    return false;
+  }
+  #remove(instance: string): void {
+    const owner = this.#owners.get(instance);
+    if (owner) {
+      owner.ready = false;
+      owner.epoch++;
+      this.#owners.delete(instance);
+    }
+    for (const ids of [this.#asking, this.#dirty]) {
+      for (const id of ids) if (this.#instance(id) === instance) ids.delete(id);
+    }
+    for (const partition of [this.#pending, this.#manualFallback]) {
+      for (const id of partition.keys()) {
+        if (this.#instance(id) === instance) partition.delete(id);
+      }
+    }
+    for (const [key, retry] of this.#unavailable) {
+      if (this.#instance(retry.sessionID) !== instance) continue;
+      clearTimeout(retry.timer);
+      this.#unavailable.delete(key);
+      this.#attempted.delete(key);
+    }
+    this.#publishPolicy();
   }
   #instance(id: string): string | undefined {
     if (!this.instances) return this.#default;
@@ -1074,7 +1164,64 @@ export class PermissionFeature implements FrameSource {
     }
     return native;
   }
+  async #preview(
+    ctx: RpcContext,
+    directory: string,
+    selectTarget: () => SessionTarget,
+  ): Promise<PermissionPreview> {
+    const signal = ctx.execution?.signal ?? ctx.request?.signal;
+    try {
+      const target = selectTarget();
+      const owner = target.sessionAdmission?.instanceID ?? this.#default;
+      const runtime = this.instances?.get(owner);
+      const generation = target.providerGeneration;
+      const port = target.harness.capabilities.projectEdit;
+      if (
+        !port || target.available === false ||
+        runtime && runtime.connectionState !== "connected"
+      ) return unresolvedPreview;
+      const read = port.read(directory, signal);
+      const project = await (ctx.execution?.wait?.(read) ?? read);
+      if (
+        target.providerGeneration !== generation ||
+        target.sessionAdmission?.active() === false ||
+        project.directory !== directory || !project.projectID
+      ) return unresolvedPreview;
+      const projectEnabled = projectChoice(project.projectID, (projectID) =>
+        this.#policies.project.get(owner)?.get(projectID)) ?? null;
+      return {
+        ready: true,
+        effective: projectEnabled === true,
+        projectEnabled,
+      };
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (
+        error instanceof OperationFailure && error.outcome === "unavailable" ||
+        error instanceof HarnessError && error.code === "project.missing"
+      ) return unresolvedPreview;
+      throw error;
+    }
+  }
   register(rpc: RpcRegistry): void {
+    rpc.register("permission.preview", {
+      execution: readExecution((p: { directory: string }) => ({
+        directory: p.directory,
+      }), true),
+      params: (p) => ({
+        directory: projectPath(text(p, "directory")!),
+        instance: text(p, "instance", true),
+      }),
+      handler: (ctx, { directory, instance }) =>
+        this.#preview(
+          ctx,
+          directory,
+          () =>
+            instance !== undefined
+              ? ctx.instanceTarget(instance)
+              : ctx.placedTarget({ directory }),
+        ),
+    });
     rpc.register("permission.auto", {
       execution: {
         ...preparedLocalExecution(

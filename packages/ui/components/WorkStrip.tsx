@@ -3,7 +3,7 @@ import type { ActionControl } from "@otk/client";
 import { createEffect, For, onCleanup, Show } from "solid-js";
 import { WorkLogIcon } from "./ChromeIcons.tsx";
 import { MetaItem, MetaRow } from "./ChromeMeta.tsx";
-import type { WorkRuns } from "./work-log.ts";
+import { type WorkRuns, workSegmentKey } from "./work-log.ts";
 import ActionButton from "./ActionButton.tsx";
 import { location } from "./selection.ts";
 import TimeText from "./TimeText.tsx";
@@ -50,19 +50,19 @@ export default function WorkStrip(props: {
           aria-hidden="true"
           style={{ "--work-segments": props.runs.segments.length }}
         >
-          <For each={props.runs.segments}>
+          <For each={props.runs.segments} keyed={workSegmentKey}>
             {(segment) => (
               <span
                 class={[
                   "otk-work-strip-segment",
-                  `is-${segment.lane}`,
-                  segment.paint,
+                  `is-${segment().lane}`,
+                  segment().paint,
                 ]}
-                data-run={segment.run}
-                title={segment.title}
+                data-run={segment().run}
+                title={segment().title}
                 style={{
-                  "--work-weight": segment.weightMs,
-                  "--work-agent-color": segment.swatch,
+                  "--work-weight": segment().weightMs,
+                  "--work-agent-color": segment().swatch,
                 }}
               />
             )}

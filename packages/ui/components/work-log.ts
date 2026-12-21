@@ -74,6 +74,7 @@ interface WorkFailureOccurrence {
   failureReason: string;
 }
 export interface WorkSegment {
+  key?: string;
   run: string;
   lane: WorkRun["lane"];
   failed: boolean;
@@ -83,6 +84,14 @@ export interface WorkSegment {
   agent?: string;
   swatch?: string;
   paint: { "is-live": boolean; "is-failed": boolean };
+}
+
+/** Stable segment identity across workRuns() rebuilds, even when thinking
+ * segments point at the same target action run. */
+export function workSegmentKey(
+  segment: Pick<WorkSegment, "key" | "run">,
+): string {
+  return segment.key ?? segment.run;
 }
 export interface WorkRuns {
   runs: WorkRun[];
@@ -639,8 +648,9 @@ function workSegment(
   target: string,
   now: () => number,
 ): WorkSegment {
-  const { lane, failed, live, label, start, end, agent } = run;
+  const { key, lane, failed, live, label, start, end, agent } = run;
   const value = {
+    key,
     run: target,
     lane,
     failed,

@@ -22,6 +22,7 @@ import { InlineWorkFailureGroup } from "./WorkFailureGroup.tsx";
 import ActionButton from "./ActionButton.tsx";
 import EntityPill from "./EntityPill.tsx";
 import ChromeMeta, { MetaItem } from "./ChromeMeta.tsx";
+import { metaTextString, metaTextToken } from "./meta-text.ts";
 import TimeValue from "./TimeValue.tsx";
 import { ContentWindow, type VirtualListControl } from "./VirtualList.tsx";
 import ResponseProgress from "./ResponseProgress.tsx";
@@ -55,12 +56,19 @@ import { replyCopyTarget, reportAction } from "../features/content-target.ts";
 import { bindReplyCopy } from "../features/reply-copy.ts";
 import { promptView as historyPromptView } from "@otk/client";
 import PromptBubble from "./PromptBubble.tsx";
+import { useCommandPorts } from "../keyboard/context.tsx";
+import { usePathSemantics } from "./PathProvider.tsx";
 import TurnPath, {
   TurnPathChipStop,
   TurnPathEmpty,
   TurnPathRow,
+  TurnPathSkillStop,
 } from "./TurnPath.tsx";
-import { projectReplyTurnPath, turnPathErrorStop } from "./turn-path.ts";
+import {
+  projectReplyTurnPath,
+  turnPathErrorStop,
+  type TurnPathSkill,
+} from "./turn-path.ts";
 export interface MessageControl {
   reveal(): void;
   revealFooter(): Promise<void>;
@@ -156,6 +164,8 @@ export default function Message(
   },
 ): import("solid-js").Element {
   const { parts } = useUiRegistries();
+  const { commands } = useCommandPorts();
+  const pathSemantics = usePathSemantics();
   const layout = createMessageLayout();
   const sourceID = (part: Part) => layout.source(part.id) ?? props.message.id;
   const partFailure = (part: Part) => {
@@ -388,6 +398,17 @@ export default function Message(
   );
   const hasFailedRuns = () =>
     !!(props.work?.runs.showStrip && props.work.runs.failed.length);
+  const openSkill = (skill: TurnPathSkill) => {
+    void commands.run("dialog.open", {
+      id: "skill-preview",
+      input: {
+        ...skill,
+        sessionDirectory: props.directory,
+        pathSemantics: pathSemantics(),
+        identity: identity(),
+      },
+    });
+  };
   const showEmptyProsePlaceholder = () => {
     const path = turnPath();
     if (!path || streaming() || progress()) return false;
@@ -547,11 +568,22 @@ export default function Message(
             <TurnPath>
               <For each={path().before} keyed={(stop) => stop.id}>
                 {(stop, index) => (
-                  <TurnPathChipStop
-                    stop={stop()}
-                    first={!props.connectAbove && index() === 0}
-                    onOpenChild={props.onOpenChild}
-                  />
+                  <Show
+                    when={stop().kind === "skill"}
+                    fallback={
+                      <TurnPathChipStop
+                        stop={stop()}
+                        first={!props.connectAbove && index() === 0}
+                        onOpenChild={props.onOpenChild}
+                      />
+                    }
+                  >
+                    <TurnPathSkillStop
+                      stop={stop()}
+                      first={!props.connectAbove && index() === 0}
+                      onOpenSkill={openSkill}
+                    />
+                  </Show>
                 )}
               </For>
               <TurnPathRow
@@ -568,12 +600,24 @@ export default function Message(
               </TurnPathRow>
               <For each={path().after} keyed={(stop) => stop.id}>
                 {(stop, index) => (
-                  <TurnPathChipStop
-                    stop={stop()}
-                    last={!props.connectBelow && !hasFailedRuns() &&
-                      !path().end && index() === path().after.length - 1}
-                    onOpenChild={props.onOpenChild}
-                  />
+                  <Show
+                    when={stop().kind === "skill"}
+                    fallback={
+                      <TurnPathChipStop
+                        stop={stop()}
+                        last={!props.connectBelow && !hasFailedRuns() &&
+                          !path().end && index() === path().after.length - 1}
+                        onOpenChild={props.onOpenChild}
+                      />
+                    }
+                  >
+                    <TurnPathSkillStop
+                      stop={stop()}
+                      last={!props.connectBelow && !hasFailedRuns() &&
+                        !path().end && index() === path().after.length - 1}
+                      onOpenSkill={openSkill}
+                    />
+                  </Show>
                 )}
               </For>
             </TurnPath>
@@ -759,16 +803,20 @@ export default function Message(
                             </MetaItem>
                           )}
                         </Show>
-                        <For each={presentation().facts}>
-                          {(fact) =>
-                            typeof fact === "string"
-                              ? <span>{fact}</span>
-                              : (
+                        <For each={presentation().facts} keyed={false}>
+                          {(fact) => (
+                            <Show
+                              when={metaTextToken(fact())}
+                              fallback={<span>{metaTextString(fact())}</span>}
+                            >
+                              {(count) => (
                                 <UsageTokenCount
-                                  count={fact}
+                                  count={count()}
                                   reserveLabelSpace
                                 />
                               )}
+                            </Show>
+                          )}
                         </For>
                         <Show when={message().interrupted}>
                           <span>interrupted</span>

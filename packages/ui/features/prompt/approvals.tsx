@@ -33,9 +33,12 @@ export default function PermissionsToggle(props: {
   selected: boolean | null;
   requested?: { choice: boolean | null; on: boolean };
   scope: string;
+  ready?: boolean;
+  unresolved?: string;
+  readOnly?: boolean;
   onChoose(choice: boolean | null): void;
 }) {
-  const on = () => props.on;
+  const on = () => props.ready === false ? undefined : props.on;
   const paint = () =>
     props.requested && approvalPaint(props.on, props.requested.on);
   return (
@@ -46,14 +49,19 @@ export default function PermissionsToggle(props: {
       triggerClass="otk-auto-approve-toggle otk-icon-button"
       triggerOn={on()}
       triggerUnsettled={paint()}
-      tooltip={`Auto-approve is ${
-        on() ? "on" : "off"
-      }. Choose whether to allow each permission request once for ${props.scope}. Native rules apply first.`}
+      tooltip={[
+        props.unresolved ?? `Auto-approve is ${props.on ? "on" : "off"}.`,
+        props.readOnly
+          ? "Session creation has already started."
+          : `Choose whether to allow each permission request once for ${props.scope}.`,
+        "Native rules apply first.",
+      ].join(" ")}
     >
       <For each={choices}>
         {(choice) => (
           <button
             type="button"
+            disabled={props.readOnly}
             data-otk-selection="vertical"
             {...tooltip(`${choice.label} - ${choice.help}`)}
             {...selection({

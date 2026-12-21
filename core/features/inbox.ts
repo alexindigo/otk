@@ -32,6 +32,7 @@ import {
 import type {
   Checkouts,
   Finishes,
+  PermissionStore,
   ProgramStore,
   Projects,
   ProjectTemplates,
@@ -262,6 +263,7 @@ export interface InboxStores {
   order?: ProjectOrderStore;
   tasks: Tasks;
   seen: Seen;
+  permissions?: PermissionStore;
   finishes: Finishes;
   templates: ProjectTemplates;
   checkouts?: Checkouts;
@@ -368,6 +370,10 @@ export class InboxFeature implements FrameSource {
       (this.#finishes.get(id) ?? 0) > 0 && !this.#inClosedTask(id) &&
       this.#unseen(id, user)
     );
+  }
+  hasUnseenFinish(id: string): boolean {
+    return !this.index.snapshotEntry(id)?.deleted &&
+      this.#unseen(id, this.user);
   }
   async restoreUnseenProjects(
     instance: string,
@@ -850,6 +856,7 @@ export class InboxFeature implements FrameSource {
       (directory, tx) => this.activate(directory, tx),
       requests,
       (ids, roots) => this.#taskProjection(ids, roots),
+      stores.permissions,
     );
     this.supervision = new SessionSupervision(
       (id) => index.projectInstance(id),
@@ -1078,9 +1085,12 @@ export class InboxFeature implements FrameSource {
           this.summaries.refresh();
         }
       }),
-      index.observeRemoval((id) => {
+      index.observeDeparture((id) => {
         this.supervision.forget(id);
         this.summaries.remove(id);
+      }),
+      index.observeInstanceEviction((instance) => {
+        this.summaries.evictInstance(instance);
       }),
       index.observeAuthority((value, instance) => {
         this.summaries.authority(value, instance);

@@ -16,6 +16,7 @@ import {
   WORK_STRIP_MAX_SEGMENTS,
   workAttempts,
   workRuns,
+  workSegmentKey,
 } from "../components/work-log.ts";
 import { relativeTarget } from "../components/tools/paths.ts";
 import { blocksText } from "../components/parts/text.ts";
@@ -656,5 +657,41 @@ Deno.test("copy text uses source blocks including rich inline, lists, code and t
       },
     ]),
     "Hello world\ndiagram\n\nsource.ts\n\nconst x = 1;\n\nName\nOTK",
+  );
+});
+
+Deno.test("workSegmentKey stays unique and stable across rebuilds even when thoughts share a target run", () => {
+  const build = (now: number) =>
+    workRuns({
+      parts: [
+        { kind: "meta", id: "thought-1" },
+        { kind: "meta", id: "thought-2" },
+        { kind: "meta", id: "action-1" },
+      ],
+      terminal: false,
+      now,
+      presentation: (part) =>
+        part.id === "action-1"
+          ? { work: { start: 3000 }, run: { label: "Edit" } }
+          : {
+            work: { start: 1000, end: 2000 },
+            run: { lane: "thinking", label: "Thought" },
+          },
+    });
+  const first = build(4000);
+  const second = build(5000);
+  assertEquals(first.segments.map((s) => s.run), [
+    "action-1",
+    "action-1",
+    "action-1",
+  ]);
+  assertEquals(first.segments.map(workSegmentKey), [
+    "thought-1",
+    "thought-2",
+    "action-1",
+  ]);
+  assertEquals(
+    second.segments.map(workSegmentKey),
+    first.segments.map(workSegmentKey),
   );
 });

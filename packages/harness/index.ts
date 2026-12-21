@@ -345,9 +345,17 @@ export class SessionIndex {
     return transferred;
   }
   remove(id: string): void {
-    this.#edge(id, this.#entries.get(id)?.parentID, true);
-    this.#entries.delete(id);
+    this.deleteEntry(id);
     this.removed(id);
     this.#topology(id);
+  }
+  /** A scoped eviction carries no claim about native deletion. */
+  protected evictEntry(id: string): void {
+    this.deleteEntry(id);
+    this.#topology(id);
+  }
+  private deleteEntry(id: string): void {
+    this.#edge(id, this.#entries.get(id)?.parentID, true);
+    this.#entries.delete(id);
   }
 }

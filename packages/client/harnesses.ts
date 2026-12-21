@@ -15,14 +15,7 @@ export function instance(roster: HarnessRoster | undefined, id?: string) {
 }
 
 export function acceptHarnesses(frame: Welcome): HarnessRoster {
-  if (frame.roster) {
-    const { instances, default: id } = frame.roster;
-    const keys = new Set(instances.map(check));
-    if (!keys.has(id) || keys.size !== instances.length || keys.has("")) {
-      throw new TypeError("Invalid harness roster");
-    }
-    return { ...frame.roster, instances: instances.map(normalizeInstance) };
-  }
+  if (frame.roster) return normalizeRoster(frame.roster);
   const { kind, version } = frame.sidecar.harness;
   const capabilities = welcomeCapabilities(frame);
   if (!Array.isArray(capabilities)) throw new TypeError("Invalid capabilities");
@@ -38,6 +31,15 @@ export function acceptHarnesses(frame: Welcome): HarnessRoster {
       capabilities,
     }],
   };
+}
+
+function normalizeRoster(roster: HarnessRoster): HarnessRoster {
+  const { instances, default: id } = roster;
+  const keys = new Set(instances.map(check));
+  if (!keys.has(id) || keys.size !== instances.length || keys.has("")) {
+    throw new TypeError("Invalid harness roster");
+  }
+  return { ...roster, instances: instances.map(normalizeInstance) };
 }
 
 function check(value: HarnessInstance): string {
@@ -60,6 +62,13 @@ export function updateHarnesses(
   roster: HarnessRoster,
   frame: Status,
 ): HarnessRoster {
+  if (frame.roster !== undefined) {
+    try {
+      return normalizeRoster(frame.roster);
+    } catch {
+      return roster;
+    }
+  }
   if (frame.target) {
     try {
       check(frame.target);

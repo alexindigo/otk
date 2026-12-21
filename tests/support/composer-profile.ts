@@ -13,6 +13,22 @@ export function composerProfile(profile: Profile) {
   const files: Record<string, string> = {};
   let selected: FakeLlm | undefined;
   let mcp: McpFixture | undefined;
+  if (profile === "transport-draft-prompt-rejection") {
+    selected = browserProvider();
+    selected.strict();
+    const variants = { high: { reasoningEffort: "high" } };
+    options.providers = {
+      selected: {
+        fake: selected,
+        name: "Selection fixture",
+        models: {
+          astra: { name: "Astra", variants },
+          mistral: { name: "Mistral 5 Flash", variants },
+        },
+      },
+    };
+    options.config = { model: "selected/mistral" };
+  }
   if (
     [
       "composer-pickers",

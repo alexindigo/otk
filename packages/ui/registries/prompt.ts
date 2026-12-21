@@ -7,6 +7,7 @@ import type {
   DraftSendCapture,
   PromptChoices,
   PromptSelection,
+  PromptSelectionContext,
   PromptSource,
 } from "@otk/client";
 import type { Keyboard } from "../keyboard/dispatcher.ts";
@@ -20,7 +21,7 @@ export type { PromptCompletion, PromptSource } from "@otk/client";
 export interface PromptProps {
   owner?: import("@otk/client").ExecutionIndicator;
   onOpenOwnerDrain?(owner: import("@otk/client").ExecutionIndicator): void;
-  sendingUnavailable?: boolean;
+  sendingUnavailable?: string;
   /** Whether normal prompt sends can enter the durable Prompt Ledger while reconnecting. */
   canEnqueue?: boolean;
   value: Draft;
@@ -31,11 +32,7 @@ export interface PromptProps {
   /** The session owner can publish a settings-only composer until Join. */
   collapsed?: boolean;
   onJoin?(): void;
-  context?: {
-    agent?: string;
-    model?: import("@otk/protocol").ModelRef;
-    variant?: string;
-  };
+  context?: PromptSelectionContext["context"];
   onChange(value: DraftChange): Draft;
   captureSend?(draft: Draft): DraftSendCapture;
   onSubmit(

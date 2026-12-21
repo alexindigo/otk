@@ -89,11 +89,14 @@ export interface CoreOptions {
   terminals?: TerminalSockets;
   inlineImages?: InlineImages;
   peerTransport?: WebSocketPeerTransport;
-  bindInstanceLifecycle?(lifecycle: {
-    attach(instance: InstanceRuntime): Promise<void>;
-    publish(instance: InstanceRuntime): void;
-  }): void;
+  bindInstanceLifecycle?(lifecycle: InstanceLifecycle): void;
   stopInstanceAdmission?(): Promise<void>;
+}
+export interface InstanceLifecycle {
+  attach(instance: InstanceRuntime): Promise<void>;
+  detach(instance: InstanceRuntime): Promise<void>;
+  publish(instance: InstanceRuntime): void;
+  publishRoster(): void;
 }
 export interface CoreServer {
   server: Deno.HttpServer<Deno.NetAddr>;
@@ -560,10 +563,12 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         return Promise.reject(new StoppedError("Instance admission stopped"));
       }
       const id = owner.descriptor.id;
+      if (instances.default === owner) transport.connection("connecting");
+      transport.publishRoster();
       const starting = Promise.resolve().then(async () => {
-        if (stopping) throw new StoppedError("Instance admission stopped");
+        if (stopping || owner.publicationSignal.aborted) return;
         await options.prepareInstance?.(owner);
-        if (stopping) throw new StoppedError("Instance admission stopped");
+        if (stopping || owner.publicationSignal.aborted) return;
         transport.instanceConnection(id, "connecting");
         return startInstance(
           owner,
@@ -578,16 +583,19 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           options.phase,
         );
       }).catch(async (cause) => {
-        if (stopping) return;
+        if (stopping || owner.publicationSignal.aborted) return;
         const failure = publicFailure(
           cause,
           (key, error) =>
             operationDiagnostic(diagnostic, "instance.attach", key, error),
           { actionLabel: "Attaching execution instance" },
         );
-        owner.container = { status: "error", failure };
+        if (owner.container) {
+          owner.container = { ...owner.container, status: "error", failure };
+        }
         coordinator.settleNativeUnavailable(id);
         transport.instanceConnection(id, "reconnecting");
+        if (instances.default === owner) transport.connection("reconnecting");
         await owner.stop().catch((error) =>
           operationDiagnostic(
             diagnostic,
@@ -600,8 +608,35 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       starts.set(owner, starting);
       return starting;
     };
+    const detach = async (owner: InstanceRuntime): Promise<void> => {
+      const id = owner.descriptor.id;
+      owner.retirePublications();
+      transport.retireInstanceSubscriptions(owner);
+      if (instances.get(id) === owner) {
+        transport.instanceConnection(id, "unavailable");
+        if (instances.default === owner) transport.connection("unavailable");
+        coordinator.settleNativeUnavailable(id);
+      }
+      index.evictInstance((session) => ownership.get(session) === id, id);
+      await owner.stop().catch((error) =>
+        operationDiagnostic(
+          diagnostic,
+          "instance.detach",
+          crypto.randomUUID(),
+          error,
+        )
+      );
+      await starts.get(owner);
+      starts.delete(owner);
+      if (instances.get(id) === owner && instances.default !== owner) {
+        instances.remove(id);
+      }
+      transport.publishRoster();
+    };
     options.bindInstanceLifecycle?.({
       attach,
+      detach,
+      publishRoster: () => transport.publishRoster(),
       publish: (owner) => {
         const id = owner.descriptor.id;
         transport.publishHarness(id);
@@ -642,7 +677,9 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       cfg,
       auth,
       bootstrap,
-      backend,
+      get backend() {
+        return instances.default.harness;
+      },
       connections: transport,
       staticRoot,
       pageSeed: options.pageSeed,
@@ -683,7 +720,9 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
     return {
       server,
       instances,
-      backend,
+      get backend() {
+        return instances.default.harness;
+      },
       index,
       ownership,
       migrating: rpc.migrating,

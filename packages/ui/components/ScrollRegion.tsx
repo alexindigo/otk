@@ -5,6 +5,7 @@ import { type ComponentProps, dynamic } from "@solidjs/web";
 import {
   createEffect,
   createSignal,
+  createStore,
   createUniqueId,
   type Element,
   onSettled,
@@ -13,22 +14,16 @@ import {
 import { nativeAttributes } from "./native-attributes.ts";
 import { acquireViewport, type ViewportPosition } from "./viewport.ts";
 import {
+  createScrollGeometryPublisher,
   revealScrollItem,
   scrollbarGeometry,
   scrollbarPosition,
+  type ScrollRegionGeometry,
 } from "./scrollbar.ts";
 
 export type ScrollAxis = "both" | "x" | "y";
 export type ScrollbarPaint = "otk" | "native" | "thin" | "hidden";
-/** Committed geometry borrowed by layout consumers, never measured again by them. */
-export interface ScrollRegionGeometry {
-  top: number;
-  height: number;
-  content: number;
-  left: number;
-  width: number;
-  wide: number;
-}
+export type { ScrollRegionGeometry } from "./scrollbar.ts";
 export interface ScrollRegionControl {
   scrollTo(left: number, top: number): void;
 }
@@ -101,14 +96,15 @@ export default function ScrollRegion<
   const Frame = dynamic(() => field ? "span" : "div");
   const id = createUniqueId();
   let viewport!: HTMLElement, owner: ViewportPosition | undefined;
-  const [metrics, setMetrics] = createSignal({
+  const initialGeometry = {
     top: 0,
     height: 0,
     content: 0,
     left: 0,
     width: 0,
     wide: 0,
-  });
+  };
+  const [metrics, setMetrics] = createStore({ ...initialGeometry });
   const [active, setActive] = createSignal(false);
   const [dragging, setDragging] = createSignal(false);
   let idle: ReturnType<typeof setTimeout> | undefined;
@@ -118,6 +114,11 @@ export default function ScrollRegion<
     idle = setTimeout(() => setActive(false), 1200);
   };
   const revealTarget = () => props.reveal ?? props.paging?.reveal;
+  function geometry(horizontal: boolean) {
+    return horizontal
+      ? { viewport: viewport.clientWidth, content: viewport.scrollWidth }
+      : { viewport: viewport.clientHeight, content: viewport.scrollHeight };
+  }
   const reveal = () => {
     const target = revealTarget();
     if (target) revealScrollItem(viewport, target.selector);
@@ -155,11 +156,13 @@ export default function ScrollRegion<
       },
     });
     let width: number | undefined;
+    const publisher = createScrollGeometryPublisher(initialGeometry, (next) => {
+      setMetrics((draft) => Object.assign(draft, next));
+      props.onGeometry?.(next);
+    });
     const update = (horizontal = false) => {
       if (horizontal) {
-        const next = { ...metrics(), left: viewport.scrollLeft };
-        setMetrics(next);
-        props.onGeometry?.(next);
+        publisher.scrollLeft(viewport.scrollLeft);
         return;
       }
       const committed = owner!.snapshot();
@@ -170,16 +173,14 @@ export default function ScrollRegion<
         width = viewport.clientWidth;
         reveal();
       }
-      const next = {
+      publisher.commit({
         top: committed.scrollTop,
         height: committed.viewportHeight,
         content: committed.contentHeight,
         left: viewport.scrollLeft,
         width: viewport.clientWidth,
         wide: viewport.scrollWidth,
-      };
-      setMetrics(next);
-      props.onGeometry?.(next);
+      });
     };
     const release = owner.subscribeSnapshot(() => update());
     // Nonvirtual flow has no measurement transaction; the same position owner
@@ -207,16 +208,16 @@ export default function ScrollRegion<
     const values = () =>
       horizontal
         ? {
-          view: metrics().width,
-          content: metrics().wide,
-          position: metrics().left,
+          view: metrics.width,
+          content: metrics.wide,
+          position: metrics.left,
         }
         : {
-          view: metrics().height,
-          content: metrics().content,
-          position: metrics().top,
+          view: metrics.height,
+          content: metrics.content,
+          position: metrics.top,
         };
-    const geometry = () => {
+    const thumbGeometry = () => {
       const m = values();
       return scrollbarGeometry(m.view, m.content, m.position, length());
     };
@@ -261,10 +262,10 @@ export default function ScrollRegion<
         aria-label={horizontal ? "Horizontal scroll" : "Vertical scroll"}
         aria-orientation={horizontal ? "horizontal" : "vertical"}
         aria-valuemin={0}
-        aria-valuemax={geometry().maximum}
+        aria-valuemax={thumbGeometry().maximum}
         aria-valuenow={values().position}
         hidden={props.inactive || props.scrollbar === "hidden" ||
-          !geometry().maximum ||
+          !thumbGeometry().maximum ||
           (props.axis === "x" && !horizontal) ||
           (props.axis === "y" && horizontal)}
         onPointerDown={(event: PointerEvent) => {
@@ -272,14 +273,14 @@ export default function ScrollRegion<
           event.preventDefault();
           const rect = track.getBoundingClientRect();
           const point = coordinate(event) - (horizontal ? rect.left : rect.top);
-          const thumb = geometry();
+          const thumb = thumbGeometry();
           if (point < thumb.offset || point > thumb.offset + thumb.size) {
             apply(point - thumb.size / 2);
           }
           drag = {
             id: event.pointerId,
             start: coordinate(event),
-            offset: geometry().offset,
+            offset: thumbGeometry().offset,
           };
           track.setPointerCapture(event.pointerId);
           setDragging(true);
@@ -298,16 +299,22 @@ export default function ScrollRegion<
         onPointerCancel={end}
         onLostPointerCapture={end}
         onWheel={(event: WheelEvent) => {
-          if (event.ctrlKey || event.metaKey) return;
-          event.preventDefault();
+          const delta = horizontal
+            ? event.deltaX || event.deltaY
+            : event.deltaY;
+          const sizes = geometry(horizontal);
+          if (
+            event.defaultPrevented || event.ctrlKey || event.metaKey ||
+            !delta || sizes.content <= sizes.viewport
+          ) return;
           const m = values();
+          event.preventDefault();
           const unit = event.deltaMode === 2
-            ? m.view
+            ? sizes.viewport
             : event.deltaMode === 1
             ? parseFloat(getComputedStyle(viewport).lineHeight) || 1
             : 1;
-          const next = m.position +
-            (horizontal ? event.deltaX || event.deltaY : event.deltaY) * unit;
+          const next = m.position + delta * unit;
           if (horizontal) viewport.scrollLeft = next;
           else owner?.input(next);
           wake();
@@ -317,12 +324,12 @@ export default function ScrollRegion<
           class="otk-scroll-thumb"
           style={horizontal
             ? {
-              width: `${geometry().size}px`,
-              transform: `translateX(${geometry().offset}px)`,
+              width: `${thumbGeometry().size}px`,
+              transform: `translateX(${thumbGeometry().offset}px)`,
             }
             : {
-              height: `${geometry().size}px`,
-              transform: `translateY(${geometry().offset}px)`,
+              height: `${thumbGeometry().size}px`,
+              transform: `translateY(${thumbGeometry().offset}px)`,
             }}
         />
       </div>
@@ -330,14 +337,17 @@ export default function ScrollRegion<
   }
   function pageWheel(event: WheelEvent) {
     if (
-      !props.paging || event.ctrlKey || event.metaKey ||
+      !props.paging || event.defaultPrevented || event.ctrlKey ||
+      event.metaKey ||
       Math.abs(event.deltaY) <= Math.abs(event.deltaX)
     ) return;
+    const sizes = geometry(true);
+    if (sizes.content <= sizes.viewport) return;
     event.preventDefault();
     const unit = event.deltaMode === 1
       ? 16
       : event.deltaMode === 2
-      ? metrics().width
+      ? sizes.viewport
       : 1;
     viewport.scrollBy({ left: event.deltaY * unit });
   }
@@ -362,7 +372,7 @@ export default function ScrollRegion<
   if (untrack(() => props.borrowed)) return content();
   return (
     <>
-      {props.paging?.previous(() => metrics().left > 1, () => apply(-1))}
+      {props.paging?.previous(() => metrics.left > 1, () => apply(-1))}
       <Frame
         class={["otk-scroll-frame", props.frameClass, {
           "otk-scroll-field": field,
@@ -378,7 +388,7 @@ export default function ScrollRegion<
         <Bar axis="x" />
       </Frame>
       {props.paging?.next(
-        () => metrics().left + metrics().width < metrics().wide - 1,
+        () => metrics.left + metrics.width < metrics.wide - 1,
         () => apply(1),
       )}
     </>

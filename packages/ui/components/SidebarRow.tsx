@@ -130,10 +130,10 @@ export default function SidebarRow(props: {
                 {props.title?.text}
               </TitleLabel>
             </span>
-            <For each={props.title?.qualifiers ?? []}>
+            <For each={props.title?.qualifiers ?? []} keyed={false}>
               {(item) => (
-                <span class="otk-sidebar-title-qualifier" title={item.title}>
-                  {item.text}
+                <span class="otk-sidebar-title-qualifier" title={item().title}>
+                  {item().text}
                 </span>
               )}
             </For>

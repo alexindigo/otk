@@ -6,6 +6,7 @@ import {
   LIGHT_STATES,
   lightDescription,
   sessionLight,
+  shouldBlinkLightTransition,
 } from "../components/status-light.ts";
 Deno.test("shared dependency descriptions show the projected count without replacing higher states", () => {
   assertEquals(lightDescription("dependencies", 1), "Running in terminal (1)");
@@ -100,4 +101,43 @@ Deno.test("session lights render entity states and default to No known activity"
   });
   assertEquals(sessionLight(entry, entities), "none");
   entities.stop();
+});
+
+Deno.test("shouldBlinkLightTransition suppresses stale none recovery while preserving verdict transitions and explicit events", () => {
+  assertEquals(
+    shouldBlinkLightTransition(undefined, [undefined, "working"]),
+    false,
+  );
+  assertEquals(
+    shouldBlinkLightTransition([undefined, "working"], [undefined, "working"]),
+    false,
+  );
+  assertEquals(
+    shouldBlinkLightTransition([undefined, "none"], [undefined, "working"]),
+    false,
+  );
+  assertEquals(
+    shouldBlinkLightTransition([undefined, "none"], [undefined, "blocked"]),
+    false,
+  );
+  assertEquals(
+    shouldBlinkLightTransition([undefined, "working"], [undefined, "none"]),
+    false,
+  );
+  assertEquals(
+    shouldBlinkLightTransition([undefined, "working"], [undefined, "blocked"]),
+    true,
+  );
+  assertEquals(
+    shouldBlinkLightTransition([undefined, "blocked"], [undefined, "finished"]),
+    true,
+  );
+  assertEquals(
+    shouldBlinkLightTransition([0, "none"], [1, "none"]),
+    true,
+  );
+  assertEquals(
+    shouldBlinkLightTransition([0, "working"], [1, "working"]),
+    true,
+  );
 });

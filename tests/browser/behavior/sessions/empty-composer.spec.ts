@@ -75,6 +75,22 @@ test("sessions.empty-composer-centres-and-docks-without-remounting", {
   await expect(pane).toHaveClass(/\bis-empty\b/);
   await expect(pane.locator(".otk-empty")).toHaveCount(0);
 
+  const discard = pane.getByRole("region", { name: "Message destination" })
+    .getByRole("button", { name: "Discard", exact: true });
+  await expect.soft(discard).toBeVisible();
+  const textboxTop = () =>
+    input.evaluate((field) => field.getBoundingClientRect().top);
+  const originalTop = await textboxTop();
+  await input.press("L");
+  expect.soft(Math.abs(await textboxTop() - originalTop)).toBeLessThan(1);
+  await input.fill("Let's start");
+  expect.soft(Math.abs(await textboxTop() - originalTop)).toBeLessThan(1);
+  await expect.soft(
+    page.getByText("Unsent draft session", { exact: true }),
+  ).toHaveCount(0);
+  await input.fill("");
+  expect(Math.abs(await textboxTop() - originalTop)).toBeLessThan(1);
+
   const dock = pane.locator(".otk-composer-dock");
   const geometry = () =>
     dock.evaluate((dock) => {

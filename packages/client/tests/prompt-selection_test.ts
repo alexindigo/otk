@@ -9,10 +9,51 @@ import {
   createDrafts,
   effectiveSelection,
   emptyDraft,
+  mergeRehomedSelection,
   type PromptSelectionContext,
+  resolveSessionSelectionContext,
 } from "../mod.ts";
 
 const first: ModelRef = { provider: "one", model: "shared" };
+
+Deno.test("promotion merges captured choices and their edit mask as one input", () => {
+  const captured = {
+    model: { provider: "default", model: "mistral" },
+    variant: "high",
+    selectionEdits: ["variant"] as const,
+  };
+  const agent = "review";
+  assertEquals(
+    mergeRehomedSelection(captured, {
+      agent,
+      model: first,
+      variant: undefined,
+    }),
+    {
+      agent,
+      model: first,
+      variant: undefined,
+      selectionEdits: ["variant", "agent", "model"],
+    },
+  );
+  assertEquals(mergeRehomedSelection(captured, {}), captured);
+  assertEquals(
+    mergeRehomedSelection({ model: first }, { variant: "high" }),
+    { model: first, variant: "high" },
+  );
+  assertEquals(captured.selectionEdits, ["variant"]);
+});
+
+Deno.test("empty history restores the native selection and prompt facts take precedence per field", () => {
+  const native = { agent: "build", model: first, variant: "high" };
+  assertEquals(resolveSessionSelectionContext(undefined, native), native);
+  assertEquals(resolveSessionSelectionContext({ agent: "review" }, native), {
+    ...native,
+    agent: "review",
+  });
+  assertEquals(resolveSessionSelectionContext(undefined, undefined), undefined);
+});
+
 Deno.test("agent display names never replace native selection identities", () => {
   const context: PromptSelectionContext = {
     agents: [{ id: "build", name: "Build" }, {
@@ -105,6 +146,34 @@ const context: PromptSelectionContext = {
   ],
   catalog,
 };
+
+Deno.test("a pending session selection keeps catalog defaults out of the composer and submission", () => {
+  const waiting = {
+    ...context,
+    context: resolveSessionSelectionContext(undefined, undefined, true),
+  };
+  const unresolved = effectiveSelection(emptyDraft(), waiting);
+  assertEquals(unresolved.model.name, "Loading session model");
+  assertEquals(unresolved.input.model, undefined);
+  assertEquals(
+    effectiveSelection(emptyDraft(), { ...waiting, agents: [] }).model.value,
+    undefined,
+  );
+  const explicit = effectiveSelection(
+    { ...emptyDraft(), model: second, variant: "high" },
+    waiting,
+  );
+  assertEquals(explicit.model.name, "Second model");
+  assertEquals(explicit.input.model, second);
+  assertEquals(explicit.input.variant, "high");
+
+  const settled = effectiveSelection(emptyDraft(), {
+    agents: [],
+    catalog,
+    context: resolveSessionSelectionContext(undefined, {}),
+  });
+  assertEquals(settled.input.model, plain);
+});
 
 Deno.test("provider display identity comes from one catalog projection across every selection source", () => {
   const cases = [

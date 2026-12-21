@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { NativeSessionView } from "./session-view.ts";
 import { ascendingID } from "./native-identity.ts";
-import {
-  V2NativeError as HarnessError,
-  V2OperationFailure as OperationFailure,
-} from "./native-failures.ts";
+import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
 import type { SelectionFact } from "@otk/contract";
 import {
   type ActionOperation,
+  refuse,
   type V2Client,
   V2HttpFailure,
 } from "./client.ts";
@@ -137,7 +135,8 @@ async function resolveRevert(
     throw new OperationFailure(
       "unavailable",
       "native.unavailable",
-      new Error("Revert boundary changed during preview acquisition"),
+      undefined,
+      { reason: "The revert boundary changed while preparing the preview." },
     );
   }
   const revert = { boundaryID, messageIDs, files };
@@ -410,14 +409,7 @@ export function sessionActions(ports: {
             cursor = page.next;
           } while (cursor && !older);
           if (!found || raw.revert && cutoffRank < 0) {
-            throw new OperationFailure(
-              "rejected",
-              "message",
-              new HarnessError(
-                "message",
-                "That message is no longer available.",
-              ),
-            );
+            refuse("message", "That message is no longer available.");
           }
           const boundary = cutoffRank >= nextRank && raw.revert
             ? raw.revert.messageID

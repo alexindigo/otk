@@ -17,6 +17,7 @@ import type {
   AdapterSetting,
   CapabilityName,
   IndexEntry,
+  PermissionPreview,
   Preferences,
   ProjectEditTarget,
   ProjectLocation,
@@ -109,6 +110,11 @@ import {
 import type { DirectoryCatalogLease } from "./directory-catalogs.ts";
 import type { FrecencyCatalogLease } from "./frecency-catalogs.ts";
 import { createServerCatalogs } from "./server-catalogs.ts";
+import {
+  type CatalogConnection,
+  type CatalogOwner,
+  createCatalogResource,
+} from "./catalog-resource.ts";
 import { createSessionLists } from "./session-lists.ts";
 import type { CollectionState, ReadState } from "./collection-state.ts";
 import { createProjectOrder, orderProjectRows } from "./project-order.ts";
@@ -140,6 +146,10 @@ import {
 } from "./failure-features.ts";
 import { RequestReleased } from "./failures.ts";
 import { createShellLayout } from "./shell-layout.ts";
+import {
+  type AdapterToggleOutcome,
+  parseAdapterUnprovenFailure,
+} from "./adapter-settings.ts";
 
 export interface FrameObserver {
   frame?(id: string, frame: ServerFrame, accepted: boolean): void;
@@ -178,7 +188,11 @@ export interface DraftCatalogBorrower {
 export interface ServerResources {
   adapterSettings(id: string): readonly AdapterSetting[] | undefined;
   pendingAdapter(kind: string): boolean | undefined;
-  setAdapter(kind: string, enabled: boolean): Promise<void>;
+  setAdapterSetting(
+    kind: string,
+    enabled: boolean,
+    force?: boolean,
+  ): Promise<AdapterToggleOutcome>;
   providerControls(
     id: string,
     scope?: ProviderDialogTarget,
@@ -293,6 +307,18 @@ export interface ServerResources {
   ): import("@otk/protocol").ExecutionState | undefined;
   fileFacts(id: string): FileFacts;
   frecencyCatalog(id: string, directory: string): FrecencyCatalogLease;
+  permissionPreview(
+    target: () =>
+      | (ProjectSelection & {
+        instance?: string;
+        slot?: string;
+        place?: string;
+      })
+      | undefined,
+  ): {
+    connection(): CatalogConnection;
+    resource: CatalogOwner<PermissionPreview>;
+  };
   approvals(id: string): ApprovalModel;
   tabs(project: ProjectSelection): ClientTabs;
   bindTaskNavigation?(
@@ -625,28 +651,39 @@ export function createServerResources(o: {
   function pendingAdapter(kind: string) {
     return adapters.state.pending[kind];
   }
-  async function setAdapter(kind: string, enabled: boolean) {
+  async function setAdapter(
+    kind: string,
+    enabled: boolean,
+    force = false,
+  ): Promise<AdapterToggleOutcome> {
     const row = adapterSettings(LOCAL_SIDECAR)?.find(function matches(item) {
       return item.kind === kind;
     });
     if (
       !row || row.locked || pendingAdapter(kind) !== undefined ||
       !connected(LOCAL_SIDECAR)
-    ) return;
+    ) return { kind: "failed" };
     adapters.update(function request(draft) {
       draft.pending[kind] = enabled;
     });
     try {
-      await sidecars.connection(LOCAL_SIDECAR).rpc.call("adapters.set", {
-        kind,
-        enabled,
-      });
+      await sidecars.connection(LOCAL_SIDECAR).rpc.call(
+        "adapters.set",
+        { kind, enabled, ...(force ? { force: true } : {}) },
+        { presentation: "feature-owned" },
+      );
+      return { kind: "ok" };
     } catch (cause) {
+      if (!force) {
+        const unproven = parseAdapterUnprovenFailure(cause);
+        if (unproven) return { kind: "unproven", ...unproven };
+      }
       o.reportOperation?.(
         operationFailure(cause, {
           facts: { actionLabel: "Saving adapter setting" },
         }),
       );
+      return { kind: "failed" };
     } finally {
       adapters.update(function settle(draft) {
         delete draft.pending[kind];
@@ -981,9 +1018,13 @@ export function createServerResources(o: {
     return owner;
   };
   const updateHistoryPending = (id: string, frame: ServerFrame) => {
-    if (frame.t === "welcome") {
+    if (
+      frame.t === "welcome" ||
+      frame.t === "harness" && frame.roster !== undefined
+    ) {
+      const roster = frame.t === "welcome" ? frame.roster : server(id)?.roster;
       const pending = new Set(
-        frame.roster?.instances.filter((item) => item.historyPending).map((
+        roster?.instances.filter((item) => item.historyPending).map((
           item,
         ) => item.id) ?? [],
       );
@@ -2153,7 +2194,7 @@ export function createServerResources(o: {
   const api: ServerResources = {
     adapterSettings,
     pendingAdapter,
-    setAdapter,
+    setAdapterSetting: setAdapter,
     projectExecutionTarget({ sidecarId, directory }) {
       const id = projectOrder(sidecarId).slot(directory)?.id;
       const replica = programs(sidecarId);
@@ -2566,6 +2607,44 @@ export function createServerResources(o: {
     frecencyCatalog: (id, directory) => {
       live();
       return catalogs.frecencyOwner(id).acquire(directory);
+    },
+    permissionPreview(target) {
+      live();
+      function connection(): CatalogConnection {
+        const place = target();
+        if (!place) {
+          return { key: undefined, connected: false, available: false };
+        }
+        const { sidecarId } = place;
+        const snapshot = approvals(sidecarId).state.snapshot;
+        return {
+          key: JSON.stringify([
+            place,
+            server(sidecarId)?.connectionVersion,
+            snapshot.revision,
+            snapshot.projectRevision,
+          ]),
+          connected: connected(sidecarId),
+          available: true,
+        };
+      }
+      const resource = createCatalogResource({
+        connection,
+        factory,
+        load(signal) {
+          const place = target();
+          if (!place) {
+            return Promise.reject(new Error("The draft is no longer open"));
+          }
+          const { sidecarId, directory, instance } = place;
+          return sidecars.connection(sidecarId).rpc.call(
+            "permission.preview",
+            { directory, instance },
+            { signal, presentation: "background" },
+          );
+        },
+      });
+      return { connection, resource };
     },
     approvals,
     forms: (id) => requests(id).forms(),

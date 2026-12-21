@@ -5,6 +5,7 @@ import {
   LIGHT_STATES,
   lightDescription,
   type LightState,
+  shouldBlinkLightTransition,
   showRunningRing,
 } from "./status-light.ts";
 import StateShape from "./StateShape.tsx";
@@ -28,7 +29,7 @@ export default function StatusLight(props: {
     props.label ?? lightDescription(state(), props.dependencies, props.running);
   let timer: ReturnType<typeof setTimeout> | undefined;
   createEffect(() => [props.event, state()] as const, (next, previous) => {
-    if (!previous || next.every((value, i) => value === previous[i])) return;
+    if (!shouldBlinkLightTransition(previous, next)) return;
     clearTimeout(timer);
     setBlink(false);
     // A new identity replaces the old pulse, rather than accumulating animations.

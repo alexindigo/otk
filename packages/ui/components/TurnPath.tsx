@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./TurnPath.css" with { type: "text" };
 import { type Element, For, Match, Show, Switch, untrack } from "solid-js";
-import { type ActionControl, metaList } from "@otk/client";
+import { metaList } from "@otk/client";
 import ActionButton from "./ActionButton.tsx";
 import {
   ShieldAlertIcon,
   ShieldCheckIcon,
   ShieldXIcon,
+  SkillIcon,
 } from "./ChromeIcons.tsx";
 import { clockText } from "./Clock.tsx";
 import { BoundDisclosure, useDisclosure } from "./Disclosure.tsx";
@@ -14,23 +15,17 @@ import { transcriptDisclosureIdentity } from "../features/transcript-context.tsx
 import {
   formatTurnPathTiming,
   type TurnPathKind,
+  type TurnPathSkill,
   type TurnPathStop,
+  turnPathStopAction,
 } from "./turn-path.ts";
-
-function stopAction(run?: () => void): ActionControl {
-  return {
-    availability: () => ({ available: true }),
-    subscribe: () => () => {},
-    run: () => {
-      run?.();
-      return Promise.resolve({ kind: "shown" });
-    },
-  };
-}
 
 function StopGlyph(props: { kind: TurnPathKind }): Element {
   return (
     <Switch>
+      <Match when={props.kind === "skill"}>
+        <SkillIcon />
+      </Match>
       <Match when={props.kind === "permission-allowed"}>
         <ShieldCheckIcon />
       </Match>
@@ -73,6 +68,7 @@ export function TurnPathRow(props: {
   onEscape?(): void;
   children: Element;
 }): Element {
+  const beadAction = turnPathStopAction(() => props.onBeadClick?.());
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key === "Escape" && props.open && props.onEscape) {
       event.preventDefault();
@@ -119,7 +115,7 @@ export function TurnPathRow(props: {
                 class="otk-turn-path-bead"
                 label={tooltipText()}
                 tooltip={tooltipText()}
-                action={stopAction(props.onBeadClick)}
+                action={beadAction}
               >
                 <span
                   class={["otk-turn-path-mark", `is-${props.kind}`]}
@@ -161,6 +157,11 @@ export function TurnPathChipStop(props: {
     () => identify({ owner: props.stop.id }),
   );
   const hasDetail = () => !!props.stop.detail;
+  const openChildAction = turnPathStopAction(() => {
+    if (props.stop.childSessionID) {
+      props.onOpenChild?.(props.stop.childSessionID);
+    }
+  });
   return (
     <BoundDisclosure
       kind="turnPathStop"
@@ -209,9 +210,7 @@ export function TurnPathChipStop(props: {
             <ActionButton
               class="otk-turn-path-note-link"
               tooltip="Open helper - view this helper session."
-              action={stopAction(() =>
-                props.onOpenChild?.(props.stop.childSessionID!)
-              )}
+              action={openChildAction}
             >
               <span class="otk-control-label">Open helper</span>
             </ActionButton>
@@ -219,6 +218,43 @@ export function TurnPathChipStop(props: {
         </div>
       )}
     </BoundDisclosure>
+  );
+}
+
+/** Dedicated Variant C skill-loading stop: yellow hammer+wrench icon on the
+ * spine with a quiet "Load skill" prefix and direct link button opening the
+ * skill preview view (no pill box, chevron, or inline expander). */
+export function TurnPathSkillStop(props: {
+  stop: TurnPathStop;
+  first?: boolean;
+  last?: boolean;
+  tailGap?: "message" | "milestone";
+  onOpenSkill?(skill: TurnPathSkill): void;
+}): Element {
+  const open = () => {
+    if (props.stop.skill) props.onOpenSkill?.(props.stop.skill);
+  };
+  const openSkillAction = turnPathStopAction(open);
+  return (
+    <TurnPathRow
+      kind="skill"
+      stop={props.stop}
+      first={props.first}
+      last={props.last}
+      tailGap={props.tailGap}
+      onBeadClick={open}
+    >
+      <div class="otk-turn-path-skill-row">
+        <span class="otk-turn-path-skill-prefix">Load skill</span>
+        <ActionButton
+          class="otk-turn-path-skill-link"
+          tooltip={`Load skill ${props.stop.label} - open skill view.`}
+          action={openSkillAction}
+        >
+          <span class="otk-control-label">{props.stop.label}</span>
+        </ActionButton>
+      </div>
+    </TurnPathRow>
   );
 }
 

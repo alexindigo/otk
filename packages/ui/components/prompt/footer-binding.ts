@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type ComponentProps, onSettled } from "solid-js";
+import { type ComponentProps, createMemo, onSettled } from "solid-js";
 import {
   agentIdentity,
   type CommandAvailability,
@@ -253,20 +253,52 @@ export function bindComposerFooter(
     recovery: "Try toggling the terminal box again",
   });
 
-  const approvalTarget = () => {
-    const target = ctx.approvalTarget?.();
-    return target?.sessionID === ctx.sessionID() ? undefined : target;
+  const permissionPolicy = createMemo(() => ctx.permissionPolicy?.());
+  const permissions: NonNullable<
+    ComponentProps<typeof SettingsGroup>["permissions"]
+  > = {
+    get on() {
+      return permissionPolicy()?.on ?? false;
+    },
+    get selected() {
+      return permissionPolicy()?.selected ?? null;
+    },
+    get requested() {
+      return permissionPolicy()?.requested;
+    },
+    get scope() {
+      return permissionPolicy()?.scope ?? "this session and its helpers";
+    },
+    get ready() {
+      return permissionPolicy()?.ready ?? false;
+    },
+    get unresolved() {
+      return permissionPolicy()?.unresolved;
+    },
+    get readOnly() {
+      return permissionPolicy()?.readOnly;
+    },
+    onChoose(choice) {
+      void permissionPolicy()?.onChoose(choice).catch(ctx.fail);
+    },
   };
-  const approvalPolicy = () =>
-    ctx.approvals?.policy(approvalTarget()?.sessionID ?? ctx.sessionID());
   const modeLabel = () =>
     selectionLabel(
       selection().agent.name ?? selection().agent.value,
       "Default agent",
     );
-  const modelLabel = () =>
-    [selection().model.providerName, selection().model.name ?? "Default model"]
-      .filter(Boolean).join(" ");
+  function modelFace() {
+    const { providerName, name } = selection().model;
+    const slot = name ? undefined : owner?.activeSlotLabel?.();
+    return {
+      provider: providerName,
+      name: name ?? (slot ? `${slot} (default model)` : "Default model"),
+    };
+  }
+  const modelLabel = () => {
+    const { provider, name } = modelFace();
+    return [provider, name].filter(Boolean).join(" ");
+  };
   const effortLabel = () =>
     selectionLabel(selection().variant.value, "Default");
   const retryAgents = () => {
@@ -280,32 +312,9 @@ export function bindComposerFooter(
     pending: () => owner?.state.pending ?? false,
     settings: {
       get permissions() {
-        if (
-          !registry.composerHas("permissions") || !ctx.approvals?.state.ready
-        ) return;
-        return {
-          get on() {
-            return approvalPolicy()?.on ?? false;
-          },
-          get selected() {
-            return approvalPolicy()?.selected ?? null;
-          },
-          get requested() {
-            return approvalPolicy()?.requested;
-          },
-          get scope() {
-            const title = approvalTarget()?.title;
-            return title
-              ? `${title} and its helpers`
-              : "this session and its helpers";
-          },
-          onChoose: (choice: boolean | null) => {
-            void ctx.commands.run("permission.auto", {
-              ...approvalTarget(),
-              choice,
-            }).catch(ctx.fail);
-          },
-        };
+        if (registry.composerHas("permissions") && permissionPolicy()) {
+          return permissions;
+        }
       },
       mode: {
         get label() {
@@ -350,14 +359,10 @@ export function bindComposerFooter(
       },
       agent: {
         get provider() {
-          return selection().model.providerName ??
-            (selection().model.value ? undefined : owner?.activeSlotLabel?.());
+          return modelFace().provider;
         },
         get model() {
-          const name = selection().model.name;
-          if (name) return name;
-          const slotLabel = owner?.activeSlotLabel?.();
-          return slotLabel ? `${slotLabel} (default model)` : undefined;
+          return modelFace().name;
         },
         get unavailable() {
           return selection().model.unavailable;

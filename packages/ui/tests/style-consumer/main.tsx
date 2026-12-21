@@ -91,6 +91,7 @@ const scenes = {
   lists: () => import("./lists.tsx"),
   "virtual-list-focus": () => import("./virtual-list-focus.tsx"),
   "record-lifetime": () => import("./record-lifetime.tsx"),
+  "render-stability": () => import("./render-stability.tsx"),
   requests: () => import("./requests.tsx"),
   forms: () => import("./forms.tsx"),
   "feedback-owners": () => import("./feedback-owners.tsx"),

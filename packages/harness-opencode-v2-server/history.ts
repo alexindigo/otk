@@ -76,7 +76,7 @@ const encoded = `json_extract(${fileJson},'$.data')`;
 const inlineBytes =
   `(length(${encoded})/4*3 - CASE WHEN substr(${encoded},-2)='==' THEN 2 WHEN substr(${encoded},-1)='=' THEN 1 ELSE 0 END)`;
 function rejected(message: string, code = "attachment.invalid"): never {
-  throw new OperationFailure("rejected", code, new Error(message));
+  throw new OperationFailure("rejected", code, undefined, { reason: message });
 }
 
 /** Native recall carries only file identities and agent mentions. */
